@@ -388,6 +388,9 @@ def main():
                     if outside_agent(r["path"], fresh=True, quiet=ACTIVE_MINUTES * 60):
                         raise RuntimeError("an agent outside Greenlight started in it since scan")
                 orca("worktree", "rm", "--worktree", f"id:{r['id']}")
+                for mod_name in ("ios", "macos_app"):
+                    with contextlib.suppress(Exception):
+                        __import__(mod_name).cleanup_workspace(r["path"])
                 r["removed"] = True
             except Exception as e:
                 r["removed"], r["error"] = False, str(e)[-300:]

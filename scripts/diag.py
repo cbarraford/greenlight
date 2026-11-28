@@ -526,7 +526,34 @@ def doctor(quick=False):
                 pass
     add("stale_pids", dead == 0, n=dead)
     _doctor_ade(add)
+    _doctor_ios(add, quick=quick)
     return {"ok": all(c.get("ok") is not False for c in out), "checks": out}
+
+
+def _doctor_ios(add, quick=False):
+    """Optional iOS toolchain / Mac bridge readiness checks for diag.py doctor."""
+    if sys.platform == "darwin":
+        try:
+            p = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, timeout=10)
+            dev_dir = p.stdout.strip()
+            has_xcode = p.returncode == 0 and ".app/Contents/Developer" in dev_dir
+            add("ios_xcode", True if has_xcode else None, state="xcode" if has_xcode else "clt_only" if p.returncode == 0 else "missing")
+        except (OSError, subprocess.SubprocessError):
+            add("ios_xcode", None, state="missing")
+        return
+    try:
+        cfg = json.loads((home() / "config.json").read_text())
+        mac_host = (cfg.get("ios") or {}).get("mac_host") if isinstance(cfg, dict) else None
+    except (OSError, ValueError, AttributeError):
+        mac_host = None
+    if mac_host and not quick:
+        try:
+            import ios_bridge
+
+            st = ios_bridge.status(str(mac_host))
+            add("ios_mac_bridge", bool(st.get("ok")), state="reachable" if st.get("ok") else "unreachable")
+        except Exception:  # noqa: BLE001 - doctor never crashes on optional iOS bridge check
+            add("ios_mac_bridge", False, state="unreachable")
 
 
 def usage(events):

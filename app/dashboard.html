@@ -577,6 +577,13 @@ body.nohex #dock,body.nohex .dedge,body.nohex #park,body.nohex .pedge{display:no
 body.nohex main{margin-left:0;padding-right:0}
 .pop{display:grid;place-items:center;width:24px;height:24px;flex-shrink:0;padding:0;border:0;border-radius:var(--r-1);background:transparent;color:var(--text3)}
 .pop:hover{background:var(--fill);color:var(--text)}
+.vthumbs{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:var(--sp-2);margin-top:var(--sp-2)}
+.vthumb{margin:0;padding:var(--sp-1);border:1px solid var(--hair);border-radius:var(--r-1);background:var(--fill);cursor:pointer;text-align:left}
+.vthumb:hover{border-color:var(--line)}
+.vthumb img{width:100%;height:auto;display:block;border-radius:var(--r-0)}
+.vthumb span{display:block;margin-top:var(--sp-1);font-size:var(--fs-1);color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vzoom{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:var(--sp-5);background:var(--ds-elevation-scrim)}
+.vzoom img{max-width:90vw;max-height:85vh;border-radius:var(--r-2);box-shadow:var(--elev);background:var(--card)}
 
 /* empty, loading and error (DESIGN.md §10.21) */
 .empty:focus{outline:none} .empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);color:var(--text3);text-align:center;padding:var(--sp-5)}
@@ -1880,6 +1887,28 @@ const BRIEF = {merge: () => "Ready for your merge review.", milestone: () => "Ne
 function safeHttpUrl(u){ return typeof u === "string" && /^https?:\/\//i.test(u) }
 // the machine its agent runs on (dash.py host): needs-you ink when that is not where Chief runs (placement.py moves it)
 const hostFact = p => p.away ? h("span", {style:`color:${ink("--orange")}`}, `${p.host} · not where Chief runs`) : p.host;
+function safeImgDataUri(u){ return typeof u === "string" && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(u) }
+let closeThumbZoom = null;
+function openThumbZoom(src, alt){
+  if (closeThumbZoom) closeThumbZoom();
+  const prev = document.activeElement;
+  const close = () => { ov.remove(); document.removeEventListener("keydown", onKey, true); if (closeThumbZoom === close) closeThumbZoom = null; if (prev && prev.isConnected) prev.focus({preventScroll: true}) };
+  const onKey = e => { if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); close() } };
+  const ov = h("div", {class: "vzoom", role: "dialog", tabindex: "-1", "aria-label": alt || "Screenshot preview", onclick: close},
+    h("img", {src, alt: alt || "Screenshot"}));
+  closeThumbZoom = close;
+  document.addEventListener("keydown", onKey, true);
+  document.body.append(ov);
+  ov.focus({preventScroll: true});
+}
+function verifyThumbsEl(v){
+  const list = arr(v && v.thumbs).filter(t => t && safeImgDataUri(t.data_uri));
+  if (!list.length) return null;
+  return h("div", {class: "vthumbs", "aria-label": "Verification screenshots"},
+    ...list.map(t => h("button", {type: "button", class: "vthumb", title: t.label || "Screenshot", onclick: e => { e.stopPropagation(); openThumbZoom(t.data_uri, t.label) }},
+      h("img", {src: t.data_uri, alt: t.label || "Screenshot"}),
+      h("span", {}, t.label || "screen"))));
+}
 // the verify step's receipt: its verdict (green pass, red fail, amber the rest), counts, its one line, and its evidence
 function verifyFact(v){
   const col = v.phase === "pass" ? "--green" : v.verdict === "fail" ? "--red" : "--orange";
@@ -1892,7 +1921,7 @@ function verifyFact(v){
   // a web page links; a file on greenlight's host is named (the app never opens file:// links, and it may be on another machine)
   if (safeHttpUrl(v.evidence)) bits.push(" · ", h("a", {href: v.evidence}, "Evidence"));
   else if (typeof v.evidence === "string" && v.evidence) bits.push(" · evidence ", h("span", {class: "mono", title: v.evidence}, short(v.evidence, 80)));
-  return h("span", {}, ...bits);
+  return h("span", {}, ...bits, verifyThumbsEl(v));
 }
 function mrFacts(p, ml){
   const mr = p.mr || {};
@@ -3148,6 +3177,7 @@ function hoverCard(p, tab = "overview"){
     mv.length ? movesEl(p, mv) : null, acts,  // the smart button on top, then the response, right under its reason
     tabs,
     arr(p.steps).length ? stepsEl(p) : null,  // a goal-only tree has no lifecycle
+    verifyThumbsEl(mr && mr.verify),
     ...body,
   ];
   return h("div", {id: "hcard", role: "dialog", "aria-modal": "false", "aria-label": `${mr ? mrRef(mr) + " " : ""}${mr ? mr.title : p.name}`, "data-name": p.name, "data-tab": tab},

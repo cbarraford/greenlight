@@ -431,7 +431,19 @@ def launch(path, agent, prompt):
     s = f"mc-{secrets.token_hex(4)}"
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     shell_cmd = "$SHELL -lic " + shlex.quote(shlex.join(harness.interactive(agent, prompt, cwd=path))) + "; exec $SHELL -l"
-    tmux_args = ["new-session", "-d", "-s", s, "-c", path, shell_cmd]
+    env_flags: list[str] = []
+    env_map: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        import ios
+
+        env_map.update(ios.workspace_env(path))
+    with contextlib.suppress(Exception):
+        import macos_app
+
+        env_map.update(macos_app.workspace_env(path))
+    for k, v in sorted(env_map.items()):
+        env_flags.extend(["-e", f"{k}={v}"])
+    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd]
     try:
         import pane_log
 
@@ -476,6 +488,14 @@ def remove(worktree_id, force=False):
         raise RuntimeError(f"{out} runs in {worktree_id} outside Greenlight: it isn't removed under it")
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
     ade_common.set_goal(ws["path"], "")
+    with contextlib.suppress(Exception):
+        import ios
+
+        ios.cleanup_workspace(ws["path"])
+    with contextlib.suppress(Exception):
+        import macos_app
+
+        macos_app.cleanup_workspace(ws["path"])
 
 
 def create(repo, name, base=None, comment="", agent=None, prompt=""):
@@ -492,6 +512,11 @@ def create(repo, name, base=None, comment="", agent=None, prompt=""):
         raise RuntimeError(f"not a git checkout: {repo}")
     path = worktrunk.create(main, name, base)
     remember(main)
+    with contextlib.suppress(Exception):
+        import ios
+
+        if ios.is_ios_project(path):
+            ios.bootstrap_worktree(path)
     if comment:
         ade_common.set_goal(path, comment)
     out: dict = {"worktree": {"id": path, "path": path}}

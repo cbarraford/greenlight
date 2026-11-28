@@ -696,7 +696,19 @@ def _scan_mac_tree(root):
 
 
 def _scan_mac_sources(root):
-    """Check Package.swift, app build scripts, and Apple UI Swift imports."""
+    """Check Package.swift, app build scripts, .greenlight.json ios config, and Apple UI Swift imports."""
+    cfg_file = root / ".greenlight.json"
+    if cfg_file.is_file() and not cfg_file.is_symlink():
+        try:
+            if cfg_file.stat().st_size <= 16384:
+                cfg_data = json.loads(cfg_file.read_text())
+                if isinstance(cfg_data, dict):
+                    if isinstance(cfg_data.get("ios"), dict):
+                        return "iOS app"
+                    if isinstance(cfg_data.get("macos"), dict):
+                        return "macOS app"
+        except (OSError, ValueError, AttributeError):
+            pass
     pkg = root / "Package.swift"
     if pkg.is_file() and _MAC_PKG_RE.search(_read_head(pkg)):
         return "Apple Swift package"
@@ -813,6 +825,18 @@ def verify_html(project, iid, rec):
     col = {"pass": "#16a34a", "fail": "#dc2626", "uncertain": "#ea580c"}.get(v, "#64748b")
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rec.get("ts") or time.time()))
     lst = lambda title, xs: f"<section><h2>{title}</h2><ul>{''.join(f'<li>{e(x)}</li>' for x in xs)}</ul></section>" if xs else ""
+    shots = [
+        s for s in (rec.get("screenshots") or [])
+        if isinstance(s, str) and s.strip() and "://" not in s and not s.lstrip().startswith(("//", "data:"))
+        and Path(s.strip()).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+    ]
+    shot_html = ""
+    if shots:
+        figs = []
+        for s in shots:
+            rel = os.path.relpath(s, out.parent) if os.path.isabs(s) else s
+            figs.append(f"<figure style='margin:0'><img src='{e(rel)}' alt='{e(Path(s).name)}' style='max-width:100%;border-radius:6px;border:1px solid var(--line)'><figcaption style='font-size:12px;color:var(--mut);margin-top:4px'>{e(Path(s).name)}</figcaption></figure>")
+        shot_html = f"<section><h2>Screenshots</h2><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px'>{''.join(figs)}</div></section>"
     out.write_text(f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Verification: {e(project)} #{e(str(iid))}</title><style>
 :root{{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--line:#e7e5e4;--card:#fff}}
@@ -826,12 +850,12 @@ h2{{font-size:15px;margin:0 0 8px}}code{{font-size:12px}}ul{{margin:0;padding-le
 <h1><span class=badge>{e(v.upper())}</span>{e(project)} #{e(str(iid))}</h1>
 <div class=meta>{when} · sha <code>{e((rec.get('sha') or 'none')[:12])}</code> · round {int(rec.get('round') or 0)}/{VERIFY_MAX_ROUNDS}</div>
 <section><h2>Summary</h2><p>{e(rec.get('summary') or '(no summary)')}</p></section>
-{lst("Defects", rec.get("defects"))}{lst("Could not prove", rec.get("unproven"))}
+{shot_html}{lst("Defects", rec.get("defects"))}{lst("Could not prove", rec.get("unproven"))}
 </main></body></html>""")
     return str(out)
 
 
-def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=()):
+def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=()):
     """Record a verifier's verdict on project#iid at sha (reset: forget it). A fail or uncertain after one counts a round; a pass
     starts over; a verdict on the commit the last one checked replaces it in the same round. Without --evidence, an HTML page is written for it. Returns the stored record (None on reset)."""
     if verdict not in ("pass", "fail", "uncertain", "reset"):
@@ -850,6 +874,9 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
             rec = {"sha": sha or "", "verdict": verdict, "round": rnd, "ts": int(time.time()), "summary": summary.strip(),
                    "evidence": evidence.strip(), "defects": [d.strip() for d in defects if d and d.strip()],
                    "unproven": [u.strip() for u in unproven if u and u.strip()]}
+            shots = [s.strip() for s in screenshots if s and s.strip()]
+            if shots:
+                rec["screenshots"] = shots
             rec["evidence"] = rec["evidence"] or verify_html(project, iid, rec)
             vs[key] = rec
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -859,7 +886,7 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
 
 
 def verify_cli(args):
-    """greenlight.py verify <project> <iid> <pass|fail|uncertain|reset> [--sha S] [--summary T] [--evidence P] [--defect D]... [--unproven U]..."""
+    """greenlight.py verify <project> <iid> <pass|fail|uncertain|reset> [--sha S] [--summary T] [--evidence P] [--defect D]... [--unproven U]... [--screenshot P]..."""
     import argparse
     ap = argparse.ArgumentParser(prog="greenlight.py verify", description="Record a verifier's verdict on an MR's head commit.")
     ap.add_argument("project")
@@ -870,10 +897,12 @@ def verify_cli(args):
     ap.add_argument("--evidence", default="", help="a report of the run (path or URL); default: an HTML page written for it")
     ap.add_argument("--defect", action="append", default=[], help="a defect found (repeatable)")
     ap.add_argument("--unproven", action="append", default=[], help="something it could not prove (repeatable)")
+    ap.add_argument("--screenshot", action="append", default=[], help="a screenshot image path to embed in the HTML evidence page (repeatable)")
     a = ap.parse_args(args)
     if a.verdict != "reset" and not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
-    rec = verify_record(a.project, a.iid, a.verdict, sha=a.sha, summary=a.summary, evidence=a.evidence, defects=a.defect, unproven=a.unproven)
+    rec = verify_record(a.project, a.iid, a.verdict, sha=a.sha, summary=a.summary, evidence=a.evidence,
+                        defects=a.defect, unproven=a.unproven, screenshots=a.screenshot)
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))
 
 
@@ -2523,6 +2552,12 @@ def main():
     if cmd == "verify":  # greenlight.py verify <project> <iid> <pass|fail|uncertain|reset> --sha S [--summary T] ...
         verify_cli(sys.argv[2:])
         return
+    if cmd == "ios":  # greenlight.py ios <doctor|inspect|new|bootstrap|sim|build|test|run|ui|snap|crashes|device|cleanup> ...
+        import ios
+        sys.exit(ios.main(sys.argv[2:]))
+    if cmd == "macos":  # greenlight.py macos <doctor|inspect|build|test|run|stop|snap|audit-entitlements|verify-release|vm-test|cleanup> ...
+        import macos_app
+        sys.exit(macos_app.main(sys.argv[2:]))
     if cmd == "history":  # greenlight.py history <workspace>
         f = history_file(sys.argv[2])
         print(f.read_text() if f.exists() else "(no history)")
