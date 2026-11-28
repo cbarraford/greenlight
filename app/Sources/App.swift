@@ -1395,6 +1395,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // MARK: dashboard data (dash.py where greenlight runs, plus the local Mac)
 
     var rescanning = false
+    var serverFrameAt = Date.distantPast, localFrameAt = Date.distantPast  // each stream's last good frame (or its start)
     var dashSnapObj: [String: Any]?  // newest validated snapshot (merged across server + local Mac)
     var serverSnapObj: [String: Any]?, localSnapObj: [String: Any]?
     var repoHosts = [String: RepoHostInfo]()  // per-repo host preference & resolved target ("server" | "mac")
@@ -1516,6 +1517,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard !rescanning else { return }
         rescanning = true
         greenlight.log(.greenlight, "Greenlight", .action, "rescanning every workspace")
+        restartSilentStreams()
         ssh("\(py)/greenlight.py scan >/dev/null", onExit: { [weak self] code in
             self?.greenlight.acted("Greenlight", "rescan", code, "", tell: false)  // the board, not a workspace: nothing for Chief
             DispatchQueue.main.async {
@@ -1523,14 +1525,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self?.termWebs.forEach { $0.callJS("window.term && term.rescanned", [code]) }; self?.pushTrees()  // the Basement's footer: its ↻ stops, the new scan time follows
             }
         })
+        // the Mac's scan isn't waited on: the page waits for its scan time to move (or 15 s past the server's), its failure shows as its scan_error
         if !isLocalHost(host) && !uitest && !selftest {
             localScanned = true
             ssh("\(pyCmd(on: "local"))/greenlight.py scan >/dev/null", on: "local")
         }
     }
 
+    /// Refresh restarts a stream that sent no snapshot for 30 s (a hung ssh, a dash.py that only errs; a healthy one sends every ~8 s): its onExit starts it again.
+    private func restartSilentStreams() {
+        let quiet: (Date) -> Bool = { Date().timeIntervalSince($0) > 30 }
+        if quiet(serverFrameAt), let p = dashProc, p.isRunning { p.terminate() }
+        if quiet(localFrameAt), let p = localDashProc, p.isRunning { p.terminate() }
+    }
+
     var dashProc: Process?, localDashProc: Process?
     func streamDash() {
+        serverFrameAt = Date()
         dashProc = ssh("\(py)/dash.py stream 5", onLine: { [weak self] l in
             guard let self, l.hasPrefix("{"), let d = l.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -1543,7 +1554,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 }
                 return
             }
-            self.serverSnapObj = obj
+            self.serverSnapObj = obj; self.serverFrameAt = Date()
             self.publishDashSnap()
         }, onExit: { [weak self] _ in DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.streamDash() } })
     }
@@ -1559,12 +1570,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func streamLocalDash() {
         guard !isLocalHost(host), !uitest, !selftest else { return }
+        localFrameAt = Date()
         localDashProc = ssh("\(pyCmd(on: "local"))/dash.py stream 5", on: "local", onLine: { [weak self] l in
             guard let self, l.hasPrefix("{"), let d = l.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                   JSONSerialization.isValidJSONObject(obj) else { return }
             if obj["error"] != nil { return }  // keep existing snapshots; local scan will populate last.json
-            self.localSnapObj = obj
+            self.localSnapObj = obj; self.localFrameAt = Date()
             self.publishDashSnap()
         }, onExit: { [weak self] _ in
             self?.localDashProc = nil

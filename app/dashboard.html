@@ -1626,21 +1626,26 @@ addEventListener("keydown", e => {
 // usage-meters:end
 UM.hint = "↻ in the footer refreshes it with the scan.";
 const FOOT_SHORT = {needs:"need you", raised:"your move", quiet:"waiting"};
+const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
+const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
 function footer(){
   const f = document.getElementById("foot"), fid = umFocusId(f), kids = [];
   const um = umMeters(ui.snap?.usage); if (um) kids.push(um);  // each agent's plan usage, at the left (issue 193)
-  const age = ui.snap && ui.snap.ts ? Math.round((Date.now() / 1000 - ui.snap.ts)) : NaN;
-  const live = ui.snap && age < 45;
-  kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update ${ago(age / 3600)} ago` : "No update time"));
+  const hs = ui.snap ? halves(ui.snap) : [], two = hs.length > 1, old = oldest(hs, "ts");  // the stalest host: a frozen stream can't hide behind the other's Live
+  const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
+  const live = ui.snap && age < 45, from = two ?` from ${old.label}` : "";
+  kids.push(h("span", {class: "live" + (live ? "" : " off") + (!ui.snap ? CONN.failed ? " bad" : " connecting" : "")}, !ui.snap ? (CONN.failed ? "Update timed out" : "Connecting…") : live ? "Live" : isFinite(age) ? `Last update${from} ${ago(age / 3600)} ago` : "No update time"));
   if (!ui.snap && CONN.failed) kids.push(h("span", {}, "Last attempt at " + new Date(CONN.last).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"})));
   const todo = ui.snap ? ui.snap.pucks.filter(p => !p.built && p.state !== "done").length : 0, nb = ui.builds ? ui.builds.building.length : 0;
   if (todo || nb) kids.push(h("span", {title: ui.builds ? ui.builds.building.join("\n") : ""},
     nb ? icon("spark", 13) : null, (nb ? ` ${nb} building · ` : "") + `${todo} page${todo === 1 ? "" : "s"} to build` + (ui.builds && !ui.builds.parallel ? " (background builds off)" : "")));
   if (ui.snap) {  // the hexes' MR facts are only as fresh as greenlight's last scan (every 30 min); amber past 45m, red past 2h
-    const hrs = ui.snap.scanned ? (Date.now() / 1000 - ui.snap.scanned) / 3600 : NaN;
+    const hrsOf = x => x.scanned ? (Date.now() / 1000 - x.scanned) / 3600 : NaN, sc = oldest(hs.filter(x => x.scanned), "scanned") || ui.snap;  // the host scanned longest ago (one never scanned: its line in the title)
+    const hrs = hrsOf(sc), on = two && hrs > .75 ?` on ${sc.label}` : "";
+    const each = two ? "\n" + hs.map(x => `${x.label}: ${!x.scanned ? "not scanned yet" : hrsOf(x) < 1 / 60 ? "scanned just now" : `scanned ${ago(hrsOf(x))} ago`}`).join("\n") : "";
     kids.push(h("span", {class: "scan", style: hrs > 2 ? `color:${ink("--red")}` : hrs > .75 ? `color:${ink("--orange")}` : null,
-      title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings."},
-      ui.rescan ? "Refreshing…" : !isFinite(hrs) ? "Not scanned yet" : hrs < 1 / 60 ? "Scanned just now" : `Scanned ${ago(hrs)} ago`),
+      title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each},
+      ui.rescan ? "Refreshing…" : !isFinite(hrs) ? "Not scanned yet" : hrs < 1 / 60 ? "Scanned just now" : `Scanned ${ago(hrs)} ago${on}`),
       h("button", {class: "rescan" + (ui.rescan ? " on" : ""), title: "Refresh now (~40s)", "aria-label": "Refresh now", disabled: !!ui.rescan,
         onclick: () => { ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13)));
     const sErr = ui.snap.scan_error, rErr = ui.rescanErr;  // the newest scan died (greenlight.py's scan_error.json, or SSH exit 255): pick whichever is newer
@@ -3585,12 +3590,15 @@ function acted(name, error, ok, quiet){  // ok: [title, detail] for the toast; q
   render();
 }
 function rescanFor(){  // one at a time (the app drops a second); none for a minute after one failed, or a failing host gets one every 5s
-  if (!ui.rescan && ui.snap && Date.now() - (ui.rescanFail || 0) > 60e3) { ui.rescan = ui.snap.scanned || -1; post({cmd: "rescan"}) }
+  if (!ui.rescan && ui.snap && Date.now() - (ui.rescanFail || 0) > 60e3) {  // ui.rescan: each host's scan time when asked; it's over once every one moved
+    ui.rescan = Object.fromEntries(halves(ui.snap).map(x => [x.host || "", x.scanned || -1])); ui.rescanPark = {...ui.parking}; post({cmd: "rescan"});
+  }
 }
 function settle(snap){  // after mc.update: the hexes whose fresh state has landed come back
-  const fresh = snap.scan_started ?? -Infinity, now = hostNow();  // an older dash.py: only the finish time, which a scan begun before the reply also has
+  const now = hostNow();
   for (const [n, a] of Object.entries(ui.acting)) {
     const p = snap.pucks.find(x => x.name === n);
+    const fresh = (halves(snap).find(x => x.host === p?._runHost) || snap).scan_started ?? -Infinity;  // its own host's scan (another's says nothing about it); an older dash.py: only the finish time, which a scan begun before the reply also has
     if (a.done ? !p || p.sig !== a.sig || fresh >= a.done || now - a.done > ACT_SETTLE : Date.now() - a.at > ACT_LOST) delete ui.acting[n];
   }
   if (Object.values(ui.acting).some(a => a.done)) rescanFor();  // a scan already running when it answered may predate it: one more
@@ -3870,7 +3878,11 @@ window.mc = {
       if (code === 255) ui.rescanErr = {msg: "host unreachable", fix: "check SSH connection, then ↻",
         ts: Math.floor(hostNow()), prevScanned: ui.snap ? ui.snap.scanned : 0};
       console.log("dash: rescan failed, exit " + code);
-    } else ui.rescanErr = null;
+    } else {
+      ui.rescanErr = null;
+      // both scans exited OK: a host whose stream only errs never shows its new scan, so "Refreshing…" ends 15 s on anyway
+      const r = ui.rescan; if (r) setTimeout(() => { if (ui.rescan === r) { ui.rescan = 0; footer(); } }, 15000);
+    }
     footer();
   },
   update(snap){
@@ -3887,10 +3899,13 @@ window.mc = {
       if (p.suggestion && (!sg || sg.sig !== p.sig || !sg.prompt)) { ui.sug[p.name] = {name: p.name, sig: p.sig, ...p.suggestion}; relabelCard(p.name) }
     }
     for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
-    if (ui.rescan && snap.scanned !== ui.rescan && !(ui.rescan === -1 && !snap.scanned)) ui.rescan = 0;  // the new scan landed
+    if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
+      ui.rescan = 0;
+      for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost
+    }
     if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
     settle(snap);
-    const nextSig = JSON.stringify({...snap, ts: 0, usage: null});
+    const nextSig = JSON.stringify({...snap, ts: 0, usage: null, halves: null});  // halves: a ts per frame, read by the footer only
     const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
       || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark
       || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
