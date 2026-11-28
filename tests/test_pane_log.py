@@ -504,6 +504,36 @@ def test_record_releases_lock_and_restores_sigterm_on_open_or_rotate_error(tmp_p
     finally:
         os.close(r2)
 
+    # If fh.flush() raises OSError in finally, fh.close() must still run so the FD is not leaked
+    class _FailFlush:
+        def __init__(self):
+            self.closed = False
+            self.close_calls = 0
+
+        def write(self, _s):
+            return len(_s)
+
+        def flush(self):
+            raise OSError("ENOSPC")
+
+        def close(self):
+            self.close_calls += 1
+            self.closed = True
+
+    fake_fh = _FailFlush()
+    r3, w3 = os.pipe()
+    os.write(w3, b"hello\n")
+    os.close(w3)
+    try:
+        with (
+            mock.patch.object(pane_log, "_open_session_log", return_value=(fake_fh, 1, 0, False)),
+            pytest.raises(OSError, match="ENOSPC"),
+        ):
+            pane_log.record(session="mc-flushfail", log_dir=log_dir, in_fd=r3)
+        assert fake_fh.closed is True and fake_fh.close_calls == 1
+    finally:
+        os.close(r3)
+
 
 def test_attach_respects_code_dir_and_has_nonempty_file_handles_oserror(tmp_path):
     from unittest import mock

@@ -308,7 +308,7 @@ def test_create_args_and_git_fetch_calls(gl_home):
 
     def calls(c):
         def fake_git(_path, *a, **_kw):
-            return "fetched-sha" if a == ("rev-parse", "FETCH_HEAD") else ""
+            return "fetched-sha" if a[:1] == ("rev-parse",) else ""
 
         with mock.patch.object(adopt, "git", side_effect=fake_git) as g, mock.patch.object(greenlight, "orca", return_value={"worktree": {}}) as o:
             adopt.create(c)
@@ -317,11 +317,23 @@ def test_create_args_and_git_fetch_calls(gl_home):
     g, o = calls(mine)
     assert g == [("fetch", "origin", "--", "refs/heads/me/x")] and o[o.index("--base-branch") + 1] == "origin/me/x"
     g, o = calls(theirs)
-    assert g == [("fetch", "origin", "refs/merge-requests/6/head"), ("rev-parse", "FETCH_HEAD")]
+    tmp_ref = f"refs/greenlight/adopt/{adopt.os.getpid()}-6"
+    assert g == [
+        ("fetch", "--", "origin", f"+refs/merge-requests/6/head:{tmp_ref}"),
+        ("rev-parse", tmp_ref),
+        ("update-ref", "-d", tmp_ref),
+    ]
     assert o[o.index("--base-branch") + 1] == "fetched-sha"
-    # BUG-CORE-6: stale/None c["sha"] still uses FETCH_HEAD rather than stale metadata
+    # BUG-CORE-6: stale/None c["sha"] still uses the fetched isolated ref rather than stale metadata
     g_none, o_none = calls(theirs | {"sha": None})
     assert o_none[o_none.index("--base-branch") + 1] == "fetched-sha"
+    # Isolated temp ref is cleaned up even if orca() fails
+    with mock.patch.object(adopt, "git", return_value="fetched-sha") as g_err, \
+            mock.patch.object(adopt, "_prepare_branch", return_value=(None, None)), \
+            mock.patch.object(adopt.greenlight, "orca", side_effect=RuntimeError("boom")), \
+            pytest.raises(RuntimeError, match="boom"):
+        adopt.create(theirs)
+    assert [x.args[1:] for x in g_err.call_args_list][-1] == ("update-ref", "-d", tmp_ref)
     with mock.patch.dict(adopt.os.environ, {"GREENLIGHT_ADE": "t3"}), \
             mock.patch.object(adopt, "git", return_value="fetched-sha"), \
             pytest.raises(RuntimeError, match="live ADE backends are retired"):

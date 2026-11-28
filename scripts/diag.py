@@ -57,7 +57,8 @@ KEYS = {"kind", "comp", "v", "run", "tool", "sub", "err", "msg_class", "op", "na
         "source"}
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
-                   "approved", "merge", "freeform", "review", "done", "error", "custom", "ci", "conflicts", "draft"})
+                   "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",
+                   "custom", "ci", "conflicts", "draft"})
 CLASSES = (  # first match wins: classify()
     ("rate_limit", r"rate.?limit|\b429\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"),
     ("auth", r"\b401\b|\b403\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|invalid_grant|\boauth"),

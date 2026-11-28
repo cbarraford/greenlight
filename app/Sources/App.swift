@@ -1774,14 +1774,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let winHost = chief.chatHost
         if cmd == "page", let w = from.window { noteFocus(w) }  // a workspace opened while you're in that window
         if cmd == "page", let name = b["name"] as? String {
-            guard isWsName(name) else { from.callJS("window.mc && mc.page", [["name": name, "error": badNameErr]]); return }
+            let req = b["req"] as? Int
+            guard isWsName(name) else {
+                var err: [String: Any] = ["name": name, "error": badNameErr]
+                if let req { err["req"] = req }
+                from.callJS("window.mc && mc.page", [err])
+                return
+            }
             let fresh = b["fresh"] as? Bool == true ? " --fresh" : ""
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             let fbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
             ssh("\(pyCmd(on: h))/dash.py page '\(name)'\(fresh) --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSON(out, fallback: ["name": name, "error": "couldn't load this page from \(hostDisplayName(h)) (exit \(code))"])
-                from.evaluateJavaScript("mc.page(\(js))")
+                var payload: [String: Any]
+                if out.hasPrefix("{"), let d = out.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   JSONSerialization.isValidJSONObject(obj) {
+                    payload = obj
+                } else {
+                    payload = ["name": name, "error": "couldn't load this page from \(hostDisplayName(h)) (exit \(code))"]
+                }
+                if let req { payload["req"] = req }
+                from.callJS("window.mc && mc.page", [payload])
             })
         }
         // The agent card's All output: a page of the workspace's agent conversation (newest, or the one before a cursor), polled while it's open.

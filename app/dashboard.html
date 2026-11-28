@@ -3054,16 +3054,17 @@ function render(){
 function sigOf(p){ return p ? [p.was || p.state, p.step, p.owner, p.agent.state].join("|") : "" }  // a lift isn't a reason to re-fetch the page
 function openPage(name){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
-  ui.page = {name, resp: null, loading: false, inflight: 0, freshInflight: false, sig: sigOf(ui.snap.pucks.find(x => x.name === name))};
+  ui.page = {name, resp: null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name))};
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
 }
 function requestPage(fresh){
   if (!ui.page) return;
+  const req = requestPage.seq = (requestPage.seq || 0) + 1;
   ui.page.loading = true;
-  ui.page.inflight = (ui.page.inflight || 0) + 1;
-  if (fresh) { ui.page.resp = null; ui.page.freshInflight = true }
-  post({cmd: "page", name: ui.page.name, fresh});
+  ui.page.req = req;
+  if (fresh) ui.page.resp = null;
+  post({cmd: "page", name: ui.page.name, fresh, req});
   render();
 }
 function closePage(){ ui.page = null; render() }
@@ -3937,10 +3938,12 @@ window.mc = {
   saved(r){ const sh = ui.out && ui.out.share; if (sh && r) { sh.saved = {ok: !!r.ok, error: r.error}; outShareRender() } },  // Save as file…'s outcome
   page(resp){
     if (!ui.page || resp.name !== ui.page.name) return;
-    const left = ui.page.inflight > 0 ? --ui.page.inflight : 0;
-    if (ui.page.freshInflight && left > 0) return;  // ignore stale earlier response(s) while a forced fresh refresh is still in flight
-    if (ui.page.resp && typeof ui.page.resp.designed === "number" && typeof resp.designed === "number" && resp.designed < ui.page.resp.designed) return;
-    ui.page.freshInflight = false;
+    if (resp.req != null && resp.req !== ui.page.req) return;  // ignore stale responses from superseded or pre-close requests
+    if (resp.req == null && ui.page.resp && typeof ui.page.resp.designed === "number" && typeof resp.designed === "number" && resp.designed < ui.page.resp.designed) {
+      ui.page.loading = false;
+      render();
+      return;
+    }
     ui.page.loading = false;
     if (resp.error && !resp.facts) { ui.page.resp = {facts: {history: []}, error: resp.error}; render(); return }
     ui.page.resp = resp;

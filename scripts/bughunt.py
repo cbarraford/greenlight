@@ -2328,7 +2328,7 @@ def run_nightly(args) -> int:
         base_ref = args.base
         if base_ref.startswith("origin/"):
             branch = base_ref.split("/", 1)[1]
-            if not branch or branch.startswith("-"):
+            if not branch or branch.startswith("-") or ".." in branch or any(c.isspace() or ord(c) < 0x20 for c in branch):
                 base_ref = "HEAD"
             else:
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -2337,7 +2337,10 @@ def run_nightly(args) -> int:
                         capture_output=True, timeout=30,
                     )
                 try:
-                    chk = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "--", base_ref], capture_output=True, timeout=10)
+                    chk = subprocess.run(
+                        ["git", "-C", str(ROOT), "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}"],
+                        capture_output=True, timeout=10,
+                    )
                     if chk.returncode != 0:
                         base_ref = "HEAD"
                 except (OSError, subprocess.SubprocessError):

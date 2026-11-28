@@ -131,7 +131,9 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
             "claude": ["--tools", "", "--no-session-persistence"],
             "codex": ["-c", "sandbox_mode=read-only"],
             "opencode": [],
-            "gemini": ["--approval-mode", "default"],
+            # Headless Gemini refuses to start in an untrusted folder (FatalUntrustedWorkspaceError);
+            # ask() runs it in a fresh 0700 empty tempdir under STATE so --skip-trust loads no repo .gemini/.env.
+            "gemini": ["--approval-mode", "default", "--skip-trust"],
             "agy": [],
             "pi": None,
         }[name]
@@ -696,7 +698,14 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     ordered, skipped = order_by_availability(chain)
     if ordered[0][0] != chain[0][0]:
         _emit_fallback(chain[0][0], ordered[0][0], ordered[0][1], skipped.get(chain[0][0], "usage_cap"))
-    with tempfile.TemporaryDirectory(prefix="greenlight-llm-") as empty:
+    tmp_dir = greenlight.STATE / "tmp"
+    tmp_root: Path | None = tmp_dir
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(tmp_dir, 0o700)
+    except OSError:
+        tmp_root = None
+    with tempfile.TemporaryDirectory(prefix="greenlight-llm-", dir=tmp_root) as empty:
         for idx, (h, m, eff) in enumerate(ordered):
             has_next = idx + 1 < len(ordered)
             try:

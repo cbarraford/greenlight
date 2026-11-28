@@ -2887,25 +2887,56 @@ test("outJumpMenu keeps away listener active after inside click and cleans up on
   assert.equal(await page.evaluate(() => ui.out), null);
 });
 
-test("requestPage(true) ignores stale earlier cached response and mc.page error fallback renders cleanly (BUG-UI-3, TEST-ADD-11)", async page => {
+test("requestPage(true) tracks monotonic req IDs across both arrival orders, hung older requests, reopen, and error fallback (BUG-UI-3, TEST-ADD-11)", async page => {
   await page.evaluate(s => window.mc.update(s), SNAP);
   await page.evaluate(() => openPage("plan-a"));
+  const req1 = (await posts(page, "page")).at(-1).req;
+  assert.equal(typeof req1, "number");
   // Initial requestPage(false) is in flight; trigger forced fresh refresh
   await page.evaluate(() => requestPage(true));
-  assert.equal(await page.evaluate(() => ui.page.freshInflight), true);
-  // Stale cached response arrives first — must be ignored
-  await page.evaluate(() => window.mc.page({name: "plan-a", designed: 1000, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "Stale", props: {value: "OLD"}}]}}));
+  const req2 = (await posts(page, "page")).at(-1).req;
+  assert.ok(req2 > req1, "req IDs must be strictly increasing");
+  // Order A: stale cached response arrives first — must be ignored
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 1000, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "Stale", props: {value: "OLD"}}]}}), req1);
   assert.equal(await page.evaluate(() => ui.page.loading), true, "loading stays true while fresh request is still in flight");
   assert.equal(await page.evaluate(() => ui.page.resp), null, "stale response did not clobber ui.page.resp");
   // Fresh response arrives second — populates page
-  await page.evaluate(() => window.mc.page({name: "plan-a", designed: 2000, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "Fresh", props: {value: "NEW"}}]}}));
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 2000, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "Fresh", props: {value: "NEW"}}]}}), req2);
   assert.equal(await page.evaluate(() => ui.page.loading), false);
   assert.match(await page.textContent(".ins"), /Fresh.*NEW/);
-  // Late older-designed response cannot overwrite newer layout
-  await page.evaluate(() => window.mc.page({name: "plan-a", designed: 1500, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "Older", props: {value: "STALE"}}]}}));
-  assert.match(await page.textContent(".ins"), /Fresh.*NEW/);
+
+  // Order B: forced refresh arrives BEFORE older request (and if older never arrives, page is already done)
+  await page.evaluate(() => requestPage(false));
+  const req3 = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(() => requestPage(true));
+  const req4 = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 3000, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "FastFresh", props: {value: "WIN"}}]}}), req4);
+  assert.equal(await page.evaluate(() => ui.page.loading), false, "fresh reply clears loading even if older request never replies");
+  assert.match(await page.textContent(".ins"), /FastFresh.*WIN/);
+  // Older req3 finally arrives late — must be ignored
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 3500, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "LateOld", props: {value: "STALE"}}]}}), req3);
+  assert.match(await page.textContent(".ins"), /FastFresh.*WIN/);
+
+  // Close & reopen same workspace: pre-close response cannot clobber reopened page
+  await page.evaluate(() => { closePage(); openPage("plan-a") });
+  const req5 = (await posts(page, "page")).at(-1).req;
+  assert.ok(req5 > req4);
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 9999, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "PreClose", props: {value: "OLD"}}]}}), req4);
+  assert.equal(await page.evaluate(() => ui.page.loading), true);
+  assert.equal(await page.evaluate(() => ui.page.resp), null);
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, designed: 4000, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "Reopened", props: {value: "OK"}}]}}), req5);
+  assert.equal(await page.evaluate(() => ui.page.loading), false);
+  assert.match(await page.textContent(".ins"), /Reopened.*OK/);
+
+  // Legacy response without req: older designed does not overwrite newer layout AND still clears loading
+  await page.evaluate(() => { ui.page.loading = true; window.mc.page({name: "plan-a", designed: 1500, facts: {history: []}, layout: {tiles: [{widget: "stat", title: "Older", props: {value: "STALE"}}]}} ) });
+  assert.equal(await page.evaluate(() => ui.page.loading), false);
+  assert.match(await page.textContent(".ins"), /Reopened.*OK/);
+
   // Error fallback when resp has error and no facts
-  await page.evaluate(() => { requestPage(true); window.mc.page({name: "plan-a", error: "designer timed out"}) });
+  await page.evaluate(() => requestPage(true));
+  const req6 = (await posts(page, "page")).at(-1).req;
+  await page.evaluate(r => window.mc.page({name: "plan-a", req: r, error: "designer timed out"}), req6);
   assert.match(await page.textContent(".ins"), /designer timed out/);
   assert.deepEqual(await page.evaluate(() => ui.page.resp.facts.history), []);
 });

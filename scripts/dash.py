@@ -289,7 +289,7 @@ def _live_goal_guard(path, r):
     """Re-read the live goal for `path` before an automatic merge; return an error string if held/parked or changed."""
     live_goals = ade_common.goals()
     live_goal = (live_goals.get(path) or "").strip() if isinstance(live_goals, dict) else ""
-    scanned_comment = (r.get("comment") if "comment" in r else r.get("goal") or "").strip()
+    scanned_comment = ((r.get("comment") if "comment" in r else r.get("goal")) or "").strip()
     if live_goal:
         if greenlight.HOLD_RE.search(live_goal) or greenlight.PARKED_RE.search(live_goal) or greenlight.AUTOMATION_RE.search(live_goal):
             return "workspace goal is held or parked"

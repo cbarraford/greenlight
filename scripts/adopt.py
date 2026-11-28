@@ -428,6 +428,7 @@ def ensure_branch(path, want, upstream=None):
 
 def create(c):
     path = c["repo"]["path"]
+    tmp_ref = None
     if c["role"] == "author":
         sb = c.get("source_branch")
         if not _valid_branch(sb):
@@ -437,16 +438,21 @@ def create(c):
     else:
         want, upstream = f"mr-{c['iid']}", None
         head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
-        git(path, "fetch", "origin", head)
-        base = git(path, "rev-parse", "FETCH_HEAD")
-    create_name, restore_sha = _prepare_branch(path, want, base)
+        tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
+        git(path, "fetch", "--", "origin", f"+{head}:{tmp_ref}")
+        base = git(path, "rev-parse", tmp_ref)
     try:
-        res = greenlight.orca(*create_args(c, base, name=create_name))
-    except Exception:
-        if restore_sha:
-            subprocess.run(["git", "-C", path, "branch", "--", want, restore_sha],
-                           capture_output=True, text=True, timeout=60)
-        raise
+        create_name, restore_sha = _prepare_branch(path, want, base)
+        try:
+            res = greenlight.orca(*create_args(c, base, name=create_name))
+        except Exception:
+            if restore_sha:
+                subprocess.run(["git", "-C", path, "branch", "--", want, restore_sha],
+                               capture_output=True, text=True, timeout=60)
+            raise
+    finally:
+        if tmp_ref:
+            git(path, "update-ref", "-d", tmp_ref, check=False)
     wt = (res.get("worktree") or res)
     branch = ensure_branch(wt["path"], want, upstream) if wt.get("path") else None
     return {"path": wt.get("path"), "branch": branch}

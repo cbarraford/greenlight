@@ -526,6 +526,13 @@ def test_diag_cli_subcommands_step_privacy_and_malformed_configs(diag_env, monke
     assert evs[-2]["step"] == "custom" and len(evs[-2]["step_h"]) == 10 and "dropped" not in evs[-2]
     assert "step" not in evs[-1] and "step_h" not in evs[-1] and evs[-1]["dropped"] == 2
 
+    # Every orchestrate.KNOWN_STEPS token must be allowed verbatim by diag.STEPS (zero dropped)
+    import orchestrate
+    assert orchestrate.KNOWN_STEPS <= diag.STEPS, orchestrate.KNOWN_STEPS - diag.STEPS
+    for tok in ("plan", "parked", "automation", "goal"):
+        cleaned = diag.clean({"step": tok})
+        assert cleaned == {"step": tok}, cleaned
+
     # tail -n 0 prints nothing (BUG-INFRA-14)
     diag.main(["tail", "-n", "0"])
     assert capsys.readouterr().out == ""

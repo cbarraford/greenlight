@@ -396,6 +396,7 @@ def record(
         if fh is not None and not fh.closed:
             with contextlib.suppress(OSError, ValueError):
                 fh.flush()
+            with contextlib.suppress(OSError, ValueError):
                 fh.close()
         with contextlib.suppress(OSError):
             os.close(lock_fd)

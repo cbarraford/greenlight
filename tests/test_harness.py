@@ -705,16 +705,16 @@ def test_binary_precedence_and_installed_directory_rejection(gl_home, tmp_path, 
     assert "--all" in chat.focus(rows, "status")
 
 
-def test_sec3_toolless_gemini_no_skip_trust_and_isolated_cwd(harness_env, tmp_path):
+def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path):
     from unittest import mock
 
-    # SEC-3: gemini tools=False omits --skip-trust (still kept for tools=True)
+    # Headless gemini needs --skip-trust to start in a fresh empty tempdir, while tools=False still uses approval-mode default
     cmd_tl, _ = harness.argv("gemini", "untrusted prompt", tools=False)
-    assert "--skip-trust" not in cmd_tl and "--approval-mode" in cmd_tl and "default" in cmd_tl, cmd_tl
+    assert "--skip-trust" in cmd_tl and "--approval-mode" in cmd_tl and "default" in cmd_tl, cmd_tl
     cmd_tools, _ = harness.argv("gemini", "trusted prompt", tools=True)
     assert "--skip-trust" in cmd_tools
 
-    # SEC-3: toolless harnesses without a native tool-disable flag always run in an empty tempdir even if cwd is passed
+    # SEC-3: toolless harnesses without a native tool-disable flag always run in an empty 0700 tempdir under STATE/tmp
     seen_cwds = []
 
     def fake_run(cmd, *, cwd=None, **_kw):
@@ -730,8 +730,11 @@ def test_sec3_toolless_gemini_no_skip_trust_and_isolated_cwd(harness_env, tmp_pa
         assert harness.ask("hi", model="opencode", cwd=str(repo_dir), fallbacks=[]) == "ok"
         assert harness.ask("hi", model="claude", cwd=str(repo_dir), fallbacks=[]) == "ok"
     by_bin = dict(seen_cwds)
+    state_tmp = str(harness.greenlight.STATE / "tmp")
     for h in ("gemini", "agy", "opencode"):
         assert by_bin[h] != str(repo_dir) and "greenlight-llm-" in str(by_bin[h]), by_bin
+        assert str(by_bin[h]).startswith(state_tmp), by_bin
+    assert (harness.greenlight.STATE / "tmp").stat().st_mode & 0o777 == 0o700
     assert by_bin["claude"] == str(repo_dir)
 
 

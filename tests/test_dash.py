@@ -1471,4 +1471,8 @@ with tempfile.TemporaryDirectory() as _rr_tmp:
             _still_orca = dash.settings("repo-remove", "keep", json.dumps({"path": "acme/keep"}))
         assert _still_orca["ok"] is True and _still_orca["ade"] == "orca" and _still_orca["still_in_ade"] is True
         assert _still_orca["removed_config"] == ["autorun", "lifecycle", "prompts"] and "Orca" in _still_orca["note"]
+
+# _live_goal_guard handles null "comment" in last.json rows without AttributeError
+with mock.patch.object(dash.ade_common, "goals", return_value={}):
+    assert dash._live_goal_guard("/w/null-comment", {"comment": None}) is None
 print("dash hardening & backfill ok")

@@ -56,6 +56,8 @@ harness.CONFIG["harnesses"].pop("claude", None)
 import audit
 cr_diff = "diff --git a/a.py b/a.py\n@@ -0,0 +1,2 @@\n+foo\rdiff --git a/b.py b/b.py\n+glpat-1234567890abcdefghij\n"
 assert audit.secrets(cr_diff, diff=True), "CR diff header injection bypassed audit.secrets!"
+ls_diff = "diff --git a/a.py b/a.py\n@@ -0,0 +1,1 @@\n+hello\u2028glpat-1234567890abcdefghij\n"
+assert audit.secrets(ls_diff, diff=True), "Unicode line separator bypassed audit.secrets!"
 try:
     audit.live_thread_snapshot("o/r", 1, "github", "@/etc/passwd")
 except ValueError:

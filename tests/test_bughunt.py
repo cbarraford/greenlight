@@ -1100,6 +1100,27 @@ def test_sec7_and_infra_hardening_regressions(tmp_path):
     ):
         assert bughunt.main() == 0
 
+    # Real local git repo: rev-parse --verify refs/remotes/origin/main^{commit} succeeds so base_ref stays origin/main (not HEAD)
+    g = tmp_path / "real_git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(g / "origin.git")], check=True)
+    subprocess.run(["git", "clone", "-q", str(g / "origin.git"), str(g / "repo")], check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"], cwd=g / "repo", check=True)
+    subprocess.run(["git", "push", "-q", "origin", "HEAD:refs/heads/main"], cwd=g / "repo", check=True)
+    seen_pull_bases: list[str] = []
+    with (
+        mock.patch.object(bughunt, "ROOT", g / "repo"),
+        mock.patch.object(bughunt, "_pull_repo_if_clean", side_effect=lambda _r, b: seen_pull_bases.append(b) or "ok"),
+        mock.patch.object(bughunt, "run_baseline", return_value=[]),
+        mock.patch.object(bughunt, "run_backend_fuzz", return_value=[]),
+        mock.patch.object(bughunt, "run_fuzz_matrix", return_value=([], {})),
+        mock.patch.object(bughunt, "run_llm_explorer", return_value=[]),
+        mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()),
+        mock.patch.object(bughunt, "get_recent_commits", return_value=([], set())),
+        mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--dry-run", "--skip-llm", "--pull", "--base", "origin/main", "--fixtures", "default"]),
+    ):
+        assert bughunt.main() == 0
+    assert seen_pull_bases == ["origin/main"], seen_pull_bases
+
     # BUG-INFRA-10: _check_tmux_leak suppresses missing/timed-out tmux
     with mock.patch.object(bughunt.subprocess, "run", side_effect=FileNotFoundError("tmux")):
         assert bughunt._check_tmux_leak("gl-test", "default") == []
