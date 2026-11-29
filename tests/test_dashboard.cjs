@@ -562,6 +562,49 @@ test("card actions: the hex leaves on the click, comes back when its state moves
   assert.deepEqual(await page.evaluate(() => Object.keys(ui.acting)), []);
 });
 
+test("two hosts: the footer names a frozen or long-unscanned host, Refresh ends once every host's scan lands (dropping a lost park), a card action settles on its own host's scan", async page => {
+  const now = () => Math.floor(Date.now() / 1000), snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0]._runHost = "devbox"; snap.pucks[1]._runHost = "local";
+  const two = (srv, mac) => ({...snap, ts: now(), scanned: Math.max(srv.scanned, mac.scanned),
+    halves: [{host: "devbox", label: "devbox", ts: now(), ...srv}, {host: "local", label: "Mac", ts: now(), ...mac}]});
+  const up = s => page.evaluate(s => window.mc.update(s), s), live = () => page.textContent("#foot .live"), scan = () => page.textContent("#foot .scan");
+  await up(two({scanned: now() - 60}, {scanned: now() - 60}));
+  assert.equal(await live(), "Live");
+  await up(two({scanned: now() - 60}, {scanned: now() - 60, ts: now() - 120}));
+  assert.equal(await live(), "Last update from Mac 2m ago", "the server's fresh frames hid the Mac's frozen stream");
+  await up(two({scanned: now() - 3 * 3600}, {scanned: now() - 60}));
+  assert.equal(await scan(), "Scanned 3h ago on devbox", "the Mac's fresh scan hid the server's old one");
+  assert.match(await page.getAttribute("#foot .scan", "title"), /\ndevbox: scanned 3h ago\nMac: scanned 1m ago$/);
+  // Refresh: over only when both hosts' scans landed; a park no snapshot showed by then is dropped
+  await up(two({scanned: 1000}, {scanned: 1000}));
+  await page.evaluate(() => { ui.parking["plan-b"] = true; render() });
+  await page.click('#foot button[aria-label="Refresh now"]');
+  assert.equal((await posts(page, "rescan")).length, 1);
+  await up(two({scanned: 1000}, {scanned: 2000}));
+  assert.equal(await scan(), "Refreshing…", "the Mac's scan ended the server's refresh");
+  assert.equal(await page.evaluate(() => ui.parking["plan-b"]), true);
+  await up(two({scanned: 3000}, {scanned: 2000}));
+  assert.notEqual(await scan(), "Refreshing…");
+  assert.deepEqual(await page.evaluate(() => ui.parking), {}, "a park no snapshot showed outlived the refresh");
+  // a Refresh clicked before the Mac's first frame: the Mac's half isn't in its map, so the server's scan alone doesn't end it;
+  // a host whose new scan never shows (its stream only errs): both scans exited OK, so it ends 15 s on
+  await up({...snap, ts: now(), scanned: 3000});
+  await page.click('#foot button[aria-label="Refresh now"]');
+  await up(two({scanned: 6000}, {scanned: 2000}));
+  assert.equal(await scan(), "Refreshing…", "a host not seen at the click counted as landed");
+  await page.evaluate(() => { const st = window.setTimeout; window.setTimeout = (f, ms) => st(f, ms === 15000 ? 0 : ms); window.mc.rescanned(0); window.setTimeout = st });
+  await page.evaluate(() => new Promise(r => setTimeout(r, 50)));
+  assert.notEqual(await scan(), "Refreshing…", "Refresh hung on a host whose scan never showed");
+  // a card action on the server's workspace: the Mac's later scan says nothing about it, the server's does
+  const hex = () => page.evaluate(() => !!hexOn("plan-a"));
+  await page.evaluate(() => { act(puckOf("plan-a"), "x", null); acted("plan-a", null, null) });
+  assert.equal(await hex(), false);
+  await up(two({scanned: 3000, scan_started: 2500}, {scanned: 4000, scan_started: now() + 5}));
+  assert.equal(await hex(), false, "the Mac's scan brought back the server's hex");
+  await up(two({scanned: 5000, scan_started: now() + 5}, {scanned: 4000}));
+  assert.equal(await hex(), true, "its own host's later scan left it hidden");
+});
+
 test("card actions: errors keep their end, join, and time out at 5s; a late reply still says so; a failing scan isn't re-asked every 5s; an empty move hides nothing", async page => {
   const snap = JSON.parse(JSON.stringify(SNAP));
   Object.assign(snap.pucks[0], {agent: {...snap.pucks[0].agent, state: "idle"}, sig: "e1", mr: {iid: 12, ref: "!12", state: "merged", title: "x"},
