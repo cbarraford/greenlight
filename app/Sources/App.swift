@@ -1033,6 +1033,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     var item: NSStatusItem?
     let greenlight = Core()
+    let glance = Glance()
+    var glancePop: NSPopover?
     var timer: Timer?
     var uitestServer: UITestServer?
 
@@ -1541,6 +1543,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.updateUsageCaps(obj["usage"] as? [[String: Any]])
         let snapMetrics = hostMetricsOf(serverSnapObj, !isLocalHost(host) ? localSnapObj : nil, primaryHost: host, secondaryHost: "local")
         syncHostMetrics(snapMetrics, pushToTerm: true)
+        glance.update(pucks: obj["pucks"] as? [[String: Any]] ?? [], usage: obj["usage"] as? [[String: Any]], asked: askedWorkspaces)
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             w.callJS("window.mc && mc.update", [obj])
         }
@@ -3863,7 +3866,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         else if termLoaded, Date().timeIntervalSince(treesAt) > (termWins.values.contains(where: \.isVisible) ? 30 : devDir == nil ? 60 : .infinity) { pushTrees() }  // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts)
         syncOrbs()
         let bell = "\(greenlight.waiting.count), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
-        if pushedBell != bell { pushedBell = bell; broadcast("window.mc && mc.bell(\(bell))") }
+        if pushedBell != bell { pushedBell = bell; broadcast("window.mc && mc.bell(\(bell))"); glance.update(asked: askedWorkspaces) }
         let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
         if pushedOrb != orb { pushedOrb = orb; fluid.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [orb]) }
         syncDashPaths()
@@ -3922,31 +3925,76 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + vars.map { k, v in v.map { "s.setProperty('--mc-\(k)', '\($0)');" } ?? "s.removeProperty('--mc-\(k)');" }.joined(separator: " ")
     }
 
+    /// The menu bar icon: the glance, the window or the compact menu, as Settings › General › Menu bar click says (menuClickTarget).
     @objc func click() {
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            let menu = NSMenu()
-            let voice = NSMenu()
-            for (i, (id, title)) in engines.enumerated() {
-                let e = voice.addItem(withTitle: title, action: #selector(pickEngine(_:)), keyEquivalent: "")
-                e.target = self
-                e.tag = i
-                e.state = greenlight.engine == id ? .on : .off
-            }
-            voice.addItem(.separator())
-            voice.addItem(withTitle: "Shortcut: \(greenlight.shortcut)  —  Change…", action: #selector(setShortcut), keyEquivalent: "").target = self
-            voice.addItem(withTitle: "Choose Whisper model…", action: #selector(pickModel), keyEquivalent: "").target = self
-            voice.addItem(withTitle: "Set OpenAI key…", action: #selector(setKey), keyEquivalent: "").target = self
-            menu.addItem(withTitle: "Voice", action: nil, keyEquivalent: "").submenu = voice
-            menu.addItem(.separator())
-            menu.addItem(withTitle: "Quit Greenlight", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-            item?.menu = menu
-            item?.button?.performClick(nil)
-            item?.menu = nil
-        } else {
-            toggle()
+        let e = NSApp.currentEvent, right = e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true
+        switch menuClickTarget(right: right, pref: greenlight.menuClick) {
+        case .glance: toggleGlance()
+        case .window: closeGlance(); toggle()
+        case .menu: closeGlance(); compactMenu()
         }
     }
 
+    /// The right-click menu: Voice's engine and shortcut, and Quit.
+    func compactMenu() {
+        let menu = NSMenu()
+        let voice = NSMenu()
+        for (i, (id, title)) in engines.enumerated() {
+            let e = voice.addItem(withTitle: title, action: #selector(pickEngine(_:)), keyEquivalent: "")
+            e.target = self
+            e.tag = i
+            e.state = greenlight.engine == id ? .on : .off
+        }
+        voice.addItem(.separator())
+        voice.addItem(withTitle: "Shortcut: \(greenlight.shortcut)  —  Change…", action: #selector(setShortcut), keyEquivalent: "").target = self
+        voice.addItem(withTitle: "Choose Whisper model…", action: #selector(pickModel), keyEquivalent: "").target = self
+        voice.addItem(withTitle: "Set OpenAI key…", action: #selector(setKey), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Voice", action: nil, keyEquivalent: "").submenu = voice
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Greenlight", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item?.menu = menu
+        item?.button?.performClick(nil)
+        item?.menu = nil
+    }
+
+    /// The glance (MenuBarPopover.swift): a transient popover under the icon; a click outside, Esc or the icon again closes it.
+    func toggleGlance() {
+        if let p = glancePop, p.isShown { p.performClose(nil); return }
+        guard let b = item?.button else { return }
+        glance.update(asked: askedWorkspaces)
+        let p = NSPopover()
+        p.behavior = .transient  // closes on a click outside and on Esc
+        p.animates = greenlight.rideTime > 0  // Animations off: it appears and goes at once
+        p.appearance = appAppearance
+        let host = NSHostingController(rootView: GlanceView(c: greenlight, g: glance) { [weak self] a in self?.glanceDid(a) })
+        host.sizingOptions = [.preferredContentSize]
+        p.contentViewController = host
+        glancePop = p
+        NSApp.activate(ignoringOtherApps: true)  // the popover takes the keys (Esc, ⌘Q) only while Greenlight is active
+        p.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        p.contentViewController?.view.window?.makeKey()
+    }
+    func closeGlance() { if let p = glancePop, p.isShown { p.performClose(nil) } }
+
+    /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
+    var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { $0.ws ?? [] }) }
+
+    /// One tap in the glance: it closes, then this happens.
+    func glanceDid(_ a: GlanceAction) {
+        if case .quiet = a { greenlight.quiet.toggle(); return }  // a toggle: the glance stays open to show it
+        closeGlance()
+        switch a {
+        case .filter(let k): show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
+        case .task: show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
+        case .center: show()
+        case .basement: basement()
+        case .voice: appLive()
+        case .inbox: greenlight.inboxOpen = true; show()
+        case .open(let name): greenlight.openPage(name)
+        case .quit: NSApp.terminate(nil)
+        case .quiet: break
+        }
+    }
 
     @objc func pickEngine(_ m: NSMenuItem) { greenlight.engine = engines[m.tag].0 }
 

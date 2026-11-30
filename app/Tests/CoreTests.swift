@@ -1815,3 +1815,54 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     }
     mainC.clear()
 }
+
+/// The menu bar glance (MenuBarPopover.swift): its counts, plan meters and what a click on the icon opens.
+func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
+    let pucks: [[String: Any]] = [
+        ["name": "a", "state": "needs", "step": "freeform"], ["name": "b", "state": "raised", "step": "merge"],
+        ["name": "c", "state": "working", "step": "ci_green"], ["name": "d", "state": "crashed", "step": "merge"],
+        ["name": "e", "state": "quiet", "step": "approved"], ["name": "f", "state": "needs", "hidden": true],
+        ["name": "g", "state": "done", "step": "merge"], ["name": "h", "state": "working", "step": "merge"],
+    ]
+    let n = glanceCounts(pucks)
+    check("glance: needs you counts needs and your move, not parked; working; to merge skips done and crashed; blocked is crashed: \(n)",
+          n == GlanceCounts(needs: 2, working: 2, merge: 2, blocked: 1))
+    let lifted = glanceCounts(pucks, asked: ["c", "e"])
+    check("glance: a workspace a waiting ping names needs you, as the dashboard lifts it: \(lifted)",
+          lifted == GlanceCounts(needs: 4, working: 1, merge: 2, blocked: 1))
+    check("glance: no snapshot yet counts nothing", glanceCounts([]) == GlanceCounts())
+
+    let now: TimeInterval = 1_000_000
+    let usage: [[String: Any]] = [
+        ["id": "claude", "name": "Claude", "state": "ok", "windows": [["label": "5h", "pct": 42.4, "resets": now + 600], ["label": "Week", "pct": 81, "resets": now + 9000],
+                                                                        ["label": "Opus", "pct": 99, "resets": now + 9000]]],
+        ["id": "codex", "name": "Codex", "state": "failed", "windows": [["label": "5h", "pct": 120], ["label": "Week", "pct": 10, "resets": now - 5]]],
+        ["id": "agy", "name": "", "state": "ok", "windows": [["label": "Gemini 5h", "pct": 7], ["label": "Day", "pct": 50]]],
+        ["id": "pi", "name": "Pi", "state": "na", "windows": [["label": "5h", "pct": 1]]],
+        ["id": "opencode", "name": "OpenCode", "state": "ok", "windows": [["label": "Day", "pct": 3]]],
+        ["id": "gemini", "state": "ok", "windows": []],
+    ]
+    let m = glanceMeters(usage, now: now)
+    check("glance meters: one per agent with a 5h or weekly window, in order; n/a, day-only and windowless ones are left out: \(m.map(\.id))",
+          m.map(\.id) == ["claude", "codex", "agy"])
+    check("glance meters: the exact 5h and Week windows, not a model pool", m.first?.short == GlanceBar(pct: 42.4) && m.first?.week == GlanceBar(pct: 81))
+    check("glance meters: clamped to 100, a reset-since window reads —, a failed refresh is flagged",
+          m.count > 1 && m[1].short == GlanceBar(pct: 100) && m[1].week == GlanceBar(pct: nil) && m[1].failed && !m[0].failed)
+    check("glance meters: a labelled 5h (Gemini 5h) counts, no weekly is nil, an empty name falls back to the id",
+          m.count > 2 && m[2].short == GlanceBar(pct: 7) && m[2].week == nil && m[2].name == "agy")
+    check("glance meters: no usage yet is none", glanceMeters(nil).isEmpty)
+    check("glance: says a bar for VoiceOver", glanceSays(GlanceBar(pct: 42.4)) == "42% used" && glanceSays(GlanceBar(pct: nil)) == "reset since" && glanceSays(nil) == "not reported")
+    check("glance: agents' marks", glanceMark("codex") == "openai" && glanceMark("claude") == "claude" && glanceMark("gemini") == "agy" && glanceMark("pi") == "terminal")
+
+    check("menu bar click: Glance (default) opens the glance on a left click and the menu on a right click",
+          menuClickTarget(right: false, pref: "glance") == .glance && menuClickTarget(right: true, pref: "glance") == .menu
+          && menuClickTarget(right: false, pref: "anything else") == .glance)
+    check("menu bar click: Window toggles the window on a left click and opens the glance on a right click",
+          menuClickTarget(right: false, pref: "window") == .window && menuClickTarget(right: true, pref: "window") == .glance)
+
+    let g = Glance()
+    g.update(pucks: pucks, usage: usage, asked: [])
+    let before = g.counts
+    g.update(asked: ["c"])
+    check("Glance: a question change recounts from the last pucks, keeping the meters", g.counts.needs == before.needs + 1 && !g.meters.isEmpty)
+}

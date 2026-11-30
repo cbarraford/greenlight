@@ -21,7 +21,9 @@ asks you what only you can answer.
   - **the Basement** (⌘B): the terminal with a sidebar of hosts and workspaces;
   - **Greenlight Center** (⌘⇧G): the dashboard of every workspace and its lifecycle stage, plus a chat (text or voice)
     with **Chief**, Greenlight's own agent, which can answer questions about the board and act on it.
-- **Replyable notifications**: when Greenlight needs you, answer from the banner.
+- **A glance in the menu bar**: click the icon for what needs you, the top question (answer it in one tap), plan usage
+  and quick actions (New task, Voice, Quiet). Settings › General › Menu bar click swaps it to right-click; ⌃⌥M still toggles the window.
+- **Replyable notifications**: when Greenlight needs you, answer from the banner (Quiet in the glance turns them off).
 - **Independent workspaces**: Worktrunk manages worktrees, Greenlight runs agents in its own tmux server, and Orca, cmux, herdr and T3 Code remain import sources.
 
 ## How it works

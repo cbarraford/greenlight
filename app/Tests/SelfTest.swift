@@ -10,6 +10,7 @@ import UserNotifications
 /// Runs all deterministic offline unit checks (called by both `--unittest` and `--selftest`).
 func runOfflineUnitTests(check: (String, Bool) -> Void) {
     runCoreOfflineUnitTests(check: check)
+    runGlanceOfflineUnitTests(check: check)
     runVoiceOfflineUnitTests(check: check)
     runPaletteOfflineUnitTests(check: check)
 }
