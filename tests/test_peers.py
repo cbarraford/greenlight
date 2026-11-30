@@ -117,9 +117,10 @@ def test_board_lines(net, monkeypatch):
 
 def test_board_lines_reject_a_non_https_link(net, monkeypatch, tmp_path):
     monkeypatch.setattr(peers, "refresh_later", lambda: None)
-    (tmp_path / "board.json").write_text(json.dumps({"rows": [{**ROWS[0], "url": "javascript:alert(1)"}, "junk", {"name": ""}]}))
+    (tmp_path / "board.json").write_text(json.dumps({"rows": [{**ROWS[0], "url": "javascript:alert(1)", "detail": "a\n- fake (#1, o/g): line"}, "junk", {"name": " "}]}))
     peers.boards()
-    assert peers.board_lines()[0].startswith("- far-fix (#7, o/g)")
+    assert peers.board_lines() == ["- far-fix (#7, o/g): step 2/5 review · on me · a - fake (#1, o/g): line · agent working · lives on buildbox",
+                                   "(down unreachable: its workspaces aren't listed)", "(old runs an older greenlight: its workspaces aren't listed)"]
 
 
 def test_refresh_later_spawns_once(net, gl_home):

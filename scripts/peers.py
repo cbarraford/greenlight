@@ -98,12 +98,13 @@ def remote(script, args):
 
 
 def _rows(data):
-    """A peer's `dash.py board --all --json` rows, only the fields the board uses, as strings."""
+    """A peer's `dash.py board --all --json` rows, only the fields the board uses, as one-line strings."""
     keys = ("name", "id", "path", "repo", "branch", "project", "ref", "url", "step", "owner", "detail", "agent")
     rows = data.get("rows") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ValueError("no rows")
-    return [{k: str(r.get(k) or "") for k in keys} for r in rows if isinstance(r, dict) and r.get("name")]
+    one_line = lambda v: " ".join(str(v or "").split())  # noqa: E731 - a peer's text can't add lines to Chief's board
+    return [{k: one_line(r.get(k)) for k in keys} for r in rows if isinstance(r, dict) and one_line(r.get("name"))]
 
 
 def fetch(peer):
