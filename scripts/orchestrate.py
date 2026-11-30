@@ -12,7 +12,9 @@ Each phase is the same step SKILL.md describes, done the same way:
              `intake.py sync` (the ticket hears its MR opened / merged, once each) after it
   scan       `greenlight.py report` (last.json + report.html; it closes stale pings)
   cards      ws_state.observe() on every row: the handoff card, updated at each transition
-  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold)
+  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold, or
+             while a campaign member it depends on hasn't merged). A stacked MR whose parent merged is retargeted here
+             (auto_stack), and its cascade rebase is the next scan's `no_conflicts` agent step (stacks.py)
   backfill   an MR row with no goal gets "Merge !N: <title>" / "Review !N: <title>" (+ --gitlab-mr when Orca has no link),
              carrying "keep draft" / "hold" from the old comment
   dispatch   an `agent` row with no agent on it gets one, launched with a templated brief: the repo's own prompt for the
@@ -791,6 +793,8 @@ def plan(rows, cards, judge=True):
                 act(do="skip", why=f"next.cmd isn't a glab/gh call: {cmd!r:.80}")
             elif "merge" in cmd and held(r):
                 act(do="skip", why="the goal says hold: not merging")
+            elif "merge" in cmd and (r.get("campaign") or {}).get("hold"):  # campaigns.py: belt and braces over check("merge")
+                act(do="skip", why=f"campaign {r['campaign'].get('id')}: an upstream member hasn't merged")
             else:
                 act(do="cmd", cmd=cmd, action=nxt["action"])
         elif nxt["owner"] == "agent":

@@ -294,6 +294,17 @@ def _place_custom(step, owner, why, ref, Ref, merged, phase):
     return spot(st, sub, "author", "agent", f"Meet {name}", f"{sentence(why)} Start an agent on it.", why)
 
 
+def _place_cascade(phase, owner, why, ref, into):
+    """The stack cascade's step: retarget the child of a merged parent, then rebase it (greenlight.stack_step)."""
+    if owner == "greenlight":
+        return spot("verify", "mergeable", "author", "greenlight", f"Retarget {ref}", f"{sentence(why)} Greenlight retargets it on its next run.", why)
+    if owner == "agent":
+        return spot("verify", "mergeable", "author", "agent", f"Rebase {ref}",
+                    f"The MR {ref} was stacked on has merged. Start an agent to rebase it onto {into}, dropping that MR's commits.", why)
+    label = {"rebase": f"Rebase {ref}?", "cycle": "Untangle the stack"}.get(phase, f"Retarget {ref}?")
+    return spot("verify", "mergeable", "author", "you", label, sentence(why), why)
+
+
 def _place(r, nxt, ck):
     nxt, mr = nxt or r.get("next") or {}, r.get("mr") or {}
     step, owner, why = nxt.get("step"), nxt.get("owner"), nxt.get("action") or ""
@@ -345,6 +356,8 @@ def _place(r, nxt, ck):
         return spot("verify", "pipeline-green", "author", "agent", "Fix CI",
                     f"The pipeline failed on {ref}{f' ({jobs})' if jobs else ''}. Start an agent to find the first real error and fix it.", why)
     if step == "no_conflicts":
+        if nxt.get("cascade"):  # stacks.py: the MR it was stacked on merged (or the stack is malformed)
+            return _place_cascade(nxt["cascade"], owner, why, ref, into)
         return spot("verify", "mergeable", "author", "agent", "Fix conflicts", f"{Ref} conflicts with {into}. Start an agent to rebase it.", why)
     if step == "verified":  # the built-in verified step: a fresh verifier's pass on the head commit (greenlight.py verify)
         if owner == "me":

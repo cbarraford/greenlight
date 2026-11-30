@@ -803,6 +803,8 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
             "host": placement.host_of(w, ms), "away": placement.is_misplaced(w, ms, home, repo_target=repo_target),
             "steward": bool(card.get("steward")),
+            **({"stack": r["stack"]} if r.get("stack") else {}),  # stacks.py: its place in a stack and any cascade in flight
+            **({"campaign": r["campaign"]} if r.get("campaign") else {}),  # campaigns.py: its cross-repo campaign's progress
             **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
             "activity": ws_state.activity_of(card, limit=25),
             **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),

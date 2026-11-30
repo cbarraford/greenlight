@@ -57,6 +57,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "auto": {"STATE": home, "FILE": home / "automations.json", "DIR": home / "auto"},
         "autonomy": {"STATE": home, "MEMORY": home / "MEMORY.md"},
         "blocking": {"FILE": home / "blocks.json"},
+        "campaigns": {"STATE": home, "FILE": home / "campaigns.json"},
         "chat": {"DIR": str(home / "chat"), "PIDFILE": str(home / "chat" / "pid"), "CODEX_SESSIONS": str(home / "codex")},
         "cleanup": {"LOG": home / "log.jsonl"},
         "dash": {"DASH": home / "dash", "TASKS": home / "tasks", "MEMORY": home / "memory"},
@@ -68,6 +69,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "lifestage": {"STATE": home, "CHECKS": home / "checks"},
         "orchestrate": {"LOG": home / "log.jsonl"},
         "trust": {"HOME": home, "STORE": home / "trusted_playbooks.json"},
+        "stacks": {"STATE": home, "FILE": home / "stacks.json"},
         "usage": {"STATE": home},
         "ws_state": {"STATE": home, "DIR": home / "state", "MEMORY": home / "memory"},
     }
