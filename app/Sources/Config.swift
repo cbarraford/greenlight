@@ -1645,7 +1645,7 @@ final class RulesStore: ObservableObject {
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: promptModel.isEmpty ? [:] : ["model": promptModel, "effort": promptEffort])) ?? Data(), as: UTF8.self)
         call("prompt-agent-set", "\(r)/\(kind)", pick) { [weak self] a in
             guard let self, self.repo == r else { return }
-            if let e = a["error"] as? String { self.status = "Couldn't save the agent: \(e)."; return }
+            if let e = a["error"] as? String, !self.promptModel.isEmpty { self.status = "Couldn't save the agent: \(e)."; return }  // Default on an older host (no op): the prompt still saves
             self.call("prompt-set", "\(r)/\(kind)", own ? self.review : "") { [weak self] j in if self?.repo == r { self?.gotReview(j); self?.status = own ? "Saved the prompt." : "Using the default prompt." } }
         }
     }

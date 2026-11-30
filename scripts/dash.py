@@ -160,7 +160,7 @@ def pick_of(c):
     spec = c.get("model") if isinstance(c, dict) else None
     if not isinstance(spec, str) or not MODEL_ID_RE.fullmatch(spec):
         return None
-    h, m = harness.route(spec, default=(greenlight.CONFIG.get("agents") or ["claude"])[0])
+    h, m = harness.route(spec)  # an id naming no harness runs on claude, as the app's routeModel shows it
     if m and not MODEL_ID_RE.fullmatch(m):  # "claude:--flag": the part after the harness can't pose as an option either
         return None
     return harness.canonical(h), m, c.get("effort") if c.get("effort") in harness.EFFORTS else None

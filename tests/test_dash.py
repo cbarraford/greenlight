@@ -568,6 +568,8 @@ ga = dash.settings("prompt-agent-set", "greenlight/review", json.dumps({"model":
 assert (ga["model"], ga["effort"], ga["own"]) == ("claude-opus-5-5", "high", False), ga  # the default prompt text, on its own model
 dash.settings("prompt-agent-set", "greenlight/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "nope"}))
 assert dash.prompt_agent("greenlight", "ci") == ("codex", "gpt-5.5", None) and dash.prompt_agent("greenlight", "threads") is None
+with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["codex"]}):  # an id naming no harness: claude, as the app's routeModel shows it
+    assert dash.pick_of({"model": "claude-opus-5-5"})[0] == "claude" and dash.pick_of({"model": "my-model"})[0] == "claude"
 assert dash.launch_flags(dash.prompt_agent("greenlight", "review")) == ["--model", "claude-opus-5-5", "--effort", "high"] and dash.launch_flags(None) == []
 mv = dash.moves(r)[0]
 assert mv["agent"] == "claude" and mv["flags"][-4:] == ["--model", "claude-opus-5-5", "--effort", "high"], mv  # the Basement's launch
