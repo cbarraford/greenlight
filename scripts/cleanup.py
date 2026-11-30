@@ -363,6 +363,18 @@ def log(entry):
                msg_class=diag.classify(str(entry["error"])) if entry.get("error") else None)
 
 
+def _record_campaign_cleanup(r):
+    """Remember merged/closed state in campaigns.json before a workspace disappears from future scans."""
+    reason = r.get("reason") or ""
+    if not r.get("path"):
+        return
+    import campaigns  # noqa: PLC0415
+    if (reason.startswith("MR ") and " merged" in reason) or reason.startswith("no MR/PR, branch merged"):
+        campaigns.record_merged_path(r["path"])
+    elif reason.startswith("MR ") and " closed" in reason:
+        campaigns.record_closed_path(r["path"])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["scan", "precheck", "apply"])
@@ -398,6 +410,8 @@ def main():
                     if outside_agent(r["path"], fresh=True, quiet=ACTIVE_MINUTES * 60):
                         raise RuntimeError("an agent outside Greenlight started in it since scan")
                 orca("worktree", "rm", "--worktree", f"id:{r['id']}")
+                with contextlib.suppress(Exception):
+                    _record_campaign_cleanup(r)
                 for mod_name in ("ios", "macos_app", "web_env"):
                     with contextlib.suppress(Exception):
                         __import__(mod_name).cleanup_workspace(r["path"])

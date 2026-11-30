@@ -67,6 +67,8 @@ import autonomy  # noqa: E402
 import decisions  # noqa: E402
 import lifestage  # noqa: E402
 import trust  # noqa: E402
+import stacks  # noqa: E402
+import campaigns  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # the skill dir: lifecycles/, prompts/, examples/, memory/
@@ -82,6 +84,8 @@ DEFAULTS = {
     "model_fallbacks": {},            # per slot (chat/page/suggest/auto/decide) or per harness fallback model+effort specs; see harness.py
     "llm_harness": "claude",          # runs the dashboard's own LLM calls (design, suggestions)
     "merge_method": "merge",          # merge | squash | rebase
+    "auto_stack": False,              # a stacked MR whose parent merged: greenlight retargets it and dispatches its rebase (stacks.py);
+                                      # False asks you first. A lifecycle's `auto_stack` / `auto_stack=false` option wins for its repo
     "require_human_approval": True,   # without automerge a human signs off: a reviewer where the forge requires approvals, else you ("merge it?");
                                       # False: a mergeable MR with no other human's approval merges anyway
     "adopt": {"cap": 10, "roles": ["author", "reviewer"]},  # adopt.py: creates per run, which of your MRs get a workspace
@@ -877,6 +881,15 @@ def repo_merge_method(project, opts=None):
     return val if val in ("merge", "squash", "rebase") else CONFIG["merge_method"]
 
 
+def repo_auto_stack(project):
+    """Whether greenlight runs the stack cascade itself for `project`: the lifecycle's `auto_stack` option
+    (`auto_stack=false` turns it off), else config.json "auto_stack" (default off: every cascade step asks you)."""
+    opts = lifecycle_opts(project)
+    if "auto_stack" in opts:
+        return opt_val(opts, "auto_stack").strip().lower() not in ("false", "no", "off", "0")
+    return CONFIG.get("auto_stack") is True
+
+
 def repo_human_approval(opts):
     """Whether `project` requires another human's approval: per-repo option overrides global config."""
     ha = opt_val(opts, "human_approval").strip().lower()
@@ -1257,7 +1270,7 @@ def mr_fingerprint(listed):
     if not isinstance(listed, dict):
         return None
     if listed.get("updatedAt"):  # gh_open_prs
-        return ["github", listed["updatedAt"], listed.get("headRefOid"), bool(listed.get("isDraft"))]
+        return ["github", listed["updatedAt"], listed.get("headRefOid"), bool(listed.get("isDraft")), listed.get("baseRefName")]
     if not listed.get("updated_at"):
         return None
     ms = listed.get("milestone")
@@ -1412,7 +1425,98 @@ def gh(*args):
 
 def gh_open_prs(project):
     return gh("pr", "list", "-R", project, "--state", "open", "--limit", "500",
-              "--json", "number,headRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft")
+              "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft")
+
+
+def mr_state(forge, project, iid):
+    """{state (opened|merged|closed), target, sha} of one MR/PR by number, or None when the forge can't say."""
+    try:
+        if forge == "github":
+            p = gh("pr", "view", str(iid), "-R", project, "--json", "state,baseRefName,headRefOid")
+            return {"state": GH_STATE.get(p.get("state"), str(p.get("state")).lower()), "target": p.get("baseRefName"), "sha": p.get("headRefOid")}
+        m = gl(f"projects/{pid(project)}/merge_requests/{iid}")
+        return {"state": m.get("state"), "target": m.get("target_branch"), "sha": m.get("sha")}
+    except (RuntimeError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def branch_exists(forge, project, branch):
+    """Whether the branch is still on the forge; None when the forge can't say (a lookup error isn't a deletion)."""
+    try:
+        if forge == "github":
+            run(["gh", "api", f"repos/{project}/branches/{urllib.parse.quote(branch, safe='')}", "--silent"], timeout=45)
+        else:
+            gl(f"projects/{pid(project)}/repository/branches/{urllib.parse.quote(branch, safe='')}")
+        return True
+    except RuntimeError as e:
+        return False if getattr(e, "_gl_class", None) == "not_found" or re.search(r"\b404\b|not found", str(e), re.I) else None
+
+
+def cascade_of(r, mr, ctx):
+    """My open MR's place in a stack: mr["_cascade"] (stacks.py's phase, for stack_step) and r["stack"] (the row's rollup).
+    ctx: this scan's stack graph and helpers (scan() builds it); a cascade's start or end goes in ctx["changes"]."""
+    forge, proj, default, base = r["forge"], r["project"], mr.get("_default_branch"), mr.get("target_branch")
+    k = stacks.key(forge, proj, mr["iid"])
+    edge = ctx["edges"].get(k)
+    lookup = lambda n: mr_state(forge, proj, n)
+    got, change = stacks.phase(mr, edge, stacks.cycle_of(ctx["graph"], k) if k in ctx["cycles"] else None, lookup)
+    if got is None and change is False and default and base and base != default and not mr.get("_base_mr"):
+        # it targets a branch no open MR comes from: the parent we remember left, or (its branch deleted) the newest MR
+        # from that branch did. A long-lived branch someone once merged from (develop) is never taken for a parent.
+        known = edge and edge.get("parent_branch") == base
+        alive = branch_exists(forge, proj, base)
+        parent = edge["parent"] if known else ctx["by_branch"](r, base) if alive is False else None
+        hit = lookup(parent) if parent and parent != mr["iid"] else None
+        target = hit and hit.get("state") == "merged" and stacks.resolve_target(
+            hit.get("target") or (edge or {}).get("parent_target") or default, default, lambda b: (proj, b) in ctx["open"],
+            lambda b: (n := ctx["by_branch"](r, b)) and lookup(n))
+        got, change = stacks.stranded(mr, edge, parent, hit, target or default)
+        if got:
+            got["branch_alive"] = alive is not False
+    if got and got["phase"] == "rebase" and not stacks.needs_rebase(mr, repo_merge_method(proj)):
+        got, change = None, None  # a plain merge kept the parent's commits: nothing to drop
+    if change is not False:
+        ctx["changes"].append((k, change))
+        diag.event("cascade", did=got["phase"] if got else "done", forge=forge, mr_h=diag.h(k))
+    if got:
+        mr["_cascade"] = got
+    children = sum(1 for p in ctx["graph"].values() if p == k)
+    if got or children or ctx["graph"].get(k):
+        r["stack"] = {"depth": ctx["depth"].get(k), "parent": mr.get("_base_mr") and ref(forge, mr["_base_mr"]),
+                      "children": children, "phase": got and got["phase"]}
+
+
+def stack_step(ws, mr):
+    """The stack cascade's step for my open MR (cascade_of set mr["_cascade"]) -> (owner, action, cmd), or None."""
+    c = mr.get("_cascade")
+    if not c:
+        return None
+    iid, proj, forge = mr["iid"], ws["project"], ws.get("forge")
+    github = forge == "github"
+    pref = ref(forge, c["parent"]) if c.get("parent") is not None else "its parent"
+    target = c.get("target") or mr.get("_default_branch")
+    retarget = ((["gh", "pr", "edit", str(iid), "-R", proj, "--base", target] if github
+                 else ["glab", "mr", "update", str(iid), "-R", proj, "--target-branch", target]) if target else None)
+    auto = repo_auto_stack(proj)
+    if c["phase"] == "cycle":
+        loop = " → ".join(ref(forge, int(m.rsplit("#", 1)[1])) for m in c.get("members") or [])
+        return "me", f"stacked {'PRs' if github else 'MRs'} target each other in a cycle ({loop}): retarget one onto {target or 'the default branch'} by hand", None
+    if c["phase"] == "orphan":
+        ask = f"retarget onto {target}?" if target else "retarget it by hand?"
+        return "me", f"targets {mr.get('target_branch')}, but {pref} was closed without merging: {ask}", retarget
+    if c["phase"] == "retarget":
+        if auto and retarget and not c.get("branch_alive"):
+            return "greenlight", f"retarget onto {target}: {pref} merged (stack cascade)", retarget
+        why = f"its branch {mr.get('target_branch')} is still there" if c.get("branch_alive") else "auto_stack is off"
+        return "me", f"{pref} merged: retarget onto {target or 'the default branch'}? (stack cascade; {why})", retarget
+    if not auto:
+        return None  # rebase phase without auto_stack: the lifecycle as usual (a conflict still asks for a rebase)
+    rebase = ["gh", "pr", "update-branch", str(iid), "-R", proj, "--rebase"] if github else ["glab", "mr", "rebase", str(iid), "-R", proj]
+    if hold := stacks.human_hold(mr, ME, repo_bot(proj)):
+        return "me", (f"{pref} merged and this now targets {target}: the cascade rebase force-pushes, which resets {hold}. "
+                      "Rebase it now?"), rebase
+    onto = f"git rebase --onto origin/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase origin/{target}"
+    return "agent", f"Rebase Branch onto {target} (stack cascade: {pref} merged; `{onto}` drops its commits)", None
 
 
 def gh_check_status(c):
@@ -1833,6 +1937,8 @@ def check(step, mr, ws, milestone):
             return "reviewers", "waiting on approvals", None
         return None
     if step == "merge":
+        if hold := (ws.get("_campaign") or {}).get("hold"):  # campaigns.py: an upstream member in another repo lands first
+            return ("me" if ws["_campaign"].get("ask") else "dependency"), hold, None
         st = mr.get("detailed_merge_status")
         opts = lifecycle_opts(proj)
         how = repo_merge_method(proj, opts)
@@ -1939,6 +2045,8 @@ def evaluate(ws, mr, milestone):
         if any(awaiting_me(d) for d in mine):
             return {"step": "review", "owner": "me", "action": "author replied on your threads: re-review"}
         return {"step": "review", "owner": "author", "action": f"{len(mine)} of your threads open, waiting on author"}
+    if hit := stack_step(ws, mr):  # stacks.py: its parent merged (or the stack is malformed), before any other step
+        return _step_result(ws["project"], "no_conflicts", hit, name) | {"cascade": mr["_cascade"]["phase"]}
     for step in pre:
         if hit := check(step, mr, ws, milestone):
             return _step_result(ws["project"], step, hit, name)
@@ -2585,6 +2693,18 @@ class RowScanner:
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
         self.prev_rows = prev_rows or {}
         self.prune_candidates = []
+        self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
+        self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
+        self.campaigns = None  # (campaigns.json as loaded, this scan's rows, the previous scan's): sync_closed's inputs
+
+    def persist(self):
+        """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
+        never re-pins a cascade)."""
+        if ctx := self.stack_ctx:
+            stacks.update(lambda d: stacks.observe(stacks.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
+        if self.campaigns and self.campaigns[0]["campaigns"]:
+            _, rows, prev_list = self.campaigns
+            campaigns.update(lambda d: campaigns.sync_closed(campaigns.mark_merged(d, self.newly_merged), rows, prev_list))
 
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
@@ -2627,6 +2747,8 @@ class RowScanner:
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
             mr["_base_mr"] = self.open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
+        if self.stack_ctx and mr.get("state") == "opened" and mr["author"]["username"] == ME:
+            cascade_of(r, mr, self.stack_ctx | {"by_branch": self.by_branch})
         return mr
 
     def one(self, r):
@@ -2656,6 +2778,22 @@ class RowScanner:
         return r
 
 
+def stack_context(listed, failed, pairs):
+    """This scan's stack graph from the open listings (listed: {(project, iid): PR/MR}); a project whose listing failed
+    is left out of `scanned`, so its remembered edges are never pruned on a blip."""
+    listing: list[dict] = []
+    for (proj, iid), m in listed.items():
+        gh_pr = "headRefName" in m
+        listing.append({"forge": "github" if gh_pr else "gitlab", "project": proj, "iid": iid,
+                        "source": m.get("headRefName" if gh_pr else "source_branch"),
+                        "target": m.get("baseRefName" if gh_pr else "target_branch"), "sha": m.get("headRefOid" if gh_pr else "sha")})
+    graph = stacks.parents(listing)
+    _, depth, cycles = stacks.order(graph)
+    return {"graph": graph, "depth": depth, "cycles": cycles, "edges": stacks.load()["edges"], "listing": listing,
+            "open": {(m["project"], m["source"]) for m in listing}, "changes": [],
+            "scanned": {(forge, proj) for forge, proj in pairs if (forge, proj) not in failed}}
+
+
 def _previous_scan():
     """-> (last.json as a dict, its rows by worktree id)."""
     prev_file = STATE / "last.json"
@@ -2673,10 +2811,16 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         p = prev_rows.get(r["id"])
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
+    prev_list = list(prev_rows.values())
+    camps = campaigns.load()
+    campaigns.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     stale = [stale_forge_row(r, prev_rows.get(r["id"]), failed[(r["forge"], r["project"])], scanner.roster)
              for r in rows if (r["forge"], r["project"]) in failed]
     with ThreadPoolExecutor(8) as ex:
-        return list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
+        rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
+    scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
+    scanner.campaigns = (camps, rows, prev_list)
+    return rows
 
 
 def _finish_rows(rows, prev_rows, only, save):
@@ -2696,7 +2840,7 @@ def _finish_rows(rows, prev_rows, only, save):
     return rows
 
 
-def _save_scan(result, only, backfill_read, prune_candidates):
+def _save_scan(result, only, backfill_read, prune_candidates, after=None):
     """Save a scan: a full one through keep(), a --workspace one merged by keep_rows(). -> the saved result, or None to
     retry (the goal backfills changed under it), or "full" when a one-row scan has no full scan to merge into."""
     rows = result["rows"]
@@ -2712,6 +2856,8 @@ def _save_scan(result, only, backfill_read, prune_candidates):
     if only is not None:
         saved = saved | {"rows": [r for r in saved["rows"] if r.get("id") in {x["id"] for x in rows}]}
     save_followups(rows, prune_candidates)
+    if after:
+        after()
     return saved
 
 
@@ -2735,12 +2881,13 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
         backfill_read = _prune_superseded(superseded_backfills, projects, backfill_read)
 
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
-    open_by_branch, closes, milestones, listed, failed = list_projects({(r["forge"], r["project"]) for r in rows},
-                                                                       notify=only is None)
+    pairs = {(r["forge"], r["project"]) for r in rows}
+    open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          lifestage.blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
+    scanner.stack_ctx = stack_context(listed, failed, pairs)
     rows = _evaluate_rows(rows, prev_rows, failed, scanner)
     mr_cache.save(prune=only is None and not failed)
     if diag_d := getattr(_flight, "span", None):
@@ -2755,7 +2902,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
               "started": started, "ts": int(time.time()), "prev_ts": prev.get("ts"), "skipped": skipped, "gone": gone, "rows": rows}
     if not save:  # an actionable precheck mustn't overwrite the snapshot the run's report diffs against
         return result
-    saved = _save_scan(result, only, backfill_read, scanner.prune_candidates)
+    saved = _save_scan(result, only, backfill_read, scanner.prune_candidates, after=scanner.persist)
     if saved is None:
         if _backfill_retries >= 2:
             raise OSError("goal backfill changed repeatedly during scan")

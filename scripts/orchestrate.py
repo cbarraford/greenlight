@@ -12,7 +12,9 @@ Each phase is the same step SKILL.md describes, done the same way:
              `intake.py sync` (the ticket hears its MR opened / merged, once each) after it
   scan       `greenlight.py report` (last.json + report.html; it closes stale pings)
   cards      ws_state.observe() on every row: the handoff card, updated at each transition
-  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold)
+  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold, or
+             while a campaign member it depends on hasn't merged). A stacked MR whose parent merged is retargeted here
+             (auto_stack), and its cascade rebase is the next scan's `no_conflicts` agent step (stacks.py)
   backfill   an MR row with no goal gets "Merge !N: <title>" / "Review !N: <title>" (+ --gitlab-mr when Orca has no link),
              carrying "keep draft" / "hold" from the old comment
   dispatch   an `agent` row with no agent on it gets one, launched with a templated brief: the repo's own prompt for the
@@ -275,6 +277,8 @@ def brief(r, card, handoff=""):
     if (kind := FIX_KIND.get(nxt["step"])) and mr:
         import dash  # noqa: PLC0415 - the dashboard's own buttons' prompts, the user's per-repo ones included
         body = next((m.get("auto") or m["prompt"] for m in dash.moves(r) if m["kind"] == kind), None)
+        if body is not None and nxt.get("cascade") == "rebase":
+            body = f"Stack cascade rebase: {nxt['action']}\nRun that rebase command (do not merge) so the merged parent's commits are dropped cleanly.\n\n{body}"
     if body is None:
         try:
             greenlight.seed_row_main(r)
@@ -283,6 +287,8 @@ def brief(r, card, handoff=""):
             doc = {"file": "(unknown)", "rules": "", "stages": []}
         extra = "".join(f"\nFailed job: {j.get('name')} ({j.get('stage')}): {j.get('url')}" for j in (mr.get("failed_jobs") or [])[:10])
         extra += "".join(f"\nThread: {t}" for t in (mr.get("todo_threads") or [])[:10])
+        if nxt.get("cascade") == "rebase":
+            extra += "\nStack cascade rebase: push the rebased branch with `audit.py gate push --execute --force-with-lease` after running tests."
         if (v := mr.get("verify") or {}).get("phase") == "fix":  # the verified step's defects, back to the builder: fix and push, don't record a verdict
             raw_g = v.get("grade")
             g = raw_g if isinstance(raw_g, dict) else {}
@@ -791,6 +797,8 @@ def plan(rows, cards, judge=True):
                 act(do="skip", why=f"next.cmd isn't a glab/gh call: {cmd!r:.80}")
             elif "merge" in cmd and held(r):
                 act(do="skip", why="the goal says hold: not merging")
+            elif "merge" in cmd and (r.get("campaign") or {}).get("hold"):  # campaigns.py: belt and braces over check("merge")
+                act(do="skip", why=f"campaign {r['campaign'].get('id')}: an upstream member hasn't merged")
             else:
                 act(do="cmd", cmd=cmd, action=nxt["action"])
         elif nxt["owner"] == "agent":
@@ -960,6 +968,15 @@ def link_changed(r, live):
     return greenlight.linked_number(live.get(field)) != r.get("linked_mr")
 
 
+def _campaign_hold_reason(r, peers):
+    """Live check against campaigns.json before running a merge command."""
+    if not r.get("path"):
+        return None
+    import campaigns  # noqa: PLC0415
+    h = campaigns.active_hold(r["path"], peers or [r])
+    return f"campaign hold: {h['hold']}" if h else None
+
+
 def guard_merge(r, cmd, snapshot=None, peers=()):
     """Re-read the goal before any forge action; pin merges to the scanned head commit."""
     checked_merge = len(cmd) > 2 and cmd[:3] == [sys.executable, str(Path(greenlight.__file__).resolve().with_name("audit.py")), "checked-merge"]
@@ -968,6 +985,8 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
     sha = (r.get("mr") or {}).get("sha")
     if merging and not sha:
         return None, "no scanned head commit to pin the merge to"
+    if merging and (camp_why := _campaign_hold_reason(r, peers)):
+        return None, camp_why
     if merging and r.get("card"):
         card = ws_state.load(r["card"])
         target = (r.get("mr") or {}).get("target_branch") or ""
@@ -1420,6 +1439,10 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
             done.append(f"left {name}: {why}")
             return done
         ok, out = run_cmd(cmd)
+        if ok and "merge" in a["cmd"] and r.get("path"):
+            import campaigns  # noqa: PLC0415
+            with contextlib.suppress(Exception):
+                campaigns.record_merged_path(r["path"])
         log({"ws": name, "mr": ref, "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok})
         ws_state.record_activity(key, f"{'Ran' if ok else 'Failed'} {a['action']}", kind="cmd",
                                  step=r["next"].get("step", ""), sha=(r.get("mr") or {}).get("sha") or "",
