@@ -3096,7 +3096,9 @@ function activityLogEl(p){
 function hoverCard(p, tab = "overview"){
   const mr = p.mr && p.mr.iid ? p.mr : null, col = c(STATE[p.state].color), {n, i} = stepsOf(p), a = p.agent || {};
   const who = agentMeta(a.type).name, gs = ["working", "waiting"].includes(a.state) ? a.state : p.state === "crashed" ? "crashed" : a.type ? "idle" : null;  // as acard: a live agent outranks the crash
-  const sa = ui.snap.scanned ? ago((hostNow() - ui.snap.scanned) / 3600) : null;
+  const half = halves(ui.snap).find(x => x.host === p._runHost) || ui.snap;
+  const now = ui.snap.halves && half.host === "local" ? Date.now() / 1000 : hostNow();
+  const sa = half.scanned ? ago((now - half.scanned) / 3600) : null;
   const tile = (k, v, m, tn) => h("div", {class: "ht"}, h("span", {class: "hk"}, k), h("span", {class: "v", style: tn ? `color:${ink(tn)}` : null}, v), m ? h("span", {class: "hm"}, m) : null);
   const branch = mr ? mr.source_branch : p.branch;
   let body;

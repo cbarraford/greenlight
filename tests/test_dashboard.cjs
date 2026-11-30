@@ -3021,7 +3021,8 @@ test("workspace page pingBox (option click, free-text submit, dismiss, double-su
   assert.equal(sent3.length, 1);
   assert.equal(sent3[0].dismiss, true);
   // Activity panel: quiet-check folding, expand, and All/Greenlight/Commits filters
-  const today = new Date().toISOString().slice(0, 10);
+  const _nowD = new Date();
+  const today = `${_nowD.getFullYear()}-${String(_nowD.getMonth() + 1).padStart(2, "0")}-${String(_nowD.getDate()).padStart(2, "0")}`;
   await page.evaluate(day => {
     window.mc.page({
       name: "plan-a",

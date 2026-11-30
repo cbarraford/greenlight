@@ -516,60 +516,58 @@ def test_report_empty_title_inline_and_gh_failure(diag_env, monkeypatch):
 
 
 def test_diag_cli_subcommands_step_privacy_and_malformed_configs(diag_env, monkeypatch, capsys):
-    monkeypatch.setattr(diag, "doctor", lambda quick=False: {"ok": True, "checks": []})
-    diag.event("ping", step="ci_green")
-    diag.event("orch", step="custom", step_h=diag.h("deploy_prod_acme"))
-    diag.event("orch", step="deploy_prod_acme", step_h="not-a-hash")
+    with mock.patch.object(diag, "doctor", lambda quick=False: {"ok": True, "checks": []}):
+        diag.event("ping", step="ci_green")
+        diag.event("orch", step="custom", step_h=diag.h("deploy_prod_acme"))
+        diag.event("orch", step="deploy_prod_acme", step_h="not-a-hash")
 
-    evs = _events()
-    assert evs[-3]["step"] == "ci_green" and "dropped" not in evs[-3]
-    assert evs[-2]["step"] == "custom" and len(evs[-2]["step_h"]) == 10 and "dropped" not in evs[-2]
-    assert "step" not in evs[-1] and "step_h" not in evs[-1] and evs[-1]["dropped"] == 2
+        evs = _events()
+        assert evs[-3]["step"] == "ci_green" and "dropped" not in evs[-3]
+        assert evs[-2]["step"] == "custom" and len(evs[-2]["step_h"]) == 10 and "dropped" not in evs[-2]
+        assert "step" not in evs[-1] and "step_h" not in evs[-1] and evs[-1]["dropped"] == 2
 
-    # Every orchestrate.KNOWN_STEPS token must be allowed verbatim by diag.STEPS (zero dropped)
-    import orchestrate
-    assert orchestrate.KNOWN_STEPS <= diag.STEPS, orchestrate.KNOWN_STEPS - diag.STEPS
-    for tok in ("plan", "parked", "automation", "goal"):
-        cleaned = diag.clean({"step": tok})
-        assert cleaned == {"step": tok}, cleaned
+        # Every orchestrate.KNOWN_STEPS token must be allowed verbatim by diag.STEPS (zero dropped)
+        import orchestrate
+        assert orchestrate.KNOWN_STEPS <= diag.STEPS, orchestrate.KNOWN_STEPS - diag.STEPS
+        for tok in ("plan", "parked", "automation", "goal"):
+            cleaned = diag.clean({"step": tok})
+            assert cleaned == {"step": tok}, cleaned
 
-    # tail -n 0 prints nothing (BUG-INFRA-14)
-    diag.main(["tail", "-n", "0"])
-    assert capsys.readouterr().out == ""
+        # tail -n 0 prints nothing (BUG-INFRA-14)
+        diag.main(["tail", "-n", "0"])
+        assert capsys.readouterr().out == ""
 
-    diag.main(["tail", "-n", "10", "--kind", "ping"])
-    assert '"ping"' in capsys.readouterr().out
+        diag.main(["tail", "-n", "10", "--kind", "ping"])
+        assert '"ping"' in capsys.readouterr().out
 
-    diag.main(["errors", "--since", "24h"])
-    assert isinstance(json.loads(capsys.readouterr().out), list)
+        diag.main(["errors", "--since", "24h"])
+        assert isinstance(json.loads(capsys.readouterr().out), list)
 
-    diag.main(["summary", "--since", "24h"])
-    assert "version" in json.loads(capsys.readouterr().out)
+        diag.main(["summary", "--since", "24h"])
+        assert "version" in json.loads(capsys.readouterr().out)
 
-    diag.main(["bundle", "--out", "-"])
-    assert "manifest" in json.loads(capsys.readouterr().out)
+        diag.main(["bundle", "--out", "-"])
+        assert "manifest" in json.loads(capsys.readouterr().out)
 
-    out_file = diag_env / "b.json"
-    diag.main(["bundle", "--out", str(out_file)])
-    assert out_file.is_file()
-    capsys.readouterr()
+        out_file = diag_env / "b.json"
+        diag.main(["bundle", "--out", str(out_file)])
+        assert out_file.is_file()
+        capsys.readouterr()
 
-    with pytest.raises(SystemExit) as ex:
-        diag.main(["doctor"])
-    assert ex.value.code == 0
-    capsys.readouterr()
+        with pytest.raises(SystemExit) as ex:
+            diag.main(["doctor"])
+        assert ex.value.code == 0
+        capsys.readouterr()
 
-    payload = json.dumps({"title": "UI bug", "body": "Something broke", "app_events": []})
-    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
-    with pytest.raises(SystemExit) as ex:
-        diag.main(["report", "--json"])
-    assert ex.value.code == 0
-    assert json.loads(capsys.readouterr().out)["preview"] is True
+        payload = json.dumps({"title": "UI bug", "body": "Something broke", "app_events": []})
+        monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+        with pytest.raises(SystemExit) as ex:
+            diag.main(["report", "--json"])
+        assert ex.value.code == 0
+        assert json.loads(capsys.readouterr().out)["preview"] is True
 
     # Non-dict JSON in config.json / automations.json must not crash config_shape() or doctor() (BUG-INFRA-14)
-    monkeypatch.undo()
-    monkeypatch.setattr(diag, "app_path", lambda: diag_env / "no-app.jsonl")
-    monkeypatch.setattr(diag, "crash_dir", lambda: diag_env / "crashes")
+    assert diag.home() == diag_env
     (diag_env / "config.json").write_text("[]")
     (diag_env / "automations.json").write_text("[]")
     assert diag.config_shape() == {}

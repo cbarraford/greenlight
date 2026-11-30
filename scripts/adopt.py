@@ -429,19 +429,19 @@ def ensure_branch(path, want, upstream=None):
 def create(c):
     path = c["repo"]["path"]
     tmp_ref = None
-    if c["role"] == "author":
-        sb = c.get("source_branch")
-        if not _valid_branch(sb):
-            raise ValueError(f"invalid source branch name: {sb!r}")
-        git(path, "fetch", "origin", "--", f"refs/heads/{sb}")
-        base, want, upstream = f"origin/{sb}", sb, sb
-    else:
-        want, upstream = f"mr-{c['iid']}", None
-        head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
-        tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
-        git(path, "fetch", "--", "origin", f"+{head}:{tmp_ref}")
-        base = git(path, "rev-parse", tmp_ref)
     try:
+        if c["role"] == "author":
+            sb = c.get("source_branch")
+            if not _valid_branch(sb):
+                raise ValueError(f"invalid source branch name: {sb!r}")
+            git(path, "fetch", "origin", "--", f"refs/heads/{sb}")
+            base, want, upstream = f"origin/{sb}", sb, sb
+        else:
+            want, upstream = f"mr-{c['iid']}", None
+            head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
+            tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
+            git(path, "fetch", "--", "origin", f"+{head}:{tmp_ref}")
+            base = git(path, "rev-parse", tmp_ref)
         create_name, restore_sha = _prepare_branch(path, want, base)
         try:
             res = greenlight.orca(*create_args(c, base, name=create_name))

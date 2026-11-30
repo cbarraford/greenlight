@@ -770,7 +770,7 @@ const { launchBrowser } = require("./js_harness.cjs");
   await q4.evaluate(() => { document.documentElement.dataset.motion = "on"; stage.wait("One minute", "Working"); });
   await q4.waitForTimeout(350);
   await q4.emulateMedia({ reducedMotion: "reduce" });
-  await q4.waitForTimeout(40);  // one rAF tick: frame() calls stop() which clears immediately
+  await q4.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));  // deterministic rAF tick: frame() calls stop() which clears immediately
   assert.equal(await q4.evaluate(() => document.body.dataset.fx), undefined, "reduced-motion clears fx immediately on next frame");
   await q4.emulateMedia({ reducedMotion: "no-preference" });
   // BUG-UI-10: stage.html(null/undefined) must not inject literal "null"/"undefined"

@@ -2002,8 +2002,8 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
 def outbox(ev):
     _ensure_state_dir()
     path = STATE / "outbox.jsonl"
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "rb+") as fh:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "ab+") as fh:
         fh.seek(0, os.SEEK_END)
         if fh.tell():
             fh.seek(-1, os.SEEK_END)

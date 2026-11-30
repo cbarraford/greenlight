@@ -22,12 +22,15 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import gzip
 import json
+import lzma
 import os
 import re
 import shutil
 import subprocess
 import sys
+import zlib
 import tarfile
 import tempfile
 import time
@@ -165,7 +168,7 @@ def _unpack(src: Path, dest: Path) -> None:
         with tarfile.open(src, "r:*") as tf:
             _members_ok(tf, dest.resolve())
             tf.extractall(dest, filter="data")  # noqa: S202 - members checked above
-    except (tarfile.TarError, EOFError):
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, lzma.LZMAError):
         raise UpdateError("bad_archive") from None
     kids = [p for p in dest.iterdir()]
     if len(kids) == 1 and kids[0].is_dir() and not (dest / "SKILL.md").exists():  # a single top folder: lift it

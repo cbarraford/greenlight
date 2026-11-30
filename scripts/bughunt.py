@@ -2326,9 +2326,11 @@ def run_nightly(args) -> int:
     try:
         # Resolve base ref (refresh origin/main if present, and fast-forward when --pull is enabled)
         base_ref = args.base
-        if base_ref.startswith("origin/"):
+        if not base_ref or base_ref.startswith("-") or ":" in base_ref or ".." in base_ref or any(c.isspace() or ord(c) < 0x20 for c in base_ref):
+            base_ref = "HEAD"
+        elif base_ref.startswith("origin/"):
             branch = base_ref.split("/", 1)[1]
-            if not branch or branch.startswith("-") or ".." in branch or any(c.isspace() or ord(c) < 0x20 for c in branch):
+            if not branch or branch.startswith("-"):
                 base_ref = "HEAD"
             else:
                 with contextlib.suppress(OSError, subprocess.SubprocessError):

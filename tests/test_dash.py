@@ -1329,6 +1329,7 @@ with tempfile.TemporaryDirectory() as _s10_tmp:
         assert dash.settings("instructions-set", "-", "")["text"] == ""
         assert dash.settings("memory-delete", "nonexistent", "") == {"notes": []}
         assert dash.settings("memory-list", "-", "") == {"notes": []}
+        assert "error" in dash.settings("memory-set", "../bad", "nope")
         assert "error" in dash.settings("prompt-bogus", "widgets/ci", "")
         assert "error" in dash.settings("lifecycle-bogus", "acme/widgets", "")
         assert "error" in dash.settings("memory-bogus", "note1", "")

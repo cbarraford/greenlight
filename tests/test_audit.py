@@ -1185,7 +1185,7 @@ with mock.patch.object(audit.subprocess, "run", side_effect=subprocess.TimeoutEx
 with mock.patch.object(audit.subprocess, "run", side_effect=PermissionError("no exec")):
     code, out = cli("review", "--path", str(Path(__file__).resolve().parent.parent), "--deterministic-only")
     assert code == 3 and "PermissionError" in out, (code, out)
-assert '"review"' in Path(audit.__file__).read_text()
+assert '"review"' in Path(audit.__file__).read_text().split('if __name__ == "__main__":', 1)[1]
 
 # ---- TEST-ADD-6: comment_diff, post_reply, and post_review_comment uncovered branches
 big_hunk = "".join(f"+line_{i}\n" for i in range(1, 55))

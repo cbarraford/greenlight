@@ -124,6 +124,7 @@ def test_orphan_unknown_author(blocking_env):
 
 def test_blocks_caching_and_expiry(blocking_env):
     # blocks(): scans once, then serves the cache until it's CACHE old; cached() ages out
+    assert blocking.cached() is None
     with mock.patch.object(blocking, "scan", return_value={f"{TN}!9": {"reason": "approval"}}) as scan:
         assert blocking.blocks() == blocking.blocks() == blocking.cached() == {f"{TN}!9": {"reason": "approval"}}
         assert scan.call_count == 1
@@ -143,7 +144,7 @@ def test_scan_aggregation_and_all_failed_error(blocking_env):
 
     def fake_check(_proj, m):
         if m["iid"] == 10:
-            return [(me, "discussion", "@bob"), (me, "discussion", "@carol")]
+            return [(me, "discussion", "@bob"), (me, "discussion", "@carol"), ("bob", "approval", "other")]
         raise RuntimeError("blip")
 
     with (
