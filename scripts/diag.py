@@ -64,7 +64,7 @@ CLASSES = (  # first match wins: classify()
     ("auth", r"\b401\b|\b403\b|unauthori[sz]ed|forbidden|authenticat|not logged in|log ?in|credential|token|publickey|invalid_grant|\boauth"),
     ("permission", r"permission denied|PermissionError|EACCES|operation not permitted|read-only file system"),
     ("timeout", r"timed? ?out|timeout|deadline"),
-    ("network", r"could not resolve|name or service not known|connection (?:reset|refused|closed)|network|unreachable|"
+    ("network", r"could not resolve|name or service not known|no such host|connection (?:reset|refused|closed)|network|unreachable|"
                 r"TLS|SSL|unexpected EOF|broken pipe"),
     ("transient", r"\b50[0234]\b|bad gateway|service unavailable"),
     ("not_found", r"\b404\b|not found|no such file|does not exist|unknown command"),
@@ -485,8 +485,11 @@ def doctor(quick=False):
             add(f"{tool}_auth", None, state="missing")
             continue
         try:
-            p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
-            add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=classify(p.stderr + p.stdout) if p.returncode else None)
+            with span("cmd", tool=tool, sub="auth") as d:
+                p = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+                cls = classify(p.stderr + p.stdout) if p.returncode else None
+                d.update(rc=p.returncode, msg_class=cls, ok=p.returncode == 0)
+            add(f"{tool}_auth", p.returncode == 0, rc=p.returncode, msg_class=cls)
         except (OSError, subprocess.SubprocessError) as e:
             add(f"{tool}_auth", False, **{k: v for k, v in failure(e).items() if k != "ok"})
     try:

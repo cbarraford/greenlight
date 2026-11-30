@@ -2,6 +2,25 @@
 
 Investigation for issue #150. No code changes; this is the measured picture and a ranked list of fixes.
 
+**Status (feat-incremental-scan).** Landed from section 6:
+- Fix 1 (in part): `greenlight.py scan --workspace <path|id|name>` rescans one row fresh (logged under `op: scan_ws`)
+  and merges it into `last.json` (same `scan_id`/`ts`; a `row_patches` entry stops an older full scan overwriting or
+  dropping it, and stale patches never overwrite newer scans). The push gate's rescan and every pre-push prompt use it.
+  Full scans are single-flight (`scan.lock`): a caller queued behind one reuses its saved result (monotonic clock aware).
+- Fix 2: 429 / rate-limit retries with jittered exponential backoff honouring `Retry-After` (capped, with a per-process
+  budget); cross-process forge concurrency cap (`forge_slots`, default 8, released before retry sleep); `http_status`
+  and `rate_limited_tries` recorded on `cmd` spans; `"no such host"` classified as `network`. Failed per-project
+  listings and retryable per-MR failures (`rate_limit`, `transient`, `timeout`, `network`) carry the row's last good
+  state forward, flagged `_stale_forge` without `next.cmd`, and orchestrate, precheck and dashboard moves/auto-run skip
+  them. Whole-forge outages emit one keyed ping (`@gitlab-down` / `@github-down`, naming auth login expiry when `auth`)
+  and auto-resolve on recovery; when every listing fails, the scan still fails.
+- Fix 4: `--help` prints usage; unknown subcommands and flags exit 2.
+- Fix 5: `mr_cache.json` (locked atomic merge) reuses an MR's details while its listing fingerprint (`updated_at`, sha,
+  merge status, conflicts, draft, blocking discussions, target branch, title, milestone, labels, assignees, reviewers)
+  is unchanged and no pipeline/merge check is live, for `mr_cache_ttl` seconds, with a full refetch every
+  `mr_cache_full_every` scans (`--fresh` and `--workspace` always refetch live).
+- Fix 7 (in part): cleanup, audit, orchestrate and `diag.py doctor` trace their glab/gh calls.
+
 ## TL;DR
 
 - **The limit.** GitLab.com allows 2,000 authenticated API requests per user per minute (`RateLimit-Limit: 2000`,

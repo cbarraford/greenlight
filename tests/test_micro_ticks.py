@@ -185,7 +185,7 @@ def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
             mock.patch.object(orchestrate, "act", side_effect=lambda rows, cards, acts: acted.extend(r["name"] for r in rows) or []):
         out = orchestrate.tick(workspace=b + "/")
     assert [n for n, _ in seq] == ["greenlight.py"]  # no adopt, no cleanup in a micro-tick
-    assert seq[0][1] == ("report",)  # greenlight.py can't scan just one yet: full scan, rows filtered
+    assert seq[0][1] == ("report", "--workspace", b + "/")  # greenlight.py rescans just this one
     assert carded == ["b"] and planned == ["b"]
     assert acted == ["a", "b"]  # every row stays a peer for merge guards
     assert out["workspace"] and "error" not in out and "cleanup" not in out["phases"]

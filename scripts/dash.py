@@ -152,7 +152,7 @@ AUTO = {
     "merge": ("greenlight says it can merge now", []),
 }
 AUTO_HEAD = "This run was started automatically by Greenlight; nobody is watching. "
-PUSH_RULE = (f" Before any push, run `python3 {greenlight.HERE / 'greenlight.py'} scan` to refresh this workspace's goal "
+PUSH_RULE = (f" Before any push, run `python3 {greenlight.HERE / 'greenlight.py'} scan --workspace .` to refresh this workspace's goal "
              f"and MR, then `python3 {audit.HERE / 'audit.py'} gate push --execute` from its clean worktree. "
              "The gate audits and pushes the exact commit; use `--target <base branch>` for a nondefault target and do not run a separate git push. "
              f"Before creating a draft PR/MR, put its exact title, body, and target branch in a JSON file outside the worktree and run "
@@ -240,13 +240,14 @@ def moves(r, blk=None, card=None, attempts=None):
     draft, when that waits on you) › signoff (a custom sign-off stage). None → the card
     shows greenlight's generated next step instead. Each prompt's {vars} filled in."""
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
+    stale_forge = bool(r.get("_stale_forge"))
     if not mr or mr.get("state") == "merged":
-        sm = _signoff_move(r)
+        sm = None if stale_forge else _signoff_move(r)
         return [sm] if sm else []
     if mr.get("state") != "opened":
         return []
     mine = mr.get("role") == "author"
-    sm = _signoff_move(r)
+    sm = None if stale_forge else _signoff_move(r)
     review = nxt.get("owner") == "me" and not sm and (nxt.get("step") == "review" or "review it" in nxt.get("action", ""))
     v, base = mr.get("verify") or {}, r.get("_base_next") or nxt  # the verified step: a fresh verifier's turn (not while the builder fixes its defects);
     # base: the step's own owner, before the scan's agent overlay says "working" (the card disables the button while one works)
@@ -262,7 +263,7 @@ def moves(r, blk=None, card=None, attempts=None):
         or intents.get("is_held") or intents.get("is_parked")
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
-    on_auto = {} if held_or_parked else autorun().get(repo, {})
+    on_auto = {} if held_or_parked or r.get("_stale_forge") else autorun().get(repo, {})  # stale forge facts: never auto-run
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
     greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])
@@ -282,11 +283,11 @@ def moves(r, blk=None, card=None, attempts=None):
                 text = f"{text}\n\n{retry_note}"
             out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": [j["name"] for j in mr.get("failed_jobs") or []]})
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
-    if not fix and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
+    if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
         out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})
-    if not fix and nxt.get("step") == "ready" and nxt.get("owner") == "me" and cmd[:1] in (["gh"], ["glab"]):
+    if not fix and not stale_forge and nxt.get("step") == "ready" and nxt.get("owner") == "me" and cmd[:1] in (["gh"], ["glab"]):
         out.append({"kind": "ready"})
-    if not fix and sm:
+    if not fix and not stale_forge and sm:
         out.append(sm)
     _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
     return out
