@@ -30,6 +30,7 @@ from ade_common import MENU_ITEM_RE, draft, prompt_ask, git, git_info, goals, pl
 
 HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 REPOS, BRIEFS = HOME / "repos.json", HOME / "briefs"
+STARTS = HOME / "work-starts.json"  # {pane key: ms}: when each pane's agent that's working now started
 SEP = "\t"
 EXTERNAL_BUSY_S = 30  # an outside agent whose terminal printed within this is at work: a spinner redraws every second (Linux
 # keeps the time to 8 s). Short, so an idle session's occasional redraw shows as working no longer than this
@@ -190,6 +191,31 @@ def saved():
         return []
 
 
+def _since(starts, kept, key, s, at_ms):
+    """A pane agent's stateStartedAt. tmux knows only its window's last activity, which a working agent moves every second
+    (the Agents card's clock fell back to 0:00): a working one keeps the start the last listing saw (starts; kept: this
+    listing's). Others take the last activity: a new done or waiting turn must read newer (dash._turn_ended, the page's reply)."""
+    if s != "working":
+        return at_ms
+    kept[key] = v if isinstance(v := starts.get(key), int) else at_ms
+    return kept[key]
+
+
+def _load_starts():
+    try:
+        d = json.loads(STARTS.read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _save_starts(starts):
+    with contextlib.suppress(OSError):  # a listing never fails over it: the clock just restarts
+        tmp = STARTS.with_name(f".{STARTS.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(starts))
+        os.replace(tmp, STARTS)
+
+
 def _save_repos(repos):
     REPOS.parent.mkdir(parents=True, exist_ok=True)
     tmp = REPOS.with_name(f".{REPOS.name}.{os.getpid()}.tmp")
@@ -325,6 +351,7 @@ def worktrees():
             owned.setdefault(owner, []).append(p)
     out, ext, osc_states = [], external.by_worktree_safe(paths), osc.load_all_states(HOME)  # agents another ADE or a plain terminal runs in these worktrees
     recs, now_ms = _load_recs(), int(time.time() * 1000)
+    starts, kept = _load_starts(), dict[str, int]()
     for path in dict.fromkeys(paths):
         mine = owned.get(path, [])
         ags = []
@@ -336,7 +363,8 @@ def worktrees():
             s = osc_st or det_s
             if kind and s:
                 at_ms = int(p["at"] or 0) * 1000
-                ags.append({"state": s, "agentType": kind, "updatedAt": at_ms, "stateStartedAt": at_ms,
+                ags.append({"state": s, "agentType": kind, "updatedAt": at_ms,
+                            "stateStartedAt": _since(starts, kept, f"{p.get('session')}:{p['handle']}", s, at_ms),
                             "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
                             **({"asking": ask} if ask else {})})
         # passive coexistence: not ours to drive. Working while its terminal prints; idle at its prompt it's done (no
@@ -346,6 +374,8 @@ def worktrees():
         out.append({**git_info(path), "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in mine), default=None)})
+    if kept != starts:
+        _save_starts(kept)
     return out
 
 

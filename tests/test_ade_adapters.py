@@ -214,6 +214,38 @@ def test_basement_full_lifecycle(tmp_path):
             ade_basement.call("bad", "cmd")
 
 
+def test_basement_working_clock_keeps_its_start(tmp_path):
+    """tmux's window_activity moves while an agent works: stateStartedAt stays when it started working, and restarts on a
+    new state (a done turn reads its own, newer time)."""
+    rows = {"t": ("⠋ Working", "1700000")}
+
+    def fake_tmux(*args):
+        return "\t".join(["%2", "mc-b", "/w/widgets", *rows["t"]]) + "\n" if args[:2] == ("list-panes", "-a") else ""
+
+    def since():
+        return ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"]
+
+    with (
+        mock.patch.object(ade_basement, "STARTS", tmp_path / "work-starts.json"),
+        mock.patch.object(ade_basement, "REPOS", tmp_path / "repos.json"),
+        mock.patch("ade_common.GOALS", tmp_path / "goals.json"),
+        mock.patch("importers.first_run"),
+        mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=_fake_git_info),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+    ):
+        assert since() == 1700000000
+        rows["t"] = ("⠙ Working", "1700042")
+        assert since() == 1700000000  # still working: the clock doesn't restart
+        rows["t"] = ("✳ Claude", "1700050")
+        assert since() == 1700050000
+        rows["t"] = ("⠋ Working", "1700060")
+        assert since() == 1700060000  # a new turn: a new start
+        (tmp_path / "work-starts.json").write_text("[]")
+        assert since() == 1700060000  # a bad file: last activity, never an error
+
+
 def test_basement_detects_codex_and_agy_panes(tmp_path):
     rows = "\n".join([
         "\t".join(["%1", "mc-a", "/w/feat-1", "my-codex-task", "1700001", "codex"]),
