@@ -1950,3 +1950,50 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     check("Glance: a question change recounts from the last pucks, keeping the meters and clearing stale prompt",
           g.counts.needs == before.needs + 1 && !g.meters.isEmpty && g.prompt == nil && g.promptMore == 0)
 }
+
+/// The open glance re-inks when light/dark flips under it: drawn after a flip, it matches a glance opened fresh in that appearance,
+/// plan-meter rows (name, mark, %) included. They kept the old ink once (#282's verify: near-white names on white).
+func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
+    let keep = ud.string(forKey: "appearance"), keepApp = NSApp.appearance
+    defer { c.restyle { ud.set(keep, forKey: "appearance") }; NSApp.appearance = keepApp }
+    let g = Glance()
+    g.update(usage: [["id": "claude", "name": "Claude", "state": "ok", "windows": [["label": "5h", "pct": 42], ["label": "Week", "pct": 81]]],
+                     ["id": "codex", "name": "Codex", "state": "failed", "windows": [["label": "5h", "pct": 100]]]], asked: [])
+    func flip(_ mode: String) { c.restyle { ud.set(mode, forKey: "appearance") }; NSApp.appearance = appAppearance }  // as Settings › Appearance does
+    func open() -> (NSWindow, NSHostingView<GlanceView>) {
+        let h = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
+        let w = NSWindow(contentRect: NSRect(origin: .zero, size: h.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
+        w.contentView = h
+        return (w, h)
+    }
+    func draw(_ h: NSHostingView<GlanceView>) -> NSBitmapImageRep? {
+        h.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date() + 0.4)
+        guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return nil }
+        h.cacheDisplay(in: h.bounds, to: rep)
+        return rep
+    }
+    /// Pixels whose colour differs by more than antialiasing noise (any channel off by > 40 of 255).
+    func differ(_ a: NSBitmapImageRep?, _ b: NSBitmapImageRep?) -> Int {
+        guard let a, let b, a.pixelsWide == b.pixelsWide, a.pixelsHigh == b.pixelsHigh else { return -1 }
+        var n = 0
+        for y in 0..<a.pixelsHigh { for x in 0..<a.pixelsWide {
+            guard let p = a.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), let q = b.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+            if max(abs(p.redComponent - q.redComponent), abs(p.greenComponent - q.greenComponent), abs(p.blueComponent - q.blueComponent)) > 40.0 / 255 { n += 1 }
+        } }
+        return n
+    }
+    check("glance render: the test has plan meters to draw", g.meters.count == 2)
+    for (from, to) in [("dark", "light"), ("light", "dark")] {
+        flip(from)
+        let (w, h) = open()
+        _ = draw(h)
+        flip(to)
+        let flipped = draw(h)
+        w.contentView = nil
+        let (w2, h2) = open()
+        let fresh = draw(h2)
+        w2.contentView = nil
+        let n = differ(flipped, fresh)
+        check("glance render: open in \(from), flipped to \(to), it draws as one opened in \(to) (\(n) pixels differ)", n == 0)
+    }
+}
