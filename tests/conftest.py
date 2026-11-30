@@ -47,6 +47,8 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         monkeypatch.setattr(gl, "CONFIG", cfg)
         monkeypatch.setattr(gl, "BOT", cfg["review_bot"])
         monkeypatch.setattr(gl, "ME", "octo")
+        monkeypatch.setattr(gl, "REPO_MAIN", {})  # project -> main checkout: never another test's repos
+        monkeypatch.setattr(gl, "UNTRUSTED", {})
 
     bindings: dict[str, dict[str, object]] = {
         "ade_common": {"GOALS": home / "goals.json"},
@@ -65,6 +67,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "last_agent": {"HOME": home, "FILE": home / "last_agent.json"},
         "lifestage": {"STATE": home, "CHECKS": home / "checks"},
         "orchestrate": {"LOG": home / "log.jsonl"},
+        "trust": {"HOME": home, "STORE": home / "trusted_playbooks.json"},
         "usage": {"STATE": home},
         "ws_state": {"STATE": home, "DIR": home / "state", "MEMORY": home / "memory"},
     }

@@ -17,8 +17,8 @@ draft → no repo in the ADE for its project (pinged once per project) → branc
 (pinged) → at most CAP creates per run.
 
 Authored MRs check out their source branch tracking origin; review MRs get `mr-<N>` from the MR head
-ref. Goal "Merge !N: <title>" / "Review !N: <title>", no agent, `--setup skip`: the lifecycle decides
-what happens next. greenlight.py stays read-only; this file owns ~/.greenlight/dismissed.json and adopt.json.
+ref. Goal "Merge !N: <title>" / "Review !N: <title>", no agent, `--setup skip` (Orca's own setup): the lifecycle decides
+what happens next. The repo's `.greenlight.json` setup runs in it only once you've approved it (trust.py). greenlight.py stays read-only; this file owns ~/.greenlight/dismissed.json and adopt.json.
 
 Stdlib only. Needs `glab` (GitLab repos) and/or `gh` (GitHub repos) authenticated; blocking.py is GitLab-only.
 """
@@ -455,7 +455,7 @@ def create(c):
             git(path, "update-ref", "-d", tmp_ref, check=False)
     wt = (res.get("worktree") or res)
     branch = ensure_branch(wt["path"], want, upstream) if wt.get("path") else None
-    return {"path": wt.get("path"), "branch": branch}
+    return {"path": wt.get("path"), "branch": branch, **({"setup_error": str(res["error"])[-300:]} if res.get("error") else {})}
 
 
 def log(entry):
@@ -487,7 +487,8 @@ def apply(p):
             created[c["key"]] = now
             r = greenlight.ref(c["forge"], c["iid"])
             log({"ws": c["name"], "mr": r, "did": "adopt", "project": c["project"], "role": c["role"]})
-            greenlight.note(c["name"], f"adopted {r} ({c['role']}): no workspace existed")
+            greenlight.note(c["name"], f"adopted {r} ({c['role']}): no workspace existed"
+                            + (f"; {out['setup_error']}" if out.get("setup_error") else ""))
         except Exception as e:
             c.update(created=False, error=str(e)[-300:])
             log({"ws": c["name"], "mr": greenlight.ref(c["forge"], c["iid"]), "did": "adopt failed", "error": c["error"]})

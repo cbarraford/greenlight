@@ -21,6 +21,7 @@ import external
 import harness
 import last_agent
 import osc
+import trust
 import ade
 import ade_common
 import bins
@@ -509,7 +510,17 @@ def set_goal(worktree_id, goal):
     ade_common.set_goal(worktree_id, goal)
 
 
-def remove(worktree_id, force=False):
+def _teardown(main, path):
+    """The repo's trusted teardown in the worktree before it goes. Never stops the remove: a failure is a warning."""
+    ran, err = trust.repo_hook("teardown", path, main)
+    if err and err != "untrusted":
+        print(f"native: the repo's teardown failed in {path} ({err}); removing it anyway", file=sys.stderr)
+    return err if ran else None
+
+
+def remove(worktree_id, force=False, hooks=True):
+    """Delete a workspace's worktree (never its branch). hooks: the repo's .greenlight.json teardown runs first, only
+    when trust.py says you approved it (adopt.py's and cleanup.py's removes come through here)."""
     trees = worktrees()
     ws = next((w for w in trees if w["id"] == worktree_id), None)
     if ws is None:
@@ -518,6 +529,8 @@ def remove(worktree_id, force=False):
         raise RuntimeError(f"{worktree_id} is a repo's main checkout: it is never removed")
     if out := outside(ws["path"], [w["path"] for w in trees], idle_ok=True):
         raise RuntimeError(f"{out} runs in {worktree_id} outside Greenlight: it isn't removed under it")
+    if hooks:
+        _teardown(ws["repoId"], ws["path"])
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
     ade_common.set_goal(ws["path"], "")
     with contextlib.suppress(Exception):
@@ -530,10 +543,12 @@ def remove(worktree_id, force=False):
         macos_app.cleanup_workspace(ws["path"])
 
 
-def create(repo, name, base=None, comment="", agent=None, prompt=""):
+def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True):
     """A new worktree of repo (its path, or a known repo's folder name) on branch name; its goal; and, when agent is
     named (as Orca's `worktree create --agent`), that agent launched in it on prompt. A launch that fails leaves the
-    workspace and its goal (greenlight dispatches to it later) and says why in `error`."""
+    workspace and its goal (greenlight dispatches to it later) and says why in `error`. hooks: the repo's
+    .greenlight.json setup runs in it first, only when trust.py says you approved it; one that fails keeps the
+    workspace, starts no agent and says why in `error` (an unapproved one is skipped, pinged, and noted in `warn`)."""
     if not Path(repo).is_absolute():
         named = [r for r in saved() if Path(r).name == repo]
         if len(named) != 1:  # never a folder relative to wherever this runs
@@ -552,6 +567,12 @@ def create(repo, name, base=None, comment="", agent=None, prompt=""):
     if comment:
         ade_common.set_goal(path, comment)
     out: dict = {"worktree": {"id": path, "path": path}}
+    _, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
+    if err == "untrusted":
+        out["warn"] = "the repo's setup isn't approved (trust.py status), so it didn't run"
+    elif err:
+        out["error"] = f"the workspace was made, but the repo's setup failed ({err}): no agent started"
+        return out
     if agent:
         try:
             out["terminal"] = launch(path, agent, prompt)["terminal"]
