@@ -110,3 +110,55 @@ def test_release_sh_resolves_relative_backend_and_out_before_cd(tmp_path):
     assert (tmp_path / "dist" / "out").is_dir()
     assert not (ROOT / "app" / "dist").exists()
 
+
+
+def _fake_sdk(clt, name, macro):
+    mods = clt / "SDKs" / name / "System/Library/Frameworks/SwiftUI.framework/Modules/SwiftUI.swiftmodule"
+    mods.mkdir(parents=True)
+    decl = 'public macro State() = #externalMacro(module: "SwiftUIMacros", type: "StateMacro")' if macro else "public struct State {}"
+    (mods / "arm64e-apple-macos.swiftinterface").write_text(decl + "\n")
+    return clt / "SDKs" / name
+
+
+def _sdk_sh(clt, **extra):
+    env = {k: v for k, v in os.environ.items() if k != "SDKROOT"}
+    env.update(GREENLIGHT_CLT=str(clt), **extra)
+    return subprocess.run(["bash", str(ROOT / "app/sdk.sh")], capture_output=True, text=True, env=env)
+
+
+def test_sdk_sh_falls_back_from_an_sdk_whose_state_is_a_missing_macro(tmp_path):
+    clt = tmp_path / "clt"
+    _fake_sdk(clt, "MacOSX.sdk", macro=True)
+    _fake_sdk(clt, "MacOSX27.0.sdk", macro=True)
+    _fake_sdk(clt, "MacOSX26.5.sdk", macro=False)
+    _fake_sdk(clt, "MacOSX26.10.sdk", macro=False)
+    _fake_sdk(clt, "MacOSX15.5.sdk", macro=False)
+    r = _sdk_sh(clt)
+    assert r.returncode == 0
+    assert r.stdout.strip() == str(clt / "SDKs/MacOSX26.10.sdk")  # the newest usable one, compared as numbers
+    assert "SwiftUI's macro plugin" in r.stderr
+
+    # The plugin present: the default SDK is fine
+    plugins = clt / "usr/lib/swift/host/plugins"
+    plugins.mkdir(parents=True)
+    (plugins / "libSwiftUIMacros.dylib").write_text("")
+    r = _sdk_sh(clt)
+    assert r.returncode == 0 and r.stdout.strip() == str(clt / "SDKs/MacOSX.sdk") and r.stderr == ""
+
+
+def test_sdk_sh_keeps_a_working_default_an_explicit_sdkroot_and_warns_with_none(tmp_path):
+    clt = tmp_path / "clt"
+    _fake_sdk(clt, "MacOSX.sdk", macro=False)
+    _fake_sdk(clt, "MacOSX26.5.sdk", macro=False)
+    r = _sdk_sh(clt)
+    assert r.returncode == 0 and r.stdout.strip() == str(clt / "SDKs/MacOSX.sdk") and r.stderr == ""
+
+    r = _sdk_sh(clt, SDKROOT="/somewhere/Else.sdk")
+    assert r.returncode == 0 and r.stdout.strip() == "/somewhere/Else.sdk"
+
+    bad = tmp_path / "bad"
+    _fake_sdk(bad, "MacOSX.sdk", macro=True)
+    _fake_sdk(bad, "MacOSX27.0.sdk", macro=True)
+    r = _sdk_sh(bad)
+    assert r.returncode == 0 and r.stdout.strip() == str(bad / "SDKs/MacOSX.sdk")
+    assert "warning: no installed SDK" in r.stderr

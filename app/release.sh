@@ -24,6 +24,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app=$work/$name.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+SDKROOT=$(./sdk.sh); export SDKROOT  # an SDK the Command Line Tools can build SwiftUI with
 # Universal: both architectures, each for macOS 14, joined with lipo
 for arch in arm64 x86_64; do
   DEVELOPER_DIR=/Library/Developer/CommandLineTools swiftc -O -target "$arch-apple-macos$min_macos" Sources/*.swift -o "$work/$arch"

@@ -1,7 +1,7 @@
 PY ?= uv run --no-project python
 # An x86_64 make (Intel Homebrew under Rosetta) passes x86_64 to swiftc, which the arm64-only Command Line Tools can't load
 NATIVE := $(shell [ "$$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo arch -arm64)
-SWIFTC = DEVELOPER_DIR=/Library/Developer/CommandLineTools $(NATIVE) swiftc
+SWIFTC = DEVELOPER_DIR=/Library/Developer/CommandLineTools SDKROOT="$$(app/sdk.sh)" $(NATIVE) swiftc
 SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 
@@ -19,7 +19,7 @@ lint: ## ruff bug/security lint, static safety checks, design tokens, JS static 
 	$(PY) scripts/icons.py check
 	$(PY) scripts/diffjs.py check
 	$(PY) scripts/js_lint.py
-	shellcheck -S warning app/build.sh app/bundle.sh app/release.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
+	shellcheck -S warning app/build.sh app/bundle.sh app/release.sh app/sdk.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
 
 check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, Swift evalJS)
 	$(PY) scripts/check_diff_quality.py
