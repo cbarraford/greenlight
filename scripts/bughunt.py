@@ -2200,19 +2200,55 @@ def run_fuzz_matrix(
 # Headless agent runner (uses Greenlight's harness.py with limit fallback)
 # ---------------------------------------------------------------------------
 
-def _strip_codex_write_flags(body: list[str]) -> list[str]:
+_REVIEW_SAFE_HARNESSES = frozenset({"codex", "claude", "agy", "gemini", "opencode"})
+_REVIEW_STRIP_BARE_FLAGS = frozenset({
+    "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--full-auto",
+    "--yolo",
+    "--auto",
+    "--approve-for-me",
+})
+_REVIEW_STRIP_VALUE_FLAGS = frozenset({
+    "--permission-mode",
+    "--add-dir",
+    "--allowedTools",
+    "--sandbox",
+    "-s",
+})
+_REVIEW_UNSAFE_MODES = frozenset({"accept-edits", "auto", "yolo", "full-auto"})
+_REVIEW_UNSAFE_APPROVALS = frozenset({"yolo", "auto_edit", "auto-edit"})
+
+
+def _strip_review_write_flags(body: list[str]) -> list[str]:
+    """Defense-in-depth: strip write/bypass/sandbox-widening flags from any review-mode command."""
     out: list[str] = []
     i = 0
     while i < len(body):
         tok = body[i]
-        if tok in ("--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--yolo"):
+        if tok in _REVIEW_STRIP_BARE_FLAGS:
+            i += 1
+            continue
+        if tok in _REVIEW_STRIP_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in _REVIEW_STRIP_VALUE_FLAGS if flag.startswith("--")):
             i += 1
             continue
         if tok == "-c" and i + 1 < len(body) and body[i + 1].startswith("sandbox_mode="):
             i += 2
             continue
-        if tok.startswith("--sandbox"):
-            i += 1 if "=" in tok else 2
+        if tok == "--mode" and i + 1 < len(body) and body[i + 1] in _REVIEW_UNSAFE_MODES:
+            i += 2
+            continue
+        if tok.startswith("--mode=") and tok.split("=", 1)[1] in _REVIEW_UNSAFE_MODES:
+            i += 1
+            continue
+        if tok == "--approval-mode" and i + 1 < len(body) and body[i + 1] in _REVIEW_UNSAFE_APPROVALS:
+            i += 2
+            continue
+        if tok.startswith("--approval-mode=") and tok.split("=", 1)[1] in _REVIEW_UNSAFE_APPROVALS:
+            i += 1
             continue
         out.append(tok)
         i += 1
@@ -2226,7 +2262,7 @@ def _augment_codex_cmd(
     body = list(cmd[:-1]) if has_stdin else list(cmd)
     extra: list[str] = []
     if mode == "review":
-        body = _strip_codex_write_flags(body)
+        body = _strip_review_write_flags(body)
         extra.extend(["-c", "sandbox_mode=read-only"])
         return [*body, *extra, *(["-"] if has_stdin else [])]
     if mode in ("explore", "patch"):
@@ -2241,6 +2277,22 @@ def _augment_codex_cmd(
     return [*body, *extra, *(["-"] if has_stdin else [])]
 
 
+def _augment_review_cmd(eng: str, cmd: list[str]) -> list[str]:
+    if eng not in _REVIEW_SAFE_HARNESSES:
+        raise ValueError(f"harness {eng!r} does not support read-only review mode")
+    if eng == "codex":
+        return _augment_codex_cmd(cmd, mode="review", add_dirs=None, cwd=None)
+    clean = _strip_review_write_flags(cmd)
+    if eng == "claude":
+        if "--tools" not in clean and not any(t.startswith("--tools=") for t in clean):
+            clean.extend(["--tools", ""])
+        clean.extend(["--disallowedTools", "Edit,Write,NotebookEdit,Bash"])
+    elif eng == "gemini":
+        if "--approval-mode" not in clean and not any(t.startswith("--approval-mode=") for t in clean):
+            clean.extend(["--approval-mode", "default"])
+    return clean
+
+
 def _augment_agent_cmd(
     eng: str,
     cmd: list[str],
@@ -2249,11 +2301,11 @@ def _augment_agent_cmd(
     cwd: Path | None = None,
 ) -> list[str]:
     """Add scoped tool permissions so headless agents can run uitest/tests safely without global bypass."""
+    if mode == "review":
+        return _augment_review_cmd(eng, cmd)
     if eng == "codex":
         return _augment_codex_cmd(cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
     if eng == "agy":
-        if mode == "review":
-            return [tok for tok in cmd if tok != "--dangerously-skip-permissions"]
         extra: list[str] = []
         for d in add_dirs or ():
             extra.extend(["--add-dir", str(d)])
@@ -2264,9 +2316,6 @@ def _augment_agent_cmd(
         return cmd
     is_bypass = bool(harness and harness.conf(eng).get("bypass") is True)
     extra = []
-    if mode == "review":
-        extra.extend(["--disallowedTools", "Edit,Write,NotebookEdit,Bash"])
-        return [*cmd, *extra]
     if mode == "explore":
         extra.extend(["--disallowedTools", "Edit,Write,NotebookEdit"])
         if not is_bypass:
@@ -2318,14 +2367,23 @@ def run_agent_with_fallback(
         return "harness module unavailable", 127, "none"
     candidates = _agent_candidates(agents)
     last_out, last_rc, last_eng = "", 127, candidates[0][0] if candidates else "none"
+    use_tools = mode != "review"
     for idx, (eng, model, effort) in enumerate(candidates):
         last_eng = eng
         has_next = idx + 1 < len(candidates)
         try:
-            if model is None and effort is None:
-                cmd, stdin_text = harness.argv(eng, prompt, stream=False)
-            else:
-                cmd, stdin_text = harness.argv(eng, prompt, model=model, effort=effort, stream=False)
+            argv_kw: dict[str, Any] = {"stream": False, "tools": use_tools}
+            if model is not None:
+                argv_kw["model"] = model
+            if effort is not None:
+                argv_kw["effort"] = effort
+            try:
+                cmd, stdin_text = harness.argv(eng, prompt, **argv_kw)
+            except TypeError:
+                if not use_tools:
+                    raise ValueError(f"harness {eng!r} does not support toolless review mode") from None
+                argv_kw.pop("tools", None)
+                cmd, stdin_text = harness.argv(eng, prompt, **argv_kw)
             cmd = _augment_agent_cmd(eng, cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
             p = subprocess.run(
                 cmd, input=stdin_text, cwd=str(cwd), text=True,
@@ -2341,9 +2399,14 @@ def run_agent_with_fallback(
         except (ValueError, OSError) as e:
             last_out, last_rc = str(e), 127
             if has_next and hasattr(harness, "_emit_fallback"):
-                harness._emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], "missing")
+                reason = "unavailable" if isinstance(e, ValueError) else "missing"
+                harness._emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], reason)
             continue
         if last_rc == 0:
+            if eng == "agy" and hasattr(harness, "answer"):
+                unwrapped = harness.answer("agy", last_out)
+                if unwrapped or '"event"' in last_out:
+                    last_out = unwrapped
             if hasattr(harness, "clear_limit"):
                 harness.clear_limit(eng)
             return last_out, 0, eng
@@ -2856,6 +2919,25 @@ def _validate_repro_args(norm: str, rest: list[str]) -> bool:
     return rest == []
 
 
+_EXCLUDED_REPRO_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py"})
+
+
+def _tmux_socket_exists(socket_name: str) -> bool:
+    uid = os.getuid()
+    dirs = [d for d in (os.environ.get("TMUX_TMPDIR"), "/tmp", tempfile.gettempdir()) if d]  # noqa: S108 - tmux default socket dir
+    return any((Path(d) / f"tmux-{uid}" / socket_name).exists() for d in dict.fromkeys(dirs))
+
+
+def _kill_tmux_socket(socket_name: str) -> None:
+    if not socket_name or not _tmux_socket_exists(socket_name):
+        return
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([tmux_bin, "-L", socket_name, "kill-server"], capture_output=True, timeout=5)
+
+
 def _validate_repro_target(prog: str, target: str, rest: list[str], repo_dir: Path) -> tuple[str, str, str] | None:
     if not target or target.startswith(("-", "/", "~")) or ".." in target or "\\" in target:
         return None
@@ -2864,7 +2946,11 @@ def _validate_repro_target(prog: str, target: str, rest: list[str], repo_dir: Pa
     if not resolved.is_relative_to(repo_dir.resolve()) or not resolved.is_file():
         return None
     if prog in ("python3", "python"):
-        is_test = norm.startswith("tests/test_") and norm.endswith(".py")
+        is_test = (
+            norm.startswith("tests/test_")
+            and norm.endswith(".py")
+            and Path(norm).name not in _EXCLUDED_REPRO_TESTS
+        )
         if (norm not in _SAFE_REPRO_PY_SCRIPTS and not is_test) or not _validate_repro_args(norm, rest):
             return None
         return sys.executable, "python3", norm
@@ -2896,12 +2982,26 @@ def _verify_llm_repro_cmd(item: dict[str, Any], repo_dir: Path = ROOT) -> tuple[
     argv, display_cmd = parsed
     if argv[0] == "node" and not shutil.which("node"):
         return False, None, ""
+    tmux_sock = f"gl-repro-{os.getpid()}"
     try:
         with _detached_explore_worktree(repo_dir) as repro_wt, tempfile.TemporaryDirectory(prefix="gl-bughunt-repro-") as tmp:
+            tmp_p = Path(tmp)
+            home_dir = tmp_p / "home"
+            dev_home = tmp_p / "dev-home"
+            home_dir.mkdir(parents=True, exist_ok=True)
+            dev_home.mkdir(parents=True, exist_ok=True)
             env = _playwright_env(repro_wt) if argv[0] == "node" else dict(os.environ)
-            env["GREENLIGHT_HOME"] = str(Path(tmp) / "home")
+            env.pop("GREENLIGHT_RUN", None)
+            env["GREENLIGHT_HOME"] = str(home_dir)
+            env["GREENLIGHT_DEV_HOME"] = str(dev_home)
             env["GREENLIGHT_USAGE"] = "off"
-            cp = subprocess.run(argv, cwd=str(repro_wt), env=env, capture_output=True, text=True, timeout=60)
+            env["GREENLIGHT_ME"] = "octo"
+            env["GREENLIGHT_ADE"] = "native"
+            env["GREENLIGHT_TMUX_SOCKET"] = tmux_sock
+            try:
+                cp = subprocess.run(argv, cwd=str(repro_wt), env=env, capture_output=True, text=True, timeout=60)
+            finally:
+                _kill_tmux_socket(tmux_sock)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return False, None, ""
     if cp.returncode in (0, 2, 126, 127):
@@ -2960,13 +3060,20 @@ def _detached_explore_worktree(repo_dir: Path):
         added = True
         yield explore_wt
     finally:
-        if added:
+        rm_ok = False
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            rm = subprocess.run(
+                ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(explore_wt)],
+                capture_output=True, timeout=30,
+            )
+            rm_ok = rm.returncode == 0
+        shutil.rmtree(explore_wt, ignore_errors=True)
+        if not added or not rm_ok:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
-                    ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(explore_wt)],
+                    ["git", "-C", str(repo_dir), "worktree", "prune"],
                     capture_output=True, timeout=30,
                 )
-        shutil.rmtree(explore_wt, ignore_errors=True)
 
 
 def _build_llm_findings(
@@ -4426,10 +4533,21 @@ def run_pr_reaper(
     return reaped
 
 
-def _run_reaper_phase(args: Any, base_ref: str, track_status: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+def _run_reaper_phase(
+    args: Any,
+    base_ref: str,
+    track_status: dict[str, dict[str, Any]],
+    *,
+    disk_ok: bool = True,
+    free_gb: float = -1.0,
+) -> list[dict[str, Any]]:
     if getattr(args, "skip_reap", False):
         track_status["pr_reaper"] = {"status": "skipped", "detail": "--skip-reap"}
         _emit_bughunt_diag("pr_reaper", status="skipped")
+        return []
+    if not disk_ok:
+        track_status["pr_reaper"] = {"status": "blocked", "detail": f"low disk ({free_gb} GB < {MIN_DISK_GB} GB)"}
+        _emit_bughunt_diag("pr_reaper", status="blocked")
         return []
     reap_status: dict[str, Any] = {}
     return _run_track_isolated(
@@ -4595,7 +4713,7 @@ def _run_nightly_locked(args: Any, fixtures: tuple[str, ...], home: Path) -> int
     disk_ok, free_gb = _check_disk_free_gb(home, min_gb=MIN_DISK_GB)
 
     with diag.span("bughunt", phase="full"):
-        _run_reaper_phase(args, base_ref, track_status)
+        _run_reaper_phase(args, base_ref, track_status, disk_ok=disk_ok, free_gb=free_gb)
 
         if args.skip_baseline:
             track_status["baseline"] = {"status": "skipped", "detail": "--skip-baseline"}

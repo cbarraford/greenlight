@@ -2,6 +2,7 @@
 """Unit tests for scripts/bughunt.py and the extended stress/chaos fixtures in scripts/uitest.py."""
 import argparse
 import atexit
+import contextlib
 import json
 import os
 import plistlib
@@ -2394,3 +2395,138 @@ def test_phase3_reaper_diag_telemetry_and_html_dossier(tmp_path):
         assert "/Users/" not in raw_ev and "/home/" not in raw_ev, raw_ev
     patch_ev = next(ev for ev in bughunt_events if ev.get("phase") == "patch" and ev.get("outcome") == "opened")
     assert "engine" not in patch_ev and patch_ev["score"] == 4.5 and patch_ev["tier"] == "web"
+
+
+def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(tmp_path):
+    # 1. mode="review" strips write/bypass flags across ALL supported harnesses and rejects pi/unknown
+    agy_clean = bughunt._augment_agent_cmd(
+        "agy",
+        ["agy", "--mode", "accept-edits", "--mode=auto", "--dangerously-skip-permissions", "--add-dir", "/tmp", "--approve-for-me"],
+        mode="review",
+    )
+    assert agy_clean == ["agy"], agy_clean
+
+    claude_clean = bughunt._augment_agent_cmd(
+        "claude",
+        ["claude", "-p", "--permission-mode", "bypassPermissions", "--allowedTools", "Bash", "--add-dir", "/tmp"],
+        mode="review",
+    )
+    assert "--permission-mode" not in claude_clean and "bypassPermissions" not in claude_clean
+    assert "--allowedTools" not in claude_clean and "--add-dir" not in claude_clean
+    assert "--tools" in claude_clean and "" in claude_clean
+    assert "--disallowedTools" in claude_clean
+
+    gemini_clean = bughunt._augment_agent_cmd(
+        "gemini",
+        ["gemini", "--approval-mode", "yolo", "--approval-mode=auto_edit", "--skip-trust", "--add-dir", "/tmp"],
+        mode="review",
+    )
+    assert "yolo" not in gemini_clean and "auto_edit" not in gemini_clean and "--add-dir" not in gemini_clean
+    assert "--approval-mode" in gemini_clean and "default" in gemini_clean
+
+    opencode_clean = bughunt._augment_agent_cmd(
+        "opencode",
+        ["opencode", "run", "--auto", "-s", "sess1", "--approve-for-me"],
+        mode="review",
+    )
+    assert opencode_clean == ["opencode", "run"], opencode_clean
+
+    codex_clean = bughunt._augment_agent_cmd(
+        "codex",
+        ["codex", "exec", "-s", "danger-full-access", "--add-dir", "/tmp", "--approve-for-me", "-"],
+        mode="review",
+    )
+    assert "-s" not in codex_clean and "danger-full-access" not in codex_clean and "--add-dir" not in codex_clean
+    assert codex_clean[-3:] == ["-c", "sandbox_mode=read-only", "-"], codex_clean
+
+    for unsupported in ("pi", "unknown-harness"):
+        try:
+            bughunt._augment_agent_cmd(unsupported, [unsupported, "-p"], mode="review")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for unsupported review harness {unsupported!r}")
+
+    # 2. run_agent_with_fallback passes tools=False in mode="review", skips pi cleanly, and unwraps agy NDJSON
+    seen_argv_calls: list[tuple[str, bool]] = []
+    real_argv = bughunt.harness.argv
+
+    def _spy_argv(name, text, **kw):
+        seen_argv_calls.append((name, kw.get("tools", True)))
+        return real_argv(name, text, **kw)
+
+    agy_stream = "\n".join([
+        json.dumps({"event": "thought", "text": "thinking"}),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": '{"verdict":"pass"}'}}),
+    ])
+    with mock.patch.object(bughunt.harness, "argv", side_effect=_spy_argv), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess(["agy"], 0, agy_stream, "")):
+        out, rc, eng = bughunt.run_agent_with_fallback("Review diff", cwd=tmp_path, agents=["pi", "agy"], mode="review")
+    assert rc == 0 and eng == "agy" and out == '{"verdict":"pass"}', (out, rc, eng)
+    assert seen_argv_calls == [("pi", False), ("agy", False)], seen_argv_calls
+
+    # 3. _run_reaper_phase blocks cleanly on disk_ok=False without invoking reap_fixed_draft_prs
+    fake_bq = mock.Mock()
+    ts: dict = {}
+    with mock.patch.object(bughunt, "bq", fake_bq):
+        res_disk = bughunt._run_reaper_phase(
+            argparse.Namespace(skip_reap=False, dry_run=False), "HEAD", ts, disk_ok=False, free_gb=1.25,
+        )
+    assert res_disk == [] and ts["pr_reaper"]["status"] == "blocked" and "1.25" in ts["pr_reaper"]["detail"]
+    fake_bq.reap_fixed_draft_prs.assert_not_called()
+
+    # 4. _validate_repro_target excludes UI_SUITES; _verify_llm_repro_cmd isolates env + kills tmux
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    for fname in ("test_uitest.py", "test_uitest_l1.py", "test_repro_iso.py"):
+        (repo / "tests" / fname).write_text("import sys; sys.exit(1)\n")
+    assert bughunt._parse_safe_repro_cmd("python3 tests/test_uitest.py", repo_dir=repo) is None
+    assert bughunt._parse_safe_repro_cmd("python3 tests/test_uitest_l1.py", repo_dir=repo) is None
+    assert bughunt._parse_safe_repro_cmd("python3 tests/test_repro_iso.py", repo_dir=repo) is not None
+
+    captured_env: dict[str, str] = {}
+    captured_dirs: dict[str, bool] = {}
+    tmux_killed: list[str] = []
+
+    @contextlib.contextmanager
+    def _fake_wt(_repo):
+        yield repo
+
+    def _fake_repro_run(cmd, *, cwd, env, capture_output, text, timeout):
+        captured_env.update(env)
+        captured_dirs["home"] = Path(env["GREENLIGHT_HOME"]).is_dir()
+        captured_dirs["dev"] = Path(env["GREENLIGHT_DEV_HOME"]).is_dir()
+        return subprocess.CompletedProcess(cmd, 1, "", "AssertionError: boom")
+
+    with mock.patch.dict(os.environ, {"GREENLIGHT_RUN": "parent-run"}), \
+         mock.patch.object(bughunt, "_detached_explore_worktree", side_effect=_fake_wt), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=_fake_repro_run), \
+         mock.patch.object(bughunt, "_kill_tmux_socket", side_effect=lambda s: tmux_killed.append(s)):
+        ok_rep, disp, detail = bughunt._verify_llm_repro_cmd({"repro_cmd": "python3 tests/test_repro_iso.py"}, repo_dir=repo)
+    assert ok_rep is True and disp == "python3 tests/test_repro_iso.py" and "AssertionError" in detail
+    assert captured_dirs == {"home": True, "dev": True}
+    assert "GREENLIGHT_RUN" not in captured_env
+    assert captured_env["GREENLIGHT_ME"] == "octo" and captured_env["GREENLIGHT_ADE"] == "native"
+    assert captured_env["GREENLIGHT_USAGE"] == "off"
+    assert captured_env["GREENLIGHT_TMUX_SOCKET"].startswith("gl-repro-")
+    assert tmux_killed == [captured_env["GREENLIGHT_TMUX_SOCKET"]]
+
+    # 5. _detached_explore_worktree cleans up with remove --force + prune on add timeout
+    wt_calls: list[list[str]] = []
+
+    def _fake_wt_timeout(cmd, *a, **kw):
+        wt_calls.append(list(cmd))
+        if "add" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with mock.patch.object(bughunt.subprocess, "run", side_effect=_fake_wt_timeout):
+        try:
+            with bughunt._detached_explore_worktree(tmp_path):
+                pass
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            raise AssertionError("expected TimeoutExpired")
+    assert any("remove" in c and "--force" in c for c in wt_calls), wt_calls
+    assert any("prune" in c for c in wt_calls), wt_calls

@@ -11,7 +11,9 @@ from pathlib import Path
 
 import audit
 import bughunt_quality as bq
+import diag
 import harness
+import pytest
 import tryout
 
 
@@ -436,7 +438,8 @@ def test_reap_fixed_draft_prs_closes_fixed_and_keeps_failing(git_repo, tmp_path,
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return real_run(cmd, *a, **kw)
 
-    monkeypatch.setattr(bq.shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else real_run.__module__ and __import__("shutil").which(name))
+    real_which = bq.shutil.which
+    monkeypatch.setattr(bq.shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else real_which(name))
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     # Dry-run: never posts comment or closes PR
@@ -526,3 +529,237 @@ def test_cli_pick_reviewer_and_reap(monkeypatch, capsys, gl_home):
     assert bq.main(["reap", "--dry-run"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2[0]["pr"] == 7
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for PR #268 review findings (#86 & #87)
+# ---------------------------------------------------------------------------
+
+def test_deterministic_contracts_strict_skip_regex_and_malformed_diff(monkeypatch, gl_home):
+    # Benign "skip" tokens in tests (CLI flags, comments) must NOT trigger hard demote
+    benign_diff = (
+        "diff --git a/tests/test_flags.py b/tests/test_flags.py\n"
+        "--- a/tests/test_flags.py\n"
+        "+++ b/tests/test_flags.py\n"
+        "@@ -1,2 +1,7 @@\n"
+        " def test_cli_flags():\n"
+        "+    # Graceful skip when bq is None\n"
+        "+    flags = ['--skip-git-repo-check', '--dangerously-skip-permissions', '--skip-llm', '--skip-reap']\n"
+        "+    assert len(flags) == 4\n"
+    )
+    ok, reasons = bq._check_deterministic_contracts(benign_diff, goal="Test CLI flags")
+    assert ok is True and reasons == [], reasons
+
+    # Real test-skip/focus directives MUST trigger GenuineFix hard-demote
+    for directive in (
+        "@pytest.mark.skip(reason='flaky')",
+        "pytest.skip('later')",
+        "@unittest.skip('later')",
+        "@unittest.skipIf(True, 'no')",
+        "@pytest.mark.xfail",
+        "it.skip('broken', () => {})",
+        "describe.only('focus', () => {})",
+        "t.Skip('go')",
+        "@Disabled",
+        "@Ignore",
+    ):
+        bad_diff = (
+            "diff --git a/tests/test_bad.py b/tests/test_bad.py\n"
+            "--- a/tests/test_bad.py\n"
+            "+++ b/tests/test_bad.py\n"
+            "@@ -1 +1,2 @@\n"
+            f"+{directive}\n"
+        )
+        ok_bad, reasons_bad = bq._check_deterministic_contracts(bad_diff, goal="Fix")
+        assert ok_bad is False and any("Skip/only directive added" in r for r in reasons_bad), (directive, reasons_bad)
+
+    # ValueError from audit.secrets on malformed diff header is caught cleanly inside _run_patch_contracts
+    monkeypatch.setattr(audit, "secrets", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("ambiguous diff header")))
+    ok_err, crit_err, reasons_err = bq._run_patch_contracts("diff --git a/x b/x\n", "Fix", ["x"])
+    assert ok_err is False and crit_err is True and any("SafeToPublish:" in r for r in reasons_err)
+
+
+def test_leak_re_pre_send_guard_and_sanitization(git_repo, monkeypatch, gl_home):
+    # Private term in leak.re blocks BEFORE audit.contracts or reviewer is called
+    (gl_home / "leak.re").write_text("topsecretcodename\n")
+    diag._leak = False
+    try:
+        wt = _make_patch_repo(git_repo, "rev-leak", "scripts/foo.py", "VAL = 'topsecretcodename'\n")
+        contracts_called: list[bool] = []
+        runner_called: list[bool] = []
+        monkeypatch.setattr(audit, "contracts", lambda *a, **kw: contracts_called.append(True) or {"ok": True, "failed": []})
+
+        finding = {"title": "Fix bug", "oracle": "python_exception", "summary": "Clean summary", "where": "scripts/foo.py"}
+        res = bq.review_and_grade_patch(
+            wt, "base-ref", finding, "claude",
+            runner=lambda *_a, **_kw: runner_called.append(True) or ("{}", 0, "codex"),
+            agents=["claude", "codex"],
+        )
+        assert res["ok"] is False and res["verdict"] == "demote"
+        assert not contracts_called and not runner_called
+        assert "topsecretcodename" not in res["feedback"]
+        assert "topsecretcodename" not in res["summary_md"]
+
+        # Private term in finding metadata also blocks before sending
+        wt_clean = _make_patch_repo(git_repo, "rev-leak-finding", "scripts/foo.py", "VAL = 1\n")
+        finding_leak = {"title": "Crash in topsecretcodename", "oracle": "python_exception", "summary": "Boom", "where": "scripts/foo.py"}
+        res_f = bq.review_and_grade_patch(
+            wt_clean, "base-ref", finding_leak, "claude",
+            runner=lambda *_a, **_kw: runner_called.append(True) or ("{}", 0, "codex"),
+            agents=["claude", "codex"],
+        )
+        assert res_f["ok"] is False and res_f["verdict"] == "demote" and not contracts_called and not runner_called
+
+        # _sanitize_text redacts leak.re matches
+        assert "topsecretcodename" not in bq._sanitize_text("see topsecretcodename here")
+        assert "<redacted>" in bq._sanitize_text("see topsecretcodename here")
+
+        # Invalid leak.re fails closed
+        (gl_home / "leak.re").write_text("[unclosed\n")
+        diag._leak = False
+        res_inv = bq.review_and_grade_patch(
+            wt_clean, "base-ref", finding, "claude",
+            runner=lambda *_a, **_kw: runner_called.append(True) or ("{}", 0, "codex"),
+            agents=["claude", "codex"],
+        )
+        assert res_inv["ok"] is False and res_inv["verdict"] == "demote" and not contracts_called and not runner_called
+    finally:
+        (gl_home / "leak.re").unlink(missing_ok=True)
+        diag._leak = False
+
+
+def test_review_verdict_precedence_nan_scores_agy_ndjson_and_base_ref(git_repo, monkeypatch, gl_home):
+    # Severe scores must demote even when gates_failed > 0
+    ok_v, verd_v = bq._decide_review_verdict(
+        {"average": 1.5, "min_score": 1.5, "verdict": "fail"},
+        req_verdict="repair",
+        critical_contract=False,
+        gates_failed=1,
+    )
+    assert (ok_v, verd_v) == (False, "demote")
+
+    # Non-finite scores (NaN, inf, -inf) must be ignored, never clamped to 5.0
+    parsed = bq._extract_patch_scores({"root_cause": "NaN", "test_rigor": "inf", "minimalism": "-inf", "safety": 4.2})
+    assert list(parsed.keys()) == ["safety"] and parsed["safety"]["score"] == 4.2
+
+    # agy stream-json NDJSON output is unwrapped via harness.answer before JSON parsing
+    wt = _make_patch_repo(git_repo, "rev-agy", "scripts/foo.py", "def ok():\n    return 1\n")
+    monkeypatch.setattr(bq, "_is_harness_ready", lambda eng: eng in ("claude", "agy"))
+    monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
+    review_json = json.dumps({
+        "verdict": "pass",
+        "scores": {"root_cause": 4.5, "test_rigor": 4.0, "minimalism": 4.5, "safety": 4.0},
+        "summary": "Looks good from agy.",
+    })
+    agy_ndjson = "\n".join([
+        json.dumps({"event": "thought", "text": "reviewing"}),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": f"```review-json\n{review_json}\n```"}}),
+    ])
+    res_agy = bq.review_and_grade_patch(
+        wt, "base-ref", {"title": "Fix", "oracle": "python_exception", "summary": "Ok", "where": "scripts/foo.py"},
+        author_engine="claude",
+        runner=lambda *_a, **_kw: (agy_ndjson, 0, "agy"),
+        agents=["claude", "agy"],
+    )
+    assert res_agy["ok"] is True and res_agy["verdict"] == "pass" and res_agy["score"] == 4.25
+
+    # Invalid base_ref fails closed upfront
+    for bad_ref in ("--exec=id", "-bad", "main..HEAD", "bad ref"):
+        with pytest.raises(ValueError):
+            bq.review_and_grade_patch(wt, bad_ref, {}, "claude", agents=["claude"])
+        with pytest.raises(ValueError):
+            bq.reap_fixed_draft_prs(wt, base_ref=bad_ref)
+
+
+def test_reaper_isolation_provenance_helpers_both_symlink_and_worktree_prune(git_repo, tmp_path, monkeypatch, gl_home):
+    # Provenance: missing isCrossRepository fails closed; helper-only & UI-suite PRs skipped
+    assert bq._check_reaper_pr_eligible({
+        "isDraft": True, "headRefName": "bughunt/2026-11-30-aaa", "files": [{"path": "tests/test_a.py"}],
+    })[0] is None
+    assert bq._check_reaper_pr_eligible({
+        "isDraft": True, "isCrossRepository": False, "headRefName": "bughunt/2026-11-30-aaa",
+        "files": [{"path": "tests/conftest.py"}, {"path": "tests/js_harness.cjs"}, {"path": "tests/diff_fuzz.cjs"}, {"path": "tests/test_uitest.py"}, {"path": "tests/test_uitest_l1.py"}],
+    })[0] is None
+
+    # Helper + runnable test: checkout both, run only test_*.py
+    head_ref, checkout_files, runnable_files, err = bq._check_reaper_pr_eligible({
+        "isDraft": True, "isCrossRepository": False, "headRefName": "bughunt/2026-11-30-aaa",
+        "files": [{"path": "tests/conftest.py"}, {"path": "tests/test_real.py"}, {"path": "tests/test_uitest.py"}],
+    })
+    assert head_ref == "bughunt/2026-11-30-aaa" and err == ""
+    assert checkout_files == ["tests/conftest.py", "tests/test_real.py", "tests/test_uitest.py"]
+    assert runnable_files == ["tests/test_real.py"]
+
+    # _build_reaper_env strips host credentials and isolates HOME while keeping PATH/UV_CACHE_DIR
+    monkeypatch.setenv("GH_TOKEN", "ghp_secret")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret2")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("GREENLIGHT_RUN", "run-123")
+    env_tmp = tmp_path / "reap-env"
+    env = bq._build_reaper_env(tmp_path, env_tmp)
+    for stripped in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SSH_AUTH_SOCK", "GREENLIGHT_RUN"):
+        assert stripped not in env
+    assert env["HOME"] == str(env_tmp / "home")
+    assert env["GREENLIGHT_HOME"] == str(env_tmp / "gl-home")
+    assert env["GREENLIGHT_DEV_HOME"] == str(env_tmp / "dev-home")
+    assert env.get("PATH") and env.get("UV_CACHE_DIR")
+
+    # Symlink under tests/ is rejected; kind=="both" runs both pytest AND script
+    wt = tmp_path / "fake-wt"
+    (wt / "tests").mkdir(parents=True)
+    outside = tmp_path / "outside.py"
+    outside.write_text("def test_escape():\n    assert True\n")
+    (wt / "tests" / "test_sym.py").symlink_to(outside)
+    assert bq._reap_test_cmds(wt, "tests/test_sym.py") is None
+
+    both_file = wt / "tests" / "test_both.py"
+    both_file.write_text(
+        "def test_pytest_part():\n    assert True\n\n"
+        "if __name__ == '__main__':\n    raise SystemExit(1)\n"
+    )
+    both_cmds = bq._reap_test_cmds(wt, "tests/test_both.py")
+    assert both_cmds is not None and len(both_cmds) == 2
+    real_kill = bq._kill_tmux_socket
+    tmux_killed: list[str] = []
+    monkeypatch.setattr(bq, "_kill_tmux_socket", lambda sock: tmux_killed.append(sock))
+    ok_both, ran_both = bq._run_reaper_tests(wt, ["tests/test_both.py"])
+    assert ok_both is False and ran_both == 2  # pytest passed, __main__ failed!
+    assert len(tmux_killed) == 1 and tmux_killed[0].startswith("gl-reap-")
+
+    # Low disk skips reaper evaluation & evidence before-worktree
+    monkeypatch.setattr(bq, "_has_disk_space", lambda *_a, **_kw: (False, 1.1))
+    pr_skip = bq._evaluate_one_draft_pr(
+        tmp_path,
+        {"number": 99, "isDraft": True, "isCrossRepository": False, "headRefName": "bughunt/2026-11-30-aaa", "files": [{"path": "tests/test_a.py"}]},
+        "origin/main", "abc1234", dry_run=True, repo_args=[],
+    )
+    assert pr_skip["action"] == "skipped" and "low disk" in pr_skip["reason"]
+
+    # _temp_detached_worktree runs worktree remove --force AND worktree prune when add times out
+    git_cmds: list[list[str]] = []
+
+    def fake_wt_run(cmd, *a, **kw):
+        git_cmds.append(list(cmd))
+        if "add" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 60)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_wt_run)
+    with pytest.raises(subprocess.TimeoutExpired), bq._temp_detached_worktree(tmp_path, "origin/main"):
+        pass
+    assert any("remove" in c and "--force" in c for c in git_cmds), git_cmds
+    assert any("prune" in c for c in git_cmds), git_cmds
+
+    # _kill_tmux_socket invokes tmux kill-server when socket exists in TMUX_TMPDIR
+    fake_tmux_root = tmp_path / "tmux-tmp"
+    sock_dir = fake_tmux_root / f"tmux-{bq.os.getuid()}"
+    sock_dir.mkdir(parents=True)
+    (sock_dir / "gl-reap-test").write_text("")
+    monkeypatch.setenv("TMUX_TMPDIR", str(fake_tmux_root))
+    kill_calls: list[list[str]] = []
+    monkeypatch.setattr(bq.shutil, "which", lambda name: "/usr/bin/tmux" if name == "tmux" else None)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **kw: kill_calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    real_kill("gl-reap-test")
+    assert kill_calls == [["/usr/bin/tmux", "-L", "gl-reap-test", "kill-server"]]

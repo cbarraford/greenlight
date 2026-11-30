@@ -22,6 +22,7 @@ import fnmatch
 import html
 import inspect
 import json
+import math
 import os
 import platform
 import re
@@ -66,6 +67,22 @@ _HOME_PATH_RE = re.compile(r"(/(?:Users|home)/[^/\s'\"<>]+|[A-Za-z]:\\+Users\\+[
 _SAFE_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}\Z")
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~-]{1,160}\Z")
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,180}\Z")
+_STRICT_SKIP_ONLY_RE = re.compile(
+    r"(?:@pytest\.mark\.skip(?:if)?\b|pytest\.skip\s*\(|@unittest\.skip(?:If|Unless)?\b|"
+    r"\bskipIf\s*\(|\bskipUnless\s*\(|\bxfail\b|\b(?:it|describe|test)\.skip\s*\(|"
+    r"\.only\s*\(|\bt\.Skip\s*\(|@Disabled\b|@Ignore\b)"
+)
+_MIN_WORKTREE_DISK_GB = 5.0
+_REAPER_STRIP_ENV_EXACT = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GLAB_TOKEN",
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "NPM_TOKEN", "PYPI_TOKEN", "GREENLIGHT_RUN",
+})
+_REAPER_STRIP_ENV_PREFIXES = ("GH_", "GITHUB_", "GITLAB_", "GLAB_", "OPENAI_", "ANTHROPIC_", "AWS_")
+_REAPER_STRIP_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_PASSWORD")
+_REAPER_EXCLUDED_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py"})
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +90,7 @@ _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,180}\Z")
 # ---------------------------------------------------------------------------
 
 def _sanitize_text(text: Any, repo_dir: Path | None = None) -> str:
-    """Strip local home/repo paths and redact secrets/PII from outbound or displayed text."""
+    """Strip local home/repo paths and redact secrets/PII/leak.re matches from outbound or displayed text."""
     s = str(text or "")
     if repo_dir is not None:
         with contextlib.suppress(OSError):
@@ -81,7 +98,46 @@ def _sanitize_text(text: Any, repo_dir: Path | None = None) -> str:
         s = s.replace(str(repo_dir), ".")
     s = s.replace(str(Path.home()), "<home>")
     s = _HOME_PATH_RE.sub("<home>", s)
-    return audit.redact_diff_pii(audit.redact_secrets(s))
+    s = audit.redact_diff_pii(audit.redact_secrets(s))
+    with contextlib.suppress(OSError, re.error):
+        rx = diag.leak(strict=False)
+        if rx is not None:
+            s = rx.sub("<redacted>", s)
+    return s
+
+
+def _validate_git_ref(ref: str) -> str:
+    s = str(ref or "").strip()
+    if not s or s.startswith("-") or ".." in s or not _SAFE_REF_RE.fullmatch(s):
+        raise ValueError(f"invalid git ref: {ref!r}")
+    return s
+
+
+def _has_disk_space(path: Path, min_gb: float = _MIN_WORKTREE_DISK_GB) -> tuple[bool, float]:
+    probe = Path(path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_gb = round(shutil.disk_usage(probe).free / (1024**3), 2)
+    except OSError:
+        return True, -1.0
+    return free_gb >= min_gb, free_gb
+
+
+def _tmux_socket_exists(socket_name: str) -> bool:
+    uid = os.getuid()
+    dirs = [d for d in (os.environ.get("TMUX_TMPDIR"), "/tmp", tempfile.gettempdir()) if d]  # noqa: S108 - tmux default socket dir
+    return any((Path(d) / f"tmux-{uid}" / socket_name).exists() for d in dict.fromkeys(dirs))
+
+
+def _kill_tmux_socket(socket_name: str) -> None:
+    if not socket_name or not _tmux_socket_exists(socket_name):
+        return
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([tmux_bin, "-L", socket_name, "kill-server"], capture_output=True, timeout=5)
 
 
 def _norm_rel(path_str: str) -> str:
@@ -132,29 +188,35 @@ def _git_stdout(repo_dir: Path, *args: str, timeout: int = 20) -> str:
 @contextlib.contextmanager
 def _temp_detached_worktree(repo_dir: Path, ref: str, prefix: str = "gl-bq-wt-"):
     """Create and clean up a detached git worktree at `ref`."""
-    if not ref or ref.startswith("-") or not _SAFE_REF_RE.fullmatch(ref):
-        raise ValueError(f"invalid git ref: {ref!r}")
+    safe_ref = _validate_git_ref(ref)
     wt = Path(tempfile.mkdtemp(prefix=prefix))
     shutil.rmtree(wt, ignore_errors=True)
     added = False
     try:
         cp = subprocess.run(
-            ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt), ref],
+            ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt), safe_ref],
             capture_output=True, text=True, timeout=60,
         )
         if cp.returncode != 0:
             err = (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()
-            raise RuntimeError(f"git worktree add failed for {ref}: {err[:200]}")
+            raise RuntimeError(f"git worktree add failed for {safe_ref}: {err[:200]}")
         added = True
         yield wt
     finally:
-        if added:
+        rm_ok = False
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            rm = subprocess.run(
+                ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt)],
+                capture_output=True, timeout=30,
+            )
+            rm_ok = rm.returncode == 0
+        shutil.rmtree(wt, ignore_errors=True)
+        if not added or not rm_ok:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
-                    ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt)],
+                    ["git", "-C", str(repo_dir), "worktree", "prune"],
                     capture_output=True, timeout=30,
                 )
-        shutil.rmtree(wt, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -432,25 +494,78 @@ def pick_cross_model_reviewer(author_engine: str, agents: list[str] | None = Non
 # 3. Cross-model patch review & rubric grading (audit.py + verify_grade.py)
 # ---------------------------------------------------------------------------
 
-def _check_deterministic_contracts(diff_text: str) -> tuple[bool, list[str]]:
+def _find_strict_test_skips(diff_text: str) -> list[str]:
+    """Return added lines in test files matching strict skip/focus directives (never bare words like --skip-llm)."""
+    f: str | None = None
+    old: str | None = None
+    hdr = False
+    hits: list[str] = []
+    for line in diff_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.startswith("diff --git "):
+            f, old, hdr = None, None, True
+            continue
+        if hdr:
+            if line.startswith("--- "):
+                old = line[6:] if line.startswith("--- a/") else None
+            elif line.startswith("+++ "):
+                f = line[6:] if line.startswith("+++ b/") else old
+            elif line.startswith("@@"):
+                hdr = False
+            continue
+        if not f or not audit.TEST_FILE_RE.search(f):
+            continue
+        if line.startswith("+") and not line.startswith("+++") and _STRICT_SKIP_ONLY_RE.search(line[1:]):
+            hits.append(f"{f}: {line[1:].strip()[:100]}")
+    return hits
+
+
+def _check_leak_terms(*texts: Any) -> list[str]:
+    """Check owner's private leak.re terms in strict mode (fail closed on hit or invalid/unreadable leak.re)."""
+    try:
+        rx = diag.leak(strict=True)
+    except (OSError, re.error) as e:
+        return [f"SafeToPublish: leak.re unreadable/invalid ({type(e).__name__})"]
+    if rx is None:
+        return []
+    for item in texts:
+        if item and rx.search(str(item)):
+            return ["SafeToPublish: private leak.re term matched"]
+    return []
+
+
+def _check_deterministic_contracts(
+    diff_text: str,
+    goal: str = "",
+    finding: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
     reasons: list[str] = []
+    f_vals = [finding.get(k) for k in ("title", "summary", "where", "oracle", "details")] if isinstance(finding, dict) else []
+    reasons.extend(_check_leak_terms(diff_text, goal, *f_vals))
     sec_hits = audit.secrets(diff_text, diff=True)
     if sec_hits:
         reasons.extend(f"SafeToPublish: {what}" for what, _ in sec_hits[:3])
+    strict_skips = _find_strict_test_skips(diff_text)
+    if strict_skips:
+        reasons.append(f"GenuineFix: Skip/only directive added ({strict_skips[0]})")
     sig = audit.test_signals(diff_text)
     if sig:
-        if "Skip/only added:" in sig:
-            reasons.append(f"GenuineFix: {sig}")
-        else:
-            m = re.search(r"Test files: (\d+) assertion lines removed, (\d+) added", sig)
-            if m and int(m.group(1)) > 0 and int(m.group(2)) < int(m.group(1)):
-                reasons.append(f"GenuineFix: assertions weakened ({sig})")
+        m = re.search(r"Test files: (\d+) assertion lines removed, (\d+) added", sig)
+        if m and int(m.group(1)) > 0 and int(m.group(2)) < int(m.group(1)):
+            reasons.append(f"GenuineFix: assertions weakened ({sig.splitlines()[0]})")
     return not reasons, reasons
 
 
-def _run_patch_contracts(diff_text: str, goal: str, touched_files: list[str]) -> tuple[bool, bool, list[str]]:
+def _run_patch_contracts(
+    diff_text: str,
+    goal: str,
+    touched_files: list[str],
+    finding: dict[str, Any] | None = None,
+) -> tuple[bool, bool, list[str]]:
     """Run deterministic scans + audit.contracts(); returns (ok, critical_violation, reasons)."""
-    det_ok, det_reasons = _check_deterministic_contracts(diff_text)
+    try:
+        det_ok, det_reasons = _check_deterministic_contracts(diff_text, goal=goal, finding=finding)
+    except ValueError as e:
+        return False, True, [f"SafeToPublish: {e}"]
     if not det_ok:
         return False, True, det_reasons
     checks = ("diff_matches_goal", "tests_not_weakened", "no_secrets_or_pii")
@@ -596,7 +711,10 @@ def _extract_patch_scores(raw_scores: Any) -> dict[str, dict[str, Any]]:
             raw_val: Any = v.get("score") if isinstance(v, dict) else v
             if raw_val is None or isinstance(raw_val, bool):
                 continue
-            score = max(verify_grade.SCORE_MIN, min(verify_grade.SCORE_MAX, float(raw_val)))
+            val = float(raw_val)
+            if not math.isfinite(val):
+                continue
+            score = max(verify_grade.SCORE_MIN, min(verify_grade.SCORE_MAX, val))
         except (TypeError, ValueError, AttributeError):
             continue
         note = str(v.get("note") or "").strip()[:200] if isinstance(v, dict) else ""
@@ -614,14 +732,12 @@ def _decide_review_verdict(
     min_s = grade.get("min_score")
     if critical_contract:
         return False, "demote"
+    if req_verdict == "demote" or avg is None or avg < 2.5 or (isinstance(min_s, int | float) and min_s < 2.0):
+        return False, "demote"
     if gates_failed > 0:
-        return False, "demote" if req_verdict == "demote" else "repair"
-    if grade.get("verdict") == "pass" and req_verdict not in ("repair", "demote") and isinstance(avg, int | float) and avg >= PATCH_SHIP_BAR:
+        return False, "repair"
+    if grade.get("verdict") == "pass" and req_verdict != "repair" and isinstance(avg, int | float) and avg >= PATCH_SHIP_BAR:
         return True, "pass"
-    if req_verdict == "demote":
-        return False, "demote"
-    if avg is None or avg < 2.5 or (isinstance(min_s, int | float) and min_s < 2.0):
-        return False, "demote"
     return False, "repair"
 
 
@@ -663,15 +779,16 @@ def review_and_grade_patch(
 ) -> dict[str, Any]:
     """Run audit contracts + fresh-context cross-model review and score via verify_grade.grade_bundle."""
     wt = Path(wt_dir)
+    safe_base = _validate_git_ref(base_ref)
     reviewer, cross_model = pick_cross_model_reviewer(author_engine, agents=agents)
-    diff_text = _git_stdout(wt, "diff", f"{base_ref}..HEAD", timeout=30)
-    touched = [line.strip() for line in _git_stdout(wt, "diff", "--name-only", f"{base_ref}..HEAD", timeout=15).splitlines() if line.strip()]
+    diff_text = _git_stdout(wt, "diff", f"{safe_base}..HEAD", "--", timeout=30)
+    touched = [line.strip() for line in _git_stdout(wt, "diff", "--name-only", f"{safe_base}..HEAD", "--", timeout=15).splitlines() if line.strip()]
     tier_info = verify_grade.classify_diff(touched)
     touches_app = any(_is_app_ui_file(f) for f in touched) or bool(tier_info.get("ux_required"))
     req_dims = (*PATCH_DIMS, "ux_craft") if touches_app else PATCH_DIMS
     goal = f"{finding.get('title', '')}: {finding.get('summary', '')}".strip(": ")
 
-    contracts_ok, critical_contract, contract_reasons = _run_patch_contracts(diff_text, goal, touched)
+    contracts_ok, critical_contract, contract_reasons = _run_patch_contracts(diff_text, goal, touched, finding=finding)
     if critical_contract:
         fb = "; ".join(contract_reasons)
         md = _format_review_summary_md("demote", 0.0, reviewer, cross_model, author_engine, {}, contract_reasons, fb, wt)
@@ -683,6 +800,10 @@ def review_and_grade_patch(
 
     prompt = _build_review_prompt(finding, diff_text, req_dims, wt_dir=wt)
     raw_out, rc, actual_reviewer = _invoke_review_runner(runner, prompt, reviewer)
+    if rc == 0 and actual_reviewer == "agy" and isinstance(raw_out, str):
+        unwrapped = harness.answer("agy", raw_out)
+        if unwrapped or '"event"' in raw_out:
+            raw_out = unwrapped
     payload = _parse_review_payload(raw_out) if rc == 0 else None
     patch_scores = _extract_patch_scores((payload or {}).get("scores"))
     missing = [d for d in req_dims if d not in patch_scores]
@@ -796,12 +917,16 @@ def collect_app_tryout_evidence(
     after_shots, after_tel, unproven = _capture_shots_safe(Path(wt_dir), after_dir)
     before_shots: list[str] = []
     before_tel: dict[str, Any] = {}
-    try:
-        with _temp_detached_worktree(Path(wt_dir), base_ref, prefix=f"gl-bq-ev-{fp}-") as base_wt:
-            before_shots, before_tel, b_unp = _capture_shots_safe(base_wt, before_dir)
-            unproven.extend(b_unp)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
-        unproven.append(f"before-patch worktree unavailable: {type(e).__name__}")
+    disk_ok, free_gb = _has_disk_space(Path(wt_dir))
+    if not disk_ok:
+        unproven.append(f"before-patch worktree skipped: low disk ({free_gb} GB < {_MIN_WORKTREE_DISK_GB} GB)")
+    else:
+        try:
+            with _temp_detached_worktree(Path(wt_dir), base_ref, prefix=f"gl-bq-ev-{fp}-") as base_wt:
+                before_shots, before_tel, b_unp = _capture_shots_safe(base_wt, before_dir)
+                unproven.extend(b_unp)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+            unproven.append(f"before-patch worktree unavailable: {type(e).__name__}")
 
     before_by_name = {Path(p).name: p for p in before_shots}
     comparisons: list[dict[str, Any]] = []
@@ -829,19 +954,35 @@ def collect_app_tryout_evidence(
 # 5. Stale Draft PR Auto-Reaper
 # ---------------------------------------------------------------------------
 
-def _extract_pr_test_files(pr: dict[str, Any]) -> list[str]:
-    files: list[str] = []
+def _reaper_excluded_tests() -> frozenset[str]:
+    try:
+        import run_py_tests
+        return frozenset(run_py_tests.UI_SUITES)
+    except Exception:  # noqa: BLE001 - fallback when run_py_tests is unavailable
+        return _REAPER_EXCLUDED_TESTS
+
+
+def _extract_pr_test_files(pr: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return (checkout_files, runnable_files) under `tests/`: checkout helpers too, run only `test_*.{py,cjs}` minus UI suites."""
+    excluded = _reaper_excluded_tests()
+    checkout: list[str] = []
+    runnable: list[str] = []
     for item in pr.get("files") or []:
         raw = str(item.get("path") or "") if isinstance(item, dict) else str(item)
         rel = _norm_rel(raw)
-        if _is_safe_rel_path(rel) and rel.startswith("tests/") and rel.endswith((".py", ".cjs")):
-            files.append(rel)
-    return sorted(set(files))
+        if not (_is_safe_rel_path(rel) and rel.startswith("tests/") and rel.endswith((".py", ".cjs"))):
+            continue
+        checkout.append(rel)
+        name = Path(rel).name
+        if name.startswith("test_") and name not in excluded:
+            runnable.append(rel)
+    return sorted(set(checkout)), sorted(set(runnable))
 
 
-def _detect_reaper_node_path(wt: Path) -> str | None:
-    candidates: list[Path] = [wt / "node_modules", Path.home() / "node_modules"]
-    workshop = Path.home() / "workshop"
+def _detect_reaper_node_path(wt: Path, real_home: Path | None = None) -> str | None:
+    base_home = real_home if real_home is not None else Path.home()
+    candidates: list[Path] = [wt / "node_modules", base_home / "node_modules"]
+    workshop = base_home / "workshop"
     if workshop.is_dir():
         candidates.extend(sorted(p / "node_modules" for p in workshop.iterdir() if p.is_dir()))
     for cand in candidates:
@@ -850,30 +991,82 @@ def _detect_reaper_node_path(wt: Path) -> str | None:
     return None
 
 
+def _should_strip_reaper_env(key: str) -> bool:
+    up = key.upper()
+    if up in _REAPER_STRIP_ENV_EXACT:
+        return True
+    return up.startswith(_REAPER_STRIP_ENV_PREFIXES) or up.endswith(_REAPER_STRIP_ENV_SUFFIXES)
+
+
+def _preserve_tool_caches(env: dict[str, str], real_home: Path, tmp_root: Path) -> None:
+    if not env.get("UV_CACHE_DIR"):
+        for cand in (real_home / ".cache" / "uv", real_home / "Library" / "Caches" / "uv"):
+            if cand.is_dir():
+                env["UV_CACHE_DIR"] = str(cand)
+                break
+        else:
+            uv_cache = tmp_root / "uv-cache"
+            uv_cache.mkdir(parents=True, exist_ok=True)
+            env["UV_CACHE_DIR"] = str(uv_cache)
+    if not env.get("UV_PYTHON_INSTALL_DIR"):
+        uv_py = real_home / ".local" / "share" / "uv" / "python"
+        if uv_py.is_dir():
+            env["UV_PYTHON_INSTALL_DIR"] = str(uv_py)
+    if not env.get("PLAYWRIGHT_BROWSERS_PATH"):
+        for cand in (real_home / ".cache" / "ms-playwright", real_home / "Library" / "Caches" / "ms-playwright"):
+            if cand.is_dir():
+                env["PLAYWRIGHT_BROWSERS_PATH"] = str(cand)
+                break
+
+
 def _build_reaper_env(wt: Path, tmp_root: Path) -> dict[str, str]:
-    """Build an isolated environment so PR-supplied tests can never touch real ~/.greenlight or host tmux."""
+    """Build an isolated environment stripping host credentials/HOME so PR tests cannot touch host state."""
+    real_home = Path.home()
     home = tmp_root / "home"
+    gl_home_dir = tmp_root / "gl-home"
     dev_home = tmp_root / "dev-home"
-    home.mkdir(parents=True, exist_ok=True)
-    dev_home.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.pop("GREENLIGHT_RUN", None)
-    env["GREENLIGHT_HOME"] = str(home)
+    xdg_cfg = tmp_root / "xdg-config"
+    xdg_state = tmp_root / "xdg-state"
+    for d in (home, gl_home_dir, dev_home, xdg_cfg, xdg_state):
+        d.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not _should_strip_reaper_env(k)}
+    _preserve_tool_caches(env, real_home, tmp_root)
+    if not env.get("NODE_PATH"):
+        found = _detect_reaper_node_path(wt, real_home=real_home)
+        if found:
+            env["NODE_PATH"] = found
+    env["HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+    env["XDG_STATE_HOME"] = str(xdg_state)
+    env["GREENLIGHT_HOME"] = str(gl_home_dir)
     env["GREENLIGHT_DEV_HOME"] = str(dev_home)
     env["GREENLIGHT_USAGE"] = "off"
     env["GREENLIGHT_ADE"] = "native"
     env["GREENLIGHT_ME"] = "octo"
     env["GREENLIGHT_TMUX_SOCKET"] = f"gl-reap-{os.getpid()}"
-    if not env.get("NODE_PATH"):
-        found = _detect_reaper_node_path(wt)
-        if found:
-            env["NODE_PATH"] = found
     return env
 
 
-def _reap_test_cmd(wt: Path, rel_path: str) -> list[str] | None:
-    full = wt / rel_path
-    if not full.is_file():
+def _is_contained_regular_file(wt: Path, rel_path: str) -> Path | None:
+    """Return `wt / rel_path` only when neither the file nor any parent under `wt` is a symlink and it resolves inside `wt`."""
+    cur = wt
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    if not cur.is_file():
+        return None
+    try:
+        if not cur.resolve().is_relative_to(wt.resolve()):
+            return None
+    except OSError:
+        return None
+    return cur
+
+
+def _reap_test_cmds(wt: Path, rel_path: str) -> list[list[str]] | None:
+    full = _is_contained_regular_file(wt, rel_path)
+    if full is None:
         return None
     if rel_path.endswith(".py"):
         try:
@@ -885,13 +1078,15 @@ def _reap_test_cmd(wt: Path, rel_path: str) -> list[str] | None:
             kind = run_py_tests.classify_test_file(full)
             if kind == "empty":
                 return None
-            if kind in ("pytest", "both"):
-                return run_py_tests.pytest_cmd([full])
-            return run_py_tests.script_cmd(full)
+            if kind == "both":
+                return [run_py_tests.pytest_cmd([full]), run_py_tests.script_cmd(full)]
+            if kind == "pytest":
+                return [run_py_tests.pytest_cmd([full])]
+            return [run_py_tests.script_cmd(full)]
         except Exception:  # noqa: BLE001 - fallback to direct python execution
-            return [sys.executable, str(full)]
+            return [[sys.executable, str(full)]]
     if rel_path.endswith(".cjs") and shutil.which("node"):
-        return ["node", str(full)]
+        return [["node", str(full)]]
     return None
 
 
@@ -900,17 +1095,22 @@ def _run_reaper_tests(wt: Path, test_files: list[str]) -> tuple[bool, int]:
     ran = 0
     with tempfile.TemporaryDirectory(prefix="gl-bq-reap-env-") as env_dir:
         env = _build_reaper_env(wt, Path(env_dir))
-        for rel in test_files:
-            cmd = _reap_test_cmd(wt, rel)
-            if cmd is None:
-                return False, ran
-            ran += 1
-            try:
-                p = subprocess.run(cmd, cwd=str(wt), env=env, capture_output=True, text=True, timeout=180)
-            except (OSError, subprocess.SubprocessError):
-                return False, ran
-            if p.returncode != 0:
-                return False, ran
+        tmux_sock = env.get("GREENLIGHT_TMUX_SOCKET", "")
+        try:
+            for rel in test_files:
+                cmds = _reap_test_cmds(wt, rel)
+                if not cmds:
+                    return False, ran
+                for cmd in cmds:
+                    ran += 1
+                    try:
+                        p = subprocess.run(cmd, cwd=str(wt), env=env, capture_output=True, text=True, timeout=180)
+                    except (OSError, subprocess.SubprocessError):
+                        return False, ran
+                    if p.returncode != 0:
+                        return False, ran
+        finally:
+            _kill_tmux_socket(tmux_sock)
     return ran > 0, ran
 
 
@@ -933,21 +1133,21 @@ def _close_reaped_pr(repo_dir: Path, pr_num: int, base_ref: str, short_sha: str,
     return True, f"regression test(s) pass on {base_ref} ({short_sha})"
 
 
-def _check_reaper_pr_eligible(pr: dict[str, Any]) -> tuple[str | None, list[str], str]:
+def _check_reaper_pr_eligible(pr: dict[str, Any]) -> tuple[str | None, list[str], list[str], str]:
     """Validate draft status, same-repo provenance, `bughunt/*` branch prefix, and runnable test files."""
-    if not pr.get("isDraft"):
-        return None, [], "not a draft PR"
-    if pr.get("isCrossRepository"):
-        return None, [], "cross-repository/fork PR"
+    if pr.get("isDraft") is not True:
+        return None, [], [], "not a draft PR"
+    if pr.get("isCrossRepository") is not False:
+        return None, [], [], "cross-repository/fork PR or unverified provenance"
     head_ref = str(pr.get("headRefName") or "").strip()
     if not head_ref or not _SAFE_BRANCH_RE.fullmatch(head_ref):
-        return None, [], "invalid headRefName"
+        return None, [], [], "invalid headRefName"
     if not head_ref.startswith("bughunt/"):
-        return None, [], "headRefName is not a bughunt/* branch"
-    test_files = _extract_pr_test_files(pr)
-    if not test_files:
-        return None, [], "no runnable tests under tests/"
-    return head_ref, test_files, ""
+        return None, [], [], "headRefName is not a bughunt/* branch"
+    checkout_files, runnable_files = _extract_pr_test_files(pr)
+    if not runnable_files:
+        return None, [], [], "no runnable tests under tests/"
+    return head_ref, checkout_files, runnable_files, ""
 
 
 def _evaluate_one_draft_pr(
@@ -959,9 +1159,12 @@ def _evaluate_one_draft_pr(
     repo_args: list[str],
 ) -> dict[str, Any]:
     pr_num = int(pr.get("number") or 0)
-    head_ref, test_files, skip_reason = _check_reaper_pr_eligible(pr)
+    head_ref, checkout_files, runnable_files, skip_reason = _check_reaper_pr_eligible(pr)
     if head_ref is None:
         return {"pr": pr_num, "action": "skipped", "reason": skip_reason}
+    disk_ok, free_gb = _has_disk_space(repo_dir)
+    if not disk_ok:
+        return {"pr": pr_num, "action": "skipped", "reason": f"low disk ({free_gb} GB < {_MIN_WORKTREE_DISK_GB} GB)"}
 
     try:
         with _temp_detached_worktree(repo_dir, base_ref, prefix=f"gl-bq-reap-{pr_num}-") as wt:
@@ -972,12 +1175,12 @@ def _evaluate_one_draft_pr(
             if ft.returncode != 0:
                 return {"pr": pr_num, "action": "skipped", "reason": f"failed to fetch {head_ref}"}
             co = subprocess.run(
-                ["git", "-C", str(wt), "checkout", "FETCH_HEAD", "--", *test_files],
+                ["git", "-C", str(wt), "checkout", "FETCH_HEAD", "--", *checkout_files],
                 capture_output=True, text=True, timeout=30,
             )
             if co.returncode != 0:
                 return {"pr": pr_num, "action": "skipped", "reason": "failed to checkout PR test files"}
-            all_passed, ran = _run_reaper_tests(wt, test_files)
+            all_passed, ran = _run_reaper_tests(wt, runnable_files)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         return {"pr": pr_num, "action": "skipped", "reason": f"reaper worktree error: {type(e).__name__}"}
 
@@ -997,6 +1200,7 @@ def reap_fixed_draft_prs(
     label: str = "nightly-bug-hunter",
 ) -> list[dict[str, Any]]:
     """Close open nightly Draft PRs whose regression tests now pass on `base_ref`."""
+    safe_base = _validate_git_ref(base_ref)
     root = Path(repo_dir)
     if not shutil.which("gh"):
         return []
@@ -1014,9 +1218,9 @@ def reap_fixed_draft_prs(
         return []
     if not isinstance(prs, list):
         return []
-    short_sha = _git_stdout(root, "rev-parse", "--short", base_ref, timeout=10).strip() or base_ref
+    short_sha = _git_stdout(root, "rev-parse", "--short", "--verify", f"{safe_base}^{{commit}}", timeout=10).strip() or safe_base
     return [
-        _evaluate_one_draft_pr(root, pr, base_ref, short_sha, dry_run, repo_args)
+        _evaluate_one_draft_pr(root, pr, safe_base, short_sha, dry_run, repo_args)
         for pr in prs
         if isinstance(pr, dict) and pr.get("number")
     ]
