@@ -747,6 +747,11 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   6. Footer with quiet links.
 - **Sizing:** it never scrolls inside itself. If content overflows, drop the tiles first.
 - **Inbox overlay:** a 400-wide column anchored top-right under the bar, `bg.raised`, elevation 2, radius `lg`, no scrim. Items are rows (§10.8) with the needs glyph, never cards; an open item's answers are secondary buttons (§10.2) one step up, on `element.hover`, since `bg.raised` is `element.rest` in dark. Empty state: "No questions waiting" (the bar may still count workspaces that need you). Escape or clicking outside closes it.
+- **Decision Queue** (⌘⇧U, the bar's bell): the palette recipe (§10.15, 640 wide, no scrim, no open animation) holding every gate that waits on you, in urgency groups (§10.8 section headers): questions and Chief approvals, waiting agents, Steward drift, merge or sign-off, then updates.
+  - Rows are 32 tall and one line; only the selected row opens (on `element.hover`), showing its text, numbered secondary buttons (a kbd chip each) and a reply field. Glyphs take their status colour only on needs-you items; updates stay `fg.muted`.
+  - Keys: j/k or ↑/↓, 1–9, R, Enter, S (skip to a trailing "Skipped" group), Z (snooze an hour), B (Basement), Esc. Resolving one selects the next in its place.
+  - Merge and a Bash or destructive approval use the two-step confirm (§10.2): the first press arms the danger button with "Press Enter again to confirm …" and the 5s drain.
+  - Empty state (§10.21): the done glyph, "Inbox zero", and one calm line saying what will land here.
 
 ### 10.14 Toast and tooltip
 - **Toast:**
