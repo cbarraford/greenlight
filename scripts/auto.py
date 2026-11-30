@@ -489,7 +489,8 @@ def main():
         tick()
     elif cmd == "watch":
         import microtick
-        microtick.watch(float(sys.argv[sys.argv.index("--interval") + 1]) if "--interval" in sys.argv[:-1] else 2.0)
+        with contextlib.suppress(KeyboardInterrupt):
+            microtick.watch(float(microtick._arg(sys.argv[2:], "--interval", "2")))
     elif cmd == "install" and sys.platform == "darwin":
         f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
         f.parent.mkdir(parents=True, exist_ok=True)

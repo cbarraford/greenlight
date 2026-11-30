@@ -383,6 +383,10 @@ def _record_osc(session: str, text: str, carry: str, state_home: Path, seen: dic
             update["resume"] = {k: v for k, v in ev.items() if k != "osc"}
         elif ev["osc"] in (133, 633) and ev.get("mark") in ("A", "D"):
             update["status"] = None
+            if seen is not None:
+                if edge := osc.finish_transition(seen.get("agent"), "done"):
+                    trigger_microtick(seen.get("cwd") or "", f"pane_{edge}")
+                seen["agent"] = "done"
     if update:
         with contextlib.suppress(OSError, ValueError):
             osc.save_session_state(session, update, home=state_home)

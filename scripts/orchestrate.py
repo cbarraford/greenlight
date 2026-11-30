@@ -3,7 +3,8 @@
 
     orchestrate.py tick [--json] [--workspace <path>]
                                     adopt → scan/report → state cards → next.cmd → goal backfill → dispatch → cleanup
-    orchestrate.py plan [--json]    the same decisions from the last scan, nothing run (no adopt, scan, cleanup or decide calls)
+    orchestrate.py plan [--json] [--workspace <path>]
+                                    the same decisions from the last scan, nothing run (no adopt, scan, cleanup or decide calls)
 
 Each phase is the same step SKILL.md describes, done the same way:
   adopt      `adopt.py apply` (workspaces for open MRs that have none)
@@ -1600,14 +1601,20 @@ def flag_value(argv, name):
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
     if cmd == "plan":
-        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+        workspace = flag_value(sys.argv, "--workspace")
+        if workspace == "":
+            sys.exit("usage: orchestrate.py plan [--json] [--workspace <path>]")
+        peers = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+        if workspace:
+            keyed(peers, migrate=False)
+        rows = target_rows(peers, workspace)
         acts = plan(rows, {}, judge=False)
         print(json.dumps(acts, indent=1) if "--json" in sys.argv else "\n".join(
             f"{a['do']:8} {a['ws']}: " + (a.get("goal") or " ".join(a.get("cmd") or []) or a.get("why") or a.get("sig") or "") for a in acts))
     elif cmd == "tick":
         global TICK_LOCK_FD
         workspace = flag_value(sys.argv, "--workspace")
-        if "--workspace" in sys.argv and not workspace:
+        if workspace == "":
             sys.exit("usage: orchestrate.py tick [--json] [--workspace <path>]")
         greenlight.STATE.mkdir(parents=True, exist_ok=True)
         with open(greenlight.STATE / "orchestrate.lock", "w") as lk:

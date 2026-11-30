@@ -43,7 +43,7 @@ DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cool
 REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "manual"})
 LOCK_BUSY = 75  # orchestrate.py's exit when another tick holds orchestrate.lock
 KEEP_SECS = 7 * 86400  # an idle entry (no trigger for a week) is pruned on drain
-_cfg_cache: tuple[tuple[int, int], dict[str, Any]] | None = None
+_cfg_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
 
 
 def home() -> Path:
@@ -60,11 +60,12 @@ def config() -> dict[str, Any]:
     f = home() / "config.json"
     try:
         st = f.stat()
-        mt = (st.st_mtime_ns, st.st_size)
+        mt = (str(f), st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
+        _cfg_cache = None
         return dict(DEFAULTS)
     if _cfg_cache and _cfg_cache[0] == mt:
-        return _cfg_cache[1]
+        return dict(_cfg_cache[1])
     try:
         with open(f, encoding="utf-8") as fh:
             raw = json.load(fh).get("microticks") or {}
@@ -72,7 +73,7 @@ def config() -> dict[str, Any]:
         raw = {}
     out = dict(DEFAULTS) | (raw if isinstance(raw, dict) else {})
     _cfg_cache = (mt, out)
-    return out
+    return dict(out)
 
 
 def local_enabled() -> bool:
@@ -199,16 +200,20 @@ def entries() -> list[dict[str, Any]]:
 
 
 def orchestrator_busy() -> bool:
-    """True while a tick (scheduled or micro) holds orchestrate.lock. The probe never keeps the lock."""
+    """True while a tick (scheduled or micro) holds orchestrate.lock. The probe never keeps or creates the lock."""
     f = home() / "orchestrate.lock"
-    if not f.exists():
+    try:
+        fd = os.open(str(f), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
         return False
-    with open(f, "a") as fh:
+    try:
         try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
-        fcntl.flock(fh, fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
     return False
 
 
@@ -268,7 +273,6 @@ def _prune(rec: dict[str, Any], now: float) -> None:
         with _locked(rec["key"]) as _:
             if not _read(rec["key"]).get("pending"):
                 (qdir() / f"{rec['key']}.json").unlink(missing_ok=True)
-                (qdir() / f".{rec['key']}.lock").unlink(missing_ok=True)
 
 
 def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
@@ -290,7 +294,7 @@ def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
                 for e in [e for e in entries() if e.get("pending") and float(e.get("due") or 0) <= t]:
                     if claimed := _claim(e["key"], t):
                         _requeue(e["key"], claimed, t, cfg)
-                done.append({"key": rec["key"], "rc": LOCK_BUSY, "reason": _top_reason(rec), "n": rec.get("n")})
+                        done.append({"key": e["key"], "rc": LOCK_BUSY, "reason": _top_reason(claimed), "n": claimed.get("n")})
                 break
             if not (claimed := _claim(rec["key"], t)):
                 continue
@@ -327,7 +331,12 @@ def watch(interval: float = 2.0, once: bool = False) -> None:
 
 
 def _arg(argv: list[str], name: str, default: str = "") -> str:
-    return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else default
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
 
 
 def main(argv: list[str]) -> int:
@@ -340,7 +349,8 @@ def main(argv: list[str]) -> int:
         print(json.dumps(run_due(), indent=1))
         return 0
     if cmd == "watch":
-        watch(float(_arg(argv, "--interval", "2")))
+        with contextlib.suppress(KeyboardInterrupt):
+            watch(float(_arg(argv, "--interval", "2")))
         return 0
     if cmd == "list":
         print(json.dumps(entries(), indent=1))

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -285,12 +286,12 @@ def test_record_stream_triggers_done_and_exit(gl_home, tmp_path):
 # ---- Phase 2: webhooks
 
 
-SECRET = "s3cret-for-tests"
+TEST_HMAC_KEY = "fixture-hmac-key"
 
 
-def _gh(event, payload, secret=SECRET, sig=None):
+def _gh(event, payload, key=TEST_HMAC_KEY, sig=None):
     body = json.dumps(payload).encode()
-    want = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    want = "sha256=" + hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
     headers = {"X-GitHub-Event": event}
     if sig is not False:
         headers["X-Hub-Signature-256"] = want if sig is None else sig
@@ -299,8 +300,8 @@ def _gh(event, payload, secret=SECRET, sig=None):
 
 @pytest.fixture()
 def secrets_env(monkeypatch):
-    monkeypatch.setenv("GREENLIGHT_WEBHOOK_GITHUB_SECRET", SECRET)
-    monkeypatch.setenv("GREENLIGHT_WEBHOOK_GITLAB_SECRET", SECRET)
+    monkeypatch.setenv("GREENLIGHT_WEBHOOK_GITHUB_SECRET", TEST_HMAC_KEY)
+    monkeypatch.setenv("GREENLIGHT_WEBHOOK_GITLAB_SECRET", TEST_HMAC_KEY)
 
 
 def _rows(tmp_path):
@@ -316,7 +317,7 @@ def test_github_hmac_verification(gl_home, secrets_env, tmp_path):
     assert microtick.entries()[0]["reasons"] == {"ci": 1}
     assert webhooks.handle(*_gh("check_suite", payload, sig=False), rows=rows)[0] == 401
     assert webhooks.handle(*_gh("check_suite", payload, sig="sha256=" + "0" * 64), rows=rows)[0] == 403
-    assert webhooks.handle(*_gh("check_suite", payload, secret="wrong"), rows=rows)[0] == 403
+    assert webhooks.handle(*_gh("check_suite", payload, key="wrong"), rows=rows)[0] == 403
     h, body = _gh("check_suite", payload)
     assert webhooks.handle(h, body + b" ", rows=rows)[0] == 403  # the body is what's signed
 
@@ -325,7 +326,7 @@ def test_github_without_a_configured_secret_is_refused(gl_home, monkeypatch, tmp
     monkeypatch.delenv("GREENLIGHT_WEBHOOK_GITHUB_SECRET", raising=False)
     assert webhooks.handle(*_gh("pull_request", {}), rows=_rows(tmp_path))[0] == 403
     (gl_home / "webhooks").mkdir()
-    (gl_home / "webhooks" / "github.secret").write_text(SECRET + "\n")
+    (gl_home / "webhooks" / "github.secret").write_text(TEST_HMAC_KEY + "\n")
     payload = {"action": "synchronize", "repository": {"full_name": "octo/app"},
                "pull_request": {"number": 7, "head": {"ref": "other"}}}
     assert webhooks.handle(*_gh("pull_request", payload), rows=_rows(tmp_path)) == (202, "queued")  # by PR number
@@ -336,10 +337,10 @@ def test_gitlab_token_verification(gl_home, secrets_env, tmp_path):
     payload = {"object_kind": "pipeline", "project": {"path_with_namespace": "grp/sub/app"},
                "object_attributes": {"status": "failed", "ref": "lab"}}
     body = json.dumps(payload).encode()
-    ok = {"X-Gitlab-Event": "Pipeline Hook", "X-Gitlab-Token": SECRET}
+    ok = {"X-Gitlab-Event": "Pipeline Hook", "X-Gitlab-Token": TEST_HMAC_KEY}
     assert webhooks.handle(ok, body, rows=rows) == (202, "queued")
     assert webhooks.handle({"X-Gitlab-Event": "Pipeline Hook"}, body, rows=rows)[0] == 401
-    assert webhooks.handle({**ok, "X-Gitlab-Token": SECRET + "x"}, body, rows=rows)[0] == 403
+    assert webhooks.handle({**ok, "X-Gitlab-Token": TEST_HMAC_KEY + "x"}, body, rows=rows)[0] == 403
     running = json.dumps(payload | {"object_attributes": {"status": "running", "ref": "lab"}}).encode()
     assert webhooks.handle(ok, running, rows=rows) == (202, "ignored_event")
     note = {"object_kind": "note", "project": {"path_with_namespace": "grp/sub/app"},
@@ -357,7 +358,7 @@ def test_unknown_repos_and_events_are_ignored(gl_home, secrets_env, tmp_path):
     assert webhooks.handle({}, b"{}", rows=rows) == (400, "no_forge")
     h, _ = _gh("pull_request", {})
     bad = b"not json"
-    h["X-Hub-Signature-256"] = "sha256=" + hmac.new(SECRET.encode(), bad, hashlib.sha256).hexdigest()
+    h["X-Hub-Signature-256"] = "sha256=" + hmac.new(TEST_HMAC_KEY.encode(), bad, hashlib.sha256).hexdigest()
     assert webhooks.handle(h, bad, rows=rows) == (400, "bad_json")
     assert microtick.entries() == []
 
@@ -367,7 +368,7 @@ def test_webhook_trail_holds_no_secret_or_payload(gl_home, secrets_env, tmp_path
                "pull_request": {"number": 7, "head": {"ref": "feat"}}, "review": {"body": "private words"}}
     webhooks.handle(*_gh("pull_request_review", payload), rows=_rows(tmp_path))
     trail = (gl_home / "diag" / "events.jsonl").read_text()
-    for leak in (SECRET, "private words", "octo/app", "feat"):
+    for leak in (TEST_HMAC_KEY, "private words", "octo/app", "feat"):
         assert leak not in trail
     ev = [json.loads(line) for line in trail.splitlines() if '"webhook"' in line][-1]
     assert ev["forge"] == "github" and ev["reason"] == "review" and ev["outcome"] == "queued" and "repo_h" in ev
@@ -396,6 +397,18 @@ def test_http_server_limits(gl_home, secrets_env, tmp_path):
         assert post(*_gh("pull_request", payload, sig=False)) == 401
         big_h, big = _gh("pull_request", {"pad": "x" * (webhooks.MAX_BODY + 10)})
         assert post(big_h, big) == 413
+        with pytest.raises(urllib.error.HTTPError) as get_err:
+            urllib.request.urlopen(url, timeout=10)
+        assert get_err.value.code == 405
+        # Missing or non-ASCII Content-Length returns 411 instead of raising ValueError
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        try:
+            conn.putrequest("POST", "/hook")
+            conn.endheaders()
+            assert conn.getresponse().status == 411
+        finally:
+            conn.close()
     finally:
         srv.shutdown()
         srv.server_close()
@@ -409,4 +422,153 @@ def test_default_bind_is_loopback():
 def test_serve_refuses_when_disabled(gl_home, capsys):
     assert webhooks.main(["serve"]) == 2
     assert webhooks.main(["check"]) == 0
-    assert SECRET not in capsys.readouterr().out
+    assert TEST_HMAC_KEY not in capsys.readouterr().out
+
+
+# ---- Additional edge-case & CLI coverage
+
+
+def test_microtick_cli_watch_prune_and_timeout(gl_home, tmp_path, capsys):
+    ws = _ws(tmp_path, "cli")
+    _config(gl_home, debounce=0, cooldown=0, retry=5)
+    assert microtick.main(["enqueue", ws, "--reason=ci"]) == 0
+    assert json.loads(capsys.readouterr().out)["reasons"] == {"ci": 1}
+    assert microtick.main(["list"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 1
+    ran = []
+    with mock.patch.object(microtick, "run_tick", side_effect=lambda p, t: ran.append(p) or 0):
+        assert microtick.main(["drain"]) == 0
+        out = json.loads(capsys.readouterr().out)
+    assert ran == [ws] and out[0]["rc"] == 0
+    assert microtick.drain(now=1e9, runner=lambda p, t: 0) == []
+    # Idle entry older than KEEP_SECS is pruned on drain without unlinking the lock file
+    microtick.run_due(now=time.time() + microtick.KEEP_SECS + 10, runner=lambda p, t: 0)
+    assert microtick.entries() == []
+    # watch(once=True) drains due entries and survives errors
+    with mock.patch.object(microtick, "run_due", side_effect=RuntimeError("boom")):
+        microtick.watch(interval=0.1, once=True)
+    # help exits 2
+    assert microtick.main(["unknown"]) == 2
+    # run_tick kills timed-out subprocess group and returns 124
+    fake_proc = mock.MagicMock(pid=999999)
+    fake_proc.wait.side_effect = [subprocess.TimeoutExpired(["orchestrate.py"], 0.1), -9]
+    with mock.patch.object(microtick.subprocess, "Popen", return_value=fake_proc), \
+            mock.patch.object(microtick.os, "killpg") as killpg:
+        assert microtick.run_tick(ws, timeout=0.1) == 124
+        killpg.assert_called_once()
+
+
+def test_microtick_requeue_merges_concurrent_triggers_and_preserves_last_run(gl_home, tmp_path):
+    _config(gl_home, debounce=1, cooldown=30, retry=5)
+    ws = _ws(tmp_path, "rq")
+    microtick.enqueue(ws, "ci", now=100.0)
+    assert microtick.run_due(now=105.0, runner=lambda p, t: 0)[0]["rc"] == 0
+    microtick.enqueue(ws, "mr", now=110.0)  # due at 135 (cooldown)
+
+    def busy_with_concurrent_event(path, timeout):
+        microtick.enqueue(ws, "pane_done", now=136.0)
+        return microtick.LOCK_BUSY
+
+    out = microtick.run_due(now=135.0, runner=busy_with_concurrent_event)
+    assert out[0]["rc"] == microtick.LOCK_BUSY
+    rec = microtick.entries()[0]
+    assert rec["pending"] and rec["last_run"] == 105.0
+    assert rec["reasons"] == {"mr": 1, "pane_done": 1} and rec["n"] == 2
+    # schedule() respects retry_at when a new trigger arrives before retry_at
+    after = microtick.schedule(rec, 136.0, microtick.DEFAULTS | {"debounce": 1})
+    assert after["due"] >= rec["retry_at"]
+
+
+def test_microtick_symlinks_and_config_cache(gl_home, tmp_path):
+    # Bad JSON in config falls back to DEFAULTS
+    (gl_home / "config.json").write_text("{not-json")
+    assert microtick.config()["debounce"] == microtick.DEFAULTS["debounce"]
+    # Symlinked queue dir is refused
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (gl_home / "microticks").symlink_to(target)
+    with pytest.raises(OSError):
+        microtick.enqueue(_ws(tmp_path), "ci")
+    (gl_home / "microticks").unlink()
+    # Symlinked entry JSON is ignored
+    (gl_home / "microticks").mkdir()
+    (gl_home / "microticks" / "abc.json").symlink_to(target)
+    assert microtick._read("abc") == {}
+
+
+def test_osc133_prompt_return_triggers_pane_done(gl_home, tmp_path):
+    _config(gl_home, local=True)
+    ws = _ws(tmp_path, "osc133")
+    seen = {"agent": None, "cwd": ws}
+    # Plain shell prompt without prior working state never fires
+    pane_log._record_osc("sess-shell", "\x1b]133;A\x07$ ", "", gl_home, seen)
+    assert microtick.entries() == []
+    # Agent starts working, then exits back to shell prompt (OSC 133;A or D)
+    pane_log._record_osc("sess-shell", osc.format_status("working", app="claude"), "", gl_home, seen)
+    assert seen["agent"] == "working"
+    pane_log._record_osc("sess-shell", "\x1b]133;D;0\x07\x1b]133;A\x07$ ", "", gl_home, seen)
+    q = microtick.entries()
+    assert len(q) == 1 and q[0]["reasons"] == {"pane_done": 1} and seen["agent"] == "done"
+
+
+def test_orchestrate_empty_workspace_flag_and_plan_workspace(gl_home, tmp_path):
+    env = {**os.environ, "GREENLIGHT_HOME": str(gl_home)}
+    a, b = _ws(tmp_path, "a"), _ws(tmp_path, "b")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [_row("a", a), _row("b", b)]}))
+    p_bad = subprocess.run([sys.executable, str(ROOT / "scripts" / "orchestrate.py"), "tick", "--workspace="],
+                           env=env, capture_output=True, text=True, timeout=60)
+    assert p_bad.returncode != 0 and "usage:" in p_bad.stderr
+    p_plan = subprocess.run([sys.executable, str(ROOT / "scripts" / "orchestrate.py"), "plan", "--json", "--workspace", b],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert p_plan.returncode == 0
+    acts = json.loads(p_plan.stdout)
+    assert acts and {act["ws"] for act in acts} == {"b"}
+
+
+def test_webhook_events_malformed_payloads_and_serve_cli(gl_home, secrets_env, tmp_path):
+    rows = _rows(tmp_path)
+    # GitHub status, issue_comment on PR, check_run via check_suite.pull_requests
+    st = {"state": "success", "repository": {"full_name": "octo/app"}, "branches": [{"name": "feat"}]}
+    assert webhooks.handle(*_gh("status", st), rows=rows) == (202, "queued")
+    ic = {"repository": {"full_name": "octo/app"}, "issue": {"number": 7, "pull_request": {"url": "u"}}}
+    assert webhooks.handle(*_gh("issue_comment", ic), rows=rows) == (202, "queued")
+    cr = {"action": "completed", "repository": {"full_name": "octo/app"},
+          "check_run": {"check_suite": {"head_branch": "other", "pull_requests": [{"number": 7}]}}}
+    assert webhooks.handle(*_gh("check_run", cr), rows=rows) == (202, "queued")
+    # Malformed non-dict sub-object & bool PR number do not crash or match
+    bad_gh = {"action": "completed", "repository": {"full_name": "octo/app"}, "check_suite": "not-a-dict"}
+    assert webhooks.handle(*_gh("check_suite", bad_gh), rows=rows) == (202, "ignored_event")
+    bool_pr = {"action": "opened", "repository": {"full_name": "octo/app"},
+               "pull_request": {"number": True, "head": {"ref": "none"}}}
+    assert webhooks.handle(*_gh("pull_request", bool_pr), rows=rows) == (202, "unknown_repo")
+    # GitLab merge_request (open & approved), MR pipeline with source_branch, malformed object_attributes
+    gl_h = {"X-Gitlab-Event": "Merge Request Hook", "X-Gitlab-Token": TEST_HMAC_KEY}
+    mr_open = {"object_kind": "merge_request", "project": {"path_with_namespace": "grp/sub/app"},
+               "object_attributes": {"action": "open", "iid": 3, "source_branch": "lab"}}
+    assert webhooks.handle(gl_h, json.dumps(mr_open).encode(), rows=rows) == (202, "queued")
+    mr_app = {"object_kind": "merge_request", "project": {"path_with_namespace": "grp/sub/app"},
+              "object_attributes": {"action": "approved", "iid": 3, "source_branch": "lab"}}
+    assert webhooks.handle(gl_h, json.dumps(mr_app).encode(), rows=rows) == (202, "queued")
+    mr_pipe = {"object_kind": "pipeline", "project": {"path_with_namespace": "grp/sub/app"},
+               "object_attributes": {"status": "success", "ref": "refs/merge-requests/999/head"},
+               "merge_request": {"source_branch": "lab"}}
+    assert webhooks.handle(gl_h, json.dumps(mr_pipe).encode(), rows=rows) == (202, "queued")
+    bad_gl = {"object_kind": "pipeline", "project": {"path_with_namespace": "grp/sub/app"}, "object_attributes": "oops"}
+    assert webhooks.handle(gl_h, json.dumps(bad_gl).encode(), rows=rows) == (202, "ignored_event")
+    # Symlinked secret file is refused
+    (gl_home / "webhooks").mkdir()
+    real = tmp_path / "real.secret"
+    real.write_text(TEST_HMAC_KEY)
+    (gl_home / "webhooks" / "github.secret").symlink_to(real)
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("GREENLIGHT_WEBHOOK_GITHUB_SECRET", None)
+        assert webhooks.secret("github") is None
+    # serve CLI path when enabled
+    _config(gl_home, webhooks={"enabled": True, "bind": "127.0.0.1", "port": 0})
+    fake_srv = mock.MagicMock()
+    fake_srv.serve_forever.side_effect = KeyboardInterrupt()
+    with mock.patch.object(webhooks, "server", return_value=fake_srv) as mk:
+        assert webhooks.main(["serve", "--bind=127.0.0.1", "--port=0"]) == 0
+        mk.assert_called_once_with("127.0.0.1", 0)
+        fake_srv.server_close.assert_called_once()
+    assert webhooks.main(["help"]) == 2

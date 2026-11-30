@@ -96,6 +96,10 @@ def _get(d: Any, *path: str) -> Any:
     return d
 
 
+def _ints(values: Any) -> set[int]:
+    return {n for n in values if isinstance(n, int) and not isinstance(n, bool)}
+
+
 def github_target(event: str, p: dict[str, Any]) -> tuple[str, str | None, set[str], set[int]] | None:
     """(reason, repo, branches, PR numbers) for a GitHub event worth a micro-tick, else None."""
     if event not in GITHUB_EVENTS:
@@ -104,11 +108,12 @@ def github_target(event: str, p: dict[str, Any]) -> tuple[str, str | None, set[s
     branches: set[str] = set()
     numbers: set[Any] = set()
     if event in CI_DONE_GITHUB:
-        if p.get("action") != "completed":
+        obj = p.get(event)
+        if p.get("action") != "completed" or not isinstance(obj, dict):
             return None
-        obj = p.get(event) or {}
         branches.add(_get(obj, "head_branch") or _get(obj, "check_suite", "head_branch") or "")
-        numbers |= {pr.get("number") for pr in obj.get("pull_requests") or [] if isinstance(pr, dict)}
+        prs = (obj.get("pull_requests") or []) + (_get(obj, "check_suite", "pull_requests") or [])
+        numbers |= {pr.get("number") for pr in prs if isinstance(pr, dict)}
         reason = "ci"
     elif event == "status":
         if p.get("state") not in GITHUB_STATUS_DONE:
@@ -124,26 +129,28 @@ def github_target(event: str, p: dict[str, Any]) -> tuple[str, str | None, set[s
         branches.add(_get(p, "pull_request", "head", "ref") or "")
         numbers.add(_get(p, "pull_request", "number"))
         reason = "mr" if event == "pull_request" else "review"
-    return reason, repo, {b for b in branches if b}, {n for n in numbers if isinstance(n, int)}
+    return reason, repo, {b for b in branches if isinstance(b, str) and b}, _ints(numbers)
 
 
 def gitlab_target(event: str, p: dict[str, Any]) -> tuple[str, str | None, set[str], set[int]] | None:
     """(reason, project, branches, MR iids) for a GitLab event worth a micro-tick, else None."""
     kind = p.get("object_kind")
     repo = _get(p, "project", "path_with_namespace")
-    attrs = p.get("object_attributes") or {}
+    attrs = p.get("object_attributes")
+    if not isinstance(attrs, dict):
+        return None
     if kind == "pipeline":
         if attrs.get("status") not in GITLAB_PIPELINE_DONE:
             return None
-        iid = _get(p, "merge_request", "iid")
-        return "ci", repo, {attrs.get("ref") or ""} - {""}, {iid} if isinstance(iid, int) else set()
+        branches = {b for b in (attrs.get("ref"), _get(p, "merge_request", "source_branch")) if isinstance(b, str) and b}
+        return "ci", repo, branches, _ints({_get(p, "merge_request", "iid")})
     if kind == "merge_request":
-        iid = attrs.get("iid")
-        return "mr", repo, {attrs.get("source_branch") or ""} - {""}, {iid} if isinstance(iid, int) else set()
+        reason = "review" if attrs.get("action") in ("approved", "unapproved") else "mr"
+        branches = {b for b in (attrs.get("source_branch"),) if isinstance(b, str) and b}
+        return reason, repo, branches, _ints({attrs.get("iid")})
     if kind == "note" and attrs.get("noteable_type") == "MergeRequest":
-        iid = _get(p, "merge_request", "iid")
-        return ("comment", repo, {_get(p, "merge_request", "source_branch") or ""} - {""},
-                {iid} if isinstance(iid, int) else set())
+        branches = {b for b in (_get(p, "merge_request", "source_branch"),) if isinstance(b, str) and b}
+        return "comment", repo, branches, _ints({_get(p, "merge_request", "iid")})
     return None
 
 
@@ -200,6 +207,7 @@ def handle(headers: Any, body: bytes, rows: list[dict[str, Any]] | None = None) 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "greenlight-webhooks"
     sys_version = ""
+    timeout = 10
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - the stdlib's name
         pass  # the request line holds a path and a peer address: the trail gets the outcome alone
@@ -217,14 +225,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - the stdlib's name
         with diag.span("webhook_req") as d:
-            length = self.headers.get("Content-Length")
-            if not length or not length.isdigit():
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len or not (raw_len.isascii() and raw_len.isdigit()):
                 code, outcome = 411, "no_length"
-            elif int(length) > MAX_BODY:
+            elif (n := int(raw_len)) > MAX_BODY:
                 code, outcome = 413, "too_large"
                 self.close_connection = True  # never read the oversized body
             else:
-                code, outcome = handle(self.headers, self.rfile.read(int(length)))
+                try:
+                    body = self.rfile.read(n)
+                except TimeoutError:
+                    code, outcome, self.close_connection = 408, "timeout", True
+                except OSError:
+                    code, outcome, self.close_connection = 400, "incomplete", True
+                else:
+                    if len(body) != n:
+                        code, outcome, self.close_connection = 400, "incomplete", True
+                    else:
+                        code, outcome = handle(self.headers, body)
             d.update(rc=code, outcome=outcome)
             self._reply(code, outcome)
 
@@ -236,7 +254,12 @@ def server(bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT) -> http.server.Th
 
 
 def _arg(argv: list[str], name: str, default: str) -> str:
-    return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else default
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
 
 
 def main(argv: list[str]) -> int:
