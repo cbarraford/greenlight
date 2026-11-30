@@ -462,6 +462,8 @@ enum PaletteBuilder {
         func addField(_ label: String, _ value: String?) {
             if let value, !value.isEmpty { fields.append(PaletteField(label: label, value: value)) }
         }
+        addField("MR", mrRef)
+        addField("MR", mrTitle)
         addField("Repo", repo)
         addField("Branch", branch)
         addField("Goal", goal)
@@ -470,8 +472,6 @@ enum PaletteBuilder {
         addField("Agent", agentType)
         addField("Host", hostShown)
         addField("Path", path)
-        addField("MR", mrRef)
-        addField("MR", mrTitle)
         addField("Target", mrTarget)
         addField("Milestone", mrMilestone)
         addField("Author", mrAuthor)
