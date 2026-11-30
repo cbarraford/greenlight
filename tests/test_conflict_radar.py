@@ -245,15 +245,25 @@ def test_dispatch_brief_carries_the_overlap_warning(gl_home):
 
 def test_board_and_snapshot_puck_show_overlaps(gl_home):
     import dash
-    rows = [{"id": n, "name": n, "project": "o/g", "path": "/w/" + n, "agent": {"state": "idle"},
+    import greenlight
+    rows = [{"id": n, "name": n, "project": "o/g", "path": "/w/" + n, "branch": n, "goal": f"do {n}", "agent": {"state": "idle", "idle_h": None},
              "next": {"step": "freeform", "owner": "me", "action": n + " act"}, "overlaps": ov}
             for n, ov in (("q", [overlap("m")]), ("m", []))]
     (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
     live = {n: ({"worktreeId": n, "displayName": n, "path": "/w/" + n, "repo": "g", "branch": "refs/heads/" + n}, {}) for n in ("q", "m")}
     with mock.patch.object(dash, "live_agents", return_value=live):
         lines = dash.board().splitlines()
+        snap = dash.snapshot()
     assert any(line.startswith("- q ") and line.endswith(" · overlap: hunk conflict with m") for line in lines), lines
     assert not any("overlap" in line for line in lines if line.startswith("- m "))
+    pucks = {p["name"]: p for p in snap["pucks"]}
+    assert pucks["q"]["overlap_counts"] == {"hunk": 1, "file": 0}
+    assert pucks["q"]["overlaps"][0]["ws"] == "m"
+    assert "overlaps" not in pucks["m"] and "overlap_counts" not in pucks["m"]
+    # report.html also renders overlap warnings and escapes sibling names
+    rows[0]["overlaps"] = [overlap("m<tag>")]
+    html = greenlight.report({"ts": 1, "rows": rows, "skipped": 0, "gone": []})
+    assert "overlap: hunk conflict with m&lt;tag&gt;" in html and "m<tag>" not in html
 
 
 # ---- orchestrator ordering
@@ -321,3 +331,124 @@ def test_orchestrator_plan_defers_and_orders(gl_home):
         behind["overlaps"], ahead["overlaps"] = [overlap("ahead")], [overlap("behind")]
         assert [a["ws"] for a in orchestrate.plan([behind, ahead], {}, judge=False) if a["do"] == "cmd"] == ["behind", "ahead"]
         assert [a["ws"] for a in orchestrate.plan_tick([behind, ahead], {}, judge=False) if a["do"] == "cmd"] == ["ahead", "behind"]
+        # a micro-tick plans only its target row: the landing sibling it defers to is in peers, not in rows
+        low["overlaps"] = [overlap("lead")]
+        acts = orchestrate.plan_tick([low], {}, judge=False, peers=[low, other, lead])
+        assert [(a["ws"], a["do"]) for a in acts] == [("low", "skip")] and acts[0]["why"].startswith("deferred: hunk conflict")
+        assert orchestrate.plan_tick([low], {}, judge=False)[0]["do"] == "dispatch"  # without peers the sibling is unseen
+
+
+def test_parse_hunks_binary_and_malformed_recovery(repo):
+    diff = "\n".join([
+        "diff --git a/trunc.py b/trunc.py", "--- a/trunc.py", "+++ b/trunc.py", "@@ -1,3 +1,3 @@", "-only-one",
+        "diff --git a/ok.py b/ok.py", "--- a/ok.py", "+++ b/ok.py", "@@ -5,1 +5,1 @@ def f():", " ctx", "-a", "+b",
+        "diff --git a/a and b.png b/a and b.png", "Binary files a/a and b.png and b/a and b.png differ",
+        "diff --git a/new.bin b/new.bin", "Binary files /dev/null and b/new.bin differ",
+        "diff --git a/old.bin b/old.bin", "Binary files a/old.bin and /dev/null differ",
+    ])
+    h = cr.parse_hunks(diff)
+    assert h["trunc.py"] == [(1, 3, "")]
+    assert h["ok.py"] == [(5, 5, "def f():")]  # recovered immediately after truncated hunk
+    assert h["a and b.png"] == [(0, 0, "binary")]
+    assert h["new.bin"] == [(0, 0, "binary")] and h["old.bin"] == [(0, 0, "binary")]
+    # real worktrees modifying a binary file flag a hunk_conflict and format cleanly in brief_warning
+    one, two = repo("bin-one"), repo("bin-two")
+    (one / "img.bin").write_bytes(b"\x00\x01\x02")
+    (two / "img.bin").write_bytes(b"\x00\x09\x08")
+    git(one, "add", "img.bin")
+    git(one, "commit", "-qm", "add bin 1")
+    git(two, "add", "img.bin")
+    git(two, "commit", "-qm", "add bin 2")
+    found = cr.radar([row("bin-one", one, 10), row("bin-two", two, 11)])
+    assert found["id-bin-one"][0]["severity"] == cr.HUNK
+    assert found["id-bin-one"][0]["files"][0]["context"] == ["binary"]
+    assert "img.bin (binary)" in cr.brief_warning(found["id-bin-one"])
+
+
+def test_missing_repo_identity_never_groups_unrelated_rows(repo):
+    one, two = repo("u1"), repo("u2")
+    edit(one, 10, 12)
+    edit(two, 10, 12)
+    a = {**row("u1", one, 1), "repo_id": "", "forge": "", "project": ""}
+    b = {**row("u2", two, 2), "repo_id": None, "forge": None, "project": None}
+    assert cr.repo_key(a) == "" and cr.repo_key(b) == ""
+    assert cr.radar([a, b]) == {}
+
+
+def test_landing_ignores_held_waiting_and_escalated_siblings(gl_home):
+    import greenlight
+    import orchestrate
+    low = row("low", "/nonexistent", 2, at="2.1", step="ci_green", owner="agent", overlaps=[overlap("lead")])
+    # merge waiting on human (hold/solo/blocked) or reviewers or dependency is NOT actively landing
+    for owner in ("me", "reviewers", "dependency", "agent"):
+        waiting = row("lead", "/nonexistent", 1, step="merge", owner=owner, at="5.1",
+                      nxt={"cmd": ["gh", "pr", "merge", "1", "--squash"]}, overlaps=[overlap("low")])
+        assert cr.landing(waiting) == "" and cr.deferrals([waiting, low]) == {}
+    # checked-merge command IS actively merging unless held
+    checked = row("lead", "/nonexistent", 1, step="merge", owner="greenlight", at="5.1",
+                  nxt={"cmd": ["python3", "audit.py", "checked-merge", "github", "o/r", "1", "main", "sha", "oid", "gh", "pr", "merge"]},
+                  overlaps=[overlap("low")])
+    assert cr.landing(checked) == "merging" and set(cr.deferrals([checked, low])) == {"id-low"}
+    held_intent = {**checked, "_intents": {"is_held": True}}
+    assert cr.landing(held_intent) == "" and cr.deferrals([held_intent, low]) == {}
+    # verified escalated to human or back to builder (phase=fix) is NOT actively verifying; working IS
+    assert cr.landing(row("v", "/n", 3, step="verified", owner="me")) == ""
+    assert cr.landing(row("v", "/n", 3, step="verified", owner="agent", mrx={"verify": {"phase": "fix"}})) == ""
+    assert cr.landing(row("v", "/n", 3, step="verified", owner="working")) == "verifying"
+    # plan_tick respects (hold) in goal text even without _intents cached on the row
+    held_goal = {**merge_row("lead", 1), "goal": "Merge #1 (hold)", "overlaps": [overlap("low")]}
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}):
+        acts = orchestrate.plan_tick([low, held_goal], {}, judge=False)
+        by = {a["ws"]: a for a in acts}
+        assert by["lead"]["do"] == "skip" and "hold" in by["lead"]["why"]
+        assert by["low"]["do"] == "dispatch"
+
+
+def test_plan_tick_orders_overlapping_dispatches_before_cap(gl_home):
+    import greenlight
+    import orchestrate
+    # alphabetically earlier "a-behind" must not steal the sole dispatch slot from further-along "b-ahead"
+    behind = row("a-behind", "/nonexistent", 1, at="2.1", step="ci_green", owner="agent", overlaps=[overlap("b-ahead", cr.FILE)])
+    ahead = row("b-ahead", "/nonexistent", 2, at="4.2", step="threads", owner="agent", overlaps=[overlap("a-behind", cr.FILE)])
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}), \
+         mock.patch.dict(orchestrate.OPTS, {"max_dispatch": 1}):
+        acts = orchestrate.plan_tick([behind, ahead], {}, judge=False)
+    by = {a["ws"]: a for a in acts}
+    assert by["b-ahead"]["do"] == "dispatch"
+    assert by["a-behind"]["do"] == "skip" and "dispatch cap" in by["a-behind"]["why"]
+
+
+def test_ws_state_overlaps_indexed_and_cleared_on_branch_switch(repo, gl_home):
+    one = repo("one")
+    r = row("one", one, 1, overlaps=[overlap("two")])
+    card, _ = ws_state.observe(r, recs=[])
+    assert "hunk_conflict" in ws_state.text_of(card) and "two" in ws_state.text_of(card)
+    # switching branch when radar didn't run (overlaps omitted) clears stale overlaps
+    r2 = {k: v for k, v in r.items() if k != "overlaps"} | {"branch": "other-branch"}
+    card2, _ = ws_state.observe(r2, recs=[])
+    assert card2["overlaps"] == []
+
+
+def test_cli_show_json_and_missing_snapshot(repo, gl_home, capsys, monkeypatch):
+    # missing last.json prints cleanly instead of crashing
+    monkeypatch.setattr("sys.argv", ["conflict_radar.py", "show"])
+    cr.main()
+    assert "no overlaps" in capsys.readouterr().out
+    # invalid subcommand exits with usage docstring
+    monkeypatch.setattr("sys.argv", ["conflict_radar.py", "bogus"])
+    with pytest.raises(SystemExit):
+        cr.main()
+    # populated last.json renders both human and --json output
+    one, two = repo("cli-one"), repo("cli-two")
+    edit(one, 10, 12)
+    edit(two, 11, 13)
+    rows = [row("cli-one", one, 1), row("cli-two", two, 2)]
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
+    monkeypatch.setattr("sys.argv", ["conflict_radar.py", "show"])
+    cr.main()
+    out = capsys.readouterr().out
+    assert "cli-one: hunk conflict with cli-two" in out and "a.py hunk_conflict" in out
+    monkeypatch.setattr("sys.argv", ["conflict_radar.py", "show", "--json"])
+    cr.main()
+    data = json.loads(capsys.readouterr().out)
+    assert data["id-cli-one"][0]["ws"] == "cli-two" and data["id-cli-one"][0]["severity"] == cr.HUNK

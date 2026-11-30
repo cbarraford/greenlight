@@ -797,6 +797,8 @@ def observe(row, contract=None, recs=None):
         c["sha"] = sha
         if isinstance(row.get("overlaps"), list):  # conflict_radar's sibling overlaps; a scan without the radar keeps the last
             c["overlaps"] = row["overlaps"]
+        elif branch_changed or mr_changed:
+            c["overlaps"] = []
         last = (row.get("agent") or {}).get("last") or ""
         last = " ".join(last.split())[-600:]
         if last and last != c.get("last_agent_message") and not (c.get("hypothesis_by") == "note" and c.get("hypothesis_stage") == stage):
@@ -882,8 +884,9 @@ def tokens(text):
 
 
 def text_of(c):
+    ov = [x for o in c.get("overlaps") or [] if isinstance(o, dict) for x in (o.get("severity") or "", o.get("ws") or "", o.get("branch") or "") if x]
     return " ".join([c["ws"], c.get("display_name") or "", c.get("project") or "", c.get("mr_ref") or "", c["goal_contract"], c["current_hypothesis"], c["last_stage"],
-                     *c["decisions_made"], *c["failed_approaches"], *c["open_risks"], *c["touched_files"]])
+                     *c["decisions_made"], *c["failed_approaches"], *c["open_risks"], *c["touched_files"], *ov])
 
 
 @contextlib.contextmanager

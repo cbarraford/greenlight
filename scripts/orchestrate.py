@@ -787,10 +787,14 @@ def plan_tick(rows, cards, judge=True, peers=None):
     """plan() with the overlap radar (conflict_radar.py): a dispatch whose hunk-conflict sibling is merging or verifying
     waits (marked on its row, so act()'s one-row re-plan keeps it), and overlapping siblings act further-along first.
     peers: every scanned row (a micro-tick plans only its target, but the siblings it defers to are the fleet's)."""
-    deferred = conflict_radar.deferrals(peers if peers is not None else rows, greenlight.CONFIG)
+    pool = peers if peers is not None else rows
+    held_ids = {r["id"] for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "greenlight"
+                and conflict_radar.merging_cmd((r.get("next") or {}).get("cmd")) and held(r)}
+    deferred = conflict_radar.deferrals(pool, greenlight.CONFIG, held_ids=held_ids)
     for r in rows:
         r["_deferred"] = deferred.get(r.get("id"), "")
-    return conflict_radar.order_acts(plan(rows, cards, judge), rows)
+    ordered = conflict_radar.order_rows(rows)
+    return conflict_radar.order_acts(plan(ordered, cards, judge), rows)
 
 
 def plan(rows, cards, judge=True):

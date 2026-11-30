@@ -3277,8 +3277,8 @@ def report(res):
         href = ev if re.match(r"https?://", ev) else "file://" + ev if ev.startswith("/") else ""
         ev = f' · <a href="{e(href)}">evidence</a>' if href else f" · evidence {e(ev)}" if ev else ""
         return f"<div class=sub>verify: {e(st)}{ev}</div>"
+    import conflict_radar
     def otag(r):  # conflict_radar.py: sibling workspaces changing the same files
-        import conflict_radar
         text = conflict_radar.short(r.get("overlaps"))
         return f'<div class="sub warn">overlap: {e(text)}</div>' if text else ""
     def mr_cell(r):

@@ -38,7 +38,7 @@ BUFFER = 3
 HUNK, FILE = "hunk_conflict", "file_overlap"
 INACTIVE_OWNERS = {"parked", "done"}
 INACTIVE_STEPS = {"parked", "plan", "done", "error"}
-LANDING_STEPS = {"merge": "merging", "verified": "verifying"}
+VERIFYING_OWNERS = {"agent", "working"}
 MAX_OVERLAPS, MAX_FILES, MAX_RANGES = 8, 10, 6
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
 
@@ -74,7 +74,9 @@ def active(row):
 
 
 def repo_key(row):
-    return row.get("repo_id") or f"{row.get('forge') or ''}:{row.get('project') or ''}"
+    if row.get("repo_id"):
+        return str(row["repo_id"])
+    return f"{row.get('forge') or ''}:{row['project']}" if row.get("project") else ""
 
 
 def work_key(row):
@@ -95,26 +97,58 @@ def _file_path(line):
     return None if p == "/dev/null" else p[2:] if p[:2] in ("a/", "b/") else p
 
 
+def _binary_path(line):
+    """`Binary files a/x and b/x differ` (or /dev/null on either side) → x."""
+    body = line[len("Binary files "):-len(" differ")]
+    if body.startswith("/dev/null and "):
+        p = _unquote(body[len("/dev/null and "):])
+        return p[2:] if p.startswith("b/") else p
+    if body.endswith(" and /dev/null"):
+        p = _unquote(body[:-len(" and /dev/null")])
+        return p[2:] if p.startswith("a/") else p
+    mid = body.find(" and ")
+    while mid != -1:
+        left, right = _unquote(body[:mid]), _unquote(body[mid + 5:])
+        lp = left[2:] if left.startswith("a/") else left
+        rp = right[2:] if right.startswith("b/") else right
+        if lp == rp and lp:
+            return lp
+        mid = body.find(" and ", mid + 5)
+    return None
+
+
+def _step_hunk(line, rem_old, rem_new):
+    """Consume one body line of an active hunk. Returns (consumed, rem_old, rem_new)."""
+    if line.startswith("-"):
+        return True, max(0, rem_old - 1), rem_new
+    if line.startswith("+"):
+        return True, rem_old, max(0, rem_new - 1)
+    if line.startswith("\\"):
+        return True, rem_old, rem_new
+    if line.startswith(" "):
+        return True, max(0, rem_old - 1), max(0, rem_new - 1)
+    return False, 0, 0  # malformed/truncated: stop counting and parse this line as a header
+
+
 def parse_hunks(diff_text):
     """{path: [(start, end, context)]} in the old (base) side's line numbers, from a --unified=0 diff.
-    A pure insertion after line N is (N, N); a new file's hunk is (0, 0)."""
+    A pure insertion after line N is (N, N); a new file's hunk is (0, 0); a binary diff is (0, 0, 'binary')."""
     out: dict[str, list[tuple[int, int, str]]] = {}
     old, new, rem_old, rem_new = None, None, 0, 0
     for line in (diff_text or "").splitlines():
         if rem_old > 0 or rem_new > 0:
-            if line.startswith("-"):
-                rem_old -= 1
-            elif line.startswith("+"):
-                rem_new -= 1
-            elif not line.startswith("\\"):
-                rem_old, rem_new = 0, 0  # malformed: stop counting and read headers again
-            continue
+            consumed, rem_old, rem_new = _step_hunk(line, rem_old, rem_new)
+            if consumed:
+                continue
         if line.startswith("diff --git "):
             old = new = None
         elif line.startswith("--- "):
             old = _file_path(line)
         elif line.startswith("+++ "):
             new = _file_path(line)
+        elif line.startswith("Binary files ") and line.endswith(" differ"):
+            if bname := _binary_path(line):
+                out.setdefault(bname, []).append((0, 0, "binary"))
         elif (m := HUNK_RE.match(line)) and (name := new or old):
             start, count = int(m[1]), 1 if m[2] is None else int(m[2])
             rem_old, rem_new = count, 1 if m[4] is None else int(m[4])
@@ -187,8 +221,8 @@ def radar(rows, config=None):
         return {}
     groups: dict[str, list[dict]] = {}
     for r in rows:
-        if r.get("id") and active(r):
-            groups.setdefault(repo_key(r), []).append(r)
+        if r.get("id") and active(r) and (rk := repo_key(r)):
+            groups.setdefault(rk, []).append(r)
     todo = [r for g in groups.values() if len({work_key(r) for r in g}) > 1 for r in g]
     with ThreadPoolExecutor(8) as ex:
         diffs = dict(zip([r["id"] for r in todo], ex.map(changes, todo), strict=True))
@@ -252,6 +286,15 @@ def short(overlaps):
     return "; ".join(parts)
 
 
+def _file_summary(f):
+    if f.get("severity") != HUNK:
+        return f"{f['path']} (disjoint edits)"
+    if f.get("context") == ["binary"]:
+        return f"{f['path']} (binary)"
+    ctx = f", in {' / '.join(f['context'][:2])}" if f.get("context") else ""
+    return f"{f['path']} (yours {_lines(f.get('lines'))} vs theirs {_lines(f.get('sibling_lines'))}{ctx})"
+
+
 def brief_warning(overlaps, cap=1200):
     """The block a dispatch prompt carries so the agent avoids (or coordinates) colliding edits. "" when there's none."""
     ov = [o for o in overlaps or [] if isinstance(o, dict) and o.get("files")]
@@ -263,10 +306,7 @@ def brief_warning(overlaps, cap=1200):
     for o in ov:
         label = "HUNK CONFLICT" if o.get("severity") == HUNK else "file overlap"
         who = ", ".join(x for x in (o.get("mr"), o.get("branch") and f"branch {o['branch']}", o.get("step") and f"at {o['step']}") if x)
-        files = "; ".join(f"{f['path']} (yours {_lines(f.get('lines'))} vs theirs {_lines(f.get('sibling_lines'))}"
-                          + (f", in {' / '.join(f['context'][:2])}" if f.get("context") else "") + ")"
-                          if f.get("severity") == HUNK else f"{f['path']} (disjoint edits)"
-                          for f in o["files"][:4])
+        files = "; ".join(_file_summary(f) for f in o["files"][:4])
         more = f" (+{o['n_files'] - 4} more files)" if (o.get("n_files") or 0) > 4 else ""
         out.append(f"- {label} with {o.get('ws') or '?'}" + (f" ({who})" if who else "") + f": {files}{more}")
     text = "\n".join(out)
@@ -284,15 +324,20 @@ def _at(row):
 
 
 def merging_cmd(cmd):
-    return isinstance(cmd, list) and "merge" in cmd
+    return isinstance(cmd, list) and any(tok in ("merge", "checked-merge") for tok in cmd)
 
 
 def landing(row):
-    """'merging' / 'verifying' when the row is landing its change this tick (a merge to run, the verify step), else ""."""
+    """'merging' / 'verifying' when the row is actively landing its change this tick (an unheld merge cmd or an active
+    verify step), else ""."""
     nxt = row.get("next") or {}
-    if nxt.get("owner") == "greenlight" and merging_cmd(nxt.get("cmd")):
+    owner = nxt.get("owner") or ""
+    if owner == "greenlight" and merging_cmd(nxt.get("cmd")) and not (row.get("_intents") or {}).get("is_held"):
         return "merging"
-    return LANDING_STEPS.get(nxt.get("step") or "", "")
+    if nxt.get("step") == "verified" and owner in VERIFYING_OWNERS:
+        if ((row.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
+            return "verifying"
+    return ""
 
 
 def progress(row):
@@ -309,17 +354,18 @@ def _ahead(a, b):
     return pa > pb or pa == pb and (a.get("name") or "") < (b.get("name") or "")
 
 
-def deferrals(rows, config=None):
-    """{row id: why} for agent dispatches to hold this tick: the row has a hunk conflict with a sibling that is merging or
-    verifying and further along, so editing now would invalidate its verification or force a second rebase."""
+def deferrals(rows, config=None, held_ids=None):
+    """{row id: why} for agent dispatches to hold this tick: the row has a hunk conflict with a sibling that is actively
+    merging or verifying and further along, so editing now would invalidate its verification or force a second rebase."""
     if not options(config)["defer"]:
         return {}
+    held = set(held_ids or ())
     by_id = {r.get("id"): r for r in rows if r.get("id")}
     out: dict[str, str] = {}
     for r in rows:
         for o in r.get("overlaps") or []:
             sib = by_id.get(o.get("id")) if isinstance(o, dict) and o.get("severity") == HUNK else None
-            if sib is None:
+            if sib is None or sib.get("id") in held:
                 continue
             how = landing(sib)
             if how and _ahead(sib, r):
@@ -327,6 +373,19 @@ def deferrals(rows, config=None):
                 out[r["id"]] = (f"deferred: hunk conflict with sibling {sib.get('name')}{f' ({ref})' if ref else ''} while it is "
                                 f"{how}; dispatching now would invalidate its verification or force a second rebase")
                 break
+    return out
+
+
+def order_rows(rows):
+    """Order overlapping rows by progress among their own positions so dispatch caps favor the further-along sibling."""
+    slots = [i for i, r in enumerate(rows) if r.get("overlaps")]
+    if len(slots) < 2:
+        return rows
+    by_name = sorted((rows[i] for i in slots), key=lambda r: r.get("name") or "")
+    ordered = sorted(by_name, key=progress, reverse=True)
+    out = list(rows)
+    for i, r in zip(slots, ordered, strict=True):
+        out[i] = r
     return out
 
 
@@ -360,7 +419,8 @@ def main():
     if args[:1] != ["show"]:
         sys.exit(__doc__)
     import greenlight  # noqa: PLC0415 - its config only; the radar itself stays free of the forge
-    rows = json.loads((ws_state.STATE / "last.json").read_text()).get("rows") or []
+    last = ws_state.STATE / "last.json"
+    rows = json.loads(last.read_text()).get("rows") or [] if last.exists() else []
     rows = ws_state.keyed([dict(r) for r in rows], migrate=False)
     with diag.span("radar_cli"):
         found = radar(rows, greenlight.CONFIG)
