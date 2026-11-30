@@ -19,6 +19,8 @@ A card is ~/.greenlight/state/<ws>.json (filename special characters are percent
     touched_files       the branch's changed files against its target, plus uncommitted ones
     open_risks          what's wrong now (failed jobs, conflicts, open threads, a hold, a logged-out agent) and noted risks
     last_stage          lifecycle sub-stage and step/owner, e.g. "4.3 threads/agent"
+    overlaps            active sibling workspaces of the repo that change the same files (conflict_radar.py): each with
+                        its severity (hunk_conflict / file_overlap) and the files and line ranges
 It's updated at every transition (orchestrate.py tick → observe) and whenever an agent runs `set`.
 
 Retrieval (`top`, chat.py's context): an inverted index in ~/.greenlight/state/index.sqlite, table
@@ -161,7 +163,7 @@ def blank(name):
             "noted_risks": [], "noted_decisions": [], "transitions": [], "dispatches": [], "forks": {}, "updated": 0,
             "steward": False, "steward_head": "", "steward_target": "", "steward_reviewed_sha": "",
             "steward_pending_rereview_sha": "", "steward_expecting_from_sha": "", "steward_last_agent_state": "",
-            "steward_drift": None, "steward_confirmed_prev": {}, "activity": [], "ci_intel": [], "ci_retries": {}}
+            "steward_drift": None, "steward_confirmed_prev": {}, "activity": [], "ci_intel": [], "ci_retries": {}, "overlaps": []}
 
 
 def load(name):
@@ -502,17 +504,17 @@ def git(p, *args):
     return r.stdout if r.returncode == 0 else None
 
 
+def base_ref(p, mr):
+    """The ref a branch is measured against: origin/<its MR's target>, else the remote's default branch."""
+    refs = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else ["origin/HEAD", "origin/main", "origin/master"]
+    return next((ref for ref in refs if (git(p, "rev-parse", "--verify", "-q", ref) or "").strip()), None)
+
+
 def touched(row, prior=(), prior_dirty=(), prior_committed=None, with_dirty=False):
     p = row.get("path") or ""
     if not os.path.isdir(p):
         return None
-    mr = row.get("mr") or {}
-    base = None
-    refs = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else ["origin/HEAD", "origin/main", "origin/master"]
-    for ref in refs:
-        if (git(p, "rev-parse", "--verify", "-q", ref) or "").strip():
-            base = ref
-            break
+    base = base_ref(p, row.get("mr") or {})
     status_out = git(p, "status", "--porcelain", "-z", "--untracked-files=all")
     diff = git(p, "diff", "--name-only", "-z", f"{base}...HEAD") if base else ""
     if diff is None or status_out is None:
@@ -793,6 +795,8 @@ def observe(row, contract=None, recs=None):
         elif touch is None and not same_files_scope and touch_current and touch_scope_current:
             c["touched_files"], c["touched_committed"], c["touched_dirty"] = [], [], []
         c["sha"] = sha
+        if isinstance(row.get("overlaps"), list):  # conflict_radar's sibling overlaps; a scan without the radar keeps the last
+            c["overlaps"] = row["overlaps"]
         last = (row.get("agent") or {}).get("last") or ""
         last = " ".join(last.split())[-600:]
         if last and last != c.get("last_agent_message") and not (c.get("hypothesis_by") == "note" and c.get("hypothesis_stage") == stage):
@@ -861,7 +865,9 @@ def summary(c, n=420):
              c["failed_approaches"] and f"failed: {'; '.join(c['failed_approaches'][:2])[:140]}",
              c["open_risks"] and f"risks: {'; '.join(c['open_risks'][:3])[:140]}",
              c["decisions_made"] and f"decided: {c['decisions_made'][0][:120]}",
-             c["touched_files"] and f"files: {', '.join(c['touched_files'][:6])}"]
+             c["touched_files"] and f"files: {', '.join(c['touched_files'][:6])}",
+             c.get("overlaps") and "overlaps: " + "; ".join(f"{o.get('severity')} with {o.get('ws')}" for o in c["overlaps"][:3]
+                                                           if isinstance(o, dict))]
     s = " · ".join(p for p in parts if p)
     return s if len(s) <= n else s[:n - 1] + "…"
 

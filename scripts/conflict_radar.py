@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Cross-worktree overlap radar: which active sibling workspaces of one repo edit the same files, and the same lines.
+
+    conflict_radar.py show [--json]   the radar over ~/.greenlight/last.json's rows (read-only git diffs)
+
+Each active workspace (not parked, done or being planned; its MR not merged or closed; its worktree on disk) is diffed
+against the merge base with its target branch: `git diff --unified=0 <merge-base>` covers its commits and its
+uncommitted tracked edits in one pass, in the base's line numbers, so two siblings' hunks compare directly. Untracked
+files count as new files (an add/add collision). Workspaces are grouped by repository (Orca's repoId, else forge and
+project); two worktrees of one MR or branch are the same work, not siblings.
+
+For each sibling pair, the files both change (minus config.json "conflict_radar.ignore" globs; DEFAULT_IGNORE else) are:
+    hunk_conflict   some pair of hunks lies within `buffer` lines of each other (default 3): a likely merge conflict
+    file_overlap    the edits are disjoint: advisory, the second to merge may still need a rebase
+
+greenlight.py's scan puts the result on each row as `overlaps`; ws_state.observe keeps it on the card; orchestrate.py
+warns dispatched agents (brief_warning), merges the further-along sibling first (order_acts) and holds a dispatch on
+the lower sibling while a hunk_conflict sibling is merging or verifying (deferrals).
+
+config.json "conflict_radar": {"enabled": true, "ignore": [...globs], "buffer": 3, "defer": true}
+Never writes to a working tree or an index. Stdlib only; never imports greenlight.py (the CLI does, for its config).
+"""
+import fnmatch
+import json
+import os
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
+import ws_state  # noqa: E402
+
+DEFAULT_IGNORE = ("*.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock",
+                  "go.sum", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "CHANGELOG.md")
+BUFFER = 3
+HUNK, FILE = "hunk_conflict", "file_overlap"
+INACTIVE_OWNERS = {"parked", "done"}
+INACTIVE_STEPS = {"parked", "plan", "done", "error"}
+LANDING_STEPS = {"merge": "merging", "verified": "verifying"}
+MAX_OVERLAPS, MAX_FILES, MAX_RANGES = 8, 10, 6
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
+
+
+def options(config=None):
+    """The radar's settings from config.json's "conflict_radar" block, with defaults."""
+    conf = (config or {}).get("conflict_radar") or {}
+    conf = conf if isinstance(conf, dict) else {}
+    ignore = conf.get("ignore")
+    try:
+        buffer = max(0, int(conf.get("buffer", BUFFER)))
+    except (TypeError, ValueError):
+        buffer = BUFFER
+    return {"enabled": conf.get("enabled", True) is not False,
+            "ignore": tuple(str(g) for g in ignore) if isinstance(ignore, list) else DEFAULT_IGNORE,
+            "buffer": buffer, "defer": conf.get("defer", True) is not False}
+
+
+def ignored(path, globs):
+    """A boilerplate file (a lockfile, the changelog) whose overlaps are noise: matched on the path or its basename."""
+    base = path.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(path, g) or fnmatch.fnmatchcase(base, g) for g in globs)
+
+
+def active(row):
+    """Work that can still collide: not parked/done/planned, the MR still open, the worktree on disk."""
+    nxt, mr = row.get("next") or {}, row.get("mr") or {}
+    if nxt.get("owner") in INACTIVE_OWNERS or nxt.get("step") in INACTIVE_STEPS:
+        return False
+    if mr.get("state") in ("merged", "closed"):
+        return False
+    return bool(row.get("path")) and os.path.isdir(row["path"])
+
+
+def repo_key(row):
+    return row.get("repo_id") or f"{row.get('forge') or ''}:{row.get('project') or ''}"
+
+
+def work_key(row):
+    """Two worktrees of one MR (or one branch) are the same work, never each other's siblings."""
+    mr = row.get("mr") or {}
+    return (repo_key(row), f"mr:{mr['iid']}" if mr.get("iid") else f"branch:{row.get('branch') or row.get('id')}")
+
+
+def _unquote(p):
+    if len(p) > 1 and p[0] == p[-1] == '"':
+        p = p[1:-1].encode().decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+    return p
+
+
+def _file_path(line):
+    """`--- a/x` / `+++ b/x` → x; /dev/null → None."""
+    p = _unquote(line[4:].rstrip("\t").strip())
+    return None if p == "/dev/null" else p[2:] if p[:2] in ("a/", "b/") else p
+
+
+def parse_hunks(diff_text):
+    """{path: [(start, end, context)]} in the old (base) side's line numbers, from a --unified=0 diff.
+    A pure insertion after line N is (N, N); a new file's hunk is (0, 0)."""
+    out: dict[str, list[tuple[int, int, str]]] = {}
+    old, new, rem_old, rem_new = None, None, 0, 0
+    for line in (diff_text or "").splitlines():
+        if rem_old > 0 or rem_new > 0:
+            if line.startswith("-"):
+                rem_old -= 1
+            elif line.startswith("+"):
+                rem_new -= 1
+            elif not line.startswith("\\"):
+                rem_old, rem_new = 0, 0  # malformed: stop counting and read headers again
+            continue
+        if line.startswith("diff --git "):
+            old = new = None
+        elif line.startswith("--- "):
+            old = _file_path(line)
+        elif line.startswith("+++ "):
+            new = _file_path(line)
+        elif (m := HUNK_RE.match(line)) and (name := new or old):
+            start, count = int(m[1]), 1 if m[2] is None else int(m[2])
+            rem_old, rem_new = count, 1 if m[4] is None else int(m[4])
+            end = start if count == 0 else start + count - 1
+            out.setdefault(name, []).append((start, end, " ".join(m[5].split())[:80]))
+    return out
+
+
+def changes(row):
+    """{path: [(start, end, context)]} for one workspace (commits + uncommitted + untracked), or None when git can't say."""
+    p = row.get("path") or ""
+    base = ws_state.base_ref(p, row.get("mr") or {})
+    if not base:
+        return None
+    mb = (ws_state.git(p, "merge-base", base, "HEAD") or "").strip()
+    if not mb:
+        return None
+    diff = ws_state.git(p, "-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff",
+                        "--no-renames", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", mb)
+    untracked = ws_state.git(p, "ls-files", "--others", "--exclude-standard", "-z")
+    if diff is None or untracked is None:
+        return None
+    hunks = parse_hunks(diff)
+    for f in untracked.split("\0"):
+        if f:
+            hunks.setdefault(f, []).append((0, 0, ""))
+    return hunks
+
+
+def near(a, b, buffer=BUFFER):
+    return a[0] <= b[1] + buffer and b[0] <= a[1] + buffer
+
+
+def _ranges(rs):
+    return [[s, e] for s, e in sorted(set(rs))[:MAX_RANGES]]
+
+
+def compare(mine, theirs, globs=DEFAULT_IGNORE, buffer=BUFFER):
+    """Files both sides change: [{path, severity, lines, sibling_lines, context}], hunk conflicts first."""
+    files = []
+    for path in sorted(set(mine) & set(theirs)):
+        if ignored(path, globs):
+            continue
+        hits = [(a, b) for a in mine[path] for b in theirs[path] if near(a, b, buffer)]
+        ctx = list(dict.fromkeys(c for a, b in hits for c in (a[2], b[2]) if c))[:3]
+        files.append({"path": path, "severity": HUNK if hits else FILE,
+                      "lines": _ranges((a[0], a[1]) for a, _ in hits) if hits else _ranges((s, e) for s, e, _ in mine[path]),
+                      "sibling_lines": _ranges((b[0], b[1]) for _, b in hits) if hits else _ranges((s, e) for s, e, _ in theirs[path]),
+                      **({"context": ctx} if ctx else {})})
+    files.sort(key=lambda f: (f["severity"] != HUNK, f["path"]))
+    return files
+
+
+def _flip(files):
+    return [{**f, "lines": f["sibling_lines"], "sibling_lines": f["lines"]} for f in files]
+
+
+def _entry(sibling, files):
+    mr, nxt = sibling.get("mr") or {}, sibling.get("next") or {}
+    n_hunk = sum(f["severity"] == HUNK for f in files)
+    return {"ws": sibling.get("name") or "", "card": sibling.get("card") or "", "id": sibling.get("id") or "",
+            "branch": sibling.get("branch") or "", "mr": mr.get("ref") or "", "step": nxt.get("step") or "",
+            "severity": HUNK if n_hunk else FILE, "n_files": len(files), "n_hunk_files": n_hunk, "files": files[:MAX_FILES]}
+
+
+def radar(rows, config=None):
+    """{row id: [overlap entries]} for every active row that shares files with an active sibling in its repo."""
+    opts = options(config)
+    if not opts["enabled"]:
+        return {}
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        if r.get("id") and active(r):
+            groups.setdefault(repo_key(r), []).append(r)
+    todo = [r for g in groups.values() if len({work_key(r) for r in g}) > 1 for r in g]
+    with ThreadPoolExecutor(8) as ex:
+        diffs = dict(zip([r["id"] for r in todo], ex.map(changes, todo), strict=True))
+    out: dict[str, list[dict]] = {}
+    for g in groups.values():
+        g = [r for r in g if diffs.get(r["id"])]
+        for i, a in enumerate(g):
+            for b in g[i + 1:]:
+                if work_key(a) == work_key(b):
+                    continue
+                files = compare(diffs[a["id"]], diffs[b["id"]], opts["ignore"], opts["buffer"])
+                if files:
+                    out.setdefault(a["id"], []).append(_entry(b, files))
+                    out.setdefault(b["id"], []).append(_entry(a, _flip(files)))
+    for k, v in out.items():
+        v.sort(key=lambda e: (e["severity"] != HUNK, -e["n_hunk_files"], -e["n_files"], e["ws"]))
+        out[k] = v[:MAX_OVERLAPS]
+    return out
+
+
+def annotate(rows, config=None):
+    """Set each row's `overlaps` (a scan row field). Returns counts; a failed radar leaves rows without the field."""
+    with diag.span("radar") as sp:
+        found = radar(rows, config)
+        for r in rows:
+            r["overlaps"] = found.get(r.get("id"), [])
+        n = counts_of(rows)
+        sp.update(rows=len(rows), flagged=n["rows"], hunk=n["hunk"], file=n["file"])
+    return n
+
+
+def counts_of(rows):
+    out = {"rows": 0, "hunk": 0, "file": 0}
+    for r in rows:
+        c = counts(r.get("overlaps"))
+        out["rows"] += bool(c["hunk"] or c["file"])
+        out["hunk"] += c["hunk"]
+        out["file"] += c["file"]
+    return out
+
+
+def counts(overlaps):
+    """{hunk, file}: siblings this workspace has a hunk conflict / only a file overlap with."""
+    ov = overlaps if isinstance(overlaps, list) else []
+    return {"hunk": sum(isinstance(o, dict) and o.get("severity") == HUNK for o in ov),
+            "file": sum(isinstance(o, dict) and o.get("severity") == FILE for o in ov)}
+
+
+def _lines(rs):
+    return ", ".join("new file" if s == e == 0 else f"L{s}" if s == e else f"L{s}-{e}" for s, e in rs or [])
+
+
+def short(overlaps):
+    """One phrase for a board line: "hunk conflict with a, b; file overlap with c"."""
+    ov = [o for o in overlaps or [] if isinstance(o, dict)]
+    parts = []
+    for sev, label in ((HUNK, "hunk conflict"), (FILE, "file overlap")):
+        names = [o.get("ws") or "?" for o in ov if o.get("severity") == sev]
+        if names:
+            parts.append(f"{label} with {', '.join(names[:3])}" + (f" (+{len(names) - 3})" if len(names) > 3 else ""))
+    return "; ".join(parts)
+
+
+def brief_warning(overlaps, cap=1200):
+    """The block a dispatch prompt carries so the agent avoids (or coordinates) colliding edits. "" when there's none."""
+    ov = [o for o in overlaps or [] if isinstance(o, dict) and o.get("files")]
+    if not ov:
+        return ""
+    out = ["SIBLING OVERLAP RADAR: other active workspaces in this repo change the same files. Keep your edits clear of "
+           "their lines; where you must touch them, keep the change minimal and expect to rebase onto the sibling when it "
+           "merges first. Don't copy or redo the sibling's change here."]
+    for o in ov:
+        label = "HUNK CONFLICT" if o.get("severity") == HUNK else "file overlap"
+        who = ", ".join(x for x in (o.get("mr"), o.get("branch") and f"branch {o['branch']}", o.get("step") and f"at {o['step']}") if x)
+        files = "; ".join(f"{f['path']} (yours {_lines(f.get('lines'))} vs theirs {_lines(f.get('sibling_lines'))}"
+                          + (f", in {' / '.join(f['context'][:2])}" if f.get("context") else "") + ")"
+                          if f.get("severity") == HUNK else f"{f['path']} (disjoint edits)"
+                          for f in o["files"][:4])
+        more = f" (+{o['n_files'] - 4} more files)" if (o.get("n_files") or 0) > 4 else ""
+        out.append(f"- {label} with {o.get('ws') or '?'}" + (f" ({who})" if who else "") + f": {files}{more}")
+    text = "\n".join(out)
+    return text if len(text) <= cap else text[:cap - 1] + "…"
+
+
+# ---- orchestrator ordering
+
+
+def _at(row):
+    try:
+        return tuple(int(x) for x in str((row.get("life") or {}).get("at") or "0").split("."))
+    except ValueError:
+        return (0,)
+
+
+def merging_cmd(cmd):
+    return isinstance(cmd, list) and "merge" in cmd
+
+
+def landing(row):
+    """'merging' / 'verifying' when the row is landing its change this tick (a merge to run, the verify step), else ""."""
+    nxt = row.get("next") or {}
+    if nxt.get("owner") == "greenlight" and merging_cmd(nxt.get("cmd")):
+        return "merging"
+    return LANDING_STEPS.get(nxt.get("step") or "", "")
+
+
+def progress(row):
+    """How far along a workspace is, for ordering siblings: landing first, then lifecycle position, mergeable, approvals."""
+    mr = row.get("mr") or {}
+    rank = {"merging": 2, "verifying": 1}.get(landing(row), 0)
+    return (rank, _at(row), bool(mr.get("mergeable")), int(mr.get("approvals") or 0), not mr.get("conflicts"),
+            mr.get("pipeline") == "success")
+
+
+def _ahead(a, b):
+    """True when a goes before b: further along, else the older name (stable and deterministic)."""
+    pa, pb = progress(a), progress(b)
+    return pa > pb or pa == pb and (a.get("name") or "") < (b.get("name") or "")
+
+
+def deferrals(rows, config=None):
+    """{row id: why} for agent dispatches to hold this tick: the row has a hunk conflict with a sibling that is merging or
+    verifying and further along, so editing now would invalidate its verification or force a second rebase."""
+    if not options(config)["defer"]:
+        return {}
+    by_id = {r.get("id"): r for r in rows if r.get("id")}
+    out: dict[str, str] = {}
+    for r in rows:
+        for o in r.get("overlaps") or []:
+            sib = by_id.get(o.get("id")) if isinstance(o, dict) and o.get("severity") == HUNK else None
+            if sib is None:
+                continue
+            how = landing(sib)
+            if how and _ahead(sib, r):
+                ref = (sib.get("mr") or {}).get("ref")
+                out[r["id"]] = (f"deferred: hunk conflict with sibling {sib.get('name')}{f' ({ref})' if ref else ''} while it is "
+                                f"{how}; dispatching now would invalidate its verification or force a second rebase")
+                break
+    return out
+
+
+def order_acts(acts, rows):
+    """Merge and dispatch the further-along of overlapping siblings first: acts on rows with overlaps are re-sorted by
+    progress among their own positions; every other act keeps its place."""
+    by_id = {r.get("id"): r for r in rows if r.get("id")}
+    slots = [i for i, a in enumerate(acts) if a.get("do") in ("cmd", "dispatch") and (by_id.get(a.get("id")) or {}).get("overlaps")]
+    if len(slots) < 2:
+        return acts
+
+    def key(a):
+        r = by_id[a["id"]]
+        if a.get("do") == "cmd" and merging_cmd(a.get("cmd")):
+            r = {**r, "next": {**(r.get("next") or {}), "owner": "greenlight", "cmd": a["cmd"]}}
+        return progress(r)
+
+    by_name = sorted((acts[i] for i in slots), key=lambda a: by_id[a["id"]].get("name") or "")
+    ordered = sorted(by_name, key=key, reverse=True)  # stable: a tie keeps the alphabetical order
+    out = list(acts)
+    for i, a in zip(slots, ordered, strict=True):
+        out[i] = a
+    return out
+
+
+# ---- CLI
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] != ["show"]:
+        sys.exit(__doc__)
+    import greenlight  # noqa: PLC0415 - its config only; the radar itself stays free of the forge
+    rows = json.loads((ws_state.STATE / "last.json").read_text()).get("rows") or []
+    rows = ws_state.keyed([dict(r) for r in rows], migrate=False)
+    with diag.span("radar_cli"):
+        found = radar(rows, greenlight.CONFIG)
+    if "--json" in args:
+        print(json.dumps(found, indent=1))
+        return
+    names = {r["id"]: r["name"] for r in rows}
+    for wid, ov in found.items():
+        print(f"{names.get(wid, wid)}: {short(ov)}")
+        for o in ov:
+            for f in o["files"]:
+                print(f"    {o['ws']}: {f['path']} {f['severity']} {_lines(f['lines'])} vs {_lines(f['sibling_lines'])}")
+    if not found:
+        print("no overlaps between active sibling workspaces")
+
+
+if __name__ == "__main__":
+    diag.install("conflict_radar")
+    main()
