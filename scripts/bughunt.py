@@ -9,15 +9,17 @@ test first. Designed to run unattended on a Mac mini (via launchd + caffeinate) 
 CLI usage:
     python3 scripts/bughunt.py run [--max-prs 2] [--dry-run] [--since-hours 72] [--soak-secs 90]
                                    [--fuzz-steps 60] [--fixtures default,empty,adversarial,scale,chaos,corrupt]
-                                   [--skip-baseline] [--skip-llm] [--with-vm] [--base origin/main]
+                                   [--skip-baseline] [--skip-llm] [--with-vm] [--diag-host SSH_HOST] [--base origin/main]
     python3 scripts/bughunt.py fuzz [--fixture default] [--seed 42] [--steps 60] [--soak-secs 0]
     python3 scripts/bughunt.py replay <trace.jsonl> [--shrink] [--out minimal.jsonl]
     python3 scripts/bughunt.py install [--host SSH_HOST] [--repo PATH] [--hour 2] [--minute 30]
                                        [--max-prs 2] [--with-vm] [--uninstall]
     python3 scripts/bughunt.py run-remote --host SSH_HOST [--repo PATH] [--dry-run] [--max-prs 2]
     python3 scripts/bughunt.py status [--host SSH_HOST]
+    python3 scripts/bughunt.py doctor [--host SSH_HOST] [--repo PATH] [--json]
 """
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import datetime as dt
@@ -56,7 +58,10 @@ except Exception:  # pragma: no cover - allows standalone import in minimal envs
 PR_LABEL = "nightly-bug-hunter"
 LAUNCHD_LABEL = "greenlight-bughunt"
 LLM_MAX_COMMITS = 15
-DEFAULT_FIXTURES = ("default", "empty", "adversarial", "scale", "chaos", "corrupt")
+DEFAULT_FIXTURES = (
+    "default", "empty", "adversarial", "scale", "chaos", "corrupt",
+    "projects", "dual-host", "rich-forge",
+)
 DEFAULT_VIEWPORTS = ((682, 520), (700, 600), (900, 600), (1300, 900), (1680, 1020))
 _LLM_FOCUS_AREAS = (
     "Basement & Pipe (`terminal.html`): PTY tabs, splits, `⌘J` palette search/actions, Look dialog, sidebar collapse/expand.",
@@ -144,6 +149,7 @@ ORACLE_SCORES = {
     "console_error": 50,
     "layout_issue": 30,
     "visual_issue": 25,
+    "harness_error": 15,
 }
 HARD_ORACLES = frozenset({
     "security",
@@ -155,8 +161,18 @@ HARD_ORACLES = frozenset({
     "commit_regression",
     "process_leak",
     "perf_regression",
-    "console_error",
 })
+MIN_DISK_GB = 5.0
+RUN_RETENTION_DAYS = 14
+SUPPRESSION_TTL_DAYS = 30
+_PLACEHOLDER_TITLES = frozenset({"short bug title"})
+_PLACEHOLDER_SUMMARIES = frozenset({"exact observed failure or error message"})
+_PLACEHOLDER_WHERES = frozenset({"app/dashboard.html or scripts/dash.py:123"})
+_PLACEHOLDER_DETAILS = frozenset({"exact uitest.py commands that reproduced it and observed output"})
+_STRAY_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".log", ".tmp", ".orig", ".rej", ".bak"})
+_STRAY_NAMES = frozenset({".DS_Store", "coverage.xml", ".coverage"})
+_STRAY_DIRS = frozenset({"screenshots", "traces", "__pycache__", ".pytest_cache", ".mypy_cache"})
+_HOME_PATH_RE = re.compile(r"(/(?:Users|home)/[^/\s'\"]+|[A-Za-z]:\\+Users\\+[^\\\s'\"]+)", re.I)
 
 # Normalization patterns for stable cross-run fingerprinting.
 _NORM_PATTERNS = (
@@ -170,9 +186,169 @@ _NORM_PATTERNS = (
 )
 
 
+def _greenlight_home() -> Path:
+    return Path(os.environ.get("GREENLIGHT_HOME") or (Path.home() / ".greenlight")).expanduser()
+
+
 def bughunt_home() -> Path:
-    base = Path(os.environ.get("GREENLIGHT_HOME") or (Path.home() / ".greenlight")).expanduser()
-    return base / "bughunt"
+    return _greenlight_home() / "bughunt"
+
+
+def _total_ram_gb() -> float | None:
+    """Return total host RAM in GiB, or None if unavailable."""
+    try:
+        if sys.platform == "darwin":
+            p = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5)
+            if p.returncode == 0 and p.stdout.strip().isdigit():
+                return int(p.stdout.strip()) / (1024**3)
+        elif hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_sz, int) and pages > 0 and page_sz > 0:
+                return (pages * page_sz) / (1024**3)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _default_workers() -> int:
+    """Default to 1 worker on <=8 GB RAM hosts (e.g. M1 Mac mini) to avoid swap thrashing."""
+    ram = _total_ram_gb()
+    return 1 if ram is not None and ram <= 8.5 else 2
+
+
+def _check_disk_free_gb(path: Path | None = None, min_gb: float = MIN_DISK_GB) -> tuple[bool, float]:
+    """Return (has_enough_space, free_gb) for the filesystem containing `path`."""
+    target = Path(path) if path is not None else bughunt_home()
+    probe = target if target.exists() else target.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_gb = round(shutil.disk_usage(probe).free / (1024**3), 2)
+    except OSError:
+        return True, -1.0
+    return free_gb >= min_gb, free_gb
+
+
+SLOT_EMPTY_GRACE_SECS = 30.0
+
+
+def _slot_lock_path(home_dir: Path | None = None) -> Path:
+    """Resolve slot lock path compatible with tryout.py (`~/.greenlight-tryout/locks/slot-1.lock`)."""
+    if home_dir is not None:
+        return home_dir / "slot.lock"
+    default_gl = (Path.home() / ".greenlight").resolve()
+    env_gl = os.environ.get("GREENLIGHT_HOME")
+    if env_gl and Path(env_gl).expanduser().resolve() != default_gl:
+        return bughunt_home() / "slot.lock"
+    return Path.home() / ".greenlight-tryout" / "locks" / "slot-1.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _read_lock_pid(lock_dir: Path) -> int | None:
+    meta_file = lock_dir / "meta.json"
+    if meta_file.is_file():
+        try:
+            info = json.loads(meta_file.read_text())
+            if isinstance(info, dict):
+                raw = info.get("pid")
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                    return raw
+        except (OSError, ValueError):
+            return None
+    pid_file = lock_dir / "pid" if lock_dir.is_dir() else lock_dir
+    try:
+        val = int(pid_file.read_text().strip())
+        return val if val > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _reclaim_slot_if_dead(lock_dir: Path) -> bool:
+    """Reclaim lock_dir only when its owner PID is dead or an empty lock dir is older than 30s."""
+    old_pid = _read_lock_pid(lock_dir)
+    if old_pid is not None:
+        if _pid_alive(old_pid):
+            return False
+        shutil.rmtree(lock_dir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            lock_dir.unlink(missing_ok=True)
+        return True
+    try:
+        age = time.time() - lock_dir.stat().st_mtime
+    except OSError:
+        return False
+    if age > SLOT_EMPTY_GRACE_SECS:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            lock_dir.unlink(missing_ok=True)
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def _acquire_slot_lock(lock_path: Path | None = None):
+    """Acquire an atomic directory slot lock (compatible with tryout.py meta.json) with dead-PID reclaim."""
+    target = lock_path or _slot_lock_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    acquired = False
+    for _ in range(2):
+        try:
+            target.mkdir(mode=0o700)
+            tmp_meta = target / f".meta.{os.getpid()}.tmp"
+            tmp_meta.write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": "bughunt"}))
+            os.replace(tmp_meta, target / "meta.json")
+            acquired = True
+            break
+        except FileExistsError:
+            if not _reclaim_slot_if_dead(target):
+                break
+    try:
+        yield acquired
+    finally:
+        if acquired and _read_lock_pid(target) == os.getpid():
+            shutil.rmtree(target, ignore_errors=True)
+
+
+def gc_bughunt_artifacts(
+    home_dir: Path | None = None,
+    tmp_dir: Path | None = None,
+    max_age_days: int = RUN_RETENTION_DAYS,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Prune old nightly runs (>14d) and orphaned `gl-bughunt-wt-*` / `gl-bughunt-shots-*` temp dirs."""
+    t_now = time.time() if now is None else now
+    runs_cutoff = t_now - (max_age_days * 86400)
+    tmp_cutoff = t_now - 86400
+    pruned_runs, pruned_tmp = 0, 0
+    runs_root = (home_dir or bughunt_home()) / "runs"
+    if runs_root.is_dir():
+        for entry in runs_root.iterdir():
+            with contextlib.suppress(OSError):
+                if entry.is_dir() and entry.stat().st_mtime < runs_cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    pruned_runs += 1
+    scratch = tmp_dir or Path(tempfile.gettempdir())
+    if scratch.is_dir():
+        for entry in scratch.iterdir():
+            if not entry.name.startswith(("gl-bughunt-wt-", "gl-bughunt-shots-")):
+                continue
+            with contextlib.suppress(OSError):
+                if entry.is_dir() and entry.stat().st_mtime < tmp_cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    pruned_tmp += 1
+    return {"runs_pruned": pruned_runs, "tmp_pruned": pruned_tmp}
 
 
 def normalize_error(text: str) -> str:
@@ -269,6 +445,8 @@ def merge_and_rank_findings(findings: list[dict], recent_files: set[str] | None 
             cur["recent_commit_overlap"] = bool(cur.get("recent_commit_overlap") or f.get("recent_commit_overlap"))
             if not cur.get("trace_path") and f.get("trace_path"):
                 cur["trace_path"] = f["trace_path"]
+            if not cur.get("verify_fingerprint") and f.get("verify_fingerprint"):
+                cur["verify_fingerprint"] = f["verify_fingerprint"]
             if not cur.get("screenshot_path") and f.get("screenshot_path"):
                 cur["screenshot_path"] = f["screenshot_path"]
             if len(f.get("details", "")) > len(cur.get("details", "")):
@@ -323,6 +501,19 @@ def _gh_repo_args(repo_dir: Path = ROOT) -> list[str]:
     return ["-R", m.group(1)] if m else []
 
 
+def _extract_pr_fingerprints(pr: dict[str, Any]) -> set[str]:
+    fps: set[str] = set()
+    fp_re = re.compile(r"bughunt-fingerprint:\s*([0-9a-f]{8,16})", re.I)
+    branch_re = re.compile(r"bughunt/\d{4}-\d{2}-\d{2}-([0-9a-f]{8,16})")
+    m = fp_re.search(pr.get("body") or "")
+    if m:
+        fps.add(m.group(1).lower())
+    bm = branch_re.search(pr.get("headRefName") or "")
+    if bm:
+        fps.add(bm.group(1).lower())
+    return fps
+
+
 def fetch_open_pr_fingerprints(repo_dir: Path = ROOT) -> set[str]:
     """Inspect open nightly-bug-hunter PRs so we never open duplicate PRs for the same fingerprint."""
     if not shutil.which("gh"):
@@ -338,17 +529,147 @@ def fetch_open_pr_fingerprints(repo_dir: Path = ROOT) -> set[str]:
         prs = json.loads(p.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         return set()
-    fps = set()
-    fp_re = re.compile(r"bughunt-fingerprint:\s*([0-9a-f]{8,16})", re.I)
-    branch_re = re.compile(r"bughunt/\d{4}-\d{2}-\d{2}-([0-9a-f]{8,16})")
+    fps: set[str] = set()
     for pr in prs:
-        m = fp_re.search(pr.get("body") or "")
-        if m:
-            fps.add(m.group(1).lower())
-        bm = branch_re.search(pr.get("headRefName") or "")
-        if bm:
-            fps.add(bm.group(1).lower())
+        fps |= _extract_pr_fingerprints(pr)
     return fps
+
+
+def load_suppression_ledger(home_dir: Path | None = None) -> dict[str, Any]:
+    """Load `~/.greenlight/bughunt/ledger.json` tracking closed-unmerged Draft PR suppressions."""
+    p = (home_dir or bughunt_home()) / "ledger.json"
+    if not p.is_file():
+        return {"suppressed": {}}
+    try:
+        data = json.loads(p.read_text())
+        if isinstance(data, dict) and isinstance(data.get("suppressed"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"suppressed": {}}
+
+
+def save_suppression_ledger(ledger: dict[str, Any], home_dir: Path | None = None) -> None:
+    p = (home_dir or bughunt_home()) / "ledger.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(ledger, fh, indent=2)
+        os.replace(tmp, p)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def _git_blob_sha(repo_dir: Path, rel_path: str) -> str | None:
+    if not rel_path or rel_path.startswith("-") or ".." in Path(rel_path).parts:
+        return None
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", f"HEAD:{rel_path}"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _parse_iso_ts(val: str | None, fallback: float) -> float:
+    if not val:
+        return fallback
+    try:
+        return dt.datetime.fromisoformat(str(val).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return fallback
+
+
+def _record_closed_pr_in_ledger(
+    suppressed: dict[str, Any], pr: dict[str, Any], repo_dir: Path,
+) -> bool:
+    if pr.get("mergedAt"):
+        return False
+    raw_closed_at = pr.get("closedAt")
+    if not raw_closed_at or not str(raw_closed_at).strip():
+        return False
+    fps = _extract_pr_fingerprints(pr)
+    if not fps:
+        return False
+    closed_ts = _parse_iso_ts(str(raw_closed_at), -1.0)
+    if closed_ts <= 0:
+        return False
+    files_map: dict[str, str] = {}
+    for item in pr.get("files") or []:
+        path = item.get("path") if isinstance(item, dict) else str(item)
+        if not path or _is_test_file(path):
+            continue
+        blob = _git_blob_sha(repo_dir, path)
+        if blob:
+            files_map[path] = blob
+    changed = False
+    for fp in fps:
+        prev = suppressed.get(fp)
+        if not isinstance(prev, dict) or int(closed_ts) > int(prev.get("closed_at") or 0):
+            suppressed[fp] = {
+                "closed_at": int(closed_ts),
+                "pr_number": pr.get("number"),
+                "files": files_map,
+                "reason": "closed_unmerged",
+                "unsuppressed": False,
+            }
+            changed = True
+    return changed
+
+
+def sync_closed_pr_suppressions(
+    repo_dir: Path = ROOT,
+    home_dir: Path | None = None,
+    ttl_days: int = SUPPRESSION_TTL_DAYS,
+    now: float | None = None,
+) -> set[str]:
+    """Sync closed-unmerged nightly-bug-hunter PRs into `ledger.json` and return active suppressed fingerprints."""
+    t_now = time.time() if now is None else now
+    ledger = load_suppression_ledger(home_dir)
+    suppressed = ledger.setdefault("suppressed", {})
+    dirty = False
+    if shutil.which("gh"):
+        try:
+            p = subprocess.run(
+                ["gh", "pr", "list", *_gh_repo_args(repo_dir), "--state", "closed", "--label", PR_LABEL,
+                 "--limit", "50", "--json", "number,mergedAt,closedAt,body,headRefName,files"],
+                cwd=str(repo_dir), capture_output=True, text=True, timeout=20,
+            )
+            if p.returncode == 0 and p.stdout.strip():
+                for pr in json.loads(p.stdout):
+                    if isinstance(pr, dict) and _record_closed_pr_in_ledger(suppressed, pr, repo_dir):
+                        dirty = True
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    active: set[str] = set()
+    expired: list[str] = []
+    ttl_secs = ttl_days * 86400
+    for fp, rec in list(suppressed.items()):
+        if not isinstance(rec, dict):
+            expired.append(fp)
+            continue
+        if t_now - float(rec.get("closed_at") or 0) >= ttl_secs:
+            expired.append(fp)
+            continue
+        if rec.get("unsuppressed"):
+            continue
+        raw_files = rec.get("files")
+        recorded_files: dict[str, Any] = raw_files if isinstance(raw_files, dict) else {}
+        if any(_git_blob_sha(repo_dir, path) != blob for path, blob in recorded_files.items()):
+            rec["unsuppressed"] = True
+            dirty = True
+            continue
+        active.add(fp)
+    for fp in expired:
+        suppressed.pop(fp, None)
+        dirty = True
+    if dirty:
+        save_suppression_ledger(ledger, home_dir)
+    return active
 
 
 # ---------------------------------------------------------------------------
@@ -489,21 +810,41 @@ def _has_playwright_browser(browser: str, repo_dir: Path = ROOT) -> bool:
     return p.returncode == 0
 
 
+def _is_test_file(path: str) -> bool:
+    """True for Python/JS tests under `tests/` or Swift tests under `app/Tests/*.swift`."""
+    return path.startswith("tests/") or (path.startswith("app/Tests/") and path.endswith(".swift"))
+
+
 def run_baseline(repo_dir: Path = ROOT) -> list[dict]:
-    """Run existing lint, safety, unit, JS (Chromium + WebKit), typecheck, and UI tests to catch direct regressions."""
+    """Run existing lint, safety, unit, JS (Chromium + WebKit), typecheck, Swift, and UI tests."""
     findings = []
     env = _playwright_env(repo_dir)
-    checks = []
+    py = _python_cmd()
+    checks: list[tuple[str, list[str], int]] = []
     if shutil.which("ruff"):
-        checks.append(("ruff-lint", ["ruff", "check", "scripts/", "tests/"], 120))
-    checks.append(("safety-check", [*_python_cmd(), "scripts/check_safety.py"], 60))
-    checks.append(("test-py", ["make", "test-py"], 300))
+        checks.append(("ruff-lint", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"], 120))
+    if shutil.which("shellcheck"):
+        sh_targets = [
+            *(str(p.relative_to(repo_dir)) for p in sorted((repo_dir / "app").glob("*.sh"))),
+            *(str(p.relative_to(repo_dir)) for p in sorted((repo_dir / "scripts").glob("*.sh"))),
+            *(rel for rel in (".githooks/pre-commit", ".githooks/pre-push") if (repo_dir / rel).is_file()),
+        ]
+        if sh_targets:
+            checks.append(("shellcheck", ["shellcheck", "-S", "warning", *sh_targets], 60))
+    checks.extend([
+        ("safety-check", [*py, "scripts/check_safety.py"], 60),
+        ("tokens-check", [*py, "scripts/tokens.py", "check"], 60),
+        ("icons-check", [*py, "scripts/icons.py", "check"], 60),
+        ("js-lint", [*py, "scripts/js_lint.py"], 60),
+        ("test-py", ["make", "test-py"], 300),
+    ])
     if _has_playwright(repo_dir):
         checks.append(("test-js", ["make", "test-js"], 300))
-        if sys.platform == "darwin" and _has_playwright_browser("webkit", repo_dir):
+        if _has_playwright_browser("webkit", repo_dir):
             checks.append(("test-webkit", ["make", "test-webkit"], 420))
     if sys.platform == "darwin":
         checks.append(("swift-typecheck", ["make", "typecheck"], 180))
+        checks.append(("test-swift", ["make", "test-swift"], 240))
         checks.append(("test-ui", ["make", "test-ui"], 240))
 
     with diag.span("bughunt", phase="baseline"):
@@ -613,6 +954,76 @@ _SPINNER_STUCK_JS = """(() => {
   return stuck;
 })()"""
 
+_CONTRAST_CHECK_JS = """(() => {
+  const parseRGB = s => {
+    const m = String(s || '').match(/rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/i);
+    return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null;
+  };
+  const blend = (fg, bg) => {
+    const a = fg[3];
+    return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
+  };
+  const dark = document.documentElement.dataset.appearance === 'dark'
+    || (document.documentElement.dataset.appearance !== 'light' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  const rootBg = dark ? [20, 20, 22, 1] : [255, 255, 255, 1];
+  const effectiveBg = el => {
+    const stack = [];
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      const c = parseRGB(getComputedStyle(n).backgroundColor);
+      if (c && c[3] > 0.01) { stack.push(c); if (c[3] >= 0.99) break; }
+    }
+    let bg = rootBg;
+    for (let i = stack.length - 1; i >= 0; i--) bg = blend(stack[i], bg);
+    return bg;
+  };
+  const lum = c => {
+    const ch = [c[0], c[1], c[2]].map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  const issues = [];
+  for (const el of document.querySelectorAll('.hx .body, button, .pill, .badge, .chip, .tab, .btn, a, h1, h2')) {
+    if (issues.length >= 5) break;
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) continue;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05 || el.disabled) continue;
+    const txt = (el.textContent || '').trim();
+    if (!txt) continue;
+    const fgRaw = parseRGB(st.color);
+    if (!fgRaw || fgRaw[3] < 0.05) continue;
+    const bg = effectiveBg(el);
+    const fg = fgRaw[3] < 0.99 ? blend(fgRaw, bg) : fgRaw;
+    const l1 = lum(fg), l2 = lum(bg);
+    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    if (ratio < 2.5) {
+      const cls = (typeof el.className === 'string' && el.className.trim()) ? '.' + el.className.trim().split(/\\s+/)[0] : '';
+      const tag = el.tagName.toLowerCase() + (el.id ? '#' + el.id : cls);
+      issues.push(`low contrast (${ratio.toFixed(2)}:1 < 2.5:1) on ${tag} "${txt.slice(0, 24)}"`);
+    }
+  }
+  return issues;
+})()"""
+
+_DOM_CHURN_TAG_JS = """(() => {
+  const refs = [];
+  for (const el of document.querySelectorAll('button, .cell, .row, .tab, input, textarea')) {
+    if (refs.length >= 8) break;
+    const r = el.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) continue;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    refs.push(el);
+  }
+  window.__glChurnRefs = refs;
+  return refs.length;
+})()"""
+
+_DOM_CHURN_CHECK_JS = """(() => {
+  const refs = Array.isArray(window.__glChurnRefs) ? window.__glChurnRefs : [];
+  delete window.__glChurnRefs;
+  return {total: refs.length, detached: refs.filter(el => !el.isConnected).length};
+})()"""
+
 
 def _is_expected_chaos_forge_error(ev: dict[str, Any], fixture: str) -> bool:
     """Under the chaos fixture, stub glab/gh CLIs intentionally return rate-limit 429 failures."""
@@ -666,35 +1077,59 @@ def _read_isolated_diag_errors(home: Path, fixture: str = "default") -> list[dic
     return hits
 
 
+def _surface_source_and_window(surface: str) -> tuple[str, str, str]:
+    """Map any UITest WebView surface key (dashboard, terminal, stage, canvas, l1:*, view:*, term:*) to (source, win, tag)."""
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", surface).strip("_") or "webview"
+    if surface == "dashboard":
+        return "app/dashboard.html", "dashboard", safe_tag
+    if surface == "terminal" or surface.startswith("term:"):
+        return "app/terminal.html", surface, safe_tag
+    if surface == "stage" or surface.endswith(":stage"):
+        win = surface[:-6] if surface.endswith(":stage") else "active"
+        return "app/stage.html", win, safe_tag
+    if surface == "canvas" or surface.endswith(":canvas"):
+        win = surface[:-7] if surface.endswith(":canvas") else "active"
+        return "app/stage.html", win, safe_tag
+    if surface.startswith(("l1:", "view:")):
+        return "app/dashboard.html", surface, safe_tag
+    return f"app/{surface}.html", "active", safe_tag
+
+
 def _collect_web_findings(
     sess: uitest.UITestSession, st: dict[str, Any], fixture: str, track: str,
     seen_keys: set[str], shot_dir: Path | None,
 ) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    for page, errs in (st.get("webErrors") or {}).items():
+    for surface, errs in (st.get("webErrors") or {}).items():
+        if not isinstance(errs, list):
+            continue
+        src_file, win_name, tag = _surface_source_and_window(str(surface))
         for err in errs:
             norm = normalize_error(err)
-            key = f"js:{page}:{norm}"
+            key = f"js:{surface}:{norm}"
             if key not in seen_keys:
                 seen_keys.add(key)
-                shot = _maybe_snap(sess, shot_dir, f"{fixture}-{page}-jserr.png", page)
+                shot = _maybe_snap(sess, shot_dir, f"{fixture}-{tag}-jserr.png", win_name)
                 found.append(make_finding(
                     oracle="js_error", track=track, fixture=fixture,
-                    title=f"Uncaught JS error in `{page}` ({fixture}): {norm[:80]}",
-                    summary=f"[{page}] {err}", where=f"app/{page}.html",
-                    files=[f"app/{page}.html"], screenshot_path=shot, reproducible=False,
+                    title=f"Uncaught JS error in `{surface}` ({fixture}): {norm[:80]}",
+                    summary=f"[{surface}] {err}", where=src_file,
+                    files=[src_file], screenshot_path=shot, reproducible=False,
                 ))
-    for page, errs in (st.get("consoleErrors") or {}).items():
+    for surface, errs in (st.get("consoleErrors") or {}).items():
+        if not isinstance(errs, list):
+            continue
+        src_file, _, _ = _surface_source_and_window(str(surface))
         for err in errs:
             norm = normalize_error(err)
-            key = f"console:{page}:{norm}"
+            key = f"console:{surface}:{norm}"
             if key not in seen_keys:
                 seen_keys.add(key)
                 found.append(make_finding(
                     oracle="console_error", track=track, fixture=fixture,
-                    title=f"console.error in `{page}` ({fixture}): {norm[:80]}",
-                    summary=f"[{page}] console.error: {err}", where=f"app/{page}.html",
-                    files=[f"app/{page}.html"], reproducible=False,
+                    title=f"console.error in `{surface}` ({fixture}): {norm[:80]}",
+                    summary=f"[{surface}] console.error: {err}", where=src_file,
+                    files=[src_file], reproducible=False,
                 ))
     return found
 
@@ -748,22 +1183,24 @@ def _record_crash_finding(
 
 def _collect_xss_and_diag_findings(
     sess: uitest.UITestSession, fixture: str, track: str, seen_keys: set[str],
+    surfaces: tuple[str, ...] = ("dashboard", "terminal"),
 ) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    for page in ("dashboard", "terminal"):
+    for surface in surfaces:
         try:
-            pwn = sess.eval(page, "window.__pwned || null", record=False)
+            pwn = sess.eval(surface, "window.__pwned || null", record=False)
         except (OSError, ValueError):
             break
         if pwn.get("ok") and pwn.get("result"):
-            key = f"xss:{page}"
+            key = f"xss:{surface}"
             if key not in seen_keys:
                 seen_keys.add(key)
+                src_file, _, _ = _surface_source_and_window(surface)
                 found.append(make_finding(
                     oracle="security", track=track, fixture=fixture,
-                    title=f"XSS executed in `{page}` WKWebView ({fixture})",
-                    summary=f"window.__pwned became truthy ({pwn['result']}) in {page}",
-                    where=f"app/{page}.html", files=[f"app/{page}.html"], reproducible=True,
+                    title=f"XSS executed in `{surface}` WKWebView ({fixture})",
+                    summary=f"window.__pwned became truthy ({pwn['result']}) in {surface}",
+                    where=src_file, files=[src_file], reproducible=True,
                 ))
     if sess.home:
         for ev in _read_isolated_diag_errors(sess.home, fixture=fixture):
@@ -776,6 +1213,16 @@ def _collect_xss_and_diag_findings(
                     summary=ev["summary"], details=ev["details"], where=ev["where"], reproducible=False,
                 ))
     return found
+
+
+def _active_xss_surfaces(st: dict[str, Any]) -> tuple[str, ...]:
+    surfaces: list[str] = ["dashboard", "terminal"]
+    dom_nodes = (st.get("metrics") or {}).get("domNodes")
+    if isinstance(dom_nodes, dict):
+        for name, count in dom_nodes.items():
+            if name not in surfaces and isinstance(count, int | float) and count > 0:
+                surfaces.append(str(name))
+    return tuple(surfaces)
 
 
 def _check_session_oracles(
@@ -820,7 +1267,9 @@ def _check_session_oracles(
                 where="main-thread", reproducible=False,
             ))
         new_findings.extend(_collect_web_findings(sess, st, fixture, track, seen_keys, shot_dir))
-        new_findings.extend(_collect_xss_and_diag_findings(sess, fixture, track, seen_keys))
+        new_findings.extend(
+            _collect_xss_and_diag_findings(sess, fixture, track, seen_keys, surfaces=_active_xss_surfaces(st))
+        )
     return new_findings, metrics
 
 
@@ -856,10 +1305,122 @@ def _collect_layout_issues(
     return hits
 
 
+def _collect_contrast_issues(
+    sess: uitest.UITestSession, page: str, fixture: str, theme: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Deterministic WCAG contrast check (<2.5:1 unreadable foreground/background) reported as digest-only visual_issue."""
+    r = sess.eval(page, _CONTRAST_CHECK_JS, record=False)
+    issues = r.get("result") if r.get("ok") and isinstance(r.get("result"), list) else []
+    hits: list[dict[str, Any]] = []
+    src_file, win_name, tag = _surface_source_and_window(page)
+    for iss in issues:
+        key = f"contrast:{page}:{theme}:{iss}"
+        if key not in seen_keys:
+            seen_keys.add(key)
+            shot = _maybe_snap(sess, shot_dir, f"{fixture}-{tag}-contrast-{theme}.png", win_name)
+            hits.append(make_finding(
+                oracle="visual_issue", track="fuzz", fixture=fixture,
+                title=f"Low contrast in `{page}` ({fixture}/{theme}): {str(iss)[:75]}",
+                summary=f"[{page}/{theme}] {iss}", where=src_file,
+                files=[src_file], screenshot_path=shot, reproducible=False,
+            ))
+    return hits
+
+
+def _check_dom_churn(
+    sess: uitest.UITestSession, page: str, fixture: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Verify key interactive DOM nodes survive rapid `rescan` ticks without full-DOM replacement flicker."""
+    tagged = sess.eval(page, _DOM_CHURN_TAG_JS, record=False)
+    count = tagged.get("result") if tagged.get("ok") and isinstance(tagged.get("result"), int) and not isinstance(tagged.get("result"), bool) else 0
+    if count < 3:
+        return []
+    sess.action("rescan")
+    time.sleep(0.1)
+    sess.action("rescan")
+    time.sleep(0.15)
+    chk = sess.eval(page, _DOM_CHURN_CHECK_JS, record=False)
+    res = chk.get("result") if chk.get("ok") and isinstance(chk.get("result"), dict) else {}
+    total = res.get("total", 0)
+    detached = res.get("detached", 0)
+    if isinstance(total, int) and isinstance(detached, int) and total >= 3 and detached >= 3 and detached * 2 >= total:
+        key = f"dom_churn:{page}:{fixture}"
+        if key not in seen_keys:
+            seen_keys.add(key)
+            src_file, win_name, tag = _surface_source_and_window(page)
+            shot = _maybe_snap(sess, shot_dir, f"{fixture}-{tag}-dom-churn.png", win_name)
+            return [make_finding(
+                oracle="layout_issue", track="fuzz", fixture=fixture,
+                title=f"DOM identity churn across rescan on `{page}` ({detached}/{total} replaced)",
+                summary=f"[{page}] {detached}/{total} visible interactive DOM nodes detached during rapid rescan",
+                where=src_file, files=[src_file], screenshot_path=shot, reproducible=False,
+            )]
+    return []
+
+
+def _run_theme_and_stability_flows(
+    sess: uitest.UITestSession, fixture: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Run Light<->Dark appearance sweep (layout + contrast) and rapid-rescan DOM stability probe."""
+    hits: list[dict[str, Any]] = []
+    try:
+        for mode in ("light", "dark"):
+            sess.action("setAppearance", mode=mode)
+            time.sleep(0.12)
+            hits.extend(_collect_layout_issues(sess, "dashboard", fixture, f"theme-{mode}", seen_keys, shot_dir))
+            hits.extend(_collect_contrast_issues(sess, "dashboard", fixture, mode, seen_keys, shot_dir))
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            sess.action("setAppearance", mode="system")
+    hits.extend(_check_dom_churn(sess, "dashboard", fixture, seen_keys, shot_dir))
+    return hits
+
+
+def _run_fixture_specific_flows(
+    sess: uitest.UITestSession, fixture: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Run targeted journeys for dual-host SSH recovery, rich-forge harness modes, and default relaunch persistence."""
+    hits: list[dict[str, Any]] = []
+    if fixture == "dual-host" and hasattr(sess, "set_ssh_mode"):
+        try:
+            sess.set_ssh_mode("exit255")
+            sess.action("rescan")
+            time.sleep(0.2)
+            if not sess.is_alive():
+                hits.extend(_record_crash_finding(sess, fixture, "fuzz", seen_keys))
+                return hits
+            sess.set_ssh_mode("ok")
+            sess.action("rescan")
+            time.sleep(0.2)
+            f_rec, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
+            hits.extend(f_rec)
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                sess.set_ssh_mode("ok")
+    elif fixture == "rich-forge" and hasattr(sess, "set_harness_mode"):
+        try:
+            for mode, prompt in (("approval", "uitest-approval"), ("quota", "status"), ("ok", None)):
+                sess.set_harness_mode(mode)
+                sess.action("sendChat", text=prompt) if prompt else sess.action("rescan")
+                time.sleep(0.2)
+                f_rf, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
+                hits.extend(f_rf)
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                sess.set_harness_mode("ok")
+    elif fixture == "default" and hasattr(sess, "relaunch") and getattr(sess, "suite", None):
+        sess.relaunch()
+        with contextlib.suppress(Exception):
+            sess.wait_for("dashboard", "Boolean(document.querySelector('#main'))", timeout=10)
+        f_rel, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
+        hits.extend(f_rel)
+    return hits
+
+
 def _run_scripted_flows(
     sess: uitest.UITestSession, fixture: str, seen_keys: set[str], shot_dir: Path | None,
 ) -> list[dict[str, Any]]:
-    """Deterministic UI journeys (workspace page load + stuck-spinner check + narrow-width layout) before monkey fuzzing."""
+    """Deterministic UI journeys (layout, theme/contrast, DOM churn, workspace page, fixture/relaunch) before fuzzing."""
     hits: list[dict[str, Any]] = []
     try:
         # 1. Narrow viewport layout check (catches empty-state / rail overlap deterministically)
@@ -868,7 +1429,10 @@ def _run_scripted_flows(
         hits.extend(_collect_layout_issues(sess, "dashboard", fixture, "narrow700", seen_keys, shot_dir))
         sess.action("resize", window="dashboard", width=1300, height=900)
 
-        # 2. Open first workspace page (if any) and verify loading spinners resolve cleanly
+        # 2. Light<->Dark theme sweep (layout + WCAG contrast) & rapid-rescan DOM stability check
+        hits.extend(_run_theme_and_stability_flows(sess, fixture, seen_keys, shot_dir))
+
+        # 3. Open first workspace page (if any) and verify loading spinners resolve cleanly
         first = sess.eval("dashboard", "(window.ui && ui.snap && ui.snap.pucks && ui.snap.pucks[0]) ? ui.snap.pucks[0].name : null", record=False)
         ws_name = first.get("result") if first.get("ok") else None
         if isinstance(ws_name, str) and ws_name:
@@ -895,6 +1459,9 @@ def _run_scripted_flows(
                     ))
             hits.extend(_collect_layout_issues(sess, "dashboard", fixture, "page", seen_keys, shot_dir))
             sess.eval("dashboard", "window.closePage && closePage()")
+
+        # 4. Fixture-specific recovery/mode journeys (dual-host SSH, rich-forge harness, default relaunch)
+        hits.extend(_run_fixture_specific_flows(sess, fixture, seen_keys, shot_dir))
     except (OSError, ValueError):
         pass
     return hits
@@ -954,6 +1521,12 @@ def _check_tmux_leak(tmux_sock: str | None, fixture: str) -> list[dict[str, Any]
     return []
 
 
+def _tag_trigger_step(items: list[dict[str, Any]], step_idx: int) -> list[dict[str, Any]]:
+    for item in items:
+        item.setdefault("trigger_step", step_idx)
+    return items
+
+
 def fuzz_session(
     fixture: str = "default",
     seed: int = 42,
@@ -972,7 +1545,7 @@ def fuzz_session(
     shot_dir = (run_dir / "screenshots") if run_dir else None
     tmux_sock = None
 
-    with uitest.UITestSession(fixture=fixture, binary=binary, record_trace=True) as sess:
+    with uitest.UITestSession(fixture=fixture, binary=binary, record_trace=True, keep_defaults=(fixture == "default")) as sess:
         tmux_sock = sess.tmux_socket
         with contextlib.suppress(Exception):
             sess.wait_for("terminal", "Boolean(window.term)", timeout=12)
@@ -981,40 +1554,40 @@ def fuzz_session(
             sess.wait_for("dashboard", "Boolean(document.querySelector('#main'))", timeout=12)
 
         f0, m0 = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
-        findings.extend(f0)
+        findings.extend(_tag_trigger_step(f0, len(sess.trace)))
         if m0:
             metrics_samples.append(m0)
         if steps > 0 and sess.is_alive():
-            findings.extend(_run_scripted_flows(sess, fixture, seen_keys, shot_dir))
+            findings.extend(_tag_trigger_step(_run_scripted_flows(sess, fixture, seen_keys, shot_dir), len(sess.trace)))
 
         active_page = "dashboard"
         for i in range(steps):
             if not sess.is_alive():
                 f_dead, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
-                findings.extend(f_dead)
+                findings.extend(_tag_trigger_step(f_dead, len(sess.trace)))
                 break
             try:
                 active_page, l_hits = _run_fuzz_step(sess, rng, active_page, fixture, i, seen_keys, shot_dir)
-                findings.extend(l_hits)
+                findings.extend(_tag_trigger_step(l_hits, len(sess.trace)))
             except (OSError, ValueError) as e:
                 if _settle_if_exiting(sess):
                     f_dead, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
-                    findings.extend(f_dead)
+                    findings.extend(_tag_trigger_step(f_dead, len(sess.trace)))
                 else:
                     key = f"hang:step:{type(e).__name__}"
                     if key not in seen_keys:
                         seen_keys.add(key)
-                        findings.append(make_finding(
+                        findings.extend(_tag_trigger_step([make_finding(
                             oracle="hang", track="fuzz", fixture=fixture,
                             title=f"RPC failure during fuzz step {i} on `{fixture}`",
                             summary=f"Step {i} raised {type(e).__name__}: {e}",
                             where="UITestServer", reproducible=False,
-                        ))
+                        )], len(sess.trace)))
                 break
             if (i + 1) % 6 == 0 or i == steps - 1:
                 time.sleep(0.08)
                 fi, mi = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
-                findings.extend(fi)
+                findings.extend(_tag_trigger_step(fi, len(sess.trace)))
                 if mi:
                     metrics_samples.append(mi)
 
@@ -1028,6 +1601,45 @@ def fuzz_session(
     return findings, trace_steps, _summarize_metrics(metrics_samples)
 
 
+def _total_dom_nodes(sample: dict[str, Any]) -> int | None:
+    dom_map = sample.get("domNodes")
+    if not isinstance(dom_map, dict) or not dom_map:
+        return None
+    return sum(int(v) for v in dom_map.values() if isinstance(v, int | float) and not isinstance(v, bool) and v >= 0)
+
+
+def _count_child_and_zombie_procs(parent_pid: int) -> tuple[int, int]:
+    """Count (direct+descendant child processes, zombie descendants) for `parent_pid` via `ps`."""
+    if parent_pid <= 0:
+        return 0, 0
+    try:
+        cp = subprocess.run(["ps", "-eo", "pid=,ppid=,stat="], capture_output=True, text=True, timeout=5)
+        if cp.returncode != 0:
+            return 0, 0
+    except (OSError, subprocess.SubprocessError):
+        return 0, 0
+    children_of: dict[int, list[tuple[int, str]]] = {}
+    for line in cp.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        children_of.setdefault(int(parts[1]), []).append((int(parts[0]), parts[2]))
+    total, zombies = 0, 0
+    queue = [parent_pid]
+    seen: set[int] = {parent_pid}
+    while queue:
+        cur = queue.pop()
+        for cpid, stat in children_of.get(cur, ()):
+            if cpid in seen:
+                continue
+            seen.add(cpid)
+            total += 1
+            if "Z" in stat.upper():
+                zombies += 1
+            queue.append(cpid)
+    return total, zombies
+
+
 def _summarize_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
     if not samples:
         return {}
@@ -1035,7 +1647,8 @@ def _summarize_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
     fds = [s["openFds"] for s in samples if isinstance(s.get("openFds"), int | float) and s["openFds"] >= 0]
     rpcs = [s["rpcMs"] for s in samples if isinstance(s.get("rpcMs"), int | float)]
     dom_d = [s["domNodes"].get("dashboard", 0) for s in samples if isinstance(s.get("domNodes"), dict)]
-    out = {"samples": len(samples)}
+    dom_totals = [t for s in samples if (t := _total_dom_nodes(s)) is not None]
+    out: dict[str, Any] = {"samples": len(samples)}
     if rss:
         out["rss_start_mb"] = rss[0]
         out["rss_end_mb"] = rss[-1]
@@ -1052,6 +1665,11 @@ def _summarize_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
         out["rpc_p95_ms"] = round(rpcs_sorted[p95_idx], 1)
     if dom_d:
         out["dom_dashboard_max"] = max(dom_d)
+    if dom_totals:
+        out["dom_total_start"] = dom_totals[0]
+        out["dom_total_end"] = dom_totals[-1]
+        out["dom_total_max"] = max(dom_totals)
+        out["dom_total_delta"] = dom_totals[-1] - dom_totals[0]
     return out
 
 
@@ -1075,8 +1693,43 @@ def append_perf_history(record: dict, home_dir: Path | None = None):
         f.write(json.dumps(record) + "\n")
 
 
+def _evaluate_soak_growth_oracles(soak_metrics: dict[str, Any], fixture: str) -> list[dict[str, Any]]:
+    """Flag post-cooldown DOM node leaks, child/zombie process leaks, and idle CPU spikes."""
+    findings: list[dict[str, Any]] = []
+    dom_delta = soak_metrics.get("dom_post_cooldown_delta", 0)
+    dom_end = soak_metrics.get("dom_total_post_cooldown", 0)
+    if isinstance(dom_delta, int | float) and dom_delta >= 1500 and dom_end >= 2000:
+        findings.append(make_finding(
+            oracle="perf_regression", track="soak", fixture=fixture,
+            title=f"DOM node leak during `{fixture}` soak (+{int(dom_delta)} nodes post-cooldown)",
+            summary=f"Total DOM nodes grew by +{int(dom_delta)} post-cooldown (end={int(dom_end)})",
+            details=json.dumps(soak_metrics, indent=2),
+            where="app/dashboard.html", files=["app/dashboard.html", "app/terminal.html"], reproducible=True,
+        ))
+    zombies = soak_metrics.get("zombie_procs_end", 0)
+    child_delta = soak_metrics.get("child_procs_delta", 0)
+    if (isinstance(zombies, int) and zombies >= 3) or (isinstance(child_delta, int) and child_delta >= 10):
+        findings.append(make_finding(
+            oracle="process_leak", track="soak", fixture=fixture,
+            title=f"Child/zombie process leak during `{fixture}` soak (delta={child_delta}, zombies={zombies})",
+            summary=f"Soak left leaked child/zombie processes (delta={child_delta}, zombies={zombies})",
+            details=json.dumps(soak_metrics, indent=2),
+            where="app/Sources/App.swift", files=["app/Sources/App.swift"], reproducible=True,
+        ))
+    idle_cpu = soak_metrics.get("idle_cpu_pct")
+    if isinstance(idle_cpu, int | float) and idle_cpu >= 50.0:
+        findings.append(make_finding(
+            oracle="perf_regression", track="soak", fixture=fixture,
+            title=f"Idle CPU spike after `{fixture}` soak ({idle_cpu}% CPU)",
+            summary=f"App consumed {idle_cpu}% CPU while idle during post-soak cooldown (>=50%)",
+            details=json.dumps(soak_metrics, indent=2),
+            where="app/Sources/App.swift", files=["app/Sources/App.swift"], reproducible=True,
+        ))
+    return findings
+
+
 def evaluate_perf_oracles(soak_metrics: dict[str, Any], history: list[dict[str, Any]], fixture: str = "scale") -> list[dict[str, Any]]:
-    """Flag clear memory leaks, FD leaks, or rolling-baseline perf regressions."""
+    """Flag clear memory leaks, FD leaks, DOM/process/idle-CPU leaks, or rolling-baseline perf regressions."""
     findings: list[dict[str, Any]] = []
     if not soak_metrics:
         return findings
@@ -1136,23 +1789,62 @@ def evaluate_perf_oracles(soak_metrics: dict[str, Any], history: list[dict[str, 
                 where="app/Sources/App.swift",
                 reproducible=True,
             ))
+    findings.extend(_evaluate_soak_growth_oracles(soak_metrics, fixture))
     return findings
+
+
+def _collect_post_cooldown_soak(
+    sess: uitest.UITestSession, fixture: str, soak_secs: int,
+    samples: list[dict[str, Any]], seen_keys: set[str], child_start: int | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    extra_findings: list[dict[str, Any]] = []
+    extra_metrics: dict[str, Any] = {}
+    if not sess.is_alive():
+        return extra_findings, extra_metrics
+    cpu_pre = samples[-1].get("cpuSecs") if samples else None
+    t_cool = time.monotonic()
+    time.sleep(min(2.0, max(0.2, soak_secs * 0.1)))
+    f_cool, m_cool = _check_session_oracles(sess, fixture, "soak", seen_keys)
+    dt_cool = max(0.05, time.monotonic() - t_cool)
+    extra_findings.extend(f_cool)
+    if m_cool:
+        dom_cool = _total_dom_nodes(m_cool)
+        dom_start = _total_dom_nodes(samples[0]) if samples else None
+        if dom_cool is not None:
+            extra_metrics["dom_total_post_cooldown"] = dom_cool
+            if dom_start is not None:
+                extra_metrics["dom_post_cooldown_delta"] = dom_cool - dom_start
+        cpu_post = m_cool.get("cpuSecs")
+        if isinstance(cpu_pre, int | float) and isinstance(cpu_post, int | float) and cpu_post >= cpu_pre:
+            extra_metrics["idle_cpu_pct"] = round(((cpu_post - cpu_pre) / dt_cool) * 100.0, 1)
+    proc_pid = getattr(getattr(sess, "proc", None), "pid", None)
+    if isinstance(proc_pid, int) and proc_pid > 0:
+        c_end, z_end = _count_child_and_zombie_procs(proc_pid)
+        extra_metrics["child_procs_end"] = c_end
+        extra_metrics["zombie_procs_end"] = z_end
+        if child_start is not None:
+            extra_metrics["child_procs_start"] = child_start
+            extra_metrics["child_procs_delta"] = c_end - child_start
+    return extra_findings, extra_metrics
 
 
 def run_soak(soak_secs: int = 90, fixture: str = "scale", binary: Path | None = None,
              history: list[dict] | None = None) -> tuple[list[dict], dict]:
-    """Sustained churn soak on the scale fixture to catch RSS/FD/DOM leaks and latency regressions."""
+    """Sustained churn soak on the scale fixture to catch RSS/FD/DOM/process leaks and idle CPU spikes."""
     if soak_secs <= 0:
         return [], {}
     seen_keys: set[str] = set()
     findings: list[dict] = []
     samples: list[dict] = []
+    extra_metrics: dict[str, Any] = {}
     deadline = time.monotonic() + soak_secs
     cycle = 0
     with uitest.UITestSession(fixture=fixture, binary=binary, record_trace=False) as sess:
         sess.action("floor", to="center")
         with contextlib.suppress(Exception):
             sess.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 10", timeout=15)
+        proc_pid = getattr(getattr(sess, "proc", None), "pid", None)
+        child_start = _count_child_and_zombie_procs(proc_pid)[0] if isinstance(proc_pid, int) and proc_pid > 0 else None
         while time.monotonic() < deadline and sess.is_alive():
             cycle += 1
             try:
@@ -1171,9 +1863,73 @@ def run_soak(soak_secs: int = 90, fixture: str = "scale", binary: Path | None = 
             findings.extend(f_i)
             if m_i:
                 samples.append(m_i)
+        f_cool, extra_metrics = _collect_post_cooldown_soak(sess, fixture, soak_secs, samples, seen_keys, child_start)
+        findings.extend(f_cool)
     summary = _summarize_metrics(samples)
+    summary.update(extra_metrics)
     findings.extend(evaluate_perf_oracles(summary, history or [], fixture=fixture))
     return findings, summary
+
+
+def _replay_matches(findings: list[dict[str, Any]], target_oracle: str | None, target_fingerprint: str | None) -> bool:
+    for f in findings:
+        if target_fingerprint and f["fingerprint"] == target_fingerprint:
+            return True
+        if target_oracle and f["oracle"] == target_oracle:
+            return True
+        if not target_oracle and not target_fingerprint and f["oracle"] in HARD_ORACLES:
+            return True
+    return False
+
+
+def _poll_replay_extra_oracles(
+    sess: uitest.UITestSession, fixture: str, seen: set[str], page: str = "dashboard",
+) -> list[dict[str, Any]]:
+    """Run stuck-spinner and layout oracles during trace replay so those bugs can confirm."""
+    if not sess.is_alive():
+        return []
+    hits: list[dict[str, Any]] = []
+    with contextlib.suppress(OSError, ValueError):
+        hits.extend(_collect_layout_issues(sess, page, fixture, "replay", seen, None))
+    with contextlib.suppress(OSError, ValueError):
+        st_r = sess.eval("dashboard", _SPINNER_STUCK_JS, record=False)
+        stuck = st_r.get("result") if st_r.get("ok") and isinstance(st_r.get("result"), list) else []
+        if stuck:
+            deadline = time.monotonic() + 5.0
+            while stuck and time.monotonic() < deadline and sess.is_alive():
+                time.sleep(0.2)
+                st_r = sess.eval("dashboard", _SPINNER_STUCK_JS, record=False)
+                stuck = st_r.get("result") if st_r.get("ok") and isinstance(st_r.get("result"), list) else []
+        for msg in stuck:
+            key = f"hang:spinner:{msg}"
+            if key not in seen:
+                seen.add(key)
+                hits.append(make_finding(
+                    oracle="hang", track="replay", fixture=fixture,
+                    title=f"Unresolved UI spinner on `{fixture}`: {msg}",
+                    summary=f"Workspace page spinner remained stuck >5s ({msg})",
+                    where="app/Sources/App.swift", files=["app/Sources/App.swift", "app/dashboard.html"],
+                    reproducible=False,
+                ))
+    return hits
+
+
+def _exec_replay_step(sess: uitest.UITestSession, step: dict[str, Any], active_page: str) -> str:
+    op = step.get("op")
+    args = step.get("args") or {}
+    if op == "action":
+        name = args.get("name")
+        extra = {k: v for k, v in args.items() if k != "name"}
+        sess.action(name, **extra)
+        if name == "floor" and isinstance(extra.get("to"), str):
+            return "dashboard" if extra["to"] == "center" else "terminal"
+    elif op == "click":
+        sess.click(args.get("target", "dashboard"), args.get("selector", ""))
+    elif op == "type":
+        sess.type_text(args.get("target", "dashboard"), args.get("selector", ""), args.get("text", ""))
+    elif op == "eval":
+        sess.eval(args.get("target", "dashboard"), args.get("js", "null"), record=False)
+    return active_page
 
 
 def replay_trace(
@@ -1186,42 +1942,32 @@ def replay_trace(
     """Replay a recorded trace on a fresh isolated --uitest instance and check if the bug reproduces."""
     seen: set[str] = set()
     findings: list[dict] = []
+    active_page = "dashboard"
     with uitest.UITestSession(fixture=fixture, binary=binary, record_trace=False) as sess:
-        for step in trace_steps:
+        with contextlib.suppress(Exception):
+            sess.wait_for("terminal", "Boolean(window.term)", timeout=10)
+        with contextlib.suppress(Exception):
+            sess.wait_for("dashboard", "Boolean(document.querySelector('#main'))", timeout=10)
+        for idx, step in enumerate(trace_steps):
             if not sess.is_alive():
                 break
-            op = step.get("op")
-            args = step.get("args") or {}
             try:
-                if op == "action":
-                    name = args.get("name")
-                    extra = {k: v for k, v in args.items() if k != "name"}
-                    sess.action(name, **extra)
-                elif op == "click":
-                    sess.click(args.get("target", "dashboard"), args.get("selector", ""))
-                elif op == "type":
-                    sess.type_text(args.get("target", "dashboard"), args.get("selector", ""), args.get("text", ""))
-                elif op == "eval":
-                    sess.eval(args.get("target", "dashboard"), args.get("js", "null"), record=False)
+                active_page = _exec_replay_step(sess, step, active_page)
             except (OSError, ValueError):
                 _settle_if_exiting(sess)
                 break
             time.sleep(0.05)
+            if (idx + 1) % 5 == 0:
+                f_mid, _ = _check_session_oracles(sess, fixture, "replay", seen)
+                findings.extend(f_mid)
+                findings.extend(_poll_replay_extra_oracles(sess, fixture, seen, active_page))
+                if _replay_matches(findings, target_oracle, target_fingerprint):
+                    return True, findings
         f_end, _ = _check_session_oracles(sess, fixture, "replay", seen)
         findings.extend(f_end)
+        findings.extend(_poll_replay_extra_oracles(sess, fixture, seen, active_page))
 
-    matched = False
-    for f in findings:
-        if target_fingerprint and f["fingerprint"] == target_fingerprint:
-            matched = True
-            break
-        if target_oracle and f["oracle"] == target_oracle:
-            matched = True
-            break
-        if not target_oracle and not target_fingerprint and f["oracle"] in HARD_ORACLES:
-            matched = True
-            break
-    return matched, findings
+    return _replay_matches(findings, target_oracle, target_fingerprint), findings
 
 
 def _try_shrink_pass(
@@ -1291,12 +2037,30 @@ def save_trace_file(path: Path, fixture: str, steps: list[dict]) -> Path:
     return p
 
 
+def _shrink_with_prefix(
+    tr_list: list[dict[str, Any]],
+    trigger_step: int | None,
+    check_fn: Any,
+    max_attempts: int = 18,
+) -> list[dict[str, Any]]:
+    """Try `trace[:trigger_step+1]` first before ddmin so late-tail steps vanish in 1 probe."""
+    seed_trace = list(tr_list)
+    used = 0
+    if isinstance(trigger_step, int) and 0 < trigger_step < len(seed_trace):
+        prefix = seed_trace[: min(len(seed_trace), trigger_step + 1)]
+        if len(prefix) < len(seed_trace):
+            used += 1
+            if check_fn(prefix):
+                seed_trace = prefix
+    return shrink_trace(seed_trace, check_fn, max_attempts=max(1, max_attempts - used))
+
+
 def run_fuzz_matrix(
     fixtures: tuple[str, ...] = DEFAULT_FIXTURES,
     seed: int = 42,
     steps: int = 60,
     soak_secs: int = 90,
-    workers: int = 2,
+    workers: int | None = None,
     binary: Path | None = None,
     run_dir: Path | None = None,
     history: list[dict] | None = None,
@@ -1308,10 +2072,11 @@ def run_fuzz_matrix(
     all_findings: list[dict] = []
     traces_by_fixture: dict[str, list[dict]] = {}
     fuzz_metrics: dict[str, dict] = {}
+    eff_workers = _default_workers() if workers is None else workers
     binary = binary or uitest.build_test_binary()
 
     with diag.span("bughunt", phase="fuzz"):
-        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(fixtures)))) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(eff_workers, len(fixtures)))) as pool:
             futs = {
                 pool.submit(fuzz_session, fx, seed + idx * 17, steps, binary, run_dir): fx
                 for idx, fx in enumerate(fixtures)
@@ -1325,13 +2090,13 @@ def run_fuzz_matrix(
                     fuzz_metrics[fx] = m
                 except Exception as e:
                     all_findings.append(make_finding(
-                        oracle="crash",
+                        oracle="harness_error",
                         track="fuzz",
                         fixture=fx,
                         title=f"UITest harness failed to launch/run `{fx}` fixture",
                         summary=f"{type(e).__name__}: {e}",
                         where="scripts/uitest.py",
-                        reproducible=True,
+                        reproducible=False,
                     ))
 
         # Verify & shrink hard-oracle hits from fuzzing so only deterministic bugs become PR candidates.
@@ -1359,10 +2124,11 @@ def run_fuzz_matrix(
                 f["auto_pr"] = True
                 f["priority"] = score_finding(f)
                 try:
-                    minimal = shrink_trace(
+                    minimal = _shrink_with_prefix(
                         tr_list,
+                        f.get("trigger_step"),
                         lambda cand, _fx=fx, _fp=fp: replay_trace(cand, fixture=_fx, binary=binary, target_fingerprint=_fp)[0],
-                        max_attempts=14,
+                        max_attempts=18,
                     )
                 except Exception:
                     minimal = tr_list
@@ -1386,19 +2152,45 @@ def run_fuzz_matrix(
 # Headless agent runner (uses Greenlight's harness.py with limit fallback)
 # ---------------------------------------------------------------------------
 
+def _augment_codex_cmd(
+    cmd: list[str], mode: str, add_dirs: list[Path] | None, cwd: Path | None,
+) -> list[str]:
+    has_stdin = bool(cmd and cmd[-1] == "-")
+    body = list(cmd[:-1]) if has_stdin else list(cmd)
+    extra: list[str] = []
+    if mode in ("explore", "patch"):
+        dirs = [str(d) for d in (add_dirs or ())]
+        tmp_dir = tempfile.gettempdir()
+        if tmp_dir not in dirs:
+            dirs.append(tmp_dir)
+        for d in dirs:
+            extra.extend(["--add-dir", d])
+    if cwd and harness and hasattr(harness, "trust"):
+        extra.extend(harness.trust("codex", str(cwd)))
+    return [*body, *extra, *(["-"] if has_stdin else [])]
+
+
 def _augment_agent_cmd(
-    eng: str, cmd: list[str], mode: str = "default", add_dirs: list[Path] | None = None,
+    eng: str,
+    cmd: list[str],
+    mode: str = "default",
+    add_dirs: list[Path] | None = None,
+    cwd: Path | None = None,
 ) -> list[str]:
     """Add scoped tool permissions so headless agents can run uitest/tests safely without global bypass."""
+    if eng == "codex":
+        return _augment_codex_cmd(cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
     if eng == "agy":
         extra: list[str] = []
         for d in add_dirs or ():
             extra.extend(["--add-dir", str(d)])
+        if cwd and harness and hasattr(harness, "trust"):
+            extra.extend(harness.trust("agy", str(cwd)))
         return [*cmd, *extra]
     if eng != "claude":
         return cmd
     is_bypass = bool(harness and harness.conf(eng).get("bypass") is True)
-    extra: list[str] = []
+    extra = []
     if mode == "explore":
         extra.extend(["--disallowedTools", "Edit,Write,NotebookEdit"])
         if not is_bypass:
@@ -1410,6 +2202,33 @@ def _augment_agent_cmd(
     return [*cmd, *extra]
 
 
+def _agent_candidates(agents: list[str] | None) -> list[tuple[str, str | None, str | None]]:
+    """Resolve ordered [(harness, model, effort)] via harness.fallback_chain + order_by_availability."""
+    if agents:
+        chain: list[tuple[str, str | None, str | None]] = [(e, None, None) for e in agents]
+    else:
+        configured = list(CONFIG.get("agents") or ["claude", "codex"])
+        primary = configured[0] if configured else "claude"
+        if harness and hasattr(harness, "fallback_chain"):
+            chain = harness.fallback_chain(primary, default=primary)
+        else:
+            chain = [(e, None, None) for e in configured]
+    if harness and hasattr(harness, "order_by_availability") and chain:
+        ordered, _ = harness.order_by_availability(chain)
+        return ordered
+    return chain
+
+
+def _agent_fallback_why(out: str, rc: int) -> str | None:
+    if harness and hasattr(harness, "fallback_reason"):
+        why = harness.fallback_reason(out, missing=(rc == 127))
+        if why:
+            return why
+    if rc == 127:
+        return "missing"
+    return "rate_limit" if LIMIT_RE.search(out) else None
+
+
 def run_agent_with_fallback(
     prompt: str,
     cwd: Path,
@@ -1418,16 +2237,20 @@ def run_agent_with_fallback(
     mode: str = "default",
     add_dirs: list[Path] | None = None,
 ) -> tuple[str, int, str]:
-    """Run an agent prompt across configured harnesses, falling back automatically on usage limits."""
+    """Run an agent prompt across configured harnesses, falling back on auth, missing binary, or usage limits."""
     if harness is None:
         return "harness module unavailable", 127, "none"
-    engines = list(agents or CONFIG.get("agents") or ["claude", "codex"])
-    last_out, last_rc, last_eng = "", 127, engines[0] if engines else "none"
-    for eng in engines:
+    candidates = _agent_candidates(agents)
+    last_out, last_rc, last_eng = "", 127, candidates[0][0] if candidates else "none"
+    for idx, (eng, model, effort) in enumerate(candidates):
         last_eng = eng
+        has_next = idx + 1 < len(candidates)
         try:
-            cmd, stdin_text = harness.argv(eng, prompt, stream=False)
-            cmd = _augment_agent_cmd(eng, cmd, mode=mode, add_dirs=add_dirs)
+            if model is None and effort is None:
+                cmd, stdin_text = harness.argv(eng, prompt, stream=False)
+            else:
+                cmd, stdin_text = harness.argv(eng, prompt, model=model, effort=effort, stream=False)
+            cmd = _augment_agent_cmd(eng, cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
             p = subprocess.run(
                 cmd, input=stdin_text, cwd=str(cwd), text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1441,10 +2264,35 @@ def run_agent_with_fallback(
             last_rc = 124
         except (ValueError, OSError) as e:
             last_out, last_rc = str(e), 127
+            if has_next and hasattr(harness, "_emit_fallback"):
+                harness._emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], "missing")
             continue
-        if last_rc == 0 or not LIMIT_RE.search(last_out):
-            return last_out, last_rc, eng
+        if last_rc == 0:
+            if hasattr(harness, "clear_limit"):
+                harness.clear_limit(eng)
+            return last_out, 0, eng
+        why = _agent_fallback_why(last_out, last_rc)
+        if why == "rate_limit" and hasattr(harness, "record_limit"):
+            harness.record_limit(eng, last_out, model=model)
+        if why and has_next:
+            if hasattr(harness, "_emit_fallback"):
+                harness._emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], why)
+            continue
+        return last_out, last_rc, eng
     return last_out, last_rc, last_eng
+
+
+def _is_placeholder_finding(item: dict[str, Any]) -> bool:
+    """Reject prompt-template placeholder findings echoed back by failed or confused agents."""
+    title = str(item.get("title") or "").strip().lower()
+    summary = str(item.get("summary") or "").strip().lower()
+    where = str(item.get("where") or "").strip().lower()
+    details = str(item.get("details") or "").strip().lower()
+    if title in _PLACEHOLDER_TITLES or summary in _PLACEHOLDER_SUMMARIES:
+        return True
+    if where in _PLACEHOLDER_WHERES or details in _PLACEHOLDER_DETAILS:
+        return True
+    return "exact observed failure" in summary and "short bug title" in title
 
 
 def parse_bughunt_result(text: str) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
@@ -1458,7 +2306,10 @@ def parse_bughunt_result(text: str) -> tuple[bool, list[dict[str, Any]], dict[st
         return False, [], {}
     if isinstance(data, dict):
         raw_findings = data.get("findings")
-        findings = [x for x in raw_findings if isinstance(x, dict)] if isinstance(raw_findings, list) else []
+        findings = [
+            x for x in raw_findings
+            if isinstance(x, dict) and not _is_placeholder_finding(x)
+        ] if isinstance(raw_findings, list) else []
         meta = {
             k: data.get(k)
             for k in ("status", "checks_run", "fixtures_tested", "uitest_started", "notes")
@@ -1466,7 +2317,8 @@ def parse_bughunt_result(text: str) -> tuple[bool, list[dict[str, Any]], dict[st
         }
         return True, findings, meta
     if isinstance(data, list):
-        return True, [x for x in data if isinstance(x, dict)], {"legacy_list": True}
+        findings = [x for x in data if isinstance(x, dict) and not _is_placeholder_finding(x)]
+        return True, findings, {"legacy_list": True}
     return False, [], {}
 
 
@@ -1537,12 +2389,50 @@ def _backend_fuzz_cases(rng: random.Random) -> list[tuple[str, Any, Any]]:
     return cases
 
 
+def _wrap_external_finding(item: dict[str, Any], default_track: str, *, force_unrepro: bool = False) -> dict[str, Any]:
+    oracle = str(item.get("oracle") or "python_exception")
+    if oracle not in ORACLE_SCORES:
+        oracle = "python_exception"
+    repro_cmd = str(item.get("repro_cmd") or "").strip()
+    details = str(item.get("details") or "")
+    if repro_cmd and repro_cmd not in details:
+        details = f"Repro command: {repro_cmd}\n{details}".strip()
+    where_s = str(item.get("where") or "")
+    files = list(item.get("files") or [])
+    if not files and ":" in where_s and where_s.split(":", 1)[0].endswith(".py"):
+        files = [f"scripts/{where_s.split(':', 1)[0]}" if "/" not in where_s.split(":", 1)[0] else where_s.split(":", 1)[0]]
+    finding = make_finding(
+        oracle=oracle,
+        track=str(item.get("track") or default_track),
+        fixture=str(item.get("fixture") or default_track),
+        title=str(item.get("title") or item.get("summary") or "Unnamed finding"),
+        summary=str(item.get("summary") or item.get("title") or ""),
+        details=details,
+        where=where_s,
+        files=files,
+        reproducible=False if force_unrepro else bool(item.get("reproducible")),
+    )
+    if repro_cmd:
+        finding["repro_cmd"] = repro_cmd
+    return finding
+
+
 def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
-    """Fast deterministic fuzz pass over pure Python parsers & validators (zero filesystem I/O)."""
-    rng = random.Random(seed)
-    findings: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    """Fast deterministic backend fuzzer; delegates to `fuzz_backend.run_all` when installed."""
     with diag.span("bughunt", phase="backend_fuzz"):
+        fuzz_mod: Any = None
+        try:
+            import fuzz_backend as _fb  # type: ignore[import-not-found]
+            fuzz_mod = _fb
+        except ImportError:
+            pass
+        if fuzz_mod is not None and hasattr(fuzz_mod, "run_all"):
+            raw = fuzz_mod.run_all(seed) or []
+            return [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
+
+        rng = random.Random(seed)
+        findings: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for where, fn, call_args in _backend_fuzz_cases(rng):
             try:
                 fn(*call_args)
@@ -1566,6 +2456,161 @@ def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
     return findings
 
 
+def _set_track_status(status_out: dict[str, Any] | None, status: str, detail: str) -> None:
+    if status_out is not None:
+        status_out.update({"status": status, "detail": detail})
+
+
+def _parse_diff_fuzz_result(
+    cp: subprocess.CompletedProcess[str], seed: int, status_out: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    raw_out = (cp.stdout or "").strip()
+    try:
+        data = json.loads(raw_out) if raw_out else {}
+    except ValueError:
+        err = (cp.stderr or raw_out or f"rc={cp.returncode}").strip()
+        _set_track_status(status_out, "error", f"invalid diff_fuzz JSON (rc={cp.returncode}): {err[:160]}")
+        return []
+    if not isinstance(data, dict):
+        _set_track_status(status_out, "error", "unexpected diff_fuzz JSON payload")
+        return []
+    if data.get("skipped"):
+        _set_track_status(status_out, "skipped", str(data.get("reason") or "skipped"))
+        return []
+    if cp.returncode not in (0, 1):
+        _set_track_status(status_out, "error", f"diff_fuzz exited {cp.returncode}")
+        return []
+    raw_items = data.get("findings")
+    items: list[Any] = raw_items if isinstance(raw_items, list) else []
+    findings = [_wrap_external_finding(item, "diff_fuzz") for item in items if isinstance(item, dict)]
+    _set_track_status(status_out, "ok", f"seed={seed}, findings={len(findings)}")
+    return findings
+
+
+def run_diff_fuzz(
+    repo_dir: Path = ROOT,
+    seed: int = 42,
+    status_out: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Track A2: Cross-engine Playwright differential fuzzer (Chromium vs WebKit) via `tests/diff_fuzz.cjs`."""
+    script_path = repo_dir / "tests" / "diff_fuzz.cjs"
+    if not script_path.is_file():
+        _set_track_status(status_out, "skipped", "tests/diff_fuzz.cjs not found")
+        return []
+    if not shutil.which("node"):
+        _set_track_status(status_out, "skipped", "node not installed")
+        return []
+    env = _playwright_env(repo_dir)
+    cmd = ["node", str(script_path), "--seed", str(int(seed)), "--json"]
+    with diag.span("bughunt", phase="diff_fuzz"):
+        try:
+            cp = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _set_track_status(status_out, "error", f"{type(exc).__name__}: {str(exc)[:180]}")
+            return []
+    return _parse_diff_fuzz_result(cp, seed, status_out)
+
+
+def _sanitizer_output_has_greenlight_issue(out: str, rc: int) -> bool:
+    if "Greenlight" not in out:
+        return False
+    markers = ("ThreadSanitizer", "AddressSanitizer", "SUMMARY: ", "Fatal error:", "Assertion failed:")
+    return rc < 0 or any(m in out for m in markers)
+
+
+def _exec_sanitizer_suites(
+    bin_path: Path, repo_dir: Path, tmp_dir: Path, eff_mode: str,
+) -> list[dict[str, Any]]:
+    run_env = {**os.environ, "GREENLIGHT_HOME": str(tmp_dir / "home"), "GREENLIGHT_USAGE": "off"}
+    supp = repo_dir / "scripts" / "tsan.supp"
+    if eff_mode == "tsan" and supp.is_file():
+        run_env["TSAN_OPTIONS"] = f"suppressions={supp}"
+    elif eff_mode == "asan":
+        run_env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+    findings: list[dict[str, Any]] = []
+    for flag in ("--unittest", "--vimtest", "--attachtest"):
+        try:
+            rp = subprocess.run([str(bin_path), flag], cwd=str(repo_dir), env=run_env, capture_output=True, text=True, timeout=180)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if rp.returncode == 0:
+            continue
+        combined = f"{rp.stdout or ''}\n{rp.stderr or ''}".strip()
+        if _sanitizer_output_has_greenlight_issue(combined, rp.returncode):
+            findings.append(make_finding(
+                oracle="crash", track="sanitizer", fixture=f"swift-{eff_mode}",
+                title=f"Swift {eff_mode.upper()} failure in `{flag}` (rc={rp.returncode})",
+                summary=f"Offline Swift {eff_mode.upper()} failed on {flag} with Greenlight frames (rc={rp.returncode})",
+                details=_extract_crash_excerpt(combined, max_chars=3500),
+                where="app/Sources", files=["app/Sources"], reproducible=True,
+            ))
+    return findings
+
+
+def run_swift_sanitizer(
+    repo_dir: Path = ROOT,
+    mode: str | None = None,
+    status_out: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Track 0b: Offline Swift TSan/ASan run on headless unit/vim/attach tests (never live `--uitest` GUI)."""
+    if sys.platform != "darwin":
+        _set_track_status(status_out, "skipped", "macOS only")
+        return []
+    if not shutil.which("swiftc"):
+        _set_track_status(status_out, "skipped", "swiftc not installed")
+        return []
+    eff_mode = mode if mode in ("tsan", "asan") else ("tsan" if dt.date.today().toordinal() % 2 == 0 else "asan")
+    san_flag = "-sanitize=thread" if eff_mode == "tsan" else "-sanitize=address"
+    srcs = sorted((repo_dir / "app" / "Sources").glob("*.swift"))
+    tests = sorted((repo_dir / "app" / "Tests").glob("*.swift"))
+    if not srcs or not tests:
+        _set_track_status(status_out, "skipped", "Swift sources/tests missing")
+        return []
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"gl-bughunt-{eff_mode}-"))
+    try:
+        bin_path = tmp_dir / f"Greenlight-{eff_mode}"
+        cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", san_flag, *[str(s) for s in (*srcs, *tests)], "-o", str(bin_path)]
+        if platform.machine() == "arm64":
+            cmd = ["arch", "-arm64", *cmd]
+        build_env = {**os.environ, "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
+        with diag.span("bughunt", phase="sanitizer"):
+            try:
+                bp = subprocess.run(cmd, cwd=str(repo_dir), env=build_env, capture_output=True, text=True, timeout=240)
+            except (OSError, subprocess.SubprocessError) as exc:
+                _set_track_status(status_out, "error", f"{eff_mode} build failed: {exc}")
+                return []
+            if bp.returncode != 0:
+                err = (bp.stderr or bp.stdout or f"rc={bp.returncode}").strip()
+                _set_track_status(status_out, "error", f"{eff_mode} compile failed: {err[-180:]}")
+                return []
+            findings = _exec_sanitizer_suites(bin_path, repo_dir, tmp_dir, eff_mode)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    _set_track_status(status_out, "ok", f"mode={eff_mode}, findings={len(findings)}")
+    return findings
+
+
+def run_diag_track(since_hours: int = 72, diag_host: str | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    """Track D: ingest production diag-trail & `.ips` crash clusters via `bughunt_diag` when installed."""
+    with diag.span("bughunt", phase="diag"):
+        diag_mod: Any = None
+        try:
+            import bughunt_diag as _bd  # type: ignore[import-not-found]
+            diag_mod = _bd
+        except ImportError:
+            return [], []
+        if diag_mod is None or not hasattr(diag_mod, "run_diag_hunter"):
+            return [], []
+        raw, ctx = diag_mod.run_diag_hunter(since_hours=since_hours, diag_host=diag_host)
+        findings = [
+            _wrap_external_finding(item, "diag", force_unrepro=True)
+            for item in (raw or [])
+            if isinstance(item, dict)
+        ]
+        ctx_lines = [str(line).strip() for line in (ctx or []) if str(line).strip()]
+        return findings, ctx_lines
+
+
 def _daily_llm_focus(today: dt.date | None = None) -> str:
     d = today or dt.date.today()
     return _LLM_FOCUS_AREAS[d.toordinal() % len(_LLM_FOCUS_AREAS)]
@@ -1577,9 +2622,16 @@ def _build_llm_explorer_prompt(
     diff_stat: str = "",
     known_titles: list[str] | None = None,
     focus_area: str = "",
+    diag_context: list[str] | None = None,
 ) -> str:
     diff_block = f"\nRecent diff summary (top commits):\n```\n{diff_stat}\n```\n" if diff_stat else ""
     focus_block = f"\nTonight's rotating deep-dive focus (in addition to recent commits):\n- {focus_area}\n" if focus_area else ""
+    diag_block = ""
+    if diag_context:
+        cleaned = [line.lstrip("- ").strip() for line in diag_context[:10] if line.lstrip("- ").strip()]
+        if cleaned:
+            d_items = "\n".join(f"- {line}" for line in cleaned)
+            diag_block = f"\nRecent production diagnostic clusters to investigate & reproduce:\n{d_items}\n"
     known_block = ""
     if known_titles:
         items = "\n".join(f"- {t}" for t in known_titles[:12])
@@ -1589,7 +2641,7 @@ Do NOT modify any repository files. Run simple direct commands (`python3 scripts
 
 Recent commits to scrutinize for regressions:
 {commit_lines}
-{diff_block}{focus_block}{known_block}
+{diff_block}{focus_block}{diag_block}{known_block}
 Instructions:
 1. Launch an isolated background app instance with:
    `python3 scripts/uitest.py start --fixture default` (and optionally `--fixture scale`, `--fixture adversarial`, `--fixture corrupt`, or `--fixture empty`).
@@ -1617,6 +2669,7 @@ Instructions:
       "where": "app/dashboard.html or scripts/dash.py:123",
       "files": ["app/dashboard.html"],
       "reproducible": true,
+      "repro_steps": [],
       "details": "Exact uitest.py commands that reproduced it and observed output"
     }}
   ]
@@ -1630,6 +2683,96 @@ If commands could not run, set `"status": "blocked"`, `"uitest_started": false`,
 # Track B: Diff-Aware Commit Regression LLM Explorer
 # ---------------------------------------------------------------------------
 
+def _verify_llm_repro_steps(
+    item: dict[str, Any], fixture: str, oracle: str, run_dir: Path,
+) -> tuple[bool, str | None, str | None]:
+    """Independently verify LLM-supplied `repro_steps` on a fresh `--uitest` session; never trust self-attestation."""
+    steps = item.get("repro_steps")
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) and s.get("op") for s in steps):
+        return False, None, None
+    try:
+        ok, observed = replay_trace(steps, fixture=fixture, target_oracle=oracle)
+    except Exception:
+        return False, None, None
+    matched = next(
+        (
+            f for f in (observed or [])
+            if isinstance(f, dict) and f.get("oracle") == oracle and f.get("fingerprint")
+        ),
+        None,
+    )
+    if not ok or matched is None:
+        return False, None, None
+    verify_fp = str(matched["fingerprint"])
+    trace_p = save_trace_file(run_dir / "traces" / f"llm-{fixture}-{verify_fp}.jsonl", fixture, steps)
+    return True, str(trace_p), verify_fp
+
+
+@contextlib.contextmanager
+def _detached_explore_worktree(repo_dir: Path):
+    """Create a detached temporary git worktree for Track B so exploration can never dirty `repo_dir`."""
+    explore_wt = Path(tempfile.mkdtemp(prefix="gl-bughunt-wt-explore-"))
+    shutil.rmtree(explore_wt, ignore_errors=True)
+    added = False
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(explore_wt), "HEAD"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if cp.returncode != 0:
+            err = (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()
+            raise RuntimeError(f"git worktree add failed: {err[:200]}")
+        added = True
+        yield explore_wt
+    finally:
+        if added:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(explore_wt)],
+                    capture_output=True, timeout=30,
+                )
+        shutil.rmtree(explore_wt, ignore_errors=True)
+
+
+def _build_llm_findings(
+    raw_items: list[dict[str, Any]], recent_files: set[str], run_dir: Path,
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict) or not item.get("summary") or _is_placeholder_finding(item):
+            continue
+        oracle = str(item.get("oracle") or "visual_issue")
+        if oracle not in ORACLE_SCORES:
+            oracle = "visual_issue"
+        fixture = str(item.get("fixture") or "default")
+        raw_files = item.get("files")
+        files: list[str] = [str(x) for x in raw_files] if isinstance(raw_files, list) else []
+        where_s = str(item.get("where") or "")
+        overlap = (
+            oracle == "commit_regression"
+            or bool(set(files) & recent_files)
+            or any(Path(rf).name in where_s for rf in recent_files if rf)
+        )
+        verified_repro, trace_path, verify_fp = _verify_llm_repro_steps(item, fixture, oracle, run_dir)
+        finding = make_finding(
+            oracle=oracle,
+            track="llm_diff",
+            fixture=fixture,
+            title=str(item.get("title") or item["summary"][:100]),
+            summary=str(item["summary"]),
+            details=str(item.get("details") or ""),
+            where=where_s,
+            files=files,
+            reproducible=verified_repro,
+            trace_path=trace_path,
+            recent_commit_overlap=overlap,
+        )
+        if verify_fp:
+            finding["verify_fingerprint"] = verify_fp
+        findings.append(finding)
+    return findings
+
+
 def run_llm_explorer(
     repo_dir: Path,
     commits: list[dict],
@@ -1637,6 +2780,7 @@ def run_llm_explorer(
     run_dir: Path,
     status_out: dict[str, Any] | None = None,
     known_titles: list[str] | None = None,
+    diag_context: list[str] | None = None,
 ) -> list[dict]:
     """Ask a headless coding agent to exercise recently changed flows against a live --uitest app."""
     if sys.platform != "darwin":
@@ -1656,12 +2800,22 @@ def run_llm_explorer(
     shots_stage = Path(tempfile.mkdtemp(prefix="gl-bughunt-shots-"))
     try:
         prompt = _build_llm_explorer_prompt(
-            commit_lines, shots_stage, diff_stat=diff_stat, known_titles=known_titles, focus_area=focus_area,
+            commit_lines,
+            shots_stage,
+            diff_stat=diff_stat,
+            known_titles=known_titles,
+            focus_area=focus_area,
+            diag_context=diag_context,
         )
-        with diag.span("bughunt", phase="llm_explorer"):
-            out, rc, eng = run_agent_with_fallback(
-                prompt, cwd=repo_dir, timeout_mins=15, mode="explore", add_dirs=[shots_stage],
-            )
+        try:
+            with _detached_explore_worktree(repo_dir) as explore_wt, diag.span("bughunt", phase="llm_explorer"):
+                out, rc, eng = run_agent_with_fallback(
+                    prompt, cwd=explore_wt, timeout_mins=15, mode="explore", add_dirs=[shots_stage],
+                )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if status_out is not None:
+                status_out.update({"status": "error", "detail": str(exc)[:200]})
+            return []
         for shot_file in shots_stage.glob("*"):
             if shot_file.is_file():
                 with contextlib.suppress(OSError):
@@ -1669,42 +2823,18 @@ def run_llm_explorer(
     finally:
         shutil.rmtree(shots_stage, ignore_errors=True)
 
-    has_json, raw_items, meta = parse_bughunt_result(out)
+    # Never extract findings from echoed prompt text when the agent exited non-zero.
+    if rc != 0:
+        has_json, raw_items, meta = False, [], {}
+    else:
+        has_json, raw_items, meta = parse_bughunt_result(out)
     run_status = _classify_llm_explorer_run(out, rc, eng, has_json, raw_items, meta)
     if status_out is not None:
         status_out.update(run_status)
     (run_dir / "llm-explorer.log").write_text(
         f"engine={eng} rc={rc} status={run_status['status']} detail={run_status['detail']}\n\n{out}"
     )
-
-    findings = []
-    for item in raw_items:
-        if not isinstance(item, dict) or not item.get("summary"):
-            continue
-        oracle = str(item.get("oracle") or "visual_issue")
-        if oracle not in ORACLE_SCORES:
-            oracle = "visual_issue"
-        raw_files = item.get("files")
-        files: list[str] = [str(x) for x in raw_files] if isinstance(raw_files, list) else []
-        where_s = str(item.get("where") or "")
-        overlap = (
-            oracle == "commit_regression"
-            or bool(set(files) & recent_files)
-            or any(Path(rf).name in where_s for rf in recent_files if rf)
-        )
-        findings.append(make_finding(
-            oracle=oracle,
-            track="llm_diff",
-            fixture=str(item.get("fixture") or "default"),
-            title=str(item.get("title") or item["summary"][:100]),
-            summary=str(item["summary"]),
-            details=str(item.get("details") or ""),
-            where=where_s,
-            files=files,
-            reproducible=bool(item.get("reproducible")),
-            recent_commit_overlap=overlap,
-        ))
-    return findings
+    return _build_llm_findings(raw_items, recent_files, run_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1744,23 +2874,32 @@ def run_vm_hid(repo_dir: Path, run_dir: Path) -> list[dict]:
 # Stage 4: Repro-First Autonomous Draft PR Patcher (Top-N Priority Cap)
 # ---------------------------------------------------------------------------
 
-def _verify_trace_replay(wt_dir: Path, finding: dict[str, Any]) -> tuple[bool, str]:
-    """Rebuild binary from worktree and confirm the minimized UI trace no longer triggers the bug."""
-    wt_bin = Path(tempfile.gettempdir()) / f"gl-bughunt-verify-{os.getpid()}-{finding['fingerprint']}"
+def _verify_trace_replay(wt_dir: Path, finding: dict[str, Any], touched_files: list[str] | None = None) -> tuple[bool, str]:
+    """Confirm the minimized UI trace no longer triggers the bug on the patched worktree."""
+    touches_swift = touched_files is None or any(p.startswith("app/Sources/") and p.endswith(".swift") for p in touched_files)
+    wt_bin: Path | None = None
+    owned_bin = False
     try:
-        wt_srcs = sorted((wt_dir / "app" / "Sources").glob("*.swift"))
-        cmd = ["swiftc", "-Onone", *[str(s) for s in wt_srcs], "-o", str(wt_bin)]
-        if platform.machine() == "arm64":
-            cmd = ["arch", "-arm64", *cmd]
-        env = {**os.environ, "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
-        cp = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
-        if cp.returncode != 0:
-            return False, f"Worktree swiftc build failed:\n{(cp.stderr or cp.stdout)[-1000:]}"
+        if touches_swift:
+            wt_bin = Path(tempfile.gettempdir()) / f"gl-bughunt-verify-{os.getpid()}-{finding['fingerprint']}"
+            owned_bin = True
+            wt_srcs = sorted((wt_dir / "app" / "Sources").glob("*.swift"))
+            wt_tests = sorted((wt_dir / "app" / "Tests").glob("*.swift"))
+            cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", *[str(s) for s in (*wt_srcs, *wt_tests)], "-o", str(wt_bin)]
+            if platform.machine() == "arm64":
+                cmd = ["arch", "-arm64", *cmd]
+            env = {**os.environ, "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
+            cp = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+            if cp.returncode != 0:
+                return False, f"Worktree swiftc build failed:\n{(cp.stderr or cp.stdout)[-1000:]}"
+        else:
+            wt_bin = uitest.build_test_binary()
         fx, tr_steps = load_trace_file(Path(finding["trace_path"]))
         old_root = uitest.ROOT
         try:
             uitest.ROOT = wt_dir
-            still_fails, _ = replay_trace(tr_steps, fixture=fx, binary=wt_bin, target_fingerprint=finding["fingerprint"])
+            target_fp = finding.get("verify_fingerprint") or finding["fingerprint"]
+            still_fails, _ = replay_trace(tr_steps, fixture=fx, binary=wt_bin, target_fingerprint=target_fp)
         finally:
             uitest.ROOT = old_root
         if still_fails:
@@ -1769,33 +2908,217 @@ def _verify_trace_replay(wt_dir: Path, finding: dict[str, Any]) -> tuple[bool, s
     except Exception as e:
         return False, f"Trace replay verification errored: {e}"
     finally:
-        wt_bin.unlink(missing_ok=True)
+        if owned_bin and wt_bin is not None:
+            wt_bin.unlink(missing_ok=True)
 
 
-def _verification_gates(all_touched: list[str]) -> list[tuple[str, list[str], int]]:
-    """Build the independent host-side verification command list based on touched files."""
+def _verification_gates(all_touched: list[str], base_ref: str | None = None) -> list[tuple[str, list[str], int]]:
+    """Build the independent host-side verification command list with CI parity based on touched files."""
+    py = _python_cmd()
+    diff_cmd = [*py, "scripts/check_diff_quality.py", *(["--base", base_ref] if base_ref else [])]
     gates: list[tuple[str, list[str], int]] = [
-        ("check_safety", [*_python_cmd(), "scripts/check_safety.py"], 60),
-        ("test_release", [*_python_cmd(), "tests/test_release.py"], 60),
+        ("check_safety", [*py, "scripts/check_safety.py"], 60),
+        ("tokens", [*py, "scripts/tokens.py", "check"], 60),
+        ("icons", [*py, "scripts/icons.py", "check"], 60),
+        ("js_lint", [*py, "scripts/js_lint.py"], 60),
+        ("check_diff_quality", diff_cmd, 120),
+        ("test_release", [*py, "tests/test_release.py"], 60),
         ("test-py", ["make", "test-py"], 300),
     ]
     if shutil.which("ruff"):
-        gates.insert(0, ("ruff", ["ruff", "check", "scripts/", "tests/"], 120))
+        gates.insert(0, ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"], 120))
+    sh_files = [p for p in all_touched if p.endswith(".sh") or p.startswith(".githooks/")]
+    if sh_files and shutil.which("shellcheck"):
+        gates.append(("shellcheck", ["shellcheck", "-S", "warning", *sh_files], 60))
     if sys.platform == "darwin":
         gates.append(("typecheck", ["make", "typecheck"], 180))
     touches_app = any(
-        (p.startswith("app/") and p.endswith(".html")) or (p.startswith("app/Sources/") and p.endswith(".swift"))
+        (p.startswith("app/") and p.endswith(".html"))
+        or (p.startswith(("app/Sources/", "app/Tests/")) and p.endswith(".swift"))
         for p in all_touched
     )
     if touches_app and _has_playwright():
         gates.append(("test-js", ["make", "test-js"], 300))
+        if _has_playwright_browser("webkit"):
+            gates.append(("test-webkit", ["make", "test-webkit"], 420))
     if touches_app and sys.platform == "darwin":
+        gates.append(("test-swift", ["make", "test-swift"], 240))
         gates.append(("test-ui", ["make", "test-ui"], 240))
     return gates
 
 
-def verify_patch_worktree(wt_dir: Path, finding: dict[str, Any], base_ref: str = "HEAD~1") -> tuple[bool, str]:
-    """Independent host-side verification gate before pushing or opening a Draft PR."""
+def _is_stray_artifact(rel_path: str) -> bool:
+    p = Path(rel_path)
+    if p.name in _STRAY_NAMES or p.suffix.lower() in _STRAY_SUFFIXES:
+        return True
+    return any(part in _STRAY_DIRS for part in p.parts)
+
+
+def _parse_porcelain_paths(stdout: str) -> tuple[list[str], list[str]]:
+    """Return (tracked_or_intended_paths, untracked_stray_paths) from `git status --porcelain -uall`."""
+    intended: list[str] = []
+    stray_untracked: list[str] = []
+    for raw in stdout.splitlines():
+        if len(raw) < 4:
+            continue
+        code = raw[:2]
+        path_part = raw[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        path_part = path_part.strip('"')
+        if not path_part:
+            continue
+        if code == "??" and _is_stray_artifact(path_part):
+            stray_untracked.append(path_part)
+        elif not _is_stray_artifact(path_part):
+            intended.append(path_part)
+    return sorted(set(intended)), sorted(set(stray_untracked))
+
+
+def _stage_intended_changes(wt_dir: Path) -> tuple[bool, list[str], str]:
+    """Stage only intended patch/test files explicitly (never `git add -A`) and drop stray untracked artifacts."""
+    st = subprocess.run(
+        ["git", "-C", str(wt_dir), "status", "--porcelain", "-uall"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if st.returncode != 0:
+        return False, [], f"git status failed: {(st.stderr or st.stdout).strip()}"
+    intended, stray = _parse_porcelain_paths(st.stdout or "")
+    for rel in stray:
+        target = (wt_dir / rel).resolve()
+        if target.is_relative_to(wt_dir.resolve()):
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink(missing_ok=True)
+    if not intended:
+        return True, [], ""
+    try:
+        add_res = subprocess.run(
+            ["git", "-C", str(wt_dir), "add", "--", *intended],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, [], f"git add failed: {e}"
+    if add_res.returncode != 0:
+        return False, [], f"git add failed: {(add_res.stderr or add_res.stdout).strip()}"
+    return True, intended, ""
+
+
+def _check_tests_not_weakened(wt_dir: Path, base_ref: str) -> tuple[bool, str]:
+    """Use `audit.test_signals` to reject weakened/skipped test assertions in the branch diff."""
+    try:
+        import audit
+    except ImportError:
+        return True, "audit module unavailable"
+    diff_p = subprocess.run(
+        ["git", "-C", str(wt_dir), "diff", f"{base_ref}..HEAD"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if diff_p.returncode != 0:
+        return True, "diff unavailable"
+    sig = audit.test_signals(diff_p.stdout or "")
+    if not sig:
+        return True, "no test assertion regressions"
+    if "Skip/only added:" in sig:
+        return False, f"GenuineFix gate failed: test skip/only added ({sig})"
+    m = re.search(r"Test files: (\d+) assertion lines removed, (\d+) added", sig)
+    if m and int(m.group(1)) > 0 and int(m.group(2)) < int(m.group(1)):
+        return False, f"GenuineFix gate failed: assertions weakened ({sig})"
+    return True, f"test-signals: PASS ({sig})"
+
+
+def _targeted_test_cmd(base_wt: Path, rel_path: str) -> tuple[list[str] | None, bool, str]:
+    """Resolve (cmd, is_pytest, skip_or_error_msg) for running one targeted test file on `base_wt`."""
+    full = base_wt / rel_path
+    if not full.is_file():
+        return None, False, f"{rel_path} missing in base worktree"
+    if rel_path.endswith(".py"):
+        try:
+            ast.parse(full.read_text(), filename=rel_path)
+        except SyntaxError as e:
+            return None, False, f"{rel_path} has SyntaxError on base_ref: {e}"
+        try:
+            import run_py_tests
+            kind = run_py_tests.classify_test_file(full)
+            is_pytest = kind in ("pytest", "both")
+            cmd = run_py_tests.pytest_cmd([full]) if is_pytest else run_py_tests.script_cmd(full)
+            return cmd, is_pytest, ""
+        except Exception:
+            return [*_python_cmd(), str(full)], False, ""
+    if rel_path.endswith(".cjs"):
+        if not _has_playwright(base_wt):
+            return None, False, f"{rel_path} skipped (playwright unavailable)"
+        return ["node", str(full)], False, ""
+    if rel_path.startswith("app/Tests/") and rel_path.endswith(".swift"):
+        if sys.platform != "darwin":
+            return None, False, f"{rel_path} skipped (macOS only)"
+        return ["make", "test-swift"], False, ""
+    return None, False, f"{rel_path} unsupported test runner"
+
+
+def _run_targeted_test_on_base(base_wt: Path, rel_path: str, env: dict[str, str]) -> tuple[bool, str]:
+    """Run one regression test file on unpatched `base_wt`. Returns (failed_as_expected, detail)."""
+    cmd, is_pytest, err = _targeted_test_cmd(base_wt, rel_path)
+    if cmd is None:
+        return False, err
+    try:
+        p = subprocess.run(cmd, cwd=str(base_wt), env=env, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"{rel_path} errored on base: {e}"
+    if p.returncode == 0:
+        return False, f"{rel_path} passed unexpectedly on base_ref"
+    if is_pytest and p.returncode != 1:
+        return False, f"{rel_path} failed collection/setup on base_ref (pytest rc={p.returncode})"
+    if rel_path.endswith(".py"):
+        combined_out = f"{p.stdout or ''}\n{p.stderr or ''}"
+        if re.search(r"\b(?:ImportError|ModuleNotFoundError)\b", combined_out):
+            return False, f"{rel_path} failed with ImportError/ModuleNotFoundError on base_ref"
+    return True, f"{rel_path} failed on {base_wt.name} (rc={p.returncode})"
+
+
+def _verify_red_on_base(wt_dir: Path, test_files: list[str], base_ref: str) -> tuple[bool, str]:
+    """Mechanically prove at least one added/changed regression test FAILS on unpatched `base_ref`."""
+    candidates = [
+        p for p in test_files
+        if (p.startswith("tests/") and p.endswith((".py", ".cjs")))
+        or (p.startswith("app/Tests/") and p.endswith(".swift"))
+    ]
+    if not candidates:
+        return False, "Red-on-base gate failed: no runnable regression test file found."
+    base_wt = Path(tempfile.mkdtemp(prefix="gl-bughunt-red-"))
+    shutil.rmtree(base_wt, ignore_errors=True)
+    try:
+        add = subprocess.run(
+            ["git", "-C", str(wt_dir), "worktree", "add", "--detach", str(base_wt), base_ref],
+            capture_output=True, text=True, timeout=60,
+        )
+        if add.returncode != 0:
+            return False, f"Red-on-base gate failed: could not checkout {base_ref}: {(add.stderr or add.stdout).strip()}"
+        for rel in candidates:
+            src = wt_dir / rel
+            if not src.is_file():
+                continue
+            dst = base_wt / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        env = _playwright_env(base_wt)
+        details: list[str] = []
+        for rel in candidates:
+            red, msg = _run_targeted_test_on_base(base_wt, rel, env)
+            details.append(msg)
+            if red:
+                return True, f"red-on-base: PASS ({msg})"
+        return False, f"Red-on-base gate failed: regression test(s) passed on {base_ref} ({'; '.join(details)})."
+    finally:
+        subprocess.run(["git", "-C", str(wt_dir), "worktree", "remove", "--force", str(base_wt)], capture_output=True)
+        shutil.rmtree(base_wt, ignore_errors=True)
+
+
+def verify_patch_worktree(
+    wt_dir: Path, finding: dict[str, Any], base_ref: str = "HEAD~1", check_red_on_base: bool = True,
+) -> tuple[bool, str]:
+    """Independent host-side verification gate (repro-first Red->Green, GenuineFix, CI parity)."""
     notes = []
     st = subprocess.run(["git", "-C", str(wt_dir), "status", "--porcelain"], capture_output=True, text=True)
     changed = [line[3:].strip() for line in st.stdout.splitlines() if line.strip()]
@@ -1806,12 +3129,18 @@ def verify_patch_worktree(wt_dir: Path, finding: dict[str, Any], base_ref: str =
     all_touched = sorted(set(changed) | set(committed_files))
     if not all_touched:
         return False, "No code changes produced by patcher."
-    if not any(p.startswith("tests/") for p in all_touched):
-        return False, f"Repro-first gate failed: no test file modified/added in tests/ (touched: {all_touched})."
+    test_files = [p for p in all_touched if _is_test_file(p)]
+    if not test_files:
+        return False, f"Repro-first gate failed: no test file modified/added in tests/ or app/Tests/ (touched: {all_touched})."
     notes.append(f"Touched files ({len(all_touched)}): {', '.join(all_touched[:10])}")
 
+    ok_sig, sig_note = _check_tests_not_weakened(wt_dir, base_ref)
+    if not ok_sig:
+        return False, sig_note
+    notes.append(sig_note)
+
     env = _playwright_env(wt_dir)
-    for gname, cmd, timeout in _verification_gates(all_touched):
+    for gname, cmd, timeout in _verification_gates(all_touched, base_ref=base_ref):
         try:
             p = subprocess.run(cmd, cwd=str(wt_dir), env=env, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.SubprocessError) as e:
@@ -1821,8 +3150,14 @@ def verify_patch_worktree(wt_dir: Path, finding: dict[str, Any], base_ref: str =
             return False, f"Verification gate `{gname}` failed (rc={p.returncode}):\n{tail}"
         notes.append(f"{gname}: PASS")
 
+    if check_red_on_base:
+        ok_red, red_note = _verify_red_on_base(wt_dir, test_files, base_ref)
+        if not ok_red:
+            return False, red_note
+        notes.append(red_note)
+
     if sys.platform == "darwin" and finding.get("trace_path") and Path(finding["trace_path"]).is_file():
-        ok, replay_note = _verify_trace_replay(wt_dir, finding)
+        ok, replay_note = _verify_trace_replay(wt_dir, finding, touched_files=all_touched)
         if not ok:
             return False, replay_note
         notes.append(replay_note)
@@ -1844,18 +3179,144 @@ Target finding (priority {finding['priority']}, oracle `{finding['oracle']}`, fi
 ```
 
 Strict 4-gate contract (do NOT skip any gate):
-1. **Repro-first failing test:** Write a clean, focused regression test in `tests/` that reproduces this bug, and run it BEFORE editing production code to prove it fails on `{base_ref}`. If you cannot reproduce the bug with a failing test, stop immediately and explain why without editing production files.
-2. **Minimal fix:** Implement the smallest, cleanest fix respecting `AGENTS.md` (stdlib-only Python, privacy rules, no raw quoted interpolation in Swift `evaluateJavaScript`).
-3. **Verify:** Confirm your new test passes, `make test` passes (and if you changed `app/`, `make typecheck` and `make test-ui` pass).
+1. **Repro-first failing test:** Write a clean, focused regression test in `tests/` (or `app/Tests/*.swift` for Swift bugs) that reproduces this bug, and run it BEFORE editing production code to prove it fails on `{base_ref}`. The host will mechanically verify your test fails on `{base_ref}` and passes on `HEAD`. If you cannot reproduce the bug with a failing test, stop immediately and explain why without editing production files.
+2. **Minimal fix:** Implement the smallest, cleanest fix respecting `AGENTS.md` (stdlib-only Python, functions <= 100 lines, C901 <= 15, privacy rules, no raw quoted interpolation in Swift `evaluateJavaScript`).
+3. **Verify:** Confirm your new test passes, `make lint`, `make check-diff`, and `make test-py` pass (and if you changed `app/`, `make typecheck`, `make test-swift`, `make test-js`, `make test-webkit`, and `make test-ui` pass).
 4. **Safety & privacy:** Confirm `python3 scripts/check_safety.py` and `python3 tests/test_release.py` pass.
 
 Leave your fix cleanly committed on branch `{branch}` with a concise commit message (do NOT push; the orchestrator verifies and opens the Draft PR).
 """
 
 
+def _build_repair_prompt(
+    finding: dict[str, Any], wt_dir: Path, branch: str, verify_notes: str, round_num: int, max_rounds: int,
+) -> str:
+    return f"""You are Greenlight's autonomous nightly bug fixer in repair round {round_num}/{max_rounds} inside worktree `{wt_dir}` (branch `{branch}`).
+
+Your patch for `{finding['title']}` failed host-side verification:
+```
+{verify_notes[:2200]}
+```
+
+Fix ONLY the failing verification gate(s) above:
+- Do NOT weaken, delete, or skip any test assertions.
+- Ensure your regression test still fails on the unpatched base commit and passes with your fix.
+- Keep all changes minimal, clean, stdlib-only Python (functions <= 100 lines, C901 <= 15), and free of stray debug files.
+- Commit your repair cleanly on `{branch}` (do NOT push).
+"""
+
+
+def _sanitize_outbound_text(text: str, repo_dir: Path | None = None) -> str:
+    """Strip/relativize local home paths and scrub secrets/PII before any outbound PR text leaves the box."""
+    s = str(text or "")
+    if repo_dir is not None:
+        s = s.replace(str(repo_dir.resolve()), ".")
+        s = s.replace(str(repo_dir), ".")
+    s = s.replace(str(bughunt_home()), "<bughunt-home>")
+    s = s.replace(str(Path.home()), "<home>")
+    s = _HOME_PATH_RE.sub("<home>", s)
+    try:
+        import audit
+        s = audit.redact_diff_pii(audit.redact_secrets(s))
+    except ImportError:
+        pass
+    return s
+
+
+def _load_leak_patterns() -> list[re.Pattern[str]]:
+    leak_file = _greenlight_home() / "leak.re"
+    if not leak_file.is_file():
+        return []
+    pats: list[re.Pattern[str]] = []
+    try:
+        for line in leak_file.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            with contextlib.suppress(re.error):
+                pats.append(re.compile(line, re.I))
+    except OSError:
+        return []
+    return pats
+
+
+def _check_outbound_privacy(text: str, wt_dir: Path | None = None, base_ref: str | None = None) -> tuple[bool, str]:
+    """Fail-closed privacy check (`audit.secrets` + `leak.re`) on PR text and branch diff before pushing."""
+    audit: Any = None
+    try:
+        import audit as _audit
+        audit = _audit
+    except ImportError:
+        pass
+    if audit is not None:
+        hits = audit.secrets(text)
+        if hits:
+            return False, f"Outbound privacy gate blocked PR metadata: {hits[0][0]}"
+    for rx in _load_leak_patterns():
+        if rx.search(text):
+            return False, "Outbound privacy gate blocked PR metadata: matched leak.re"
+    if wt_dir is not None and base_ref:
+        dp = subprocess.run(
+            ["git", "-C", str(wt_dir), "diff", f"{base_ref}..HEAD"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if dp.returncode == 0 and dp.stdout:
+            if audit is not None:
+                dhits = audit.secrets(dp.stdout, diff=True)
+                if dhits:
+                    return False, f"Outbound privacy gate blocked branch diff: {dhits[0][0]}"
+            for rx in _load_leak_patterns():
+                if rx.search(dp.stdout):
+                    return False, "Outbound privacy gate blocked branch diff: matched leak.re"
+    return True, "ok"
+
+
+def _pr_replay_hint(finding: dict[str, Any]) -> str:
+    if finding.get("trace_path"):
+        return f"python3 scripts/bughunt.py replay <run-dir>/traces/{Path(finding['trace_path']).name}"
+    if finding.get("repro_cmd"):
+        return _sanitize_outbound_text(str(finding["repro_cmd"]))
+    return "See details below"
+
+
 def _push_and_create_draft_pr(
-    wt_dir: Path, finding: dict[str, Any], branch: str, replay_hint: str, verify_notes: str,
+    wt_dir: Path,
+    finding: dict[str, Any],
+    branch: str,
+    replay_hint: str,
+    verify_notes: str,
+    base_ref: str | None = None,
 ) -> tuple[str, str | None, str]:
+    fp = finding["fingerprint"]
+    safe_title = _sanitize_outbound_text(f"[Nightly Bug Hunt] {finding['title'][:95]}", repo_dir=wt_dir)
+    safe_replay = _sanitize_outbound_text(replay_hint, repo_dir=wt_dir)
+    safe_summary = _sanitize_outbound_text(finding["summary"], repo_dir=wt_dir)
+    safe_verify = _sanitize_outbound_text(verify_notes, repo_dir=wt_dir)
+    safe_where = _sanitize_outbound_text(str(finding.get("where") or "unknown"), repo_dir=wt_dir)
+    pr_body = f"""## Nightly Bug Hunt — Automated Draft Fix
+
+- **Priority score:** `{finding['priority']}` (`{finding['oracle']}`)
+- **Track:** `{', '.join(finding.get('tracks') or [finding['track']])}`
+- **Fixture(s):** `{', '.join(finding.get('fixtures') or [finding['fixture']])}`
+- **Location:** `{safe_where}`
+- **Repro command:** `{safe_replay}`
+
+### Observed issue
+{safe_summary}
+
+### Host-side verification
+```
+{safe_verify}
+```
+
+---
+<sub>Generated autonomously by `scripts/bughunt.py` (repro-first Draft PR; never auto-merged).</sub>
+<sub>bughunt-fingerprint: {fp}</sub>
+"""
+    ok_priv, priv_note = _check_outbound_privacy(f"{safe_title}\n{pr_body}", wt_dir=wt_dir, base_ref=base_ref)
+    if not ok_priv:
+        return "privacy_blocked", None, priv_note
+
     push = subprocess.run(
         ["git", "-C", str(wt_dir), "push", "-u", "origin", branch, "--force-with-lease"],
         capture_output=True, text=True, timeout=60,
@@ -1863,40 +3324,33 @@ def _push_and_create_draft_pr(
     if push.returncode != 0:
         return "push_failed", None, f"git push failed: {push.stderr.strip()}"
 
-    fp = finding["fingerprint"]
-    pr_title = f"[Nightly Bug Hunt] {finding['title'][:95]}"
-    pr_body = f"""## Nightly Bug Hunt — Automated Draft Fix
-
-- **Priority score:** `{finding['priority']}` (`{finding['oracle']}`)
-- **Track:** `{', '.join(finding.get('tracks') or [finding['track']])}`
-- **Fixture(s):** `{', '.join(finding.get('fixtures') or [finding['fixture']])}`
-- **Location:** `{finding.get('where') or 'unknown'}`
-- **Repro command:** `{replay_hint}`
-
-### Observed issue
-{finding['summary']}
-
-### Host-side verification
-```
-{verify_notes}
-```
-
----
-<sub>Generated autonomously by `scripts/bughunt.py` (repro-first Draft PR; never auto-merged).</sub>
-<sub>bughunt-fingerprint: {fp}</sub>
-"""
     repo_args = _gh_repo_args(wt_dir)
-    pr_cmd = ["gh", "pr", "create", *repo_args, "--draft", "--title", pr_title, "--body", pr_body, "--head", branch, "--label", PR_LABEL]
+    pr_cmd = ["gh", "pr", "create", *repo_args, "--draft", "--title", safe_title, "--body", pr_body, "--head", branch, "--label", PR_LABEL]
     pr = subprocess.run(pr_cmd, cwd=str(wt_dir), capture_output=True, text=True, timeout=60)
     if pr.returncode != 0 and "label" in (pr.stderr or "").lower():
         pr = subprocess.run(
-            ["gh", "pr", "create", *repo_args, "--draft", "--title", pr_title, "--body", pr_body, "--head", branch],
+            ["gh", "pr", "create", *repo_args, "--draft", "--title", safe_title, "--body", pr_body, "--head", branch],
             cwd=str(wt_dir), capture_output=True, text=True, timeout=60,
         )
     if pr.returncode != 0:
         return "pr_failed", None, f"gh pr create failed: {(pr.stderr or pr.stdout).strip()}"
     pr_url = pr.stdout.strip().splitlines()[-1] if pr.stdout.strip() else ""
-    return "opened", pr_url, verify_notes
+    return "opened", pr_url, safe_verify
+
+
+def _commit_worktree_changes(wt_dir: Path, message: str) -> tuple[bool, str]:
+    ok_stage, staged, err = _stage_intended_changes(wt_dir)
+    if not ok_stage:
+        return False, err
+    if not staged:
+        return True, ""
+    cm = subprocess.run(
+        ["git", "-C", str(wt_dir), "commit", "-m", message],
+        capture_output=True, text=True, timeout=60,
+    )
+    if cm.returncode != 0:
+        return False, f"git commit failed: {(cm.stderr or cm.stdout).strip()}"
+    return True, ""
 
 
 def patch_and_open_draft_pr(
@@ -1905,8 +3359,9 @@ def patch_and_open_draft_pr(
     base_ref: str,
     run_dir: Path,
     dry_run: bool = False,
+    max_repair_rounds: int = 2,
 ) -> dict[str, Any]:
-    """Create an isolated worktree, run repro-first agent patcher, verify independently, and open Draft PR."""
+    """Create an isolated worktree, run repro-first agent patcher + bounded repair loop, verify, and open Draft PR."""
     fp = finding["fingerprint"]
     branch = f"bughunt/{dt.date.today().isoformat()}-{fp}"
     wt_dir = Path(tempfile.mkdtemp(prefix=f"gl-bughunt-wt-{fp}-"))
@@ -1930,29 +3385,20 @@ def patch_and_open_draft_pr(
             result["status"], result["note"] = "failed", f"git worktree add failed: {add.stderr.strip()}"
             return result
 
-        replay_hint = f"python3 scripts/bughunt.py replay {finding['trace_path']}" if finding.get("trace_path") else "See details below"
-        prompt = _build_patch_prompt(finding, wt_dir, base_ref, branch, replay_hint)
+        local_replay = f"python3 scripts/bughunt.py replay {finding['trace_path']}" if finding.get("trace_path") else str(finding.get("repro_cmd") or "See details below")
+        patch_add_dirs = [Path(finding["trace_path"]).parent] if finding.get("trace_path") else None
+        log_path = run_dir / f"patch-{fp}.log"
+        prompt = _build_patch_prompt(finding, wt_dir, base_ref, branch, local_replay)
         with diag.span("bughunt", phase="patch"):
-            out, rc, eng = run_agent_with_fallback(prompt, cwd=wt_dir, timeout_mins=25, mode="patch")
-            (run_dir / f"patch-{fp}.log").write_text(f"engine={eng} rc={rc}\n\n{out}")
-
-        st = subprocess.run(["git", "-C", str(wt_dir), "status", "--porcelain"], capture_output=True, text=True)
-        if st.stdout.strip():
-            try:
-                add_res = subprocess.run(["git", "-C", str(wt_dir), "add", "-A"], capture_output=True, text=True, timeout=60)
-            except (OSError, subprocess.SubprocessError) as e:
-                result["status"], result["note"] = "failed", f"git add failed: {e}"
-                return result
-            if add_res.returncode != 0:
-                result["status"], result["note"] = "failed", f"git add failed: {(add_res.stderr or add_res.stdout).strip()}"
-                return result
-            cm = subprocess.run(
-                ["git", "-C", str(wt_dir), "commit", "-m", f"fix: {finding['title'][:72]} (bughunt {fp})"],
-                capture_output=True, text=True,
+            out, rc, eng = run_agent_with_fallback(
+                prompt, cwd=wt_dir, timeout_mins=20, mode="patch", add_dirs=patch_add_dirs,
             )
-            if cm.returncode != 0:
-                result["status"], result["note"] = "failed", f"git commit failed: {(cm.stderr or cm.stdout).strip()}"
-                return result
+            log_path.write_text(f"=== round 0 (engine={eng} rc={rc}) ===\n{out}\n")
+
+        ok_cm, cm_err = _commit_worktree_changes(wt_dir, f"fix: {finding['title'][:72]} (bughunt {fp})")
+        if not ok_cm:
+            result["status"], result["note"] = "failed", cm_err
+            return result
 
         rev = subprocess.run(["git", "-C", str(wt_dir), "rev-list", "--count", f"{base_ref}..HEAD"], capture_output=True, text=True)
         if rev.returncode != 0 or int((rev.stdout or "0").strip() or "0") == 0:
@@ -1960,11 +3406,29 @@ def patch_and_open_draft_pr(
             return result
 
         ok, verify_notes = verify_patch_worktree(wt_dir, finding, base_ref=base_ref)
+        for r_idx in range(1, max(0, max_repair_rounds) + 1):
+            if ok:
+                break
+            repair_prompt = _build_repair_prompt(finding, wt_dir, branch, verify_notes, r_idx, max_repair_rounds)
+            with diag.span("bughunt", phase="patch_repair"):
+                r_out, r_rc, r_eng = run_agent_with_fallback(
+                    repair_prompt, cwd=wt_dir, timeout_mins=8, mode="patch", add_dirs=patch_add_dirs,
+                )
+                with open(log_path, "a") as lf:
+                    lf.write(f"\n=== repair {r_idx} (engine={r_eng} rc={r_rc}) ===\n{r_out}\n")
+            ok_cm, cm_err = _commit_worktree_changes(wt_dir, f"fix: repair verification gate #{r_idx} (bughunt {fp})")
+            if not ok_cm:
+                result["status"], result["note"] = "failed", cm_err
+                return result
+            ok, verify_notes = verify_patch_worktree(wt_dir, finding, base_ref=base_ref)
+
         if not ok:
             result["status"], result["note"] = "verify_failed", verify_notes
             return result
 
-        status, pr_url, note = _push_and_create_draft_pr(wt_dir, finding, branch, replay_hint, verify_notes)
+        status, pr_url, note = _push_and_create_draft_pr(
+            wt_dir, finding, branch, _pr_replay_hint(finding), verify_notes, base_ref=base_ref,
+        )
         result["status"], result["pr_url"], result["note"] = status, pr_url, note
         return result
     finally:
@@ -1981,13 +3445,15 @@ def open_top_draft_prs(
     dry_run: bool = False,
     existing_fps: set[str] | None = None,
     known_fps: set[str] | None = None,
+    max_attempts: int | None = None,
 ) -> list[dict]:
     """Select strictly the highest-priority eligible findings and open up to `max_prs` Draft PRs."""
     candidates = select_pr_candidates(ranked_findings, existing_fps=existing_fps, known_fps=known_fps)
+    attempt_cap = max_attempts if max_attempts is not None else (max_prs if dry_run else (max_prs + 1 if max_prs > 0 else 0))
     outcomes = []
     opened = 0
-    for f in candidates:
-        if opened >= max_prs:
+    for attempts, f in enumerate(candidates):
+        if opened >= max_prs or attempts >= attempt_cap:
             break
         res = patch_and_open_draft_pr(f, repo_dir=repo_dir, base_ref=base_ref, run_dir=run_dir, dry_run=dry_run)
         outcomes.append(res)
@@ -2111,6 +3577,21 @@ def write_report(
 # Mac mini / Remote macOS scheduling (launchd + caffeinate)
 # ---------------------------------------------------------------------------
 
+def _build_env_path(existing: str | None = None) -> str:
+    """Ensure ~/.local/bin, Homebrew (/opt/homebrew/bin, /usr/local/bin), and system paths are on PATH."""
+    base = existing if existing is not None else os.environ.get("PATH", "")
+    required = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    seen: list[str] = []
+    for part in [*required, *(p for p in base.split(":") if p)]:
+        if part not in seen:
+            seen.append(part)
+    return ":".join(seen)
+
+
+def _remote_path_prefix() -> str:
+    return 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+
+
 def build_launchd_plist(
     repo: Path,
     hour: int = 2,
@@ -2124,13 +3605,12 @@ def build_launchd_plist(
     if int(max_prs) < 0:
         raise ValueError(f"max_prs must be >= 0 (got {max_prs})")
     py = sys.executable
-    args = ["/usr/bin/caffeinate", "-i", py, str(repo / "scripts" / "bughunt.py"), "run", "--pull", "--max-prs", str(int(max_prs))]
+    args = ["/usr/bin/caffeinate", "-dimsu", py, str(repo / "scripts" / "bughunt.py"), "run", "--pull", "--max-prs", str(int(max_prs))]
     if with_vm:
         args.append("--with-vm")
-    gl_home = str(Path(os.environ.get("GREENLIGHT_HOME") or (Path.home() / ".greenlight")).expanduser())
+    gl_home = str(_greenlight_home())
     log_dir = str(bughunt_home())
-    env_path = os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-    env_vars: dict[str, str] = {"PATH": env_path, "GREENLIGHT_HOME": gl_home}
+    env_vars: dict[str, str] = {"PATH": _build_env_path(), "GREENLIGHT_HOME": gl_home}
     resolved_np = node_path if node_path is not None else _detect_playwright_node_path(repo)
     if resolved_np:
         env_vars["NODE_PATH"] = resolved_np
@@ -2199,7 +3679,7 @@ def install_schedule(
             flags.append("--with-vm")
         if uninstall:
             flags.append("--uninstall")
-        cmd = f"cd {q_repo} && python3 scripts/bughunt.py install {' '.join(flags)}"
+        cmd = f"{_remote_path_prefix()} && cd {q_repo} && python3 scripts/bughunt.py install {' '.join(flags)}"
         p = _ssh_exec(host, cmd, stream=True)
         return p.returncode
 
@@ -2227,7 +3707,11 @@ def install_schedule(
 def run_remote(host: str, repo: str | None = None, extra_args: list[str] | None = None) -> int:
     q_repo = _quote_remote_path(repo or "~/.claude/skills/greenlight")
     q_args = " ".join(shlex.quote(a) for a in (extra_args or []))
-    cmd = f"cd {q_repo} && (git fetch origin main --quiet 2>/dev/null || true) && caffeinate -i python3 scripts/bughunt.py run {q_args}"
+    cmd = (
+        f"{_remote_path_prefix()} && cd {q_repo} && "
+        f"(git fetch origin main --quiet 2>/dev/null || true) && "
+        f"caffeinate -dimsu python3 scripts/bughunt.py run {q_args}"
+    )
     p = _ssh_exec(host, cmd, stream=True)
     return p.returncode
 
@@ -2235,7 +3719,7 @@ def run_remote(host: str, repo: str | None = None, extra_args: list[str] | None 
 def show_status(host: str | None = None, repo: str | None = None) -> int:
     if host and host != "local":
         q_repo = _quote_remote_path(repo or "~/.claude/skills/greenlight")
-        p = _ssh_exec(host, f"cd {q_repo} && python3 scripts/bughunt.py status", stream=True)
+        p = _ssh_exec(host, f"{_remote_path_prefix()} && cd {q_repo} && python3 scripts/bughunt.py status", stream=True)
         return p.returncode
 
     home = bughunt_home()
@@ -2255,6 +3739,110 @@ def show_status(host: str | None = None, repo: str | None = None) -> int:
     else:
         print("No nightly runs recorded yet.")
     return 0
+
+
+def _probe_agent_auth(eng: str) -> tuple[bool, str]:
+    """Check whether agent CLI `eng` is installed and appears logged in without spending tokens."""
+    if harness is None or not harness.installed(eng):
+        return False, "not installed"
+    capped = harness.is_capped(eng) if hasattr(harness, "is_capped") else None
+    if capped:
+        return False, f"capped ({capped})"
+    b = harness.binary(eng)
+    if eng == "codex":
+        auth_file = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json"
+        if auth_file.is_file() or os.environ.get("OPENAI_API_KEY"):
+            return True, "installed+auth"
+        return False, "codex auth.json missing"
+    if eng == "claude":
+        try:
+            p = subprocess.run([b, "auth", "status"], capture_output=True, text=True, timeout=10)
+            stdout = (p.stdout or "").strip()
+            if stdout:
+                try:
+                    data = json.loads(stdout)
+                    if isinstance(data, dict) and "loggedIn" in data:
+                        return (True, "installed+auth") if data["loggedIn"] is True else (False, "logged out")
+                except ValueError:
+                    pass
+            out = f"{stdout}\n{p.stderr or ''}"
+            if p.returncode == 0 and not harness.is_unavailable_error(out):
+                return True, "installed+auth"
+            return False, "logged out"
+        except (OSError, subprocess.SubprocessError):
+            return False, "auth check failed"
+    return True, "installed"
+
+
+def _doctor_checks(repo_dir: Path = ROOT) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    py_ok = sys.version_info >= (3, 12)
+    checks.append({
+        "name": "python", "ok": py_ok, "required": True,
+        "detail": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro} (need >=3.12)",
+    })
+    disk_ok, free_gb = _check_disk_free_gb(bughunt_home(), min_gb=MIN_DISK_GB)
+    checks.append({
+        "name": "disk_free", "ok": disk_ok, "required": True,
+        "detail": f"{free_gb} GB free (min {MIN_DISK_GB} GB)",
+    })
+    if sys.platform == "darwin":
+        try:
+            ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, timeout=5)
+            ws_ok = ws.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ws_ok = False
+        checks.append({"name": "window_server", "ok": ws_ok, "required": True, "detail": "running" if ws_ok else "not running"})
+    git_ok = bool(shutil.which("git"))
+    checks.append({"name": "git", "ok": git_ok, "required": True, "detail": shutil.which("git") or "missing"})
+    gh_ok, gh_detail = False, "gh not installed"
+    if shutil.which("gh"):
+        try:
+            p = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=10)
+            gh_ok = p.returncode == 0
+            gh_detail = "authenticated" if gh_ok else "not authenticated"
+        except (OSError, subprocess.SubprocessError) as e:
+            gh_detail = str(e)
+    checks.append({"name": "gh_auth", "ok": gh_ok, "required": True, "detail": gh_detail})
+    pw_ok = _has_playwright(repo_dir)
+    cr_ok = _has_playwright_browser("chromium", repo_dir) if pw_ok else False
+    wk_ok = _has_playwright_browser("webkit", repo_dir) if pw_ok else False
+    checks.append({
+        "name": "playwright", "ok": pw_ok and cr_ok and wk_ok, "required": False,
+        "detail": f"core={pw_ok} chromium={cr_ok} webkit={wk_ok}",
+    })
+    configured = list(CONFIG.get("agents") or ["claude", "codex"])
+    agent_states = {eng: _probe_agent_auth(eng) for eng in configured}
+    any_agent = any(ok for ok, _ in agent_states.values())
+    agent_summary = ", ".join(f"{e}:{st}" for e, (_, st) in agent_states.items())
+    checks.append({"name": "agents", "ok": any_agent, "required": True, "detail": agent_summary})
+    return checks
+
+
+def run_doctor(host: str | None = None, repo: str | None = None, as_json: bool = False) -> int:
+    """Verify host readiness for unattended nightly bughunt runs (locally or on remote Mac via SSH)."""
+    if host and host != "local":
+        q_repo = _quote_remote_path(repo or "~/.claude/skills/greenlight")
+        j_flag = " --json" if as_json else ""
+        p = _ssh_exec(host, f"{_remote_path_prefix()} && cd {q_repo} && python3 scripts/bughunt.py doctor{j_flag}", stream=True)
+        return p.returncode
+    checks = _doctor_checks(Path(repo).expanduser().resolve() if repo else ROOT)
+    overall = all(c["ok"] for c in checks if c["required"])
+    payload = {
+        "ok": overall,
+        "host": platform.node(),
+        "platform": f"{platform.system()} {platform.machine()}",
+        "ram_gb": round(r, 1) if (r := _total_ram_gb()) is not None else None,
+        "default_workers": _default_workers(),
+        "checks": checks,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for c in checks:
+            mark = "OK  " if c["ok"] else ("FAIL" if c["required"] else "WARN")
+            print(f"{mark} {c['name']:15s} {c['detail']}")
+    return 0 if overall else 1
 
 
 # ---------------------------------------------------------------------------
@@ -2305,152 +3893,224 @@ def _run_track_isolated(
         return default
 
 
+def _notify_run_summary(
+    pr_outcomes: list[dict[str, Any]],
+    track_status: dict[str, dict[str, Any]],
+    ranked_findings: list[dict[str, Any]],
+) -> bool:
+    """Emit one `greenlight.ping()` summary when Draft PRs are opened or a track errors/blocks; silent on clean runs."""
+    opened = [o for o in pr_outcomes if o.get("status") == "opened"]
+    failed = [f"{k}({v.get('status')})" for k, v in track_status.items() if v.get("status") in ("error", "blocked")]
+    if not opened and not failed:
+        return False
+    parts: list[str] = []
+    if opened:
+        links = ", ".join(o.get("pr_url") or o["fingerprint"] for o in opened)
+        parts.append(f"opened {len(opened)} Draft PR(s): {links}")
+    if failed:
+        parts.append(f"track issues: {', '.join(failed)}")
+    msg = (
+        f"Nightly bug hunt: {'; '.join(parts)} ({len(ranked_findings)} finding(s)).\n"
+        "Options: review PRs | inspect report | dismiss"
+    )
+    try:
+        import greenlight as _gl
+        _gl.ping(msg, key="@bughunt", kind="bughunt-summary")
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_nightly_base(base_ref: str) -> str:
+    if not base_ref or base_ref.startswith("-") or ":" in base_ref or ".." in base_ref or any(c.isspace() or ord(c) < 0x20 for c in base_ref):
+        return "HEAD"
+    if not base_ref.startswith("origin/"):
+        return base_ref
+    branch = base_ref.split("/", 1)[1]
+    if not branch or branch.startswith("-"):
+        return "HEAD"
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["git", "-C", str(ROOT), "fetch", "--quiet", "--", "origin", f"refs/heads/{branch}"],
+            capture_output=True, timeout=30,
+        )
+    try:
+        chk = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}"],
+            capture_output=True, timeout=10,
+        )
+        return base_ref if chk.returncode == 0 else "HEAD"
+    except (OSError, subprocess.SubprocessError):
+        return "HEAD"
+
+
 def run_nightly(args) -> int:
-    fixtures = tuple(x.strip() for x in args.fixtures.split(",") if x.strip())
+    raw_fixtures = getattr(args, "fixtures", None)
+    if raw_fixtures is None:
+        fixtures = tuple(fx for fx in DEFAULT_FIXTURES if fx in uitest.FIXTURES)
+    else:
+        fixtures = tuple(x.strip() for x in raw_fixtures.split(",") if x.strip())
     bad_fx = [fx for fx in fixtures if fx not in uitest.FIXTURES]
     if bad_fx:
         print(f"bughunt: unknown fixture(s): {', '.join(bad_fx)} (expected one of {', '.join(uitest.FIXTURES)})", file=sys.stderr)
         return 2
 
-    # Atomic single-instance lock so overlapping schedules never collide
+    # Atomic single-instance lock + shared slot lock so overlapping schedules and tryouts never collide
     home = bughunt_home()
     home.mkdir(parents=True, exist_ok=True)
     lock_file = home / "run.pid"
     if not _acquire_pid_lock(lock_file):
         return 0
 
+    try:
+        with _acquire_slot_lock() as got_slot:
+            if not got_slot:
+                print("bughunt: another heavy job holds the host slot lock; skipping.", file=sys.stderr)
+                return 0
+            return _run_nightly_locked(args, fixtures, home)
+    finally:
+        lock_file.unlink(missing_ok=True)
+
+
+def _finalize_nightly_run(
+    run_dir: Path,
+    run_id: str,
+    home: Path,
+    ranked: list[dict[str, Any]],
+    pr_outcomes: list[dict[str, Any]],
+    metrics: dict[str, Any],
+    commits: list[dict[str, Any]],
+    max_prs: int,
+    track_status: dict[str, dict[str, Any]],
+    commits_inspected: int,
+) -> None:
+    report_path = write_report(
+        run_dir, ranked, pr_outcomes, metrics, commits, max_prs,
+        track_status=track_status, commits_inspected=commits_inspected,
+    )
+    prs_opened = sum(1 for o in pr_outcomes if o["status"] == "opened")
+    eligible = sum(1 for f in ranked if f["auto_pr"])
+    append_perf_history({
+        "ts": int(time.time()), "date": run_id[:10], "findings": len(ranked),
+        "eligible": eligible, "prs_opened": prs_opened, "soak": metrics.get("soak") or {},
+    }, home_dir=home)
+    diag.event("bughunt", status="ok", findings=len(ranked), eligible=eligible, prs_opened=prs_opened)
+    _notify_run_summary(pr_outcomes, track_status, ranked)
+    print(f"bughunt complete: {len(ranked)} unique findings, {prs_opened} Draft PR(s) opened. Report: {report_path}")
+
+
+def _run_phase2_tracks(args: Any, track_status: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Run Track 0b (offline Swift TSan/ASan) and Track A2 (Playwright Chromium vs WebKit differential fuzz)."""
+    hits: list[dict[str, Any]] = []
+    if getattr(args, "skip_sanitizer", False):
+        track_status["sanitizer"] = {"status": "skipped", "detail": "--skip-sanitizer"}
+    else:
+        san_status: dict[str, Any] = {}
+        hits.extend(_run_track_isolated(
+            track_status, "sanitizer", lambda: run_swift_sanitizer(ROOT, status_out=san_status), [],
+        ))
+        if san_status:
+            track_status["sanitizer"] = san_status
+
+    if getattr(args, "skip_diff_fuzz", False):
+        track_status["diff_fuzz"] = {"status": "skipped", "detail": "--skip-diff-fuzz"}
+    else:
+        df_status: dict[str, Any] = {}
+        hits.extend(_run_track_isolated(
+            track_status, "diff_fuzz", lambda: run_diff_fuzz(ROOT, seed=args.seed, status_out=df_status), [],
+        ))
+        if df_status:
+            track_status["diff_fuzz"] = df_status
+    return hits
+
+
+def _run_nightly_locked(args: Any, fixtures: tuple[str, ...], home: Path) -> int:
+    gc_bughunt_artifacts(home)
     run_id = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     run_dir = home / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        # Resolve base ref (refresh origin/main if present, and fast-forward when --pull is enabled)
-        base_ref = args.base
-        if not base_ref or base_ref.startswith("-") or ":" in base_ref or ".." in base_ref or any(c.isspace() or ord(c) < 0x20 for c in base_ref):
-            base_ref = "HEAD"
-        elif base_ref.startswith("origin/"):
-            branch = base_ref.split("/", 1)[1]
-            if not branch or branch.startswith("-"):
-                base_ref = "HEAD"
-            else:
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    subprocess.run(
-                        ["git", "-C", str(ROOT), "fetch", "--quiet", "--", "origin", f"refs/heads/{branch}"],
-                        capture_output=True, timeout=30,
-                    )
-                try:
-                    chk = subprocess.run(
-                        ["git", "-C", str(ROOT), "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}"],
-                        capture_output=True, timeout=10,
-                    )
-                    if chk.returncode != 0:
-                        base_ref = "HEAD"
-                except (OSError, subprocess.SubprocessError):
-                    base_ref = "HEAD"
-        if getattr(args, "pull", False):
-            _pull_repo_if_clean(ROOT, base_ref)
+    base_ref = _resolve_nightly_base(args.base)
+    if getattr(args, "pull", False):
+        _pull_repo_if_clean(ROOT, base_ref)
 
-        commits, recent_files = get_recent_commits(ROOT, since_hours=args.since_hours)
-        history = load_perf_history(home)
-        raw_findings: list[dict] = []
-        metrics: dict = {}
-        track_status: dict[str, dict[str, Any]] = {}
+    commits, recent_files = get_recent_commits(ROOT, since_hours=args.since_hours)
+    history = load_perf_history(home)
+    raw_findings: list[dict] = []
+    metrics: dict = {}
+    track_status: dict[str, dict[str, Any]] = {}
+    disk_ok, free_gb = _check_disk_free_gb(home, min_gb=MIN_DISK_GB)
 
-        with diag.span("bughunt", phase="full"):
-            # Track 0: Baseline gate
-            if args.skip_baseline:
-                track_status["baseline"] = {"status": "skipped", "detail": "--skip-baseline"}
-            else:
-                raw_findings.extend(_run_track_isolated(track_status, "baseline", lambda: run_baseline(ROOT), []))
+    with diag.span("bughunt", phase="full"):
+        if args.skip_baseline:
+            track_status["baseline"] = {"status": "skipped", "detail": "--skip-baseline"}
+        else:
+            raw_findings.extend(_run_track_isolated(track_status, "baseline", lambda: run_baseline(ROOT), []))
 
-            # Track A0: Fast deterministic Python backend parser/state fuzzer
-            raw_findings.extend(_run_track_isolated(track_status, "backend_fuzz", lambda: run_backend_fuzz(args.seed), []))
+        raw_findings.extend(_run_phase2_tracks(args, track_status))
+        raw_findings.extend(_run_track_isolated(track_status, "backend_fuzz", lambda: run_backend_fuzz(args.seed), []))
+        diag_findings, diag_ctx = _run_track_isolated(
+            track_status,
+            "diag",
+            lambda: run_diag_track(since_hours=args.since_hours, diag_host=getattr(args, "diag_host", None)),
+            ([], []),
+        )
+        raw_findings.extend(diag_findings)
 
-            # Track A: Parallel chaos fuzzer + scale perf soak
+        if not disk_ok:
+            track_status["fuzz_soak"] = {"status": "blocked", "detail": f"low disk ({free_gb} GB < {MIN_DISK_GB} GB)"}
+        else:
             fuzz_findings, fuzz_metrics = _run_track_isolated(
                 track_status,
                 "fuzz_soak",
                 lambda: run_fuzz_matrix(
-                    fixtures=fixtures,
-                    seed=args.seed,
-                    steps=args.fuzz_steps,
-                    soak_secs=args.soak_secs,
-                    workers=args.workers,
-                    run_dir=run_dir,
-                    history=history,
+                    fixtures=fixtures, seed=args.seed, steps=args.fuzz_steps,
+                    soak_secs=args.soak_secs, workers=args.workers, run_dir=run_dir, history=history,
                 ),
                 ([], {}),
             )
             raw_findings.extend(fuzz_findings)
             metrics.update(fuzz_metrics)
 
-            # Track B: Diff-aware commit regression LLM explorer
-            commits_inspected = 0
-            if args.skip_llm:
-                track_status["llm_diff"] = {"status": "skipped", "detail": "--skip-llm"}
-            else:
-                llm_status: dict[str, Any] = {}
-                commits_inspected = min(LLM_MAX_COMMITS, len(commits))
-                known_titles = fetch_open_pr_titles(ROOT)
-                llm_hits = _run_track_isolated(
-                    track_status,
-                    "llm_diff",
-                    lambda: run_llm_explorer(ROOT, commits, recent_files, run_dir, status_out=llm_status, known_titles=known_titles),
-                    [],
-                )
-                if llm_status:
-                    track_status["llm_diff"] = llm_status
-                raw_findings.extend(llm_hits)
+        commits_inspected = 0
+        if args.skip_llm:
+            track_status["llm_diff"] = {"status": "skipped", "detail": "--skip-llm"}
+        else:
+            llm_status: dict[str, Any] = {}
+            commits_inspected = min(LLM_MAX_COMMITS, len(commits))
+            known_titles = fetch_open_pr_titles(ROOT)
+            llm_hits = _run_track_isolated(
+                track_status,
+                "llm_diff",
+                lambda: run_llm_explorer(
+                    ROOT, commits, recent_files, run_dir,
+                    status_out=llm_status, known_titles=known_titles, diag_context=diag_ctx,
+                ),
+                [],
+            )
+            if llm_status:
+                track_status["llm_diff"] = llm_status
+            raw_findings.extend(llm_hits)
 
-            # Optional Tier-2 VM HID smoke
-            if args.with_vm:
-                raw_findings.extend(_run_track_isolated(track_status, "vm", lambda: run_vm_hid(ROOT, run_dir), []))
+        if args.with_vm:
+            raw_findings.extend(_run_track_isolated(track_status, "vm", lambda: run_vm_hid(ROOT, run_dir), []))
 
-            # Rank ALL findings across all tracks, then pick strictly top `max_prs` (default 2)
-            ranked = merge_and_rank_findings(raw_findings, recent_files=recent_files)
-            existing_fps = fetch_open_pr_fingerprints(ROOT)
-            known_fps = load_known_fingerprints(home)
+        ranked = merge_and_rank_findings(raw_findings, recent_files=recent_files)
+        existing_fps = fetch_open_pr_fingerprints(ROOT)
+        known_fps = load_known_fingerprints(home) | sync_closed_pr_suppressions(ROOT, home)
+        if not disk_ok and not args.dry_run:
+            track_status["patch"] = {"status": "blocked", "detail": f"low disk ({free_gb} GB < {MIN_DISK_GB} GB)"}
+            pr_outcomes: list[dict[str, Any]] = []
+        else:
             pr_outcomes = open_top_draft_prs(
-                ranked,
-                repo_dir=ROOT,
-                base_ref=base_ref,
-                run_dir=run_dir,
-                max_prs=args.max_prs,
-                dry_run=args.dry_run,
-                existing_fps=existing_fps,
-                known_fps=known_fps,
+                ranked, repo_dir=ROOT, base_ref=base_ref, run_dir=run_dir,
+                max_prs=args.max_prs, dry_run=args.dry_run, existing_fps=existing_fps, known_fps=known_fps,
             )
 
-            report_path = write_report(
-                run_dir,
-                ranked,
-                pr_outcomes,
-                metrics,
-                commits,
-                args.max_prs,
-                track_status=track_status,
-                commits_inspected=commits_inspected,
-            )
-            prs_opened = sum(1 for o in pr_outcomes if o["status"] == "opened")
-            append_perf_history({
-                "ts": int(time.time()),
-                "date": run_id[:10],
-                "findings": len(ranked),
-                "eligible": sum(1 for f in ranked if f["auto_pr"]),
-                "prs_opened": prs_opened,
-                "soak": metrics.get("soak") or {},
-            }, home_dir=home)
-            diag.event(
-                "bughunt",
-                status="ok",
-                findings=len(ranked),
-                eligible=sum(1 for f in ranked if f["auto_pr"]),
-                prs_opened=prs_opened,
-            )
-            print(f"bughunt complete: {len(ranked)} unique findings, {prs_opened} Draft PR(s) opened. Report: {report_path}")
-        return 0
-    finally:
-        lock_file.unlink(missing_ok=True)
+        _finalize_nightly_run(
+            run_dir, run_id, home, ranked, pr_outcomes, metrics, commits, args.max_prs, track_status, commits_inspected,
+        )
+    return 0
 
 
 def main():
@@ -2461,14 +4121,17 @@ def main():
     rn.add_argument("--max-prs", type=int, default=2, help="Max Draft PRs to open per run (default: 2)")
     rn.add_argument("--dry-run", action="store_true", help="Hunt & rank without opening PRs")
     rn.add_argument("--since-hours", type=int, default=72, help="Commit lookback window for regression hunting")
-    rn.add_argument("--fixtures", default=",".join(DEFAULT_FIXTURES), help="Comma-separated fixture list")
+    rn.add_argument("--fixtures", default=None, help="Comma-separated fixture list (default: all available DEFAULT_FIXTURES)")
     rn.add_argument("--seed", type=int, default=int(dt.date.today().strftime("%Y%m%d")), help="Base RNG seed")
     rn.add_argument("--fuzz-steps", type=int, default=60, help="Monkey steps per fixture")
     rn.add_argument("--soak-secs", type=int, default=90, help="Scale soak duration in seconds (0 to skip)")
-    rn.add_argument("--workers", type=int, default=2, help="Parallel --uitest fixture workers")
+    rn.add_argument("--workers", type=int, default=_default_workers(), help="Parallel --uitest fixture workers")
     rn.add_argument("--skip-baseline", action="store_true", help="Skip Track 0 baseline suite")
+    rn.add_argument("--skip-sanitizer", action="store_true", help="Skip Track 0b offline Swift TSan/ASan suite")
+    rn.add_argument("--skip-diff-fuzz", action="store_true", help="Skip Track A2 Playwright Chromium vs WebKit diff fuzzer")
     rn.add_argument("--skip-llm", action="store_true", help="Skip Track B diff-aware LLM explorer")
     rn.add_argument("--with-vm", action="store_true", help="Also run optional Tier-2 VM HID smoke")
+    rn.add_argument("--diag-host", default=None, help="Optional remote SSH host for Track D diag ingestion")
     rn.add_argument("--pull", action="store_true", help="Fast-forward repo to origin/<base> when clean before running")
     rn.add_argument("--base", default="origin/main", help="Base git ref for fix worktrees")
 
@@ -2503,6 +4166,11 @@ def main():
     st.add_argument("--host", default=None, help="Optional SSH host (e.g. Mac mini)")
     st.add_argument("--repo", default=None, help="Repo path on remote host")
 
+    doc = sub.add_parser("doctor", help="Check macOS WindowServer, disk, Python, gh auth, Playwright, and agent CLIs")
+    doc.add_argument("--host", default=None, help="Optional SSH host (e.g. Mac mini)")
+    doc.add_argument("--repo", default=None, help="Repo path on remote host")
+    doc.add_argument("--json", action="store_true", help="Output structured JSON")
+
     args = p.parse_args()
     if args.cmd == "run":
         return run_nightly(args)
@@ -2536,6 +4204,8 @@ def main():
         return run_remote(host=args.host, repo=args.repo, extra_args=extra)
     if args.cmd == "status":
         return show_status(host=args.host, repo=args.repo)
+    if args.cmd == "doctor":
+        return run_doctor(host=args.host, repo=args.repo, as_json=args.json)
     return 2
 
 

@@ -398,3 +398,308 @@ def test_native_worktrees_hardening_and_corrupt_rtl_name(tmp_path):
     c_home, _, _ = uitest._make_fixture(corrupt_root, "corrupt")
     rows = json.loads((c_home / "last.json").read_text())["rows"]
     assert Path(rows[0]["path"]).name == rows[0]["name"] and "\u202e" in rows[0]["name"]
+
+
+def test_fixtures_registry_backward_compatible():
+    """All legacy fixtures remain registered alongside the new `dual-host` and `rich-forge` fixtures."""
+    for fx in ("default", "empty", "adversarial", "scale", "chaos", "corrupt", "projects", "dual-host", "rich-forge"):
+        assert fx in uitest.FIXTURES
+
+
+def test_dual_host_fixture_structure_isolation_and_scans(tmp_path):
+    """`dual-host` seeds divergent local vs remote dirs, overlapping !42, grouped `@` question, and offline scans."""
+    home, bindir, _ = uitest._make_fixture(tmp_path, "dual-host")
+    meta = json.loads((tmp_path / "dual-host.json").read_text())
+    remote_home = Path(meta["remote_home"])
+    ssh_bin = Path(meta["ssh_bin"])
+    assert remote_home == tmp_path.resolve() / "home-remote"
+    assert remote_home.is_dir() and ssh_bin.is_file() and os.access(ssh_bin, os.X_OK)
+    assert meta["local_prefix"] == "@local" and meta["remote_prefix"] == f"@{uitest.DUAL_HOST_REMOTE}"
+    assert meta["overlapping_mr_ref"] == "!42"
+
+    # Grouped `@` question seeded in both isolated homes
+    for h in (home, remote_home):
+        outbox = [json.loads(ln) for ln in (h / "outbox.jsonl").read_text().splitlines() if ln.strip()]
+        assert any(e.get("key") == "@dual-host-sync" and "local-auth" in (e.get("ws") or []) for e in outbox), outbox
+        assert "@dual-host-sync" in json.loads((h / "pinged.json").read_text())
+        decs = [json.loads(ln) for ln in (h / "decisions.jsonl").read_text().splitlines() if ln.strip()]
+        assert any(d.get("key") == "@dual-host-sync" for d in decs)
+
+    base_env = {
+        "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+        "GREENLIGHT_HOST": "local",
+        "GREENLIGHT_HOME": str(home),
+        "GREENLIGHT_CODE": str(ROOT),
+        "GREENLIGHT_TMUX_SOCKET": f"gl-unit-dual-{tmp_path.name}",
+        "GREENLIGHT_ADE": "native",
+        "GREENLIGHT_USAGE": "off",
+    }
+    # Local scan + snapshot
+    l_scan = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), "scan"],
+                            env=base_env, capture_output=True, text=True)
+    assert l_scan.returncode == 0, (l_scan.stdout, l_scan.stderr)
+    l_snap = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts" / "dash.py"), "snapshot"],
+                                       env=base_env, capture_output=True, text=True, check=True).stdout)
+    l_by = {p["name"]: p for p in l_snap["pucks"]}
+    assert set(l_by) == {"local-auth", "local-mac-ui"}, l_by
+    assert l_by["local-auth"]["mr"]["ref"] == "!42" and l_by["local-auth"]["project"] == "acme/widgets"
+    assert l_by["local-mac-ui"]["mr"]["ref"] == "!88" and l_by["local-mac-ui"]["mr"]["pipeline"] == "running"
+
+    # Remote scan + snapshot routed strictly through the offline `ssh` shim (even with local GREENLIGHT_HOME prefix)
+    remote_cmd = (
+        f"GREENLIGHT_HOME={uitest.shlex.quote(str(home))} "
+        f"GREENLIGHT_TMUX_SOCKET={uitest.shlex.quote(base_env['GREENLIGHT_TMUX_SOCKET'])} "
+        f"{uitest.shlex.quote(sys.executable)} {uitest.shlex.quote(str(ROOT / 'scripts' / 'greenlight.py'))} scan >/dev/null && "
+        f"{uitest.shlex.quote(sys.executable)} {uitest.shlex.quote(str(ROOT / 'scripts' / 'dash.py'))} snapshot"
+    )
+    r_proc = subprocess.run(
+        [str(ssh_bin), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", uitest.DUAL_HOST_REMOTE, remote_cmd],
+        env=base_env, capture_output=True, text=True,
+    )
+    assert r_proc.returncode == 0, (r_proc.stdout, r_proc.stderr)
+    r_snap = json.loads(r_proc.stdout)
+    r_by = {p["name"]: p for p in r_snap["pucks"]}
+    assert set(r_by) == {"remote-payments", "remote-sync-worker", "remote-grouped-check"}, r_by
+    # Overlapping MR !42 on a different repo + pipeline state than local !42
+    assert r_by["remote-payments"]["mr"]["ref"] == "!42"
+    assert r_by["remote-payments"]["project"] == "acme/payments"
+    assert r_by["remote-payments"]["mr"]["pipeline"] == "failed"
+    assert r_by["remote-sync-worker"]["mr"]["ref"] == "!91"
+    assert r_by["remote-grouped-check"]["mr"]["ref"] == "!92"
+
+
+def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
+    """Offline `ssh` shim supports normal routing, exit-255, flaky, hang+SIGTERM, drop_after_first, and refuses external hosts."""
+    home, bindir, _ = uitest._make_fixture(tmp_path, "dual-host")
+    ssh_bin = str(bindir / "ssh")
+    toggle = tmp_path / uitest.SSH_TOGGLE_NAME
+    remote_home = str((tmp_path / "home-remote").resolve())
+
+    # Normal routing to remote vs @local
+    ok_r = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "printf '%s' \"$GREENLIGHT_HOME\""], capture_output=True, text=True)
+    assert ok_r.returncode == 0 and ok_r.stdout == remote_home
+    ok_l = subprocess.run([ssh_bin, "@local", "printf '%s' \"$GREENLIGHT_HOME\""], capture_output=True, text=True)
+    assert ok_l.returncode == 0 and ok_l.stdout == str(home)
+
+    # Non-fixture host is refused offline (never touches real SSH or network)
+    denied = subprocess.run([ssh_bin, "prod.example.invalid", "echo hi"], capture_output=True, text=True)
+    assert denied.returncode == 255 and "refuses non-fixture host" in denied.stderr
+
+    # Inject simulated SSH exit-255 error on demand, then recover
+    toggle.write_text("exit255\n")
+    err = subprocess.run([ssh_bin, "-o", "BatchMode=yes", "--", uitest.DUAL_HOST_REMOTE, "echo hi"], capture_output=True, text=True)
+    assert err.returncode == 255 and "simulated 255" in err.stderr
+    toggle.write_text("ok\n")
+    rec = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "echo recovered"], capture_output=True, text=True)
+    assert rec.returncode == 0 and rec.stdout.strip() == "recovered"
+
+    # Flaky toggle: every 2nd call exits 255
+    toggle.write_text("flaky:2\n")
+    f1 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "echo one"], capture_output=True, text=True)
+    f2 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "echo two"], capture_output=True, text=True)
+    f3 = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "echo three"], capture_output=True, text=True)
+    assert f1.returncode == 0 and f2.returncode == 255 and f3.returncode == 0
+
+    # Hung stream toggle terminates cleanly on SIGTERM
+    toggle.write_text("hang:10\n")
+    hung = subprocess.Popen([ssh_bin, uitest.DUAL_HOST_REMOTE, "echo never"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    hung.terminate()
+    out, _ = hung.communicate(timeout=5)
+    assert hung.returncode != 0 and out == ""
+
+    # drop_after_first emits first line then simulates SSH disconnect (255)
+    toggle.write_text("drop_after_first\n")
+    drop = subprocess.run([ssh_bin, uitest.DUAL_HOST_REMOTE, "printf 'line1\\nline2\\n'"], capture_output=True, text=True)
+    assert drop.returncode == 255 and drop.stdout == "line1\n" and "simulated drop" in drop.stderr
+
+
+def test_dual_host_session_env_toggles_and_cleanup(tmp_path, monkeypatch):
+    """UITestSession exposes dual-host env vars, set_ssh_mode(), and tears down both local and remote tmux sockets."""
+    fake_bin = tmp_path / "Greenlight-fake"
+    fake_bin.write_text("#!/bin/sh\nsleep 1\n")
+    fake_bin.chmod(0o755)
+    sess = uitest.UITestSession(fixture="dual-host", binary=fake_bin)
+    captured_env: list[dict[str, str]] = []
+    runs: list[list[str]] = []
+
+    def fake_popen(*_a, **kw):
+        captured_env.append(dict(kw["env"]))
+        sess.socket_path.write_text("")
+        p = mock.MagicMock(pid=99999)
+        p.poll.return_value = None
+        return p
+
+    def no_group(_pgid, sig):
+        if sig == 0:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(uitest.os, "killpg", no_group)
+    with (
+        mock.patch.object(uitest.subprocess, "Popen", side_effect=fake_popen),
+        mock.patch.object(uitest, "rpc", return_value={"ok": True}),
+        mock.patch.object(uitest.shutil, "which", return_value=None),
+        mock.patch.object(uitest.subprocess, "run", side_effect=lambda a, **_k: runs.append(list(a)) or subprocess.CompletedProcess(a, 0, "", "")),
+    ):
+        sess.start()
+        assert sess.remote_home == sess.root / "home-remote"
+        assert sess.remote_tmux_socket == f"{sess.tmux_socket}-remote"
+        assert captured_env[0]["GREENLIGHT_HOME_REMOTE"] == str(sess.remote_home)
+        assert captured_env[0]["GREENLIGHT_REMOTE_HOST"] == uitest.DUAL_HOST_REMOTE
+        assert captured_env[0]["GREENLIGHT_SSH_BIN"] == str(sess.root / "bin" / "ssh")
+        sess.set_ssh_mode("exit255")
+        assert (sess.root / uitest.SSH_TOGGLE_NAME).read_text().strip() == "exit255"
+        meta = json.loads((sess.root / "meta.json").read_text())
+        assert meta["remote_tmux_socket"] == sess.remote_tmux_socket
+        sess.stop()
+    assert ["tmux", "-L", sess.tmux_socket, "kill-server"] in runs
+    assert ["tmux", "-L", sess.remote_tmux_socket, "kill-server"] in runs
+    assert not sess.root.exists()
+
+
+def test_rich_forge_fixture_scan_covers_all_mr_states_and_lifestages(tmp_path):
+    """`rich-forge` offline glab/gh stubs survive full greenlight.py scan + dash.py snapshot covering all lifestages."""
+    home, bindir, _ = uitest._make_fixture(tmp_path, "rich-forge")
+    meta = json.loads((tmp_path / "rich-forge.json").read_text())
+    assert set(meta["lifestages"]) == {"needs_you", "waiting", "working", "ready", "merged", "parked", "held"}
+
+    env = {
+        "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+        "GREENLIGHT_HOST": "local",
+        "GREENLIGHT_HOME": str(home),
+        "GREENLIGHT_CODE": str(ROOT),
+        "GREENLIGHT_TMUX_SOCKET": f"gl-unit-rf-{tmp_path.name}",
+        "GREENLIGHT_ADE": "native",
+        "GREENLIGHT_USAGE": "off",
+    }
+    scan = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), "scan"],
+                          env=env, capture_output=True, text=True)
+    assert scan.returncode == 0, (scan.stdout, scan.stderr)
+    snap = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts" / "dash.py"), "snapshot"],
+                                     env=env, capture_output=True, text=True, check=True).stdout)
+    by = {p["name"]: p for p in snap["pucks"]}
+    assert len(by) == 8, sorted(by)
+
+    # Draft + pipeline running (waiting)
+    assert by["rf-draft-ci"]["mr"]["draft"] is True and by["rf-draft-ci"]["mr"]["pipeline"] == "running"
+    assert by["rf-draft-ci"]["life"]["pile"] == "waiting"
+    # Pipeline failed + failed jobs
+    assert by["rf-ci-failed"]["mr"]["pipeline"] == "failed" and by["rf-ci-failed"]["step"] == "ci_green"
+    # Unresolved review threads (2)
+    assert by["rf-threads-needs"]["mr"]["threads"] == 2 and by["rf-threads-needs"]["step"] == "threads"
+    # Approved + ready-to-merge
+    assert by["rf-ready-approved"]["mr"]["approvals"] == 1 and by["rf-ready-approved"]["mr"]["mergeable"] is True
+    assert by["rf-ready-approved"]["step"] == "merge"
+    # Held + approved (GitHub PR)
+    assert by["rf-held-approved"]["mr"]["forge"] == "github" and by["rf-held-approved"]["mr"]["approvals"] == 1
+    assert by["rf-held-approved"]["step"] == "merge" and "hold" in by["rf-held-approved"]["action"].lower()
+    # Conflicts (GitHub PR)
+    assert by["rf-conflicts"]["mr"]["conflicts"] is True and by["rf-conflicts"]["step"] == "no_conflicts"
+    # Merged with stale local worktree
+    assert by["rf-merged-stale"]["mr"]["state"] == "merged" and by["rf-merged-stale"]["life"]["pile"] == "done"
+    assert Path(by["rf-merged-stale"]["path"]).is_dir()
+    # Parked draft
+    assert by["rf-parked-draft"]["hidden"] is True and by["rf-parked-draft"]["life"]["pile"] == "parked"
+
+
+def test_rich_forge_harness_stubs_approvals_quota_and_insights(tmp_path):
+    """`rich-forge` claude/codex stubs support approval prompts + retry, quota fallback, and Insights/suggestion JSON."""
+    _, bindir, _ = uitest._make_fixture(tmp_path, "rich-forge")
+    claude, codex = str(bindir / "claude"), str(bindir / "codex")
+    toggle = tmp_path / uitest.HARNESS_TOGGLE_NAME
+
+    # 1. Approval prompt -> permission_denials, then approved retry clears denials
+    ap_run = subprocess.run([claude, "--output-format", "stream-json"], input="uitest-approval check", capture_output=True, text=True)
+    assert ap_run.returncode == 0, ap_run.stderr
+    ap_evs = [json.loads(ln) for ln in ap_run.stdout.splitlines() if ln.strip()]
+    res_ev = next(e for e in ap_evs if e["type"] == "result")
+    assert len(res_ev["permission_denials"]) == 2
+    assert res_ev["permission_denials"][0]["tool_name"] == "Bash"
+
+    retry = subprocess.run(
+        [claude, "--output-format", "stream-json", "--allowedTools", "Bash(git status --short)"],
+        input="uitest-approval check", capture_output=True, text=True,
+    )
+    assert retry.returncode == 0
+    retry_res = next(json.loads(ln) for ln in retry.stdout.splitlines() if json.loads(ln)["type"] == "result")
+    assert retry_res["permission_denials"] == [] and "Approved command ran cleanly" in retry_res["result"]
+
+    # 2. Quota / rate-limit fallback (claude fails with 429 limit; codex answers fallback; codex_quota fails codex)
+    import harness  # noqa: E402
+    toggle.write_text("quota\n")
+    q_run = subprocess.run([claude, "--output-format", "stream-json"], input="hello", capture_output=True, text=True)
+    assert q_run.returncode == 1
+    assert harness.fallback_reason(q_run.stdout + "\n" + q_run.stderr) == "rate_limit"
+
+    fb_run = subprocess.run(
+        [codex, "exec"], input="(Primary provider reached its usage cap; you are answering as the configured fallback.)",
+        capture_output=True, text=True,
+    )
+    assert fb_run.returncode == 0
+    fb_evs = [json.loads(ln) for ln in fb_run.stdout.splitlines() if ln.strip()]
+    assert any("fallback reply" in (e.get("item") or {}).get("text", "") for e in fb_evs)
+
+    toggle.write_text("codex_quota\n")
+    cq_run = subprocess.run([codex, "exec"], input="hello", capture_output=True, text=True)
+    assert cq_run.returncode == 1 and harness.fallback_reason(cq_run.stderr) == "rate_limit"
+
+    # 3. Insights layout JSON, ask_user JSON array, and 2-line suggestion
+    toggle.write_text("ok\n")
+    ins = subprocess.run([claude], input="Return ONLY JSON for workspace", capture_output=True, text=True)
+    assert ins.returncode == 0
+    layout = json.loads(ins.stdout)
+    assert layout["puck"]["widget"] == "bar" and len(layout["tiles"]) == 3 and layout["wide"]["widget"] == "list"
+
+    ask = subprocess.run([claude], input="Return a JSON array of strings", capture_output=True, text=True)
+    assert ask.returncode == 0 and isinstance(json.loads(ask.stdout), list) and len(json.loads(ask.stdout)) == 3
+
+    sug = subprocess.run([claude], input="Suggest next step", capture_output=True, text=True)
+    assert sug.returncode == 0 and len(sug.stdout.strip().splitlines()) == 2
+
+
+def test_rich_forge_session_toggle_and_agent_seeding(tmp_path, monkeypatch):
+    """UITestSession seeds waiting/working panes on `rf-threads-needs`/`rf-ci-failed` and exposes `set_harness_mode()`."""
+    fake_bin = tmp_path / "Greenlight-fake"
+    fake_bin.write_text("#!/bin/sh\nsleep 1\n")
+    fake_bin.chmod(0o755)
+    sess = uitest.UITestSession(fixture="rich-forge", binary=fake_bin)
+    captured_env: list[dict[str, str]] = []
+    tmux_calls: list[list[str]] = []
+
+    def fake_popen(*_a, **kw):
+        captured_env.append(dict(kw["env"]))
+        sess.socket_path.write_text("")
+        p = mock.MagicMock(pid=99999)
+        p.poll.return_value = None
+        return p
+
+    def no_group(_pgid, sig):
+        if sig == 0:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(uitest.os, "killpg", no_group)
+
+    def dispatch_run(cmd, **_kw):
+        if cmd and cmd[0] == "tmux":
+            tmux_calls.append(list(cmd))
+            out = "  ❯ 1. Proceed\n" if "capture-pane" in cmd else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with (
+        mock.patch.object(uitest.subprocess, "Popen", side_effect=fake_popen),
+        mock.patch.object(uitest, "rpc", return_value={"ok": True}),
+        mock.patch.object(uitest.shutil, "which", return_value="/usr/bin/tmux"),
+        mock.patch.object(uitest.subprocess, "run", side_effect=dispatch_run),
+    ):
+        sess.start()
+        assert captured_env[0]["GREENLIGHT_UITEST_HARNESS_TOGGLE"] == str(sess.root / uitest.HARNESS_TOGGLE_NAME)
+        sess.set_harness_mode("approval")
+        assert (sess.root / uitest.HARNESS_TOGGLE_NAME).read_text().strip() == "approval"
+        new_sess = [c for c in tmux_calls if "new-session" in c]
+        assert len(new_sess) == 2
+        assert any("rf-threads-needs" in c[c.index("-c") + 1] for c in new_sess)
+        assert any("rf-ci-failed" in c[c.index("-c") + 1] for c in new_sess)
+        sess.stop()
+    assert not sess.root.exists()
