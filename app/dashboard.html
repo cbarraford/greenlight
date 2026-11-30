@@ -63,7 +63,7 @@
   --ring:var(--ds-ring);
 }
 /* on a raised surface (cards over the page, sheets, popovers) element fills sit one step up, or they vanish into it */
-#hcard,.sheet,.stagepop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
+#hcard,.sheet,.dqp,.stagepop,#pp form,.toast{--fill:var(--ds-element-hover);--fill-hover:var(--ds-element-active);--fill-active:var(--ds-border-subtle)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--text);font:var(--fs-3)/var(--lh-2) var(--font);letter-spacing:var(--ds-type-body-track);font-variant-numeric:tabular-nums;
@@ -815,6 +815,45 @@ svg[data-icon="working"]{animation:spin .9s linear infinite}
 .achat{display:flex;align-items:center;gap:var(--sp-3)} .achat .ahint{flex-grow:1;margin:0} .achat .afull{flex-shrink:0}
 
 /* sheets (DESIGN.md §10.15) */
+/* the Decision Queue (⌘⇧U): the palette recipe (§10.15), rows (§10.8), only the selected one open; colour only on what needs you */
+.dqbg{position:fixed;inset:0;z-index:60;display:flex;align-items:flex-start;justify-content:center;padding:12vh var(--sp-4) var(--sp-4)}
+.dqp{width:min(640px,100%);max-height:76vh;display:flex;flex-direction:column;border-radius:var(--r-3);background:var(--sheet);box-shadow:var(--elev-3);outline:0;overflow:hidden}
+#dq.dqp:focus,#dq.dqp:focus-visible{outline:0;box-shadow:var(--elev-3)}  /* the dialog holds focus only when it's empty: the ring belongs to a row */
+.dqhd{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-3) var(--sp-2) var(--sp-4)}
+.dqhd h2{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--text)} .dqhd .dqm{flex-grow:1}
+.dqm{font:var(--ds-type-label);color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.dqlist{overflow:auto;padding:0 var(--sp-1) var(--sp-2)}
+.dqgrp h3{display:flex;align-items:center;gap:var(--sp-2);margin:var(--sp-3) 0 var(--sp-1);padding:0 var(--sp-3);font:var(--ds-type-label);color:var(--text3)}
+.dqgrp:first-child h3{margin-top:var(--sp-1)} .dqc{font-variant-numeric:tabular-nums}
+.dqrow{border-radius:var(--r-1);padding:0 var(--sp-2);outline:0}
+.dqrow:not(.dqsel):hover{background:var(--fill)}
+.dqrow.dqsel{background:var(--fill);padding-bottom:var(--sp-2)}
+.dqrow:focus-visible{box-shadow:inset 0 0 0 2px var(--accent)}
+.dqh{display:flex;align-items:center;gap:var(--sp-2);height:32px;min-width:0}
+.dqg{display:flex;flex-shrink:0;color:var(--text3)} .dqrow.quiet .dqt{color:var(--text2)}
+.dqt{flex-grow:1;min-width:0;font:var(--ds-type-body);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dqh .dqm{flex-shrink:0;max-width:40%}
+.dqb{display:flex;flex-direction:column;gap:var(--sp-2);padding-left:calc(12px + var(--sp-2))}
+.dqx{margin:0;max-height:10lh;overflow:auto;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
+.dqn{margin:0;font:var(--ds-type-caption);color:var(--text3)}
+.dqa{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.dqa .btn{background:var(--fill-hover)} .dqa .btn:hover:not(:disabled){background:var(--fill-active)}
+.dqa .btn.sug{font-weight:600}
+.dqa .btn.danger{background:var(--red);color:var(--on-red)} .dqa .btn.danger:hover:not(:disabled){background:var(--red)}
+.dqk{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 var(--sp-1);border:1px solid var(--line);border-radius:var(--r-0);font:var(--ds-type-caption);color:var(--text3)}
+.dqa .btn.danger .dqk{border-color:currentColor;color:inherit}
+.dqarm{position:relative;display:flex;align-items:center;gap:var(--sp-1);padding-bottom:var(--sp-1);font:var(--ds-type-label);color:var(--red-ink);overflow:hidden}
+.dqarm i{position:absolute;left:0;bottom:0;height:2px;width:100%;background:var(--red);transform-origin:left;animation:dqdrain 5s linear both}
+@keyframes dqdrain{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+@media (prefers-reduced-motion: reduce){.dqarm i{animation:none}}
+.dqr input{width:100%;height:28px;padding:0 var(--sp-2);border-radius:var(--r-1);border:1px solid var(--line);background:var(--card);color:var(--text);font:var(--ds-type-body)}
+.dqr input:hover{border-color:var(--line-hover)} .dqr input:focus-visible{outline:0;border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-subtle)}
+.dqzero{display:flex;flex-direction:column;align-items:center;gap:var(--sp-2);padding:var(--sp-6) var(--sp-4) var(--sp-6);text-align:center}
+.dqzero b{font:var(--ds-type-title-sm);color:var(--text)} .dqzero p{margin:0;max-width:44ch;font:var(--ds-type-body);color:var(--text3)}
+.dqft{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--hair);font:var(--ds-type-caption);color:var(--text3)}
+.dqft span{display:inline-flex;align-items:center;gap:2px} .dqft .dqfl{margin-left:auto;display:inline-flex;align-items:center;gap:var(--sp-3)}
+.dqft .lnk{border:0;padding:0;background:none;color:var(--text2);font:inherit;text-decoration:underline;text-underline-offset:2px}
 .sheetbg{position:fixed;inset:0;z-index:50;background:var(--scrim);display:flex;align-items:flex-start;justify-content:center;padding:60px var(--sp-4) var(--sp-4)}
 .sheet{width:min(640px,100%);max-height:calc(100vh - 80px);overflow:auto;border-radius:var(--r-3);background:var(--sheet);box-shadow:var(--elev-3);padding:var(--sp-4);display:flex;flex-direction:column;gap:var(--sp-3);animation:hcin var(--t-slow) var(--ease)}
 .sheet h2{margin:0;font-size:var(--fs-5);line-height:var(--lh-5);font-weight:600;letter-spacing:var(--ds-type-title-track)}
@@ -1764,10 +1803,10 @@ function palButton(){
 function barTail(){  // palette trigger, bell and chat toggle; Settings is ⌘, and the app menu
   return [
     palButton(),
-    h("button", {class:"btn ico" + (ui.bell.open ? " on" : ""), "aria-pressed": String(ui.bell.open), onclick: () => post({cmd:"inbox"}),
-        title: ui.bell.n ? `${ui.bell.n} question${ui.bell.n > 1 ? "s" : ""} waiting for you` : "No questions waiting for you", "aria-label": ui.bell.n ? `Questions waiting: ${ui.bell.n}` : "Questions waiting: none"},
-      bellSvg(16, !!ui.bell.n),
-      ui.bell.n ? h("i", {class:"badge needs"}, String(ui.bell.n)) : null),
+    (n => h("button", {class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
+        title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
+      bellSvg(16, !!n),
+      n ? h("i", {class:"badge needs"}, String(n)) : null))(dqCount()),
     ui.only ? null : h("button", {class:"btn ico" + (ui.chat.open ? " on" : ""), "aria-pressed": String(ui.chat.open), onclick: () => post({cmd:"toggleChat"}),
         title: (ui.chat.open ? "Hide" : "Show") + " the chat  ⌘⇧C",
         "aria-label": ui.chat.open ? "Hide the chat" : `Show the chat${ui.chat.n ? `, ${ui.chat.n} new` : ""}`},
@@ -3674,6 +3713,7 @@ function render(){
   topBar(); renderDock(true); renderPark(true); renderMain(); footer();  // the dock first: it sets the gutter the field is laid out in
   syncToast();
   syncSheet();
+  syncQueue();
   if (ui.task.fresh) hl(ui.task.fresh, true);  // the task just started: ring its card and hex until the toast goes
   if (q) { const i = document.getElementById(q); if (i && document.activeElement !== i) {
     if (i.tagName === "TEXTAREA") grow(i);
@@ -4210,7 +4250,7 @@ function act(p, fail, msg){
 }
 function acted(name, error, ok, quiet){  // ok: [title, detail] for the toast; quiet: the error already shows where they are
   const a = ui.acting[name]; if (!a) return;
-  if (error) { delete ui.acting[name]; if (!quiet) note(a.fail, String(error), true) }
+  if (error) { delete ui.acting[name]; delete ui.dq.done["m:" + name]; delete ui.dq.done["w:" + name]; if (!quiet) note(a.fail, String(error), true) }
   else { a.done = hostNow(); a.sig = puckOf(name, true)?.sig ?? a.sig; if (ok) note(ok[0], ok[1] || ""); rescanFor() }  // a move while it ran isn't its result
   render();
 }
@@ -4397,6 +4437,226 @@ document.addEventListener("paste", e => {  // a pasted screenshot goes into an o
   if (fs.length) { e.preventDefault(); attach(fs) }
 });
 
+/* ---------- Decision Queue (⌘⇧U): every gate waiting on you, in one keyboard list ----------
+   Five sources, grouped by urgency: Chief's denied calls and greenlight's questions (mc.decisions: the app's pings and approvals),
+   agents waiting at a prompt, Steward paused on drift, your-move MRs (merge, mark ready, sign off), then pings that only inform.
+   Only the selected item opens; the rest stay one line. j/k or ↑/↓ step, 1–9 pick, R replies, Enter sends or confirms, S skips
+   (to the end, this session), Z snoozes (an hour, kept in localStorage), B goes down to the workspace's Basement, Esc closes.
+   Irreversible picks (Merge, a Bash or destructive Chief call) arm first: a second press within 5s runs them. */
+const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"], ["drift", "Steward paused"], ["land", "Ready to merge or sign off"], ["info", "For your information"]];
+const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
+const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
+ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, t: 0};
+ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what}]}], busy}; null: an older app (the bell's asked only)
+function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
+function dqSnoozeSigs(){ let m; try { m = JSON.parse(localGet("dqSnoozeSig") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
+function dqSnooze(key, sig){
+  const m = dqSnoozed(), s = dqSnoozeSigs(), now = Date.now();
+  for (const k of Object.keys(m)) if (!(m[k] > now)) { delete m[k]; delete s[k] }
+  m[key] = now + DQ_SNOOZE; if (sig != null) s[key] = sig;
+  localSet("dqSnooze", JSON.stringify(m)); localSet("dqSnoozeSig", JSON.stringify(s));
+}
+function dqIsSnoozed(it, snz, sigs, now){
+  return snz[it.key] > now && (!sigs[it.key] || sigs[it.key] === it.sig);
+}
+function dqUnsnooze(){
+  localSet("dqSnooze", "{}"); localSet("dqSnoozeSig", "{}");
+  ui.dq.sel = null; ui.dq.idx = 0; render(); if (ui.dq.open) dqFocus();
+}
+const dqRisky = c => /^bash$/i.test(String(c.tool || "")) || DQ_DESTRUCTIVE.test(String(c.what || ""));
+const dqLine = t => String(t || "").split("\n").map(l => l.trim()).find(Boolean) || "";
+function dqWs(name){ const p = name && puckOf(name); return p ? {ws: p.name, path: p.path} : {} }
+function dqPings(){
+  const d = ui.decisions;
+  return d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
+}
+function dqPingItem(q){
+  const opts = arr(q.options).map(String), info = q.ping !== false && !opts.length, ws = arr(q.ws), send = t => post({cmd: "answerPing", id: q.id, text: t});
+  const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
+  const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
+  return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
+    title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0]),
+    note: noteText,
+    actions: [...opts.map(o => ({label: o, suggested: !!(sug && sug.choice === o), run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
+    reply: send};
+}
+function dqApprovalItem(a){
+  const calls = arr(a.calls), risky = calls.some(dqRisky), busy = !!(ui.decisions && ui.decisions.busy), noClaude = !!(ui.decisions && ui.decisions.claude === false);
+  const what = calls.map(c => `${c.tool}: ${c.what}`).join("\n");
+  return {key: "a:" + a.id, sig: a.id, tier: "ask", glyph: "needs-fill", tone: "--orange", title: `Chief asks to run ${short(calls.map(c => c.what || c.tool).join(", "), 120)}`,
+    text: what, code: true, meta: "Chief", ts: num(a.ts),
+    note: busy ? "Chief is busy: this unlocks when its turn ends" : noClaude ? "Switch Chief back to Claude to approve & run" : null,
+    actions: [{label: "Approve & run", danger: risky, disabled: busy || noClaude, run: () => post({cmd: "approve", id: a.id})},
+      {label: "Deny", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
+}
+function dqAgentItem(p){
+  const a = p.agent, st = ui.dq.open && dqSel() === "w:" + p.name ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";
+  return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
+    text: String(rs.question || a.last || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
+    loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label)})),
+    reply: t => sendAnswer(p.name, t)};
+}
+function dqDriftItem(p){
+  const d = p.steward_drift, what = d.kind === "target_changed" ? `Target changed to ${d.target || "?"}` : `Head changed to ${String(d.sha || "").slice(0, 8)}`;
+  return {key: "d:" + p.name, sig: [d.kind, d.sha, d.target].join("|"), tier: "drift", glyph: "alert", tone: "--orange", title: mrTitle(p),
+    text: `${what}. Steward paused until you confirm it should keep watching this MR to merge.`, meta: `Steward paused · ${p.name}`, ts: num(d.ts), ws: p.name, path: p.path,
+    actions: [{label: "Confirm and keep watching", run: () => post({cmd: "steward", op: "confirm", name: p.name})},
+      {label: "Stop watching", run: () => post({cmd: "steward", op: "off", name: p.name})}]};
+}
+function dqLandItem(p){
+  const mv = arr(p.moves), ref = p.mr && p.mr.iid ? mrRef(p.mr) : p.name, acts = [];
+  for (const y of mv) {
+    if (y.kind === "merge") acts.push({label: `Merge ${ref}`, danger: true, detail: `${y.how || "merge"} into ${y.target || "its target"}`, run: () => act(p, `Didn't merge ${ref}`, {cmd: "merge", path: p.path})});
+    else if (y.kind === "ready") acts.push({label: `Mark ${ref} ready`, run: () => act(p, `Didn't mark ${ref} ready`, {cmd: "undraft", path: p.path})});
+    else if (y.kind === "signoff") acts.push({label: y.run ? `${stepTitle(y.step || "step")} ${ref}` : `Sign off ${String(y.step || "step").replace(/_/g, " ")}`, run: () => act(p, `${stepTitle(y.step || "step")} didn't finish`, {cmd: "signoff", path: p.path})});
+  }
+  acts.push({label: "Open workspace", keep: true, run: () => { dqClose(); openPage(p.name) }});
+  return {key: "m:" + p.name, sig: p.sig, tier: "land", glyph: "your-move", tone: "--yellow", title: mrTitle(p), text: p.why || p.action || sayOf(p) || "",
+    meta: [p.mr && p.mr.iid ? ref : null, p.name].filter(Boolean).join(" · "), ts: num(p.mr && p.mr.updated_ts), ws: p.name, path: p.path, actions: acts};
+}
+function dqAll(){  // every item, in queue order, before skips and snoozes
+  const out = [...dqPings().map(dqPingItem), ...(ui.decisions ? arr(ui.decisions.approvals) : []).map(dqApprovalItem)];
+  for (const p of ui.snap ? ui.snap.pucks : []) {
+    if (isParked(p) || ui.acting[p.name]) continue;  // one in flight left with its click, as its hex did
+    if (p.agent && p.agent.state === "waiting") out.push(dqAgentItem(p));
+    if (p.steward_drift) out.push(dqDriftItem(p));
+    if (p.state === "raised") out.push(dqLandItem(p));
+  }
+  const tier = Object.fromEntries(DQ_TIERS.map(([k], i) => [k, i]));
+  return out.filter(it => ui.dq.done[it.key] !== it.sig).sort((a, b) => tier[a.tier] - tier[b.tier] || a.ts - b.ts);
+}
+function dqItems(){
+  const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now(), all = dqAll().filter(it => !dqIsSnoozed(it, snz, sigs, now));
+  const rank = k => ui.dq.skip.indexOf(k);
+  return [...all.filter(it => rank(it.key) < 0), ...all.filter(it => rank(it.key) >= 0).sort((a, b) => rank(a.key) - rank(b.key))];  // skipped: last, in the order skipped
+}
+function dqSnoozedCount(){
+  const snz = dqSnoozed(), sigs = dqSnoozeSigs(), now = Date.now();
+  return dqAll().filter(it => dqIsSnoozed(it, snz, sigs, now)).length;
+}
+const dqCount = () => dqItems().filter(it => it.tier !== "info").length;
+function dqSel(){ return ui.dq.sel }
+function dqCur(items){  // the selected item: its key, else the one now at its place (the next, after one is resolved)
+  if (!items.length) return null;
+  let i = items.findIndex(it => it.key === ui.dq.sel);
+  if (i < 0) i = Math.max(0, Math.min(ui.dq.idx, items.length - 1));
+  ui.dq.idx = i; ui.dq.sel = items[i].key;
+  return items[i];
+}
+function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, armed: null, reply: false, back: document.activeElement}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }
+function dqClose(fromToggle){
+  if (!ui.dq.open) return;
+  clearTimeout(ui.dq.armT); const back = ui.dq.back;
+  ui.dq = {...ui.dq, open: false, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
+  if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+}
+function dqToggle(force){
+  const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
+  if (force || !ui.dq.open) dqOpen(); else dqClose(true);
+}
+function dqFocus(){ const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
+function dqMove(d){
+  const items = dqItems(); if (!items.length) return;
+  dqCur(items); const i = Math.max(0, Math.min(items.length - 1, ui.dq.idx + d));
+  ui.dq.idx = i; ui.dq.sel = items[i].key; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus();
+}
+function dqResolve(it){  // gone from the queue until its source moves on (a new question, a new head, a new state); the next takes its place
+  ui.dq.done[it.key] = it.sig; ui.dq.skip = ui.dq.skip.filter(k => k !== it.key);
+  ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; clearTimeout(ui.dq.armT);
+  render(); if (ui.dq.open) dqFocus();
+}
+function dqDisarm(){ clearTimeout(ui.dq.armT); if (ui.dq.armed) { ui.dq.armed = null; syncQueue(); dqFocus() } }
+function dqPick(i){
+  const it = dqCur(dqItems()), a = it && it.actions[i];
+  if (!a || a.disabled) return;
+  const armed = ui.dq.armed;
+  if (a.danger && !(armed && armed.key === it.key && armed.i === i)) {  // the first press only arms it
+    clearTimeout(ui.dq.armT); ui.dq.armed = {key: it.key, i}; ui.dq.armT = setTimeout(dqDisarm, DQ_ARM); syncQueue(); dqFocus(); return;
+  }
+  a.run(); if (!a.keep) dqResolve(it);
+}
+function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
+function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; render(); dqFocus() }
+function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose(); post({cmd: "basement", path: it.path}) }
+function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
+function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; it.reply(String(text).trim()); dqResolve(it) }
+const KBD = k => h("kbd", {class: "dqk"}, k);
+function dqRow(it, on){
+  const armed = on && ui.dq.armed && ui.dq.armed.key === it.key ? ui.dq.armed.i : -1;
+  const glyph = h("span", {class: "dqg", style: it.tone ? `color:${ink(it.tone)}` : null}, icon(it.glyph, 12, ""));
+  const head = h("div", {class: "dqh"}, glyph, h("span", {class: "dqt"}, it.title || "(no text)"), h("span", {class: "dqm"}, it.meta));
+  const attrs = {id: on ? "dq-active" : null, class: "dqrow" + (on ? " dqsel" : "") + (it.tone ? "" : " quiet"), role: "option", "aria-selected": String(on), tabindex: on ? "0" : "-1", "data-key": it.key,
+    onclick: e => { if (on || e.target.closest("button,input,textarea")) return; ui.dq.sel = it.key; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }};
+  if (!on) return h("div", attrs, head);
+  const acts = it.actions.slice(0, 9).map((a, i) => h("button", {type: "button", class: "btn sm" + (armed === i ? " danger" : a.suggested ? " sug" : ""), disabled: a.disabled || null, title: a.detail || null,
+    "aria-label": a.suggested ? `${a.label}, suggested` : null, "data-i": String(i), onclick: () => dqPick(i)}, KBD(String(i + 1)), a.suggested && armed !== i ? icon("sparkles", 12, "") : null, armed === i ? `Confirm ${a.label}` : a.label + (a.danger ? "…" : "")));
+  const armedA = armed >= 0 && it.actions[armed];
+  return h("div", attrs, head,
+    h("div", {class: "dqb"},
+      it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx"}, it.text.length > 1600 ? it.text.slice(0, 1599) + "…" : it.text) : null,
+      it.note ? h("p", {class: "dqn"}, it.note) : null,
+      it.loading ? h("p", {class: "dqn"}, "Finding the answers…") : null,
+      acts.length ? h("div", {class: "dqa", role: "group", "aria-label": "Choices"}, acts) : null,
+      armedA ? h("div", {class: "dqarm", role: "status"}, icon("alert", 12, ""), h("span", {}, `Press Enter again to confirm ${armedA.label}`), h("i", {})) : null,
+      it.reply ? h("div", {class: "dqr"}, h("input", {id: "dq-reply", type: "text", autocomplete: "off", spellcheck: "true", placeholder: "Reply…", "aria-label": "Reply", value: ui.dq.drafts[it.key] || "",
+        oninput: e => { ui.dq.drafts[it.key] = e.target.value }, onfocus: () => { ui.dq.reply = true }})) : null));
+}
+function queueEl(){
+  let items = dqItems(), cur = dqCur(items);
+  if (cur && cur.tier === "agent" && !cur.actions.length && !cur.loading) { items = dqItems(); cur = dqCur(items) }  // selected just now: its answers load (askState)
+  const n = items.filter(it => it.tier !== "info").length, snzN = dqSnoozedCount();
+  const skipped = it => ui.dq.skip.includes(it.key);  // skipped ones sit last, in their own group, so the list reads in j/k order
+  const groups = [...DQ_TIERS, ["skip", "Skipped"]].map(([k, label]) => [k, label, items.filter(it => k === "skip" ? skipped(it) : it.tier === k && !skipped(it))]).filter(g => g[2].length);
+  const body = items.length ? h("div", {class: "dqlist", role: "listbox", "aria-label": "Decisions", "aria-activedescendant": cur ? "dq-active" : null},
+    groups.map(([k, label, its]) => h("section", {class: "dqgrp", "data-tier": k}, h("h3", {}, label, h("span", {class: "dqc"}, String(its.length))), its.map(it => dqRow(it, it === cur)))))
+    : h("div", {class: "dqzero", role: "status"}, h("span", {style: `color:${ink("--green")};display:flex`}, icon("done-fill", 20, "")), h("b", {}, "Inbox zero"),
+      h("p", {}, snzN ? `Nothing needs you right now. ${snzN} snoozed item${snzN === 1 ? "" : "s"} will return in an hour.` : "Nothing needs you. Questions, approvals, drift pauses and merges land here as they come."),
+      snzN ? h("button", {type: "button", class: "btn sm", onclick: dqUnsnooze}, `Show ${snzN} snoozed`) : null);
+  return h("div", {class: "dqbg", onclick: e => e.target === e.currentTarget && dqClose()},
+    h("div", {id: "dq", class: "dqp", role: "dialog", "aria-modal": "true", "aria-label": "Decision queue", tabindex: "-1"},
+      h("div", {class: "dqhd"}, h("h2", {}, "Decision queue"), h("span", {class: "dqm"}, n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"),
+        h("button", {type: "button", class: "btn ico", "aria-label": "Close", title: "Close  Esc", onclick: dqClose}, icon("close", 14))),
+      body,
+      h("div", {class: "dqft"}, items.length ? [h("span", {}, KBD("J"), KBD("K"), " move"), h("span", {}, KBD("1–9"), " choose"), h("span", {}, KBD("R"), " reply"),
+        h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze"), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), " close"),
+        h("span", {class: "dqfl"},
+          snzN ? h("button", {type: "button", class: "lnk", title: "Show snoozed items again", onclick: dqUnsnooze}, `${snzN} snoozed`) : null,
+          h("button", {type: "button", class: "lnk", onclick: () => { dqClose(); post({cmd: "inbox"}) }}, "All questions…")))));
+}
+function syncQueue(){
+  const old = document.querySelector("body > .dqbg");
+  if (!ui.dq.open) { if (old) old.remove(); return }
+  const ae = document.activeElement, typing = ae && ae.id === "dq-reply", sel = typing && [ae.selectionStart, ae.selectionEnd];
+  const list = old && old.querySelector(".dqlist"), top = list ? list.scrollTop : 0;
+  const fresh = queueEl();
+  if (old) { fresh.querySelector(".dqp").style.animation = "none"; old.replaceWith(fresh) } else document.body.append(fresh);
+  const nl = fresh.querySelector(".dqlist"); if (nl) nl.scrollTop = top;
+  const s = fresh.querySelector(".dqsel"); if (s && s.scrollIntoView) s.scrollIntoView({block: "nearest"});
+  if (typing) { const i = document.getElementById("dq-reply"); if (i) { i.focus(); try { i.setSelectionRange(sel[0], sel[1]) } catch {} } }
+  else if (old && old.contains(ae)) dqFocus();
+}
+function dqKeys(e){
+  if (ui.out) return;  // All output covers everything: its keys are its own
+  if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "u") { e.preventDefault(); e.stopImmediatePropagation(); post({cmd: "queue"}); dqToggle(); return }
+  if (!ui.dq.open) return;
+  const t = e.target, items = dqItems(), it = dqCur(items);
+  if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply) dqSend(it, t.value) }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); ui.dq.reply = false; dqFocus() }
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const keys = {Escape: () => ui.dq.armed ? dqDisarm() : dqClose(), j: () => dqMove(1), ArrowDown: () => dqMove(1), k: () => dqMove(-1), ArrowUp: () => dqMove(-1),
+    Enter: () => { if (t && t.tagName === "BUTTON" && t.closest("#dq")) return t.click(); dqPick(ui.dq.armed && it && ui.dq.armed.key === it.key ? ui.dq.armed.i : 0) },
+    r: dqReply, s: dqSkip, z: dqSnoozeCur, b: dqBasement};
+  if (/^[1-9]$/.test(k)) keys[k] = () => dqPick(Number(k) - 1);
+  if (keys[k]) { e.preventDefault(); e.stopImmediatePropagation(); keys[k]() }
+  else if (k !== "Tab") e.stopImmediatePropagation();  // a modal list: the board's own keys wait until it closes
+}
+document.addEventListener("keydown", dqKeys, true);
+document.addEventListener("focusin", e => { if (ui.dq.open && e.target && e.target.closest && !e.target.closest(".dqbg")) dqFocus() });  // focus stays in the queue while it's open
+
 /* ---------- windows: any view can live in its own window (same page, told by mc.mode what to show) ---------- */
 ui.only = null; ui.away = []; ui.bell = {n: 0, open: false, asked: []}; ui.pingAns = {}; ui.chat = {open: true, n: 0};  // bell: the app's inbox (questions waiting), pushed by mc.bell  // only: this window is just that view; away: views the main window gave to their own windows
 function shows(v){ return ui.only ? ui.only === v : !ui.away.includes(v) }
@@ -4468,6 +4728,8 @@ window.mc = {
     relift(); render();
   },
   chat(open, n){ ui.chat = {open, n}; render() },
+  decisions(d){ ui.decisions = d && typeof d === "object" ? {pings: arr(d.pings), approvals: arr(d.approvals), busy: !!d.busy, claude: d.claude !== false} : null; render() },  // the queue's app-side gates
+  queue(force){ dqToggle(!!force) },  // ⌘⇧U from the menu
   mode(m){
     ui.only = m.only || null; ui.away = m.away || [];
     const b = document.body.classList;
@@ -4497,7 +4759,7 @@ window.mc = {
   tasked(r){ tasked(r) },
   steward(r){
     if (!r || !r.name) return;
-    if (r.error) { note("Steward update failed", r.error, true); return }
+    if (r.error) { delete ui.dq.done["d:" + r.name]; note("Steward update failed", r.error, true); render(); return }
     if (ui.raw && Array.isArray(ui.raw.pucks)) {
       const p = ui.raw.pucks.find(x => x.name === r.name);
       if (p) {
@@ -4581,7 +4843,10 @@ window.mc = {
   },
   answered(r){
     const st = ui.ask[r.name]; if (!st) return;
-    st.sending = false; acted(r.name, r.error, null, ui.answering === r.name || ui.page?.name === r.name);  // the sheet or page shows its own error
+    st.sending = false;
+    const shownInline = ui.answering === r.name || ui.page?.name === r.name;
+    if (r.error) { delete ui.dq.done["w:" + r.name]; if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
+    acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
     else if (st.pend) {  // a chat: the thread grows, and the sheet stays open for the agent's reply
       st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in

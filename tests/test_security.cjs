@@ -67,6 +67,13 @@ const XSS_URL = 'javascript:window.__pwned=6';
       await page.evaluate(s => window.mc.update(s), snap);
       await page.evaluate((x) => {
         window.mc.pickProjects([{id: x, name: x, repos: ["a"], busy: 1, color: 'red;background:url(https://evil.invalid/x)'}], null, true);
+        window.mc.decisions({
+          busy: false,
+          claude: true,
+          pings: [{id: "xss-p", text: x + "\n" + x, options: [x], ts: 1, ws: [x], ping: true, suggest: {choice: x, prob: 0.9, count: 2, agree: 2}}],
+          approvals: [{id: "11111111-2222-3333-4444-555555555555", ts: 2, calls: [{tool: "Bash", what: x}]}],
+        });
+        window.mc.queue(true);
       }, XSS_IMG);
       await page.waitForTimeout(150);
       assert.equal(await page.evaluate(() => window.__pwned), undefined, "dashboard.html executed injected XSS!");

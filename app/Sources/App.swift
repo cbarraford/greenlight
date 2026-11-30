@@ -1700,7 +1700,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
 
     var pushedDark = false, pushedTerm = ""  // the first tick pushes both
-    var pushedRepos = "", pushedMono = "", pushedBell = "", pushedChat = "", pushedOrb = "", pushedMotion = 0.6, pushedSlide = 0.25, pushedLocal = localDefault
+    var pushedRepos = "", pushedMono = "", pushedBell = "", pushedDecisions = "", pushedChat = "", pushedOrb = "", pushedMotion = 0.6, pushedSlide = 0.25, pushedLocal = localDefault
     func pushBuilds() {
         let names = (try? JSONSerialization.data(withJSONObject: building.sorted())).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         broadcast("window.mc && mc.builds({building: \(names), parallel: \(greenlight.designParallel)})")
@@ -1745,13 +1745,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             pushBuilds(); pushPicks(from)
             if from === web(showing: "hex") { greenlight.attached = [] }  // a reloaded hive starts with an empty dock
-            pushedMono = ""; pushedBell = ""; pushedChat = ""; pushedOrb = ""  // tick sends the code font, the bell and the orb's room
+            pushedMono = ""; pushedBell = ""; pushedDecisions = ""; pushedChat = ""; pushedOrb = ""  // tick sends the code font, the bell and the orb's room
         }
         if cmd == "error" {
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
         } else if cmd != "ready" && cmd != "context" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
-        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "park", "task", "basement", "connectSession", "editPrompt", "steward", "askChief", "resetAttempts", "tree"].contains(cmd) { greenlight.active() }
+        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "task", "basement", "connectSession", "editPrompt", "steward", "askChief", "resetAttempts", "tree"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
             if let gone = b["gone"] as? [String] {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
@@ -1803,9 +1803,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if cmd == "answerPing", let id = b["id"] as? String, let text = b["text"] as? String,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let q = greenlight.waiting.first(where: { $0.id.uuidString == id }) { b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text) }
-            pushedBell = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
+            pushedBell = ""; pushedDecisions = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
         }
         if cmd == "toggleChat", l == nil { appToggleChat() }
+        if cmd == "queue" { lastQueue = Date(); greenlight.inboxOpen = false }  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
+        // The Decision Queue's Approve & run / Deny of a Chief call (the main chat's; the page arms Bash first)
+        if cmd == "approve" || cmd == "deny", let id = b["id"] as? String, UUID(uuidString: id) != nil {
+            greenlight.decideApproval(id, approve: cmd == "approve"); pushedDecisions = ""; tick()
+        }
         if cmd == "context", let items = b["items"] as? [[String: Any]] {
             let c = l?.c ?? greenlight
             let was = Dictionary(c.attached.map { ($0.id, $0.sent) }, uniquingKeysWith: { a, _ in a })
@@ -2093,7 +2098,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                             ("-", "", ""), ("Show/Hide Chat", "appToggleChat", "C"), ("Live Chat", "appLive", "L"), (micMenuTitle(muted: false), "appMuteMic", "M"),
                                             ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"),
                                             ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
-                                            ("Reload Dashboard", "appReload", "r")], target: self)
+                                            ("Decision Queue", "appQueue", "U"), ("Reload Dashboard", "appReload", "r")], target: self)
         _ = menu("Help", [("Report a Bug…", "appReportBug", "")], target: self)
         NSApp.mainMenu = bar
     }
@@ -3782,6 +3787,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     var rideTo: NSWindow?  // the level a ride is bringing in (it sets that one's alpha to 1 at its end)
     var upstairs = false, riding = false, termSide = false, rideWin: NSPanel?, keepAt: NSPoint?
+    /// ⌘⇧U: the Decision Queue, every gate waiting on you in one keyboard list, over Greenlight Center (the main window's).
+    @objc func appQueue() {
+        if Date().timeIntervalSince(lastQueue) < 0.3 { return }  // the menu and the page can both catch one ⌘⇧U: count it once
+        lastQueue = Date(); greenlight.inboxOpen = false
+        let away = !upstairs || !window.isVisible || !NSApp.isActive  // brought up for it: open it, never toggle it shut
+        if !upstairs { ride(up: true) } else { show() }
+        DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }  // pull focus out of the native chat composer so j/k/1-9/Esc hit the queue
+        fluid.callJS("window.mc && mc.queue", [away])
+    }
+    var lastQueue = Date.distantPast
     @objc func appGoUp() { if !upstairs { ride(up: true) } else { show() } }
     func ride(up: Bool) {
         guard !riding, up != upstairs else { return }
@@ -3929,6 +3944,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncOrbs()
         let bell = "\(greenlight.waiting.count), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
         if pushedBell != bell { pushedBell = bell; broadcast("window.mc && mc.bell(\(bell))"); glance.update(asked: askedWorkspaces) }
+        let dq = greenlight.decisionsKey  // the Decision Queue's pings and Chief approvals (⌘⇧U), re-pushed when any changes
+        if pushedDecisions != dq { pushedDecisions = dq; let d = greenlight.decisions; webs.forEach { $0.callJS("window.mc && mc.decisions", [d]) } }
         let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
         if pushedOrb != orb { pushedOrb = orb; fluid.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [orb]) }
         syncDashPaths()
