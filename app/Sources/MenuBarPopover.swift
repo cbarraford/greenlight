@@ -145,7 +145,7 @@ struct GlanceView: View {
             strip
             if let q = c.waiting.first { question(q, more: c.waiting.count - 1) }
             else if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
-            if !g.meters.isEmpty { meters }
+            if !g.meters.isEmpty { meters.id(c.look) }  // rows and bars keep their ink across a light/dark flip unless rebuilt (their data didn't change)
             triggers
         }
         .padding(DS.Space.s12).frame(width: 352, alignment: .leading)

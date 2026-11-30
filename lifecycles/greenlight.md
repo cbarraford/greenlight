@@ -34,6 +34,7 @@ Options: `automerge`
 - `app/dashboard.html`: Run `node tests/test_dashboard.cjs` and `tryout.py run --host mini --screenshots`; drive changed dialogs, sheets and cards through real user actions and confirm zero `pageerror`s.
 - `app/terminal.html`: Run `node tests/test_terminal.cjs` and `tryout.py run --host mini --screenshots`; check the keyboard shortcuts (`⌘B`, `⌘T`, `⌘W`, `⌘J`), sidebar collapse and restore, and zero `pageerror`s.
 - `app/Sources/*.swift`: Run `tryout.py run --host mini --screenshots --fuzz` (`typecheck`, `test-swift`, `test-ui`, `test-webkit`, short `bughunt` fuzz), and confirm every `dash.py` JSON key the change reads matches the Swift side (`RulesStore` and the message handlers).
+- `app/Sources/*.swift` (a SwiftUI view that reads `isDark`, `fg`/`sub`/`dim` or `DS.Palette` colours): Flip light ↔ dark while the view is open and check every row re-inks, `ForEach` rows and small `View` structs with unchanged data included (key them on `c.look` or pass it in); a render test drawing it after a flip vs. opened fresh (`runGlanceRenderUnitTests`) catches it.
 - `prompts/*.md`, `lifecycles/*.md` or `SKILL.md`: Check that template placeholders match `COMMON` / `KINDS` in `scripts/dash.py` and that no standing rule contradicts `scripts/greenlight.py`.
 
 ## Local Checks

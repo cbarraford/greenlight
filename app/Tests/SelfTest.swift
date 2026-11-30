@@ -63,6 +63,7 @@ func unitTest() {
     runOfflineUnitTests(check: check)
     check("--unittest keeps transcripts in a per-process dir, not the real Application Support", support.path.hasSuffix("greenlight-unittest-\(ProcessInfo.processInfo.processIdentifier)"))
     let c = Core(session: -9003)
+    runGlanceRenderUnitTests(c, check: check)
     runInboxUnitTests(c, check: check)
     try? FileManager.default.removeItem(at: c.transcriptFile)
     try? FileManager.default.removeItem(at: c.questionsURL)
