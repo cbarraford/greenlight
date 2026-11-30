@@ -872,6 +872,41 @@ struct AccentDot: View {
     }
 }
 
+/// One Settings ▸ Thinking visual choice (§10.20, as AccentDot): its live preview (stage.html#preview=<id>, the stage's own code),
+/// its name under it, a ring when it's the one you're on.
+struct VisualTile: View {
+    @ObservedObject var c: Core
+    let v: ThinkingVisual
+    @FocusState private var focused: Bool
+    var body: some View {
+        let on = c.voice.thinkingVisual == v, hover = c.hint == v.name
+        Button { c.voice.thinkingVisual = v; c.objectWillChange.send() } label: {
+            VStack(spacing: DS.Space.s4) {
+                VisualPreview(id: v.rawValue, dark: isDark).frame(width: 72, height: 48).clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
+                    .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(on ? fg : hover || focused ? edge : line, lineWidth: on ? 2 : 1))
+                Text(v.name).font(ds(DS.TypeRole.caption)).foregroundColor(on ? fg : dim).lineLimit(1).fixedSize()
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).focused($focused)
+            .modifier(Tip(c: c, text: v.name)).accessibilityLabel("\(v.name) thinking visual\(on ? ", selected" : "")")
+    }
+}
+/// A tile's preview: stage.html showing one visual alone. No message handlers, and it takes no clicks (the tile does).
+struct VisualPreview: NSViewRepresentable {
+    let id: String, dark: Bool  // dark: an input, so a theme change reaches updateNSView
+    final class Still: WKWebView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
+    func makeNSView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = .nonPersistent()
+        let w = Still(frame: .zero, configuration: cfg)
+        w.setValue(false, forKey: "drawsBackground"); w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)  // the app's theme, as Settings wears it
+        if let u = page("stage"), var q = URLComponents(url: u, resolvingAgainstBaseURL: false) {
+            q.fragment = "preview=\(id)"
+            if let p = q.url { w.loadFileURL(p, allowingReadAccessTo: u) }
+        }
+        return w
+    }
+    func updateNSView(_ w: WKWebView, context: Context) { w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
+}
+
 /// The system sidebar material (§5: glass and materials only in native chrome).
 struct SidebarMaterial: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView { let v = NSVisualEffectView(); v.material = .sidebar; v.blendingMode = .behindWindow; v.state = .followsWindowActiveState; return v }
@@ -1366,8 +1401,13 @@ struct SettingsView: View {
                     }
                 }
             } }
-            row("Thinking motion", "While \(c.name) works, a field of needles drifts on the stage and falls into step as the answer arrives. Off: the stage stays still. Reduce Motion keeps it still either way.") {
+            row("Thinking motion", "While \(c.name) works, the thinking visual below plays on the stage and gives way as the answer arrives. Off: the stage stays still. Reduce Motion keeps it still either way.") {
                 Toggle("Thinking motion", isOn: Binding(get: { c.voice.thinkingMotion }, set: { c.voice.thinkingMotion = $0; c.objectWillChange.send() })).labelsHidden().toggleStyle(.switch)
+            }
+            dependent(off: !c.voice.thinkingMotion) {
+                row("Thinking visual", "What the stage draws while \(c.name) works.") {
+                    ForEach(ThinkingVisual.allCases, id: \.self) { VisualTile(c: c, v: $0) }
+                }
             }
             row("Echo cancellation", "Keeps \(c.name)'s voice out of the mic. Off for a screen recording: with it on, macOS can turn your mic down in other apps and leave \(c.name)'s voice out of the recording. Applies when voice mode next starts.") {
                 // a new engine: the old one's output is still wired for voice processing

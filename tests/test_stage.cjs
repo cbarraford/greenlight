@@ -859,5 +859,34 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
   for (let i = 0; i < 4; i++) { await w.keyboard.press(tab); order.push(await w.evaluate(() => document.activeElement?.getAttribute("href"))); }
   assert.deepEqual(order, ["greenlight-ws:7", "greenlight-basement:7", "greenlight-attach:7", "greenlight-option:0"]);
   await w.close();
+  // Settings ▸ Thinking visual: each choice draws while Chief works; an unknown id is still a visual; #preview=<id> draws one alone
+  const inked = pg => pg.evaluate(() => { const c = document.getElementById("fx"), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    let n = 0, h = 0; for (let i = 3; i < d.length; i += 4) if (d[i]) { n++; h = (h * 31 + i + d[i]) % 1e9; } return [n, h]; });
+  const qv = await b.newPage(); await qv.setViewportSize({ width: 640, height: 400 });
+  await qv.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+  const seen = new Set();
+  for (const id of ["phyllotaxis", "murmuration", "sieve", "contour", "flow", "bogus"]) {
+    await qv.evaluate(v => { document.documentElement.dataset.visual = v; stage.voice("off", 0); stage.hold("Working"); }, id);
+    await qv.waitForFunction(() => document.body.dataset.fx === "think");
+    await qv.waitForTimeout(400);
+    const [n, h] = await inked(qv); assert.ok(n > 50, `${id} draws on the stage (${n} px)`); seen.add(h);
+  }
+  assert.ok(seen.size >= 5, "each visual draws its own picture");
+  await qv.evaluate(() => { document.documentElement.dataset.visual = "flow"; stage.wait("One minute", "Looking at your MRs"); });
+  await qv.waitForTimeout(600);
+  assert.equal(await qv.evaluate(() => { const g = document.createRange(); g.selectNodeContents(document.querySelector("#s h1").firstChild); const r = g.getBoundingClientRect(), c = document.getElementById("fx"), k = c.width / innerWidth;
+    const d = c.getContext("2d").getImageData(r.left * k, r.top * k, r.width * k, r.height * k).data; let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 0; return n; }), 0,
+    "the visual keeps clear of a wait card's words");
+  await qv.close();
+  for (const [id, reduce] of [["sieve", false], ["contour", true]]) {
+    const pv = await b.newPage(); await pv.setViewportSize({ width: 96, height: 64 });
+    if (reduce) await pv.emulateMedia({ reducedMotion: "reduce" });
+    await pv.goto("file://" + require("path").join(__dirname, "../app/stage.html") + "#preview=" + id);
+    await pv.waitForTimeout(300);
+    assert.equal(await pv.evaluate(() => document.body.dataset.preview), id);
+    assert.equal(await pv.$eval("#s", e => getComputedStyle(e).display), "none", "a preview is the visual alone");
+    assert.ok((await inked(pv))[0] > 20, `preview ${id} draws${reduce ? " a still frame under reduced motion" : ""}`);
+    await pv.close();
+  }
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

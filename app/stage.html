@@ -270,6 +270,9 @@ body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--d
 #s[data-anim=slide-fwd]{animation:slideFwd var(--ds-duration-fast) var(--ds-easing-out)}
 #s.thinking{animation:none;pointer-events:none}
 @media (prefers-reduced-motion: reduce){ #fx{display:none} }
+/* Settings' preview of one thinking visual (stage.html#preview=<id>): the visual alone, a still frame under reduced motion. */
+body[data-preview]{overflow:hidden} body[data-preview] #s, body[data-preview] #status, body[data-preview] #hist{display:none}
+@media (prefers-reduced-motion: reduce){ body[data-preview] #fx{display:block} }
 </style></head>
 <body><canvas id="fx" aria-hidden="true"></canvas><div id="ghost" aria-hidden="true"></div><div id="s"></div><div id="status" hidden></div>
 <div id="hist" hidden role="group" aria-label="Earlier cards"><span class="hh">Say “go back” for the previous card</span><button type="button" data-go="back" aria-label="Previous card"></button><span class="hn"></span><button type="button" data-go="forward" aria-label="Next card"></button></div>
@@ -624,6 +627,132 @@ function caret(s, on){
   while (t.lastElementChild && !["A", "CODE", "B", "EM", "BR", "SPAN", "svg"].includes(t.lastElementChild.tagName)) t = t.lastElementChild;
   t.append($("span", "caret"));
 }
+// The thinking visuals (Settings ▸ Thinking visual, sent as data-visual; an unknown id is phyllotaxis): what fx draws while
+// Chief works, in place of the needles. Each is make(w, h) → draw(g, t, a): t in seconds, a the field's opacity; ink and line
+// width are fx's. Settings' tiles load this page as stage.html#preview=<id> and run the same code (preview() below).
+// ponytail: plain 2D canvas, a few thousand strokes a frame; murmuration is O(n²) in its ≤240 birds.
+const VISUALS = (() => {
+  const TAU = Math.PI * 2, rnd = Math.random, clip = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+  // 01: florets at the golden angle (r ∝ √i), turning slowly, with a ripple of size and ink running out from the centre.
+  function phyllotaxis(w, h){
+    const R = Math.min(w, h) * .44, N = Math.round(clip(R * R / 60, 120, 1100)), c = R / Math.sqrt(N), GA = Math.PI * (3 - Math.sqrt(5));
+    return (g, t, a) => {
+      const cx = w / 2, cy = h / 2, spin = t * .06;
+      for (let i = 1; i < N; i++) {
+        const r = c * Math.sqrt(i), q = r / R, wave = .5 + .5 * Math.sin(q * 10 - t * 2.4);
+        g.globalAlpha = a * (.1 + .55 * wave) * (1 - q * .55);
+        g.beginPath(); g.arc(cx + r * Math.cos(i * GA + spin), cy + r * Math.sin(i * GA + spin), Math.max(.6, c * (.16 + .2 * wave)), 0, TAU); g.fill();
+      }
+    };
+  }
+  // 03: a flock (separation, alignment, cohesion) chasing a wandering point; each bird a short stroke along its heading.
+  function murmuration(w, h){
+    const N = Math.round(clip(w * h / 2600, 60, 240)), s = Math.min(w, h) / 600, P = new Float32Array(N * 4);
+    for (let i = 0; i < N; i++) { const k = i * 4, d = rnd() * TAU; P[k] = w / 2 + (rnd() - .5) * w * .3; P[k + 1] = h / 2 + (rnd() - .5) * h * .3; P[k + 2] = Math.cos(d) * 60 * s; P[k + 3] = Math.sin(d) * 60 * s; }
+    let last = -1;
+    return (g, t, a) => {
+      const dt = last < 0 ? 1 / 60 : clip(t - last, 0, .05), tx = w / 2 + w * (.3 * Math.cos(t * .29) + .08 * Math.sin(t * .83)), ty = h / 2 + h * .28 * Math.sin(t * .41);
+      const near = 46 * s + 6, sep = 14 * s + 3, top = 150 * s + 30; last = t;
+      for (let i = 0; i < N; i++) {
+        const k = i * 4, x = P[k], y = P[k + 1];
+        let cx = 0, cy = 0, vx = 0, vy = 0, sx = 0, sy = 0, m = 0;
+        for (let j = 0; j < N; j++) {
+          if (j === i) continue;
+          const o = j * 4, dx = P[o] - x, dy = P[o + 1] - y, d2 = dx * dx + dy * dy;
+          if (d2 > near * near) continue;
+          m++; cx += dx; cy += dy; vx += P[o + 2]; vy += P[o + 3];
+          if (d2 < sep * sep) { const f = 1 / Math.max(1, d2); sx -= dx * f * sep; sy -= dy * f * sep; }
+        }
+        let ax = (tx - x) * .35, ay = (ty - y) * .35;
+        if (m) { ax += cx / m * 1.1 + (vx / m - P[k + 2]) * 1.6; ay += cy / m * 1.1 + (vy / m - P[k + 3]) * 1.6; }
+        ax += sx * 40; ay += sy * 40;
+        let nvx = P[k + 2] + ax * dt, nvy = P[k + 3] + ay * dt;
+        const sp = Math.hypot(nvx, nvy) || 1, lim = clip(sp, top * .45, top) / sp; nvx *= lim; nvy *= lim;
+        let nx = x + nvx * dt, ny = y + nvy * dt;  // the edges turn a bird back: a small tile never loses its flock
+        if (nx < 0 || nx > w) { nvx = -nvx; nx = clip(nx, 0, w); }
+        if (ny < 0 || ny > h) { nvy = -nvy; ny = clip(ny, 0, h); }
+        P[k] = nx; P[k + 1] = ny; P[k + 2] = nvx; P[k + 3] = nvy;
+      }
+      g.globalAlpha = a * .55; g.beginPath();
+      for (let i = 0; i < N; i++) { const k = i * 4, l = 5 * s + 2.5, sp = Math.hypot(P[k + 2], P[k + 3]) || 1; g.moveTo(P[k] - P[k + 2] / sp * l, P[k + 1] - P[k + 3] / sp * l); g.lineTo(P[k], P[k + 1]); }
+      g.stroke();
+    };
+  }
+  // 04: the sieve of Eratosthenes on a grid of 2, 3, 4…: each prime sweeps out its multiples from p², and the primes stay lit.
+  function sieve(w, h){
+    const pit = Math.max(9, Math.sqrt(w * h / 1300)), cols = Math.max(1, Math.floor(w / pit)), rows = Math.max(1, Math.floor(h / pit)), N = cols * rows;
+    const ox = (w - (cols - 1) * pit) / 2, oy = (h - (rows - 1) * pit) / 2, at = new Float32Array(N).fill(-1), sweeps = [];
+    let steps = 0;
+    for (let p = 2; p * p < N + 2; p++) if (at[p - 2] < 0) { sweeps.push([steps, p]); for (let m = p * p; m < N + 2; m += p) if (at[m - 2] < 0) at[m - 2] = steps++; }
+    const RUN = 9, HOLD = 2.5, rate = Math.max(1, steps) / RUN, sz = pit * .34;
+    return (g, t, a) => {
+      const u = t % (RUN + HOLD), now = u * rate, done = u >= RUN;
+      let cur = 0; for (const [s0, p] of sweeps) if (s0 <= now) cur = p;
+      for (let k = 0; k < N; k++) {
+        const x = ox + (k % cols) * pit, y = oy + Math.floor(k / cols) * pit, hit = at[k] >= 0 && at[k] <= now;
+        const fresh = hit ? clip(1 - (now - at[k]) / (rate * .35), 0, 1) : 0;
+        g.globalAlpha = a * (k + 2 === cur && !done ? .9 : hit ? .06 + .6 * fresh : at[k] < 0 && (done || k + 2 < cur) ? .62 : .2);
+        g.fillRect(x - sz / 2, y - sz / 2, sz, sz);
+      }
+    };
+  }
+  // 08: a drifting landscape (three wandering hills on a slow swell) drawn as ten iso-height lines by marching squares.
+  function contour(w, h){
+    const s = clip(Math.sqrt(w * h / 5200), 3, 14), cols = Math.ceil(w / s) + 1, rows = Math.ceil(h / s) + 1, f = new Float32Array(cols * rows), LV = 10;
+    const E = [null, [3, 2], [2, 1], [3, 1], [0, 1], [3, 0, 2, 1], [0, 2], [3, 0], [3, 0], [0, 2], [0, 1, 3, 2], [0, 1], [3, 1], [2, 1], [3, 2], null];
+    const D = Math.min(w, h), hills = [[.31, .23, .5, 1], [.19, .37, 2.1, -.8], [.27, .17, 4, .9]];
+    return (g, t, a) => {
+      const H = hills.map(([fx, fy, ph, amp]) => [w / 2 + w * .32 * Math.cos(t * fx + ph), h / 2 + h * .3 * Math.sin(t * fy + ph * 1.3), amp]);
+      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+        const x = c * s, y = r * s;
+        let v = .35 * Math.sin(x / D * 5 + t * .23) * Math.cos(y / D * 4 - t * .17);
+        for (const [hx, hy, amp] of H) { const dx = (x - hx) / (D * .32), dy = (y - hy) / (D * .32); v += amp * Math.exp(-(dx * dx + dy * dy)); }
+        f[r * cols + c] = v;
+      }
+      for (let l = 0; l < LV; l++) {
+        const L = -.95 + l * .22;
+        g.globalAlpha = a * (l % 3 === 1 ? .5 : .24); g.beginPath();
+        for (let r = 0; r < rows - 1; r++) for (let c = 0; c < cols - 1; c++) {
+          const i = r * cols + c, A = f[i], B = f[i + 1], C = f[i + cols + 1], Dd = f[i + cols], e = E[(A > L) << 3 | (B > L) << 2 | (C > L) << 1 | (Dd > L)];
+          if (!e) continue;
+          const x = c * s, y = r * s, pt = n => n === 0 ? [x + s * (L - A) / (B - A), y] : n === 1 ? [x + s, y + s * (L - B) / (C - B)]
+            : n === 2 ? [x + s * (L - Dd) / (C - Dd), y + s] : [x, y + s * (L - A) / (Dd - A)];
+          for (let q = 0; q < e.length; q += 2) { const p0 = pt(e[q]), p1 = pt(e[q + 1]); g.moveTo(p0[0], p0[1]); g.lineTo(p1[0], p1[1]); }
+        }
+        g.stroke();
+      }
+    };
+  }
+  // 09: particles riding a slowly turning angle field, each leaving a short fading trail; they respawn when old or off-stage.
+  function flow(w, h){
+    const N = Math.round(clip(w * h / 2600, 70, 420)), L = 28, T = new Float32Array(N * L * 2), age = new Float32Array(N), life = new Float32Array(N);
+    const D = Math.min(w, h), sp = D / 5 + 16;
+    const spawn = i => { const x = rnd() * w, y = rnd() * h; for (let j = 0; j < L; j++) { T[(i * L + j) * 2] = x; T[(i * L + j) * 2 + 1] = y; } age[i] = 0; life[i] = 3 + rnd() * 5; };
+    for (let i = 0; i < N; i++) { spawn(i); age[i] = rnd() * life[i]; }
+    let last = -1;
+    return (g, t, a) => {
+      const dt = last < 0 ? 1 / 60 : clip(t - last, 0, .05); last = t;
+      for (let i = 0; i < N; i++) {
+        const b = i * L * 2, x = T[b], y = T[b + 1];
+        const th = Math.PI * (Math.sin(x / D * 3.1 + t * .19) + Math.sin(y / D * 3.7 - t * .13) + .6 * Math.sin((x + y) / D * 2.3 + t * .07));
+        T.copyWithin(b + 2, b, b + (L - 1) * 2); T[b] = x + Math.cos(th) * sp * dt; T[b + 1] = y + Math.sin(th) * sp * dt;
+        age[i] += dt;
+        if (age[i] > life[i] || T[b] < -10 || T[b] > w + 10 || T[b + 1] < -10 || T[b + 1] > h + 10) spawn(i);
+      }
+      for (const [j0, j1, al] of [[0, 8, .5], [8, 18, .24], [18, L - 1, .1]]) {
+        g.globalAlpha = a * al; g.beginPath();
+        for (let i = 0; i < N; i++) {
+          const b = i * L * 2, fade = Math.min(1, age[i] / .6, (life[i] - age[i]) / .6);
+          if (fade < .3) continue;
+          g.moveTo(T[b + j0 * 2], T[b + j0 * 2 + 1]); for (let j = j0 + 1; j <= j1; j++) g.lineTo(T[b + j * 2], T[b + j * 2 + 1]);
+        }
+        g.stroke();
+      }
+    };
+  }
+  return {phyllotaxis, murmuration, sieve, contour, flow};
+})();
+const visualFor = id => VISUALS[Object.hasOwn(VISUALS, id) ? id : "phyllotaxis"];
 // The thinking field (brand/DESIGN.md §10.18). A grid of needles, each a coupled oscillator pulled toward its four neighbours'
 // phase (Kuramoto: dθᵢ/dt = ωᵢ + K Σ sin(θⱼ − θᵢ)). Needles scatter off outgoing displays into the thinking field, condense
 // locally onto incoming cards in place, form a rolling crystallizing frontier ahead of streaming text, and breathe subtly in
@@ -635,7 +764,7 @@ const fx = (() => {
   const clamp = v => v < 0 ? 0 : v > 1 ? 1 : v, ease = p => p < .5 ? 4 * p * p * p : 1 - (2 - 2 * p) ** 3 / 2, mix = (a, b, t) => a + (b - a) * t;
   let mode = "off", vState = "off", vEnergy = 0, sEnergy = 0, n = 0, cols = 1, rows = 1, pit = 20, w = 0, h = 0, ox = 0, oy = 0;
   let th, nx, om, zone, lockT, seg, lev, used, aimAt = null, ink = "", t0 = 0, last = 0, raf = 0, vis = 0, v0 = 1, born = null;
-  let frontierY = 0, targetFrontierY = 0, floorY = 0, pulseT = -1e9;
+  let frontierY = 0, targetFrontierY = 0, floorY = 0, pulseT = -1e9, words = [], useVz = false, vz = null, vzKey = "", vt = 0;
   const on = () => !matchMedia("(prefers-reduced-motion: reduce)").matches && document.documentElement.dataset.motion !== "off";
   const isCanvas = () => document.body.dataset.surface === "canvas";
   const thinking = () => mode === "think" || mode === "scatter" || mode === "frontier" || mode === "reveal";
@@ -704,10 +833,10 @@ const fx = (() => {
     }
   }
   function syncZone(root){
-    floorY = contentFloor(root);
+    floorY = contentFloor(root); words = [];
     if (floorY === 0) { zone.fill(1); histMask(); return; }
     if (floorY < 0) {
-      const ls = lines(root);
+      const ls = words = lines(root);
       for (let i = 0; i < n; i++) { const x = ox + (i % cols) * pit, y = oy + Math.floor(i / cols) * pit; let d = 1e9;
         for (const l of ls) d = Math.min(d, Math.hypot(Math.max(l.x - x, 0, x - l.x - l.w), Math.max(Math.abs(y - l.y) - l.hh, 0)));
         zone[i] = clamp((d - 10) / 30); }
@@ -834,6 +963,25 @@ const fx = (() => {
       g.stroke();
     }
   }
+  // The chosen thinking visual, drawn instead of needles while thinking (listening and speaking keep the needles): it fades
+  // in as a turn starts, gives way above a streaming reply's frontier and fades out as a card lands. It clears the words of a
+  // wait card, a card above its floor, and #hist, as the needles do.
+  function visual(dt, e, q){
+    const id = document.documentElement.dataset.visual, key = `${id} ${w}x${h}`;
+    if (key !== vzKey) { vz = visualFor(id)(w, h); vzKey = key; }
+    vt += dt / 1000;
+    g.clearRect(0, 0, w, h);
+    g.lineCap = document.documentElement.dataset.look === "phosphor" ? "butt" : "round"; g.lineWidth = 1.2; g.strokeStyle = g.fillStyle = ink;
+    vz(g, vt, vis * (mode === "scatter" ? ease(clamp(e / SCATTER)) : mode === "reveal" ? 1 - .6 * q : 1));
+    g.globalCompositeOperation = "destination-out";  // a soft edge in ink's alpha, then a hole cleared outright whatever ink is
+    const cut = (x, y, ww, hh) => { g.globalAlpha = .5; g.fillRect(x - 16, y - 16, ww + 32, hh + 32); g.clearRect(x - 6, y - 6, ww + 12, hh + 12); };
+    if (mode === "frontier") cut(-20, -20, w + 40, frontierY + 40);
+    else if (floorY > 0) cut(-20, -20, w + 40, floorY - 4);
+    for (const l of words) cut(l.x, l.y - l.hh, l.w, l.hh * 2);
+    const hb = document.getElementById("hist");
+    if (hb && !hb.hidden) { const r = hb.getBoundingClientRect(); if (r.width > 0) cut(r.left, r.top, r.width, r.height); }
+    g.globalCompositeOperation = "source-over"; g.globalAlpha = 1;
+  }
   const canAmbient = el => on() && !isCanvas() && (vState === "listen" || vState === "speak") && contentFloor(el) < h - 24;
   const land = () => { if (born) { born.classList.remove("born"); animEl(born, "emerge"); born = null; } };
   function clearOut(){ if (raf) { cancelAnimationFrame(raf); raf = 0; } mode = "off"; vis = 0; aimAt = null; g.clearRect(0, 0, w, h); delete document.body.dataset.fx; }
@@ -863,8 +1011,9 @@ const fx = (() => {
       : mode === "scatter" ? mix(4.2, 1.1, ease(clamp(e / SCATTER)))
       : 1.1 + .7 * Math.sin(now * .0009);
     const pull = rev ? 10 * lock : (mode === "ambient" && vState === "speak" ? 2.2 : 0);
-    step(dt, lock, now, baseK, pull);
-    draw(lock, q, e, now);
+    if (mode !== "off") useVz = mode !== "ambient";
+    if (useVz) visual(dt, e, q);
+    else { step(dt, lock, now, baseK, pull); draw(lock, q, e, now); }
     raf = requestAnimationFrame(frame);
   }
   const kick = () => { if (!raf) { last = 0; raf = requestAnimationFrame(frame); } };
@@ -1219,5 +1368,18 @@ window.stage = {
 document.querySelector("#hist [data-go=back]").append(dsIcon("chevron-left", 16));
 document.querySelector("#hist [data-go=forward]").append(dsIcon("chevron-right", 16));
 document.querySelectorAll("#hist button").forEach(b => b.addEventListener("click", () => b.dataset.go === "back" ? stage.back() : stage.forward()));
-stage.wait("Listening", "Say something, or “goodbye” to stop.");
+// Settings ▸ Thinking visual's tiles: one visual alone on the canvas, looping (a still frame under reduced motion).
+function preview(id){
+  const cv = document.getElementById("fx"), g = cv.getContext("2d"), still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let draw, w = 0, h = 0, t = 0, last = 0;
+  const fit = () => { const d = Math.min(2, devicePixelRatio || 1); w = innerWidth; h = innerHeight; cv.width = Math.round(w * d); cv.height = Math.round(h * d); g.setTransform(d, 0, 0, d, 0, 0); draw = visualFor(id)(w, h); };
+  const paint = dt => { t += dt; g.clearRect(0, 0, w, h); g.lineCap = "round"; g.lineWidth = 1; g.strokeStyle = g.fillStyle = getComputedStyle(document.body).color; draw(g, t, 1); };
+  const tick = now => { paint(Math.min(.05, (now - (last || now)) / 1000)); last = now; if (!still()) requestAnimationFrame(tick); };
+  const start = () => { fit(); if (still()) for (let i = 0; i < 150; i++) paint(1 / 30); };  // a still frame 5 s in
+  document.body.dataset.preview = id; start();
+  if (!still()) requestAnimationFrame(tick);
+  addEventListener("resize", start);
+}
+const previewId = /^#preview=(\w+)$/.exec(location.hash)?.[1];
+if (previewId) preview(previewId); else stage.wait("Listening", "Say something, or “goodbye” to stop.");
 </script></body></html>

@@ -47,7 +47,17 @@ final class Voice: NSObject, ObservableObject {
     }
     var stageQueued: String? { stageNav?.queued }  // the call waiting for the stage page to load (VoiceTests)
     /// The stage's side of thinkingMotion: data-motion on its root, which it reads as each wait begins (and mid-thought).
-    var motionVars: String { thinkingMotion ? "document.documentElement.dataset.motion = 'on';" : "document.documentElement.dataset.motion = 'off';" }
+    /// Its visual first (one of ThinkingVisual's fixed ids), so a call still ends on the motion setting.
+    var motionVars: String { "document.documentElement.dataset.visual = '\(thinkingVisual.rawValue)'; " + (thinkingMotion ? "document.documentElement.dataset.motion = 'on';" : "document.documentElement.dataset.motion = 'off';") }
+    /// Settings ▸ Thinking visual: what the stage draws while Chief works (stage.html's VISUALS, sent as data-visual with motionVars).
+    /// An unknown saved id is Phyllotaxis.
+    @Published var thinkingVisual = ThinkingVisual(rawValue: ud.string(forKey: "thinkingVisual") ?? "") ?? .phyllotaxis {
+        didSet {
+            ud.set(thinkingVisual.rawValue, forKey: "thinkingVisual")
+            if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + motionVars }  // safety-ok: fixed enum ids
+            core?.canvas.retheme()
+        }
+    }
     @Published var transcript = false {  // the chat instead of the stage
         didSet { if !transcript, on { pushVoiceFX(force: true) } }
     }
@@ -1734,5 +1744,19 @@ final class CanvasPopout: NSObject, NSWindowDelegate {
         web?.navigationDelegate = nil; web?.uiDelegate = nil
         window = nil; web = nil; nav = nil
         onClose()
+    }
+}
+
+/// Settings ▸ Thinking visual's choices, in its order: stage.html's VISUALS ids (sent as data-visual) and their names.
+enum ThinkingVisual: String, CaseIterable {
+    case phyllotaxis, murmuration, sieve, contour, flow
+    var name: String {
+        switch self {
+        case .phyllotaxis: return "Phyllotaxis"
+        case .murmuration: return "Murmuration"
+        case .sieve: return "Prime sieve"
+        case .contour: return "Contour lines"
+        case .flow: return "Flow field"
+        }
     }
 }
