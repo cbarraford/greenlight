@@ -49,6 +49,21 @@ struct DwimToastBar: View {
 
 // MARK: views
 
+/// Spins a working glyph at the 900ms spinner period while `active` is true; stays still under Reduce Motion.
+struct Spin: ViewModifier {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var still
+    func body(content: Content) -> some View {
+        if active && !still {
+            TimelineView(.animation) { ctx in
+                content.rotationEffect(.degrees(ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360))
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// One step of a run: its status glyph (§9.4: done, working, crashed), title, the command it ran, and its time.
 /// Phosphor prints the state in brackets instead.
 struct StepRow: View, Looked {
@@ -61,7 +76,7 @@ struct StepRow: View, Looked {
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
             Group {
                 if mono { Text(["[ok]", "[..]", "[!!]"][st]).font(ui(DS.TypeRole.body, st == 1 ? .bold : .regular)).foregroundColor(st == 2 ? crashedInk : fg) }
-                else { Image(ds: ["done", "working", "crashed"][st], size: iconSize(DS.TypeRole.body.size)).foregroundColor([dim, working, crashedInk][st]) }
+                else { Image(ds: ["done", "working", "crashed"][st], size: iconSize(DS.TypeRole.body.size)).foregroundColor([dim, working, crashedInk][st]).modifier(Spin(active: st == 1)) }
             }.frame(minWidth: mono ? 32 : DS.Space.s16, alignment: .leading)
                 .accessibilityLabel(s.ok == true ? "Done" : s.ok == false ? "Failed" : "Running")
             VStack(alignment: .leading, spacing: DS.Space.s2) {
@@ -111,7 +126,7 @@ struct FeedPanel: View, Looked {
                 Button { f.open.toggle() } label: {
                     HStack(spacing: DS.Space.s4) {
                         Image(ds: f.open ? "chevron-down" : "chevron-right", size: iconSize(9), medium: true).frame(width: 10)
-                        Image(ds: live ? "working" : "queued", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(live ? working : faint).accessibilityHidden(true)
+                        Image(ds: live ? "working" : "queued", size: iconSize(DS.TypeRole.caption.size)).foregroundColor(live ? working : faint).modifier(Spin(active: live)).accessibilityHidden(true)
                         Text("Live log").font(ui(DS.TypeRole.labelSm))
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundColor(sub).accessibilityLabel(f.open ? "Fold the live log" : "Open the live log")
@@ -213,7 +228,7 @@ struct RunCard: View, Looked {
         if mono { Text("\(Text("\(c.name.lowercased())@greenlight ").foregroundColor(dim))[\(state)]").font(ui(DS.TypeRole.body, .bold)).foregroundColor(fg) }
         else {
             HStack(spacing: DS.Space.s4) {
-                Image(ds: "working", size: iconSize(DS.TypeRole.label.size)).foregroundColor(working).accessibilityHidden(true)
+                Image(ds: "working", size: iconSize(DS.TypeRole.label.size)).foregroundColor(working).modifier(Spin(active: true)).accessibilityHidden(true)
                 Text("\(Text(c.name).foregroundColor(fg)) · \(state.capitalized)")
             }.font(ds(DS.TypeRole.label)).foregroundColor(dim)
         }
@@ -1235,7 +1250,7 @@ struct SettingsView: View {
                 Text("!12 needs your answer; the rest are working.").font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(fg)
                 HStack(spacing: DS.Space.s8) {
                     Label { Text("Needs you") } icon: { Image(ds: "needs", size: iconSize(DS.TypeRole.label.size)) }.font(ds(DS.TypeRole.label)).foregroundColor(StatusInk.needsInk)
-                    Label { Text("Working") } icon: { Image(ds: "working", size: iconSize(DS.TypeRole.label.size)) }.font(ds(DS.TypeRole.label)).foregroundColor(StatusInk.working)
+                    Label { Text("Working") } icon: { Image(ds: "working", size: iconSize(DS.TypeRole.label.size)).modifier(Spin(active: true)) }.font(ds(DS.TypeRole.label)).foregroundColor(StatusInk.working)
                     Spacer(minLength: DS.Space.s8)
                     Text("Answer").font(ds(DS.TypeRole.label)).foregroundColor(Color(accentSet.onSolid, dark: isDark)).padding(.horizontal, DS.Space.s12)
                         .frame(height: DS.Layout.controlHeightMd).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(accent))
@@ -2214,7 +2229,7 @@ struct ChatView: View, Looked {
         } else {
             nameView(n, ds(DS.TypeRole.titleSm))
             if showState && (busy || !c.connected) {  // idle says nothing
-                Label { Text(stateWord.capitalized) } icon: { Image(ds: c.connected ? "working" : "crashed", size: iconSize(DS.TypeRole.label.size)) }
+                Label { Text(stateWord.capitalized) } icon: { Image(ds: c.connected ? "working" : "crashed", size: iconSize(DS.TypeRole.label.size)).modifier(Spin(active: c.connected)) }
                     .font(ds(DS.TypeRole.label)).foregroundColor(c.connected ? working : crashedInk).lineLimit(1).fixedSize()
                     .accessibilityLabel(stateWord)
             }

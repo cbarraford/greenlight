@@ -91,7 +91,7 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 .chips{display:flex;align-items:center;gap:8px;flex-shrink:0;font-variant-numeric:tabular-nums} .chip{display:flex;align-items:center;gap:2px;color:var(--dim)} .chip.k-r{color:var(--r)} .chip:first-child{order:1}  /* the MR ref ends every row: one column */
 /* the status pill (§10.5): tint, glyph, label; neutral states are element.rest */
 .badge{display:flex;align-items:center;gap:4px;flex-shrink:0;height:20px;padding:0 6px;box-sizing:border-box;border-radius:var(--r-full);background:var(--tn-bg,var(--fill));color:var(--tn,var(--dim));font:500 var(--fs-cap)/14px var(--font);white-space:nowrap}
-@keyframes spin{to{transform:rotate(360deg)}} .spin{animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}} .spin,svg[data-icon="working"]{animation:spin .9s linear infinite}
 .tm{position:relative;display:flex;align-items:center;gap:8px;height:28px;padding:0 4px 0 28px;box-sizing:border-box;border-radius:var(--r-sm);color:var(--dim)}
 .tm.on{color:var(--fg)} .tm.ns{margin-top:4px} /* a new set of tabs */
 /* the row's state: the status glyph in its colour (§10.12); no glyph is a quiet ring */
@@ -473,7 +473,7 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 /* motion (§7): reduced motion stops every loop and every movement; a fade is all that's left */
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:1ms!important;animation-iteration-count:1!important;transition-duration:1ms!important}
-  .spin,#shead .ib[aria-busy=true] svg,#card .mg.st svg{animation:none!important}
+  .spin,svg[data-icon="working"],#shead .ib[aria-busy=true] svg,#bfoot .rescan.on svg,#card .mg.st svg{animation:none!important}
   #menu,#card,#dlg form,#toast{animation:fade 150ms ease!important}
 }
 @keyframes fade{from{opacity:0}}

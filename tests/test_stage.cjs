@@ -779,6 +779,17 @@ const { launchBrowser } = require("./js_harness.cjs");
     const srcdoc = await q4.getAttribute("#s iframe", "srcdoc");
     assert.ok(!srcdoc.endsWith("null") && !srcdoc.endsWith("undefined"), `stage.html(${val}) leaked literal string into srcdoc`);
   }
+  // Working tone rings spin on cards as well as the status bar, and stop under reduced motion
+  await q4.evaluate(() => {
+    stage.spec({ title: "Active", kind: "list", items: [{ label: "Build", tone: "now" }] });
+    stage.status("Running checks");
+  });
+  assert.equal(await q4.$eval(".now svg.tone", e => getComputedStyle(e).animationName), "spin");
+  assert.equal(await q4.$eval("#status svg.tone", e => getComputedStyle(e).animationName), "spin");
+  await q4.emulateMedia({ reducedMotion: "reduce" });
+  assert.equal(await q4.$eval(".now svg.tone", e => getComputedStyle(e).animationName), "none");
+  assert.equal(await q4.$eval("#status svg.tone", e => getComputedStyle(e).animationName), "none");
+  await q4.emulateMedia({ reducedMotion: "no-preference" });
   await q4.close();
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

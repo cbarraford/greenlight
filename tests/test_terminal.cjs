@@ -2186,6 +2186,28 @@ test("live agent split events: pane_events attaches sibling split in background 
   assert.equal(await page.evaluate(() => paneOf(tabs[0]).length), 2, "background tab now has 2 split panes");
 });
 
+test("working rings spin on terminal tabs, Elsewhere/Working pills, and sidebar rows, and stop under reduced motion", async page => {
+  // Open two tabs on busy-ws so one tab is focused and one is background, both working
+  await page.evaluate(() => { newTab("/w/busy-ws"); newTab("/w/busy-ws") });
+  const opened = (await posts(page, "open")).slice(-2);
+  const panes = Object.fromEntries(opened.map((o, i) => [o.session, {state: "working", title: `✳ Task ${i + 1}`}]));
+  await page.evaluate(p => term.workspaces({trees: [
+    {ade: "orca", project: "acme/widgets", name: "busy-ws", path: "/w/busy-ws", branch: "busy", main: false, agent: "working", state: "working"},
+    {ade: "orca", project: "acme/widgets", name: "ext-ws", path: "/w/ext-ws", branch: "ext", main: false, external: "claude"},
+  ], panes: p}), panes);
+  const anims = await page.evaluate(() => ({
+    tabActive: getComputedStyle(document.querySelector('#tabs .tab.on .dot.working svg[data-icon="working"]')).animationName,
+    tabBg: getComputedStyle(document.querySelector('#tabs .tab:not(.on) .dot.working svg[data-icon="working"]')).animationName,
+    sideWorking: getComputedStyle(document.querySelector('#tree .ws[data-k="w/w/busy-ws"] .badge.k-b svg[data-icon="working"]')).animationName,
+    sideElsewhere: getComputedStyle(document.querySelector('#tree .ws[data-k="w/w/ext-ws"] .badge.k-b svg[data-icon="working"]')).animationName,
+    alertDot: getComputedStyle(document.querySelector('#tree .s-work .dot.working svg[data-icon="working"]')).animationName,
+  }));
+  assert.deepEqual(anims, {tabActive: "spin", tabBg: "spin", sideWorking: "spin", sideElsewhere: "spin", alertDot: "spin"});
+  await page.emulateMedia({reducedMotion: "reduce"});
+  const reduced = await page.evaluate(() => [...document.querySelectorAll('svg[data-icon="working"]')].map(e => getComputedStyle(e).animationName));
+  assert.ok(reduced.length >= 4 && reduced.every(n => n === "none"), `expected all working rings stopped under reduced motion, got ${reduced}`);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

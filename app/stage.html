@@ -228,7 +228,8 @@ body.past #s.frame::before{padding:var(--ds-space-8) var(--ds-space-24) 0}
 #status[hidden]{display:none}
 #status span{color:var(--now)}  /* what Chief is doing, in the working colour after its glyph (issue 208) */
 #status span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#status svg.tone{flex:none;margin:0;color:var(--now);animation:spin .9s linear infinite}  /* the spinner period: the one thing in progress here */
+#status svg.tone{flex:none;margin:0;color:var(--now)}
+.now svg.tone,#status svg.tone,svg[data-icon="working"]{animation:spin .9s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 body.status #s{padding-bottom:calc(var(--ds-space-24) + var(--ds-space-32))}
 body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--ds-space-32) - 1px);min-height:0;padding-bottom:0}  /* Chief's own page ends above it */
@@ -236,7 +237,7 @@ body.status #s.frame,[data-look] body.status #s.frame{height:calc(100% - var(--d
 [data-look=phosphor] #status svg.tone{display:none}
 [data-look=phosphor] #status span::before{content:"$ ";color:var(--faint)}
 [data-look=phosphor] #status span{color:inherit}
-@media (prefers-reduced-motion: reduce){ #status{animation:fade var(--ds-duration-fast) linear} #status svg.tone{animation:none} }
+@media (prefers-reduced-motion: reduce){ #status{animation:fade var(--ds-duration-fast) linear} .now svg.tone,#status svg.tone,svg[data-icon="working"]{animation:none} }
 /* Chief's own page fills the stage in every look. */
 [data-look] #s.frame{margin:0;padding:0;border:0;background:none;min-height:0;height:100%}
 /* The thinking field (DESIGN.md §10.18): needles scatter from outgoing displays, drift while Chief works, form a rolling
