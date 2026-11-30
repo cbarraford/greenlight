@@ -38,6 +38,11 @@ try:
 except ImportError:  # standalone/partially synced remote host: recording continues without OSC sidecar
     osc = None  # type: ignore[assignment]
 
+try:
+    import microtick
+except ImportError:  # standalone copy: no micro-tick triggers
+    microtick = None  # type: ignore[assignment]
+
 SESSION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 PANE_ID_RE = re.compile(r"^%\d{1,12}$")
 SOCKET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -334,8 +339,32 @@ def _read_coalesced(fd: int, first: bytes, limit: int = COALESCE_BYTES) -> bytes
     return bytes(buf)
 
 
-def _record_osc(session: str, text: str, carry: str, state_home: Path) -> str:
-    """Persist OSC 7501 status and OSC 7577 resume events observed in raw PTY chunks."""
+def _initial_agent_state(session: str, state_home: Path) -> str | None:
+    """The agent state the sidecar last recorded, so a restarted recorder still sees the working → done edge."""
+    if osc is None:
+        return None
+    with contextlib.suppress(Exception):
+        st = (osc.load_session_state(session, home=state_home) or {}).get("status")
+        return osc.status_to_agent_state(st) if st else None
+    return None
+
+
+def trigger_microtick(cwd: str, reason: str) -> bool:
+    """Queue a micro-tick for the pane's workspace when config.json has microticks.local: true. Never raises and
+    never waits on a contended queue lock: the recorder's stream comes first."""
+    if microtick is None or not cwd:
+        return False
+    try:
+        if not microtick.local_enabled():
+            return False
+        return microtick.enqueue(cwd, reason, blocking=False) is not None
+    except Exception:  # noqa: BLE001 - a trigger is a nicety; recording must go on
+        return False
+
+
+def _record_osc(session: str, text: str, carry: str, state_home: Path, seen: dict[str, Any] | None = None) -> str:
+    """Persist OSC 7501 status and OSC 7577 resume events observed in raw PTY chunks. With `seen` ({"agent": state,
+    "cwd": path}), an agent going working → done/waiting queues a micro-tick for its workspace."""
     if osc is None:
         return ""
     events, new_carry = osc.extract_osc_events(text, carry)
@@ -345,6 +374,11 @@ def _record_osc(session: str, text: str, carry: str, state_home: Path) -> str:
     for ev in events:
         if ev["osc"] == 7501:
             update["status"] = None if ev.get("state") == "idle" else {k: v for k, v in ev.items() if k != "osc"}
+            if seen is not None:
+                new = osc.status_to_agent_state(ev)
+                if edge := osc.finish_transition(seen.get("agent"), new):
+                    trigger_microtick(seen.get("cwd") or "", f"pane_{edge}")
+                seen["agent"] = new or seen.get("agent")
         elif ev["osc"] == 7577:
             update["resume"] = {k: v for k, v in ev.items() if k != "osc"}
         elif ev["osc"] in (133, 633) and ev.get("mark") in ("A", "D"):
@@ -388,6 +422,8 @@ def record(
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         osc_carry = ""
         state_home = d.parent
+        seen: dict[str, Any] = {"agent": _initial_agent_state(session, state_home), "cwd": cwd}
+        eof = False
 
         def _handle_stop(_sig: int, _frame: Any) -> None:
             raise _StopRecord()
@@ -400,12 +436,13 @@ def record(
                 except OSError:
                     break
                 if not raw:
+                    eof = True  # the pane closed (pipe-pane toggled off is SIGTERM, not EOF)
                     break
                 ts = int(time.time() * 1000)
                 text = decoder.decode(_read_coalesced(in_fd, raw, limit=chunk_cap), final=False)
                 if not text:
                     continue
-                osc_carry = _record_osc(session, text, osc_carry, state_home)
+                osc_carry = _record_osc(session, text, osc_carry, state_home, seen)
                 rec = json.dumps({"ts": ts, "d": text}, ensure_ascii=False) + "\n"
                 rec_len = len(rec.encode("utf-8"))
                 if has_data and size + rec_len > half:
@@ -420,11 +457,13 @@ def record(
             pass
         tail = decoder.decode(b"", final=True)
         if tail:
-            _record_osc(session, tail, osc_carry, state_home)
+            _record_osc(session, tail, osc_carry, state_home, seen)
             rec = json.dumps({"ts": int(time.time() * 1000), "d": tail}, ensure_ascii=False) + "\n"
             fh.write(rec)
             fh.flush()
             total_written += len(rec.encode("utf-8"))
+        if eof and (agent or seen.get("agent") == "working"):  # an agent pane exited: its workspace may have moved
+            trigger_microtick(cwd, "pane_exit")
     finally:
         if fh is not None and not fh.closed:
             with contextlib.suppress(OSError, ValueError):

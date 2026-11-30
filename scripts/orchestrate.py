@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The deterministic orchestrator: one greenlight run as a Python state machine instead of an LLM session.
 
-    orchestrate.py tick [--json]    adopt → scan/report → state cards → next.cmd → goal backfill → dispatch → cleanup
+    orchestrate.py tick [--json] [--workspace <path>]
+                                    adopt → scan/report → state cards → next.cmd → goal backfill → dispatch → cleanup
     orchestrate.py plan [--json]    the same decisions from the last scan, nothing run (no adopt, scan, cleanup or decide calls)
 
 Each phase is the same step SKILL.md describes, done the same way:
@@ -16,6 +17,9 @@ Each phase is the same step SKILL.md describes, done the same way:
              next action, MR, the lifecycle's Rules verbatim), and always the workspace's state card. The agent is
              next.agent or config agents[0]; on a usage limit the next one takes it with the card and a handoff note.
   cleanup    `cleanup.py apply`
+`tick --workspace <path>` is a micro-tick (microtick.py queues them on a pane finishing or a forge webhook): the same
+scan, then cards, me, plan and act for that one workspace only; adopt and cleanup are left to the scheduled tick.
+It shares orchestrate.lock with the scheduled tick and exits 75 when that lock is held, so the queue retries it.
 The only judgment calls go to decide.py (System One), and only at ambiguous forks: a step that an earlier dispatch
 didn't move (same step at the same commit, or the step's third dispatch), or a free-form goal an agent has already
 worked on. decide.choice picks redispatch / next agent / ask the user; below config orchestrator.min_confidence
@@ -50,6 +54,7 @@ OPTS = {"max_dispatch": 5, "max_forge_actions": 5, "min_confidence": 0.75} | (gr
 LOG = greenlight.STATE / "log.jsonl"
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
 FIX_KIND = {"ci_green": "ci", "no_conflicts": "conflicts", "threads": "threads", "verified": "verify"}  # step → prompts/<kind>.md
+LOCK_BUSY = 75  # EX_TEMPFAIL: `tick --workspace` found another tick holding the lock; microtick.py retries it
 MAX_SAME_STEP = 3  # the third dispatch for one step is a fork, whatever the commit
 FORK = ["dispatch again", "hand it to the next agent", "ask the user"]
 BRIEF = """/goal {goal}
@@ -1489,18 +1494,49 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     return done
 
 
-def tick():
-    out = {"phases": {}}
-    code, text = script("adopt.py", "apply")
-    adopt_failed = bool(code)
-    out["phases"]["adopt"] = {"ok": code == 0, "out": text[-1500:]}
-    code, text = script("greenlight.py", "report")
+def same_path(a, b):
+    """Two workspace paths name the same directory (symlinks, trailing slashes and `~` folded)."""
+    if not a or not b:
+        return False
+    norm = lambda p: os.path.realpath(os.path.expanduser(str(p)))  # noqa: E731
+    return norm(a) == norm(b)
+
+
+def scan_args(workspace=None):
+    """greenlight.py's report argv; a micro-tick passes --workspace only when greenlight.py can scan just one."""
+    return ("report", "--workspace", str(workspace)) if workspace and getattr(greenlight, "SCAN_WORKSPACE", False) else ("report",)
+
+
+def target_rows(rows, workspace):
+    """The scanned rows a micro-tick acts on: only `workspace`'s (every row for a full tick)."""
+    return rows if not workspace else [r for r in rows if same_path(r.get("path"), workspace)]
+
+
+def tick(workspace=None):
+    """One orchestrator run. workspace=<path>: a micro-tick, acting on that workspace only (no adopt, no cleanup:
+    those are fleet-wide and stay on the scheduled tick); the other rows still guard merges as peers."""
+    out: dict = {"phases": {}}
+    if workspace:
+        out["workspace"] = True
+    adopt_failed = False
+    if not workspace:
+        code, text = script("adopt.py", "apply")
+        adopt_failed = bool(code)
+        out["phases"]["adopt"] = {"ok": code == 0, "out": text[-1500:]}
+    code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
         out["error"] = "scan failed: nothing dispatched"
         return out
     res = json.loads((greenlight.STATE / "last.json").read_text())
-    rows = res["rows"]
+    peers = res["rows"]
+    if workspace:
+        keyed(peers)  # card keys depend on every row's name: assign them fleet-wide before narrowing
+    rows = target_rows(peers, workspace)
+    if workspace and not rows:
+        out["skipped"] = "workspace not in the scan"
+        diag.event("phase", phase="target", ok=True, n=0)
+        return out
     cards, moved = phase_cards(rows)
     card_failures = [r for r in rows if r.get("_card_error")]
     out["phases"]["cards"] = {"ok": not card_failures, "moved": moved}
@@ -1509,11 +1545,13 @@ def tick():
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
     acts = plan(rows, cards)
-    done = act(rows, cards, acts)
+    done = act(peers, cards, acts)
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
-    code, text = script("cleanup.py", "apply")
-    out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
+    code = 0
+    if not workspace:
+        code, text = script("cleanup.py", "apply")
+        out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if adopt_failed or card_failures or failures or code or not out["phases"]["me"]["ok"]:
         out["error"] = "; ".join((["adopt failed"] if adopt_failed else []) +
                                   ([f"card refresh failed for {len(card_failures)} workspace(s)"] if card_failures else []) +
@@ -1533,6 +1571,8 @@ def show(out):
              "owners: " + ", ".join(f"{k} {v}" for k, v in sorted((out.get("owners") or {}).items(), key=lambda kv: greenlight.OWNERS.index(kv[0]) if kv[0] in greenlight.OWNERS else 99))]
     if out.get("error"):
         lines.append(f"ERROR: {out['error']}")
+    if out.get("skipped"):
+        lines.append(f"skipped: {out['skipped']}")
     ph = out.get("phases", {})
     for k in ("adopt", "scan", "cleanup"):
         if k in ph and not ph[k]["ok"]:
@@ -1547,6 +1587,16 @@ def show(out):
     print("\n".join(lines))
 
 
+def flag_value(argv, name):
+    """`--name V` or `--name=V` from argv, else None."""
+    for i, a in enumerate(argv):
+        if a == name:
+            return argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else ""
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
     if cmd == "plan":
@@ -1556,15 +1606,20 @@ def main():
             f"{a['do']:8} {a['ws']}: " + (a.get("goal") or " ".join(a.get("cmd") or []) or a.get("why") or a.get("sig") or "") for a in acts))
     elif cmd == "tick":
         global TICK_LOCK_FD
+        workspace = flag_value(sys.argv, "--workspace")
+        if "--workspace" in sys.argv and not workspace:
+            sys.exit("usage: orchestrate.py tick [--json] [--workspace <path>]")
         greenlight.STATE.mkdir(parents=True, exist_ok=True)
         with open(greenlight.STATE / "orchestrate.lock", "w") as lk:
             try:
                 fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return print("another tick is running: skipped")
+                print("another tick is running: skipped")
+                # a micro-tick asks to be retried (EX_TEMPFAIL); the scheduled tick's skip stays a success
+                sys.exit(LOCK_BUSY if workspace else 0)
             TICK_LOCK_FD = lk.fileno()
             try:
-                out = tick()
+                out = tick(workspace)
             finally:
                 TICK_LOCK_FD = None
         print(json.dumps(out, indent=1) if "--json" in sys.argv else "", end="")
