@@ -62,8 +62,9 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 #shead{display:flex;align-items:center;gap:2px;height:44px;flex-shrink:0;padding:0 8px 0 12px}
 #shead .ttl{flex:0 1 auto;height:28px;border:0;padding:0 8px;margin-left:-8px;border-radius:var(--r-sm);background:none;color:var(--fg);min-width:0;overflow:hidden;text-overflow:ellipsis;font:600 var(--fs-body)/16px var(--font);white-space:nowrap}
 #shead .ttl:hover{background:var(--fill)} #shead .sp{flex:1}
-#shead .host{display:block;flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:20px;box-sizing:border-box;height:20px;margin-right:4px;padding:0 8px 0 6px;border-radius:var(--r-full);background:var(--fill);color:var(--dim);font:500 var(--fs-cap)/14px var(--font)}
-#shead .ib{width:24px;height:24px} #shead .ttl{flex-shrink:1;min-width:80px} #shead .host{min-width:36px;line-height:20px}
+#shead .host{display:inline-flex;align-items:center;gap:4px;flex-shrink:1;min-width:36px;overflow:hidden;box-sizing:border-box;height:20px;margin-right:4px;padding:0 8px 0 6px;border-radius:var(--r-full);background:var(--fill);color:var(--dim);font:500 var(--fs-cap)/14px var(--font)}
+#shead .host span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#shead .ib{width:24px;height:24px} #shead .ttl{flex-shrink:1;min-width:80px}
 #jump{display:flex;align-items:center;gap:8px;flex-shrink:0;height:28px;margin:4px 8px 8px;padding:0 4px 0 8px;border:0;border-radius:var(--r-sm);background:var(--field);box-shadow:inset 0 0 0 1px var(--line);color:var(--faint);font:inherit;text-align:left}
 #jump:hover{box-shadow:inset 0 0 0 1px var(--line-h)} #jump span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--faint)}
 #jump kbd,#pal kbd,#card kbd,#drop kbd{display:inline-flex;align-items:center;height:16px;padding:0 4px;border-radius:var(--r-xs);box-shadow:inset 0 0 0 1px var(--line);color:var(--dim)}
@@ -112,6 +113,20 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 .hchips{display:flex;flex-wrap:wrap;gap:4px;padding:4px 4px 0}
 .hchip{display:flex;align-items:center;gap:4px;height:24px;padding:0 8px 0 6px;border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)}
 .hchip:hover{background:var(--fill-h);color:var(--fg)} .hchip.on{background:var(--fill-a);color:var(--fg)}
+#shead .host.k-o,.hchip.k-o{background:var(--ds-status-needs-bg);color:var(--ds-status-needs-fg);box-shadow:inset 0 0 0 1px var(--ds-status-needs-border)}
+#shead .host.k-r,.hchip.k-r{background:var(--ds-status-crashed-bg);color:var(--ds-status-crashed-fg);box-shadow:inset 0 0 0 1px var(--ds-status-crashed-border)}
+.hchip.k-o:hover{background:var(--ds-status-needs-bg);color:var(--ds-status-needs-fg);box-shadow:inset 0 0 0 1px var(--ds-status-needs-solid)}
+.hchip.k-r:hover{background:var(--ds-status-crashed-bg);color:var(--ds-status-crashed-fg);box-shadow:inset 0 0 0 1px var(--ds-status-crashed-solid)}
+.hchip.k-o .dot,.hchip.k-r .dot{color:currentColor}
+#card[data-kind="host"]{width:280px;gap:var(--ds-space-8);font-variant-numeric:tabular-nums}
+#card .hm-rows{display:grid;gap:var(--ds-space-8)}
+#card .hm-row{display:grid;gap:var(--ds-space-2)}
+#card .hm-top{display:grid;grid-template-columns:40px 1fr auto;align-items:center;gap:var(--ds-space-8);font:500 var(--fs-lbl)/16px var(--font)}
+#card .hm-top .ubar{width:100%}
+#card .hm-top .hm-pct{min-width:36px;text-align:right;font-variant-numeric:tabular-nums}
+#card .hm-sub{padding-left:48px;color:var(--dim);font:400 var(--fs-cap)/14px var(--font);font-variant-numeric:tabular-nums}
+#card .hm-why{display:flex;align-items:center;gap:var(--ds-space-4);padding-top:var(--ds-space-4);border-top:1px solid var(--hair);font:500 var(--fs-cap)/14px var(--font)}
+#card .hm-empty{color:var(--dim);font:400 var(--fs-lbl)/16px var(--font)}
 /* a host that can't be reached: a crashed caption and Retry on its row (§10.12) */
 .lost{display:flex;align-items:center;gap:4px;padding-left:20px;color:var(--r);font:400 var(--fs-cap)/14px var(--font)} .lost span{flex:1}
 .lost button{height:24px;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)} .lost button:hover{background:var(--fill-h)}
@@ -1292,7 +1307,7 @@ function syncChildren(parent, next){
 }
 function patchNode(oldEl, newEl, container){
   if (oldEl.className !== newEl.className) oldEl.className = newEl.className;
-  for (const a of ["title", "aria-selected", "aria-expanded", "aria-label"]) {
+  for (const a of ["title", "aria-selected", "aria-expanded", "aria-label", "data-host"]) {
     const v = newEl.getAttribute(a);
     if (v === null) { if (oldEl.hasAttribute(a)) oldEl.removeAttribute(a) }
     else if (oldEl.getAttribute(a) !== v) oldEl.setAttribute(a, v);
@@ -1417,7 +1432,7 @@ function showMenu(e, items, head){
   m.querySelector("button:not(:disabled)")?.focus();
 }
 // a workspace's card: what it is and how it's doing (git facts arrive from dash.py tree info), then what you can do with it
-let cardWs = null, cardHover = false, noAskDel = false;
+let cardWs = null, cardHost = null, cardHover = false, noAskDel = false;
 const dur = ms => { const s = (Date.now() - ms) / 1000; return s < 60 ? "now" : s < 3600 ? `${s / 60 | 0}m` : s < 86400 ? `${s / 3600 | 0}h` : `${s / 86400 | 0}d` };
 const ago = ms => dur(ms) === "now" ? "just now" : dur(ms) + " ago";
 const when = ms => ms ? `<span title="${new Date(ms).toLocaleString()}">${ago(ms)}</span>` : "";
@@ -1526,7 +1541,7 @@ function wsMenu(e, ws, w){
     if (!(Date.now() - (sugg.get(pk)?.at || 0) < 60e3)) post({cmd: "suggest", name: pk});
   }
   c.append(...top, acts, ...life.filter(x => !rec.includes(x)), st, ...mt.innerHTML ? [mt] : [], pr, ft); drawNext(); drawRec();
-  c.setAttribute("aria-label", w.name); c.hidden = false; cardWs = ws; cardHover = !!e.hover;
+  c.dataset.kind = "ws"; c.setAttribute("aria-label", w.name); c.hidden = false; cardWs = ws; cardHost = null; cardHover = !!e.hover;
   const r = e.currentTarget?.getBoundingClientRect?.() || {right: e.clientX, top: e.clientY};
   c.style.left = (r.right + 8 + c.offsetWidth > innerWidth - 6 ? Math.max(6, innerWidth - c.offsetWidth - 6) : r.right + 8) + "px";
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
@@ -1735,8 +1750,81 @@ async function treeDone(o){
   } else if (o.error) ask({icon: "warn", title: o.op === "rm" ? `Couldn't delete ${wsName(o.path)}` : "Couldn't save the goal", text: esc(o.error), cancel: false});
   else if (o.op === "rm") { if (o.warn) toast(o.warn); facts.delete(o.path); wsTabs(o.path).forEach(t => closeTab(t, {end: true})); if (cardWs === o.path) $("card").hidden = true }
 }
-addEventListener("mousedown", e => { if (!e.target.closest("#menu")) $("menu").hidden = true; if (!e.target.closest("#card, #menu, #dlg")) { clearTimeout(hoverT); $("card").hidden = true } else cardHover = false }, true);
-// hover: resting on a workspace row opens its card (sooner when one is already up). A card that hover opened stays while the pointer is on
+addEventListener("mousedown", e => { if (!e.target.closest("#menu")) $("menu").hidden = true; if (!e.target.closest("#card, #menu, #dlg")) { clearTimeout(hoverT); $("card").hidden = true; cardHost = null } else cardHover = false }, true);
+// host resource metrics: keyed by host name ("local" or ssh host), piggybacked on trees/snapshot & bridge updates
+let hostMetrics = {};
+const hostNameOf = h => !h ? HOST : h[0] === "@" ? h.slice(1) : h;
+const hostMetricsFor = h => hostMetrics[hostNameOf(h)] || null;
+const hostLevel = h => { const l = hostMetricsFor(h)?.level; return l === "critical" || l === "warn" ? l : "ok" };
+const hostTone = lvl => lvl === "critical" ? "k-r" : lvl === "warn" ? "k-o" : "";
+const hostIcon = (lvl, px = 12) => lvl === "critical" ? dsIconHTML("crashed-fill", px) : lvl === "warn" ? dsIconHTML("needs-fill", px) : "";
+const hostBarTone = lvl => lvl === "critical" ? "full" : lvl === "warn" ? "near" : "";
+function hostBadgeLabel(m, lvl){
+  const r = m?.reasons?.[0];
+  if (r === "ram" || r === "mem") return m?.mem?.pct != null ? `RAM ${Math.round(m.mem.pct)}%` : "RAM";
+  if (r === "disk") return m?.disk?.pct != null ? `Disk ${Math.round(m.disk.pct)}%` : "Disk";
+  if (r === "cpu") return m?.cpu?.pct != null ? `CPU ${Math.round(m.cpu.pct)}%` : "CPU";
+  if (r === "swap") return m?.swap?.pct != null ? `Swap ${Math.round(m.swap.pct)}%` : "Swap";
+  return lvl === "critical" ? "Critical" : "Warn";
+}
+function hostReasonText(m){
+  const names = (m?.reasons || []).map(r => r === "cpu" ? "CPU" : (r === "ram" || r === "mem") ? "RAM" : r === "disk" ? "disk" : r === "swap" ? "swap" : r);
+  if (!names.length) return "";
+  return (m.level === "critical" ? "Critical: " : "High ") + names.join(", ");
+}
+function hostCardContent(c, hostName){
+  const m = hostMetricsFor(hostName), display = hostName === "local" ? LOCALNAME : hostName;
+  const lvl = m?.level === "critical" ? "critical" : m?.level === "warn" ? "warn" : "ok";
+  const tone = hostTone(lvl);
+  c.replaceChildren();
+  const pill = lvl !== "ok"
+    ? `<span class="pill ${tone}">${hostIcon(lvl, 12)}${lvl === "critical" ? "Critical" : "Warning"}</span>`
+    : (m ? `<span class="pill k-dim">Healthy</span>` : "");
+  c.insertAdjacentHTML("beforeend", `<div class="hd"><b>${esc(display)}</b>${pill}</div>`);
+  if (!m) { c.append(el("div", "hm-empty", "Open a shell to read metrics")); return }
+  const rows = el("div", "hm-rows");
+  const addRow = (label, pctVal, pctText, sub, compLvl) => {
+    const w = Math.max(0, Math.min(100, Number(pctVal) || 0));
+    const bt = hostBarTone(compLvl), rowTone = hostTone(compLvl);
+    const bar = `<span class="ubar"${bt ? ` data-tone="${bt}"` : ""}><i style="width:${w}%"></i></span>`;
+    rows.append(el("div", "hm-row",
+      `<div class="hm-top"><span>${esc(label)}</span>${bar}<span class="hm-pct${rowTone ? " " + rowTone : ""}">${esc(pctText)}</span></div>`
+      + (sub ? `<div class="hm-sub">${esc(sub)}</div>` : "")));
+  };
+  if (m.cpu) {
+    const pct = m.cpu.pct != null ? m.cpu.pct : (m.cpu.load1 != null && m.cpu.cores ? Math.min(100, (m.cpu.load1 / m.cpu.cores) * 100) : 0);
+    const pctText = m.cpu.pct != null ? `${Math.round(m.cpu.pct)}%` : (m.cpu.load1 != null ? `${Number(m.cpu.load1).toFixed(1)}` : "—");
+    const sub = [m.cpu.load1 != null ? `load ${Number(m.cpu.load1).toFixed(2)}` : "", m.cpu.cores ? `${m.cpu.cores} cores` : ""].filter(Boolean).join(" · ");
+    addRow("CPU", pct, pctText, sub, m.cpu.level);
+  }
+  if (m.mem) addRow("RAM", m.mem.pct, `${Math.round(m.mem.pct)}%`, `${Number(m.mem.used_gb).toFixed(1)} / ${Number(m.mem.total_gb).toFixed(1)} GB`, m.mem.level);
+  if (m.disk) addRow("Disk", m.disk.pct, `${Math.round(m.disk.pct)}%`, `${Number(m.disk.free_gb).toFixed(1)} GB free / ${Number(m.disk.total_gb).toFixed(1)} GB`, m.disk.level);
+  if (m.swap && Number(m.swap.total_gb) > 0) addRow("Swap", m.swap.pct, `${Math.round(m.swap.pct)}%`, `${Number(m.swap.used_gb).toFixed(1)} / ${Number(m.swap.total_gb).toFixed(1)} GB`, m.swap.level);
+  c.append(rows);
+  const why = hostReasonText(m);
+  if (why) c.append(el("div", `hm-why${tone ? " " + tone : ""}`, hostIcon(lvl, 12) + `<span>${esc(why)}</span>`));
+}
+function hostCard(e, hostName){
+  clearTimeout(hoverT);
+  const c = $("card");
+  hostCardContent(c, hostName);
+  c.dataset.kind = "host"; c.setAttribute("aria-label", `${hostName === "local" ? LOCALNAME : hostName} metrics`);
+  c.hidden = false; cardWs = null; cardHost = hostName; cardHover = !!e.hover;
+  const r = e.currentTarget?.getBoundingClientRect?.() || {right: e.clientX || 0, top: e.clientY || 0};
+  const sideRight = $("side")?.getBoundingClientRect?.().right || 0;
+  const anchorRight = Math.max(r.right, sideRight);
+  c.style.left = (anchorRight + 8 + c.offsetWidth > innerWidth - 6 ? Math.max(6, innerWidth - c.offsetWidth - 6) : anchorRight + 8) + "px";
+  c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
+}
+function applyHostMetrics(raw, redraw = true){
+  if (!raw || typeof raw !== "object") return;
+  if ("level" in raw || "cpu" in raw || "mem" in raw || "disk" in raw) hostMetrics[HOST] = raw;
+  else for (const [k, v] of Object.entries(raw)) if (k && v && typeof v === "object") hostMetrics[k] = v;
+  syncHeadHost();
+  if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
+  if (redraw) render();
+}
+// hover: resting on a workspace or host row opens its card (sooner when one is already up). A card that hover opened stays while the pointer is on
 // the sidebar (its rows, its gaps, the resize edge) or the card and its menu, and closes once it's over the terminal side (issue 178).
 // Using the card (any click in it) or a right-click keeps it until Esc or a click outside.
 let hoverT = 0, hoverRow = null, pt = [0, 0], was = [0, 0];
@@ -1747,14 +1835,21 @@ const aiming = () => {
   const b = c.getBoundingClientRect(), dx = pt[0] - was[0], gap = b.left - pt[0], k = (pt[1] - was[1]) / dx;
   return dx > 0 && gap > 0 && k >= (b.top - pt[1]) / gap && k <= (b.bottom - pt[1]) / gap;
 };
-const unhover = () => { clearTimeout(hoverT); if (cardHover && !$("card").hidden) hoverT = setTimeout(() => { if (cardHover) $("card").hidden = true }, 250) };
+const unhover = () => { clearTimeout(hoverT); if (cardHover && !$("card").hidden) hoverT = setTimeout(() => { if (cardHover) { $("card").hidden = true; cardHost = null } }, 250) };
 addEventListener("mouseover", e => {
   if (e.target.closest("#card, #menu")) return clearTimeout(hoverT);
   if (!e.target.closest("#side, #sdv")) { hoverRow = null; return unhover() }  // the terminal, its tabs: not where the card belongs
-  const r = e.target.closest(".ws"); if (r && r === hoverRow) return;  // on a gap it goes on: clearing hoverT drops a pending close
+  const r = e.target.closest(".ws, .hchip, #shead .host"); if (r && r === hoverRow) return;  // on a gap it goes on: clearing hoverT drops a pending close
   hoverRow = r; clearTimeout(hoverT);
   if (r?._ws && r._ws === cardWs && !$("card").hidden) return;  // already showing (or the sidebar re-rendered under the pointer)
+  if (r?.dataset?.host && r.dataset.host === cardHost && !$("card").hidden) return;
   const c = $("card"), quiet = !e.buttons && $("menu").hidden && $("dlg").hidden && $("pal").hidden && (c.hidden || cardHover);
+  if (r?.dataset?.host && quiet) {
+    const hn = r.dataset.host;
+    const go = () => hoverRow === r && r.isConnected && hostCard({currentTarget: r, hover: true}, hn);
+    c.hidden ? hoverT = setTimeout(go, 350) : aiming() ? hoverT = setTimeout(go, 180) : go();
+    return;
+  }
   const go = () => hoverRow === r && r.isConnected && wsInfo(r._ws) && wsMenu({currentTarget: r, hover: true}, r._ws, wsInfo(r._ws));
   // ponytail: fixed delays (350ms to open, 0 to switch, 180ms when aiming); tune here if it feels off
   if (r?._ws && quiet) c.hidden ? hoverT = setTimeout(go, 350) : aiming() ? hoverT = setTimeout(go, 180) : go();
@@ -2036,11 +2131,17 @@ function renderSide(){
   if (!isShut("§host")) {
     const idle = el("div", "hchips"); idle.dataset.k = "hchips"; idle.dataset.box = "1";
     for (const h of homes()) {
-      const n = wsTabs(h).length;
-      if (!n) { const c = el("button", "hchip" + (h === curWs ? " on" : "")); c.type = "button"; c.title = `New shell on ${wsName(h)}`;
-        c.dataset.k = "h" + h; c.append(el("span", "dot")); c.append(wsName(h)); c.onclick = () => openWs(h); c.oncontextmenu = e => { e.preventDefault(); wsMenu(e, h) }; idle.append(c); continue }
+      const n = wsTabs(h).length, hn = hostOf(h), lvl = hostLevel(h), tone = hostTone(lvl);
+      if (!n) { const c = el("button", "hchip" + (h === curWs ? " on" : "") + (tone ? " " + tone : "")); c.type = "button"; c.dataset.host = hn; c.setAttribute("aria-label", `New shell on ${wsName(h)}`);
+        c.dataset.k = "h" + h; const dot = el("span", "dot"); if (lvl !== "ok") dot.innerHTML = hostIcon(lvl, 12);
+        c.append(dot); c.append(wsName(h)); c.onclick = () => openWs(h); c.oncontextmenu = e => { e.preventDefault(); wsMenu(e, h) }; idle.append(c); continue }
       const at = rows.length; wsRow(h);
-      const l1 = rows[at].querySelector(".l1"); l1.querySelector(".dot").classList.add("live");
+      rows[at].dataset.host = hn; rows[at].removeAttribute("title");
+      const l1 = rows[at].querySelector(".l1"), dot = l1.querySelector(".dot");
+      if (lvl !== "ok") {
+        dot.classList.add(lvl === "critical" ? "crashed" : "needs"); dot.innerHTML = hostIcon(lvl, 12);
+        l1.lastChild.before(el("span", `badge ${tone}`, hostIcon(lvl, 12) + esc(hostBadgeLabel(hostMetricsFor(hn), lvl))));
+      } else { dot.classList.add("live") }
       l1.lastChild.before(iconBtn("ca", "Close all", `Close ${n} terminal${n > 1 ? "s" : ""} on ${wsName(h)}`, () => wsTabs(h).forEach(closeTab)));
       const lost = wsTabs(h).flatMap(paneOf).filter(p => p.dead);  // ssh lost it (exit 255): say so on the host's row, with Retry
       if (lost.length) { const c = el("div", "lost", g16(G.bad) + `<span>Can't reach ${esc(wsName(h))}</span>`), b = Object.assign(el("button", "", "Retry"), {type: "button"});
@@ -2265,7 +2366,15 @@ function toggleSide(cut){
   slideTimer = setTimeout(() => { if (sliding === anim) { anim.cancel(); end(); } }, slide * 1000 + 120);
 }
 if (q.get("side") === "1") { document.body.classList.remove("noside"); post({cmd: "side", open: true, boot: true}) }  // a Basement window opens with it out: no slide in, no refit
-if (HOST !== "local") $("shead").append(el("span", "host", esc(HOST)));
+const headHost = HOST !== "local" ? el("span", "host") : null;
+function syncHeadHost(){
+  if (!headHost) return;
+  const lvl = hostLevel(HOST);
+  headHost.classList.toggle("k-o", lvl === "warn");
+  headHost.classList.toggle("k-r", lvl === "critical");
+  headHost.innerHTML = hostIcon(lvl, 12) + `<span>${esc(HOST)}</span>`;
+}
+if (headHost) { headHost.dataset.host = HOST; $("shead").append(headHost); syncHeadHost() }
 const waitB = Object.assign(el("button", "wait"), {type: "button", hidden: true, title: "Go to the first agent waiting on you"});
 // Refresh: busy (after 200ms, for 400ms at least: DESIGN.md §7 spinners) until the trees come back, 15s at most
 const refreshB = iconBtn("ib", I.refresh(16), "Refresh workspaces", () => { post({cmd: "trees"}); refreshing(true) });
@@ -3313,13 +3422,14 @@ window.term = {
   closeAll: () => { restored = false; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; lastScrollTab = lastScrollWs = null; return out },
-  workspaces: o => { basementFoot(o?.usage); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
+  workspaces: o => { basementFoot(o?.usage); if (o?.hostMetrics) applyHostMetrics(o.hostMetrics, false); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
     Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {}); const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);
     applyPaneEvents(o?.pane_events);
     setTitle(); render(); if (!$("pal").hidden) palRender(); autoRun() },
+  setHostMetrics: m => applyHostMetrics(m, true),
   palette: open => restored && palette(open),
 };
 // Auto-run (Settings › Repositories › Auto-run): dash.py marks a move `auto` (its prompt plus what the run may do; merge: true).

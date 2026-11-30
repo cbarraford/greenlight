@@ -60,6 +60,7 @@ final class Core: ObservableObject {
         }
         both(\.model, \.$model); both(\.effort, \.$effort); both(\.modelFallbacks, \.$modelFallbacks); both(\.name, \.$name); both(\.verbose, \.$verbose)
         both(\.liveLine, \.$liveLine); both(\.vim, \.$vim); both(\.vimStart, \.$vimStart); both(\.look, \.$look); both(\.sent, \.$sent)
+        hostMetrics = m.hostMetrics
         $settingsOpen.filter { $0 }.sink { [weak self, weak m] _ in m?.settingsOpen = true; DispatchQueue.main.async { self?.settingsOpen = false } }.store(in: &subs)
     }
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
@@ -271,6 +272,15 @@ final class Core: ObservableObject {
     var usageCappedHarnesses = Set<String>()
     var localLimitUntil = [String: Date]()
     func updateUsageCaps(_ usage: [[String: Any]]?) { usageCappedHarnesses = cappedHarnessesFromUsage(usage) }
+    /// Live host resource readings keyed by host name (`"local"` or SSH host), from dash.py / term_bridge.py.
+    @Published var hostMetrics: [String: HostMetricsSnapshot] = [:]
+    func updateHostMetrics(_ raw: Any?, defaultHost: String = host) {
+        let parsed = parseHostMetricsMap(raw, defaultHost: defaultHost)
+        guard !parsed.isEmpty else { return }
+        var next = hostMetrics
+        for (k, v) in parsed { next[k] = v }
+        if next != hostMetrics { hostMetrics = next }
+    }
     func isLocallyCapped(_ harness: String, now: Date = Date()) -> Bool {
         if let until = localLimitUntil[harness], until > now { return true }
         return usageCappedHarnesses.contains(harness)
@@ -450,6 +460,7 @@ final class Core: ObservableObject {
     @Published var missed = 0  // replies and pings that landed while the chat was hidden: the dashboard toggle's badge
     @Published var greenlightEveryLoading = false  // the schedule is being read; greenlightEveryNote says why the last read or save failed
     @Published var ctxOpen = false  // the chat footer's Context popover
+    @Published var hostMetricsOpen = false  // the chat header's host resource metrics popover
     var reloadFluid: () -> Void = {}
     // Empty: the bundled dashboard.html.
     @Published var customPage = false  // Settings' Source is Custom while its location field is still empty

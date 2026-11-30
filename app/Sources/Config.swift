@@ -271,6 +271,9 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
         out["scan_error"] = err
     }
     out["usage"] = usageOf(primary, secondary)
+    if let hm = hostMetricsOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost) {
+        out["hostMetrics"] = hm
+    }
     // each host's own times: the max above would hide a frozen half under "Live", and another host's scan must not settle this one's hexes
     out["halves"] = [(primary, primaryHost), (secondary, secondaryHost)].compactMap { s, h -> [String: Any]? in
         guard let s else { return nil }
@@ -337,6 +340,9 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     var out: [String: Any] = ["trees": merged, "panes": panes, "repoHosts": hosts]
     if !pEvents.isEmpty { out["pane_events"] = pEvents }
     out["usage"] = usageOf(primary, secondary)
+    if let hm = hostMetricsOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost) {
+        out["hostMetrics"] = hm
+    }
     let scan = primary?["scanned"] != nil ? primary : secondary  // the Basement footer's scan facts, all from one host: greenlight's, else the Mac's
     for k in ["ts", "scanned", "scan_error"] { out[k] = scan?[k] }
     // whether each host's listing was complete (dash.py trees: tmux and every ADE answered): unknown on either is unknown, as a
@@ -352,11 +358,185 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
 func treesToPublish(server: inout [String: Any]?, local: inout [String: Any]?, merge: Bool, primaryHost: String,
                     serverPending: Bool = false, localPending: Bool = false) -> [String: Any]? {
     var obj = merge && local != nil ? mergeTreesPayload(server, local, primaryHost: primaryHost, secondaryHost: "local") : server ?? local
+    let secForMetrics: [String: Any]? = merge ? local : (server == nil ? local : nil)
+    if let hm = hostMetricsOf(server, secForMetrics, primaryHost: primaryHost, secondaryHost: "local") {
+        obj?["hostMetrics"] = hm
+    }
     // a host's first trees still coming: its sessions are unknown (terminal.html waits, and keeps an attached agent's tab)
     if merge && (server == nil && serverPending || local == nil && localPending) { obj?["hostsPending"] = true }
     server?["panes"] = nil; local?["panes"] = nil
     server?["pane_events"] = nil; local?["pane_events"] = nil
     return obj
+}
+
+// MARK: host resource metrics
+
+enum HostMetricsLevel: String, Sendable, Equatable, Comparable {
+    case ok, warn, critical
+    private var rank: Int { self == .critical ? 2 : (self == .warn ? 1 : 0) }
+    static func < (lhs: HostMetricsLevel, rhs: HostMetricsLevel) -> Bool { lhs.rank < rhs.rank }
+    init(raw: String?) {
+        switch raw {
+        case "critical": self = .critical
+        case "warn": self = .warn
+        default: self = .ok
+        }
+    }
+}
+
+struct HostMetricsSnapshot: Sendable, Equatable {
+    struct Cpu: Sendable, Equatable {
+        let pct: Double?
+        let load1: Double?
+        let cores: Int
+        let level: HostMetricsLevel
+    }
+    struct Mem: Sendable, Equatable {
+        let usedGb: Double
+        let totalGb: Double
+        let pct: Double
+        let level: HostMetricsLevel
+    }
+    struct Disk: Sendable, Equatable {
+        let freeGb: Double
+        let totalGb: Double
+        let pct: Double
+        let level: HostMetricsLevel
+    }
+    let level: HostMetricsLevel
+    let reasons: [String]
+    let ts: Int
+    let cpu: Cpu?
+    let mem: Mem?
+    let swap: Mem?
+    let disk: Disk?
+
+    init(level: HostMetricsLevel, reasons: [String], ts: Int, cpu: Cpu?, mem: Mem?, swap: Mem?, disk: Disk?) {
+        self.level = level; self.reasons = reasons; self.ts = ts
+        self.cpu = cpu; self.mem = mem; self.swap = swap; self.disk = disk
+    }
+
+    init?(dict: [String: Any]) {
+        func dbl(_ v: Any?) -> Double? {
+            if v is Bool { return nil }
+            if let d = v as? Double { return d }
+            if let i = v as? Int { return Double(i) }
+            return (v as? NSNumber)?.doubleValue
+        }
+        func int(_ v: Any?) -> Int? {
+            if v is Bool { return nil }
+            if let i = v as? Int { return i }
+            return (v as? NSNumber)?.intValue
+        }
+        let cpuObj = (dict["cpu"] as? [String: Any]).flatMap { c -> Cpu? in
+            let pct = dbl(c["pct"]), load1 = dbl(c["load1"]), cores = int(c["cores"]) ?? 1
+            guard pct != nil || load1 != nil else { return nil }
+            return Cpu(pct: pct, load1: load1, cores: max(1, cores), level: HostMetricsLevel(raw: c["level"] as? String))
+        }
+        func parseMem(_ raw: Any?) -> Mem? {
+            guard let m = raw as? [String: Any], let used = dbl(m["used_gb"]), let total = dbl(m["total_gb"]), let pct = dbl(m["pct"]) else { return nil }
+            return Mem(usedGb: used, totalGb: total, pct: pct, level: HostMetricsLevel(raw: m["level"] as? String))
+        }
+        let memObj = parseMem(dict["mem"])
+        let swapObj = parseMem(dict["swap"])
+        let diskObj = (dict["disk"] as? [String: Any]).flatMap { d -> Disk? in
+            guard let free = dbl(d["free_gb"]), let total = dbl(d["total_gb"]), let pct = dbl(d["pct"]) else { return nil }
+            return Disk(freeGb: free, totalGb: total, pct: pct, level: HostMetricsLevel(raw: d["level"] as? String))
+        }
+        let rawLevel = dict["level"] as? String
+        guard rawLevel != nil || cpuObj != nil || memObj != nil || swapObj != nil || diskObj != nil else { return nil }
+        let compWorst = [cpuObj?.level, memObj?.level, swapObj?.level, diskObj?.level].compactMap { $0 }.max() ?? .ok
+        self.level = max(HostMetricsLevel(raw: rawLevel), compWorst)
+        self.reasons = (dict["reasons"] as? [String]) ?? []
+        self.ts = int(dict["ts"]) ?? 0
+        self.cpu = cpuObj
+        self.mem = memObj
+        self.swap = swapObj
+        self.disk = diskObj
+    }
+
+    var cpuBarFraction: Double {
+        guard let c = cpu else { return 0 }
+        if let pct = c.pct { return min(max(pct / 100.0, 0), 1) }
+        if let l = c.load1, c.cores > 0 { return min(max(l / Double(c.cores), 0), 1) }
+        return 0
+    }
+
+    var cpuSummary: String? {
+        guard let c = cpu else { return nil }
+        var parts = [String]()
+        if let pct = c.pct { parts.append("\(Int(pct.rounded()))%") }
+        if let l = c.load1 { parts.append(String(format: "load %.2f", l)) }
+        parts.append("\(c.cores)c")
+        return parts.joined(separator: " · ")
+    }
+
+    var memSummary: String? {
+        mem.map { String(format: "%.1f / %.1f GB (%d%%)", $0.usedGb, $0.totalGb, Int($0.pct.rounded())) }
+    }
+
+    var swapSummary: String? {
+        swap.flatMap { $0.totalGb > 0 ? String(format: "%.1f / %.1f GB (%d%%)", $0.usedGb, $0.totalGb, Int($0.pct.rounded())) : nil }
+    }
+
+    var diskSummary: String? {
+        disk.map { String(format: "%.1f GB free / %.1f GB (%d%%)", $0.freeGb, $0.totalGb, Int($0.pct.rounded())) }
+    }
+
+    var reasonSummary: String? {
+        guard !reasons.isEmpty else { return nil }
+        let names = reasons.map { r -> String in
+            switch r.lowercased() {
+            case "cpu": return "CPU"
+            case "ram", "mem": return "RAM"
+            case "disk": return "disk"
+            case "swap": return "swap"
+            default: return r
+            }
+        }
+        return (level == .critical ? "Critical: " : "High ") + names.joined(separator: ", ")
+    }
+}
+
+private func isSingleHostMetrics(_ raw: [String: Any]) -> Bool {
+    raw["level"] is String || raw["cpu"] != nil || raw["mem"] != nil || raw["disk"] != nil || raw["swap"] != nil
+}
+
+/// Normalizes a payload's `"hostMetrics"` (either a single-host dict from `dash.py` or an already host-keyed map)
+/// into a host-keyed dictionary `{ "<host>": { ... } }`.
+func extractHostMetrics(_ payload: [String: Any]?, host targetHost: String) -> [String: [String: Any]] {
+    guard let raw = payload?["hostMetrics"] as? [String: Any] else { return [:] }
+    let key = targetHost.isEmpty ? "local" : targetHost
+    if isSingleHostMetrics(raw) { return [key: raw] }
+    var out = [String: [String: Any]]()
+    for (k, v) in raw {
+        if let d = v as? [String: Any], !k.isEmpty { out[k] = d }
+    }
+    return out
+}
+
+/// Combines primary and secondary host metrics into one host-keyed map (`{ "<primaryHost>": {...}, "local": {...} }`).
+func hostMetricsOf(_ primary: [String: Any]?, _ secondary: [String: Any]?, primaryHost: String, secondaryHost: String) -> [String: [String: Any]]? {
+    var out = extractHostMetrics(secondary, host: secondaryHost)
+    for (k, v) in extractHostMetrics(primary, host: primaryHost) { out[k] = v }
+    return out.isEmpty ? nil : out
+}
+
+/// Parses a host-keyed (or single-host) metrics dictionary into typed `HostMetricsSnapshot` entries.
+func parseHostMetricsMap(_ raw: Any?, defaultHost: String = host) -> [String: HostMetricsSnapshot] {
+    guard let dict = raw as? [String: Any] else { return [:] }
+    let normalized = extractHostMetrics(["hostMetrics": dict], host: defaultHost)
+    var out = [String: HostMetricsSnapshot]()
+    for (k, v) in normalized {
+        if let snap = HostMetricsSnapshot(dict: v) { out[k] = snap }
+    }
+    return out
+}
+
+/// Looks up a host's metrics entry, normalizing `""` to `"local"`.
+func hostMetricsEntry(in map: [String: HostMetricsSnapshot], for targetHost: String) -> HostMetricsSnapshot? {
+    let key = targetHost.isEmpty ? "local" : targetHost
+    return map[key]
 }
 /// Pane states for a terminal page that just loads (`ready` replays the newest trees payload): every host's states from the current
 /// refresh, and only while fresh (5 s since the first of them arrived). An older "working" replayed into a reloaded page would flip an idle pane

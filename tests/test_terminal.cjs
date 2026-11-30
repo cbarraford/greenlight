@@ -2232,6 +2232,102 @@ test("working rings spin on terminal tabs, Elsewhere/Working pills, and sidebar 
   assert.ok(reduced.length >= 4 && reduced.every(n => n === "none"), `expected all working rings stopped under reduced motion, got ${reduced}`);
 });
 
+test("host metrics: hover card on idle pills, active host rows, and header pill + warn/critical pill colorization in dark and light themes", async page => {
+  const browser = page.context().browser();
+  const hostMetrics = {
+    devbox: {
+      level: "warn", reasons: ["ram"], ts: Math.floor(Date.now() / 1000),
+      cpu: {pct: 42.1, load1: 3.2, cores: 8, level: "ok"},
+      mem: {used_gb: 26.4, total_gb: 32.0, pct: 82.5, level: "warn"},
+      swap: {used_gb: 1.2, total_gb: 8.0, pct: 15.0, level: "ok"},
+      disk: {free_gb: 90.0, total_gb: 500.0, pct: 82.0, level: "ok"},
+    },
+    local: {
+      level: "ok", reasons: [], ts: Math.floor(Date.now() / 1000),
+      cpu: {pct: 12.0, load1: 1.1, cores: 10, level: "ok"},
+      mem: {used_gb: 10.0, total_gb: 32.0, pct: 31.3, level: "ok"},
+      swap: {used_gb: 0.0, total_gb: 0.0, pct: 0.0, level: "ok"},
+      disk: {free_gb: 240.0, total_gb: 500.0, pct: 52.0, level: "ok"},
+    },
+    gpu: {
+      level: "critical", reasons: ["disk", "ram"], ts: Math.floor(Date.now() / 1000),
+      cpu: {pct: 96.0, load1: 25.0, cores: 8, level: "critical"},
+      mem: {used_gb: 60.0, total_gb: 64.0, pct: 93.8, level: "critical"},
+      disk: {free_gb: 1.8, total_gb: 500.0, pct: 99.6, level: "critical"},
+    },
+  };
+  const p = await boot(browser, null, `?host=devbox&hosts=${encodeURIComponent(JSON.stringify(["gpu", "idlebox"]))}`, {...TREES, hostMetrics});
+  // Verify pill colorization on idle chips and header host pill: ok stays neutral, warn gets k-o + needs-fill, critical gets k-r + crashed-fill
+  const pillState = await p.evaluate(() => {
+    const chip = h => document.querySelector(`#tree .hchip[data-host="${h}"]`);
+    const head = document.querySelector("#shead .host");
+    return {
+      headText: head?.textContent,
+      headWarn: head?.classList.contains("k-o"),
+      headIcon: head?.querySelector("svg")?.dataset.icon || "",
+      localNeutral: !chip("local")?.classList.contains("k-o") && !chip("local")?.classList.contains("k-r") && chip("local")?.querySelector(".dot")?.innerHTML === "",
+      gpuCrit: chip("gpu")?.classList.contains("k-r") && chip("gpu")?.querySelector(".dot svg")?.dataset.icon === "crashed-fill",
+      idleNeutral: !chip("idlebox")?.classList.contains("k-o") && !chip("idlebox")?.classList.contains("k-r"),
+    };
+  });
+  assert.deepEqual(pillState, {headText: "devbox", headWarn: true, headIcon: "needs-fill", localNeutral: true, gpuCrit: true, idleNeutral: true});
+
+  // Hover idle critical host chip -> metrics card with CPU/RAM/Disk bars & Critical badge
+  await p.hover('#tree .hchip[data-host="gpu"]');
+  await p.waitForSelector('#card[data-kind="host"]:not([hidden])');
+  const gpuCard = await p.evaluate(() => ({
+    text: document.querySelector("#card").textContent,
+    tones: [...document.querySelectorAll("#card .ubar")].map(u => u.dataset.tone || ""),
+    pillCrit: document.querySelector("#card .pill")?.classList.contains("k-r"),
+  }));
+  assert.match(gpuCard.text, /gpu.*Critical.*CPU.*96%.*RAM.*94%.*Disk.*100%.*Critical: disk, RAM/s);
+  assert.deepEqual(gpuCard.tones, ["full", "full", "full"]);
+  assert.equal(gpuCard.pillCrit, true);
+
+  // Hover disconnected host -> fallback prompt
+  await p.hover('#tree .hchip[data-host="idlebox"]');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
+
+  // Hover #shead .host -> devbox warn metrics including Swap + near tone bar
+  await p.hover('#shead .host');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("26.4 / 32.0 GB"));
+  assert.match(await p.textContent("#card"), /Swap.*1\.2 \/ 8\.0 GB/);
+  assert.equal(await p.$eval('#card .ubar[data-tone="near"] i', el => el.style.width), "82.5%");
+
+  // Open a shell on gpu so it becomes an active .hc > .ws host row; verify colorized badge + hover card
+  await p.click('#tree .hchip[data-host="gpu"]');
+  const activeRow = await p.evaluate(() => {
+    const row = document.querySelector('#tree .hc > .ws[data-host="gpu"]');
+    return {
+      hasBadge: row?.querySelector(".badge.k-r")?.textContent || "",
+      dotIcon: row?.querySelector(".dot svg")?.dataset.icon || "",
+      name: row?.querySelector(".wn")?.textContent || "",
+    };
+  });
+  assert.equal(activeRow.name, "gpu");
+  assert.equal(activeRow.dotIcon, "crashed-fill");
+  assert.match(activeRow.hasBadge, /Disk 100%/);
+
+  // Move pointer over active host row -> opens host metrics card, and live update via term.setHostMetrics refreshes pill + card
+  await p.hover('#tree .hc > .ws[data-host="gpu"]');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("gpu"));
+  await p.evaluate(() => term.setHostMetrics({devbox: {level: "critical", reasons: ["cpu"], ts: 999, cpu: {pct: 98, load1: 28, cores: 8, level: "critical"}}}));
+  assert.equal(await p.$eval("#shead .host", el => el.classList.contains("k-r") && el.querySelector("svg")?.dataset.icon === "crashed-fill"), true);
+
+  // Verify light and dark themes both compute distinct status colors (no broken token references)
+  for (const mode of ["dark", "light"]) {
+    await p.evaluate(m => document.documentElement.setAttribute("data-appearance", m), mode);
+    const colors = await p.evaluate(() => {
+      const h = getComputedStyle(document.querySelector("#shead .host"));
+      const l = getComputedStyle(document.querySelector('#tree .hchip[data-host="local"]'));
+      return {critBg: h.backgroundColor, critFg: h.color, okBg: l.backgroundColor};
+    });
+    assert.notEqual(colors.critBg, colors.okBg, `critical host pill must differ visually from healthy pill in ${mode} mode`);
+  }
+  assert.deepEqual(p._errs, []);
+  await p.close();
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

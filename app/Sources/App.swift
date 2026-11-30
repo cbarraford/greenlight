@@ -611,6 +611,7 @@ final class TermBridgePool {
     private var cooldown = [String: Date]()
     private var lastWarmCwd = [String: String]()
     private var stopping = false
+    var onMetrics: ((String, [String: Any]) -> Void)?
 
     static func hostKey(_ h: String) -> String { isLocalHost(h) ? "local" : h }
 
@@ -754,6 +755,18 @@ final class TermBridgePool {
         return true
     }
 
+    func requestMetrics(on targetHost: String) {
+        guard !stopping, !uitest, !unittest else { return }
+        if let b = bridges[Self.hostKey(targetHost)], b.ready { b.send(["op": "metrics"]) }
+    }
+
+    func requestMetricsForReady(excluding skip: Set<String> = []) {
+        guard !stopping, !uitest, !unittest else { return }
+        for (key, b) in bridges where b.ready && !skip.contains(key) {
+            b.send(["op": "metrics"])
+        }
+    }
+
     func fail(host targetHost: String, exceptPane: String? = nil) {
         let key = Self.hostKey(targetHost)
         guard let b = bridges.removeValue(forKey: key) else { return }
@@ -814,6 +827,7 @@ final class TermBridgePool {
             b.send(["op": "config", "tmux_opts": App.tmuxOpts, "hooks": App.paneRecorderHooks(for: b.host),
                     "tmux_mark": "\u{1b}]6973;greenlight-tmux\u{07}", "run_mark": "\u{1b}]6973;greenlight-run\u{07}"])
             if let cwd = lastWarmCwd[b.host] { b.send(["op": "warm", "cwd": cwd]) }
+            b.send(["op": "metrics"])
         case "opened":
             if let id = obj["id"] as? String, let hooks = b.panes[id] {
                 hooks.onOpened(obj["warm"] as? Bool ?? false)
@@ -829,6 +843,8 @@ final class TermBridgePool {
                 hooks.onExit(Int32(obj["code"] as? Int ?? 0))
                 pruneIfDrained(b)
             }
+        case "metrics":
+            if let m = obj["metrics"] as? [String: Any] { onMetrics?(b.host, m) }
         default: break
         }
     }
@@ -1514,6 +1530,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         indexSnapshotHosts(obj, fallbackHost: host)
         dashSnapObj = obj
         greenlight.updateUsageCaps(obj["usage"] as? [[String: Any]])
+        let snapMetrics = hostMetricsOf(serverSnapObj, !isLocalHost(host) ? localSnapObj : nil, primaryHost: host, secondaryHost: "local")
+        syncHostMetrics(snapMetrics, pushToTerm: true)
         for w in webs where readyDash.contains(ObjectIdentifier(w)) {
             w.callJS("window.mc && mc.update", [obj])
         }
@@ -3043,7 +3061,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
-    var termLoaded = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
+    var termLoaded = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
     /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (the page names its buttons after it).
     func editorApp() -> (bid: String, url: URL, name: String)? {
         [("dev.zed.Zed", "Zed"), ("com.todesktop.230313mzl4w4u92", "Cursor"), ("com.microsoft.VSCode", "VS Code")].lazy
@@ -3057,12 +3075,43 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let d = (try? JSONSerialization.data(withJSONObject: text, options: .fragmentsAllowed)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
         web?.evaluateJavaScript("term.toast(\(d))")
     }
+    private func syncHostMetrics(_ raw: Any?, pushToTerm: Bool = false) {
+        if termBridge.onMetrics == nil {
+            termBridge.onMetrics = { [weak self] h, m in
+                guard let self, JSONSerialization.isValidJSONObject(m) else { return }
+                self.bridgeHostMetrics[h] = m
+                let patch: [String: Any] = [h: m]
+                self.greenlight.updateHostMetrics(patch, defaultHost: host)
+                for l in self.l1s.values { l.c.updateHostMetrics(patch, defaultHost: host) }
+                self.termWebs.forEach { $0.callJS("window.term && term.setHostMetrics", [patch]) }
+            }
+        }
+        var merged = bridgeHostMetrics
+        if let map = raw as? [String: [String: Any]] {
+            for (k, v) in map { merged[k] = v }
+        } else if let d = raw as? [String: Any] {
+            for (k, v) in extractHostMetrics(["hostMetrics": d], host: host) { merged[k] = v }
+        }
+        guard !merged.isEmpty else { return }
+        greenlight.updateHostMetrics(merged, defaultHost: host)
+        for l in l1s.values { l.c.updateHostMetrics(merged, defaultHost: host) }
+        if pushToTerm && JSONSerialization.isValidJSONObject(merged) {
+            termWebs.forEach { $0.callJS("window.term && term.setHostMetrics", [merged]) }
+        }
+    }
+
     private func publishTrees() {
         let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
                                  serverPending: !initialServerTreesDone,
                                  localPending: !initialLocalTreesDone && !uitest && !selftest)  // a Mac fetch that failed or never runs: the server's word
-        if let obj, JSONSerialization.isValidJSONObject(obj) {
+        if var obj, JSONSerialization.isValidJSONObject(obj) {
+            var hm = bridgeHostMetrics
+            if let fromTrees = obj["hostMetrics"] as? [String: [String: Any]] {
+                for (k, v) in fromTrees { hm[k] = v }
+            }
+            if !hm.isEmpty && JSONSerialization.isValidJSONObject(hm) { obj["hostMetrics"] = hm }
             lastTreesObj = obj; paneReplay.add(obj["panes"])
+            syncHostMetrics(hm)
             refreshProjects()
             termWebs.forEach { $0.callJS("window.term && term.workspaces", [obj]) }
         } else if !projectsLoaded {
@@ -3074,6 +3123,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func pushTrees() {
         guard treesProc == nil else { return }
         treesAt = Date(); paneReplay.start()
+        termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
         var out = ""
         treesProc = ssh("\(py)/dash.py trees", onLine: { out += $0 }, onExit: { [weak self] _ in
             guard let self else { return }

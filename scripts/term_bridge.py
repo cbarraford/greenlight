@@ -10,6 +10,7 @@ Protocol (line-delimited JSON on stdin/stdout; binary PTY payloads are base64-en
                  {"e":"opened","id":"0:1","warm":true}
                  {"e":"out","id":"0:1","d":"<b64>"}
                  {"e":"exit","id":"0:1","code":0}
+                 {"e":"metrics","metrics":{...}}
                  {"e":"pong"}
   app -> bridge: {"op":"config","tmux_opts":[...],"hooks":[...],"tmux_mark":"...","run_mark":"..."}
                  {"op":"open","id":"0:1","session":"mc-...","cwd":"/path","cols":80,"rows":24,"run":""}
@@ -18,6 +19,7 @@ Protocol (line-delimited JSON on stdin/stdout; binary PTY payloads are base64-en
                  {"op":"close","id":"0:1","session":"mc-...","kill":true}
                  {"op":"warm","cwd":"/path"}
                  {"op":"kill","session":"mc-..."}
+                 {"op":"metrics"}
                  {"op":"ping"}
 
 Stdlib only. Quitting the bridge detaches user `mc-*` sessions (never kills them) and cleans up
@@ -47,6 +49,7 @@ from typing import Any
 
 import bins
 import diag
+import host_metrics
 
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}\Z")
 PANE_ID_RE = re.compile(r"^[A-Za-z0-9:_-]{1,64}\Z")
@@ -782,6 +785,8 @@ class TermBridge:
             self._handle_kill(msg)
         elif op == "config":
             self._handle_config(msg)
+        elif op == "metrics":
+            self.send({"e": "metrics", "metrics": host_metrics.collect()})
         elif op == "ping":
             self.send({"e": "pong"})
 
