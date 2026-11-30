@@ -60,6 +60,15 @@ MR_BRANCH = re.compile(r"^mr-(\d+)$")  # review checkouts of someone else's MR: 
 
 
 def run(cmd, cwd=None, timeout=60, check=True):
+    if cmd and Path(cmd[0]).name in greenlight.FORGE_TOOLS:  # forge reads: traced, retried on a blip or a 429
+        try:
+            out = greenlight.run(cmd, timeout=timeout, tries=3, cwd=cwd)
+        except RuntimeError as e:
+            err = (getattr(e, "_gl_err", None) or str(e)).strip()
+            if check:
+                raise RuntimeError(f"{' '.join(cmd)}: {err[:300]}") from None
+            return subprocess.CompletedProcess(cmd, getattr(e, "_gl_rc", None) or 1, "", err)
+        return subprocess.CompletedProcess(cmd, 0, out, "")
     p = subprocess.run(bins.argv(cmd), cwd=cwd, capture_output=True, text=True, timeout=timeout)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)}: {(p.stderr or p.stdout).strip()[:300]}")

@@ -676,9 +676,13 @@ def create_draft_pr(path, project, forge, branch, target, title, body):
                    "--draft", "--title", title, "--description-file", str(body_file)]
         else:
             raise ValueError(f"unsupported forge: {forge}")
-        p = subprocess.run(bins.argv(cmd), cwd=path, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-    print(redact_diff_pii(redact_secrets((p.stdout if p.returncode == 0 else p.stderr).strip())))
-    return p.returncode
+        import greenlight
+        try:  # through greenlight.run(): traced, a 429 waits and retries; a 5xx isn't re-sent (the PR may exist)
+            out, rc = greenlight.run(cmd, timeout=120, cwd=path), 0
+        except RuntimeError as e:
+            out, rc = getattr(e, "_gl_err", None) or str(e).partition(": ")[2], getattr(e, "_gl_rc", None) or 1
+    print(redact_diff_pii(redact_secrets((out or "").strip())))
+    return rc
 
 
 def remote_branch_sha(path, destination, branch):
@@ -722,10 +726,12 @@ def fetch_mr_refs(path, row):
     return git(path, "fetch", "-q", "origin", *specs, timeout=300) is not None
 
 
-def rescan():
-    """One full greenlight scan (it saves last.json); a failure leaves the old scan, which the gate then refuses as before."""
+def rescan(path=None):
+    """Refresh last.json: just this worktree's row (`scan --workspace`, a few forge calls) when path is given, else one
+    full scan. A failure leaves the old scan, which the gate then refuses as before."""
+    one = ["--workspace", os.path.realpath(path)] if path else []
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan"], capture_output=True, timeout=600)
+        subprocess.run([sys.executable, str(HERE / "greenlight.py"), "scan", *one], capture_output=True, timeout=600)
 
 
 def refresh_stale_scan(path, execute=False):
@@ -737,7 +743,7 @@ def refresh_stale_scan(path, execute=False):
     print("audit: the last scan or the local refs are stale; fetching and rescanning once before the push audit")
     fetch_mr_refs(path, row)
     if push_scan_stale(path, row, execute):
-        rescan()
+        rescan(path)
         row = row_for(path) or {}
         fetch_mr_refs(path, row)  # the rescan may have found the MR the old row lacked
     return row
@@ -864,7 +870,28 @@ def branch_history(path, target=None, sha="HEAD"):
     return "\n".join(out)
 
 
+FORGE_WRITE_SUBS = frozenset({"create", "merge", "update", "ready", "edit", "note", "close", "approve", "comment", "review"})
+
+
+def forge_write(cmd):
+    """True for a glab/gh call that changes something: `api -X POST|PUT|PATCH|DELETE`, a GraphQL mutation, or a
+    write subcommand (`mr merge`, `pr create`, ...). A write is never re-sent on a 5xx (it may have landed)."""
+    if any(a in ("-X", "--method") and i + 1 < len(cmd) and cmd[i + 1].upper() != "GET" for i, a in enumerate(cmd)):
+        return True
+    if "graphql" in cmd and any("mutation" in str(a)[:40] for a in cmd):
+        return True
+    return len(cmd) > 2 and cmd[1] in ("mr", "pr") and cmd[2] in FORGE_WRITE_SUBS
+
+
 def _run(cmd, timeout=90):
+    """stdout of a successful command, else None. glab/gh go through greenlight.run(): diag cmd spans, 429 backoff,
+    and (reads only) a retry on a forge blip."""
+    if cmd and Path(cmd[0]).name in ("glab", "gh"):
+        import greenlight
+        try:
+            return greenlight.run(cmd, timeout=timeout, tries=1 if forge_write(cmd) else 2)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            return None
     try:
         p = subprocess.run(bins.argv(cmd), capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
@@ -1208,11 +1235,19 @@ def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
         print(f"AUDIT ERROR {drift_err}")
         return 4
     pin = ["--match-head-commit" if forge == "github" else "--sha", sha]
-    try:
-        rc = subprocess.run(bins.argv(cmd + pin), timeout=90).returncode
-    except (OSError, subprocess.TimeoutExpired) as e:
+    import greenlight
+    try:  # through greenlight.run(): traced, and a 429 waits and retries (the merge wasn't processed); no 5xx retry
+        out, rc = greenlight.run(cmd + pin, timeout=90), 0
+    except subprocess.TimeoutExpired as e:
         print(f"AUDIT ERROR merge command failed: {type(e).__name__}: {e}")
         return 4
+    except RuntimeError as e:
+        if getattr(e, "_gl_rc", None) is None:  # it never ran (no such binary)
+            print(f"AUDIT ERROR merge command failed: {type(e).__name__}: {getattr(e, '_gl_err', None) or e}")
+            return 4
+        out, rc = getattr(e, "_gl_err", None) or "", e._gl_rc  # type: ignore[attr-defined]
+    if isinstance(out, str) and out.strip():
+        print(redact_secrets(out.strip()))
     if rc == 0:
         with contextlib.suppress(Exception):
             import ws_state

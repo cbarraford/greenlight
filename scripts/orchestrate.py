@@ -734,6 +734,9 @@ def plan(rows, cards, judge=True):
     for r in rows:
         nxt, card = r["next"], cards.get(r["card"]) or ws_state.load(r["card"])
         act = lambda r=r, **a: acts.append({"ws": r["name"], "id": r["id"]} | a)
+        if r.get("_stale_forge"):  # its repo's listing failed this scan: last good facts only, never acted on
+            act(do="skip", why="forge listing failed this scan; the row is stale, so nothing is merged or dispatched")
+            continue
         if r.get("_mr_inconclusive") or r.get("_card_error"):
             act(do="skip", why="MR lookup or card refresh is inconclusive; preserving the previous handoff")
             continue
@@ -1098,6 +1101,16 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
 
 
 def run_cmd(cmd):
+    """Run a row's next.cmd. glab/gh go through greenlight.run() (diag cmd span, 429 backoff; no plain retry: a merge or
+    update is not repeated on a 5xx); anything else (audit.py checked-merge) runs here, handed the tick lock."""
+    if cmd and Path(cmd[0]).name in greenlight.FORGE_TOOLS:
+        try:
+            fds = (TICK_LOCK_FD,) if TICK_LOCK_FD is not None else ()
+            return True, greenlight.run(cmd, timeout=180, pass_fds=fds).strip()[-300:]
+        except subprocess.TimeoutExpired as e:
+            return False, f"TimeoutExpired: {e}"[-300:]
+        except RuntimeError as e:
+            return False, (getattr(e, "_gl_err", None) or str(e)).strip()[-300:]
     try:
         p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, timeout=180,
                            pass_fds=(TICK_LOCK_FD,) if TICK_LOCK_FD is not None else ())
@@ -1240,7 +1253,7 @@ def phase_me(rows, cards):
             (greenlight.STATE / "me-pings" / ws_state.safe(r["id"])).unlink(missing_ok=True)
             (greenlight.STATE / "me-pings" / (ws_state.safe(r["id"]) + ".generated")).unlink(missing_ok=True)
             continue
-        if r.get("_card_error") or r.get("_mr_inconclusive"):
+        if r.get("_card_error") or r.get("_mr_inconclusive") or r.get("_stale_forge"):
             continue
         card = cards.get(r.get("card")) or {}
         situation = f"{r['id']}:{r['project']}:{(r.get('mr') or {}).get('iid')}:{(r.get('mr') or {}).get('sha')}:{(r.get('mr') or {}).get('target_branch')}:{r['next']['step']}:{r['next']['action']}:{card.get('handoff_epoch', '')}"
@@ -1306,6 +1319,9 @@ def act(rows, cards, acts):
         live_snapshot = None  # each action will retry its own live read and report failures
     for a in acts:
         r, name = by[a["id"]], a["ws"]
+        if r.get("_stale_forge") and a["do"] != "skip":  # belt and braces: plan() already skips stale rows
+            done.append(f"left {name}: its forge facts are stale this scan; not acting ({a['do']})")
+            continue
         if a["do"] == "cmd":
             if forge_actions >= OPTS["max_forge_actions"]:
                 done.append(f"left {name}: forge action cap ({OPTS['max_forge_actions']}) reached this tick")

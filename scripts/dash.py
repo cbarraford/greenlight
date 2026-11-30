@@ -151,7 +151,7 @@ AUTO = {
     "merge": ("greenlight says it can merge now", []),
 }
 AUTO_HEAD = "This run was started automatically by Greenlight; nobody is watching. "
-PUSH_RULE = (f" Before any push, run `python3 {greenlight.HERE / 'greenlight.py'} scan` to refresh this workspace's goal "
+PUSH_RULE = (f" Before any push, run `python3 {greenlight.HERE / 'greenlight.py'} scan --workspace .` to refresh this workspace's goal "
              f"and MR, then `python3 {audit.HERE / 'audit.py'} gate push --execute` from its clean worktree. "
              "The gate audits and pushes the exact commit; use `--target <base branch>` for a nondefault target and do not run a separate git push. "
              f"Before creating a draft PR/MR, put its exact title, body, and target branch in a JSON file outside the worktree and run "
@@ -261,7 +261,7 @@ def moves(r, blk=None, card=None, attempts=None):
         or intents.get("is_held") or intents.get("is_parked")
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
-    on_auto = {} if held_or_parked else autorun().get(repo, {})
+    on_auto = {} if held_or_parked or r.get("_stale_forge") else autorun().get(repo, {})  # stale forge facts: never auto-run
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
     greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])

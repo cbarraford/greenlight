@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """greenlight: work out the next lifecycle step, and who it's waiting on, for every Worktrunk workspace.
 
-    greenlight.py scan [--json]   facts + next step per workspace; snapshot saved to ~/.greenlight/last.json. Each row also
-                                  carries `life`: its lifecycle stage and sub-stage, who holds it, and the suggested move (lifestage.py)
+    greenlight.py scan [--json] [--fresh] [--workspace <path|id|name>]
+                                  facts + next step per workspace; snapshot saved to ~/.greenlight/last.json. Each row also
+                                  carries `life`: its lifecycle stage and sub-stage, who holds it, and the suggested move (lifestage.py).
+                                  Full scans are single-flight: one queued behind another reuses its result (--fresh never does).
+                                  --workspace scans just that workspace (`.` = this one) and merges its row into last.json: use
+                                  it before a push. Unchanged MRs reuse cached details (mr_cache.json, by updated_at, with a TTL)
+    greenlight.py --help          this text
     greenlight.py report          scan, then write ~/.greenlight/report.html (needs-you first)
     greenlight.py precheck        automation gate: exit 0 when something is actionable (or cleanup.py has a workspace
                                   to delete), 1 when nothing is, 2 when the scan itself failed (its cause on stdout)
@@ -38,6 +43,7 @@ import json
 import contextlib
 import hashlib
 import os
+import random
 import re
 import shutil
 import socket
@@ -81,6 +87,9 @@ DEFAULTS = {
     "blocking": None,                 # blocking.py roster ({repos, people, teams, lead}); None turns it off
     "suggest_rules": [],              # extra rules for the dashboard's suggested prompts
     "name": "greenlight",                  # what the dashboard's LLM prompts call it
+    "scan_fresh_secs": 0,             # also reuse a full scan that finished this recently without queuing behind it (0 = only a queued caller reuses)
+    "mr_cache_ttl": 600,              # seconds an unchanged MR's cached details (discussions, approvals, jobs) are reused; 0 = off
+    "mr_cache_full_every": 6,         # every Nth full scan refetches every MR anyway (approvals/CI that don't bump updated_at)
 }
 
 
@@ -118,50 +127,94 @@ PLAN_RE = re.compile(r"^Plan:")  # planning-only workspace goal: never driven au
 # Old /workspaces status lines ("Rebase !42 — dispatched 2026-01-13") aren't goals.
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")
 TRANSIENT_RE = re.compile(r"\b50[0234]\b|bad gateway|service unavailable|gateway time-?out|timed? ?out|"
-                          r"connection (?:reset|refused)|unexpected EOF|TLS handshake", re.I)
+                          r"connection (?:reset|refused)|unexpected EOF|TLS handshake|\b429\b|too many requests|"
+                          r"rate.?limit", re.I)
+# A forge said "slow down": the request wasn't processed, so even a write is safe to send again after a wait.
+RATE_LIMIT_RE = re.compile(r"\b429\b|too many requests|rate.?limit", re.I)
+RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
+FORGE_TOOLS = frozenset({"glab", "gh"})
+RATE_LIMIT_TRIES = 6  # tries for a rate-limited forge call, whatever the caller asked for
+RATE_LIMIT_MAX_WAIT = 30.0  # one wait's cap, Retry-After included
+RATE_LIMIT_BUDGET = 120.0  # all rate-limit waits in one process (summed across threads): a precheck under auto.py's 300 s timeout must not sleep it out
+_backoff = {"spent": 0.0}
+_backoff_lock = threading.Lock()
 # Order matters in the report: who needs to act, most urgent first.
 OWNERS = ["me", "greenlight", "agent", "working", "ci", "reviewers", "author", "dependency", "parked", "done"]
 
 
-def run(cmd, timeout=120, tries=1):
-    # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff
+def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=()):
+    # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is always retried
     sub = cmd[1] if len(cmd) > 1 and re.fullmatch(r"[a-z][a-z-]{0,20}", cmd[1]) else None  # "api", "mr": never an argument
     with diag.span("cmd", tool=Path(cmd[0]).name, sub=sub) as d:
-        return _run(cmd, timeout, tries, d)
+        return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds)
 
 
-def _cmd_error(msg, tool="", msg_class=None):
-    """RuntimeError carrying the tool name and stderr class so callers never re-parse argv (keeps type name RuntimeError)."""
+def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
+    """RuntimeError carrying the tool name and stderr class so callers never re-parse argv (keeps type name RuntimeError).
+    `_gl_err` is the tool's own stderr (no argv), `_gl_rc` its exit code."""
     exc = RuntimeError(msg)
     exc._gl_tool = tool  # type: ignore[attr-defined]
     exc._gl_class = msg_class  # type: ignore[attr-defined]
+    exc._gl_rc = rc  # type: ignore[attr-defined]
+    exc._gl_err = err  # type: ignore[attr-defined]
     return exc
 
 
-def _run(cmd, timeout, tries, d):
-    for i in range(tries):
+def retry_wait(i, err="", rate_limited=False):
+    """Seconds before try i+2: exponential with jitter; a rate limit waits longer, honouring Retry-After, capped."""
+    if not rate_limited:
+        return 2 * 2 ** i + random.uniform(0, 0.5)
+    m = RETRY_AFTER_RE.search(err or "")
+    base = float(m[1]) if m else 5.0 * 2 ** i
+    return min(RATE_LIMIT_MAX_WAIT, base + random.uniform(0, min(5.0, base / 2 + 1)))
+
+
+def _spend_backoff(secs):
+    """Take secs from this process's rate-limit budget; False when it's spent (the call fails instead of sleeping)."""
+    with _backoff_lock:
+        if _backoff["spent"] + secs > RATE_LIMIT_BUDGET:
+            return False
+        _backoff["spent"] += secs
+        return True
+
+
+def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
+    tool = Path(cmd[0]).name
+    i, limit = 0, max(1, tries)
+    while True:
         d["tries"] = i + 1
         d.pop("rc", None), d.pop("msg_class", None)  # an earlier try's failure isn't this one's
-        last = i == tries - 1
+        err, rate = "", False
         try:
-            p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=timeout, cwd=cwd, pass_fds=tuple(pass_fds or ()))
         except subprocess.TimeoutExpired as e:
-            if last:
-                e._gl_tool = Path(cmd[0]).name  # type: ignore[attr-defined]
+            if i >= limit - 1:
+                e._gl_tool = tool  # type: ignore[attr-defined]
                 raise
         except OSError as e:
             cls = diag.classify(e)
             d.update(msg_class=cls)
-            raise _cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=Path(cmd[0]).name, msg_class=cls) from None
+            raise _cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=tool, msg_class=cls) from None
         else:
             if p.returncode == 0:
                 return p.stdout
             err = (p.stderr or p.stdout).strip()
             cls = diag.classify(err)
             d.update(rc=p.returncode, msg_class=cls)  # the class of stderr, not the message (it has argv)
-            if last or not TRANSIENT_RE.search(err):
-                raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=Path(cmd[0]).name, msg_class=cls)  # orca's JSON error puts its cause last
-        time.sleep(2 * 2 ** i)
+            rate = tool in FORGE_TOOLS and bool(RATE_LIMIT_RE.search(err))
+            if rate:
+                d["rate_limited_tries"] = d.get("rate_limited_tries", 0) + 1
+                limit = max(limit, RATE_LIMIT_TRIES)
+            if i >= limit - 1 or not TRANSIENT_RE.search(err):
+                raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class=cls,  # orca's JSON error puts its cause last
+                                 rc=p.returncode, err=err[:2000])
+        wait = retry_wait(i, err, rate)
+        if rate and not _spend_backoff(wait):
+            d["backoff_spent"] = True
+            raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class="rate_limit", rc=p.returncode, err=err[:2000])
+        time.sleep(wait)
+        i += 1
 
 
 def _ensure_state_dir():
@@ -1125,6 +1178,103 @@ def mr_details(project, iid, forge="gitlab"):
     return mr
 
 
+# ---- incremental scans: an MR whose listing fingerprint hasn't moved reuses its cached details
+MR_CACHE = "mr_cache.json"
+LIVE_PIPELINE = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
+LIVE_MERGE_STATUS = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing"})
+
+
+def mr_fingerprint(listed):
+    """What the open-MR listing says about one MR; a change in any of it refetches the details. None: can't tell."""
+    if not isinstance(listed, dict):
+        return None
+    if listed.get("updatedAt"):  # gh_open_prs
+        return ["github", listed["updatedAt"], listed.get("headRefOid"), listed.get("isDraft")]
+    if not listed.get("updated_at"):
+        return None
+    return ["gitlab", listed["updated_at"], listed.get("sha"), listed.get("detailed_merge_status"),
+            bool(listed.get("has_conflicts")), bool(listed.get("draft"))]
+
+
+def mr_reusable(mr):
+    """A cached MR is reusable only when nothing in it moves on its own: no pipeline or merge check still running."""
+    pl = (mr or {}).get("head_pipeline") or {}
+    return (mr or {}).get("state") == "opened" and pl.get("status") not in LIVE_PIPELINE and \
+        (mr or {}).get("detailed_merge_status") not in LIVE_MERGE_STATUS
+
+
+class MrCache:
+    """Per-MR forge details keyed by (forge, project, iid) and the listing's fingerprint (updated_at and friends).
+    An entry lives `mr_cache_ttl` seconds, and every `mr_cache_full_every`th full scan refetches everything, so approvals
+    and CI that some GitLab versions change without bumping updated_at are never missed for long."""
+
+    def __init__(self, full_scan=True, ttl=None, every=None):
+        self.ttl = float(CONFIG.get("mr_cache_ttl", 600) if ttl is None else ttl)
+        every = int(CONFIG.get("mr_cache_full_every", 6) if every is None else every)
+        self.lock = threading.Lock()
+        self.hits = self.misses = 0
+        self.file = STATE / MR_CACHE
+        try:
+            data = json.loads(self.file.read_text())
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        mrs = data.get("mrs")
+        self.entries: dict = mrs if isinstance(mrs, dict) else {}
+        self.scans = int(data.get("scans") or 0) + (1 if full_scan else 0)
+        self.refresh = self.ttl <= 0 or bool(full_scan and every > 0 and self.scans % every == 0)
+        self.seen = set()
+
+    @staticmethod
+    def key(forge, project, iid):
+        return f"{forge}:{project}#{iid}"
+
+    def get(self, forge, project, iid, fp):
+        k = self.key(forge, project, iid)
+        with self.lock:
+            self.seen.add(k)
+            e = self.entries.get(k)
+            if self.refresh or not fp or not isinstance(e, dict) or e.get("fp") != fp or \
+                    time.time() - float(e.get("at") or 0) > self.ttl:
+                self.misses += 1
+                return None
+            self.hits += 1
+            return json.loads(json.dumps(e["mr"]))  # a copy: the scan adds keys to it
+
+    def put(self, forge, project, iid, fp, mr):
+        k = self.key(forge, project, iid)
+        with self.lock:
+            self.seen.add(k)
+            if fp and mr_reusable(mr):
+                self.entries[k] = {"fp": fp, "at": time.time(), "mr": json.loads(json.dumps(mr))}
+            else:
+                self.entries.pop(k, None)
+
+    def save(self, prune=True):
+        """Write the cache; prune=True (a full scan) drops MRs no longer listed open."""
+        with self.lock:
+            keep = {k: e for k, e in self.entries.items() if not prune or k in self.seen}
+            out = {"scans": self.scans, "mrs": keep}
+        with contextlib.suppress(OSError):
+            _ensure_state_dir()
+            tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(json.dumps(out))
+            os.replace(tmp, self.file)
+
+
+def cached_mr_details(project, iid, forge, listed, cache):
+    """mr_details(), from the cache when the listing's fingerprint for this MR is unchanged."""
+    fp = mr_fingerprint(listed) if cache is not None else None
+    if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
+        return hit
+    mr = mr_details(project, iid, forge)
+    if cache is not None and fp:
+        cache.put(forge, project, iid, fp, mr)
+    return mr
+
+
 GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -1156,7 +1306,7 @@ def gh(*args):
 
 def gh_open_prs(project):
     return gh("pr", "list", "-R", project, "--state", "open", "--limit", "500",
-              "--json", "number,headRefName,closingIssuesReferences")
+              "--json", "number,headRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft")
 
 
 def gh_check_status(c):
@@ -1905,25 +2055,263 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
-def scan(save=True, _backfill_retries=0):
-    scan_started_ns = time.monotonic_ns()
-    started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
-    clock_id = scan_clock_id()
+def list_projects(pairs):
+    """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
+    recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
+    good state, flagged `_stale_forge`. When every listing fails the forge is down for this scan, and that still raises."""
+    open_by_branch: dict = {}
+    closes: dict = {}
+    milestones: dict = {}
+    listed: dict = {}
+    failed: dict = {}
+    first = None
+    for forge, proj in sorted(pairs):
+        try:
+            if forge == "github":
+                for pr in gh_open_prs(proj):
+                    open_by_branch[(proj, pr["headRefName"])] = pr["number"]
+                    listed[(proj, pr["number"])] = pr
+                    for i in pr.get("closingIssuesReferences") or []:
+                        closes.setdefault((proj, i["number"]), pr["number"])
+            else:
+                for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
+                    open_by_branch[(proj, m["source_branch"])] = m["iid"]
+                    listed[(proj, m["iid"])] = m
+        except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
+            failed[(forge, proj)] = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else "other")
+            first = first or e
+            diag.event("forge_listing", forge=forge, ok=False, msg_class=failed[(forge, proj)])
+            continue
+        try:
+            milestones[proj] = release_milestone(proj, forge) if "milestone" in lifecycle(proj)[1] else None
+        except Exception:
+            milestones[proj] = None
+    if first is not None and len(failed) == len(pairs):
+        raise first
+    return open_by_branch, closes, milestones, listed, failed
+
+
+def stale_forge_row(r, prev, cls, roster=None):
+    """A row whose project's listing failed this scan: the last good row's MR facts, next step and stage carried forward,
+    flagged `_stale_forge` (so nothing automated merges, dispatches or pings on it) and without `next.cmd`. The owner is
+    kept, so a blip doesn't close the workspace's open question (close_stale)."""
+    out = dict(r)
+    if isinstance(prev, dict) and isinstance(prev.get("next"), dict):
+        for k in ("mr", "life", "branch_gone", "_base_next", "card", "_revisit"):
+            if k in prev:
+                out[k] = json.loads(json.dumps(prev[k]))
+        out["next"] = {k: v for k, v in prev["next"].items() if k != "cmd"}
+        if isinstance(out.get("_base_next"), dict):
+            out["_base_next"].pop("cmd", None)
+    else:
+        out["mr"] = None
+        out["next"] = {"step": "error", "owner": "me",
+                       "action": f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}); "
+                                 "it tries again on the next scan"}
+        out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
+                                    r["agent"].get("asking"))
+    out["_stale_forge"], out["_stale_class"] = True, cls
+    return out
+
+
+class WorkspaceNotFound(LookupError):
+    """`scan --workspace` named no scannable workspace (or more than one)."""
+
+
+def pick_workspace(rows, target):
+    """The one scanned row `--workspace` names: a path (the worktree or a directory inside it), a worktree id, or a name."""
+    t = str(target or "").strip()
+    if not t:
+        raise WorkspaceNotFound("--workspace needs a path, worktree id or name")
+    real = os.path.realpath(os.path.expanduser(t))
+    paths = {r["id"]: os.path.realpath(r["path"]) for r in rows if r.get("path")}
+    hits = [r for r in rows if paths.get(r["id"]) == real] or \
+        [r for r in rows if r["id"] == t] or [r for r in rows if r["name"] == t] or \
+        [r for r in rows if paths.get(r["id"]) and real.startswith(paths[r["id"]].rstrip(os.sep) + os.sep)]
+    if not hits:
+        raise WorkspaceNotFound(f"no tracked workspace matches {t!r} (main checkouts, detached HEADs and untracked repos aren't scanned)")
+    if len(hits) > 1:
+        raise WorkspaceNotFound(f"{t!r} matches {len(hits)} workspaces; pass its path or worktree id")
+    return hits
+
+
+def _write_last(result):
+    """Atomically replace last.json (0600) and point STATE/scan_id at its scan_id and inode. Callers hold keep()'s locks."""
+    scan_id = result["scan_id"]
+    tmp = STATE / f"last.{uuid.uuid4().hex}.json"
+    marker = STATE / f"scan_id.{uuid.uuid4().hex}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(result))
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        tmp.replace(STATE / "last.json")
+        marker.write_text(f"{scan_id} { (STATE / 'last.json').stat().st_ino }")
+        marker.replace(STATE / "scan_id")
+    finally:
+        tmp.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+
+
+def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BACKFILL_REVISION):
+    """Merge a `scan --workspace` result into last.json: replace (or add) those rows, keep every other row, and keep the
+    file's scan_id, ts and scan_started_ns (a one-row refresh is not a full scan: adopt trusts `ts`, and ws_state's card
+    writes check `scan_id`). Each merged row is also kept as a row patch, so a full scan that started before it can't
+    overwrite it with older facts (keep() replays it). False when there's no full scan to merge into."""
+    _ensure_state_dir()
+    import ws_state
+    with backfill_lock(), ws_state.lock():
+        if expected_backfill_revision is not ANY_BACKFILL_REVISION and backfill_revision() != expected_backfill_revision:
+            raise BackfillChanged()
+        try:
+            prev = json.loads((STATE / "last.json").read_text())
+        except (OSError, ValueError):
+            return False
+        if not isinstance(prev, dict) or not isinstance(prev.get("rows"), list) or not prev.get("scan_id"):
+            return False
+        ids = {r["id"] for r in new_rows}
+        scan_id = prev["scan_id"]
+        fresh = [r | {"_scan_id": scan_id} for r in new_rows]
+        rows = [r for r in prev["rows"] if not (isinstance(r, dict) and r.get("id") in ids)] + fresh
+        rows.sort(key=lambda r: (OWNERS.index(r["next"]["owner"]) if r.get("next", {}).get("owner") in OWNERS else len(OWNERS),
+                                 r.get("project") or "", r.get("name") or ""))
+        patches = [pt for pt in prev.get("row_patches") or [] if isinstance(pt, dict) and pt.get("id") not in ids]
+        patches += [{"id": r["id"], "path": r.get("path"), "started_ns": started_ns, "clock": clock_id, "row": r} for r in fresh]
+        _write_last(prev | {"rows": rows, "row_patches": patches})
+        close_stale(rows)
+    return True
+
+
+def _replay_row_patches(result, previous):
+    """keep(): a `scan --workspace` row newer than this full scan wins over the full scan's (older) row for it."""
+    started, clock = result.get("scan_started_ns", 0), result.get("scan_clock_id")
+    live = [pt for pt in previous.get("row_patches") or [] if isinstance(pt, dict) and pt.get("clock") == clock and
+            clock != "unknown" and isinstance(pt.get("started_ns"), int) and pt["started_ns"] > started]
+    if not live:
+        return result | {"row_patches": []}
+    by_id = {pt["id"]: pt for pt in live}
+    rows = [json.loads(json.dumps(by_id[r["id"]]["row"])) if r.get("id") in by_id else r for r in result["rows"]]
+    return result | {"rows": rows, "row_patches": [pt for pt in live if pt["id"] in {r.get("id") for r in rows}]}
+
+
+# ---- single-flight: one full scan at a time across processes; callers queued behind it reuse its result
+_flight = threading.local()
+
+
+def _scan_done_file():
+    return STATE / "scan.done"
+
+
+def _reusable_scan(asked, waited):
+    """last.json, when a full saved scan finished while we queued for the lock or within scan_fresh_secs; else None."""
+    try:
+        done = json.loads(_scan_done_file().read_text())
+        last = json.loads((STATE / "last.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(done, dict) or not isinstance(last, dict) or last.get("scan_id") != done.get("scan_id"):
+        return None
+    finished = float(done.get("finished") or 0)
+    fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
+    if (waited and finished >= asked) or (fresh > 0 and time.time() - finished <= fresh):
+        return last
+    return None
+
+
+def _mark_scan_done(res):
+    with contextlib.suppress(OSError, KeyError, TypeError):
+        tmp = _scan_done_file().with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time()}))
+        os.replace(tmp, _scan_done_file())
+
+
+@contextlib.contextmanager
+def scan_flight(wait=600.0):
+    """Hold STATE/scan.lock (flock) for a full scan's network part. Yields True when it had to wait for another scan.
+    After `wait` seconds it gives up waiting and scans anyway: a wedged scan must not stop every later one."""
+    _ensure_state_dir()
+    with (STATE / "scan.lock").open("a+") as fh:
+        t0, waited, held = time.monotonic(), False, False
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+                break
+            except BlockingIOError:
+                waited = True
+                if time.monotonic() - t0 > wait:
+                    break
+                time.sleep(0.2)
+        diag.event("scan_flight", waited=waited, held=held, secs=round(time.monotonic() - t0, 3))
+        try:
+            yield waited
+        finally:
+            if held:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def scan(save=True, workspace=None, reuse=True, _backfill_retries=0):
+    """Facts + next step per workspace. Full scans are single-flight (scan_flight): one queued behind another reuses the
+    result it just saved (reuse=False never does). workspace=<path|id|name> scans only that row and merges it into last.json."""
+    if workspace is not None:
+        return _scan(save=save, only=workspace, _backfill_retries=_backfill_retries)
+    if getattr(_flight, "held", False):  # already inside a scan in this thread
+        return _scan(save=save, _backfill_retries=_backfill_retries)
+    asked = time.time()
+    with scan_flight() as waited:
+        if reuse and (hit := _reusable_scan(asked, waited)) is not None:
+            diag.event("scan_reused", waited=waited)
+            return hit
+        _flight.held = True
+        try:
+            res = _scan(save=save, _backfill_retries=_backfill_retries)
+        finally:
+            _flight.held = False
+        if save and res.get("scan_id"):
+            _mark_scan_done(res)
+        return res
+
+
+def _scan_inputs():
+    """Orca's live worktrees, the forge project of each repo, and each worktree's terminals."""
     wts = orca("worktree", "ps", "--limit", "10000")["worktrees"]
     full = {w["id"]: w for w in orca("worktree", "list", "--limit", "10000")["worktrees"]}
     terminals = {}
     for t in orca("terminal", "list", "--limit", "10000")["terminals"]:
         terminals.setdefault(t["worktreeId"], []).append(t)
-
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
     seed_mains(projects)
-    backfill_before = backfill_revision()
-    backfills = backfills_load()
-    backfill_read = backfill_revision()
-    if backfill_before != backfill_read:
-        if _backfill_retries >= 2:
-            raise OSError("goal backfill changed repeatedly during scan")
-        return scan(save=save, _backfill_retries=_backfill_retries + 1)
+    return wts, projects, terminals
+
+
+def workspace_row(w, branch, forge, project, backfills):
+    """One worktree's row before any forge call: its goal (with any backfill), agent and identity. -> (row, superseded)."""
+    ag = primary_agent(w.get("agents"))
+    comment = (w.get("comment") or "").strip()
+    linked = linked_number(w.get("linkedPR" if forge == "github" else "linkedGitLabMR"))
+    goal, superseded = goal_with_backfill(comment, w["worktreeId"], backfills, branch, linked, forge, project)
+    row = {
+        "id": w["worktreeId"], "name": w["displayName"], "path": w["path"], "branch": branch,
+        "project": project, "forge": forge, "goal": goal,
+        "_goal_backfill": bool(not superseded and backfills.get(w["worktreeId"]) and
+                               goal == backfills[w["worktreeId"]].get("goal") and (not comment or STATUS_LINE_RE.search(comment))),
+        "comment": comment,
+        "pinned": w.get("isPinned"), "linked_mr": linked,
+        "agent": {"state": ag.get("state", "none"), "type": canonical_agent(ag.get("agentType")),
+                  # any outside agent, even behind our own (an auto-merge must not land under it)
+                  **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
+                     if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),
+                  "pane_key": ag.get("paneKey"),
+                  "last": (ag.get("lastAssistantMessage") or "")[-400:],
+                  **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
+                  "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
+    }
+    return row, superseded
+
+
+def _scan_rows(wts, projects, backfills):
+    """-> (rows, skipped, superseded_backfills) for every trackable worktree."""
     superseded_backfills = {}
     rows, skipped, bases = [], 0, base_branches(wts)
     for w in wts:
@@ -1932,77 +2320,87 @@ def scan(save=True, _backfill_retries=0):
             skipped += 1  # main checkouts, detached HEADs (cache trees), repos on neither GitLab nor GitHub, base-branch copies
             continue
         forge, project = projects[w["repoId"]]
-        ag = primary_agent(w.get("agents"))
-        comment = (w.get("comment") or "").strip()
-        linked = linked_number(w.get("linkedPR" if forge == "github" else "linkedGitLabMR"))
-        goal, superseded = goal_with_backfill(comment, w["worktreeId"], backfills, branch, linked, forge, project)
+        row, superseded = workspace_row(w, branch, forge, project, backfills)
         if superseded:
             superseded_backfills[w["worktreeId"]] = backfills[w["worktreeId"]]
-        rows.append({
-            "id": w["worktreeId"], "name": w["displayName"], "path": w["path"], "branch": branch,
-            "project": project, "forge": forge, "goal": goal,
-            "_goal_backfill": bool(not superseded and backfills.get(w["worktreeId"]) and
-                                   goal == backfills[w["worktreeId"]].get("goal") and (not comment or STATUS_LINE_RE.search(comment))),
-            "comment": comment,
-            "pinned": w.get("isPinned"), "linked_mr": linked,
-            "agent": {"state": ag.get("state", "none"), "type": canonical_agent(ag.get("agentType")),
-                      # any outside agent, even behind our own (an auto-merge must not land under it)
-                      **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
-                         if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),
-                      "pane_key": ag.get("paneKey"),
-                      "last": (ag.get("lastAssistantMessage") or "")[-400:],
-                      **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
-                      "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
-        })
-    if superseded_backfills and save:
-        fresh = {w["worktreeId"]: w for w in orca("worktree", "ps", "--limit", "10000")["worktrees"]}
-        with backfill_lock():
-            if backfill_revision() == backfill_read:
-                current = backfills_load()
-                before = json.dumps(current, sort_keys=True)
-                for wid, old in superseded_backfills.items():
-                    live = fresh.get(wid)
-                    if not live or current.get(wid) != old:
-                        continue
-                    identity = projects.get(live.get("repoId"))
-                    if not identity:
-                        continue
-                    live_forge, live_project = identity
-                    link = linked_number(live.get("linkedPR" if live_forge == "github" else "linkedGitLabMR"))
-                    if goal_with_backfill((live.get("comment") or "").strip(), wid, current,
-                                          (live.get("branch") or "").removeprefix("refs/heads/"), link,
-                                          live_forge, live_project)[1]:
-                        current.pop(wid, None)
-                if json.dumps(current, sort_keys=True) != before:
-                    backfills_write_unlocked(current)
-                    backfill_read = backfill_revision()
+        rows.append(row)
+    return rows, skipped, superseded_backfills
 
-    # One open-MR/PR listing per project resolves most branches without per-branch lookups.
-    open_by_branch, closes, milestones = {}, {}, {}
-    for forge, proj in {(r["forge"], r["project"]) for r in rows}:
-        if forge == "github":
-            for p in gh_open_prs(proj):
-                open_by_branch[(proj, p["headRefName"])] = p["number"]
-                for i in p.get("closingIssuesReferences") or []:
-                    closes.setdefault((proj, i["number"]), p["number"])
-        else:
-            for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
-                open_by_branch[(proj, m["source_branch"])] = m["iid"]
-        try:
-            milestones[proj] = release_milestone(proj, forge) if "milestone" in lifecycle(proj)[1] else None
-        except Exception:
-            milestones[proj] = None
 
-    def closing(r, issue):
+def _prune_superseded(superseded_backfills, projects, backfill_read):
+    """Drop goal backfills a live comment or link now supersedes; -> the backfill revision this scan has read."""
+    fresh = {w["worktreeId"]: w for w in orca("worktree", "ps", "--limit", "10000")["worktrees"]}
+    with backfill_lock():
+        if backfill_revision() != backfill_read:
+            return backfill_read
+        current = backfills_load()
+        before = json.dumps(current, sort_keys=True)
+        for wid, old in superseded_backfills.items():
+            live = fresh.get(wid)
+            if not live or current.get(wid) != old:
+                continue
+            identity = projects.get(live.get("repoId"))
+            if not identity:
+                continue
+            live_forge, live_project = identity
+            link = linked_number(live.get("linkedPR" if live_forge == "github" else "linkedGitLabMR"))
+            if goal_with_backfill((live.get("comment") or "").strip(), wid, current,
+                                  (live.get("branch") or "").removeprefix("refs/heads/"), link,
+                                  live_forge, live_project)[1]:
+                current.pop(wid, None)
+        if json.dumps(current, sort_keys=True) != before:
+            backfills_write_unlocked(current)
+            return backfill_revision()
+    return backfill_read
+
+
+def _face(u):
+    return {"name": u.get("login") or u["username"], "avatar": u.get("avatar_url")}
+
+
+def mr_summary(r, mr):
+    """last.json's projection of a forge MR (the raw `_discussions` etc. stay out of it)."""
+    return {k: mr.get(k) for k in ("iid", "web_url", "title", "state", "draft", "updated_at")} | {
+        "ref": ref(r["forge"], mr["iid"]), "forge": r["forge"],
+        "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == ME else "review",
+        # Basement card byline: forge avatars, username on hover
+        "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
+        # hex signals (dashboard): as of this scan
+        "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": bool(mr.get("has_conflicts")),
+        "threads": len(unresolved(mr)), "approvals": len(mr.get("_approved_by", [])),
+        "threads_fingerprint": hashlib.sha1(json.dumps(sorted(thread_line(d) for d in unresolved(mr))).encode()).hexdigest()[:12],
+        "approvals_required": mr.get("_approvals_required", 0), "mergeable": mr.get("detailed_merge_status") == "mergeable", "rebase": mr.get("detailed_merge_status") == "need_rebase",
+        # hover card (dashboard)
+        "source_branch": mr.get("source_branch"), "target_branch": mr.get("target_branch"), "labels": mr.get("labels", []),
+        "description": (mr.get("description") or "")[:2000],  # Basement ⌘J matches on it; ponytail: first 2000 chars
+        "milestone": (mr.get("milestone") or {}).get("title"), "approved_by": mr.get("_approved_by", []),
+        "pipeline_url": (mr.get("head_pipeline") or {}).get("web_url"),
+        "sha": mr.get("sha"), "reviewed_sha": mr.get("_reviewed_sha"),  # the review prompt's {sha} and {last_review_sha}
+        "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
+        "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
+        "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),
+        "verify": verify_status(r["project"], mr["iid"], mr.get("sha"))}
+
+
+class RowScanner:
+    """Finds each row's MR (listing first, then per-branch lookups) and evaluates its next step. Thread-safe per row."""
+
+    def __init__(self, listing, cache, backfills, terminals, roster, save):
+        self.open_by_branch, self.closes, self.milestones, self.listed = listing
+        self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
+        self.prune_candidates = []
+
+    def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
         if r["forge"] == "github":
-            return closes.get((r["project"], issue))
+            return self.closes.get((r["project"], issue))
         try:
             hits = [m for m in gl(f"projects/{pid(r['project'])}/issues/{issue}/closed_by") if m["state"] == "opened"]
         except RuntimeError:  # no such issue (or not visible): fall back to the branch
             return None
         return hits[0]["iid"] if hits else None
 
+    @staticmethod
     def by_branch(r, branch):
         """Newest MR/PR of any state whose source branch is this one."""
         if r["forge"] == "github":
@@ -2012,7 +2410,7 @@ def scan(save=True, _backfill_retries=0):
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")
         return hits[0]["iid"] if hits else None
 
-    def find_mr(r):
+    def find_mr(self, r):
         upstream = r["branch"]
         if os.path.isdir(r["path"]):
             p = subprocess.run(["git", "-C", r["path"], "config", f"branch.{r['branch']}.merge"],
@@ -2020,121 +2418,169 @@ def scan(save=True, _backfill_retries=0):
             upstream = p.stdout.strip().removeprefix("refs/heads/") or upstream
         gitlab = r["forge"] == "gitlab"
         named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
-        iid = (r["linked_mr"] or open_by_branch.get((r["project"], upstream))
-               or open_by_branch.get((r["project"], r["branch"])) or (named and int(named[1])))
+        iid = (r["linked_mr"] or self.open_by_branch.get((r["project"], upstream))
+               or self.open_by_branch.get((r["project"], r["branch"])) or (named and int(named[1])))
         if not iid and (m := re.search(r"!(\d+)" if gitlab else r"^(?:Review|Merge) #(\d+)", r["comment"])):  # old status line: "Thread !129 — dispatched …"
             iid = int(m[1])
         if not iid and (m := ISSUE_GOAL_RE.match(r["goal"])):  # a sent plan: the MR/PR that closes its issue
-            iid = closing(r, int(m[1]))
+            iid = self.closing(r, int(m[1]))
         if not iid:
-            iid = by_branch(r, upstream)
+            iid = self.by_branch(r, upstream)
         if not iid:
             return None
-        mr = mr_details(r["project"], iid, r["forge"])
+        mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
-            mr["_base_mr"] = open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
+            mr["_base_mr"] = self.open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
         return mr
 
-    face = lambda u: {"name": u.get("login") or u["username"], "avatar": u.get("avatar_url")}
-    roster = lifestage.blocks()  # blocking.py's last scan: the MRs someone is waiting on me for
-
-    prune_candidates = []
-
-    def one(r):
+    def one(self, r):
         try:
-            mr = find_mr(r)
-            remembered = backfills.get(r["id"])
+            mr = self.find_mr(r)
+            remembered = self.backfills.get(r["id"])
             if remembered and "resolved_mr" in remembered and remembered["resolved_mr"] != (mr or {}).get("iid"):
                 r["goal"] = "" if STATUS_LINE_RE.search(r["comment"]) else r["comment"]
                 r["_goal_backfill"] = False
-                if save:
-                    prune_candidates.append((r["id"], remembered, (mr or {}).get("iid")))
-            r["mr"] = mr and {k: mr.get(k) for k in ("iid", "web_url", "title", "state", "draft", "updated_at")} | {
-                "ref": ref(r["forge"], mr["iid"]), "forge": r["forge"],
-                "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == ME else "review",
-                # Basement card byline: forge avatars, username on hover
-                "by": face(mr["author"]), "assignees": [face(a) for a in mr.get("assignees") or []],
-                # hex signals (dashboard): as of this scan
-                "pipeline": (mr.get("head_pipeline") or {}).get("status"), "conflicts": bool(mr.get("has_conflicts")),
-                "threads": len(unresolved(mr)), "approvals": len(mr.get("_approved_by", [])),
-                "threads_fingerprint": hashlib.sha1(json.dumps(sorted(thread_line(d) for d in unresolved(mr))).encode()).hexdigest()[:12],
-                "approvals_required": mr.get("_approvals_required", 0), "mergeable": mr.get("detailed_merge_status") == "mergeable", "rebase": mr.get("detailed_merge_status") == "need_rebase",
-                # hover card (dashboard)
-                "source_branch": mr.get("source_branch"), "target_branch": mr.get("target_branch"), "labels": mr.get("labels", []),
-                "description": (mr.get("description") or "")[:2000],  # Basement ⌘J matches on it; ponytail: first 2000 chars
-                "milestone": (mr.get("milestone") or {}).get("title"), "approved_by": mr.get("_approved_by", []),
-                "pipeline_url": (mr.get("head_pipeline") or {}).get("web_url"),
-                "sha": mr.get("sha"), "reviewed_sha": mr.get("_reviewed_sha"),  # the review prompt's {sha} and {last_review_sha}
-                "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
-                "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
-                "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),
-                "verify": verify_status(r["project"], mr["iid"], mr.get("sha"))}
+                if self.save:
+                    self.prune_candidates.append((r["id"], remembered, (mr or {}).get("iid")))
+            r["mr"] = mr and mr_summary(r, mr)
             r["branch_gone"] = not mr and upstream_gone(r)
-            r["next"] = evaluate(r, mr, milestones.get(r["project"]))
+            r["next"] = evaluate(r, mr, self.milestones.get(r["project"]))
             r["_base_next"] = r["next"].copy()  # agent overlay may append failover instructions to the visible action
             life = lifestage.place(r)  # before the overlay: who the step itself is waiting on
-            agent_overlay(r, terminals)
+            agent_overlay(r, self.terminals)
         except Exception as e:
             r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"}
             life = lifestage.place(r)
-        r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, roster),
+        r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
                                    r["agent"].get("asking"))
         return r
 
+
+def _previous_scan():
+    """-> (last.json as a dict, its rows by worktree id)."""
     prev_file = STATE / "last.json"
     try:
         prev = json.loads(prev_file.read_text()) if prev_file.exists() else {}
     except (OSError, ValueError):
         prev = {}
-    prev_rows = {r["id"]: r for r in prev.get("rows", []) if isinstance(r, dict) and "id" in r}
+    prev = prev if isinstance(prev, dict) else {}
+    return prev, {r["id"]: r for r in prev.get("rows", []) if isinstance(r, dict) and "id" in r}
+
+
+def _evaluate_rows(rows, prev_rows, failed, scanner):
+    """Every row's MR and next step: live where its project listed, carried forward (stale) where it didn't."""
     for r in rows:
         p = prev_rows.get(r["id"])
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
-
+    stale = [stale_forge_row(r, prev_rows.get(r["id"]), failed[(r["forge"], r["project"])], scanner.roster)
+             for r in rows if (r["forge"], r["project"]) in failed]
     with ThreadPoolExecutor(8) as ex:
-        rows = list(ex.map(one, rows))
+        return list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
+
+
+def _finish_rows(rows, prev_rows, only, save):
+    """Sort, give each row its card key, and note what changed since the last scan."""
     rows.sort(key=lambda r: (OWNERS.index(r["next"]["owner"]), r["project"], r["name"]))
     import ws_state
+    if only is not None:  # its card key is the one the full scan gave it (keyed() picks keys against every row's name)
+        for r in rows:
+            if (p := prev_rows.get(r["id"])) and p.get("card") and not r.get("card"):
+                r["card"] = p["card"]
     ws_state.keyed(rows, migrate=save)  # previews resolve legacy identities without writing owner pointers
-
     _ensure_state_dir()
     for r in rows:
         p = prev_rows.get(r["id"])
         if p and (p["next"]["step"], p["next"]["owner"]) != (r["next"]["step"], r["next"]["owner"]):
             r["changed"] = f"{p['next']['step']}/{p['next']['owner']} → {r['next']['step']}/{r['next']['owner']}"
-    gone = [p["name"] for i, p in prev_rows.items() if i not in {r["id"] for r in rows}]
+    return rows
+
+
+def _save_scan(result, only, backfill_read, prune_candidates):
+    """Save a scan: a full one through keep(), a --workspace one merged by keep_rows(). -> the saved result, or None to
+    retry (the goal backfills changed under it), or "full" when a one-row scan has no full scan to merge into."""
+    rows = result["rows"]
+    try:
+        if only is not None:
+            if not keep_rows(rows, result["scan_started_ns"], result["scan_clock_id"], expected_backfill_revision=backfill_read):
+                return "full"
+        elif not keep(result, expected_backfill_revision=backfill_read):
+            return json.loads((STATE / "last.json").read_text())
+    except BackfillChanged:
+        return None
+    saved = json.loads((STATE / "last.json").read_text())
+    if only is not None:
+        saved = saved | {"rows": [r for r in saved["rows"] if r.get("id") in {x["id"] for x in rows}]}
+    save_followups(rows, prune_candidates)
+    return saved
+
+
+def _scan(save=True, only=None, _backfill_retries=0):
+    scan_started_ns = time.monotonic_ns()
+    started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
+    clock_id = scan_clock_id()
+    wts, projects, terminals = _scan_inputs()
+    backfill_before = backfill_revision()
+    backfills = backfills_load()
+    backfill_read = backfill_revision()
+    if backfill_before != backfill_read:
+        if _backfill_retries >= 2:
+            raise OSError("goal backfill changed repeatedly during scan")
+        return _scan(save=save, only=only, _backfill_retries=_backfill_retries + 1)
+    rows, skipped, superseded_backfills = _scan_rows(wts, projects, backfills)
+    if only is not None:  # scan --workspace: just this row (the other rows' facts stay as last.json has them)
+        rows = pick_workspace(rows, only)
+        superseded_backfills = {k: v for k, v in superseded_backfills.items() if k == rows[0]["id"]}
+    if superseded_backfills and save:
+        backfill_read = _prune_superseded(superseded_backfills, projects, backfill_read)
+
+    # One open-MR/PR listing per project resolves most branches without per-branch lookups.
+    open_by_branch, closes, milestones, listed, failed = list_projects({(r["forge"], r["project"]) for r in rows})
+    mr_cache = MrCache(full_scan=only is None)
+    scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
+                         lifestage.blocks(), save)  # blocks(): blocking.py's last scan, the MRs someone is waiting on me for
+    prev, prev_rows = _previous_scan()
+    rows = _evaluate_rows(rows, prev_rows, failed, scanner)
+    mr_cache.save(prune=only is None and not failed)
+    if diag_d := getattr(_flight, "span", None):
+        diag_d.update(mr_cache_hits=mr_cache.hits, mr_cache_misses=mr_cache.misses, stale_projects=len(failed) or None)
+    rows = _finish_rows(rows, prev_rows, only, save)
+    gone = [] if only is not None else [p["name"] for i, p in prev_rows.items() if i not in {r["id"] for r in rows}]
     scan_id = uuid.uuid4().hex
     if save:
         for r in rows:
             r["_scan_id"] = scan_id
     result = {"scan_id": scan_id, "scan_started_ns": scan_started_ns, "scan_clock_id": clock_id,
               "started": started, "ts": int(time.time()), "prev_ts": prev.get("ts"), "skipped": skipped, "gone": gone, "rows": rows}
-    if save:  # an actionable precheck mustn't overwrite the snapshot the run's report diffs against
-        try:
-            accepted = keep(result, expected_backfill_revision=backfill_read)
-        except BackfillChanged:
-            if _backfill_retries >= 2:
-                raise OSError("goal backfill changed repeatedly during scan")
-            return scan(save=save, _backfill_retries=_backfill_retries + 1)
-        if not accepted:
-            return json.loads((STATE / "last.json").read_text())
-        result = json.loads((STATE / "last.json").read_text())
-        if prune_candidates:
-            with backfill_lock(), ws_state.lock():
-                accepted = {r["id"]: (r.get("mr") or {}).get("iid") for r in json.loads((STATE / "last.json").read_text())["rows"]}
-                current = backfills_load()
-                before = json.dumps(current, sort_keys=True)
-                for wid, remembered, iid in prune_candidates:
-                    if wid in accepted and accepted[wid] == iid and current.get(wid) == remembered:
-                        current.pop(wid, None)
-                if json.dumps(current, sort_keys=True) != before:
-                    backfills_write_unlocked(current)
-        for r in rows:
-            if r.get("_goal_backfill") and (r.get("mr") or {}).get("ref"):
-                decisions.backfilled_goal(r["id"], r["mr"]["ref"], r["goal"], r.get("project"), r.get("forge"))
-        warn_untrusted()  # a committed playbook held back for want of your approval: ask once
-    return result
+    if not save:  # an actionable precheck mustn't overwrite the snapshot the run's report diffs against
+        return result
+    saved = _save_scan(result, only, backfill_read, scanner.prune_candidates)
+    if saved is None:
+        if _backfill_retries >= 2:
+            raise OSError("goal backfill changed repeatedly during scan")
+        return _scan(save=save, only=only, _backfill_retries=_backfill_retries + 1)
+    if saved == "full":  # no full scan to merge into yet: this first one has to be full
+        return scan(save=save)
+    return saved
+
+
+def save_followups(rows, prune_candidates):
+    """After a saved scan: drop goal backfills the accepted rows superseded, and record backfilled goals' decisions."""
+    import ws_state
+    if prune_candidates:
+        with backfill_lock(), ws_state.lock():
+            accepted = {r["id"]: (r.get("mr") or {}).get("iid") for r in json.loads((STATE / "last.json").read_text())["rows"]}
+            current = backfills_load()
+            before = json.dumps(current, sort_keys=True)
+            for wid, remembered, iid in prune_candidates:
+                if wid in accepted and accepted[wid] == iid and current.get(wid) == remembered:
+                    current.pop(wid, None)
+            if json.dumps(current, sort_keys=True) != before:
+                backfills_write_unlocked(current)
+    for r in rows:
+        if r.get("_goal_backfill") and (r.get("mr") or {}).get("ref"):
+            decisions.backfilled_goal(r["id"], r["mr"]["ref"], r["goal"], r.get("project"), r.get("forge"))
+    warn_untrusted()  # a committed playbook held back for want of your approval: ask once
 
 
 def scan_clock_id():
@@ -2187,24 +2633,12 @@ def keep(result, expected_backfill_revision=ANY_BACKFILL_REVISION):
             result = result | {"rows": rows, "scan_started_ns": previous_started, "dashboard_merges": patches,
                                "dashboard_base_started_ns": previous.get("dashboard_base_started_ns", previous_started),
                                "accepted_scan_started_ns": result.get("scan_started_ns", 0)}
+        result = _replay_row_patches(result, previous if isinstance(previous, dict) else {})
         result = result | {"rows": [row.copy() for row in result["rows"]]}
         scan_id = result.setdefault("scan_id", uuid.uuid4().hex)
         for row in result["rows"]:
             row["_scan_id"] = scan_id
-        tmp = STATE / f"last.{uuid.uuid4().hex}.json"
-        marker = STATE / f"scan_id.{uuid.uuid4().hex}"
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(json.dumps(result))
-            with contextlib.suppress(OSError):
-                os.chmod(tmp, 0o600)
-            tmp.replace(STATE / "last.json")
-            marker.write_text(f"{scan_id} { (STATE / 'last.json').stat().st_ino }")
-            marker.replace(STATE / "scan_id")
-        finally:
-            tmp.unlink(missing_ok=True)
-            marker.unlink(missing_ok=True)
+        _write_last(result)
         close_stale(result["rows"])
     return True
 
@@ -2619,19 +3053,25 @@ def scan_cause(e, info):
     return f"scan failed ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
 
 
-def scan_cli(cmd):
+def scan_cli(cmd, workspace=None, reuse=True):
     """main()'s scan, timed in the trail, its failure in scan_error.json. A precheck whose scan dies exits 2 with
     its cause on stdout: 1 is "nothing to do", and auto.py records a 2 as a failed run, not a skipped one."""
     info = None
     try:
-        with diag.span("scan", op=cmd) as d:
+        with diag.span("scan", op=cmd, one=workspace is not None) as d:
             scan_start_ns = time.time_ns()
+            _flight.span = d
             try:
-                res = scan(save=cmd != "precheck")
+                res = scan(save=cmd != "precheck", workspace=workspace, reuse=reuse)
+            except WorkspaceNotFound:
+                raise
             except Exception as e:
                 info = scan_failed(e, started_ns=scan_start_ns)
                 raise
-            scan_failed(None, started_ns=scan_start_ns)
+            finally:
+                _flight.span = None
+            if workspace is None:  # a one-row scan says nothing about the others: a full scan's failure note stays
+                scan_failed(None, started_ns=scan_start_ns)
             d["rows"] = len(res["rows"])
             for o in OWNERS:  # how many rows each owner holds: the shape of the queue, no names
                 d[f"n_{o}"] = sum(r["next"]["owner"] == o for r in res["rows"]) or None
@@ -2648,7 +3088,7 @@ def scan_cli(cmd):
 def precheck_cli(res):
     """Exit 0 when a run has work: an actionable row, an MR to adopt, or a workspace cleanup.py would delete.
     One command for the automation's precheck: a shell `a || b` would turn a's exit 2 into b's verdict."""
-    n = sum(r["next"]["owner"] in ("greenlight", "agent") for r in res["rows"])
+    n = sum(r["next"]["owner"] in ("greenlight", "agent") and not r.get("_stale_forge") for r in res["rows"])  # no paid tick on stale rows
     try:  # MRs with no workspace yet: adopt.py creates them, so a run should follow
         import adopt
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
@@ -2689,6 +3129,53 @@ def repos_cli(argv):
             print(e, file=sys.stderr)
             rc = 1
     return rc
+
+
+SCAN_CMDS = ("scan", "report", "precheck")
+OTHER_CMDS = ("note", "ping", "resolve", "ade", "pane", "import", "repos", "signoff", "verify", "ios", "macos", "tryout", "history")
+
+
+def usage_error(msg):
+    print(f"greenlight.py: {msg}\nrun `greenlight.py --help` for usage", file=sys.stderr)
+    sys.exit(2)
+
+
+def _help():
+    print(__doc__.strip())
+    sys.exit(0)
+
+
+def _scan_flags(cmd, rest):
+    """--json, --fresh, --workspace <w> / --workspace=<w> (--ws too); anything else is a usage error."""
+    opts = {"json": False, "workspace": None, "fresh": False}
+    it = iter(rest)
+    for a in it:
+        if a in ("-h", "--help"):
+            _help()
+        elif a in ("--json", "--fresh"):
+            opts[a[2:]] = True
+        elif a.startswith(("--workspace=", "--ws=")):
+            opts["workspace"] = a.split("=", 1)[1]
+        elif a in ("--workspace", "--ws"):
+            opts["workspace"] = next(it, None)
+            if opts["workspace"] is None:
+                usage_error(f"{a} needs a workspace path, worktree id or name")
+        else:
+            usage_error(f"unknown argument {a!r} for {cmd}")
+    if opts["workspace"] is not None and cmd != "scan":
+        usage_error(f"--workspace works with scan, not {cmd}")
+    return opts
+
+
+def scan_args(argv):
+    """argv after the script for scan / report / precheck (or bare flags, which mean scan) -> (cmd, opts).
+    --help prints the usage and exits 0; an unknown subcommand or flag exits 2 instead of scanning."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        _help()
+    cmd, rest = ("scan", argv) if not argv or argv[0].startswith("-") else (argv[0], argv[1:])
+    if cmd not in SCAN_CMDS:
+        usage_error(f"unknown subcommand {cmd!r} (one of: {', '.join(SCAN_CMDS + OTHER_CMDS)})")
+    return cmd, _scan_flags(cmd, rest)
 
 
 def main():
@@ -2757,7 +3244,17 @@ def main():
         f = history_file(sys.argv[2])
         print(f.read_text() if f.exists() else "(no history)")
         return
-    res = scan_cli(cmd)
+    scan_main(sys.argv[1:])
+
+
+def scan_main(argv):
+    """scan / report / precheck (or no argument): scan, then print, report or gate on the result."""
+    cmd, opts = scan_args(argv)
+    try:
+        res = scan_cli(cmd, workspace=opts["workspace"], reuse=not opts["fresh"])
+    except WorkspaceNotFound as e:  # --workspace named nothing scannable
+        print(f"greenlight.py: {e}", file=sys.stderr)
+        sys.exit(2)
     if cmd == "precheck":
         precheck_cli(res)
     if cmd == "report":
@@ -2765,7 +3262,7 @@ def main():
         out.write_text(report(res))
         print(out)
         return
-    if "--json" in sys.argv:
+    if opts["json"]:
         print(json.dumps(res, indent=1))
         return
     for r in res["rows"]:

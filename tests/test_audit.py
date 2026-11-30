@@ -7,7 +7,7 @@ from unittest import mock
 import audit
 import greenlight
 rescans = []
-audit.rescan = lambda: rescans.append(1)  # a gate's stale-scan refresh must never run a real scan (orca) from a test
+audit.rescan = lambda path=None: rescans.append(1)  # a gate's stale-scan refresh must never run a real scan (orca) from a test
 
 # ---- a fake decide.py speaking the shared contract; `ans` maps a substring of the question/rubric to its answer
 calls = []
@@ -593,6 +593,7 @@ for url, project, forge, good in [("https://github.com/o/x.git", "o/x", "github"
                                   ("https://github.com/o/x.git\nhttps://github.com/other/x.git", "o/x", "github", False)]:
     with mock.patch.object(audit, "git", return_value=url):
         assert bool(audit.origin_push_url(wt, project, forge)) == good, url
+__import__("diag").version()  # the merge runs through greenlight.run(), whose diag span reads the git SHA once
 with mock.patch.object(audit, "forge_refs", return_value=("abc", "main", "base1")), mock.patch.object(audit.subprocess, "run") as merged:
     merged.return_value.returncode = 0
     cmd = ["gh", "pr", "merge", "23", "-R", "o/x", "--merge"]

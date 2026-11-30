@@ -2,6 +2,18 @@
 
 Investigation for issue #150. No code changes; this is the measured picture and a ranked list of fixes.
 
+**Status (feat-incremental-scan).** Landed from section 6:
+- Fix 1 (in part): `greenlight.py scan --workspace <path|id|name>` rescans one row and merges it into `last.json`
+  (same `scan_id`/`ts`; a `row_patches` entry stops an older full scan overwriting it). The push gate's rescan and every
+  pre-push prompt use it. Full scans are single-flight (`scan.lock`): a caller queued behind one reuses its saved result.
+- Fix 2 (in part): 429 / rate-limit retries with jittered exponential backoff honouring `Retry-After` (capped, with a
+  per-process budget). A failed project listing no longer crashes the scan: its rows carry their last good state, flagged
+  `_stale_forge`, and orchestrate, precheck and dashboard auto-run skip them. When every listing fails, the scan still fails.
+- Fix 4: `--help` prints usage; unknown subcommands and flags exit 2.
+- Fix 5: `mr_cache.json` reuses an MR's details while its listing fingerprint (`updated_at`, sha, merge status, ...) is
+  unchanged and no pipeline is running, for `mr_cache_ttl` seconds, with a full refetch every `mr_cache_full_every` scans.
+- Fix 7 (in part): cleanup, audit and orchestrate send their glab/gh calls through `greenlight.run()`.
+
 ## TL;DR
 
 - **The limit.** GitLab.com allows 2,000 authenticated API requests per user per minute (`RateLimit-Limit: 2000`,
