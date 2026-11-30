@@ -202,9 +202,10 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/dev.py` | dev copies: the app per worktree, live on your Mac |
 | `scripts/ios.py` | native Swift iOS workbench: per-worktree cloned Simulators, isolated `DerivedData`, compact `xcodebuild`/`xcresult` output, UI driving, visual evidence packs, multiplatform scaffolding, and `devicectl` device deploys (`greenlight.py ios …`) |
 | `scripts/macos_app.py` | native Swift macOS desktop workbench: per-worktree isolated bundle IDs & `GREENLIGHT_APP_HOME`, background launches (`open -n -g`), Xcode & SwiftPM builds/tests, entitlements safety audit, Gatekeeper/codesign verification, non-focus-stealing window screenshots, and Tier-2 Tart/Lume VM tests (`greenlight.py macos …`) |
+| `scripts/web_env.py` | web & full-stack workbench: deterministic per-worktree ports and `COMPOSE_PROJECT_NAME`, `.env.greenlight`, dev servers in Basement panes with healthchecks, and Playwright light/dark × desktop/mobile screenshots with console, page-error and network-failure evidence packs (`greenlight.py web …`; driver `scripts/web_snap.cjs`) |
 | `scripts/ios_bridge.py` | Linux ↔ Mac SSH bridge for `ios.py` and `macos_app.py`: syncs a Linux worktree to your Mac, runs Xcode/Simulator/macOS commands there, and pulls back screenshots and evidence |
 | `app/` | the macOS menubar app (Swift + `dashboard.html`, `terminal.html`) |
-| `lifecycles/`, `prompts/` | bundled defaults (including `lifecycles/ios.md` and `lifecycles/macos.md`); yours in `~/.greenlight/` override them |
+| `lifecycles/`, `prompts/` | bundled defaults (including `lifecycles/ios.md`, `lifecycles/macos.md` and `lifecycles/web.md`); yours in `~/.greenlight/` override them |
 | `examples/` | a sample lifecycle |
 | `brand/` | names, colors, icons |
 | `tests/` | Python and Playwright tests |

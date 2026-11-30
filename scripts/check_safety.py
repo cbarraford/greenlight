@@ -8,7 +8,7 @@ Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
   4. Content-Security-Policy present in dashboard.html, terminal.html, and stage.html.
   5. `stageWeb` stays handler-less (no WKScriptMessageHandler on untrusted voice stage).
   6. No inline event handlers inside app/*.html (except avatar fallback).
-  7. Valid JS syntax across inline `<script>` blocks in app/*.html and `tests/*.cjs` / `tests/*.js`.
+  7. Valid JS syntax across inline `<script>` blocks in app/*.html, `tests/*.cjs` / `tests/*.js` and `scripts/*.cjs`.
   8. No dynamic JS execution (`eval`, `new Function`, `document.write`) or `debugger` in app/*.html.
   9. Design-token drift ratchet: literal colours, font sizes, radii and shadows in app/*.html (outside the
      generated `ds-tokens` block) and in Swift (outside Config.swift and Tokens.swift) may only go down from
@@ -205,9 +205,11 @@ def check_js_syntax(root=ROOT):
                 if p.returncode != 0:
                     detail = (p.stderr or p.stdout).strip().replace(str(probe), str(path.relative_to(root)))
                     errs.append(f"{path.relative_to(root)}: JS syntax error:\n{detail[:400]}")
-        tests_dir = root / "tests"
-        if tests_dir.is_dir():
-            for js_path in sorted(list(tests_dir.glob("*.cjs")) + list(tests_dir.glob("*.js"))):
+        tests_dir, scripts_dir = root / "tests", root / "scripts"
+        js_files = [*tests_dir.glob("*.cjs"), *tests_dir.glob("*.js")] if tests_dir.is_dir() else []
+        js_files += list(scripts_dir.glob("*.cjs")) if scripts_dir.is_dir() else []
+        if js_files:
+            for js_path in sorted(js_files):
                 p = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, timeout=15)
                 if p.returncode != 0:
                     detail = (p.stderr or p.stdout).strip()
