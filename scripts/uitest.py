@@ -6,7 +6,7 @@ click-through windows, isolated GREENLIGHT_HOME / UserDefaults / tmux socket) an
 over an owner-only (0600) AF_UNIX JSON-RPC socket.
 
 CLI usage:
-    python3 scripts/uitest.py start [--fixture default|empty|adversarial|scale|chaos|corrupt] [--binary PATH]
+    python3 scripts/uitest.py start [--fixture default|empty|adversarial|scale|chaos|corrupt|projects|dual-host|rich-forge] [--binary PATH]
     python3 scripts/uitest.py ping       --socket SOCK
     python3 scripts/uitest.py state      --socket SOCK
     python3 scripts/uitest.py action     --socket SOCK <name> [--to FLOOR] [--path P] [--text T] [--width W] [--height H]
@@ -37,7 +37,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN_CACHE = Path(tempfile.gettempdir()) / f"greenlight-uitest-bin-{os.getuid()}"
-FIXTURES = ("default", "empty", "adversarial", "scale", "chaos", "corrupt", "projects")
+FIXTURES = (
+    "default", "empty", "adversarial", "scale", "chaos", "corrupt", "projects",
+    "dual-host", "rich-forge",
+)
+DUAL_HOST_REMOTE = "uitest-remote"
+SSH_TOGGLE_NAME = "ssh-mode"
+HARNESS_TOGGLE_NAME = "harness-mode"
 
 
 def swift_sources(include_tests: bool = True):
@@ -174,8 +180,9 @@ def _native_worktrees(root, home, worktrees, rows):
             if main == repos_dir or not main.is_relative_to(repos_dir):
                 raise ValueError(f"fixture repo escapes repos dir: {name!r}")
             main.mkdir(parents=True, exist_ok=True)
+            forge_host = "gitlab.com" if w.get("forge") == "gitlab" else "github.com"
             subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(main), "remote", "add", "origin", f"https://github.com/acme/{name}.git"],
+            subprocess.run(["git", "-C", str(main), "remote", "add", "origin", f"https://{forge_host}/acme/{name}.git"],
                            check=True, capture_output=True)
             subprocess.run(["git", "-C", str(main), "-c", "user.name=uitest", "-c", "user.email=uitest@localhost",
                             "commit", "-q", "--allow-empty", "-m", "fixture"], check=True, capture_output=True)
@@ -204,6 +211,832 @@ def _native_worktrees(root, home, worktrees, rows):
     (home / "imported.json").write_text("{}")
 
 
+_GLAB_STUB_SRC = """#!/usr/bin/env python3
+import json, sys, urllib.parse
+from pathlib import Path
+
+DATA = json.loads(Path(__DATA_PATH__).read_text())
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "api":
+    ep = args[-1]
+    if ep == "user":
+        print(json.dumps({"username": DATA.get("user", "uitest-user")}))
+        sys.exit(0)
+    sp = urllib.parse.urlsplit(ep)
+    path = sp.path.lstrip("/")
+    qs = urllib.parse.parse_qs(sp.query)
+    if int((qs.get("page") or ["1"])[0]) > 1:
+        print("[]")
+        sys.exit(0)
+    projs = DATA.get("projects") or {}
+    if path == "merge_requests":
+        out = [m for p in projs.values() for m in (p.get("mrs") or {}).values() if m.get("state") == "opened"]
+        print(json.dumps(out))
+        sys.exit(0)
+    if path.startswith("projects/"):
+        parts = path.split("/")
+        proj = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
+        pd = projs.get(proj) or {}
+        if parts[2:] == ["merge_requests"]:
+            mrs = list((pd.get("mrs") or {}).values())
+            st = (qs.get("state") or [""])[0]
+            if st and st != "all":
+                mrs = [m for m in mrs if m.get("state") == st]
+            br = (qs.get("source_branch") or [""])[0]
+            if br:
+                mrs = [m for m in mrs if m.get("source_branch") == br]
+            print(json.dumps(mrs))
+            sys.exit(0)
+        if len(parts) == 4 and parts[2] == "merge_requests":
+            mr = (pd.get("mrs") or {}).get(parts[3])
+            if mr is None:
+                sys.stderr.write(f"404 Not Found: {ep}\\n")
+                sys.exit(1)
+            print(json.dumps(mr))
+            sys.exit(0)
+        if len(parts) == 5 and parts[2] == "merge_requests":
+            iid, sub = parts[3], parts[4]
+            if sub == "discussions":
+                print(json.dumps((pd.get("discussions") or {}).get(iid, [])))
+                sys.exit(0)
+            if sub == "approvals":
+                default_ap = {"approved_by": [], "approvals_required": 0, "approvals_left": 0, "user_can_approve": True}
+                print(json.dumps((pd.get("approvals") or {}).get(iid, default_ap)))
+                sys.exit(0)
+            if sub == "blocks":
+                print(json.dumps((pd.get("blocks") or {}).get(iid, [])))
+                sys.exit(0)
+        if len(parts) == 5 and parts[2] == "pipelines" and parts[4] == "jobs":
+            jobs = (pd.get("jobs") or {}).get(parts[3], [])
+            scopes = qs.get("scope[]") or []
+            if scopes:
+                jobs = [j for j in jobs if j.get("status") in scopes]
+            print(json.dumps(jobs))
+            sys.exit(0)
+    print("[]")
+    sys.exit(0)
+if args and args[0] == "mr":
+    print(json.dumps({"ok": True, "subcmd": args[1] if len(args) > 1 else ""}))
+    sys.exit(0)
+print("[]")
+"""
+
+_GH_STUB_SRC = """#!/usr/bin/env python3
+import json, sys, urllib.parse
+from pathlib import Path
+
+DATA = json.loads(Path(__DATA_PATH__).read_text())
+USER = DATA.get("user", "uitest-user")
+REPOS = DATA.get("repos") or {}
+args = sys.argv[1:]
+
+
+def _opt(flag: str, default: str = "") -> str:
+    for i, a in enumerate(args):
+        if a == flag and i + 1 < len(args):
+            return args[i + 1]
+    return default
+
+
+if args[:2] == ["api", "user"]:
+    print(json.dumps({"login": USER}))
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    kv = {}
+    for i, a in enumerate(args):
+        if a in ("-F", "-f") and i + 1 < len(args) and "=" in args[i + 1]:
+            k, v = args[i + 1].split("=", 1)
+            kv[k] = v
+    if "owner" in kv and "name" in kv and "n" in kv:
+        rd = REPOS.get(f"{kv['owner']}/{kv['name']}") or {}
+        pr = (rd.get("prs") or {}).get(str(kv["n"]))
+        if pr is None:
+            sys.stderr.write("Could not resolve to a PullRequest\\n")
+            sys.exit(1)
+        print(json.dumps({
+            "data": {
+                "viewer": {"login": USER},
+                "repository": {
+                    "defaultBranchRef": {"name": rd.get("default_branch", "main")},
+                    "pullRequest": pr,
+                },
+            },
+        }))
+        sys.exit(0)
+    print(json.dumps({"data": {"search": {"nodes": []}}}))
+    sys.exit(0)
+if args and args[0] == "api":
+    ep = args[-1]
+    sp = urllib.parse.urlsplit(ep)
+    parts = sp.path.lstrip("/").split("/")
+    if len(parts) >= 5 and parts[0] == "repos" and parts[3] == "rules":
+        rd = REPOS.get(f"{parts[1]}/{parts[2]}") or {}
+        req = int(rd.get("required_approvals") or 0)
+        rules = [{"type": "pull_request", "parameters": {"required_approving_review_count": req}}] if req else []
+        print(json.dumps([rules] if "--slurp" in args else rules))
+        sys.exit(0)
+    print("[]")
+    sys.exit(0)
+if args[:2] == ["pr", "list"]:
+    repo = _opt("-R")
+    st = _opt("--state", "open").lower()
+    head = _opt("--head")
+    lim = int(_opt("--limit", "500") or "500")
+    prs = list(((REPOS.get(repo) or {}).get("prs") or {}).values())
+    st_map = {"open": "OPEN", "closed": "CLOSED", "merged": "MERGED"}
+    if st in st_map:
+        prs = [p for p in prs if p.get("state") == st_map[st]]
+    if head:
+        prs = [p for p in prs if p.get("headRefName") == head]
+    out = [{"number": p["number"], "headRefName": p["headRefName"], "closingIssuesReferences": []} for p in prs[:lim]]
+    print(json.dumps(out))
+    sys.exit(0)
+if args and args[0] == "pr":
+    print(json.dumps({"ok": True, "subcmd": args[1] if len(args) > 1 else ""}))
+    sys.exit(0)
+print("[]")
+"""
+
+_SSH_SHIM_SRC = """#!/usr/bin/env python3
+import os, re, shlex, signal, subprocess, sys, time
+from pathlib import Path
+
+LOCAL_HOME = __LOCAL_HOME__
+REMOTE_HOME = __REMOTE_HOME__
+REMOTE_HOST = __REMOTE_HOST__
+TOGGLE = Path(__TOGGLE__)
+COUNTER = Path(__COUNTER__)
+BINDIR = __BINDIR__
+ALLOWED = {REMOTE_HOST, "@" + REMOTE_HOST, "local", "@local"}
+VAL_FLAGS = set("bcDEeFIiJLlmOopQRSWw")
+
+
+def _parse_argv(argv: list[str]) -> tuple[str, str]:
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if not a.startswith("-") or a == "-":
+            break
+        if len(a) == 2 and a[1] in VAL_FLAGS:
+            i += 2
+            continue
+        i += 1
+    host = argv[i] if i < len(argv) else ""
+    if "@" in host and not host.startswith("@"):
+        host = host.rsplit("@", 1)[1]
+    cmd = " ".join(argv[i + 1:]) if i + 1 < len(argv) else ""
+    return host, cmd
+
+
+def _mode() -> str:
+    env_m = os.environ.get("GREENLIGHT_UITEST_SSH_MODE", "").strip().lower()
+    if env_m:
+        return env_m
+    try:
+        return TOGGLE.read_text().strip().lower() or "ok"
+    except OSError:
+        return "ok"
+
+
+def _rewrite_remote(cmd: str, target_home: str, target_tmux: str) -> str:
+    pat = r"^(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
+    body = re.sub(pat, "", cmd).lstrip()
+    if target_home == REMOTE_HOME and LOCAL_HOME in body:
+        body = body.replace(LOCAL_HOME, REMOTE_HOME)
+    return f"GREENLIGHT_HOME={shlex.quote(target_home)} GREENLIGHT_TMUX_SOCKET={shlex.quote(target_tmux)} {body}"
+
+
+host, cmd = _parse_argv(sys.argv[1:])
+if host not in ALLOWED:
+    sys.stderr.write(f"ssh: uitest offline shim refuses non-fixture host {host!r}\\n")
+    sys.exit(255)
+mode = _mode()
+if mode in ("exit255", "255", "error"):
+    sys.stderr.write(f"ssh: connect to host {host} port 22: Operation timed out (uitest simulated 255)\\n")
+    sys.exit(255)
+if mode.startswith("flaky"):
+    every = int(mode.split(":", 1)[1]) if ":" in mode else 2
+    n = int(COUNTER.read_text().strip() or "0") + 1 if COUNTER.exists() else 1
+    COUNTER.write_text(f"{n}\\n")
+    if every > 0 and n % every == 0:
+        sys.stderr.write(f"ssh: connect to host {host} port 22: Connection reset (uitest flaky #{n})\\n")
+        sys.exit(255)
+if mode == "hang" or mode.startswith("hang:"):
+    secs = min(float(mode.split(":", 1)[1]) if ":" in mode else 60.0, 300.0)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+    time.sleep(max(0.0, secs))
+    sys.exit(255)
+is_local = host in ("local", "@local")
+target_home = LOCAL_HOME if is_local else REMOTE_HOME
+base_tmux = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "gl-uitest"
+target_tmux = base_tmux if is_local or base_tmux.endswith("-remote") else f"{base_tmux}-remote"
+env = {
+    **os.environ,
+    "GREENLIGHT_HOME": target_home,
+    "GREENLIGHT_HOST": "local" if is_local else REMOTE_HOST,
+    "GREENLIGHT_HOME_REMOTE": REMOTE_HOME,
+    "GREENLIGHT_TMUX_SOCKET": target_tmux,
+    "PATH": f"{BINDIR}:{os.environ.get('PATH', '')}",
+}
+if not cmd:
+    sys.exit(0)
+rewritten = _rewrite_remote(cmd, target_home, target_tmux)
+if mode == "drop_after_first":
+    proc = subprocess.Popen(["/bin/sh", "-c", rewritten], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.stdout is not None:
+        first = proc.stdout.readline()
+        if first:
+            sys.stdout.buffer.write(first)
+            sys.stdout.buffer.flush()
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    sys.stderr.write("ssh: connection reset by peer (uitest simulated drop)\\n")
+    sys.exit(255)
+os.execvpe("/bin/sh", ["/bin/sh", "-c", rewritten], env)
+"""
+
+_RICH_CLAUDE_SRC = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+TOGGLE = Path(__TOGGLE__)
+args = sys.argv[1:]
+body = ""
+if not sys.stdin.isatty():
+    try:
+        body = sys.stdin.read()
+    except OSError:
+        body = ""
+
+
+def _mode() -> str:
+    env_m = os.environ.get("GREENLIGHT_UITEST_HARNESS_MODE", "").strip().lower()
+    if env_m:
+        return env_m
+    try:
+        return TOGGLE.read_text().strip().lower() or "ok"
+    except OSError:
+        return "ok"
+
+
+mode = _mode()
+is_quota = mode in ("quota", "rate_limit", "both_quota") or "uitest-quota" in body or "uitest-rate-limit" in body
+if "stream-json" in args:
+    if is_quota:
+        msg = "You've hit your 5-hour usage limit (429 Too Many Requests). Try again later."
+        print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": msg, "session_id": "uitest-rich-sid"}))
+        sys.stderr.write(f"Error: {msg}\\n")
+        sys.exit(1)
+    approved = any("Bash(git status --short)" in a for a in args)
+    if (mode == "approval" or "uitest-approval" in body) and not approved:
+        reply = "I need approval to run `git status --short` and check the release status endpoint."
+        denials = [
+            {"tool_name": "Bash", "tool_input": {"command": "git status --short"}},
+            {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com/status"}},
+        ]
+        print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}))
+        print(json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": reply,
+            "session_id": "uitest-rich-sid", "duration_ms": 42,
+            "usage": {"input_tokens": 120, "output_tokens": 32}, "total_cost_usd": 0.001,
+            "permission_denials": denials,
+        }))
+        sys.exit(0)
+    if approved:
+        reply = "Approved command ran cleanly (uitest rich-forge)."
+    elif "uitest-table" in body:
+        reply = "Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !201 | running |\\n| !202 | failed |"
+    else:
+        reply = "Stub Chief reply (uitest rich-forge offline)."
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}))
+    print(json.dumps({
+        "type": "result", "subtype": "success", "is_error": False, "result": reply,
+        "session_id": "uitest-rich-sid", "duration_ms": 35,
+        "usage": {"input_tokens": 110, "output_tokens": 24}, "total_cost_usd": 0.001,
+        "permission_denials": [],
+    }))
+    sys.exit(0)
+
+if is_quota:
+    sys.stderr.write("Error: You've hit your 5-hour usage limit (429 Too Many Requests).\\n")
+    sys.exit(1)
+if "Return ONLY JSON" in body:
+    layout = {
+        "puck": {"widget": "bar", "props": {"done": 5, "total": 7, "label": "Lifecycle"}},
+        "tiles": [
+            {"widget": "stat", "title": "Approvals", "props": {"value": "1 / 1", "label": "Approved"}},
+            {"widget": "bar", "title": "Checks", "props": {"done": 4, "total": 5, "label": "CI jobs"}},
+            {"widget": "note", "title": "Next move", "props": {"text": "Rich-forge stub insight (uitest offline).", "tone": "info"}},
+        ],
+        "wide": {
+            "widget": "list",
+            "title": "Signals",
+            "props": {
+                "items": [
+                    {"text": "Pipeline status verified", "detail": "offline rich-forge stub", "tone": "ok"},
+                    {"text": "Review threads tracked", "detail": "2 unresolved on !203", "tone": "warn"},
+                ],
+            },
+        },
+    }
+    print(json.dumps(layout))
+elif "JSON array of strings" in body:
+    print(json.dumps(["Approve and merge", "Hold for now", "Ask agent to rebase"]))
+else:
+    print("Resolve threads & verify\\nAddress the two open review threads and re-run the test suite.")
+"""
+
+_RICH_CODEX_SRC = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+TOGGLE = Path(__TOGGLE__)
+body = ""
+if not sys.stdin.isatty():
+    try:
+        body = sys.stdin.read()
+    except OSError:
+        body = ""
+mode = os.environ.get("GREENLIGHT_UITEST_HARNESS_MODE", "").strip().lower()
+if not mode:
+    try:
+        mode = TOGGLE.read_text().strip().lower() or "ok"
+    except OSError:
+        mode = "ok"
+if mode in ("codex_quota", "both_quota") or "uitest-codex-quota" in body:
+    sys.stderr.write("429 Too Many Requests: You've hit your weekly usage limit.\\n")
+    sys.exit(1)
+if "usage cap" in body or "configured fallback" in body:
+    reply = "Stub Codex fallback reply after primary quota cap (uitest rich-forge offline)."
+else:
+    reply = "Stub Codex reply (uitest rich-forge offline)."
+print(json.dumps({"type": "thread.started", "thread_id": "uitest-codex-thread"}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 42, "output_tokens": 18}}))
+"""
+
+
+def _write_glab_stub(bindir: Path, data_path: Path) -> Path:
+    """Install a deterministic offline Python `glab` stub backed by a JSON dataset inside the tempdir."""
+    stub = bindir / "glab"
+    stub.write_text(_GLAB_STUB_SRC.replace("__DATA_PATH__", repr(str(data_path))))
+    stub.chmod(0o755)
+    return stub
+
+
+def _write_gh_stub(bindir: Path, data_path: Path) -> Path:
+    """Install a deterministic offline Python `gh` stub backed by a JSON dataset inside the tempdir."""
+    stub = bindir / "gh"
+    stub.write_text(_GH_STUB_SRC.replace("__DATA_PATH__", repr(str(data_path))))
+    stub.chmod(0o755)
+    return stub
+
+
+def _install_ssh_shim(root: Path, bindir: Path, home: Path, remote_home: Path) -> Path:
+    """Install a 100% offline `ssh` shim routing remote commands to `remote_home` with error/hang toggles."""
+    toggle = root / SSH_TOGGLE_NAME
+    toggle.write_text("ok\n")
+    counter = root / "ssh-counter"
+    shim = bindir / "ssh"
+    src = (
+        _SSH_SHIM_SRC
+        .replace("__LOCAL_HOME__", repr(str(home)))
+        .replace("__REMOTE_HOME__", repr(str(remote_home)))
+        .replace("__REMOTE_HOST__", repr(DUAL_HOST_REMOTE))
+        .replace("__TOGGLE__", repr(str(toggle)))
+        .replace("__COUNTER__", repr(str(counter)))
+        .replace("__BINDIR__", repr(str(bindir)))
+    )
+    shim.write_text(src)
+    shim.chmod(0o755)
+    return shim
+
+
+def _install_rich_harnesses(root: Path, bindir: Path) -> Path:
+    """Install approval-, quota-fallback-, and Insights-aware offline `claude`/`codex` stubs."""
+    toggle = root / HARNESS_TOGGLE_NAME
+    toggle.write_text("ok\n")
+    for name, tmpl in (("claude", _RICH_CLAUDE_SRC), ("codex", _RICH_CODEX_SRC)):
+        p = bindir / name
+        p.write_text(tmpl.replace("__TOGGLE__", repr(str(toggle))))
+        p.chmod(0o755)
+    return toggle
+
+
+def _gl_mr(
+    proj: str, iid: int, branch: str, title: str, *,
+    state: str = "opened", draft: bool = False, pipeline: str = "success",
+    conflicts: bool = False, status: str = "mergeable", resolved: bool = True,
+    pipe_id: int | None = None,
+) -> dict[str, Any]:
+    """Build a GitLab MR payload matching `greenlight.mr_details()`."""
+    return {
+        "iid": iid,
+        "web_url": f"https://example.invalid/{proj}/-/merge_requests/{iid}",
+        "title": title,
+        "description": f"Offline uitest fixture MR !{iid} for {branch}.",
+        "state": state,
+        "draft": draft,
+        "updated_at": "2026-11-29T20:00:00Z",
+        "author": {"username": "uitest-user", "avatar_url": ""},
+        "has_conflicts": conflicts,
+        "assignees": [{"username": "uitest-user", "avatar_url": ""}],
+        "reviewers": [{"username": "reviewer-alex"}],
+        "milestone": None,
+        "labels": ["uitest"],
+        "head_pipeline": {
+            "id": pipe_id or (9000 + iid),
+            "status": pipeline,
+            "web_url": f"https://example.invalid/{proj}/-/pipelines/{pipe_id or (9000 + iid)}",
+        },
+        "detailed_merge_status": status,
+        "blocking_discussions_resolved": resolved,
+        "source_branch": branch,
+        "target_branch": "main",
+        "sha": f"{iid:040x}",
+    }
+
+
+def _gh_pr_node(
+    proj: str, number: int, branch: str, title: str, *,
+    state: str = "OPEN", draft: bool = False, rollup: str = "SUCCESS",
+    mergeable: str = "MERGEABLE", merge_status: str = "CLEAN",
+    decision: str = "APPROVED", approved: bool = False,
+) -> dict[str, Any]:
+    """Build a GitHub GraphQL pullRequest node matching `greenlight.GH_PR_QUERY`."""
+    reviews = [{"state": "APPROVED", "author": {"login": "reviewer-sam"}}] if approved else []
+    check_status = "IN_PROGRESS" if rollup == "PENDING" else "COMPLETED"
+    conclusion = None if rollup == "PENDING" else ("FAILURE" if rollup == "FAILURE" else "SUCCESS")
+    return {
+        "number": number,
+        "url": f"https://example.invalid/{proj}/pull/{number}",
+        "title": title,
+        "body": f"Offline uitest fixture PR #{number} for {branch}.",
+        "state": state,
+        "isDraft": draft,
+        "updatedAt": "2026-11-29T20:00:00Z",
+        "author": {"login": "uitest-user", "avatarUrl": ""},
+        "headRefName": branch,
+        "headRefOid": f"{number:040x}",
+        "baseRefName": "main",
+        "baseRef": {"branchProtectionRule": {"requiredApprovingReviewCount": 1}},
+        "mergeable": mergeable,
+        "mergeStateStatus": merge_status,
+        "reviewDecision": decision,
+        "labels": {"nodes": [{"name": "uitest"}]},
+        "milestone": None,
+        "assignees": {"nodes": [{"login": "uitest-user", "avatarUrl": ""}]},
+        "reviewRequests": {"nodes": [] if approved else [{"requestedReviewer": {"login": "reviewer-sam"}}]},
+        "latestOpinionatedReviews": {"nodes": reviews},
+        "myReviews": {"nodes": []},
+        "reviewThreads": {"nodes": []},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+            "state": rollup,
+            "contexts": {"nodes": [{
+                "__typename": "CheckRun",
+                "name": "ci/test",
+                "status": check_status,
+                "conclusion": conclusion,
+                "detailsUrl": f"https://example.invalid/{proj}/checks/{number}",
+                "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}},
+            }]},
+        }}}]},
+    }
+
+
+def _dual_host_glab_data() -> dict[str, Any]:
+    """Offline GitLab dataset for `dual-host` with overlapping `!42` across local vs remote repos."""
+    ap_ok = {"approved_by": [{"user": {"username": "reviewer-alex"}}], "approvals_required": 1, "approvals_left": 0, "user_can_approve": False}
+    ap_none = {"approved_by": [], "approvals_required": 1, "approvals_left": 1, "user_can_approve": False}
+    return {
+        "user": "uitest-user",
+        "projects": {
+            "acme/widgets": {
+                "mrs": {
+                    "42": _gl_mr("acme/widgets", 42, "local-auth", "Fix local OAuth refresh", status="mergeable"),
+                    "91": _gl_mr("acme/widgets", 91, "remote-sync-worker", "Sync worker batching", status="mergeable"),
+                },
+                "approvals": {"42": ap_ok, "91": ap_ok},
+                "discussions": {},
+                "jobs": {},
+            },
+            "acme/desktop": {
+                "mrs": {
+                    "88": _gl_mr("acme/desktop", 88, "local-mac-ui", "Polish Mac window bar layout",
+                                 pipeline="running", status="ci_still_running"),
+                },
+                "approvals": {"88": ap_none},
+                "discussions": {},
+                "jobs": {},
+            },
+            "acme/payments": {
+                "mrs": {
+                    "42": _gl_mr("acme/payments", 42, "remote-payments", "Fix ledger settlement retry",
+                                 pipeline="failed", status="ci_must_pass", pipe_id=9420),
+                    "92": _gl_mr("acme/payments", 92, "remote-grouped-check", "Coordinate grouped schema migration",
+                                 status="mergeable"),
+                },
+                "approvals": {"42": ap_none, "92": ap_ok},
+                "discussions": {},
+                "jobs": {"9420": [{"name": "settlement-test", "stage": "test", "status": "failed",
+                                   "allow_failure": False, "web_url": "https://example.invalid/acme/payments/-/jobs/94201"}]},
+            },
+        },
+    }
+
+
+def _dual_host_spec(
+    local_wsdir: Path, remote_wsdir: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build divergent local (`@local`) and remote (`@uitest-remote`) worktrees + rows with overlapping MR `!42`."""
+    l_auth, l_mac = str(local_wsdir / "local-auth"), str(local_wsdir / "local-mac-ui")
+    r_pay = str(remote_wsdir / "remote-payments")
+    r_sync = str(remote_wsdir / "remote-sync-worker")
+    r_grp = str(remote_wsdir / "remote-grouped-check")
+    for p in (l_auth, l_mac, r_pay, r_sync, r_grp):
+        Path(p).mkdir(parents=True, exist_ok=True)
+    local_wts = [
+        {"worktreeId": "wt-local-auth", "displayName": "local-auth", "path": l_auth, "repo": "widgets",
+         "forge": "gitlab", "branch": "local-auth", "comment": "@local Fix local OAuth refresh and merge !42",
+         "agents": [{"state": "waiting", "agentType": "claude", "lastAssistantMessage": "Ready to merge local !42?"}]},
+        {"worktreeId": "wt-local-mac", "displayName": "local-mac-ui", "path": l_mac, "repo": "desktop",
+         "forge": "gitlab", "branch": "local-mac-ui", "comment": "@local Polish Mac window bar layout !88",
+         "agents": [{"state": "working", "agentType": "codex", "toolName": "Bash", "toolInput": "make typecheck", "lastAssistantMessage": "Checking Swift types"}]},
+    ]
+    local_rows = [
+        {"id": "wt-local-auth", "name": "local-auth", "path": l_auth, "project": "acme/widgets", "forge": "gitlab",
+         "host": "@local", "goal": "@local Fix local OAuth refresh and merge !42", "branch": "local-auth",
+         "agent": {"state": "waiting", "type": "claude", "last": "Ready to merge local !42?", "since": 1700000000000},
+         "mr": {"iid": 42, "ref": "!42", "forge": "gitlab", "title": "Fix local OAuth refresh", "state": "opened",
+                "pipeline": "success", "mergeable": True, "web_url": "https://example.invalid/acme/widgets/-/merge_requests/42"},
+         "next": {"step": "merge", "owner": "me", "action": "agent is waiting on you: Ready to merge local !42?", "cmd": []}},
+        {"id": "wt-local-mac", "name": "local-mac-ui", "path": l_mac, "project": "acme/desktop", "forge": "gitlab",
+         "host": "@local", "goal": "@local Polish Mac window bar layout !88", "branch": "local-mac-ui",
+         "agent": {"state": "working", "type": "codex", "tool": "Bash", "input": "make typecheck", "last": "Checking Swift types", "since": 1700000000000},
+         "mr": {"iid": 88, "ref": "!88", "forge": "gitlab", "title": "Polish Mac window bar layout", "state": "opened",
+                "pipeline": "running", "web_url": "https://example.invalid/acme/desktop/-/merge_requests/88"},
+         "next": {"step": "ci_green", "owner": "ci", "action": "pipeline running", "cmd": []}},
+    ]
+    remote_wts = [
+        {"worktreeId": "wt-rem-pay", "displayName": "remote-payments", "path": r_pay, "repo": "payments",
+         "forge": "gitlab", "branch": "remote-payments", "comment": f"@{DUAL_HOST_REMOTE} Fix ledger settlement retry !42",
+         "agents": [{"state": "waiting", "agentType": "claude", "lastAssistantMessage": "Retry failed settlement test on remote?"}]},
+        {"worktreeId": "wt-rem-sync", "displayName": "remote-sync-worker", "path": r_sync, "repo": "widgets",
+         "forge": "gitlab", "branch": "remote-sync-worker", "comment": f"@{DUAL_HOST_REMOTE} Sync worker batching !91",
+         "agents": [{"state": "done", "agentType": "codex", "lastAssistantMessage": "Batching verified."}]},
+        {"worktreeId": "wt-rem-grp", "displayName": "remote-grouped-check", "path": r_grp, "repo": "payments",
+         "forge": "gitlab", "branch": "remote-grouped-check", "comment": f"@{DUAL_HOST_REMOTE} Coordinate grouped schema migration !92",
+         "agents": [{"state": "waiting", "agentType": "claude", "lastAssistantMessage": "Proceed with coordinated migration?"}]},
+    ]
+    remote_rows = [
+        {"id": "wt-rem-pay", "name": "remote-payments", "path": r_pay, "project": "acme/payments", "forge": "gitlab",
+         "host": f"@{DUAL_HOST_REMOTE}", "goal": f"@{DUAL_HOST_REMOTE} Fix ledger settlement retry !42", "branch": "remote-payments",
+         "agent": {"state": "waiting", "type": "claude", "last": "Retry failed settlement test on remote?", "since": 1700000000000},
+         "mr": {"iid": 42, "ref": "!42", "forge": "gitlab", "title": "Fix ledger settlement retry", "state": "opened",
+                "pipeline": "failed", "web_url": "https://example.invalid/acme/payments/-/merge_requests/42"},
+         "next": {"step": "ci_green", "owner": "me", "action": "agent is waiting on you: Retry failed settlement test on remote?", "cmd": []}},
+        {"id": "wt-rem-sync", "name": "remote-sync-worker", "path": r_sync, "project": "acme/widgets", "forge": "gitlab",
+         "host": f"@{DUAL_HOST_REMOTE}", "goal": f"@{DUAL_HOST_REMOTE} Sync worker batching !91", "branch": "remote-sync-worker",
+         "agent": {"state": "done", "type": "codex", "last": "Batching verified.", "since": 1700000000000},
+         "mr": {"iid": 91, "ref": "!91", "forge": "gitlab", "title": "Sync worker batching", "state": "opened",
+                "pipeline": "success", "approvals": 1, "approvals_required": 1, "mergeable": True,
+                "web_url": "https://example.invalid/acme/widgets/-/merge_requests/91"},
+         "next": {"step": "merge", "owner": "greenlight", "action": "merge (approved)", "cmd": []}},
+        {"id": "wt-rem-grp", "name": "remote-grouped-check", "path": r_grp, "project": "acme/payments", "forge": "gitlab",
+         "host": f"@{DUAL_HOST_REMOTE}", "goal": f"@{DUAL_HOST_REMOTE} Coordinate grouped schema migration !92", "branch": "remote-grouped-check",
+         "agent": {"state": "waiting", "type": "claude", "last": "Proceed with coordinated migration?", "since": 1700000000000},
+         "mr": {"iid": 92, "ref": "!92", "forge": "gitlab", "title": "Coordinate grouped schema migration", "state": "opened",
+                "pipeline": "success", "mergeable": True, "web_url": "https://example.invalid/acme/payments/-/merge_requests/92"},
+         "next": {"step": "merge", "owner": "me", "action": "grouped migration decision waiting", "cmd": []}},
+    ]
+    return local_wts, local_rows, remote_wts, remote_rows
+
+
+def _seed_dual_host_outbox(target_home: Path, rows: list[dict[str, Any]]) -> None:
+    """Seed a realistic grouped `@` question in `outbox.jsonl`, `pinged.json`, and `decisions.jsonl`."""
+    now = int(time.time())
+    key = "@dual-host-sync"
+    ws_names = ["local-auth", "remote-grouped-check"]
+    text = (
+        f"Both @local local-auth (!42) and @{DUAL_HOST_REMOTE} remote-grouped-check (!92) touch auth tokens. "
+        "Merge order?\nOptions: Merge local first | Merge remote first | Hold both"
+    )
+    ev = {"ts": now, "key": key, "ws": ws_names, "text": text, "kind": "merge"}
+    (target_home / "outbox.jsonl").write_text(json.dumps(ev) + "\n")
+    (target_home / "pinged.json").write_text(json.dumps({key: now}))
+    by_name = {r["name"]: r for r in rows}
+    ws_records = [
+        {"workspace": name, "worktree_id": by_name[name]["id"], "owner": "me", "step": by_name[name]["next"]["step"]}
+        for name in ws_names if name in by_name
+    ]
+    dec = {"id": "dec-dual-1", "ts": now, "key": key, "ws": ws_names, "workspaces": ws_records, "question": text}
+    (target_home / "decisions.jsonl").write_text(json.dumps(dec) + "\n")
+
+
+def _setup_dual_host(
+    root: Path, home: Path, bindir: Path, wsdir: Path, cfg: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build isolated local + remote homes, git worktrees, offline `ssh` shim, and `dual-host.json`."""
+    remote_home = root / "home-remote"
+    remote_root = root / "remote"
+    remote_wsdir = remote_root / "worktrees"
+    for d in (remote_home, remote_root, remote_wsdir):
+        d.mkdir(parents=True, exist_ok=True)
+    local_wts, local_rows, remote_wts, remote_rows = _dual_host_spec(wsdir, remote_wsdir)
+    (remote_home / "config.json").write_text(json.dumps(cfg))
+    _native_worktrees(remote_root, remote_home, remote_wts, remote_rows)
+    (remote_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": remote_rows}))
+    _seed_dual_host_outbox(remote_home, remote_rows)
+
+    glab_data = root / "dual-host-glab.json"
+    glab_data.write_text(json.dumps(_dual_host_glab_data()))
+    _write_glab_stub(bindir, glab_data)
+    (bindir / "gh").write_text("#!/bin/sh\necho '[]'\n")
+    (bindir / "gh").chmod(0o755)
+    shim = _install_ssh_shim(root, bindir, home, remote_home)
+
+    meta = {
+        "local_home": str(home),
+        "remote_home": str(remote_home),
+        "remote_host": DUAL_HOST_REMOTE,
+        "local_prefix": "@local",
+        "remote_prefix": f"@{DUAL_HOST_REMOTE}",
+        "ssh_bin": str(shim),
+        "ssh_toggle": str(root / SSH_TOGGLE_NAME),
+        "grouped_question_key": "@dual-host-sync",
+        "overlapping_mr_ref": "!42",
+        "local_workspaces": [r["name"] for r in local_rows],
+        "remote_workspaces": [r["name"] for r in remote_rows],
+    }
+    (root / "dual-host.json").write_text(json.dumps(meta, indent=2))
+    return local_wts, local_rows
+
+
+def _rich_forge_glab_data() -> dict[str, Any]:
+    """Offline GitLab dataset covering draft+running, failed CI, unresolved threads, and approved+ready."""
+    ap_none = {"approved_by": [], "approvals_required": 1, "approvals_left": 1, "user_can_approve": False}
+    ap_ok = {"approved_by": [{"user": {"username": "reviewer-alex"}}], "approvals_required": 1, "approvals_left": 0, "user_can_approve": False}
+    disc_203 = [
+        {"id": "d-203-1", "notes": [{"resolvable": True, "resolved": False, "author": {"username": "reviewer-alex", "login": "reviewer-alex"},
+                                     "body": "Guard empty expiry before parsing.", "created_at": "2026-11-29T19:30:00Z",
+                                     "position": {"new_path": "scripts/token.py", "new_line": 44, "head_sha": f"{203:040x}"}}]},
+        {"id": "d-203-2", "notes": [{"resolvable": True, "resolved": False, "author": {"username": "reviewer-alex", "login": "reviewer-alex"},
+                                     "body": "Add negative-offset unit test.", "created_at": "2026-11-29T19:35:00Z",
+                                     "position": {"new_path": "tests/test_token.py", "new_line": 88, "head_sha": f"{203:040x}"}}]},
+    ]
+    return {
+        "user": "uitest-user",
+        "projects": {
+            "acme/glab-core": {
+                "mrs": {
+                    "201": _gl_mr("acme/glab-core", 201, "feat/draft-ci", "Streaming retry metrics",
+                                  draft=True, pipeline="running", status="draft_status", pipe_id=9201),
+                    "202": _gl_mr("acme/glab-core", 202, "fix/ci-failed", "Fix flaky ledger timeout test",
+                                  pipeline="failed", status="ci_must_pass", pipe_id=9202),
+                    "203": _gl_mr("acme/glab-core", 203, "fix/review-threads", "Harden token parser",
+                                  pipeline="success", status="discussions_not_resolved", resolved=False, pipe_id=9203),
+                    "204": _gl_mr("acme/glab-core", 204, "feat/ready-merge", "Cache compaction v2",
+                                  pipeline="success", status="mergeable", pipe_id=9204),
+                },
+                "discussions": {"203": disc_203},
+                "approvals": {"201": ap_none, "202": ap_none, "203": ap_none, "204": ap_ok},
+                "jobs": {"9202": [{"name": "unit-tests", "stage": "test", "status": "failed",
+                                   "allow_failure": False, "web_url": "https://example.invalid/acme/glab-core/-/jobs/92021"}]},
+            },
+        },
+    }
+
+
+def _rich_forge_gh_data() -> dict[str, Any]:
+    """Offline GitHub dataset covering held+approved, conflicts, merged-with-stale-workspace, and parked draft."""
+    return {
+        "user": "uitest-user",
+        "repos": {
+            "acme/gh-web": {
+                "default_branch": "main",
+                "required_approvals": 1,
+                "prs": {
+                    "301": _gh_pr_node("acme/gh-web", 301, "feat/held-release", "Schema v2 migration",
+                                       rollup="SUCCESS", mergeable="MERGEABLE", merge_status="CLEAN", decision="APPROVED", approved=True),
+                    "302": _gh_pr_node("acme/gh-web", 302, "fix/rebase-conflicts", "Rebase API rate limiter",
+                                       rollup="SUCCESS", mergeable="CONFLICTING", merge_status="DIRTY", decision="REVIEW_REQUIRED"),
+                    "303": _gh_pr_node("acme/gh-web", 303, "feat/merged-stale", "Migrate telemetry exporter",
+                                       state="MERGED", rollup="SUCCESS", mergeable="MERGEABLE", merge_status="CLEAN", decision="APPROVED", approved=True),
+                    "304": _gh_pr_node("acme/gh-web", 304, "feat/parked-exp", "Experimental theme switcher",
+                                       draft=True, rollup="SUCCESS", mergeable="MERGEABLE", merge_status="BLOCKED", decision="REVIEW_REQUIRED"),
+                },
+            },
+        },
+    }
+
+
+def _rich_forge_spec(wsdir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build 8 multi-state workspaces covering all lifestages: needs_you, waiting, working, ready, merged, parked, held."""
+    specs: list[tuple[str, str, str, str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] = [
+        ("rf-draft-ci", "glab-core", "gitlab", "feat/draft-ci", "Streaming retry metrics (keep draft while tuning)",
+         {"state": "idle", "type": "claude", "last": "Draft MR !201 opened; CI running."},
+         {"iid": 201, "ref": "!201", "forge": "gitlab", "title": "Streaming retry metrics", "state": "opened", "draft": True,
+          "pipeline": "running", "web_url": "https://example.invalid/acme/glab-core/-/merge_requests/201"},
+         {"step": "ci_green", "owner": "ci", "action": "pipeline running", "cmd": []}),
+        ("rf-ci-failed", "glab-core", "gitlab", "fix/ci-failed", "Fix flaky ledger timeout test in !202",
+         {"state": "working", "type": "codex", "tool": "Bash", "input": "pytest -q", "last": "Fixing failing unit-tests job"},
+         {"iid": 202, "ref": "!202", "forge": "gitlab", "title": "Fix flaky ledger timeout test", "state": "opened",
+          "pipeline": "failed", "failed_jobs": [{"name": "unit-tests", "stage": "test"}],
+          "web_url": "https://example.invalid/acme/glab-core/-/merge_requests/202"},
+         {"step": "ci_green", "owner": "working", "action": "Fix CI (pipeline failed)", "cmd": []}),
+        ("rf-threads-needs", "glab-core", "gitlab", "fix/review-threads", "Address review feedback on token parser !203",
+         {"state": "waiting", "type": "claude", "last": "Keep backward-compat alias for legacy token format?",
+          "asking": {"text": "Keep backward-compat alias for legacy token format?", "options": ["Keep alias", "Drop alias"]}},
+         {"iid": 203, "ref": "!203", "forge": "gitlab", "title": "Harden token parser", "state": "opened",
+          "pipeline": "success", "threads": 2, "web_url": "https://example.invalid/acme/glab-core/-/merge_requests/203"},
+         {"step": "threads", "owner": "me", "action": "agent is waiting on you: Keep backward-compat alias?", "cmd": []}),
+        ("rf-ready-approved", "glab-core", "gitlab", "feat/ready-merge", "Ship approved cache compaction !204",
+         {"state": "done", "type": "claude", "last": "All checks green and approved by reviewer-alex."},
+         {"iid": 204, "ref": "!204", "forge": "gitlab", "title": "Cache compaction v2", "state": "opened",
+          "pipeline": "success", "approvals": 1, "approvals_required": 1, "approved_by": ["reviewer-alex"],
+          "mergeable": True, "web_url": "https://example.invalid/acme/glab-core/-/merge_requests/204"},
+         {"step": "merge", "owner": "greenlight", "action": "merge (approved)", "cmd": []}),
+        ("rf-held-approved", "gh-web", "github", "feat/held-release", "Ship schema v2 migration #301 (hold - wait for maintenance window)",
+         {"state": "done", "type": "claude", "last": "Approved and mergeable; held per goal."},
+         {"iid": 301, "ref": "#301", "forge": "github", "title": "Schema v2 migration", "state": "opened",
+          "pipeline": "success", "approvals": 1, "approvals_required": 1, "approved_by": ["reviewer-sam"],
+          "mergeable": True, "web_url": "https://example.invalid/acme/gh-web/pull/301"},
+         {"step": "merge", "owner": "me", "action": "mergeable, but the goal says hold: merge now?", "cmd": []}),
+        ("rf-conflicts", "gh-web", "github", "fix/rebase-conflicts", "Rebase API rate limiter onto main #302",
+         {"state": "idle", "type": "codex", "last": "Merge conflict in rate_limiter.py"},
+         {"iid": 302, "ref": "#302", "forge": "github", "title": "Rebase API rate limiter", "state": "opened",
+          "pipeline": "success", "conflicts": True, "web_url": "https://example.invalid/acme/gh-web/pull/302"},
+         {"step": "no_conflicts", "owner": "agent", "action": "Rebase Branch (merge conflicts)", "cmd": []}),
+        ("rf-merged-stale", "gh-web", "github", "feat/merged-stale", "Migrate telemetry exporter #303",
+         {"state": "done", "type": "claude", "last": "PR #303 merged; worktree ready for cleanup."},
+         {"iid": 303, "ref": "#303", "forge": "github", "title": "Migrate telemetry exporter", "state": "merged",
+          "pipeline": "success", "web_url": "https://example.invalid/acme/gh-web/pull/303"},
+         {"step": "done", "owner": "done", "action": "MR merged: cleanup.py removes it", "cmd": []}),
+        ("rf-parked-draft", "gh-web", "github", "feat/parked-exp", "Explore experimental theme switcher #304 (parked)",
+         {"state": "idle", "type": "claude", "last": "Parked until next milestone."},
+         {"iid": 304, "ref": "#304", "forge": "github", "title": "Experimental theme switcher", "state": "opened",
+          "draft": True, "pipeline": "success", "web_url": "https://example.invalid/acme/gh-web/pull/304"},
+         {"step": "parked", "owner": "parked", "action": "parked until you unpark it", "hidden": True, "cmd": []}),
+    ]
+    worktrees: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    for i, (name, repo, forge, branch, goal, ag, mr, nxt) in enumerate(specs):
+        ws_path = str(wsdir / name)
+        Path(ws_path).mkdir(exist_ok=True)
+        wid = f"wt-rf-{i:02d}"
+        worktrees.append({
+            "worktreeId": wid, "displayName": name, "path": ws_path, "repo": repo, "forge": forge,
+            "branch": branch, "comment": goal,
+            "agents": [{"state": ag["state"], "agentType": ag["type"], "lastAssistantMessage": ag["last"],
+                        **({"toolName": ag["tool"], "toolInput": ag["input"]} if "tool" in ag else {})}],
+        })
+        rows.append({
+            "id": wid, "name": name, "path": ws_path, "project": f"acme/{repo}", "forge": forge,
+            "goal": goal, "branch": branch,
+            "agent": {**ag, "since": 1700000000000 + i * 60000},
+            "mr": mr, "next": nxt,
+        })
+    return worktrees, rows
+
+
+def _setup_rich_forge(
+    root: Path, bindir: Path, wsdir: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Install offline multi-state GitLab/GitHub stubs, approval/quota harnesses, and `rich-forge.json`."""
+    worktrees, rows = _rich_forge_spec(wsdir)
+    glab_data = root / "rich-forge-glab.json"
+    gh_data = root / "rich-forge-gh.json"
+    glab_data.write_text(json.dumps(_rich_forge_glab_data()))
+    gh_data.write_text(json.dumps(_rich_forge_gh_data()))
+    _write_glab_stub(bindir, glab_data)
+    _write_gh_stub(bindir, gh_data)
+    toggle = _install_rich_harnesses(root, bindir)
+    meta = {
+        "harness_toggle": str(toggle),
+        "glab_data": str(glab_data),
+        "gh_data": str(gh_data),
+        "lifestages": {
+            "needs_you": "rf-threads-needs",
+            "waiting": "rf-draft-ci",
+            "working": "rf-ci-failed",
+            "ready": "rf-ready-approved",
+            "merged": "rf-merged-stale",
+            "parked": "rf-parked-draft",
+            "held": "rf-held-approved",
+        },
+        "workspaces": [r["name"] for r in rows],
+    }
+    (root / "rich-forge.json").write_text(json.dumps(meta, indent=2))
+    return worktrees, rows
+
+
 def _make_fixture(root: Path, fixture: str):
     root = Path(root).resolve()
     home = root / "home"
@@ -218,10 +1051,19 @@ def _make_fixture(root: Path, fixture: str):
         shutil.copy2(ROOT / "app" / name, webdir / name)
     shutil.copy2(ROOT / "app" / "vendor" / "ghostty-web.js", webdir / "ghostty-web.js")
 
-    # Fixture workspace data
-    worktrees: list[dict[str, Any]]
-    rows: list[dict[str, Any]]
-    if fixture == "empty":
+    _install_stub_harnesses(bindir)
+    stub_harnesses = {n: {"bin": str(bindir / n)} for n in ("claude", "codex", "gemini", "opencode", "pi", "agy")}
+    cfg: dict[str, Any] = {
+        "me": "uitest-user",
+        "agents": ["claude", "codex"],
+        "llm_harness": "claude",
+        "harnesses": stub_harnesses,
+    }
+    if fixture == "dual-host":
+        worktrees, rows = _setup_dual_host(root, home, bindir, wsdir, cfg)
+    elif fixture == "rich-forge":
+        worktrees, rows = _setup_rich_forge(root, bindir, wsdir)
+    elif fixture == "empty":
         worktrees, rows = [], []
     elif fixture == "adversarial":
         xss = '"><img src=x onerror="window.__pwned=1">'
@@ -345,35 +1187,31 @@ def _make_fixture(root: Path, fixture: str):
             {"id": "pmetrics", "name": "Metrics", "repos": [], "dirs": [ws_b]},
         ]))
 
-    _install_stub_harnesses(bindir)
-    stub_harnesses = {n: {"bin": str(bindir / n)} for n in ("claude", "codex", "gemini", "opencode", "pi", "agy")}
-    (home / "config.json").write_text(json.dumps({
-        "me": "uitest-user",
-        "agents": ["claude", "codex"],
-        "llm_harness": "claude",
-        "harnesses": stub_harnesses,
-    }))
+    (home / "config.json").write_text(json.dumps(cfg))
     _native_worktrees(root, home, worktrees, rows)
     (home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": rows}))
+    if fixture == "dual-host":
+        _seed_dual_host_outbox(home, rows)
 
-    for stub in ("glab", "gh"):
-        p = bindir / stub
-        if fixture == "chaos":
-            cfile = shlex.quote(str(root / "chaos-counter"))
-            p.write_text(
-                "#!/bin/sh\n"
-                f"CFILE={cfile}\n"
-                "N=$(cat \"$CFILE\" 2>/dev/null || echo 0)\n"
-                "N=$((N + 1))\n"
-                "echo \"$N\" > \"$CFILE\"\n"
-                "MOD=$((N % 4))\n"
-                "if [ \"$MOD\" -eq 2 ]; then sleep 0.2; echo '[]'; exit 0; fi\n"
-                "if [ \"$MOD\" -eq 3 ]; then echo 'rate limit 429' >&2; exit 1; fi\n"
-                "echo '[]'\n"
-            )
-        else:
-            p.write_text("#!/bin/sh\necho '[]'\n")
-        p.chmod(0o755)
+    if fixture not in ("dual-host", "rich-forge"):
+        for stub in ("glab", "gh"):
+            p = bindir / stub
+            if fixture == "chaos":
+                cfile = shlex.quote(str(root / "chaos-counter"))
+                p.write_text(
+                    "#!/bin/sh\n"
+                    f"CFILE={cfile}\n"
+                    "N=$(cat \"$CFILE\" 2>/dev/null || echo 0)\n"
+                    "N=$((N + 1))\n"
+                    "echo \"$N\" > \"$CFILE\"\n"
+                    "MOD=$((N % 4))\n"
+                    "if [ \"$MOD\" -eq 2 ]; then sleep 0.2; echo '[]'; exit 0; fi\n"
+                    "if [ \"$MOD\" -eq 3 ]; then echo 'rate limit 429' >&2; exit 1; fi\n"
+                    "echo '[]'\n"
+                )
+            else:
+                p.write_text("#!/bin/sh\necho '[]'\n")
+            p.chmod(0o755)
 
     return home, bindir, webdir
 
@@ -463,8 +1301,12 @@ class UITestSession:
         self.root = Path(tempfile.mkdtemp(prefix=f"gl-uitest-{self.id}-")).resolve()
         self.socket_path = self.root / "ui.sock"
         self.tmux_socket = f"gl-uitest-{self.id}"
+        self.remote_tmux_socket: str | None = f"{self.tmux_socket}-remote" if fixture == "dual-host" else None
         self.proc = None
-        self.home = None
+        self.home: Path | None = None
+        self.remote_home: Path | None = None
+        self.ssh_toggle: Path | None = None
+        self.harness_toggle: Path | None = None
         # keep_defaults: one UserDefaults suite for every launch of this session, so relaunch() sees what the last run saved
         self.suite = f"dev.greenlight.uitest.s{self.id}" if keep_defaults else None
 
@@ -472,11 +1314,30 @@ class UITestSession:
         try:
             binary = self.binary = self.binary or build_test_binary()
             self.home, bindir, webdir = _make_fixture(self.root, self.fixture)
+            if self.fixture == "dual-host":
+                self.remote_home = self.root / "home-remote"
+                self.ssh_toggle = self.root / SSH_TOGGLE_NAME
+            elif self.fixture == "rich-forge":
+                self.harness_toggle = self.root / HARNESS_TOGGLE_NAME
             self._seed_fixture_agents()
             return self._launch(binary, bindir, webdir)
         except BaseException:
             self.stop()
             raise
+
+    def set_ssh_mode(self, mode: str = "ok") -> Path:
+        """Set the `dual-host` offline `ssh` shim mode (`ok`, `exit255`, `hang[:secs]`, `flaky[:N]`, `drop_after_first`)."""
+        p = self.ssh_toggle or (self.root / SSH_TOGGLE_NAME)
+        p.write_text(f"{mode.strip() or 'ok'}\n")
+        self.ssh_toggle = p
+        return p
+
+    def set_harness_mode(self, mode: str = "ok") -> Path:
+        """Set the `rich-forge` offline harness mode (`ok`, `approval`, `quota`, `codex_quota`, `both_quota`)."""
+        p = self.harness_toggle or (self.root / HARNESS_TOGGLE_NAME)
+        p.write_text(f"{mode.strip() or 'ok'}\n")
+        self.harness_toggle = p
+        return p
 
     def _seed_pane(self, session: str, ws_path: str, title: str, body: str, wait_for: str | None = None) -> None:
         cmd = f"printf '\\033]2;{title}\\007{body}'; exec sleep 600"
@@ -497,15 +1358,22 @@ class UITestSession:
             time.sleep(0.02)
 
     def _seed_fixture_agents(self):
-        """Start isolated tmux agent panes needed after native rescan (adversarial and scale)."""
-        if self.fixture not in ("adversarial", "scale") or not self.home or not shutil.which("tmux"):
+        """Start isolated tmux agent panes needed after native rescan (adversarial, scale, dual-host, rich-forge)."""
+        if self.fixture not in ("adversarial", "scale", "dual-host", "rich-forge") or not self.home or not shutil.which("tmux"):
             return
         rows = json.loads((self.home / "last.json").read_text()).get("rows") or []
-        if not rows or not Path(rows[0]["path"]).is_dir():
+        if not rows:
             return
-        self._seed_pane("uitest-wait", rows[0]["path"], "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.")
-        if self.fixture == "scale" and len(rows) > 1 and Path(rows[1]["path"]).is_dir():
-            self._seed_pane("uitest-work", rows[1]["path"], "⠋ Claude", "Working on changes...\\n")
+        by_name = {r.get("name"): r for r in rows if isinstance(r, dict)}
+        wait_row = by_name.get("rf-threads-needs") if self.fixture == "rich-forge" else rows[0]
+        if wait_row and Path(wait_row["path"]).is_dir():
+            self._seed_pane("uitest-wait", wait_row["path"], "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.")
+        work_row = (
+            by_name.get("rf-ci-failed") if self.fixture == "rich-forge"
+            else rows[1] if self.fixture in ("scale", "dual-host") and len(rows) > 1 else None
+        )
+        if work_row and Path(work_row["path"]).is_dir():
+            self._seed_pane("uitest-work", work_row["path"], "⠋ Claude", "Working on changes...\\n")
 
     def relaunch(self):
         """Quit the app (its windows save what they show) and start it again on the same home, fixture and defaults."""
@@ -530,6 +1398,13 @@ class UITestSession:
         env.pop("GREENLIGHT_UITEST_SUITE", None)  # never one inherited from the caller's shell: that would share its defaults
         if self.suite:
             env["GREENLIGHT_UITEST_SUITE"] = self.suite
+        if self.remote_home is not None:
+            env["GREENLIGHT_HOME_REMOTE"] = str(self.remote_home)
+            env["GREENLIGHT_REMOTE_HOST"] = DUAL_HOST_REMOTE
+            env["GREENLIGHT_SSH_BIN"] = str(bindir / "ssh")
+            env["GREENLIGHT_UITEST_SSH_TOGGLE"] = str(self.ssh_toggle or (self.root / SSH_TOGGLE_NAME))
+        if self.harness_toggle is not None:
+            env["GREENLIGHT_UITEST_HARNESS_TOGGLE"] = str(self.harness_toggle)
         log = open(self.root / "app.log", "ab")  # noqa: SIM115 -- the app's stdout for its whole run; _quit() closes it
         self._log: Any = log
         self.proc = subprocess.Popen(
@@ -550,10 +1425,13 @@ class UITestSession:
                     r = self.ping()
                     if r.get("ok"):
                         # Save metadata beside socket for CLI `stop` cleanup
-                        (self.root / "meta.json").write_text(json.dumps({
+                        meta: dict[str, Any] = {
                             "pid": self.proc.pid, "pgid": self.proc.pid, "root": str(self.root),
                             "tmux_socket": self.tmux_socket, "socket": str(self.socket_path),
-                        }))
+                        }
+                        if self.remote_tmux_socket:
+                            meta["remote_tmux_socket"] = self.remote_tmux_socket
+                        (self.root / "meta.json").write_text(json.dumps(meta))
                         return self
                 except (OSError, ValueError) as e:
                     last_err = e
@@ -640,8 +1518,9 @@ class UITestSession:
 
     def stop(self):
         self._quit()
-        with contextlib.suppress(FileNotFoundError):
-            subprocess.run(["tmux", "-L", self.tmux_socket, "kill-server"], capture_output=True, timeout=5)
+        for sock_name in filter(None, (self.tmux_socket, self.remote_tmux_socket)):
+            with contextlib.suppress(FileNotFoundError, subprocess.SubprocessError):
+                subprocess.run(["tmux", "-L", sock_name, "kill-server"], capture_output=True, timeout=5)
         if self.suite:  # the kept defaults: macOS keeps a plist per suite
             subprocess.run(["defaults", "delete", self.suite], capture_output=True, timeout=5)
             (Path.home() / "Library" / "Preferences" / f"{self.suite}.plist").unlink(missing_ok=True)  # `defaults delete` leaves it, empty
@@ -728,10 +1607,20 @@ def main():
     a = p.parse_args()
     if a.cmd == "start":
         sess = UITestSession(fixture=a.fixture, binary=a.binary).start()
-        print(json.dumps({
+        out: dict[str, Any] = {
             "ok": True, "socket": str(sess.socket_path), "pid": sess.proc.pid,
             "home": str(sess.home), "tmux_socket": sess.tmux_socket, "root": str(sess.root),
-        }))
+        }
+        if sess.remote_home is not None:
+            out.update(
+                remote_home=str(sess.remote_home),
+                remote_host=DUAL_HOST_REMOTE,
+                ssh_toggle=str(sess.ssh_toggle or (sess.root / SSH_TOGGLE_NAME)),
+                remote_tmux_socket=sess.remote_tmux_socket,
+            )
+        if sess.harness_toggle is not None:
+            out["harness_toggle"] = str(sess.harness_toggle)
+        print(json.dumps(out))
         return 0
     if a.cmd == "ping":
         print(json.dumps(rpc(a.socket, {"cmd": "ping"})))
@@ -786,9 +1675,10 @@ def main():
         root_str = meta.get("root")
         if root_str and Path(root_str).name.startswith("gl-uitest-"):
             _reap_session_processes(Path(root_str), pgid if isinstance(pgid, int) else None)
-        if meta.get("tmux_socket"):
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(["tmux", "-L", meta["tmux_socket"], "kill-server"], capture_output=True, timeout=5)
+        for sock_key in ("tmux_socket", "remote_tmux_socket"):
+            if meta.get(sock_key):
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(["tmux", "-L", meta[sock_key], "kill-server"], capture_output=True, timeout=5)
         if root_str and Path(root_str).name.startswith("gl-uitest-"):
             shutil.rmtree(root_str, ignore_errors=True)
         print(json.dumps({"ok": True}))
