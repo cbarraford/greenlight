@@ -596,7 +596,10 @@ _two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
 assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}
 assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth", ("github", "acme/site"): "not_found"}) == {"gitlab"}
 assert greenlight._carry_forward({"mr": {"iid": 1}}, "auth", True) == {"mr": {"iid": 1}}
-assert greenlight._carry_forward({"mr": {"iid": 1}}, "auth", False) is None
+# an auth failure on some repos only (a token renewed mid-scan) rides the 30-minute clock like a blip; a 404 doesn't
+assert greenlight._carry_forward({"mr": {"iid": 1}}, "auth", False) == {"mr": {"iid": 1}}
+assert greenlight._carry_forward({"mr": {"iid": 1}}, "not_found", False) is None
+assert not greenlight.stale_forge_row(_row, None, "auth").get("_stale_lasting")  # quiet until it lasts
 with mock.patch.object(greenlight, "gl_all", side_effect=greenlight._cmd_error("x: 401", tool="glab", msg_class="auth", rc=1)), \
         mock.patch.object(greenlight, "gh_open_prs", side_effect=greenlight._cmd_error("x: 404", tool="gh", msg_class="not_found", rc=1)), \
         mock.patch.object(greenlight, "ping"):
@@ -652,6 +655,8 @@ assert not orchestrate.me_ping_skipped(_lasting)  # a repo that stays unreadable
 _blip = {k: v for k, v in _lasting.items() if k != "_stale_lasting"}
 assert orchestrate.me_ping_skipped(_blip)  # a fresh 429 error row (nothing to carry) or a down forge's row: quiet
 assert orchestrate.me_ping_skipped({"_card_error": True, "next": {"step": "error"}})
+# a per-MR failure that won't clear by itself is asked about even when the card had an MR (_mr_inconclusive)
+assert not orchestrate.me_ping_skipped({"_mr_inconclusive": True, "_stale_lasting": True, "next": {"step": "error"}})
 
 # precheck: a stale actionable row doesn't wake a paid tick
 with mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \

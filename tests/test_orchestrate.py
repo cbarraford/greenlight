@@ -1107,6 +1107,18 @@ with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.ap
     new_commit_user_step = row("me-ping", step="signoff", owner="me", action="Approve release", sha="next-head") | {"card": "me-ping"}
     assert orchestrate.phase_me([new_commit_user_step], {"me-ping": {"handoff_epoch": "two"}}) == ["me-ping"]
 assert len(sent_pings) == 3 and sent_pings[0][0].endswith("Options: approve | leave it")
+# a repo whose listing keeps failing is asked about once, not once per workspace on it, and the question names the cause
+_gone_repo = {"_stale_forge": True, "_stale_repo": True, "_stale_lasting": True, "_stale_class": "auth", "mr": None}
+gone_a = row("gone-a", step="error", owner="me", action="greenlight couldn't list this repo's MRs; it tries again on the next scan") \
+    | _gone_repo | {"card": "gone-a"}
+gone_b = row("gone-b", step="error", owner="me", action="greenlight couldn't list this repo's MRs; it tries again on the next scan") \
+    | _gone_repo | {"card": "gone-b"}
+assert gone_a["project"] == gone_b["project"]
+sent_pings.clear()
+with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.append(a), {"asked": "test"})[1]), \
+        mock.patch.object(greenlight, "pinged", return_value={}):
+    assert orchestrate.phase_me([gone_a, gone_b], {}) == ["gone-a"]
+assert len(sent_pings) == 1 and "(cause: auth)" in sent_pings[0][0], sent_pings
 with mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve") as resolve_user:
     assert orchestrate.phase_me([needs_user | {"_mr_inconclusive": True}], {}) == []
     ping_user.assert_not_called(); resolve_user.assert_not_called()

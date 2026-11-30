@@ -163,7 +163,8 @@ FORGE_TOOLS = frozenset({"glab", "gh"})
 RATE_LIMIT_TRIES = 6  # tries for a rate-limited forge call, whatever the caller asked for
 RATE_LIMIT_MAX_WAIT = 30.0  # one wait's cap, Retry-After included
 RATE_LIMIT_BUDGET = 120.0  # all rate-limit waits in one process (summed across threads): a precheck under auto.py's 300 s timeout must not sleep it out
-PRECHECK_FLIGHT_WAIT = 150.0  # a precheck queued behind a scan: wait + its own scan stay under auto.py's 300 s kill
+PRECHECK_FLIGHT_WAIT = 150.0  # a precheck queued behind a scan, so its wait plus its own scan usually fit auto.py's 300 s
+#                               kill (forge slots starved by other processes can still add up to ~2 min)
 _backoff = {"spent": 0.0}
 _backoff_lock = threading.Lock()
 # Order matters in the report: who needs to act, most urgent first.
@@ -1465,7 +1466,7 @@ class MrCache:
                 fcntl.flock(lf, fcntl.LOCK_EX)
                 if prune:
                     kept = tuple(self.key(f, p, "") for f, p in spare)
-                    keep = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept or ("\0",))}
+                    keep = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept)}
                     out = {"scans": scans, "mrs": keep}
                 else:
                     try:
@@ -2378,6 +2379,9 @@ FORGE_ANSWERED = frozenset({"not_found", "conflict", "rejected"})  # failures on
 RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy", "missing"})
 # A whole forge failing this way is down, not one repo gone; "busy" (every local forge slot taken) is this machine's queue.
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
+# Failures a repo's row rides out (carried, quiet) for stale_forge_max_secs when its forge isn't down: the blips, and an
+# auth failure on some repos only (a token renewed partway through a scan). The rest (404, rejected) are lasting at once.
+STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth"}
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -2508,16 +2512,18 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         out["mr"] = None  # _stale_class: a blip's class flips between 429, 5xx and timeouts, so it isn't in the text)
         what = "PRs" if r.get("forge") == "github" else "MRs"
         action = reason or f"greenlight couldn't list this repo's {what}" + (
-            f" ({cls})" if cls not in RETRYABLE_FORGE_CLASSES else "") + "; it tries again on the next scan"
+            f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
                                     r["agent"].get("asking"))
     out["_stale_since"] = since or int(time.time())
+    if reason is None:
+        out["_stale_repo"] = True  # the repo's listing failed (every workspace on it alike), not one MR
     if down:
         out["_stale_down"] = True
     limit = float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS))
     if out["next"].get("step") == "error" and not down and (
-            cls not in RETRYABLE_FORGE_CLASSES or time.time() - out["_stale_since"] > limit):
+            cls not in STALE_CLOCK_CLASSES or time.time() - out["_stale_since"] > limit):
         out["_stale_lasting"] = True  # won't clear by itself: phase_me asks the owner (a blip, or a down forge, doesn't)
     out["_stale_forge"], out["_stale_class"] = True, cls
     return out
@@ -2928,6 +2934,7 @@ class RowScanner:
                                        reason="greenlight couldn't evaluate this MR; it tries again on the next scan",
                                        since=_alone_since(prev))
             r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"}
+            r["_stale_lasting"] = True  # won't clear by itself: asked even when the card had an MR (_mr_inconclusive)
             life = lifestage.place(r)
         r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
                                    r["agent"].get("asking"))
@@ -2988,7 +2995,7 @@ def _alone_since(prev, forge_is_down=False):
     """When this repo started failing on its own with a blip: the previous row's `_stale_since`, but only if that row was
     a carried blip too. Time its forge spent down, or a different (lasting) failure before, doesn't count."""
     p = prev or {}
-    if forge_is_down or not p.get("_stale_forge") or p.get("_stale_down") or p.get("_stale_class") not in RETRYABLE_FORGE_CLASSES:
+    if forge_is_down or not p.get("_stale_forge") or p.get("_stale_down") or p.get("_stale_class") not in STALE_CLOCK_CLASSES:
         return None
     return p.get("_stale_since")
 
@@ -3003,7 +3010,7 @@ def _carry_forward(prev, cls, forge_is_down=False):
         return prev
     since = _alone_since(prev)
     limit = float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS))
-    if cls not in RETRYABLE_FORGE_CLASSES or since and time.time() - since > limit:
+    if cls not in STALE_CLOCK_CLASSES or since and time.time() - since > limit:
         return None  # a lasting failure, or a "blip" that never cleared on its own: say so instead of showing old facts
     return prev
 

@@ -1376,6 +1376,7 @@ def phase_me(rows, cards):
     except Exception:
         return sent  # no live evidence: do not resolve or publish a question from an old scan
     all_decisions = None
+    asked_repos: set = set()  # one question per repo whose listing keeps failing, not one per workspace on it
     for r in rows:
         if r.get("_watchdog"):
             continue  # the watchdog asked its own keyed question about this stall
@@ -1385,6 +1386,10 @@ def phase_me(rows, cards):
             continue
         if me_ping_skipped(r):
             continue
+        if r.get("_stale_repo"):
+            if (r.get("forge"), r.get("project")) in asked_repos:
+                continue
+            asked_repos.add((r.get("forge"), r.get("project")))
         card = cards.get(r.get("card")) or {}
         situation = f"{r['id']}:{r['project']}:{(r.get('mr') or {}).get('iid')}:{(r.get('mr') or {}).get('sha')}:{(r.get('mr') or {}).get('target_branch')}:{r['next']['step']}:{r['next']['action']}:{card.get('handoff_epoch', '')}"
         marker = f"me-ping:{ws_state.digest(situation)}"
@@ -1401,7 +1406,9 @@ def phase_me(rows, cards):
                 continue
         except Exception:
             continue  # a transient forge/ADE error cannot authorize an old approval question
-        question_text = f"{r['name']}: {r['next']['action']} {(r.get('mr') or {}).get('web_url') or ''}"
+        cause = f" (cause: {r['_stale_class']})" if r.get("_stale_lasting") and r.get("_stale_class") and \
+            f"({r['_stale_class']})" not in r["next"]["action"] else ""  # in the question only: a class flip isn't a new ask
+        question_text = f"{r['name']}: {r['next']['action']}{cause} {(r.get('mr') or {}).get('web_url') or ''}"
         if r["id"] in open_keys:
             if all_decisions is None:
                 all_decisions = greenlight.decisions.load()
