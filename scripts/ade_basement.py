@@ -475,6 +475,10 @@ def launch(path, agent, prompt, model=None):
         import macos_app
 
         env_map.update(macos_app.workspace_env(path))
+    with contextlib.suppress(Exception):
+        import web_env
+
+        env_map.update(web_env.workspace_env(path))
     for k, v in sorted(env_map.items()):
         env_flags.extend(["-e", f"{k}={v}"])
     tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd]
@@ -542,6 +546,10 @@ def remove(worktree_id, force=False, hooks=True):
         import macos_app
 
         macos_app.cleanup_workspace(ws["path"])
+    with contextlib.suppress(Exception):
+        import web_env
+
+        web_env.cleanup_workspace(ws["path"])
 
 
 def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True):

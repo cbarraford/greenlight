@@ -2751,6 +2751,9 @@ def main():
     if cmd == "macos":  # greenlight.py macos <doctor|inspect|build|test|run|stop|snap|audit-entitlements|verify-release|vm-test|cleanup> ...
         import macos_app
         sys.exit(macos_app.main(sys.argv[2:]))
+    if cmd == "web":  # greenlight.py web <doctor|inspect|env|start|status|stop|snap|verify|cleanup> ...
+        import web_env
+        sys.exit(web_env.main(sys.argv[2:]))
     if cmd == "tryout":  # greenlight.py tryout <doctor|plan|run|status|gc> ...
         import tryout
         sys.exit(tryout.main(sys.argv[2:]))

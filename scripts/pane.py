@@ -182,7 +182,24 @@ def _attach_recorder_args(session: str, cwd: str) -> list[str]:
         return []
 
 
-def _spawn_session(cwd: str, cmd: list[str], *, wait: bool = False, timeout: float = 120.0) -> dict[str, Any]:
+def _wrap_rc_cmd(joined: str, tmp_rc: Path, target: Path) -> str:
+    inner_sh = (
+        f'sh_bin="${{SHELL:-/bin/sh}}"; '
+        f'"$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
+        f"printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(target))}; "
+        f'exec "$sh_bin" -l'
+    )
+    return "/bin/sh -c " + shlex.quote(inner_sh)
+
+
+def _spawn_session(
+    cwd: str,
+    cmd: list[str],
+    *,
+    wait: bool = False,
+    timeout: float = 120.0,
+    rc_file: Path | str | None = None,
+) -> dict[str, Any]:
     """Start a detached `mc-*` tmux session in `cwd`, optionally running `cmd` and waiting for completion."""
     work_path = Path(cwd).expanduser()
     if not work_path.is_dir():
@@ -193,19 +210,16 @@ def _spawn_session(cwd: str, cmd: list[str], *, wait: bool = False, timeout: flo
     done_file: Path | None = None
     if cmd:
         joined = shlex.join(cmd)
-        # Run user command via POSIX /bin/sh outer wrapper so --wait rc=$? works regardless of user's $SHELL (fish/csh/zsh)
+        # Run user command via POSIX /bin/sh outer wrapper so --wait / rc_file rc=$? works regardless of user's $SHELL
         if wait:
             wait_dir = Path(tempfile.mkdtemp(prefix=f"gl-wait-{session}-"))
             os.chmod(wait_dir, 0o700)
             done_file = wait_dir / "rc"
-            tmp_rc = wait_dir / "rc.tmp"
-            inner_sh = (
-                f'sh_bin="${{SHELL:-/bin/sh}}"; '
-                f'"$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
-                f"printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(done_file))}; "
-                f'exec "$sh_bin" -l'
-            )
-            shell_cmd = "/bin/sh -c " + shlex.quote(inner_sh)
+            shell_cmd = _wrap_rc_cmd(joined, wait_dir / "rc.tmp", done_file)
+        elif rc_file is not None:
+            rc_target = Path(rc_file)
+            rc_target.parent.mkdir(parents=True, exist_ok=True)
+            shell_cmd = _wrap_rc_cmd(joined, rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target)
         else:
             shell_cmd = '/bin/sh -c ' + shlex.quote(f'sh_bin="${{SHELL:-/bin/sh}}"; "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
     else:
@@ -276,6 +290,7 @@ def split_pane(
     wait: bool = False,
     timeout: float = 120.0,
     home: Path | str | None = None,
+    rc_file: Path | str | None = None,
 ) -> dict[str, Any]:
     """Create a sibling session and notify Basement UI to split beside `target`."""
     if direction not in ("right", "down"):
@@ -294,7 +309,7 @@ def split_pane(
                 target_session = info["session"]
                 target_cwd = target_cwd or info["cwd"]
     work_dir = str(Path(target_cwd or os.getcwd()).expanduser())
-    res = _spawn_session(work_dir, cmd or [], wait=wait, timeout=timeout)
+    res = _spawn_session(work_dir, cmd or [], wait=wait, timeout=timeout, rc_file=rc_file)
     if target_session:
         enqueue_event(
             {"op": "split", "target": target_session, "session": res["session"], "direction": direction, "cwd": work_dir},
