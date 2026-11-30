@@ -353,3 +353,288 @@ def test_tryout_run_split_local_and_remote_merge(isolated_env, tmp_path):
     assert res["ok"] and res["runner"] == "local+mini"
     assert len(res["gates"]) == 4 and m_loc.called and m_rem.called
     assert res["scenarios"][0]["name"] == "Smoke check"
+
+
+def _make_png_filtered(path: Path, w: int, h: int, color_type: int, filter_type: int) -> Path:
+    """Create an 8-bit RGB(2) or RGBA(6) PNG using a specific PNG scanline filter type (0..4)."""
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    bpp = 3 if color_type == 2 else 4
+    raw = bytearray()
+    for y in range(h):
+        raw.append(filter_type)
+        for x in range(w * bpp):
+            raw.append((x + y * 3) & 0xFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+    return path
+
+
+def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
+    _, vg, *_ = isolated_env
+    # Threshold clamping and invalid config fallback
+    assert vg.thresholds({"verify": {"pass_avg": "bad", "floor": "bad"}}) == {"pass_avg": 4.0, "floor": 3.0}
+    assert vg.thresholds({"verify": {"pass_avg": 9.0, "floor": 7.0}}) == {"pass_avg": 5.0, "floor": 5.0}
+
+    # macOS & fallback categories + diff_files_git on a real temp repo
+    mac = vg.classify_diff(["Package.swift", "App.entitlements", "Makefile.custom"])
+    assert mac["tier"] == "macos" and mac["needs_mac"] and "macos-test" in mac["required_gates"]
+    repo = tmp_path / "gitrepo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "README.md").write_text("hi\n")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "foo.py").write_text("x = 1\n")
+    assert "scripts/foo.py" in vg.diff_files_git(repo, base="HEAD")
+
+    # Normalization & verdict edges
+    with pytest.raises(ValueError, match="bad --score"):
+        vg.parse_score_arg("not-a-score")
+    with pytest.raises(ValueError, match="scores must be a dict"):
+        vg.normalize_scores(123)
+    with pytest.raises(ValueError, match="missing 'score'"):
+        vg.normalize_scores({"goal_fit": {"note": "no number"}})
+    with pytest.raises(ValueError, match="out of range"):
+        vg.normalize_scores({"goal_fit": 0.5})
+    with pytest.raises(ValueError, match="unknown rubric dimension"):
+        vg.normalize_scores({"nope": 4.0})
+    with pytest.raises(ValueError, match="bad requested verdict"):
+        vg.evaluate_grade(requested_verdict="bogus")
+
+    # Missing required ux_craft on swift tier, explicit fail/uncertain, ungraded pass
+    miss = vg.evaluate_grade(
+        scores={"goal_fit": 4.5, "surface_realism": 4.5, "ergonomics": 4.5, "proof_completeness": 4.5},
+        tier="swift",
+        requested_verdict="auto",
+    )
+    assert miss["verdict"] == "uncertain" and "ux_craft" in miss["missing_dims"]
+    assert vg.evaluate_grade(requested_verdict="fail")["verdict"] == "fail"
+    assert vg.evaluate_grade(requested_verdict="uncertain")["verdict"] == "uncertain"
+    assert vg.evaluate_grade(gates=[{"name": "lint", "ok": True}], requested_verdict="auto")["verdict"] == "pass"
+
+    # grade_bundle exception fallback
+    class BoomDecide:
+        def batch(self, *a):
+            raise RuntimeError("boom")
+
+    gb = vg.grade_bundle({"goal": "x", "diff_files": ["scripts/a.py"], "gates": [{"name": "lint", "ok": True}]}, decide_mod=BoomDecide())
+    assert gb["verdict"] == "uncertain" and gb["uncalibrated"]
+
+    # PNG filter types 1..4 + RGBA + corrupt PNG handling
+    for ftype in (1, 2, 3, 4):
+        p1 = _make_png_filtered(tmp_path / f"f{ftype}a.png", 4, 3, 6, ftype)
+        p2 = _make_png_filtered(tmp_path / f"f{ftype}b.png", 4, 3, 6, ftype)
+        assert vg.png_diff_pct(p1, p2) == 0.0
+    bad_png = tmp_path / "bad.png"
+    bad_png.write_bytes(b"not a png")
+    assert vg.png_diff_pct(bad_png, bad_png) is None
+    bad_idat = tmp_path / "bad_idat.png"
+    ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+    c_ihdr = struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF)
+    c_idat = struct.pack(">I", 4) + b"IDAT" + b"junk" + struct.pack(">I", 0)
+    bad_idat.write_bytes(b"\x89PNG\r\n\x1a\n" + c_ihdr + c_idat)
+    assert vg.png_diff_pct(bad_idat, bad_idat) is None
+
+    # Dossier string scenarios + verify_grade CLI subcommands
+    out_h = vg.render_dossier_html("a/b", 1, {"verdict": "pass", "scenarios": ["plain text scenario"]}, tmp_path / "plain.html")
+    assert "plain text scenario" in Path(out_h).read_text()
+
+    assert vg.main(["classify", "--files", "scripts/tryout.py"]) == 0
+    bpath = tmp_path / "bundle.json"
+    bpath.write_text(json.dumps({
+        "tier": "python",
+        "gates": [{"name": "lint", "ok": True}],
+        "scores": {"goal_fit": 4.5, "surface_realism": 4.5, "ergonomics": 4.5, "proof_completeness": 4.5},
+    }))
+    gout = tmp_path / "grade_out.json"
+    assert vg.main(["grade", str(bpath), "--out", str(gout)]) == 0
+    assert json.loads(gout.read_text())["verdict"] == "pass"
+    p_a = _make_png(tmp_path / "cli_a.png", 2, 2, (1, 2, 3))
+    assert vg.main(["diff-png", str(p_a), str(p_a)]) == 0
+    assert capsys.readouterr().out
+
+
+def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkeypatch, capsys):
+    home, _, tryout, gl, _, _, _ = isolated_env
+    # Config loading from config.json + repo file + env
+    (home / "config.json").write_text(json.dumps({"tryout": {"host": "cfg-host", "max_slots": 2}}))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".greenlight-tryout.json").write_text(json.dumps({"min_free_gb": 3.0}))
+    cfg = tryout.load_config(repo)
+    assert cfg["host"] == "cfg-host" and cfg["max_slots"] == 2 and cfg["min_free_gb"] == 3.0
+    monkeypatch.setenv("GREENLIGHT_TRYOUT_HOST", "mini")
+    assert tryout.load_config(repo)["host"] == "mini"
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST")
+
+    # SSH helpers & remote shell path quoting
+    assert tryout._remote_shell_path("~") == '"$HOME"'
+    assert tryout._remote_shell_path("~/.greenlight-tryout") == '"$HOME"/.greenlight-tryout'
+    assert tryout._remote_shell_path("/abs/path") == "/abs/path"
+    assert tryout._ssh_base("mini")[-1] == "mini"
+    with pytest.raises(ValueError):
+        tryout._ssh_base("local")
+
+    # _ssh_run error handling (FileNotFoundError, TimeoutExpired)
+    with mock.patch("subprocess.run", side_effect=FileNotFoundError()):
+        assert tryout._ssh_run("mini", "true").returncode == 127
+    with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["ssh"], 1)):
+        assert tryout._ssh_run("mini", "true", timeout=1).returncode == 124
+
+    # Slot lock contention timeout & orphaned empty lock dir reclamation
+    locks = tmp_path / "locks"
+    held = locks / "slot-1.lock"
+    held.mkdir(parents=True)
+    (held / "meta.json").write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": "me"}))
+    with mock.patch("time.sleep"), pytest.raises(TimeoutError), tryout.acquire_slot(locks, max_slots=1, wait_secs=0):
+        pass
+    (held / "meta.json").unlink()
+    old_t = time.time() - 60
+    os.utime(held, (old_t, old_t))
+    assert tryout._reclaim_if_dead(held) and not held.exists()
+
+    # local_doctor (Linux + mocked Darwin)
+    doc_l = tryout.local_doctor(min_free_gb=0.01, root_dir=tmp_path)
+    assert doc_l["disk_ok"] and "tools" in doc_l
+    with mock.patch.object(tryout.sys, "platform", "darwin"), \
+         mock.patch("subprocess.run", side_effect=[
+             subprocess.CompletedProcess(["sysctl"], 0, f"{8 * (1 << 30)}\n", ""),
+             subprocess.CompletedProcess(["pgrep"], 0, "185\n", ""),
+         ]):
+        doc_m = tryout.local_doctor(min_free_gb=0.01, root_dir=tmp_path)
+        assert doc_m["ram_gb"] == 8.0 and doc_m["window_server"] is True
+
+    # _run_gate_cmd success, fail, timeout, OSError
+    ok_g = tryout._run_gate_cmd(repo, "ok", [sys.executable, "-c", "print('hi')"])
+    assert ok_g["ok"] and ok_g["rc"] == 0
+    bad_g = tryout._run_gate_cmd(repo, "bad", [sys.executable, "-c", "import sys; sys.exit(2)"])
+    assert not bad_g["ok"] and bad_g["rc"] == 2
+    with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["x"], 1)):
+        assert tryout._run_gate_cmd(repo, "to", ["x"], timeout=1)["rc"] == 124
+    with mock.patch("subprocess.run", side_effect=OSError("no exec")):
+        assert tryout._run_gate_cmd(repo, "os", ["x"])["rc"] == 127
+
+    # _capture_uitest_shots on Linux & mocked Darwin
+    assert tryout._capture_uitest_shots(repo, tmp_path / "shots")[2]
+    (repo / "scripts").mkdir(exist_ok=True)
+    (repo / "scripts" / "uitest.py").write_text("# stub\n")
+    shot_out = tmp_path / "mac-shots"
+
+    def fake_mac_sub(argv, **kw):
+        if "start" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"socket": "/tmp/fake.sock"}), "")
+        if "screenshot" in argv:
+            out_p = Path(argv[argv.index("--out") + 1])
+            _make_png(out_p, 2, 2, (5, 6, 7))
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+        if "state" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"jsErrors": []}), "")
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=fake_mac_sub):
+        shots, tel, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert len(shots) == 3 and tel["page_errors"] == 0 and not unp
+
+    # exec_local low-disk guard & unknown gate
+    low = tryout.exec_local(repo, tmp_path / "low", ["lint"], "python", locks, min_free_gb=999999.0)
+    assert not low["ok"] and "insufficient disk space" in low["error"]
+    unk = tryout.exec_local(repo, tmp_path / "unk", ["nonexistent_gate"], "python", locks, min_free_gb=0.01)
+    assert any("unknown gate" in u for u in unk["unproven"])
+
+    # _collect_sync_files non-git walk + _tar_bytes + sync_to_remote (rsync & tar fallback)
+    (repo / "hello.txt").write_text("world")
+    files = tryout._collect_sync_files(repo)
+    assert Path("hello.txt") in files
+    assert len(tryout._tar_bytes(repo, files)) > 0
+
+    with mock.patch.object(tryout, "_ssh_run", return_value=subprocess.CompletedProcess(["ssh"], 0, b"/remote/mirror\n", b"")), \
+         mock.patch("shutil.which", return_value="/usr/bin/rsync"), \
+         mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["rsync"], 0, "", "")):
+        sy_r = tryout.sync_to_remote("mini", repo)
+    assert sy_r["ok"] and sy_r["method"] == "rsync"
+
+    with mock.patch.object(tryout, "_ssh_run", side_effect=[
+        subprocess.CompletedProcess(["ssh"], 0, b"/remote/mirror\n", b""),
+        subprocess.CompletedProcess(["ssh"], 0, b"", b""),
+    ]), mock.patch("shutil.which", return_value=None):
+        sy_t = tryout.sync_to_remote("mini", repo)
+    assert sy_t["ok"] and sy_t["method"] == "tar"
+
+    # remote_doctor / remote_status / remote_gc (local + mocked SSH)
+    assert tryout.remote_doctor("local", min_free_gb=0.01)["ok"]
+    assert tryout.remote_status("local")["root"]
+    assert tryout.remote_gc("local")["ok"]
+    fake_json = subprocess.CompletedProcess(["ssh"], 0, json.dumps({"ok": True, "free_gb": 22.0}).encode(), b"")
+    with mock.patch.object(tryout, "_ssh_run", return_value=fake_json):
+        assert tryout.remote_doctor("mini")["ok"]
+        assert tryout.remote_status("mini")["ok"]
+        assert tryout.remote_gc("mini")["ok"]
+    with mock.patch.object(tryout, "_ssh_run", return_value=subprocess.CompletedProcess(["ssh"], 1, b"not-json", b"err")):
+        assert not tryout._remote_inline_py("mini", "x")["ok"]
+
+    # _compute_base_comparisons + _run_remote_tryout + run_tryout (--compare-base, --grade, --record)
+    base_dir = home / "verify" / "tryout" / "base-shots"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    _make_png(base_dir / "dashboard-dark-1280x820.png", 2, 2, (1, 1, 1))
+    run_out = tmp_path / "run-cmp"
+    (run_out / "screenshots").mkdir(parents=True)
+    _make_png(run_out / "screenshots" / "dashboard-dark-1280x820.png", 2, 2, (200, 1, 1))
+    comps = tryout._compute_base_comparisons(run_out, base_dir)
+    assert len(comps) == 1 and comps[0]["diff_pct"] == 100.0
+
+    # _run_remote_tryout sync fail + remote success with tar pull
+    with mock.patch.object(tryout, "sync_to_remote", return_value={"ok": False, "error": "down"}):
+        rf = tryout._run_remote_tryout("mini", repo, tmp_path / "rf", ["typecheck"], "swift", "~/.gl", cfg, False, False)
+    assert not rf["ok"] and rf["unproven"]
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        p_img = _make_png(tmp_path / "shot.png", 2, 2, (1, 2, 3))
+        tf.add(p_img, arcname="screenshots/shot.png")
+    rem_json = json.dumps({"ok": True, "gates": [{"name": "typecheck", "ok": True}], "screenshots": ["/r/shot.png"], "defects": [], "unproven": []}).encode()
+    with mock.patch.object(tryout, "sync_to_remote", return_value={"ok": True, "remote_path": "/r/mirror"}), \
+         mock.patch.object(tryout, "_ssh_run", side_effect=[
+             subprocess.CompletedProcess(["ssh"], 0, rem_json, b""),
+             subprocess.CompletedProcess(["ssh"], 0, b"/r/runs/1\n", b""),
+             subprocess.CompletedProcess(["ssh"], 0, tar_buf.getvalue(), b""),
+         ]):
+        rs = tryout._run_remote_tryout("mini", repo, tmp_path / "rs", ["typecheck"], "swift", "~/.gl", cfg, True, True)
+    assert rs["ok"] and len(rs["screenshots"]) == 1
+
+    # run_tryout local + --compare-base + --grade + --record
+    fake_plan = {
+        "tier": "python", "tiers": ["python"], "needs_mac": False, "ux_required": False,
+        "required_gates": ["lint"], "required_dimensions": ["goal_fit", "surface_realism", "ergonomics", "proof_completeness"],
+        "cwd": str(repo), "sha": "abc1234567", "base": "origin/main", "host": "local",
+        "files": ["scripts/tryout.py"], "scenarios": [],
+    }
+    loc_res = {
+        "ok": True, "tier": "python", "runner": "local",
+        "gates": [{"name": "lint", "ok": True}], "screenshots": [str(run_out / "screenshots" / "dashboard-dark-1280x820.png")],
+        "defects": [], "unproven": [], "telemetry": {},
+        "scores": {"goal_fit": 4.5, "surface_realism": 4.5, "ergonomics": 4.5, "proof_completeness": 4.5},
+    }
+    with mock.patch.object(tryout, "make_plan", return_value=fake_plan), \
+         mock.patch.object(tryout, "exec_local", return_value=loc_res):
+        recorded = tryout.run_tryout(cwd=repo, host="local", compare_base=True, do_grade=True,
+                                     record_target="acme/tryout#12", out_dir=str(run_out))
+    assert recorded["recorded"]["verdict"] == "pass" and gl.verify_status("acme/tryout", 12, "abc1234567")["phase"] == "pass"
+
+    # CLI entrypoints
+    assert tryout.main(["doctor", "--host", "local", "--min-free-gb", "0.01"]) == 0
+    assert tryout.main(["status", "--host", "local"]) == 0
+    assert tryout.main(["gc", "--host", "local"]) == 0
+    assert tryout.main(["plan", "--cwd", str(repo), "--base", "HEAD"]) == 0
+    with mock.patch.object(tryout, "exec_local", return_value={"ok": True}):
+        assert tryout.main(["_exec-local", "--cwd", str(repo), "--out", str(tmp_path / "ex"), "--slot-dir", str(locks), "--gates", "lint"]) == 0
+    with mock.patch.object(tryout, "run_tryout", return_value={"ok": True}):
+        assert tryout.main(["run", "--cwd", str(repo), "--host", "local", "--gates", "lint"]) == 0
+    assert tryout.main(["doctor", "--host=bad;host"]) == 1
+    assert capsys.readouterr().out
