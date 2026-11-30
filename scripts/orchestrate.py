@@ -1433,6 +1433,8 @@ def phase_me(rows, cards):
                     marker_file.parent.mkdir(parents=True, exist_ok=True)
                     with marker_file.open("a") as fh:
                         fh.write(marker + "\n")
+                    if repo:
+                        asked_repos.add(repo)  # its open question covers the repo's siblings too
                     continue  # a more specific manual question already asks about this situation
             greenlight.resolve(r["id"], f"superseded by {r['next']['step']}/me")
             all_decisions = None

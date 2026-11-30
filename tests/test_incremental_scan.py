@@ -593,6 +593,12 @@ _first = greenlight.stale_forge_row(_row, None, "rate_limit")
 assert _first["next"]["step"] == "error" and not _first.get("_stale_lasting")
 # nor while its whole forge is down (the outage ping speaks for it), however long
 assert not greenlight.stale_forge_row(_row, None, "network", since=int(time.time()) - 7200, down=True).get("_stale_lasting")
+# a listing exception that didn't come from glab/gh (a code bug, unparseable output) is "local": asked at once
+with mock.patch.object(greenlight, "gl_all", side_effect=ValueError("Expecting value: line 1 column 1")), \
+        mock.patch.object(greenlight, "ping"):
+    assert greenlight.list_projects({("gitlab", "acme/a"), ("gitlab", "acme/b")}, notify=True)[4] == \
+        {("gitlab", "acme/a"): "local", ("gitlab", "acme/b"): "local"}
+assert greenlight.stale_forge_row(_row, None, "local")["_stale_lasting"]
 # down is judged per forge: GitLab's login expired while GitHub listed fine (or 404'd) keeps GitLab's rows' facts
 _two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
 assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}

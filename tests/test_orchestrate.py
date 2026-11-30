@@ -1134,6 +1134,16 @@ with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.ap
                           {"comment": r.get("comment"), "branch": r.get("branch"), "linkedPR": r.get("linked_mr"),
                            "linkedGitLabMR": r.get("linked_mr")}):
     assert real_phase_me([gone_c, gone_d], {}) == ["gone-d"], sent_pings
+# a repo whose question is open already (no marker file yet: asked by hand, or by an older greenlight) isn't asked again
+open_a = row("open-a", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "open-a", "project": "o/open"}
+open_b = row("open-b", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "open-b", "project": "o/open"}
+open_q = {"key": open_a["id"], "worktree_id": open_a["id"], "mr": None, "step": "error", "goal": open_a["goal"], "sha": None,
+          "target_branch": None, "question": f"{open_a['name']}: {open_a['next']['action']} (cause: auth)", "answer": None, "closed": None}
+with mock.patch.object(greenlight, "pinged", return_value={open_a["id"]: 1}), \
+        mock.patch.object(greenlight.decisions, "load", return_value=[open_q]), \
+        mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve"):
+    assert orchestrate.phase_me([open_a, open_b], {}) == []
+    ping_user.assert_not_called()
 with mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve") as resolve_user:
     assert orchestrate.phase_me([needs_user | {"_mr_inconclusive": True}], {}) == []
     ping_user.assert_not_called(); resolve_user.assert_not_called()

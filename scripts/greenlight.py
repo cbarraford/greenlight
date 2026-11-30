@@ -2474,7 +2474,9 @@ def list_projects(pairs, notify=False, strict=False):
                     open_by_branch[(proj, m["source_branch"])] = m["iid"]
                     listed[(proj, m["iid"])] = m
         except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
-            failed[(forge, proj)] = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else "other")
+            failed[(forge, proj)] = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
+                                                                      "other" if getattr(e, "_gl_tool", None) in FORGE_TOOLS else
+                                                                      "local")  # a code bug or bad output here: asked at once
             errors[(forge, proj)] = e
             diag.event("forge_listing", forge=forge, ok=False, msg_class=failed[(forge, proj)])
             continue
@@ -2936,7 +2938,7 @@ class RowScanner:
                 return stale_forge_row(r, _carry_forward(prev, cls), cls, self.roster,  # turns into an error row that says so
                                        reason="greenlight couldn't evaluate this MR; it tries again on the next scan",
                                        since=_alone_since(prev))
-            r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"}
+            r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"[:300]}
             r["_stale_lasting"] = True  # won't clear by itself: asked even when the card had an MR (_mr_inconclusive)
             life = lifestage.place(r)
         r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
