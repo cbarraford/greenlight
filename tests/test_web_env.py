@@ -114,7 +114,12 @@ def test_deterministic_ports_across_sibling_worktrees(gl_home, tmp_path, monkeyp
     a = _mk(tmp_path, "wt-a", {"package.json": _pkg({"dev": "vite"})})
     b = _mk(tmp_path, "wt-b", {"package.json": _pkg({"dev": "vite"})})
     ra, rb = web_env.allocate(a), web_env.allocate(b)
-    assert ra["block"] == web_env.home_block(a) and rb["block"] == web_env.home_block(b)
+    assert ra["block"] == web_env.home_block(a)
+    # b gets its own hashed block, or (when the two slugs happen to hash alike) the next one after a's
+    want_b = web_env.home_block(b)
+    if want_b == ra["block"]:
+        want_b = (want_b + 1) % web_env.NBLOCKS
+    assert rb["block"] == want_b and rb["moved"] is (want_b != web_env.home_block(b))
     assert set(ra["ports"]) == {"web", "api", "db"}
     assert not set(ra["ports"].values()) & set(rb["ports"].values())
     assert ra["ports"]["api"] == ra["ports"]["web"] + 1 and ra["ports"]["db"] == ra["ports"]["web"] + 2
