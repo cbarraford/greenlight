@@ -91,8 +91,8 @@ def test_rank_dedupe_and_top2_selection():
     open_fp = next(f["fingerprint"] for f in ranked if f["oracle"] == "baseline_regression")
     candidates = bughunt.select_pr_candidates(ranked, existing_fps={open_fp}, known_fps=set())
 
-    # Only reproducible hard oracles minus existing_fps: security, js_error (boosted), python_exception, console_error
-    assert [c["oracle"] for c in candidates] == ["security", "js_error", "python_exception", "console_error"], [
+    # Only reproducible hard oracles minus existing_fps (console_error is digest-only): security, js_error, python_exception
+    assert [c["oracle"] for c in candidates] == ["security", "js_error", "python_exception"], [
         (c["oracle"], c["priority"]) for c in candidates
     ]
 
@@ -222,7 +222,9 @@ def test_launchd_plist_and_report_and_trace_io():
     pl = plistlib.loads(xml.encode())
     assert pl["Label"] == bughunt.LAUNCHD_LABEL
     assert pl["StartCalendarInterval"] == {"Hour": 3, "Minute": 15}
-    assert pl["ProgramArguments"][:2] == ["/usr/bin/caffeinate", "-i"]
+    assert pl["ProgramArguments"][:2] == ["/usr/bin/caffeinate", "-dimsu"]
+    assert "/opt/homebrew/bin" in pl["EnvironmentVariables"]["PATH"]
+    assert ".local/bin" in pl["EnvironmentVariables"]["PATH"]
     assert "--max-prs" in pl["ProgramArguments"] and "--with-vm" in pl["ProgramArguments"]
 
     run_dir = Path(tempfile.mkdtemp(prefix="gl-report-test-"))
@@ -545,14 +547,14 @@ def test_agent_llm_vm_and_patcher_pipeline():
             out, rc, eng = bughunt.run_agent_with_fallback("hi", cwd=ROOT, agents=["claude", "codex"])
             assert rc == 0 and eng == "codex" and "bughunt-json" in out
 
-        # LLM explorer parses structured findings
+        # LLM explorer parses structured findings, downgrading unverified self-attested reproducible=True to False
         with mock.patch.object(bughunt.sys, "platform", "darwin"), \
              mock.patch.object(bughunt, "run_agent_with_fallback", return_value=(
                  '```bughunt-json\n[{"title":"Broken tab","oracle":"commit_regression","summary":"Tab blank","files":["app/terminal.html"],"reproducible":true}]\n```',
                  0, "claude",
              )):
             llm_hits = bughunt.run_llm_explorer(ROOT, [{"sha": "abc", "subject": "ui", "files": ["app/terminal.html"]}], {"app/terminal.html"}, run_dir)
-            assert len(llm_hits) == 1 and llm_hits[0]["auto_pr"] is True
+            assert len(llm_hits) == 1 and llm_hits[0]["reproducible"] is False and llm_hits[0]["auto_pr"] is False
 
         # Tier-2 VM HID failure becomes finding
         with mock.patch.object(bughunt.sys, "platform", "darwin"), \
@@ -604,7 +606,8 @@ def test_remote_schedule_run_nightly_and_cli():
 
     with mock.patch.object(bughunt, "_ssh_exec", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")) as ssh_r:
         assert bughunt.run_remote("mac-mini", repo="~/greenlight", extra_args=["--dry-run"]) == 0
-        assert "caffeinate -i python3 scripts/bughunt.py run --dry-run" in ssh_r.call_args[0][1]
+        assert "caffeinate -dimsu python3 scripts/bughunt.py run --dry-run" in ssh_r.call_args[0][1]
+        assert 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"' in ssh_r.call_args[0][1]
         assert bughunt.show_status(host="mac-mini", repo="~/greenlight") == 0
 
     # Local status + full run_nightly dry-run with mocked tracks
@@ -968,7 +971,8 @@ def test_upgrades_pull_playwright_stub_backend_fuzz_and_flows():
     def boom(_x):
         raise ValueError("bad parser state")
 
-    with mock.patch.object(bughunt, "_backend_fuzz_cases", return_value=[("dash.py:validate", boom, ({},))]):
+    with mock.patch.dict(sys.modules, {"fuzz_backend": None}), \
+         mock.patch.object(bughunt, "_backend_fuzz_cases", return_value=[("dash.py:validate", boom, ({},))]):
         bf_hits = bughunt.run_backend_fuzz(seed=1)
         assert len(bf_hits) == 1 and bf_hits[0]["oracle"] == "python_exception" and bf_hits[0]["reproducible"] is True
 
@@ -1077,7 +1081,7 @@ def test_sec7_and_infra_hardening_regressions(tmp_path):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if "status" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=" M a.py\n", stderr="")
-        if "add" in cmd and "-A" in cmd:
+        if "add" in cmd and "--" in cmd:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="index.lock exists")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     with (
@@ -1127,3 +1131,428 @@ def test_sec7_and_infra_hardening_regressions(tmp_path):
     with mock.patch.object(bughunt.subprocess, "run", side_effect=subprocess.TimeoutExpired(["tmux"], 5)):
         assert bughunt._check_tmux_leak("gl-test", "default") == []
 
+
+
+def test_phase0_auth_fallback_codex_sandbox_and_doctor(tmp_path, capsys):
+    # 1. Auth-safe fallback: logged-out claude (rc=1, "Please run /login") falls back cleanly to codex
+    with mock.patch.object(bughunt.harness, "order_by_availability", side_effect=lambda c: (list(c), {})), \
+         mock.patch.object(bughunt.harness, "argv", side_effect=lambda eng, p, stream=False: ([eng, "-"], p)), \
+         mock.patch.object(bughunt.harness, "trust", return_value=[]), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=[
+             subprocess.CompletedProcess([], 1, stdout="Not logged in. Please run /login", stderr=""),
+             subprocess.CompletedProcess([], 0, stdout="fixed by codex", stderr=""),
+         ]):
+        out, rc, eng = bughunt.run_agent_with_fallback("fix bug", cwd=tmp_path, agents=["claude", "codex"])
+        assert rc == 0 and eng == "codex" and out == "fixed by codex", (out, rc, eng)
+
+    # 2. Codex sandbox augmentation: explore enforces read-only before '-', patch adds --add-dir & trust before '-'
+    base_codex = ["codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-"]
+    with mock.patch.object(bughunt.harness, "trust", return_value=["-c", 'projects={"/w"={trust_level="trusted"}}']):
+        exp_cmd = bughunt._augment_agent_cmd("codex", base_codex, mode="explore", cwd=tmp_path)
+        assert exp_cmd[-1] == "-"
+        assert "--dangerously-bypass-approvals-and-sandbox" not in exp_cmd
+        assert "sandbox_mode=read-only" in exp_cmd
+        pat_cmd = bughunt._augment_agent_cmd(
+            "codex", ["codex", "exec", "-c", "sandbox_mode=workspace-write", "-"],
+            mode="patch", add_dirs=[tmp_path / "extra"], cwd=tmp_path,
+        )
+        assert pat_cmd[-1] == "-"
+        assert "--add-dir" in pat_cmd and str(tmp_path / "extra") in pat_cmd
+        assert tempfile.gettempdir() in pat_cmd
+
+    # 3. doctor subcommand (local JSON + remote SSH delegation)
+    with mock.patch.object(bughunt, "_check_disk_free_gb", return_value=(True, 25.0)), \
+         mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/tool"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")), \
+         mock.patch.object(bughunt, "_has_playwright", return_value=True), \
+         mock.patch.object(bughunt, "_has_playwright_browser", return_value=True), \
+         mock.patch.object(bughunt, "_probe_agent_auth", return_value=(True, "installed+auth")):
+        rc_doc = bughunt.run_doctor(as_json=True)
+        assert rc_doc == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["ok"] is True and any(c["name"] == "agents" and c["ok"] for c in data["checks"])
+
+    with mock.patch.object(bughunt, "_ssh_exec", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")) as m_ssh:
+        assert bughunt.run_doctor(host="mini", repo="~/gl", as_json=True) == 0
+        assert "python3 scripts/bughunt.py doctor --json" in m_ssh.call_args[0][1]
+        assert "export PATH=" in m_ssh.call_args[0][1]
+
+
+def test_phase0_privacy_gate_and_prompt_echo_filter(tmp_path):
+    # 1. Placeholder template findings are rejected even when rc == 0
+    template_json = json.dumps({
+        "status": "ok", "uitest_started": True, "checks_run": 1,
+        "findings": [{
+            "title": "Short bug title",
+            "oracle": "commit_regression",
+            "summary": "Exact observed failure or error message",
+            "where": "app/dashboard.html or scripts/dash.py:123",
+            "details": "Exact uitest.py commands that reproduced it and observed output",
+            "reproducible": True,
+        }],
+    })
+    ok_blk, parsed_items, _ = bughunt.parse_bughunt_result(f"```bughunt-json\n{template_json}\n```")
+    assert ok_blk is True and parsed_items == [], parsed_items
+
+    # 2. Non-zero agent exit NEVER parses echoed prompt JSON as findings
+    real_json = json.dumps({
+        "status": "ok", "uitest_started": True, "checks_run": 3,
+        "findings": [{"title": "Real bug", "oracle": "js_error", "summary": "TypeError: x", "reproducible": True}],
+    })
+    st_err: dict = {}
+    with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", return_value=(f"Error: login\n```bughunt-json\n{real_json}\n```", 1, "claude")):
+        hits_err = bughunt.run_llm_explorer(ROOT, [], set(), tmp_path, status_out=st_err)
+        assert hits_err == [] and st_err["status"] == "error", (hits_err, st_err)
+
+    # 3. PR body strips /Users/<name> home paths and blocks push on leak.re / secret match
+    finding = bughunt.make_finding(
+        oracle="js_error", track="fuzz", fixture="default",
+        title="Bug at /Users/alice/project/app.js",
+        summary="Crash in /Users/alice/.greenlight/bughunt/runs/r1/trace.jsonl",
+        where="/Users/alice/repo/app/dashboard.html",
+        trace_path="/Users/alice/.greenlight/bughunt/runs/r1/traces/minimal-default-abc.jsonl",
+        reproducible=True,
+    )
+    pushed_cmds: list[list[str]] = []
+    def fake_gh(cmd, **_kw):
+        pushed_cmds.append(list(cmd))
+        if cmd[0] == "gh":
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/acme/gl/pull/1\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with mock.patch.object(bughunt.subprocess, "run", side_effect=fake_gh), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
+        st, url, _ = bughunt._push_and_create_draft_pr(
+            tmp_path, finding, "bughunt/2026-11-30-abc", bughunt._pr_replay_hint(finding),
+            "trace at /Users/alice/.greenlight/tmp/foo", base_ref="HEAD",
+        )
+        assert st == "opened" and url.endswith("/pull/1")
+        pr_call = next(c for c in pushed_cmds if c[0] == "gh")
+        body_arg = pr_call[pr_call.index("--body") + 1]
+        assert "/Users/alice" not in body_arg, body_arg
+        assert "<run-dir>/traces/minimal-default-abc.jsonl" in body_arg, body_arg
+
+    # leak.re blocks BEFORE git push is called
+    leak_file = bughunt._greenlight_home() / "leak.re"
+    leak_file.parent.mkdir(parents=True, exist_ok=True)
+    leak_file.write_text("SECRET_CORP_TOKEN\n")
+    try:
+        bad_finding = dict(finding, summary="leaked SECRET_CORP_TOKEN here")
+        with mock.patch.object(bughunt.subprocess, "run", side_effect=AssertionError("must not push when privacy blocked")):
+            st_b, url_b, note_b = bughunt._push_and_create_draft_pr(
+                tmp_path, bad_finding, "bughunt/2026-11-30-abc", "hint", "ok",
+            )
+            assert st_b == "privacy_blocked" and url_b is None and "leak.re" in note_b
+    finally:
+        leak_file.unlink(missing_ok=True)
+
+
+def test_phase0_resource_guardrails_replay_shrink_and_ping(tmp_path):
+    # 1. RAM-aware default workers
+    with mock.patch.object(bughunt, "_total_ram_gb", return_value=8.0):
+        assert bughunt._default_workers() == 1
+    with mock.patch.object(bughunt, "_total_ram_gb", return_value=16.0):
+        assert bughunt._default_workers() == 2
+
+    # 2. Atomic slot lock acquires, blocks live holder, reclaims dead PID
+    slot = tmp_path / "slot.lock"
+    with bughunt._acquire_slot_lock(slot) as got1:
+        assert got1 is True and (slot / "pid").is_file()
+        with bughunt._acquire_slot_lock(slot) as got2:
+            assert got2 is False
+    assert not slot.exists()
+    slot.mkdir()
+    (slot / "pid").write_text("999999")
+    with mock.patch.object(bughunt, "_pid_alive", return_value=False), bughunt._acquire_slot_lock(slot) as got3:
+        assert got3 is True
+    assert not slot.exists()
+
+    # 3. Artifact GC prunes old runs (>14d) and old gl-bughunt-wt-* (>1d) while preserving fresh ones
+    old_run = tmp_path / "home" / "runs" / "2020-01-01_000000"
+    new_run = tmp_path / "home" / "runs" / "2026-11-29_000000"
+    old_wt = tmp_path / "tmp" / "gl-bughunt-wt-deadbeef-1"
+    fresh_wt = tmp_path / "tmp" / "gl-bughunt-wt-fresh-2"
+    other_dir = tmp_path / "tmp" / "unrelated-dir"
+    for d in (old_run, new_run, old_wt, fresh_wt, other_dir):
+        d.mkdir(parents=True)
+    now_ts = 1_800_000_000.0
+    os.utime(old_run, (now_ts - 20 * 86400, now_ts - 20 * 86400))
+    os.utime(new_run, (now_ts - 2 * 86400, now_ts - 2 * 86400))
+    os.utime(old_wt, (now_ts - 2 * 86400, now_ts - 2 * 86400))
+    os.utime(fresh_wt, (now_ts - 600, now_ts - 600))
+    os.utime(other_dir, (now_ts - 30 * 86400, now_ts - 30 * 86400))
+    gc_res = bughunt.gc_bughunt_artifacts(home_dir=tmp_path / "home", tmp_dir=tmp_path / "tmp", now=now_ts)
+    assert gc_res == {"runs_pruned": 1, "tmp_pruned": 1}, gc_res
+    assert not old_run.exists() and new_run.exists()
+    assert not old_wt.exists() and fresh_wt.exists() and other_dir.exists()
+
+    # 4. replay_trace detects stuck spinner & layout issue; prefix-first shrink cuts tail in 1 probe
+    class _SpinnerReplaySession(_FakeSession):
+        def eval(self, target, js, record=True):
+            if "ui.page.loading" in js:
+                return {"ok": True, "result": ["workspace page still loading"]}
+            return super().eval(target, js, record=record)
+
+    with mock.patch.object(bughunt.uitest, "UITestSession", side_effect=lambda **_k: _SpinnerReplaySession(layout_issues=["horizontal overflow"])), \
+         mock.patch.object(bughunt.time, "sleep", return_value=None):
+        ok_sp, hits_sp = bughunt.replay_trace([{"op": "action", "args": {"name": "floor", "to": "center"}}], target_oracle="hang")
+        assert ok_sp is True and any(h["oracle"] == "hang" for h in hits_sp)
+        ok_lay, _ = bughunt.replay_trace([{"op": "action", "args": {"name": "floor", "to": "center"}}], target_oracle="layout_issue")
+        assert ok_lay is True
+
+    probes: list[int] = []
+    steps = [{"seq": i, "op": "action", "args": {"name": f"s{i}"}} for i in range(40)]
+    def check_s3(cand):
+        probes.append(len(cand))
+        return any(s["args"]["name"] == "s3" for s in cand)
+
+    minimal = bughunt._shrink_with_prefix(steps, trigger_step=3, check_fn=check_s3, max_attempts=12)
+    assert probes[0] == 4 and len(minimal) == 1 and minimal[0]["args"]["name"] == "s3", (probes, minimal)
+
+    # 5. Track A launch failure -> harness_error (not crash/auto_pr); Track B verified repro_steps confirms
+    with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt.uitest, "build_test_binary", return_value=Path("/tmp/b")), \
+         mock.patch.object(bughunt, "fuzz_session", side_effect=RuntimeError("launch timeout")):
+        h_hits, _ = bughunt.run_fuzz_matrix(fixtures=("default",), soak_secs=0, workers=1, run_dir=tmp_path)
+        assert len(h_hits) == 1 and h_hits[0]["oracle"] == "harness_error" and h_hits[0]["auto_pr"] is False
+
+    verified_payload = json.dumps({
+        "status": "ok", "uitest_started": True, "checks_run": 2,
+        "findings": [{
+            "title": "Verified JS err", "oracle": "js_error", "summary": "TypeError: x",
+            "where": "app/dashboard.html", "reproducible": True,
+            "repro_steps": [{"op": "action", "args": {"name": "floor", "to": "center"}}],
+        }],
+    })
+    with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", return_value=(f"```bughunt-json\n{verified_payload}\n```", 0, "codex")), \
+         mock.patch.object(bughunt, "replay_trace", return_value=(True, [])):
+        v_hits = bughunt.run_llm_explorer(ROOT, [], set(), tmp_path)
+        assert len(v_hits) == 1 and v_hits[0]["reproducible"] is True and v_hits[0]["auto_pr"] is True
+
+    # 6. Signal-only greenlight.ping(): silent on clean run, pings on opened PR or track error
+    import greenlight as _gl
+    with mock.patch.object(_gl, "ping") as m_ping:
+        assert bughunt._notify_run_summary([], {"baseline": {"status": "ok"}}, []) is False
+        assert m_ping.call_count == 0
+        assert bughunt._notify_run_summary([{"status": "opened", "pr_url": "https://example.invalid/pr/7", "fingerprint": "abc"}], {}, [{}]) is True
+        assert m_ping.call_count == 1
+        assert "Options:" in m_ping.call_args[0][0]
+        assert bughunt._notify_run_summary([], {"llm_diff": {"status": "blocked"}}, []) is True
+        assert m_ping.call_count == 2
+
+
+def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
+    # 1. Explicit staging drops stray untracked artifacts and stages intended files
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@localhost"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "scripts").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "scripts" / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (repo / "tests" / "test_calc.py").write_text("from scripts.calc import add\nassert add(2, 0) == 2\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+    base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    (repo / "scripts" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (repo / "tests" / "test_calc.py").write_text("from scripts.calc import add\nassert add(2, 0) == 2\nassert add(2, 3) == 5\n")
+    (repo / "debug.png").write_bytes(b"png")
+    ok_st, staged, err_st = bughunt._stage_intended_changes(repo)
+    assert ok_st and err_st == "" and "debug.png" not in staged and not (repo / "debug.png").exists(), (ok_st, staged)
+    subprocess.run(["git", "commit", "-q", "-m", "fix add"], cwd=repo, check=True)
+
+    # 2. Mechanical Red->Green: passes when test fails on base_ref and passes on HEAD
+    ok_red, red_note = bughunt._verify_red_on_base(repo, ["tests/test_calc.py"], base_sha)
+    assert ok_red is True and "red-on-base: PASS" in red_note, (ok_red, red_note)
+
+    # Tautological test that already passes on base_ref MUST fail _verify_red_on_base
+    (repo / "tests" / "test_noop.py").write_text("assert 1 + 1 == 2\n")
+    ok_taut, taut_note = bughunt._verify_red_on_base(repo, ["tests/test_noop.py"], base_sha)
+    assert ok_taut is False and "passed on" in taut_note, (ok_taut, taut_note)
+
+    # Swift test file accepted by _is_test_file; GenuineFix catches added skips
+    assert bughunt._is_test_file("app/Tests/CoreTests.swift") is True
+    (repo / "tests" / "test_calc.py").write_text("import pytest\n@pytest.mark.skip\ndef test_x(): pass\n")
+    subprocess.run(["git", "add", "tests/test_calc.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "weaken"], cwd=repo, check=True)
+    ok_sig, sig_note = bughunt._check_tests_not_weakened(repo, base_sha)
+    assert ok_sig is False and "GenuineFix" in sig_note, (ok_sig, sig_note)
+
+    # 3. Bounded repair loop recovers from initial verify_failed + max_attempts cap
+    finding = bughunt.make_finding(
+        oracle="python_exception", track="backend_fuzz", fixture="backend",
+        title="Fix calc", summary="calc wrong", where="scripts/calc.py", reproducible=True,
+    )
+    def fake_git(cmd, **_kw):
+        if cmd[0] == "git" and "rev-list" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+        if cmd[0] == "git" and "status" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "gh":
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/acme/gl/pull/42\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with mock.patch.object(bughunt.subprocess, "run", side_effect=fake_git), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("done", 0, "codex")) as m_agent, \
+         mock.patch.object(bughunt, "verify_patch_worktree", side_effect=[(False, "ruff failed"), (True, "all PASS")]), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
+        res = bughunt.patch_and_open_draft_pr(finding, repo_dir=repo, base_ref="HEAD", run_dir=tmp_path, max_repair_rounds=2)
+        assert res["status"] == "opened" and m_agent.call_count == 2, (res, m_agent.call_count)
+
+    # max_attempts defaults to max_prs + 1 (caps runaway retries)
+    cands = [
+        bughunt.make_finding(oracle="crash", track="fuzz", fixture="default", title=f"Bug {i}", summary=f"err {i}", reproducible=True)
+        for i in range(5)
+    ]
+    with mock.patch.object(bughunt, "patch_and_open_draft_pr", return_value={"status": "verify_failed", "pr_url": None, "note": "fail"}) as m_p:
+        outs = bughunt.open_top_draft_prs(cands, repo_dir=repo, base_ref="HEAD", run_dir=tmp_path, max_prs=2, dry_run=False)
+        assert len(outs) == 3 and m_p.call_count == 3, (len(outs), m_p.call_count)
+
+    # 4. Closed-PR suppression ledger suppresses rejected PRs for 30d and unsuppresses on file change
+    ledger_home = tmp_path / "ledger_home"
+    now_ts = 1_800_000_000.0
+    iso_recent = bughunt.dt.datetime.fromtimestamp(now_ts - 86400, tz=bughunt.dt.timezone.utc).isoformat()
+    closed_prs = json.dumps([
+        {"number": 10, "mergedAt": None, "closedAt": iso_recent, "body": "bughunt-fingerprint: deadbeef0001",
+         "headRefName": "bughunt/2026-11-28-deadbeef0001", "files": [{"path": "scripts/calc.py"}]},
+        {"number": 11, "mergedAt": iso_recent, "closedAt": iso_recent, "body": "bughunt-fingerprint: cafebabe0002",
+         "headRefName": "bughunt/2026-11-28-cafebabe0002", "files": [{"path": "scripts/calc.py"}]},
+    ])
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/gh"), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]), \
+         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v1"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=closed_prs, stderr="")):
+        sup1 = bughunt.sync_closed_pr_suppressions(repo, home_dir=ledger_home, now=now_ts)
+        assert sup1 == {"deadbeef0001"}, sup1  # merged PR is not suppressed
+    # When scripts/calc.py blob changes, deadbeef0001 auto-unsuppresses
+    with mock.patch.object(bughunt.shutil, "which", return_value=None), \
+         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v2"):
+        sup2 = bughunt.sync_closed_pr_suppressions(repo, home_dir=ledger_home, now=now_ts + 3600)
+        assert sup2 == set(), sup2
+
+    # 5. Soft-import wiring for fuzz_backend and bughunt_diag (+ diag context injected into Track B prompt)
+    fake_fb = mock.Mock()
+    fake_fb.run_all.return_value = [{
+        "oracle": "python_exception", "track": "backend_fuzz", "fixture": "ws_state",
+        "title": "ws_state crash", "summary": "TypeError in load", "details": "trace",
+        "where": "ws_state.py:169", "reproducible": True, "repro_cmd": "python3 scripts/fuzz_backend.py --seed 7",
+    }]
+    with mock.patch.dict(sys.modules, {"fuzz_backend": fake_fb}):
+        fb_res = bughunt.run_backend_fuzz(seed=7)
+        assert len(fb_res) == 1 and fb_res[0]["reproducible"] is True and fb_res[0]["repro_cmd"].endswith("--seed 7")
+
+    fake_diag = mock.Mock()
+    fake_diag.run_diag_hunter.return_value = (
+        [{"oracle": "hang", "track": "diag", "fixture": "prod_diag", "title": "Main hang",
+          "summary": "hang 4.2s", "details": "run=abc", "where": "app", "reproducible": True}],
+        ["hang app x3 max=4.2s"],
+    )
+    with mock.patch.dict(sys.modules, {"bughunt_diag": fake_diag}):
+        d_hits, d_ctx = bughunt.run_diag_track(since_hours=48, diag_host="mini")
+        assert len(d_hits) == 1 and d_hits[0]["reproducible"] is False and d_ctx == ["hang app x3 max=4.2s"]
+    p_with_diag = bughunt._build_llm_explorer_prompt("- abc fix", tmp_path, diag_context=d_ctx)
+    assert "Recent production diagnostic clusters" in p_with_diag and "hang app x3 max=4.2s" in p_with_diag
+
+
+def test_phase1_coverage_edge_cases(tmp_path, capsys):
+    # 1. _total_ram_gb (darwin + linux) & _slot_lock_path (custom home vs tryout locks)
+    with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=str(8 * 1024**3) + "\n", stderr="")):
+        assert bughunt._total_ram_gb() == 8.0
+    with mock.patch.object(bughunt.sys, "platform", "linux"), \
+         mock.patch.object(bughunt.os, "sysconf", side_effect=[4 * 1024 * 1024, 4096]):
+        assert bughunt._total_ram_gb() == 16.0
+    assert bughunt._slot_lock_path(tmp_path) == tmp_path / "slot.lock"
+    tryout_locks = tmp_path / "fakehome" / ".greenlight-tryout" / "locks"
+    tryout_locks.mkdir(parents=True)
+    with mock.patch.dict(os.environ, {"GREENLIGHT_HOME": ""}, clear=False), \
+         mock.patch.object(bughunt.Path, "home", return_value=tmp_path / "fakehome"):
+        assert bughunt._slot_lock_path() == tryout_locks / "slot-1.lock"
+
+    # 2. _check_disk_free_gb & _pid_alive branches
+    ok_d, gb_d = bughunt._check_disk_free_gb(tmp_path / "nonexistent" / "child", min_gb=0.0)
+    assert ok_d is True and gb_d >= 0.0
+    assert bughunt._pid_alive(0) is False
+    assert bughunt._pid_alive(os.getpid()) is True
+    with mock.patch.object(bughunt.os, "kill", side_effect=PermissionError("EPERM")):
+        assert bughunt._pid_alive(12345) is True
+    with mock.patch.object(bughunt.os, "kill", side_effect=ProcessLookupError("ESRCH")):
+        assert bughunt._pid_alive(12345) is False
+
+    # 3. _probe_agent_auth (codex auth.json, claude logged out/in, capped, missing) + non-JSON doctor output
+    with mock.patch.object(bughunt.harness, "installed", return_value=False):
+        assert bughunt._probe_agent_auth("codex") == (False, "not installed")
+    with mock.patch.object(bughunt.harness, "installed", return_value=True), \
+         mock.patch.object(bughunt.harness, "is_capped", return_value="cooldown"):
+        assert bughunt._probe_agent_auth("codex") == (False, "capped (cooldown)")
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir()
+    (codex_dir / "auth.json").write_text("{}")
+    with mock.patch.object(bughunt.harness, "installed", return_value=True), \
+         mock.patch.object(bughunt.harness, "is_capped", return_value=None), \
+         mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_dir)}, clear=False):
+        assert bughunt._probe_agent_auth("codex") == (True, "installed+auth")
+    with mock.patch.object(bughunt.harness, "installed", return_value=True), \
+         mock.patch.object(bughunt.harness, "is_capped", return_value=None), \
+         mock.patch.object(bughunt.harness, "binary", return_value="claude"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="Not logged in", stderr="")):
+        assert bughunt._probe_agent_auth("claude") == (False, "logged out")
+    with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt, "_check_disk_free_gb", return_value=(False, 2.0)), \
+         mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/x"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")), \
+         mock.patch.object(bughunt, "_has_playwright", return_value=False), \
+         mock.patch.object(bughunt, "_probe_agent_auth", return_value=(True, "installed+auth")):
+        assert bughunt.run_doctor(as_json=False) == 1
+        out_doc = capsys.readouterr().out
+        assert "FAIL disk_free" in out_doc and "window_server" in out_doc
+
+    # 4. _check_outbound_privacy blocks secrets in branch diff; _verify_trace_replay skips swiftc for non-Swift patches
+    repo = tmp_path / "priv_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@localhost"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "a.py").write_text("x = 1\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+    assert bughunt._git_blob_sha(repo, "a.py") is not None
+    assert bughunt._git_blob_sha(repo, "../escape.py") is None
+    (repo / "a.py").write_text('TOKEN = "ghp_' + ("A" * 36) + '"\n')
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "secret"], cwd=repo, check=True)
+    ok_p, msg_p = bughunt._check_outbound_privacy("clean body", wt_dir=repo, base_ref=base_sha)
+    assert ok_p is False and "branch diff" in msg_p, (ok_p, msg_p)
+
+    tp = bughunt.save_trace_file(tmp_path / "tr.jsonl", "default", [{"op": "action", "args": {"name": "rescan"}}])
+    f_tr = bughunt.make_finding(oracle="js_error", track="fuzz", fixture="default", title="t", summary="s", trace_path=str(tp), reproducible=True)
+    with mock.patch.object(bughunt.uitest, "build_test_binary", return_value=Path("/tmp/cached-bin")), \
+         mock.patch.object(bughunt, "replay_trace", return_value=(False, [])):
+        ok_vr, note_vr = bughunt._verify_trace_replay(repo, f_tr, touched_files=["app/dashboard.html", "tests/test_dashboard.cjs"])
+        assert ok_vr is True and "PASS" in note_vr
+
+    # 5. run_nightly skips when slot lock busy; low disk blocks fuzz_soak & patch cleanly; doctor CLI routes
+    with mock.patch.object(bughunt, "_acquire_slot_lock", return_value=bughunt.contextlib.nullcontext(False)), \
+         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--dry-run", "--fixtures", "default"]):
+        assert bughunt.main() == 0
+
+    with mock.patch.object(bughunt, "_check_disk_free_gb", return_value=(False, 1.5)), \
+         mock.patch.object(bughunt, "run_baseline", return_value=[]), \
+         mock.patch.object(bughunt, "run_backend_fuzz", return_value=[]), \
+         mock.patch.object(bughunt, "run_diag_track", return_value=([], [])), \
+         mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()), \
+         mock.patch.object(bughunt, "sync_closed_pr_suppressions", return_value=set()), \
+         mock.patch.object(bughunt, "_notify_run_summary", return_value=True), \
+         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-llm", "--base", "HEAD", "--fixtures", "default"]):
+        assert bughunt.main() == 0
+        latest = (bughunt.bughunt_home() / "latest.md").read_text()
+        assert "low disk" in latest, latest
+
+    with mock.patch.object(bughunt, "run_doctor", return_value=0) as m_doc, \
+         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "doctor", "--json"]):
+        assert bughunt.main() == 0 and m_doc.called
