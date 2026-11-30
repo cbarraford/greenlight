@@ -34,7 +34,7 @@ MAX_SAMPLE_RUNS = 5
 MAX_IPS_FILES = 20
 REMOTE_TAIL_LINES = 2000
 
-TRANSIENT_CLASSES = frozenset({"auth", "network", "rate_limit", "timeout", "transient", "busy"})  # busy: forge slots taken
+TRANSIENT_CLASSES = frozenset({"auth", "network", "rate_limit", "timeout", "transient", "busy", "missing"})  # busy: forge slots taken; missing: no CLI
 _SSH_HOST_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _HOME_PATH_RE = re.compile(r"(?:/Users/|/home/|C:\\Users\\)[^\s'\",;:)}\]]+")
 _ABS_PATH_RE = re.compile(r"/(?:var|tmp|private|opt|Library|Volumes|etc|root)/[^\s'\",;:)}\]]+")
