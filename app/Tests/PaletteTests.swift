@@ -92,8 +92,10 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
     let hasNeeds = items.contains { $0.id == "ws:/w/acme/fix-login" && $0.group == "needs" && $0.ciPrompt == "Fix the failing auth test" && $0.mrRef == "!51" }
     let hasTab = items.contains { $0.id == "tab:1" && $0.kind == .tab && $0.previewText.contains("FAIL TestOAuthRedirect") && $0.shortcut == "⌘1" }
     let hasProject = items.contains { $0.id == "proj:p1" && $0.kind == .project } && items.contains { $0.id == "proj:__all__" }
-    let hasHosts = items.contains { $0.id == "host:@local" && $0.title == "Studio Mac" }
-        && items.contains { $0.id == "host:@devbox" && $0.statusLabel == "Warning" && $0.statusTone == .needs }
+    let hasHosts = items.contains { $0.id == "host:@local" && $0.title == "Studio Mac" && $0.target == .openHost(hostKey: "@local", newSet: false, split: false) }
+        && items.contains { $0.id == "host:@devbox" && $0.statusLabel == "Warning" && $0.statusTone == .needs
+            && $0.target == .openHost(hostKey: "", newSet: false, split: false)
+            && $0.cmdEnterTarget == .openHost(hostKey: "", newSet: true, split: false) }
         && items.contains { $0.id == "host:@gpu-box" && $0.statusLabel == nil }
     let hasPort = items.contains { $0.id == "port:devbox:3000" && $0.kind == .port && $0.title == "localhost:3000" }
     let hasSetting = items.contains { $0.id == "setting:Appearance" && $0.kind == .setting }

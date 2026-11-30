@@ -2219,7 +2219,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 forwardedPorts: Array(self.tunnels.keys),
                 currentFloor: currentFloor,
                 settingsMac: SettingsView.mac,
-                settingsGl: SettingsView.gl
+                settingsGl: SettingsView.gl,
+                liveHostMetrics: self.greenlight.hostMetrics
             )
         }
 

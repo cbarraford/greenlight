@@ -2787,9 +2787,9 @@ function runPaletteAction(id, arg){
   switch (id) {
     case "showTab": { const t = tabByKey(arg); if (t) { show(t); return true } return false }
     case "showTabSplit": { const t = tabByKey(arg); if (t) { show(t); split(cur.focus); return true } return false }
-    case "openWs": { if (typeof arg === "string" && arg) { openWs(arg); return true } return false }
-    case "openWsNewSet": { if (typeof arg === "string" && arg) { newTab(arg, undefined, true); return true } return false }
-    case "openWsSplit": { if (typeof arg === "string" && arg) { const had = wsTabs(arg).length > 0; openWs(arg); if (had && cur) split(cur.focus); return true } return false }
+    case "openWs": { if (typeof arg === "string") { openWs(arg); return true } return false }
+    case "openWsNewSet": { if (typeof arg === "string") { newTab(arg, undefined, true); return true } return false }
+    case "openWsSplit": { if (typeof arg === "string") { const had = wsTabs(arg).length > 0; openWs(arg); if (had && cur) split(cur.focus); return true } return false }
     case "fixCI": { if (arg && typeof arg.ws === "string" && typeof arg.prompt === "string") { newTab(arg.ws, agentCmd(defAgent, arg.prompt)); return true } return false }
     case "splitRight": if (cur) { split(cur.focus); return true } return false;
     case "splitDown": if (cur) { split(cur.focus, true); return true } return false;

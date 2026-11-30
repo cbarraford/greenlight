@@ -2357,6 +2357,9 @@ test("command palette bridge: term.paletteSnapshot() and term.runPaletteAction()
   await page.keyboard.press("Escape");
 
   assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "/w/fix-login")), true);
+  assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "")), true, "openWs allows empty string for primary host home");
+  assert.equal(await page.evaluate(() => curWs), "", "openWs('') switches to primary host home");
+  assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "/w/fix-login")), true);
   const beforeTabs = await page.evaluate(() => tabs.length);
   assert.equal(await page.evaluate(() => term.runPaletteAction("savedCmd", "cmd:0")), true);
   assert.equal(await page.evaluate(() => tabs.length), beforeTabs + 1, "savedCmd runs command in a new tab");

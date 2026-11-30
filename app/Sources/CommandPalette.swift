@@ -188,7 +188,7 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
             return [PaletteMove(id: "open", label: "Open", shortcut: "↵", isPrimary: true, target: target)]
         case .tab, .ws, .host:
             var out = [PaletteMove(id: "jump", label: "Jump", shortcut: "↵", isPrimary: true, target: target)]
-            if let ws = wsPath, !ws.isEmpty {
+            if let ws = wsPath, (kind == .host || !ws.isEmpty) {
                 let newSetTarget: PaletteActionTarget = kind == .host
                     ? .openHost(hostKey: ws, newSet: true, split: false)
                     : .openWorkspace(path: ws, newSet: true, split: false)
@@ -210,7 +210,7 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
     /// Target executed on ⌘↵ (new set of tabs for workspaces/tabs/hosts, close tunnel for ports, else primary).
     var cmdEnterTarget: PaletteActionTarget {
         if kind == .port, case let .openPort(h, p) = target { return .closePort(host: h, port: p) }
-        if kind == .host, let ws = wsPath, !ws.isEmpty { return .openHost(hostKey: ws, newSet: true, split: false) }
+        if kind == .host, let ws = wsPath { return .openHost(hostKey: ws, newSet: true, split: false) }
         if (kind == .ws || kind == .tab), let ws = wsPath, !ws.isEmpty { return .openWorkspace(path: ws, newSet: true, split: false) }
         return target
     }
@@ -306,7 +306,8 @@ enum PaletteBuilder {
         forwardedPorts: [String],
         currentFloor: String,
         settingsMac: [(String, String, String)],
-        settingsGl: [(String, String, String)]
+        settingsGl: [(String, String, String)],
+        liveHostMetrics: [String: HostMetricsSnapshot] = [:]
     ) -> [PaletteItem] {
         var out: [PaletteItem] = []
 
@@ -367,14 +368,15 @@ enum PaletteBuilder {
         out.append(contentsOf: projectItems)
 
         // 4. Hosts (this Mac + primary host + ~/.ssh/config hosts)
-        let hostMetrics = treesObj?["hostMetrics"] as? [String: [String: Any]] ?? [:]
+        var mergedMetrics = parseHostMetricsMap(treesObj?["hostMetrics"], defaultHost: primaryHost)
+        for (k, v) in liveHostMetrics { mergedMetrics[k] = v }
         out.append(contentsOf: buildHostItems(
             sshHosts: sshHosts,
             primaryHost: primaryHost,
             localHostLabel: localHostLabel,
             rawTrees: rawTrees,
             rawTabs: rawTabs,
-            hostMetrics: hostMetrics
+            hostMetrics: mergedMetrics
         ))
 
         // 5. Active forwarded ports
@@ -707,13 +709,21 @@ enum PaletteBuilder {
         return out
     }
 
+    private static func metricTone(_ level: HostMetricsLevel) -> PaletteStatusTone? {
+        switch level {
+        case .critical: return .crashed
+        case .warn: return .needs
+        case .ok: return nil
+        }
+    }
+
     private static func buildHostItems(
         sshHosts: [String],
         primaryHost: String,
         localHostLabel: String,
         rawTrees: [[String: Any]],
         rawTabs: [[String: Any]],
-        hostMetrics: [String: [String: Any]]
+        hostMetrics: [String: HostMetricsSnapshot]
     ) -> [PaletteItem] {
         var names: [String] = ["local"]
         if !isLocalHost(primaryHost), !names.contains(primaryHost) { names.append(primaryHost) }
@@ -721,7 +731,10 @@ enum PaletteBuilder {
 
         return names.map { h in
             let local = isLocalHost(h)
-            let hostKey = "@\(local ? "local" : h)"
+            let isPrimary = local ? isLocalHost(primaryHost) : h == primaryHost
+            let canonicalTag = "@\(local ? "local" : h)"
+            // terminal.html's HOMES uses "" for the primary GREENLIGHT_HOST and "@<name>" for all other hosts.
+            let hostKey = isPrimary ? "" : canonicalTag
             let title = local ? localHostLabel : h
             let wsCount = rawTrees.filter {
                 let th = ($0["host"] as? String) ?? primaryHost
@@ -729,37 +742,40 @@ enum PaletteBuilder {
             }.count
             let tabCount = rawTabs.filter {
                 let tw = ($0["ws"] as? String) ?? ""
-                return tw == hostKey || (!tw.hasPrefix("@") && (local ? isLocalHost(primaryHost) : primaryHost == h))
+                return tw == hostKey || tw == canonicalTag || (!tw.hasPrefix("@") && isPrimary)
             }.count
 
-            let m = hostMetrics[local ? "local" : h]
-            let level = m?["level"] as? String ?? "ok"
-            let statusLabel: String? = level == "critical" ? "Critical" : level == "warn" ? "Warning" : nil
-            let statusTone: PaletteStatusTone? = level == "critical" ? .crashed : level == "warn" ? .needs : nil
+            let m = hostMetricsEntry(in: hostMetrics, for: local ? "local" : h)
+            let level = m?.level ?? .ok
+            let statusLabel: String? = level == .critical ? "Critical" : level == .warn ? "Warning" : nil
+            let statusTone: PaletteStatusTone? = metricTone(level)
 
             var facts: [PaletteFact] = [
                 PaletteFact("Workspaces", "\(wsCount)"),
                 PaletteFact("Tabs", "\(tabCount) open"),
             ]
-            if let cpu = m?["cpu"] as? [String: Any], let pct = cpu["pct"] as? Double {
-                facts.append(PaletteFact("CPU", "\(Int(pct.rounded()))%"))
+            if let cpu = m?.cpu, let text = m?.cpuSummary {
+                facts.append(PaletteFact("CPU", text, tone: metricTone(cpu.level)))
             }
-            if let mem = m?["mem"] as? [String: Any], let pct = mem["pct"] as? Double {
-                facts.append(PaletteFact("RAM", "\(Int(pct.rounded()))%"))
+            if let mem = m?.mem, let text = m?.memSummary {
+                facts.append(PaletteFact("RAM", text, tone: metricTone(mem.level)))
             }
-            if let disk = m?["disk"] as? [String: Any], let pct = disk["pct"] as? Double {
-                facts.append(PaletteFact("Disk", "\(Int(pct.rounded()))%"))
+            if let disk = m?.disk, let text = m?.diskSummary {
+                facts.append(PaletteFact("Disk", text, tone: metricTone(disk.level)))
+            }
+            if let swap = m?.swap, let text = m?.swapSummary {
+                facts.append(PaletteFact("Swap", text, tone: metricTone(swap.level)))
             }
 
             let fields: [PaletteField] = [
                 PaletteField(label: "Host", value: local ? "local mac \(localHostLabel)" : "ssh \(h)"),
             ]
             return PaletteItem(
-                id: "host:\(hostKey)",
+                id: "host:\(canonicalTag)",
                 kind: .host,
                 group: "host",
                 title: title,
-                subtitle: local ? "this Mac" : (h == primaryHost ? "primary ssh host" : "ssh"),
+                subtitle: local ? "this Mac" : (isPrimary ? "primary ssh host" : "ssh"),
                 icon: local ? "laptop" : "host",
                 statusLabel: statusLabel,
                 statusTone: statusTone,
@@ -768,8 +784,8 @@ enum PaletteBuilder {
                 searchFields: fields,
                 facts: facts,
                 previewKind: local ? "Host · this Mac" : "Host · ssh",
-                previewTitle: "Here",
-                previewText: "↵ opens a shell \(local ? "here" : "on \(h)").\n⌘↵ opens it as its own set.",
+                previewTitle: m?.reasonSummary != nil ? "Pressure" : "Here",
+                previewText: m?.reasonSummary ?? "↵ opens a shell \(local ? "here" : "on \(h)").\n⌘↵ opens it as its own set.",
                 previewIsCode: false,
                 target: .openHost(hostKey: hostKey, newSet: false, split: false),
                 wsPath: hostKey,
