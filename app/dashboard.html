@@ -906,6 +906,17 @@ body:has(>main.ov){background:var(--canvas)}
 .stats .slist{list-style:none;margin:0;padding:0} .stats .slist li{display:flex;align-items:baseline;gap:var(--sp-2);padding:var(--sp-1) 0;border-bottom:1px solid var(--hair);font:var(--ds-type-body)} .stats .slist li > b,.stats .slist .smet{white-space:nowrap;flex-shrink:0} .stats .slist .swho{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .stats .slist .sp{flex-grow:1}
 .stats table,.stats .slist li,.stats .stile b,.stats .stile small,.stats .n{font-variant-numeric:tabular-nums}  /* after the font shorthands, which reset it */
 .stats .sempty,.stats .snote{margin:0;font:var(--ds-type-caption);color:var(--text3)} .stats .sstate{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2);padding:var(--sp-4) 0} .stats .sstate p{margin:0}
+/* the shortcuts sheet (?) and a goal (g): §10.15 sheets, 480 wide, their own scrim */
+.kdlg{position:fixed;inset:0;z-index:55;background:var(--scrim);display:flex;align-items:flex-start;justify-content:center;padding:60px var(--sp-4) var(--sp-4)}
+.sheet.kd{width:480px;max-width:100%} .sheet.kd:focus-visible{box-shadow:var(--elev-3)}  /* the dialog holds the focus to be read, not acted on: no ring round it */
+.kdlg kbd{flex-shrink:0;display:inline-flex;align-items:center;height:16px;padding:0 var(--sp-1);border-radius:var(--r-0);box-shadow:inset 0 0 0 1px var(--line);color:var(--text3);font:500 var(--fs-1)/var(--lh-1) var(--font)}
+.kdlg dl.keys{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:var(--sp-2) var(--sp-4);align-items:center;margin:0}
+.kdlg dt{display:flex;gap:var(--sp-1)} .kdlg dd{margin:0;color:var(--text2)}
+.kdlg .kbody{display:flex;flex-direction:column;gap:var(--sp-1)} .kdlg .phelp{font-size:var(--fs-2)}
+.kdlg .kfoot{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-2)} .kdlg .kerr{flex:1;min-width:0;color:var(--red-ink);font-size:var(--fs-2);overflow-wrap:anywhere}
+/* the bar's New task: always there */
+#bar .newtask{flex-shrink:0}
+@media (max-width:720px){#bar .newtask .lbl{display:none} #bar .newtask{width:28px;padding:0;justify-content:center}}
 .sheet.plain{width:560px;max-width:calc(100% - 2 * var(--sp-5));padding:var(--sp-5)}
 .sheet.plain h2{font-size:var(--fs-5);line-height:var(--lh-5)}
 .sheet .search{width:100%;height:32px;padding:0 var(--sp-3);font-size:var(--fs-3)} .sheet .search.proj{max-width:none}
@@ -1234,6 +1245,7 @@ const STEP_GOALS = {mr_open:"MR open", ci_green:"CI green", no_conflicts:"No con
 const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conflicts", verified:"Verify", review_bot:"Add review bot", milestone:"Set milestone",
   ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
 const ui = {view: localGet("view") === "list" ? "list" : "overview",  // a view no longer offered (the old CI view) opens on Overview
+  goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
 function armConn(){ clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.last = Date.now(); CONN.failed = CONN.slow = false;
@@ -1791,7 +1803,9 @@ function topBar(){
     h("div", {class:"seg" + (live ? "" : " wait"), role:"group"}, ["overview", "list"].map(v => h("button", {"aria-pressed": String(ui.view === v), disabled: !live,
       onclick: () => { ui.view = v; localSet("view", v); render() }}, v === "overview" ? "Overview" : "List"))),
     h("span", {class:"qwrap" + (live ? "" : " wait")}, icon("search"), h("input", {class:"search", id:"q", type:"search", readonly: !live, "aria-disabled": live ? null : "true", placeholder:"Search", value: ui.q, "aria-label":"Search workspaces",
-      oninput: e => { ui.q = e.target.value; renderMain() }})), ...barTail().filter(Boolean));
+      oninput: e => { ui.q = e.target.value; renderMain() }})),
+    h("button", {class:"btn newtask", id:"newtask", title:"New task  N", "aria-label":"New task", "aria-keyshortcuts":"N", onclick: taskSheet}, PLUS.cloneNode(true), h("span", {class:"lbl"}, "New task")),  // always here, whatever the count
+    ...barTail().filter(Boolean));
 
 }
 function palButton(){
@@ -2627,7 +2641,11 @@ function answerSheet(){
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerBox(p)));
 }
-function closeAnswer(){ ui.answering = null; render() }
+function closeAnswer(){
+  const back = ui.answerBack; ui.answering = ui.answerBack = null; render();
+  const el = back && document.querySelector(`#main .lrow[data-name="${CSS.escape(back)}"],#main .cell[data-name="${CSS.escape(back)}"]`);  // a (from j/k): back where it was
+  if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false }
+}
 
 /* ---------- Stats: an opt-in sheet over diag.py bench (dash.py stats), opened from the footer, never on the board ----------
    Spend and token burn by repo and harness, the harness/model scorecard, where workspaces wait, and where steps get retried.
@@ -3632,6 +3650,7 @@ function renderMain(){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
+  const fname = !fid && document.hasFocus() && fe && fe.matches && fe.matches("#main .lrow[data-name],#main .cell[data-name]") && fe.dataset.name;  // j/k's ring: the same workspace after a refresh
   main.replaceChildren(); main.classList.remove("ov"); main.style.overflowY = ""; ui.dk = {};
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
@@ -3655,6 +3674,8 @@ function renderMain(){
   main.querySelectorAll(".w-log").forEach((e, i) => { if (inner[i]) e.scrollTop = inner[i] });  // ponytail: matched by order; key them if a layout ever reorders logs
   const fi = fid && document.getElementById(fid);
   if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
+  const fn = fname && main.querySelector(`.lrow[data-name="${CSS.escape(fname)}"],.cell[data-name="${CSS.escape(fname)}"]`);
+  if (fn) { ui.cardBack = true; fn.focus({preventScroll: true}); ui.cardBack = false }  // no card replayed: it's the same hex
 }
 function sheetSpec(){
   if (ui.answering && !ui.page) {
@@ -4276,6 +4297,7 @@ const TASK_CAP = 15 << 20;  // all files together; dash.py task new refuses more
 const PLUS = icon("plus", 14, "");
 function taskSlug(t){ return String(t).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "") || "untitled" }  // dash.py _slug
 function taskSheet(){
+  hideCard();
   const repo = localGet("taskRepo") || "";
   ui.task.sheet = {repo, text: localGet("taskDraft") || "", files: [], fileRev: 0}; ui.task.err = ""; ui.task.ask = null;
   post({cmd: "task", op: "repos", arg: "-"});  // every open: a repo added to Orca shows up without a relaunch
@@ -4693,6 +4715,93 @@ function pickProjects(list, only, here = true){
   f.onkeydown = e => { e.stopPropagation(); if (e.key === "Escape") end() };
   d.replaceChildren(f); d.hidden = false; mode(); find.focus();
 }
+/* ---------- keyboard-first Center: j/k between workspaces, single keys for the focused one (never while typing or in a dialog) ---------- */
+const navName = el => el && el.closest && el.closest("#main") && el.closest(".lrow[data-name],.cell[data-name]")?.dataset.name || null;
+function focusedWs(){ return ui.page ? ui.page.name : navName(document.activeElement) }  // the workspace the keys act on: its page, or the hex or row with the ring
+function answerFor(name){
+  const p = puckOf(name);
+  if (!p || !asking(p)) return note("Nothing to answer", `${name}'s agent isn't waiting on you`);
+  hideCard();
+  if (ui.page && ui.page.name === name) { const t = document.getElementById("preply") || document.querySelector("#main .abox textarea, #main .abox button"); if (t) return t.focus() }
+  ui.answerBack = navName(document.activeElement);  // closing the sheet puts the ring back on this row or hex
+  if (!ui.page) openAnswer(name); else { closePage(); openAnswer(name) }
+}
+/* small dialogs: the shortcuts sheet (?) and a workspace's goal (g). §10.15 sheets with their own scrim; focus is trapped and goes back */
+function kdialog(label, body, foot, opts = {}){
+  hideCard();
+  const back = document.activeElement, close = () => { bg.remove(); if (back && back.isConnected) { ui.cardBack = true; back.focus({preventScroll: true}); ui.cardBack = false } };
+  const box = h("div", {class: "sheet kd", role: "dialog", "aria-modal": "true", "aria-label": label, tabindex: "-1"},
+    h("div", {class: "shd"}, h("h2", {style: "flex-grow:1"}, label), h("button", {type: "button", class: "btn ico", "aria-label": "Close", onclick: () => close()}, icon("close", 14))),
+    body, foot ? h("div", {class: "kfoot"}, foot) : null);
+  const bg = h("div", {class: "kdlg", onpointerdown: e => { if (e.target === e.currentTarget) close() }, onkeydown: e => {
+    if (e.key === "Escape" || (opts.toggleKey && e.key === opts.toggleKey && !e.metaKey && !e.ctrlKey && !e.altKey && !isTyping(e.target))) {
+      e.preventDefault(); e.stopPropagation(); return close();
+    }
+    if (e.key !== "Tab") return;
+    const f = [...box.querySelectorAll("button:not([disabled]),textarea,input,[href]")]; if (!f.length) return;
+    const [a, z] = [f[0], f[f.length - 1]];
+    if (e.shiftKey && document.activeElement === a) { e.preventDefault(); z.focus() } else if (!e.shiftKey && document.activeElement === z) { e.preventDefault(); a.focus() }
+  }}, box);
+  bg._close = close; document.body.append(bg);
+  (opts.first ? box.querySelector(opts.first) : box).focus();
+  return bg;
+}
+const KEYS = [
+  ["J  K  ↓  ↑", "Move between workspaces"], ["↵", "Open the workspace's page"], ["B", "Open it in Basement"], ["A", "Answer its waiting agent"],
+  ["G", "Edit its goal"], ["N", "New task"], ["esc", "Clear the focus, close a dialog"], ["?", "These shortcuts"]];
+function keysSheet(){
+  if (document.querySelector(".kdlg")) return;
+  kdialog("Keyboard shortcuts", h("dl", {class: "keys"}, KEYS.flatMap(([k, t]) => [h("dt", {}, k.split("  ").map(x => h("kbd", {}, x))), h("dd", {}, t)])), null, {toggleKey: "?"});
+}
+function goalSheet(name){
+  const p = puckOf(name); if (!p || !p.path || document.querySelector(".kdlg")) return;
+  const save = () => { const t = ta.value.trim(); if (!t || go.disabled) return; go.disabled = true; go.textContent = "Saving…"; ui.goaling = {path: p.path, name, el: dlg}; post({cmd: "goal", path: p.path, text: t}) };
+  const ta = h("textarea", {class: "ptext", id: "kgoal", spellcheck: "true", "aria-label": `${name}'s goal`, onkeydown: e => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save() } }}, p.goal || "");
+  const go = h("button", {type: "button", class: "btn primary", onclick: save}, "Save goal");
+  const dlg = kdialog(`Goal · ${name}`, h("div", {class: "kbody"}, ta, h("span", {class: "phelp"}, "Enter saves · Shift+Enter adds a line. “(parked)” or “hold” in it work as on the card.")),
+    [h("span", {class: "kerr", id: "kgoal-err", role: "alert"}), h("button", {type: "button", class: "btn", onclick: () => dlg._close()}, "Cancel"), go], {first: "#kgoal"});
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+function goaled(r){  // mc.goaled: dash.py tree goal's answer
+  const g = ui.goaling; if (!g || !r || r.path !== g.path) return;
+  ui.goaling = null;
+  if (r.error) { const e = g.el.querySelector("#kgoal-err"), b = g.el.querySelector(".kfoot .btn.primary"); if (e) e.textContent = r.error; if (b) { b.disabled = false; b.textContent = "Save goal" } return }
+  if (g.el.isConnected) g.el._close();
+  note("Goal saved", `${g.name}: the next scan picks it up`);
+}
+function navEls(){
+  const main = document.getElementById("main"), all = [...main.querySelectorAll(".lrow[data-name],.cell[data-name]")].filter(e => e.offsetParent);
+  const live = all.filter(e => !e.classList.contains("dim")), els = live.length ? live : all;
+  if (!els.length || els[0].classList.contains("lrow")) return els;
+  const at = new Map(els.map(e => { const r = e.getBoundingClientRect(); return [e, [Math.round(r.top / 24), r.left]] }));  // the hive in reading order
+  return els.sort((a, b) => at.get(a)[0] - at.get(b)[0] || at.get(a)[1] - at.get(b)[1]);
+}
+function navMove(d){
+  const els = navEls(); if (!els.length) return false;
+  const i = els.findIndex(e => e === document.activeElement || e.contains(document.activeElement));
+  const el = els[i < 0 ? (d > 0 ? 0 : els.length - 1) : Math.max(0, Math.min(els.length - 1, i + d))];
+  el.focus({preventScroll: true}); el.scrollIntoView({block: "nearest"});
+  return true;
+}
+const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
+const inDialog = () => !!(ui.out || ui.answering || ui.task.sheet || ui.stats || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
+function centerKeys(e){  // true: handled
+  const k = e.key;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
+  const name = focusedWs(), lower = k.length === 1 ? k.toLowerCase() : k;
+  if (k === "?") { e.preventDefault(); keysSheet(); return true }
+  if (lower === "n" && !e.shiftKey) { e.preventDefault(); taskSheet(); return true }
+  if (!ui.page && (k === "j" || k === "k" || ((k === "ArrowDown" || k === "ArrowUp") && (navName(document.activeElement) || document.activeElement === document.body)))) {
+    if (navMove(k === "j" || k === "ArrowDown" ? 1 : -1)) { e.preventDefault(); return true }
+    return false;
+  }
+  if (!name || e.shiftKey) return false;
+  const act = {b: () => toBasement(name), a: () => answerFor(name), g: () => goalSheet(name)}[k];
+  if (!act) return false;
+  e.preventDefault(); act(); return true;
+}
+
 addEventListener("keydown", e => {
   if (!e.metaKey || e.altKey || e.ctrlKey) return;
   const k = e.key.toLowerCase();
@@ -4743,6 +4852,7 @@ window.mc = {
     if (!LIST_GLANCE[k] && !STATE[k]) return;
     ui.page = null; ui.answering = null; ui.task.sheet = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
   },
+  goaled(r){ goaled(r) },  // dash.py tree goal's answer to g
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
@@ -4876,6 +4986,7 @@ window.mc = {
 document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
+  if (centerKeys(e)) return;  // n, j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && ui.answering) closeAnswer();
@@ -4883,6 +4994,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.drill) drill(null);
+  else if (e.key === "Escape" && navName(document.activeElement)) document.activeElement.blur();  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderMain(); footer() }, 60) });
