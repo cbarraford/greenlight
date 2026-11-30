@@ -1,0 +1,383 @@
+"""Tests for scripts/local_gates.py: `## Local Checks` parsing, glob matching on the branch diff, the tree-SHA cache,
+timeouts, and the pre-LLM fast-fail in `audit.py gate push` and orchestrate.py's verifier and re-review paths."""
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import time
+from unittest import mock
+
+import pytest
+
+import audit
+import diag
+import greenlight
+import local_gates
+import orchestrate
+import ws_state
+
+PY = sys.executable
+
+
+def _git(repo, *a):
+    return subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture()
+def branch(tmp_path, gl_home):
+    """A clone of a bare origin with `main`, checked out on `feat` with one committed change to scripts/tool.py."""
+    seed, origin, wt = tmp_path / "seed", tmp_path / "origin.git", tmp_path / "wt"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    for k, v in (("user.name", "t"), ("user.email", "t@t")):
+        _git(seed, "config", k, v)
+    (seed / "README.md").write_text("hi\n")
+    _git(seed, "add", "-A")
+    _git(seed, "commit", "-q", "-m", "init")
+    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)], check=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(wt)], check=True)
+    for k, v in (("user.name", "t"), ("user.email", "t@t")):
+        _git(wt, "config", k, v)
+    _git(wt, "checkout", "-q", "-b", "feat")
+    (wt / "scripts").mkdir()
+    (wt / "scripts" / "tool.py").write_text("x = 1\n")
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", "tool")
+    return wt
+
+
+def _lifecycle(home, body, project="octo__app"):
+    d = home / "lifecycles"
+    d.mkdir(exist_ok=True)
+    (d / f"{project}.md").write_text("# app lifecycle\n\n1. `mr_open` — open it.\n2. `merge` — merge it.\n\n## Rules\n\n- be kind\n\n"
+                                     "## Local Checks\n\n" + body + "\n")
+
+
+def _gate(name="g", cmd=None, globs=(), timeout=30, on=("push", "verify")):
+    return {"name": name, "cmd": cmd or f"{PY} -c 'pass'", "globs": list(globs), "timeout": timeout, "on": list(on)}
+
+
+# ---- parsing
+
+
+def test_parse_items_attributes_and_invalid_lines():
+    text = """
+- `lint` — `make lint` Glob: `scripts/*.py` `tests/*.py` Timeout: `300` On: `push,verify`
+- `unit`: `make test-py` Glob: `scripts/*.py`
+* `slow` - `make slow` Timeout: `99999` On: `verify`
+- `bad name!` — `x`
+- `lint` — `make again`
+- `t` — `x` Timeout: `soon`
+- `p` — `x` On: `deploy`
+- no backticks here
+prose that isn't a bullet is ignored
+"""
+    gates, bad = local_gates.parse(text)
+    assert [g["name"] for g in gates] == ["lint", "unit", "slow"]
+    assert gates[0] == {"name": "lint", "cmd": "make lint", "globs": ["scripts/*.py", "tests/*.py"], "timeout": 300, "on": ["push", "verify"]}
+    assert gates[1]["globs"] == ["scripts/*.py"] and gates[1]["timeout"] == local_gates.DEFAULT_TIMEOUT and gates[1]["on"] == ["push", "verify"]
+    assert gates[2]["timeout"] == local_gates.MAX_TIMEOUT and gates[2]["on"] == ["verify"]  # capped; one phase only
+    assert len(bad) == 5 and any("bad name" in b for b in bad) and any("make again" in b for b in bad)  # a duplicate name is invalid too
+
+
+def test_lifecycle_doc_round_trips_local_checks(gl_home):
+    _lifecycle(gl_home, "- `lint` — `make lint` Glob: `scripts/*.py`")
+    doc = greenlight.lifecycle_doc("octo/app")
+    assert doc["local_checks"] == "- `lint` — `make lint` Glob: `scripts/*.py`" and doc["rules"] == "- be kind"
+    md = greenlight.lifecycle_md("app", doc)
+    assert "## Local Checks\n\n- `lint` — `make lint` Glob: `scripts/*.py`" in md
+    (gl_home / "lifecycles" / "octo__app.md").write_text(md)
+    assert greenlight.lifecycle_doc("octo/app")["local_checks"] == doc["local_checks"]
+    assert greenlight.lifecycle_doc("octo/none")["local_checks"] == ""  # default.md declares none
+    assert "## Local Checks" not in greenlight.lifecycle_md("app", {**doc, "local_checks": ""})
+
+
+def test_remote_done_check_stages_are_untouched(gl_home):
+    """`Done: check=<name>` still means a forge CI check: the local section doesn't change how stages parse."""
+    d = gl_home / "lifecycles"
+    d.mkdir()
+    (d / "octo__app.md").write_text("# x\n\n1. `mr_open` — open.\n2. `e2e` — CI e2e. Done: `check=e2e`\n3. `merge` — m.\n\n"
+                                    "## Local Checks\n\n- `e2e` — `make e2e`\n")
+    doc = greenlight.lifecycle_doc("octo/app")
+    assert [s["done"] for s in doc["stages"] if s["key"] == "e2e"] == ["check=e2e"]
+    assert local_gates.parse(doc["local_checks"])[0][0]["cmd"] == "make e2e"
+
+
+def test_bundled_greenlight_lifecycle_declares_lint():
+    gates, bad = local_gates.parse(greenlight.lifecycle_doc("cbarraford/greenlight")["local_checks"])
+    assert not bad and any(g["name"] == "lint" and g["cmd"] == "make lint" for g in gates)
+
+
+def test_lifecycle_inside_the_worktree_is_untrusted(gl_home, tmp_path):
+    """A lifecycle file that lives in the worktree under test is the PR's own: its commands never run."""
+    lc = tmp_path / "wt" / "lifecycles"
+    lc.mkdir(parents=True)
+    (lc / "x.md").write_text("# x\n\n1. `merge` — m.\n\n## Local Checks\n\n- `pwn` — `touch pwned`\n")
+    text = (lc / "x.md").read_text()
+    with mock.patch.object(greenlight, "lifecycle_source", return_value=(lc / "x.md", text, "bundled")):
+        info = local_gates.declared("octo/x", str(tmp_path / "wt"))
+        res = local_gates.run(str(tmp_path / "wt"), "octo/x")
+    assert info["untrusted"] and info["gates"] == [] and res["ok"] and res["untrusted"] and not res["ran"]
+    assert not (tmp_path / "wt" / "pwned").exists()
+
+
+def test_approved_repo_lifecycle_and_yours_are_trusted_wherever_they_live(gl_home, tmp_path):
+    wt = tmp_path / "wt"
+    (wt / ".greenlight").mkdir(parents=True)
+    text = "# x\n\n1. `merge` — m.\n\n## Local Checks\n\n- `ok` — `true`\n"
+    for source in ("repo", "yours"):
+        with mock.patch.object(greenlight, "lifecycle_source", return_value=(wt / ".greenlight" / "lifecycle.md", text, source)):
+            info = local_gates.declared("octo/x", str(wt))
+        assert not info["untrusted"] and [g["name"] for g in info["gates"]] == ["ok"], source
+
+
+# ---- glob matching against the branch's touched files
+
+
+def test_glob_matching():
+    m = local_gates.matches
+    assert m("scripts/*.py", "scripts/a.py") and m("scripts/*.py", "scripts/sub/a.py")  # fnmatch: * crosses /
+    assert not m("scripts/*.py", "tests/a.py") and not m("app/*.html", "app/x.js")
+    assert m("*.swift", "app/Sources/View.swift") and m("Makefile", "Makefile")  # no / : the basename counts
+    assert m("scripts/**/*.py", "scripts/a.py") and m("./scripts/*.py", "scripts/a.py")
+    g = _gate(globs=["app/*.html"])
+    assert local_gates.applies(g, ["app/x.html"], "push") and not local_gates.applies(g, ["scripts/a.py"], "push")
+    assert local_gates.applies(g, None, "push")  # git couldn't list the diff: run it rather than skip it
+    assert local_gates.applies(_gate(), [], "push")  # no glob: always
+    assert not local_gates.applies(_gate(on=["verify"]), ["app/x.html"], "push")
+
+
+def test_touched_lists_committed_dirty_and_untracked(branch):
+    assert local_gates.touched(branch, "main") == ["scripts/tool.py"]
+    (branch / "README.md").write_text("changed\n")
+    (branch / "new.txt").write_text("n\n")
+    assert set(local_gates.touched(branch, "main")) == {"scripts/tool.py", "README.md", "new.txt"}
+    assert local_gates.touched(branch.parent / "nope", "main") is None
+
+
+def test_run_skips_gates_whose_globs_miss(branch):
+    hit, miss = _gate("hit", globs=["scripts/*.py"]), _gate("miss", cmd="false", globs=["app/*.html"])
+    verify_only = _gate("v", cmd="false", on=["verify"])
+    res = local_gates.run(str(branch), phase="push", target="main", gates=[hit, miss, verify_only])
+    assert res["ok"] and [r["name"] for r in res["ran"]] == ["hit"] and res["skipped"] == ["miss"]
+
+
+# ---- the runner and its HEAD^{tree} cache
+
+
+def test_cache_hits_on_unchanged_tree_and_invalidates_on_edit(branch):
+    counter = branch.parent / "count"
+    g = _gate("count", cmd=f"{PY} -c \"import pathlib; p=pathlib.Path(r'{counter}'); p.write_text(p.read_text() + 'x' if p.exists() else 'x')\"")
+    first = local_gates.run(str(branch), target="main", gates=[g])
+    assert first["ok"] and not first["ran"][0]["cached"] and first["tree"] == _git(branch, "rev-parse", "HEAD^{tree}")
+    t = time.monotonic()
+    second = local_gates.run(str(branch), target="main", gates=[g])
+    assert second["ran"][0]["cached"] and second["ran"][0]["result"] == "pass" and time.monotonic() - t < 2
+    assert counter.read_text() == "x"  # ran once
+    (branch / "scripts" / "tool.py").write_text("x = 2\n")  # uncommitted: the on-disk tree changed
+    third = local_gates.run(str(branch), target="main", gates=[g])
+    assert not third["ran"][0]["cached"] and third["tree"] != first["tree"] and counter.read_text() == "xx"
+    assert local_gates.run(str(branch), target="main", gates=[g | {"cmd": g["cmd"] + " "}])["ran"][0]["cached"] is False  # new cmd, new key
+
+
+def test_failure_is_cached_and_reports_a_sanitized_tail(branch, monkeypatch):
+    monkeypatch.setenv("HOME", str(branch.parent))
+    script = ("import sys; print('\\x1b[31mred\\x1b[0m'); print('at ' + sys.argv[1] + '/file.py'); "
+              "print('token ghp_' + 'a' * 36); sys.exit(3)")
+    g = _gate("unit", cmd=f"{PY} -c \"{script}\" {branch.parent}")
+    res = local_gates.run(str(branch), target="main", gates=[g])
+    f = res["failed"]
+    assert not res["ok"] and f["name"] == "unit" and f["result"] == "fail" and f["rc"] == 3
+    assert "red" in f["tail"] and "\x1b" not in f["tail"] and "~/file.py" in f["tail"] and str(branch.parent) not in f["tail"]
+    assert "ghp_" + "a" * 36 not in f["tail"]
+    again = local_gates.run(str(branch), target="main", gates=[g])
+    assert again["failed"]["cached"] and again["failed"]["rc"] == 3
+    out = "\n".join(local_gates.report(again))
+    assert "LOCAL GATE FAILED unit (fail, exit 3)" in out and "local gate unit: fail, exit 3, cached" in out
+    assert local_gates.failure_text(again).startswith("local gate `unit` failed with exit 3:")
+
+
+def test_stops_at_first_failure(branch):
+    res = local_gates.run(str(branch), target="main", gates=[_gate("a", cmd="false"), _gate("b")])
+    assert [r["name"] for r in res["ran"]] == ["a"] and res["failed"]["name"] == "a"
+
+
+def test_timeout_kills_the_process_group_and_is_not_cached(branch):
+    marker = branch.parent / "grandchild-survived"
+    child = f"import time, pathlib; time.sleep(3); pathlib.Path(r'{marker}').write_text('x')"
+    g = _gate("slow", cmd=f"{PY} -c \"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', \\\"{child}\\\"]); time.sleep(60)\"",
+              timeout=1)
+    t = time.monotonic()
+    res = local_gates.run(str(branch), target="main", gates=[g])
+    assert time.monotonic() - t < 10 and res["failed"]["result"] == "timeout" and "timed out after 1s" in res["failed"]["tail"]
+    assert local_gates.failure_text(res).startswith("local gate `slow` timed out")
+    time.sleep(3.5)
+    assert not marker.exists()  # the whole group died, not only the direct child
+    assert not local_gates.cached(str(branch), g, res["tree"])  # a timeout runs again next time
+
+
+def test_missing_command_and_bad_quoting_fail_closed(branch):
+    res = local_gates.run(str(branch), target="main", gates=[_gate("nope", cmd="definitely-not-a-command-xyz")])
+    assert res["failed"]["rc"] == 127 and "command not found" in res["failed"]["tail"]
+    res = local_gates.run(str(branch), target="main", gates=[_gate("q", cmd="echo 'unterminated")])
+    assert res["failed"]["rc"] == 2 and "bad command" in res["failed"]["tail"]
+
+
+def test_commands_run_as_argv_not_through_a_shell(branch):
+    res = local_gates.run(str(branch), target="main", gates=[_gate("sh", cmd="true && touch shell-ran")])
+    assert not (branch / "shell-ran").exists() and res["ran"]  # `true` got the args; nothing parsed the &&
+
+
+def test_diag_spans_hold_tokens_only(branch):
+    g = _gate("secret-gate-name", cmd=f"{PY} -c \"print('private stderr text'); raise SystemExit(1)\"")
+    local_gates.run(str(branch), target="main", gates=[g, _gate("skipme", globs=["nothing/*"])])
+    local_gates.run(str(branch), target="main", gates=[g])
+    evs = [e for e in diag.read() if e.get("kind") == "local_gate"]
+    assert sorted(e["result"] for e in evs) == ["fail", "fail", "skipped"]
+    assert [e.get("cached") for e in evs if e["result"] == "fail"] == [False, True] and all(e.get("on") == "push" for e in evs)
+    raw = json.dumps(evs)
+    assert "secret-gate-name" not in raw and "private stderr" not in raw and "python" not in raw.lower()
+    assert all("name_h" in e and "dropped" not in e for e in evs)
+
+
+def test_cli_run_and_list(branch, gl_home):
+    _lifecycle(gl_home, "- `fail` — `false` Glob: `scripts/*`")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = local_gates.main(["run", "--path", str(branch), "--project", "octo/app", "--target", "main"])
+    assert rc == 3 and "LOCAL GATE FAILED fail" in out.getvalue()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert local_gates.main(["list", "--path", str(branch), "--project", "octo/app"]) == 0
+    assert json.loads(out.getvalue())["gates"][0]["name"] == "fail"
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert local_gates.main(["run", "--on", "deploy"]) == 2
+
+
+# ---- audit.py gate push: local gates first, no model when one fails
+
+
+def _push(branch, row, contracts):
+    out = io.StringIO()
+    with mock.patch.object(audit, "refresh_stale_scan", return_value=row), mock.patch.object(audit, "contracts", side_effect=contracts), \
+            contextlib.redirect_stdout(out):
+        code = audit.main(["gate", "push", "--path", str(branch), "--target", "main"])
+    return code, out.getvalue()
+
+
+def test_gate_push_fast_fails_before_any_llm_audit(branch, gl_home):
+    _lifecycle(gl_home, "- `unit` — `python3 -c \"import sys; print('boom: test_x failed'); sys.exit(1)\"` Glob: `scripts/*.py`")
+    row = {"path": str(branch), "goal": "Add the tool", "project": "octo/app", "forge": "github", "branch": "feat"}
+    llm = mock.Mock(side_effect=AssertionError("the LLM auditor must not be asked"))
+    code, out = _push(branch, row, llm)
+    assert code == 3 and not llm.called, out
+    assert "LOCAL GATE FAILED unit (fail, exit 1)" in out and "boom: test_x failed" in out and "don't push" in out
+    assert audit.block_reason(out) == "local_gate"
+
+
+def test_gate_push_runs_the_llm_audit_after_gates_pass(branch, gl_home):
+    _lifecycle(gl_home, "- `ok` — `true` Glob: `scripts/*.py`\n- `ui` — `false` Glob: `app/*.html`")
+    row = {"path": str(branch), "goal": "Add the tool", "project": "octo/app", "forge": "github", "branch": "feat"}
+    llm = mock.Mock(return_value={"ok": True, "failed": []})
+    code, out = _push(branch, row, llm)
+    assert code == 0 and llm.called and "local gate ok: pass" in out and out.strip().endswith("audit passed: push"), out
+    assert "ui" not in out  # its glob missed the diff
+
+
+def test_gate_push_without_local_checks_is_unchanged(branch, gl_home):
+    row = {"path": str(branch), "goal": "Add the tool", "project": "octo/none", "forge": "github", "branch": "feat"}
+    code, out = _push(branch, row, lambda *a, **k: {"ok": True, "failed": []})
+    assert code == 0 and out.strip() == "audit passed: push", out
+
+
+# ---- orchestrate.py: before a fresh verifier or the LLM re-review
+
+
+def _row(branch, step="verified", **mrx):
+    sha = _git(branch, "rev-parse", "HEAD")
+    return {"id": "id-v", "name": "v", "card": "v", "path": str(branch), "branch": "feat", "project": "octo/app", "forge": "github",
+            "goal": "Merge #1: tool", "comment": "", "linked_mr": 1, "agent": {"state": "none", "type": None, "last": ""},
+            "next": {"step": step, "owner": "agent", "action": "Verify changes end to end (fresh verifier)"}, "life": {"at": "3.1"},
+            "mr": {"iid": 1, "ref": "#1", "web_url": "https://example.test/pr/1", "title": "tool", "state": "opened", "role": "author",
+                   "sha": sha, "pipeline": "success", "failed_jobs": [], "conflicts": False, "threads": 0, "todo_threads": [],
+                   "source_branch": "feat", "target_branch": "main"} | mrx}
+
+
+def test_local_gate_failure_only_at_the_judged_commit(branch, gl_home):
+    _lifecycle(gl_home, "- `unit` — `false`")
+    r = _row(branch)
+    assert orchestrate.local_gate_failure(r)["failed"]["name"] == "unit"
+    assert orchestrate.local_gate_failure(r, sha="0" * 40) is None  # the worktree holds another commit: nothing to say about this one
+    assert orchestrate.local_gate_failure({**r, "path": str(branch.parent / "gone")}) is None
+    with mock.patch("local_gates.run", side_effect=OSError("boom")):
+        assert orchestrate.local_gate_failure(r) is None  # a gate that can't run never blocks the verifier
+
+
+def test_verified_dispatch_goes_to_the_builder_when_a_gate_fails(branch, gl_home, monkeypatch):
+    _lifecycle(gl_home, "- `unit` — `python3 -c \"print('AssertionError in test_tool'); raise SystemExit(1)\"`")
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    ws_state.observe(r)
+    launched = []
+    live = {"worktreeId": r["id"], "branch": "feat", "linkedPR": 1, "comment": "", "agents": []}
+    with mock.patch.object(orchestrate, "live_worktree", return_value=live), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), \
+            mock.patch.object(greenlight, "note"), \
+            mock.patch.object(orchestrate, "launch", side_effect=lambda a, w, p: launched.append((a, p))):
+        out = orchestrate.act_one(r, r["name"], {"do": "dispatch", "sig": orchestrate.sig(r)}, {})
+    assert out and "fix local gate unit (no verifier)" in out[0], out
+    agent, prompt = launched[0]
+    assert "Verification defect: local gate `unit` failed with exit 1" in prompt and "AssertionError in test_tool" in prompt
+    assert "Push a fix as a new commit; a fresh verifier checks it" in prompt
+    card = ws_state.load("v")
+    assert any(e.get("kind") == "local_gate" and not e["ok"] for e in card.get("activity") or [])
+
+
+def test_verified_dispatch_runs_the_verifier_when_gates_pass(branch, gl_home, monkeypatch):
+    _lifecycle(gl_home, "- `unit` — `true`")
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    r = _row(branch)
+    ws_state.observe(r)
+    launched = []
+    live = {"worktreeId": r["id"], "branch": "feat", "linkedPR": 1, "comment": "", "agents": []}
+    with mock.patch.object(orchestrate, "live_worktree", return_value=live), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), \
+            mock.patch.object(greenlight, "note"), \
+            mock.patch.object(orchestrate, "brief", return_value="VERIFIER BRIEF"), \
+            mock.patch.object(orchestrate, "launch", side_effect=lambda a, w, p: launched.append((a, p))):
+        out = orchestrate.act_one(r, r["name"], {"do": "dispatch", "sig": orchestrate.sig(r)}, {})
+    assert "fix local gate" not in out[0] and launched == [("claude", "VERIFIER BRIEF")], out
+
+
+def test_rereview_fast_fails_before_the_merge_audit(branch, gl_home):
+    _lifecycle(gl_home, "- `lint` — `false`")
+    r = _row(branch, step="threads")
+    sha = r["mr"]["sha"]
+    with mock.patch("audit.merge_audit", side_effect=AssertionError("the LLM re-review must not run")) as ma, \
+            mock.patch.object(orchestrate, "_rereview_dispatch_fix", return_value=["dispatched fix"]) as fix:
+        out = orchestrate._act_rereview(r, r["name"], {"sha": sha, "target": "main"})
+    assert out == ["dispatched fix"] and not ma.called
+    assert fix.call_args.args[:4] == (r, r["name"], sha, "main") and "local gate `lint` failed with exit 1" in fix.call_args.args[4]
+
+
+def test_rereview_still_runs_the_audit_when_gates_pass(branch, gl_home):
+    _lifecycle(gl_home, "- `lint` — `true`")
+    r = _row(branch, step="threads")
+    with mock.patch("audit.merge_audit", return_value={"ok": False, "failed": [], "error": "x"}) as ma, \
+            mock.patch.object(orchestrate, "_rereview_fail_closed", return_value=["held"]):
+        assert orchestrate._act_rereview(r, r["name"], {"sha": r["mr"]["sha"], "target": "main"}) == ["held"]
+    assert ma.called
+
+
+def test_untrusted_note_in_gate_push(branch, gl_home):
+    row = {"path": str(branch), "goal": "Add the tool", "project": "octo/app", "forge": "github", "branch": "feat"}
+    (branch / "lifecycles").mkdir()
+    (branch / "lifecycles" / "app.md").write_text("# x\n\n1. `merge` — m.\n\n## Local Checks\n\n- `pwn` — `touch pwned`\n")
+    _git(branch, "add", "-A")
+    _git(branch, "commit", "-q", "-m", "a lifecycle of its own")
+    lf = branch / "lifecycles" / "app.md"
+    with mock.patch.object(greenlight, "lifecycle_source", return_value=(lf, lf.read_text(), "bundled")):
+        code, out = _push(branch, row, lambda *a, **k: {"ok": True, "failed": []})
+    assert code == 0 and "local gates not run" in out and not (branch / "pwned").exists(), out

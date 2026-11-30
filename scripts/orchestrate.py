@@ -303,6 +303,32 @@ def brief(r, card, handoff=""):
     return body + (f"\n\n{handoff}" if handoff else "") + "\n\n" + ws_state.brief(card)
 
 
+def local_gate_failure(r, sha=None, phase="verify"):
+    """The lifecycle's local gates on this workspace's worktree (local_gates.py): the result when one failed, else None.
+    Only while the worktree holds the commit being judged; a gate that can't run at all never stops the step it guards."""
+    path, mr = r.get("path"), r.get("mr") or {}
+    sha = sha or mr.get("sha")
+    if not path or not os.path.isdir(path):
+        return None
+    try:
+        import local_gates  # noqa: PLC0415
+        if sha and local_gates.head_sha(path) != sha:
+            return None
+        res = local_gates.run(path, r.get("project"), phase, mr.get("target_branch"))
+    except Exception:  # noqa: BLE001 - the verifier or the audit still runs: they check everything a gate would
+        return None
+    return None if res["ok"] else res
+
+
+def as_builder_fix(r, res):
+    """The row as the builder's turn: a failed local gate is a verification defect, found at zero model cost."""
+    import local_gates  # noqa: PLC0415
+    mr = r.get("mr") or {}
+    v = {"phase": "fix", "defects": [local_gates.failure_text(res)],
+         "evidence": "deterministic local gate before the fresh verifier; no verifier ran"}
+    return {**r, "mr": {**mr, "verify": v}}
+
+
 def launch(agent, wid, prompt, model=None):
     greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt, *(["--model", model] if model else []))
 
@@ -669,6 +695,10 @@ def _act_rereview(r, name, a, peers=()):
             ws_state.save(c)
     if not r.get("path"):
         verdict = {"ok": False, "failed": [], "error": "no local worktree path to run diff re-review"}
+    elif gate := local_gate_failure(r, sha):  # deterministic checks before the model re-review: a failure goes straight back
+        import local_gates  # noqa: PLC0415
+        log({"ws": name, "mr": ref, "did": "local gate failed before re-review", "ok": False})
+        return _rereview_dispatch_fix(r, name, sha, target, local_gates.failure_text(gate, 400), peers)
     else:
         goal = audit.goal_of(r, mr) or r.get("goal") or mr.get("title") or ""
         try:
@@ -1446,6 +1476,15 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 done.append(f"asked about {name}: {a['why']}")
                 set_fork(key, a["sig"], v | {"done": True, "ping_key": ping_key, "awaiting_nonagent": nonagent}, expected)
                 return done
+        gate = None
+        if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix" and \
+                (gate := local_gate_failure(r)):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
+            r = as_builder_fix(r, gate)
+            log({"ws": name, "mr": ref, "did": "local gate failed before verifier", "ok": False})
+            ws_state.record_activity(key, f"Local gate {gate['failed']['name']} failed; builder fixes before the verifier",
+                                     kind="local_gate", step="verified", sha=(r.get("mr") or {}).get("sha") or "",
+                                     target=(r.get("mr") or {}).get("target_branch") or "",
+                                     detail=(gate["failed"].get("tail") or "")[-160:], ok=False)
         card = ws_state.load(key)  # the judge or another agent may have written a decision since phase_cards
         first = None
         handoff = ""
@@ -1535,7 +1574,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
         agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
         if agent:
-            done.append(f"dispatched {agent} to {name}: {r['next']['action'][:80]}")
+            done.append(f"dispatched {agent} to {name}: " + (f"fix local gate {gate['failed']['name']} (no verifier)" if gate else r["next"]["action"][:80]))
             try:
                 if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
                     done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")

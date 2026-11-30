@@ -35,3 +35,7 @@ Options: `automerge`
 - `app/terminal.html`: Run `node tests/test_terminal.cjs` and `tryout.py run --host mini --screenshots`; check the keyboard shortcuts (`⌘B`, `⌘T`, `⌘W`, `⌘J`), sidebar collapse and restore, and zero `pageerror`s.
 - `app/Sources/*.swift`: Run `tryout.py run --host mini --screenshots --fuzz` (`typecheck`, `test-swift`, `test-ui`, `test-webkit`, short `bughunt` fuzz), and confirm every `dash.py` JSON key the change reads matches the Swift side (`RulesStore` and the message handlers).
 - `prompts/*.md`, `lifecycles/*.md` or `SKILL.md`: Check that template placeholders match `COMMON` / `KINDS` in `scripts/dash.py` and that no standing rule contradicts `scripts/greenlight.py`.
+
+## Local Checks
+
+- `lint` — `make lint` Glob: `scripts/*` `tests/*` `app/*.html` `app/*.js` `app/kokoro.py` `brand/*` `.githooks/*` Timeout: `300`
