@@ -58,7 +58,10 @@ except Exception:  # pragma: no cover - allows standalone import in minimal envs
 PR_LABEL = "nightly-bug-hunter"
 LAUNCHD_LABEL = "greenlight-bughunt"
 LLM_MAX_COMMITS = 15
-DEFAULT_FIXTURES = ("default", "empty", "adversarial", "scale", "chaos", "corrupt")
+DEFAULT_FIXTURES = (
+    "default", "empty", "adversarial", "scale", "chaos", "corrupt",
+    "projects", "dual-host", "rich-forge",
+)
 DEFAULT_VIEWPORTS = ((682, 520), (700, 600), (900, 600), (1300, 900), (1680, 1020))
 _LLM_FOCUS_AREAS = (
     "Basement & Pipe (`terminal.html`): PTY tabs, splits, `⌘J` palette search/actions, Look dialog, sidebar collapse/expand.",
@@ -951,6 +954,76 @@ _SPINNER_STUCK_JS = """(() => {
   return stuck;
 })()"""
 
+_CONTRAST_CHECK_JS = """(() => {
+  const parseRGB = s => {
+    const m = String(s || '').match(/rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/i);
+    return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null;
+  };
+  const blend = (fg, bg) => {
+    const a = fg[3];
+    return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
+  };
+  const dark = document.documentElement.dataset.appearance === 'dark'
+    || (document.documentElement.dataset.appearance !== 'light' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  const rootBg = dark ? [20, 20, 22, 1] : [255, 255, 255, 1];
+  const effectiveBg = el => {
+    const stack = [];
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      const c = parseRGB(getComputedStyle(n).backgroundColor);
+      if (c && c[3] > 0.01) { stack.push(c); if (c[3] >= 0.99) break; }
+    }
+    let bg = rootBg;
+    for (let i = stack.length - 1; i >= 0; i--) bg = blend(stack[i], bg);
+    return bg;
+  };
+  const lum = c => {
+    const ch = [c[0], c[1], c[2]].map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  const issues = [];
+  for (const el of document.querySelectorAll('.hx .body, button, .pill, .badge, .chip, .tab, .btn, a, h1, h2')) {
+    if (issues.length >= 5) break;
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) continue;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05 || el.disabled) continue;
+    const txt = (el.textContent || '').trim();
+    if (!txt) continue;
+    const fgRaw = parseRGB(st.color);
+    if (!fgRaw || fgRaw[3] < 0.05) continue;
+    const bg = effectiveBg(el);
+    const fg = fgRaw[3] < 0.99 ? blend(fgRaw, bg) : fgRaw;
+    const l1 = lum(fg), l2 = lum(bg);
+    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    if (ratio < 2.5) {
+      const cls = (typeof el.className === 'string' && el.className.trim()) ? '.' + el.className.trim().split(/\\s+/)[0] : '';
+      const tag = el.tagName.toLowerCase() + (el.id ? '#' + el.id : cls);
+      issues.push(`low contrast (${ratio.toFixed(2)}:1 < 2.5:1) on ${tag} "${txt.slice(0, 24)}"`);
+    }
+  }
+  return issues;
+})()"""
+
+_DOM_CHURN_TAG_JS = """(() => {
+  const refs = [];
+  for (const el of document.querySelectorAll('button, .cell, .row, .tab, input, textarea')) {
+    if (refs.length >= 8) break;
+    const r = el.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) continue;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    refs.push(el);
+  }
+  window.__glChurnRefs = refs;
+  return refs.length;
+})()"""
+
+_DOM_CHURN_CHECK_JS = """(() => {
+  const refs = Array.isArray(window.__glChurnRefs) ? window.__glChurnRefs : [];
+  delete window.__glChurnRefs;
+  return {total: refs.length, detached: refs.filter(el => !el.isConnected).length};
+})()"""
+
 
 def _is_expected_chaos_forge_error(ev: dict[str, Any], fixture: str) -> bool:
     """Under the chaos fixture, stub glab/gh CLIs intentionally return rate-limit 429 failures."""
@@ -1004,35 +1077,59 @@ def _read_isolated_diag_errors(home: Path, fixture: str = "default") -> list[dic
     return hits
 
 
+def _surface_source_and_window(surface: str) -> tuple[str, str, str]:
+    """Map any UITest WebView surface key (dashboard, terminal, stage, canvas, l1:*, view:*, term:*) to (source, win, tag)."""
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", surface).strip("_") or "webview"
+    if surface == "dashboard":
+        return "app/dashboard.html", "dashboard", safe_tag
+    if surface == "terminal" or surface.startswith("term:"):
+        return "app/terminal.html", surface, safe_tag
+    if surface == "stage" or surface.endswith(":stage"):
+        win = surface[:-6] if surface.endswith(":stage") else "active"
+        return "app/stage.html", win, safe_tag
+    if surface == "canvas" or surface.endswith(":canvas"):
+        win = surface[:-7] if surface.endswith(":canvas") else "active"
+        return "app/stage.html", win, safe_tag
+    if surface.startswith(("l1:", "view:")):
+        return "app/dashboard.html", surface, safe_tag
+    return f"app/{surface}.html", "active", safe_tag
+
+
 def _collect_web_findings(
     sess: uitest.UITestSession, st: dict[str, Any], fixture: str, track: str,
     seen_keys: set[str], shot_dir: Path | None,
 ) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    for page, errs in (st.get("webErrors") or {}).items():
+    for surface, errs in (st.get("webErrors") or {}).items():
+        if not isinstance(errs, list):
+            continue
+        src_file, win_name, tag = _surface_source_and_window(str(surface))
         for err in errs:
             norm = normalize_error(err)
-            key = f"js:{page}:{norm}"
+            key = f"js:{surface}:{norm}"
             if key not in seen_keys:
                 seen_keys.add(key)
-                shot = _maybe_snap(sess, shot_dir, f"{fixture}-{page}-jserr.png", page)
+                shot = _maybe_snap(sess, shot_dir, f"{fixture}-{tag}-jserr.png", win_name)
                 found.append(make_finding(
                     oracle="js_error", track=track, fixture=fixture,
-                    title=f"Uncaught JS error in `{page}` ({fixture}): {norm[:80]}",
-                    summary=f"[{page}] {err}", where=f"app/{page}.html",
-                    files=[f"app/{page}.html"], screenshot_path=shot, reproducible=False,
+                    title=f"Uncaught JS error in `{surface}` ({fixture}): {norm[:80]}",
+                    summary=f"[{surface}] {err}", where=src_file,
+                    files=[src_file], screenshot_path=shot, reproducible=False,
                 ))
-    for page, errs in (st.get("consoleErrors") or {}).items():
+    for surface, errs in (st.get("consoleErrors") or {}).items():
+        if not isinstance(errs, list):
+            continue
+        src_file, _, _ = _surface_source_and_window(str(surface))
         for err in errs:
             norm = normalize_error(err)
-            key = f"console:{page}:{norm}"
+            key = f"console:{surface}:{norm}"
             if key not in seen_keys:
                 seen_keys.add(key)
                 found.append(make_finding(
                     oracle="console_error", track=track, fixture=fixture,
-                    title=f"console.error in `{page}` ({fixture}): {norm[:80]}",
-                    summary=f"[{page}] console.error: {err}", where=f"app/{page}.html",
-                    files=[f"app/{page}.html"], reproducible=False,
+                    title=f"console.error in `{surface}` ({fixture}): {norm[:80]}",
+                    summary=f"[{surface}] console.error: {err}", where=src_file,
+                    files=[src_file], reproducible=False,
                 ))
     return found
 
@@ -1086,22 +1183,24 @@ def _record_crash_finding(
 
 def _collect_xss_and_diag_findings(
     sess: uitest.UITestSession, fixture: str, track: str, seen_keys: set[str],
+    surfaces: tuple[str, ...] = ("dashboard", "terminal"),
 ) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    for page in ("dashboard", "terminal"):
+    for surface in surfaces:
         try:
-            pwn = sess.eval(page, "window.__pwned || null", record=False)
+            pwn = sess.eval(surface, "window.__pwned || null", record=False)
         except (OSError, ValueError):
             break
         if pwn.get("ok") and pwn.get("result"):
-            key = f"xss:{page}"
+            key = f"xss:{surface}"
             if key not in seen_keys:
                 seen_keys.add(key)
+                src_file, _, _ = _surface_source_and_window(surface)
                 found.append(make_finding(
                     oracle="security", track=track, fixture=fixture,
-                    title=f"XSS executed in `{page}` WKWebView ({fixture})",
-                    summary=f"window.__pwned became truthy ({pwn['result']}) in {page}",
-                    where=f"app/{page}.html", files=[f"app/{page}.html"], reproducible=True,
+                    title=f"XSS executed in `{surface}` WKWebView ({fixture})",
+                    summary=f"window.__pwned became truthy ({pwn['result']}) in {surface}",
+                    where=src_file, files=[src_file], reproducible=True,
                 ))
     if sess.home:
         for ev in _read_isolated_diag_errors(sess.home, fixture=fixture):
@@ -1114,6 +1213,16 @@ def _collect_xss_and_diag_findings(
                     summary=ev["summary"], details=ev["details"], where=ev["where"], reproducible=False,
                 ))
     return found
+
+
+def _active_xss_surfaces(st: dict[str, Any]) -> tuple[str, ...]:
+    surfaces: list[str] = ["dashboard", "terminal"]
+    dom_nodes = (st.get("metrics") or {}).get("domNodes")
+    if isinstance(dom_nodes, dict):
+        for name, count in dom_nodes.items():
+            if name not in surfaces and isinstance(count, int | float) and count > 0:
+                surfaces.append(str(name))
+    return tuple(surfaces)
 
 
 def _check_session_oracles(
@@ -1158,7 +1267,9 @@ def _check_session_oracles(
                 where="main-thread", reproducible=False,
             ))
         new_findings.extend(_collect_web_findings(sess, st, fixture, track, seen_keys, shot_dir))
-        new_findings.extend(_collect_xss_and_diag_findings(sess, fixture, track, seen_keys))
+        new_findings.extend(
+            _collect_xss_and_diag_findings(sess, fixture, track, seen_keys, surfaces=_active_xss_surfaces(st))
+        )
     return new_findings, metrics
 
 
@@ -1194,10 +1305,122 @@ def _collect_layout_issues(
     return hits
 
 
+def _collect_contrast_issues(
+    sess: uitest.UITestSession, page: str, fixture: str, theme: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Deterministic WCAG contrast check (<2.5:1 unreadable foreground/background) reported as digest-only visual_issue."""
+    r = sess.eval(page, _CONTRAST_CHECK_JS, record=False)
+    issues = r.get("result") if r.get("ok") and isinstance(r.get("result"), list) else []
+    hits: list[dict[str, Any]] = []
+    src_file, win_name, tag = _surface_source_and_window(page)
+    for iss in issues:
+        key = f"contrast:{page}:{theme}:{iss}"
+        if key not in seen_keys:
+            seen_keys.add(key)
+            shot = _maybe_snap(sess, shot_dir, f"{fixture}-{tag}-contrast-{theme}.png", win_name)
+            hits.append(make_finding(
+                oracle="visual_issue", track="fuzz", fixture=fixture,
+                title=f"Low contrast in `{page}` ({fixture}/{theme}): {str(iss)[:75]}",
+                summary=f"[{page}/{theme}] {iss}", where=src_file,
+                files=[src_file], screenshot_path=shot, reproducible=False,
+            ))
+    return hits
+
+
+def _check_dom_churn(
+    sess: uitest.UITestSession, page: str, fixture: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Verify key interactive DOM nodes survive rapid `rescan` ticks without full-DOM replacement flicker."""
+    tagged = sess.eval(page, _DOM_CHURN_TAG_JS, record=False)
+    count = tagged.get("result") if tagged.get("ok") and isinstance(tagged.get("result"), int) and not isinstance(tagged.get("result"), bool) else 0
+    if count < 3:
+        return []
+    sess.action("rescan")
+    time.sleep(0.1)
+    sess.action("rescan")
+    time.sleep(0.15)
+    chk = sess.eval(page, _DOM_CHURN_CHECK_JS, record=False)
+    res = chk.get("result") if chk.get("ok") and isinstance(chk.get("result"), dict) else {}
+    total = res.get("total", 0)
+    detached = res.get("detached", 0)
+    if isinstance(total, int) and isinstance(detached, int) and total >= 3 and detached >= 3 and detached * 2 >= total:
+        key = f"dom_churn:{page}:{fixture}"
+        if key not in seen_keys:
+            seen_keys.add(key)
+            src_file, win_name, tag = _surface_source_and_window(page)
+            shot = _maybe_snap(sess, shot_dir, f"{fixture}-{tag}-dom-churn.png", win_name)
+            return [make_finding(
+                oracle="layout_issue", track="fuzz", fixture=fixture,
+                title=f"DOM identity churn across rescan on `{page}` ({detached}/{total} replaced)",
+                summary=f"[{page}] {detached}/{total} visible interactive DOM nodes detached during rapid rescan",
+                where=src_file, files=[src_file], screenshot_path=shot, reproducible=False,
+            )]
+    return []
+
+
+def _run_theme_and_stability_flows(
+    sess: uitest.UITestSession, fixture: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Run Light<->Dark appearance sweep (layout + contrast) and rapid-rescan DOM stability probe."""
+    hits: list[dict[str, Any]] = []
+    try:
+        for mode in ("light", "dark"):
+            sess.action("setAppearance", mode=mode)
+            time.sleep(0.12)
+            hits.extend(_collect_layout_issues(sess, "dashboard", fixture, f"theme-{mode}", seen_keys, shot_dir))
+            hits.extend(_collect_contrast_issues(sess, "dashboard", fixture, mode, seen_keys, shot_dir))
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            sess.action("setAppearance", mode="system")
+    hits.extend(_check_dom_churn(sess, "dashboard", fixture, seen_keys, shot_dir))
+    return hits
+
+
+def _run_fixture_specific_flows(
+    sess: uitest.UITestSession, fixture: str, seen_keys: set[str], shot_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Run targeted journeys for dual-host SSH recovery, rich-forge harness modes, and default relaunch persistence."""
+    hits: list[dict[str, Any]] = []
+    if fixture == "dual-host" and hasattr(sess, "set_ssh_mode"):
+        try:
+            sess.set_ssh_mode("exit255")
+            sess.action("rescan")
+            time.sleep(0.2)
+            if not sess.is_alive():
+                hits.extend(_record_crash_finding(sess, fixture, "fuzz", seen_keys))
+                return hits
+            sess.set_ssh_mode("ok")
+            sess.action("rescan")
+            time.sleep(0.2)
+            f_rec, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
+            hits.extend(f_rec)
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                sess.set_ssh_mode("ok")
+    elif fixture == "rich-forge" and hasattr(sess, "set_harness_mode"):
+        try:
+            for mode, prompt in (("approval", "uitest-approval"), ("quota", "status"), ("ok", None)):
+                sess.set_harness_mode(mode)
+                sess.action("sendChat", text=prompt) if prompt else sess.action("rescan")
+                time.sleep(0.2)
+                f_rf, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
+                hits.extend(f_rf)
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                sess.set_harness_mode("ok")
+    elif fixture == "default" and hasattr(sess, "relaunch") and getattr(sess, "suite", None):
+        sess.relaunch()
+        with contextlib.suppress(Exception):
+            sess.wait_for("dashboard", "Boolean(document.querySelector('#main'))", timeout=10)
+        f_rel, _ = _check_session_oracles(sess, fixture, "fuzz", seen_keys, shot_dir)
+        hits.extend(f_rel)
+    return hits
+
+
 def _run_scripted_flows(
     sess: uitest.UITestSession, fixture: str, seen_keys: set[str], shot_dir: Path | None,
 ) -> list[dict[str, Any]]:
-    """Deterministic UI journeys (workspace page load + stuck-spinner check + narrow-width layout) before monkey fuzzing."""
+    """Deterministic UI journeys (layout, theme/contrast, DOM churn, workspace page, fixture/relaunch) before fuzzing."""
     hits: list[dict[str, Any]] = []
     try:
         # 1. Narrow viewport layout check (catches empty-state / rail overlap deterministically)
@@ -1206,7 +1429,10 @@ def _run_scripted_flows(
         hits.extend(_collect_layout_issues(sess, "dashboard", fixture, "narrow700", seen_keys, shot_dir))
         sess.action("resize", window="dashboard", width=1300, height=900)
 
-        # 2. Open first workspace page (if any) and verify loading spinners resolve cleanly
+        # 2. Light<->Dark theme sweep (layout + WCAG contrast) & rapid-rescan DOM stability check
+        hits.extend(_run_theme_and_stability_flows(sess, fixture, seen_keys, shot_dir))
+
+        # 3. Open first workspace page (if any) and verify loading spinners resolve cleanly
         first = sess.eval("dashboard", "(window.ui && ui.snap && ui.snap.pucks && ui.snap.pucks[0]) ? ui.snap.pucks[0].name : null", record=False)
         ws_name = first.get("result") if first.get("ok") else None
         if isinstance(ws_name, str) and ws_name:
@@ -1233,6 +1459,9 @@ def _run_scripted_flows(
                     ))
             hits.extend(_collect_layout_issues(sess, "dashboard", fixture, "page", seen_keys, shot_dir))
             sess.eval("dashboard", "window.closePage && closePage()")
+
+        # 4. Fixture-specific recovery/mode journeys (dual-host SSH, rich-forge harness, default relaunch)
+        hits.extend(_run_fixture_specific_flows(sess, fixture, seen_keys, shot_dir))
     except (OSError, ValueError):
         pass
     return hits
@@ -1316,7 +1545,7 @@ def fuzz_session(
     shot_dir = (run_dir / "screenshots") if run_dir else None
     tmux_sock = None
 
-    with uitest.UITestSession(fixture=fixture, binary=binary, record_trace=True) as sess:
+    with uitest.UITestSession(fixture=fixture, binary=binary, record_trace=True, keep_defaults=(fixture == "default")) as sess:
         tmux_sock = sess.tmux_socket
         with contextlib.suppress(Exception):
             sess.wait_for("terminal", "Boolean(window.term)", timeout=12)
@@ -1372,6 +1601,45 @@ def fuzz_session(
     return findings, trace_steps, _summarize_metrics(metrics_samples)
 
 
+def _total_dom_nodes(sample: dict[str, Any]) -> int | None:
+    dom_map = sample.get("domNodes")
+    if not isinstance(dom_map, dict) or not dom_map:
+        return None
+    return sum(int(v) for v in dom_map.values() if isinstance(v, int | float) and not isinstance(v, bool) and v >= 0)
+
+
+def _count_child_and_zombie_procs(parent_pid: int) -> tuple[int, int]:
+    """Count (direct+descendant child processes, zombie descendants) for `parent_pid` via `ps`."""
+    if parent_pid <= 0:
+        return 0, 0
+    try:
+        cp = subprocess.run(["ps", "-eo", "pid=,ppid=,stat="], capture_output=True, text=True, timeout=5)
+        if cp.returncode != 0:
+            return 0, 0
+    except (OSError, subprocess.SubprocessError):
+        return 0, 0
+    children_of: dict[int, list[tuple[int, str]]] = {}
+    for line in cp.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        children_of.setdefault(int(parts[1]), []).append((int(parts[0]), parts[2]))
+    total, zombies = 0, 0
+    queue = [parent_pid]
+    seen: set[int] = {parent_pid}
+    while queue:
+        cur = queue.pop()
+        for cpid, stat in children_of.get(cur, ()):
+            if cpid in seen:
+                continue
+            seen.add(cpid)
+            total += 1
+            if "Z" in stat.upper():
+                zombies += 1
+            queue.append(cpid)
+    return total, zombies
+
+
 def _summarize_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
     if not samples:
         return {}
@@ -1379,7 +1647,8 @@ def _summarize_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
     fds = [s["openFds"] for s in samples if isinstance(s.get("openFds"), int | float) and s["openFds"] >= 0]
     rpcs = [s["rpcMs"] for s in samples if isinstance(s.get("rpcMs"), int | float)]
     dom_d = [s["domNodes"].get("dashboard", 0) for s in samples if isinstance(s.get("domNodes"), dict)]
-    out = {"samples": len(samples)}
+    dom_totals = [t for s in samples if (t := _total_dom_nodes(s)) is not None]
+    out: dict[str, Any] = {"samples": len(samples)}
     if rss:
         out["rss_start_mb"] = rss[0]
         out["rss_end_mb"] = rss[-1]
@@ -1396,6 +1665,11 @@ def _summarize_metrics(samples: list[dict[str, Any]]) -> dict[str, Any]:
         out["rpc_p95_ms"] = round(rpcs_sorted[p95_idx], 1)
     if dom_d:
         out["dom_dashboard_max"] = max(dom_d)
+    if dom_totals:
+        out["dom_total_start"] = dom_totals[0]
+        out["dom_total_end"] = dom_totals[-1]
+        out["dom_total_max"] = max(dom_totals)
+        out["dom_total_delta"] = dom_totals[-1] - dom_totals[0]
     return out
 
 
@@ -1419,8 +1693,43 @@ def append_perf_history(record: dict, home_dir: Path | None = None):
         f.write(json.dumps(record) + "\n")
 
 
+def _evaluate_soak_growth_oracles(soak_metrics: dict[str, Any], fixture: str) -> list[dict[str, Any]]:
+    """Flag post-cooldown DOM node leaks, child/zombie process leaks, and idle CPU spikes."""
+    findings: list[dict[str, Any]] = []
+    dom_delta = soak_metrics.get("dom_post_cooldown_delta", 0)
+    dom_end = soak_metrics.get("dom_total_post_cooldown", 0)
+    if isinstance(dom_delta, int | float) and dom_delta >= 1500 and dom_end >= 2000:
+        findings.append(make_finding(
+            oracle="perf_regression", track="soak", fixture=fixture,
+            title=f"DOM node leak during `{fixture}` soak (+{int(dom_delta)} nodes post-cooldown)",
+            summary=f"Total DOM nodes grew by +{int(dom_delta)} post-cooldown (end={int(dom_end)})",
+            details=json.dumps(soak_metrics, indent=2),
+            where="app/dashboard.html", files=["app/dashboard.html", "app/terminal.html"], reproducible=True,
+        ))
+    zombies = soak_metrics.get("zombie_procs_end", 0)
+    child_delta = soak_metrics.get("child_procs_delta", 0)
+    if (isinstance(zombies, int) and zombies >= 3) or (isinstance(child_delta, int) and child_delta >= 10):
+        findings.append(make_finding(
+            oracle="process_leak", track="soak", fixture=fixture,
+            title=f"Child/zombie process leak during `{fixture}` soak (delta={child_delta}, zombies={zombies})",
+            summary=f"Soak left leaked child/zombie processes (delta={child_delta}, zombies={zombies})",
+            details=json.dumps(soak_metrics, indent=2),
+            where="app/Sources/App.swift", files=["app/Sources/App.swift"], reproducible=True,
+        ))
+    idle_cpu = soak_metrics.get("idle_cpu_pct")
+    if isinstance(idle_cpu, int | float) and idle_cpu >= 50.0:
+        findings.append(make_finding(
+            oracle="perf_regression", track="soak", fixture=fixture,
+            title=f"Idle CPU spike after `{fixture}` soak ({idle_cpu}% CPU)",
+            summary=f"App consumed {idle_cpu}% CPU while idle during post-soak cooldown (>=50%)",
+            details=json.dumps(soak_metrics, indent=2),
+            where="app/Sources/App.swift", files=["app/Sources/App.swift"], reproducible=True,
+        ))
+    return findings
+
+
 def evaluate_perf_oracles(soak_metrics: dict[str, Any], history: list[dict[str, Any]], fixture: str = "scale") -> list[dict[str, Any]]:
-    """Flag clear memory leaks, FD leaks, or rolling-baseline perf regressions."""
+    """Flag clear memory leaks, FD leaks, DOM/process/idle-CPU leaks, or rolling-baseline perf regressions."""
     findings: list[dict[str, Any]] = []
     if not soak_metrics:
         return findings
@@ -1480,23 +1789,62 @@ def evaluate_perf_oracles(soak_metrics: dict[str, Any], history: list[dict[str, 
                 where="app/Sources/App.swift",
                 reproducible=True,
             ))
+    findings.extend(_evaluate_soak_growth_oracles(soak_metrics, fixture))
     return findings
+
+
+def _collect_post_cooldown_soak(
+    sess: uitest.UITestSession, fixture: str, soak_secs: int,
+    samples: list[dict[str, Any]], seen_keys: set[str], child_start: int | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    extra_findings: list[dict[str, Any]] = []
+    extra_metrics: dict[str, Any] = {}
+    if not sess.is_alive():
+        return extra_findings, extra_metrics
+    cpu_pre = samples[-1].get("cpuSecs") if samples else None
+    t_cool = time.monotonic()
+    time.sleep(min(2.0, max(0.2, soak_secs * 0.1)))
+    f_cool, m_cool = _check_session_oracles(sess, fixture, "soak", seen_keys)
+    dt_cool = max(0.05, time.monotonic() - t_cool)
+    extra_findings.extend(f_cool)
+    if m_cool:
+        dom_cool = _total_dom_nodes(m_cool)
+        dom_start = _total_dom_nodes(samples[0]) if samples else None
+        if dom_cool is not None:
+            extra_metrics["dom_total_post_cooldown"] = dom_cool
+            if dom_start is not None:
+                extra_metrics["dom_post_cooldown_delta"] = dom_cool - dom_start
+        cpu_post = m_cool.get("cpuSecs")
+        if isinstance(cpu_pre, int | float) and isinstance(cpu_post, int | float) and cpu_post >= cpu_pre:
+            extra_metrics["idle_cpu_pct"] = round(((cpu_post - cpu_pre) / dt_cool) * 100.0, 1)
+    proc_pid = getattr(getattr(sess, "proc", None), "pid", None)
+    if isinstance(proc_pid, int) and proc_pid > 0:
+        c_end, z_end = _count_child_and_zombie_procs(proc_pid)
+        extra_metrics["child_procs_end"] = c_end
+        extra_metrics["zombie_procs_end"] = z_end
+        if child_start is not None:
+            extra_metrics["child_procs_start"] = child_start
+            extra_metrics["child_procs_delta"] = c_end - child_start
+    return extra_findings, extra_metrics
 
 
 def run_soak(soak_secs: int = 90, fixture: str = "scale", binary: Path | None = None,
              history: list[dict] | None = None) -> tuple[list[dict], dict]:
-    """Sustained churn soak on the scale fixture to catch RSS/FD/DOM leaks and latency regressions."""
+    """Sustained churn soak on the scale fixture to catch RSS/FD/DOM/process leaks and idle CPU spikes."""
     if soak_secs <= 0:
         return [], {}
     seen_keys: set[str] = set()
     findings: list[dict] = []
     samples: list[dict] = []
+    extra_metrics: dict[str, Any] = {}
     deadline = time.monotonic() + soak_secs
     cycle = 0
     with uitest.UITestSession(fixture=fixture, binary=binary, record_trace=False) as sess:
         sess.action("floor", to="center")
         with contextlib.suppress(Exception):
             sess.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 10", timeout=15)
+        proc_pid = getattr(getattr(sess, "proc", None), "pid", None)
+        child_start = _count_child_and_zombie_procs(proc_pid)[0] if isinstance(proc_pid, int) and proc_pid > 0 else None
         while time.monotonic() < deadline and sess.is_alive():
             cycle += 1
             try:
@@ -1515,7 +1863,10 @@ def run_soak(soak_secs: int = 90, fixture: str = "scale", binary: Path | None = 
             findings.extend(f_i)
             if m_i:
                 samples.append(m_i)
+        f_cool, extra_metrics = _collect_post_cooldown_soak(sess, fixture, soak_secs, samples, seen_keys, child_start)
+        findings.extend(f_cool)
     summary = _summarize_metrics(samples)
+    summary.update(extra_metrics)
     findings.extend(evaluate_perf_oracles(summary, history or [], fixture=fixture))
     return findings, summary
 
@@ -2102,6 +2453,140 @@ def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
                     files=[mod_file],
                     reproducible=True,
                 ))
+    return findings
+
+
+def _set_track_status(status_out: dict[str, Any] | None, status: str, detail: str) -> None:
+    if status_out is not None:
+        status_out.update({"status": status, "detail": detail})
+
+
+def _parse_diff_fuzz_result(
+    cp: subprocess.CompletedProcess[str], seed: int, status_out: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    raw_out = (cp.stdout or "").strip()
+    try:
+        data = json.loads(raw_out) if raw_out else {}
+    except ValueError:
+        err = (cp.stderr or raw_out or f"rc={cp.returncode}").strip()
+        _set_track_status(status_out, "error", f"invalid diff_fuzz JSON (rc={cp.returncode}): {err[:160]}")
+        return []
+    if not isinstance(data, dict):
+        _set_track_status(status_out, "error", "unexpected diff_fuzz JSON payload")
+        return []
+    if data.get("skipped"):
+        _set_track_status(status_out, "skipped", str(data.get("reason") or "skipped"))
+        return []
+    if cp.returncode not in (0, 1):
+        _set_track_status(status_out, "error", f"diff_fuzz exited {cp.returncode}")
+        return []
+    raw_items = data.get("findings")
+    items: list[Any] = raw_items if isinstance(raw_items, list) else []
+    findings = [_wrap_external_finding(item, "diff_fuzz") for item in items if isinstance(item, dict)]
+    _set_track_status(status_out, "ok", f"seed={seed}, findings={len(findings)}")
+    return findings
+
+
+def run_diff_fuzz(
+    repo_dir: Path = ROOT,
+    seed: int = 42,
+    status_out: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Track A2: Cross-engine Playwright differential fuzzer (Chromium vs WebKit) via `tests/diff_fuzz.cjs`."""
+    script_path = repo_dir / "tests" / "diff_fuzz.cjs"
+    if not script_path.is_file():
+        _set_track_status(status_out, "skipped", "tests/diff_fuzz.cjs not found")
+        return []
+    if not shutil.which("node"):
+        _set_track_status(status_out, "skipped", "node not installed")
+        return []
+    env = _playwright_env(repo_dir)
+    cmd = ["node", str(script_path), "--seed", str(int(seed)), "--json"]
+    with diag.span("bughunt", phase="diff_fuzz"):
+        try:
+            cp = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _set_track_status(status_out, "error", f"{type(exc).__name__}: {str(exc)[:180]}")
+            return []
+    return _parse_diff_fuzz_result(cp, seed, status_out)
+
+
+def _sanitizer_output_has_greenlight_issue(out: str, rc: int) -> bool:
+    if "Greenlight" not in out:
+        return False
+    markers = ("ThreadSanitizer", "AddressSanitizer", "SUMMARY: ", "Fatal error:", "Assertion failed:")
+    return rc < 0 or any(m in out for m in markers)
+
+
+def _exec_sanitizer_suites(
+    bin_path: Path, repo_dir: Path, tmp_dir: Path, eff_mode: str,
+) -> list[dict[str, Any]]:
+    run_env = {**os.environ, "GREENLIGHT_HOME": str(tmp_dir / "home"), "GREENLIGHT_USAGE": "off"}
+    supp = repo_dir / "scripts" / "tsan.supp"
+    if eff_mode == "tsan" and supp.is_file():
+        run_env["TSAN_OPTIONS"] = f"suppressions={supp}"
+    elif eff_mode == "asan":
+        run_env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+    findings: list[dict[str, Any]] = []
+    for flag in ("--unittest", "--vimtest", "--attachtest"):
+        try:
+            rp = subprocess.run([str(bin_path), flag], cwd=str(repo_dir), env=run_env, capture_output=True, text=True, timeout=180)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if rp.returncode == 0:
+            continue
+        combined = f"{rp.stdout or ''}\n{rp.stderr or ''}".strip()
+        if _sanitizer_output_has_greenlight_issue(combined, rp.returncode):
+            findings.append(make_finding(
+                oracle="crash", track="sanitizer", fixture=f"swift-{eff_mode}",
+                title=f"Swift {eff_mode.upper()} failure in `{flag}` (rc={rp.returncode})",
+                summary=f"Offline Swift {eff_mode.upper()} failed on {flag} with Greenlight frames (rc={rp.returncode})",
+                details=_extract_crash_excerpt(combined, max_chars=3500),
+                where="app/Sources", files=["app/Sources"], reproducible=True,
+            ))
+    return findings
+
+
+def run_swift_sanitizer(
+    repo_dir: Path = ROOT,
+    mode: str | None = None,
+    status_out: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Track 0b: Offline Swift TSan/ASan run on headless unit/vim/attach tests (never live `--uitest` GUI)."""
+    if sys.platform != "darwin":
+        _set_track_status(status_out, "skipped", "macOS only")
+        return []
+    if not shutil.which("swiftc"):
+        _set_track_status(status_out, "skipped", "swiftc not installed")
+        return []
+    eff_mode = mode if mode in ("tsan", "asan") else ("tsan" if dt.date.today().toordinal() % 2 == 0 else "asan")
+    san_flag = "-sanitize=thread" if eff_mode == "tsan" else "-sanitize=address"
+    srcs = sorted((repo_dir / "app" / "Sources").glob("*.swift"))
+    tests = sorted((repo_dir / "app" / "Tests").glob("*.swift"))
+    if not srcs or not tests:
+        _set_track_status(status_out, "skipped", "Swift sources/tests missing")
+        return []
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"gl-bughunt-{eff_mode}-"))
+    try:
+        bin_path = tmp_dir / f"Greenlight-{eff_mode}"
+        cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", san_flag, *[str(s) for s in (*srcs, *tests)], "-o", str(bin_path)]
+        if platform.machine() == "arm64":
+            cmd = ["arch", "-arm64", *cmd]
+        build_env = {**os.environ, "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
+        with diag.span("bughunt", phase="sanitizer"):
+            try:
+                bp = subprocess.run(cmd, cwd=str(repo_dir), env=build_env, capture_output=True, text=True, timeout=240)
+            except (OSError, subprocess.SubprocessError) as exc:
+                _set_track_status(status_out, "error", f"{eff_mode} build failed: {exc}")
+                return []
+            if bp.returncode != 0:
+                err = (bp.stderr or bp.stdout or f"rc={bp.returncode}").strip()
+                _set_track_status(status_out, "error", f"{eff_mode} compile failed: {err[-180:]}")
+                return []
+            findings = _exec_sanitizer_suites(bin_path, repo_dir, tmp_dir, eff_mode)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    _set_track_status(status_out, "ok", f"mode={eff_mode}, findings={len(findings)}")
     return findings
 
 
@@ -3460,7 +3945,11 @@ def _resolve_nightly_base(base_ref: str) -> str:
 
 
 def run_nightly(args) -> int:
-    fixtures = tuple(x.strip() for x in args.fixtures.split(",") if x.strip())
+    raw_fixtures = getattr(args, "fixtures", None)
+    if raw_fixtures is None:
+        fixtures = tuple(fx for fx in DEFAULT_FIXTURES if fx in uitest.FIXTURES)
+    else:
+        fixtures = tuple(x.strip() for x in raw_fixtures.split(",") if x.strip())
     bad_fx = [fx for fx in fixtures if fx not in uitest.FIXTURES]
     if bad_fx:
         print(f"bughunt: unknown fixture(s): {', '.join(bad_fx)} (expected one of {', '.join(uitest.FIXTURES)})", file=sys.stderr)
@@ -3510,6 +3999,31 @@ def _finalize_nightly_run(
     print(f"bughunt complete: {len(ranked)} unique findings, {prs_opened} Draft PR(s) opened. Report: {report_path}")
 
 
+def _run_phase2_tracks(args: Any, track_status: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Run Track 0b (offline Swift TSan/ASan) and Track A2 (Playwright Chromium vs WebKit differential fuzz)."""
+    hits: list[dict[str, Any]] = []
+    if getattr(args, "skip_sanitizer", False):
+        track_status["sanitizer"] = {"status": "skipped", "detail": "--skip-sanitizer"}
+    else:
+        san_status: dict[str, Any] = {}
+        hits.extend(_run_track_isolated(
+            track_status, "sanitizer", lambda: run_swift_sanitizer(ROOT, status_out=san_status), [],
+        ))
+        if san_status:
+            track_status["sanitizer"] = san_status
+
+    if getattr(args, "skip_diff_fuzz", False):
+        track_status["diff_fuzz"] = {"status": "skipped", "detail": "--skip-diff-fuzz"}
+    else:
+        df_status: dict[str, Any] = {}
+        hits.extend(_run_track_isolated(
+            track_status, "diff_fuzz", lambda: run_diff_fuzz(ROOT, seed=args.seed, status_out=df_status), [],
+        ))
+        if df_status:
+            track_status["diff_fuzz"] = df_status
+    return hits
+
+
 def _run_nightly_locked(args: Any, fixtures: tuple[str, ...], home: Path) -> int:
     gc_bughunt_artifacts(home)
     run_id = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -3533,6 +4047,7 @@ def _run_nightly_locked(args: Any, fixtures: tuple[str, ...], home: Path) -> int
         else:
             raw_findings.extend(_run_track_isolated(track_status, "baseline", lambda: run_baseline(ROOT), []))
 
+        raw_findings.extend(_run_phase2_tracks(args, track_status))
         raw_findings.extend(_run_track_isolated(track_status, "backend_fuzz", lambda: run_backend_fuzz(args.seed), []))
         diag_findings, diag_ctx = _run_track_isolated(
             track_status,
@@ -3606,12 +4121,14 @@ def main():
     rn.add_argument("--max-prs", type=int, default=2, help="Max Draft PRs to open per run (default: 2)")
     rn.add_argument("--dry-run", action="store_true", help="Hunt & rank without opening PRs")
     rn.add_argument("--since-hours", type=int, default=72, help="Commit lookback window for regression hunting")
-    rn.add_argument("--fixtures", default=",".join(DEFAULT_FIXTURES), help="Comma-separated fixture list")
+    rn.add_argument("--fixtures", default=None, help="Comma-separated fixture list (default: all available DEFAULT_FIXTURES)")
     rn.add_argument("--seed", type=int, default=int(dt.date.today().strftime("%Y%m%d")), help="Base RNG seed")
     rn.add_argument("--fuzz-steps", type=int, default=60, help="Monkey steps per fixture")
     rn.add_argument("--soak-secs", type=int, default=90, help="Scale soak duration in seconds (0 to skip)")
     rn.add_argument("--workers", type=int, default=_default_workers(), help="Parallel --uitest fixture workers")
     rn.add_argument("--skip-baseline", action="store_true", help="Skip Track 0 baseline suite")
+    rn.add_argument("--skip-sanitizer", action="store_true", help="Skip Track 0b offline Swift TSan/ASan suite")
+    rn.add_argument("--skip-diff-fuzz", action="store_true", help="Skip Track A2 Playwright Chromium vs WebKit diff fuzzer")
     rn.add_argument("--skip-llm", action="store_true", help="Skip Track B diff-aware LLM explorer")
     rn.add_argument("--with-vm", action="store_true", help="Also run optional Tier-2 VM HID smoke")
     rn.add_argument("--diag-host", default=None, help="Optional remote SSH host for Track D diag ingestion")

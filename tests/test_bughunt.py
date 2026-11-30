@@ -491,7 +491,8 @@ def test_oracles_fuzz_soak_replay_and_matrix():
             assert m["rssMb"] == 120.5
 
         # 3. fuzz_session + tmux leak detection + layout issue
-        def make_fake(fixture="default", binary=None, record_trace=True):
+        def make_fake(fixture="default", binary=None, record_trace=True, keep_defaults=False):
+            _ = keep_defaults
             return _FakeSession(
                 fixture=fixture, binary=binary, record_trace=record_trace,
                 web_errors={"dashboard": ["TypeError: boom"], "terminal": []} if fixture == "default" else None,
@@ -1789,3 +1790,183 @@ def test_review_fixes_red_on_base_ledger_and_shellcheck(tmp_path):
     assert "app/build.sh" in sc_cmds[0]
     assert ".githooks/pre-commit" in sc_cmds[0] and ".githooks/pre-push" in sc_cmds[0]
     assert any(arg.startswith("scripts/") and arg.endswith(".sh") for arg in sc_cmds[0])
+
+
+def test_phase2_fixtures_and_full_surface_oracles(tmp_path):
+    # Phase 2.1: DEFAULT_FIXTURES includes projects, dual-host, rich-forge
+    for fx in ("projects", "dual-host", "rich-forge"):
+        assert fx in bughunt.DEFAULT_FIXTURES
+
+    # dual-host scripted flow exercises exit255 -> ok SSH recovery; rich-forge exercises approval/quota/ok; default exercises relaunch
+    class _Phase2Session(_FakeSession):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.suite = "dev.greenlight.uitest.fake"
+            self.ssh_modes: list[str] = []
+            self.harness_modes: list[str] = []
+            self.relaunch_calls: int = 0
+            self.appearances: list[str] = []
+
+        def set_ssh_mode(self, mode: str):
+            self.ssh_modes.append(mode)
+
+        def set_harness_mode(self, mode: str):
+            self.harness_modes.append(mode)
+
+        def relaunch(self):
+            self.relaunch_calls += 1
+
+        def action(self, name, **kwargs):
+            if name == "setAppearance":
+                self.appearances.append(str(kwargs.get("mode")))
+            return super().action(name, **kwargs)
+
+        def eval(self, target, js, record=True):
+            if "low contrast" in js:
+                return {"ok": True, "result": ['low contrast (1.80:1 < 2.5:1) on button "Save"']}
+            if "window.__glChurnRefs = refs" in js:
+                return {"ok": True, "result": 4}
+            if "delete window.__glChurnRefs" in js:
+                return {"ok": True, "result": {"total": 4, "detached": 4}}
+            return super().eval(target, js, record=record)
+
+    with mock.patch.object(bughunt.time, "sleep", return_value=None):
+        with _Phase2Session(fixture="dual-host") as s_dh:
+            dh_hits = bughunt._run_scripted_flows(s_dh, "dual-host", set(), tmp_path)
+            assert s_dh.ssh_modes == ["exit255", "ok", "ok"], s_dh.ssh_modes
+            assert s_dh.appearances == ["light", "dark", "system"], s_dh.appearances
+            # Contrast finding is digest-only visual_issue (auto_pr=False); DOM churn is layout_issue
+            contrast = [h for h in dh_hits if h["oracle"] == "visual_issue"]
+            churn = [h for h in dh_hits if h["oracle"] == "layout_issue" and "DOM identity churn" in h["title"]]
+            assert contrast and all(not h["auto_pr"] for h in contrast), contrast
+            assert len(churn) == 1, churn
+
+        with _Phase2Session(fixture="rich-forge") as s_rf:
+            bughunt._run_scripted_flows(s_rf, "rich-forge", set(), tmp_path)
+            assert s_rf.harness_modes == ["approval", "quota", "ok", "ok"], s_rf.harness_modes
+
+        with _Phase2Session(fixture="default") as s_def:
+            bughunt._run_scripted_flows(s_def, "default", set(), tmp_path)
+            assert s_def.relaunch_calls == 1, s_def.relaunch_calls
+
+    # Phase 2.2: Full-surface WebView health checks ALL surfaces (stage, canvas, l1:*, view:*, term:*)
+    with _FakeSession(
+        web_errors={
+            "dashboard": [],
+            "terminal": [],
+            "stage": ["ReferenceError: stageBad"],
+            "l1:1:canvas": ["TypeError: canvasNil"],
+            "term:2": ["SyntaxError: term2"],
+        },
+        console_errors={"l1:1": ["console fail on l1"], "view:git": ["view err"]},
+    ) as multi:
+        orig_state = multi.state
+        def multi_state():
+            st = orig_state()
+            st["metrics"]["domNodes"] = {"dashboard": 120, "terminal": 80, "stage": 0, "l1:1": 65}
+            return st
+        multi.state = multi_state  # type: ignore[method-assign]
+        probed_xss: list[str] = []
+        orig_eval = multi.eval
+        def track_eval(target, js, record=True):
+            if "__pwned" in js:
+                probed_xss.append(target)
+            return orig_eval(target, js, record=record)
+        multi.eval = track_eval  # type: ignore[method-assign]
+        hits, _ = bughunt._check_session_oracles(multi, "default", "fuzz", set(), shot_dir=tmp_path)
+    by_where = {(h["oracle"], h["where"]) for h in hits}
+    assert ("js_error", "app/stage.html") in by_where
+    assert ("js_error", "app/terminal.html") in by_where
+    assert ("console_error", "app/dashboard.html") in by_where
+    # Only loaded surfaces (count > 0) plus dashboard/terminal are XSS-probed; lazy unloaded stage (0) is NOT woken
+    assert "l1:1" in probed_xss and "stage" not in probed_xss, probed_xss
+
+
+def test_phase2_expanded_soak_diff_fuzz_and_swift_sanitizer(tmp_path):
+    # Phase 2.2: Expanded soak detects post-cooldown DOM node growth, zombie/child leak, and idle CPU spike
+    ps_out = "  100 1 S\n  101 100 S\n  102 101 Z\n  103 101 Z+\n  104 100 Z\n"
+    with mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=ps_out, stderr="")):
+        assert bughunt._count_child_and_zombie_procs(100) == (4, 3)
+
+    bad_soak = {
+        "rss_start_mb": 100.0, "rss_end_mb": 105.0, "rss_max_mb": 105.0, "rss_delta_mb": 5.0,
+        "fds_start": 20, "fds_end": 22, "fds_delta": 2, "rpc_p95_ms": 30.0,
+        "dom_total_post_cooldown": 2600, "dom_post_cooldown_delta": 1800,
+        "child_procs_delta": 12, "zombie_procs_end": 3, "idle_cpu_pct": 64.5,
+    }
+    soak_hits = bughunt.evaluate_perf_oracles(bad_soak, [], fixture="scale")
+    oracles = [h["oracle"] for h in soak_hits]
+    assert oracles.count("perf_regression") == 2 and oracles.count("process_leak") == 1, soak_hits
+
+    # Phase 2.3: Track A2 run_diff_fuzz (missing script, skipped JSON, confirmed finding)
+    st_miss: dict = {}
+    assert bughunt.run_diff_fuzz(tmp_path, seed=42, status_out=st_miss) == []
+    assert st_miss["status"] == "skipped"
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "diff_fuzz.cjs").write_text("// stub\n")
+    st_skip: dict = {}
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/node"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess(
+             [], 0, stdout='{"seed":42,"skipped":true,"reason":"webkit_missing","findings":[]}\n', stderr="",
+         )):
+        assert bughunt.run_diff_fuzz(tmp_path, seed=42, status_out=st_skip) == []
+    assert st_skip["status"] == "skipped" and st_skip["detail"] == "webkit_missing"
+
+    df_payload = json.dumps({
+        "seed": 42, "skipped": False,
+        "findings": [{
+            "oracle": "js_error", "track": "diff_fuzz", "fixture": "dashboard",
+            "title": "WebKit-only TypeError", "summary": "WebKit threw TypeError",
+            "details": "stack", "where": "app/dashboard.html", "reproducible": True,
+            "repro_cmd": "node tests/diff_fuzz.cjs --seed 42 --json",
+        }],
+    })
+    st_hit: dict = {}
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/node"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout=df_payload, stderr="")):
+        df_hits = bughunt.run_diff_fuzz(tmp_path, seed=42, status_out=st_hit)
+    assert len(df_hits) == 1 and df_hits[0]["auto_pr"] is True and df_hits[0]["track"] == "diff_fuzz"
+    assert st_hit["status"] == "ok"
+
+    # Phase 2.4: Track 0b run_swift_sanitizer (Linux skip, macOS TSan/ASan alternation, Greenlight frame filter)
+    st_lin: dict = {}
+    with mock.patch.object(bughunt.sys, "platform", "linux"):
+        assert bughunt.run_swift_sanitizer(ROOT, status_out=st_lin) == []
+    assert st_lin["status"] == "skipped"
+
+    san_repo = tmp_path / "san_repo"
+    (san_repo / "app" / "Sources").mkdir(parents=True)
+    (san_repo / "app" / "Tests").mkdir(parents=True)
+    (san_repo / "scripts").mkdir(parents=True)
+    (san_repo / "app" / "Sources" / "App.swift").write_text("// app\n")
+    (san_repo / "app" / "Tests" / "Tests.swift").write_text("// test\n")
+    (san_repo / "scripts" / "tsan.supp").write_text("race_top:WebCore\n")
+
+    seen_calls: list[tuple[list[str], dict[str, str]]] = []
+    def fake_san_run(cmd, *, env=None, **_kw):
+        seen_calls.append((list(cmd), dict(env or {})))
+        if "--unittest" in cmd:
+            return subprocess.CompletedProcess(cmd, 66, stdout="", stderr="WARNING: ThreadSanitizer: data race in Greenlight.Core.tick\n")
+        if "--vimtest" in cmd:
+            return subprocess.CompletedProcess(cmd, 66, stdout="", stderr="WARNING: ThreadSanitizer: data race in AppKit.NSWindow\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    st_tsan: dict = {}
+    with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/swiftc"), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=fake_san_run):
+        san_hits = bughunt.run_swift_sanitizer(san_repo, mode="tsan", status_out=st_tsan)
+    # Compile used -sanitize=thread; runs only --unittest/--vimtest/--attachtest (NEVER --uitest); only Greenlight frame emitted
+    assert any("-sanitize=thread" in c for c, _ in seen_calls)
+    ran_flags = [c[1] for c, _ in seen_calls if len(c) == 2]
+    assert ran_flags == ["--unittest", "--vimtest", "--attachtest"], ran_flags
+    assert all("TSAN_OPTIONS" in e and "tsan.supp" in e["TSAN_OPTIONS"] for c, e in seen_calls if len(c) == 2)
+    assert len(san_hits) == 1 and san_hits[0]["oracle"] == "crash" and "--unittest" in san_hits[0]["title"]
+    assert st_tsan["status"] == "ok"
+
+    # --skip-sanitizer and --skip-diff-fuzz flags work cleanly in _run_phase2_tracks
+    ts_skip: dict = {}
+    ns = argparse.Namespace(skip_sanitizer=True, skip_diff_fuzz=True, seed=7)
+    assert bughunt._run_phase2_tracks(ns, ts_skip) == []
+    assert ts_skip["sanitizer"]["status"] == "skipped" and ts_skip["diff_fuzz"]["status"] == "skipped"
