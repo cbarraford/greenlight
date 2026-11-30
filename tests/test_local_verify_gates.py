@@ -602,9 +602,11 @@ def test_local_gate_failure_skips_a_dirty_worktree(branch, gl_home):
     assert orchestrate.local_gate_failure(r) is None  # dirty: the result would judge the uncommitted edit, not the commit
     assert any(e.get("result") == "dirty" for e in diag.read() if e.get("kind") == "local_gate")
     _git(branch, "checkout", "-q", "--", ".")
-    (branch / "scripts" / "wip.py").write_text("def (:\n")  # a builder's untracked scratch file isn't the commit either
+    (branch / "scripts" / "wip.py").write_text("def (:\n")  # a builder's untracked scratch file: not the commit
     _lifecycle(gl_home, "- `unit` — `false`")
-    assert orchestrate.local_gate_failure(r) is None
+    res = orchestrate.local_gate_failure(r)
+    assert res["failed"]["untracked"] == ["scripts/wip.py"]
+    assert "may be what failed: scripts/wip.py; delete or commit one" in local_gates.failure_text(res)
     (branch / "scripts" / "wip.py").unlink()
     assert orchestrate.local_gate_failure(r)["failed"]["name"] == "unit"
 

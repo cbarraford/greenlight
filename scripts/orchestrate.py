@@ -349,7 +349,8 @@ def _intake_context(r):
 
 def local_gate_failure(r, sha=None, phase="verify", target=None):
     """The lifecycle's local gates on this workspace's worktree (local_gates.py): the result when one failed, else None.
-    Only while the worktree holds the commit being judged and nothing else but the gates' own output files. A gate that can't
+    Only while the worktree holds the commit being judged with no uncommitted edits to tracked files. Untracked files
+    don't stop it (a gate's reports would switch the gates off for good); a failure names them for the builder. A gate that can't
     run at all or doesn't fit the tick's budget never stops the step it guards; one that edited files goes to the builder,
     who commits the edits (a formatter's) or reverts them, so the worktree is clean and gated again."""
     global _gate_deadline
@@ -361,15 +362,20 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
         import local_gates  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return None
-        if local_gates.dirty(path) is not False:  # uncommitted work: a result would judge it, not the commit
-            diag.event("local_gate", on=phase, result="dirty", ok=True)  # (a gate's own reports don't count)
+        if local_gates.dirty(path) is not False:  # uncommitted edits: a result would judge them, not the commit
+            diag.event("local_gate", on=phase, result="dirty", ok=True)
             return None
         _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
         res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD", budget=budget)
     except Exception:  # noqa: BLE001 - the verifier or the audit still runs: they check everything a gate would
         return None
-    return None if res["ok"] else res
+    if res["ok"]:
+        return None
+    extra = sorted(local_gates.untracked(path) or ())
+    if extra:  # not in the commit, but the gate saw them: a scratch file can be what failed
+        res["failed"] = {**res["failed"], "untracked": extra[:10] + (["…"] if len(extra) > 10 else [])}
+    return res
 
 
 def as_builder_fix(r, res):
