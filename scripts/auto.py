@@ -13,7 +13,8 @@
   auto.py show <name>       # its JSON
   auto.py run <name>        # now, in the background, skipping the schedule (not the precheck)
   auto.py runs [name]       # last 20 runs
-  auto.py tick              # the timer calls this every minute
+  auto.py tick              # the timer calls this every minute (it also drains due micro-ticks, see microtick.py)
+  auto.py watch [--interval S]   # micro-ticks within seconds: drain the queue every S s (default 2) until killed
   auto.py install           # writes and starts the timer: a systemd user timer, or a launchd agent on macOS
 
 Automations live in ~/.greenlight/automations.json, runs in ~/.greenlight/auto/.
@@ -389,6 +390,22 @@ def tick(now=None):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
+    drain_microticks(now)
+
+
+def drain_microticks(now=None):
+    """A micro-tick already due (and no watcher to run it) is drained in the background: minute latency, no watcher needed."""
+    try:
+        import microtick
+        nd = microtick.next_due()
+        if nd is None or nd > (time.time() if now is None else now):
+            return False
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "microtick.py"), "drain"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception as e:  # noqa: BLE001 - the queue never stops the scheduled tick
+        diag.event("microtick", op="drain", **diag.failure(e))
+        return False
 
 
 UNIT = """[Unit]
@@ -470,6 +487,10 @@ def main():
                   f" {r.get('engine', ''):6} {r['secs']}s  {r['summary'][-80:]!r}")
     elif cmd == "tick":
         tick()
+    elif cmd == "watch":
+        import microtick
+        with contextlib.suppress(KeyboardInterrupt):
+            microtick.watch(float(microtick._arg(sys.argv[2:], "--interval", "2")))
     elif cmd == "install" and sys.platform == "darwin":
         f = Path.home() / "Library/LaunchAgents/greenlight-auto.plist"
         f.parent.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Event-driven micro-ticks: a debounced, file-backed queue of single-workspace orchestrator runs.
+
+    microtick.py enqueue <path> [--reason R]   queue a micro-tick for the workspace at <path>
+    microtick.py drain                          run every due micro-tick now, then exit
+    microtick.py watch [--interval S]           the local watcher: drain due micro-ticks every S seconds (default 2)
+    microtick.py list                           the queue, as JSON (paths shown: it's your own machine)
+
+Triggers (a local agent pane going working → done/waiting or exiting, see pane_log.py; a verified forge webhook,
+see webhooks.py) call enqueue(). Each workspace has one entry in $GREENLIGHT_HOME/microticks/<key>.json, changed
+only under its flock:
+  - debounce: a trigger is due `debounce` seconds after the last one; a burst (pane redraws, a webhook storm) folds
+    into one run, but never waits more than `max_wait` past its first trigger.
+  - cooldown: a workspace never runs twice within `cooldown` seconds of its last run's start.
+drain()/run_due() runs due entries one at a time (one drainer at a time, .drain.lock) as
+`orchestrate.py tick --workspace <path>`. A run never collides with a scheduled tick: when orchestrate.lock is held,
+or the tick exits 75 because it was, the entry stays queued and is retried `retry` seconds later.
+
+config.json "microticks": {"local": false, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10,
+                           "timeout": 900, "webhooks": {...}}   (webhooks: see webhooks.py)
+"local" turns on pane_log.py's triggers; enqueue() itself always queues (a webhook is its own opt-in).
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900}
+REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "manual"})
+LOCK_BUSY = 75  # orchestrate.py's exit when another tick holds orchestrate.lock
+KEEP_SECS = 7 * 86400  # an idle entry (no trigger for a week) is pruned on drain
+_cfg_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
+
+
+def home() -> Path:
+    return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+
+
+def qdir() -> Path:
+    return home() / "microticks"
+
+
+def config() -> dict[str, Any]:
+    """config.json's "microticks" over DEFAULTS, re-read only when the file changes (pane_log calls this often)."""
+    global _cfg_cache
+    f = home() / "config.json"
+    try:
+        st = f.stat()
+        mt = (str(f), st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        _cfg_cache = None
+        return dict(DEFAULTS)
+    if _cfg_cache and _cfg_cache[0] == mt:
+        return dict(_cfg_cache[1])
+    try:
+        with open(f, encoding="utf-8") as fh:
+            raw = json.load(fh).get("microticks") or {}
+    except (OSError, ValueError, AttributeError):
+        raw = {}
+    out = dict(DEFAULTS) | (raw if isinstance(raw, dict) else {})
+    _cfg_cache = (mt, out)
+    return dict(out)
+
+
+def local_enabled() -> bool:
+    return config().get("local") is True
+
+
+def _num(cfg: dict[str, Any], k: str) -> float:
+    v = cfg.get(k)
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else float(DEFAULTS[k])
+
+
+def workspace_root(path: str) -> str:
+    """The worktree holding `path`: the nearest ancestor with a .git entry (stat only, no git call), else the path."""
+    p = Path(os.path.realpath(os.path.expanduser(path)))
+    for d in (p, *p.parents):
+        if (d / ".git").exists():
+            return str(d)
+    return str(p)
+
+
+def key(path: str) -> str:
+    return hashlib.sha256(path.encode()).hexdigest()[:16]
+
+
+def _ensure_dir() -> Path:
+    d = qdir()
+    if d.is_symlink():
+        raise OSError("refusing a symlinked microticks dir")
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+@contextlib.contextmanager
+def _locked(name: str, blocking: bool = True, tries: int = 5):
+    """flock on <qdir>/.<name>.lock; yields False when non-blocking and still contended after `tries` 10 ms waits."""
+    d = _ensure_dir()
+    fd = os.open(str(d / f".{name}.lock"), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        got = False
+        for i in range(tries if not blocking else 1):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                got = True
+                break
+            except BlockingIOError:
+                if i + 1 < tries:
+                    time.sleep(0.01)
+        yield got
+    finally:
+        os.close(fd)
+
+
+def _read(k: str) -> dict[str, Any]:
+    f = qdir() / f"{k}.json"
+    if f.is_symlink():
+        return {}
+    try:
+        with open(f, encoding="utf-8") as fh:
+            rec = json.load(fh)
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write(k: str, rec: dict[str, Any]) -> None:
+    d = _ensure_dir()
+    tmp = d / f".{k}.{os.getpid()}.{secrets.token_hex(3)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, separators=(",", ":"))
+        os.replace(tmp, d / f"{k}.json")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def schedule(rec: dict[str, Any], now: float, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Fold one trigger at `now` into an entry: the debounced, capped, cooled-down due time. Pure."""
+    rec = dict(rec)
+    coalesced = bool(rec.get("pending"))
+    if not coalesced:
+        rec["first"] = now
+        rec["n"] = 0
+    rec["pending"], rec["last"], rec["n"] = True, now, int(rec.get("n") or 0) + 1
+    due = min(now + _num(cfg, "debounce"), float(rec["first"]) + max(_num(cfg, "max_wait"), _num(cfg, "debounce")))
+    if rec.get("last_run") is not None:
+        due = max(due, float(rec["last_run"]) + _num(cfg, "cooldown"))
+    if rec.get("retry_at") is not None:
+        due = max(due, float(rec["retry_at"]))
+    rec["due"] = due
+    rec["coalesced"] = coalesced
+    return rec
+
+
+def enqueue(path: str, reason: str = "manual", now: float | None = None, blocking: bool = True) -> dict[str, Any] | None:
+    """Queue (or fold into the queued) micro-tick for the workspace at `path`. Returns the entry, or None when it
+    couldn't take the lock without waiting (blocking=False: pane_log never stalls its stream on the queue)."""
+    if not path:
+        return None
+    reason = reason if reason in REASONS else "manual"
+    root = workspace_root(path)
+    k, now = key(root), time.time() if now is None else now
+    with _locked(k, blocking=blocking) as got:
+        if not got:
+            diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="busy")
+            return None
+        rec = schedule(_read(k) | {"path": root}, now, config())
+        reasons: dict[str, Any] = rec["reasons"] if isinstance(rec.get("reasons"), dict) else {}
+        rec["reasons"] = reasons | {reason: int(reasons.get(reason) or 0) + 1}
+        _write(k, rec)
+    diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=True,
+               status="coalesced" if rec["coalesced"] else "queued", secs=max(0.0, rec["due"] - now))
+    return rec
+
+
+def entries() -> list[dict[str, Any]]:
+    d = qdir()
+    if not d.is_dir() or d.is_symlink():
+        return []
+    recs = ((f.stem, _read(f.stem)) for f in sorted(d.glob("*.json")))
+    return [rec | {"key": k} for k, rec in recs if rec.get("path")]
+
+
+def orchestrator_busy() -> bool:
+    """True while a tick (scheduled or micro) holds orchestrate.lock. The probe never keeps or creates the lock."""
+    f = home() / "orchestrate.lock"
+    try:
+        fd = os.open(str(f), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return False
+
+
+def run_tick(path: str, timeout: float) -> int:
+    """`orchestrate.py tick --workspace <path>` in its own session, killed whole on timeout. Its exit code."""
+    p = subprocess.Popen([sys.executable, str(HERE / "orchestrate.py"), "tick", "--workspace", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        return p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        return 124
+
+
+def _claim(k: str, now: float) -> dict[str, Any] | None:
+    """Take a due entry off the queue (pending → false, last_run = now) under its lock; None if it's not due."""
+    with _locked(k) as _:
+        rec = _read(k)
+        if not rec.get("pending") or float(rec.get("due") or 0) > now:
+            return None
+        claimed = dict(rec)
+        rec.update(pending=False, last_run=now, reasons={}, n=0)
+        rec.pop("retry_at", None)
+        _write(k, rec)
+    return claimed
+
+
+def _requeue(k: str, claimed: dict[str, Any], now: float, cfg: dict[str, Any]) -> None:
+    """Put a claimed entry back (the orchestrator was busy, so it never ran): due `retry` s from now, its last
+    run restored, and any trigger that landed meanwhile folded in."""
+    with _locked(k) as _:
+        rec = _read(k)
+        fresh = rec.get("reasons") if rec.get("pending") else {}
+        reasons = dict(claimed.get("reasons") or {})
+        for r, c in (fresh or {}).items():
+            reasons[r] = int(reasons.get(r) or 0) + int(c or 0)
+        rec.update(pending=True, first=claimed.get("first", now), last=max(float(rec.get("last") or 0), now),
+                   n=int(claimed.get("n") or 0) + (int(rec.get("n") or 0) if rec.get("pending") else 0),
+                   reasons=reasons, retry_at=now + _num(cfg, "retry"))
+        rec["due"] = rec["retry_at"]
+        if claimed.get("last_run") is None:
+            rec.pop("last_run", None)
+        else:
+            rec["last_run"] = claimed["last_run"]
+        _write(k, rec)
+
+
+def _top_reason(rec: dict[str, Any]) -> str:
+    reasons = rec.get("reasons") or {}
+    return max(reasons, key=lambda r: reasons[r]) if reasons else "manual"
+
+
+def _prune(rec: dict[str, Any], now: float) -> None:
+    if not rec.get("pending") and now - float(rec.get("last") or 0) > KEEP_SECS:
+        with _locked(rec["key"]) as _:
+            if not _read(rec["key"]).get("pending"):
+                (qdir() / f"{rec['key']}.json").unlink(missing_ok=True)
+
+
+def run_due(now: float | None = None, runner=None) -> list[dict[str, Any]]:
+    """Run every due micro-tick, oldest due first, one at a time. [{key, rc, reason, n}] for each one tried.
+    Returns [] at once when another drainer is at it."""
+    runner = runner or run_tick
+    cfg, done = config(), []
+    with _locked("drain", blocking=False, tries=1) as got:
+        if not got:
+            return []
+        for rec in sorted(entries(), key=lambda e: float(e.get("due") or 0)):
+            t = time.time() if now is None else now
+            if not rec.get("pending"):
+                _prune(rec, t)
+                continue
+            if float(rec.get("due") or 0) > t:
+                continue
+            if orchestrator_busy():  # a scheduled tick is running: everything waits for it
+                for e in [e for e in entries() if e.get("pending") and float(e.get("due") or 0) <= t]:
+                    if claimed := _claim(e["key"], t):
+                        _requeue(e["key"], claimed, t, cfg)
+                        done.append({"key": e["key"], "rc": LOCK_BUSY, "reason": _top_reason(claimed), "n": claimed.get("n")})
+                break
+            if not (claimed := _claim(rec["key"], t)):
+                continue
+            reason = _top_reason(claimed)
+            with diag.span("microtick", op="run", reason=reason, ws_h=diag.h(claimed["path"]), n=claimed.get("n")) as d:
+                rc = runner(claimed["path"], _num(cfg, "timeout"))
+                d["rc"] = rc
+            if rc == LOCK_BUSY:
+                _requeue(rec["key"], claimed, time.time() if now is None else now, cfg)
+            done.append({"key": rec["key"], "rc": rc, "reason": reason, "n": claimed.get("n")})
+    return done
+
+
+def drain(now: float | None = None, runner=None) -> list[dict[str, Any]]:
+    return run_due(now, runner)
+
+
+def next_due() -> float | None:
+    due = [float(e.get("due") or 0) for e in entries() if e.get("pending")]
+    return min(due) if due else None
+
+
+def watch(interval: float = 2.0, once: bool = False) -> None:
+    """The local watcher loop: drain due micro-ticks, then sleep until the next one is due (at most `interval`)."""
+    while True:
+        try:
+            run_due()
+        except Exception as e:  # noqa: BLE001 - one bad entry never stops the watcher
+            diag.event("microtick", op="watch", **diag.failure(e))
+        if once:
+            return
+        nd = next_due()
+        time.sleep(max(0.2, min(interval, (nd - time.time()) if nd else interval)))
+
+
+def _arg(argv: list[str], name: str, default: str = "") -> str:
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[0] if argv else "help"
+    if cmd == "enqueue" and len(argv) > 1:
+        rec = enqueue(argv[1], _arg(argv, "--reason", "manual"))
+        print(json.dumps(rec, indent=1))
+        return 0 if rec else 1
+    if cmd == "drain":
+        print(json.dumps(run_due(), indent=1))
+        return 0
+    if cmd == "watch":
+        with contextlib.suppress(KeyboardInterrupt):
+            watch(float(_arg(argv, "--interval", "2")))
+        return 0
+    if cmd == "list":
+        print(json.dumps(entries(), indent=1))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    diag.install("microtick")
+    sys.exit(main(sys.argv[1:]))

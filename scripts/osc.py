@@ -146,6 +146,14 @@ def status_to_agent_state(status: dict[str, Any]) -> str | None:
     return None
 
 
+def finish_transition(prev: str | None, new: str | None) -> str | None:
+    """`done` or `waiting` when an agent pane stops working (working → done/waiting), else None.
+    The edge a micro-tick fires on: a pane already done redrawing `done` never fires again."""
+    if prev == "working" and new in ("done", "waiting"):
+        return new
+    return None
+
+
 def compute_resume_mac(secret: str, pid: int, ts: int, argv_b64: str) -> str:
     """Compute HMAC-SHA256 over the canonical OSC 7577 resume fields."""
     body = f"pid={pid}:time={ts}:argv={argv_b64}".encode()
