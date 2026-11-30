@@ -153,6 +153,13 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
     assert.deepEqual([await taskOpen(page), await page.$(".kdlg"), (await active(page)).name], [null, null, null], `${k} acted over Stats`);
   }
   await page.keyboard.press("Escape"); assert.equal(await page.$("#stats"), null, "Esc didn't close Stats");
+  await page.keyboard.press("Meta+Shift+U"); await page.waitForSelector("#dq");  // #281's Decision Queue: its j/k/b are its own
+  for (const k of ["?", "n", "g"]) {
+    await page.keyboard.press(k);
+    assert.deepEqual([await taskOpen(page), await page.$(".kdlg"), (await posts(page, "goal")).length], [null, null, 0], `${k} acted over the Decision Queue`);
+  }
+  assert.equal(await page.evaluate(() => inDialog()), true, "the open queue doesn't count as a dialog");
+  await page.keyboard.press("Escape"); assert.equal(await page.$("#dq"), null, "Esc didn't close the queue");
   await page.evaluate(() => mc.pickProjects([{id: "p1", name: "Acme", repos: ["widgets"], color: "#3b82f6"}], null, true));
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("?"); assert.equal(await page.$(".kdlg"), null, "? opened over Open projects");

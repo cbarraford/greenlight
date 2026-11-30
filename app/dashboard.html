@@ -4791,7 +4791,7 @@ function navMove(d){
   return true;
 }
 const isTyping = t => !!(t && t.closest && t.closest("input,textarea,select,[contenteditable]:not([contenteditable='false'])"));
-const inDialog = () => !!(ui.out || ui.answering || ui.task.sheet || ui.stats || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
+const inDialog = () => !!(ui.out || ui.answering || ui.task.sheet || ui.stats || ui.dq.open || document.querySelector(".kdlg,.vzoom,#pp:not([hidden]),#hcard:focus-within"));
 function centerKeys(e){  // true: handled
   const k = e.key;
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target) || inDialog()) return false;
