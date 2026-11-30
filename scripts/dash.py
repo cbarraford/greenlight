@@ -15,6 +15,7 @@
                                                     in a chat window only that window's (GREENLIGHT_ONLY), --all every one
     dash.py trees                                   one JSON line: every native Worktrunk workspace, for the terminal's sidebar
                                                     (and `usage`, the footer's plan meters: usage.py)
+    dash.py stats [--since 7d|30d]                  one JSON line: the Stats sheet (diag.py bench, with this machine's repo names)
     dash.py turn <mc-session>                       one JSON line: how a Basement pane's agent ended its turn (ade_common.agent_state)
     dash.py tree info|rm|goal|cfg|new|diff|feedback|hold <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
                                                     the worktree (refuses a dirty, unpushed or pinned one without --force; stdin: the
@@ -3424,6 +3425,44 @@ def steward_op(op, arg):
             "activity": ws_state.activity_of(c, limit=40)}
 
 
+STATS_WINDOWS = {"7d": 7, "30d": 30}
+
+
+def _repo_names():
+    """{repo_h: "owner/repo"} for the repos this machine knows: the last scan's rows, registered repos, automations' checkouts
+    and the decision record. Only for this page: diag.py bench itself stays hashed."""
+    projects = set()
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        projects |= {r["project"] for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]
+                     if isinstance(r, dict) and isinstance(r.get("project"), str) and r["project"]}
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        raw = json.loads((greenlight.STATE / "repos.json").read_text())
+        for path in raw if isinstance(raw, list) else ():
+            if isinstance(path, str) and path and (p := diag.repo_of(os.path.expanduser(path))):
+                projects.add(p)
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        for a in json.loads((greenlight.STATE / "automations.json").read_text()).values():
+            if isinstance(a, dict) and a.get("cwd") and (p := diag.repo_of(os.path.expanduser(a["cwd"]))):
+                projects.add(p)
+    with contextlib.suppress(OSError):
+        import decisions  # noqa: PLC0415
+        projects |= {r["repo"] for r in decisions.load() if isinstance(r.get("repo"), str) and r["repo"]}
+    return {diag.h(p): p for p in projects}
+
+
+def stats(window):
+    """The Stats sheet's payload: diag.py bench over the last 7 or 30 days, each repo_h given its name where it's known."""
+    import bench  # noqa: PLC0415
+    days = STATS_WINDOWS[window]
+    with diag.span("stats", op=window):
+        out = bench.compute(time.time() - days * 86400)
+    names = _repo_names()
+    for rows in (out["spend"]["rows"], out["steps"], out["dwell"]["by_repo"], out["hotspots"]):
+        for r in rows:
+            r["repo"] = names.get(r.get("repo_h")) if r.get("repo_h") else None
+    return {"window": window, **out}
+
+
 def oops(a, e):
     """A dash op's caught failure, for diag: the op, the exception type and class, never the message."""
     diag.event("dash_error", op=a[0], sub=a[1] if a[0] in ("task", "tree", "steward") else None, **diag.failure(e))
@@ -3559,6 +3598,14 @@ def main():
                           "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
                           **({"hostMetrics": hm} if hm else {}),
                           **({"pane_events": pe} if pe else {}), **sf}))
+    elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):
+        window = a[2] if len(a) == 3 else "7d"
+        try:
+            out = stats(window)
+        except Exception as e:
+            oops(a, e)
+            out = {"window": window, "error": str(e)[:200]}
+        print(json.dumps(out))
     elif a[:1] == ["turn"] and len(a) == 2 and SESSION_RE.match(a[1]):
         try:
             out = turn(a[1])

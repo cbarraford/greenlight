@@ -852,6 +852,21 @@ body:has(>main.ov){background:var(--canvas)}
 .toast.note .tmsg{flex-basis:auto} .toast.note code{font:var(--fs-2)/var(--lh-2) var(--mono);opacity:.75;white-space:pre-wrap;overflow-wrap:anywhere;max-height:12em;overflow:auto} /* only a ×: a short line must not wrap it under */
 .toast .btn.x{width:28px;padding:0;justify-content:center;box-shadow:none;opacity:.75} .toast .btn.x:hover{opacity:1}
 @media (max-width:520px){.toast .btn.x{order:2;align-self:flex-start} .toast .btn:not(.x){order:3;margin-left:var(--sp-6)}}
+.sheet.stats{width:min(760px,100%);gap:var(--sp-4);font-variant-numeric:tabular-nums;outline:0}
+.stats h3{margin:0 0 var(--sp-2);font:var(--ds-type-label);color:var(--text2)} .stats .ssec{display:flex;flex-direction:column;gap:var(--sp-2)}
+.stats .stiles{display:flex;gap:var(--sp-3);flex-wrap:wrap} .stats .stile{flex:1 1 200px;display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-3);border-radius:var(--r-2);background:var(--fill)}
+.stats .stile b{font:var(--ds-type-title-lg);letter-spacing:var(--ds-type-title-lg-track)} .stats .stile span{font:var(--ds-type-label);color:var(--text2)} .stats .stile small{font:var(--ds-type-caption);color:var(--text3)}
+.stats .schart{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(48px,2fr) auto;align-items:center;gap:var(--sp-1) var(--sp-3);grid-auto-flow:row dense;font:var(--ds-type-body);font-variant-numeric:tabular-nums} .stats .srow{display:contents}
+.stats .srow .slab{grid-column:1} .stats .srow .sval{grid-column:3} .stats .srow svg.strack{grid-column:2}
+.stats .slab{display:flex;align-items:baseline;min-width:0} .stats .slab .srepo{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .stats .slab .sharn{flex-shrink:0;white-space:nowrap} .stats .sval{color:var(--text2);text-align:right;white-space:nowrap}
+.stats svg.strack{display:block;width:100%;height:var(--sp-2);border-radius:var(--r-0);background:var(--fill)} .stats svg.strack .sfill{fill:var(--ds-fg-muted)}
+@media (max-width:560px){.stats .schart{grid-template-columns:minmax(0,1fr) auto;grid-auto-flow:row} .stats .srow .sval{grid-column:2} .stats .srow svg.strack{grid-column:1 / -1;margin-bottom:var(--sp-1)}}
+.stats .stable{overflow-x:auto} .stats table{width:100%;border-collapse:collapse;font:var(--ds-type-body)} .stats th,.stats td{padding:var(--sp-1) var(--sp-2);text-align:right;white-space:nowrap;border-bottom:1px solid var(--hair)}
+.stats thead th{font:var(--ds-type-label-sm);color:var(--text2)} .stats th[scope=row],.stats thead th:first-child{text-align:left;font-weight:500}
+.stats .n{margin-left:var(--sp-1);font:var(--ds-type-caption);color:var(--text3)} .stats .dim{color:var(--text3)}
+.stats .slist{list-style:none;margin:0;padding:0} .stats .slist li{display:flex;align-items:baseline;gap:var(--sp-2);padding:var(--sp-1) 0;border-bottom:1px solid var(--hair);font:var(--ds-type-body)} .stats .slist li > b,.stats .slist .smet{white-space:nowrap;flex-shrink:0} .stats .slist .swho{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .stats .slist .sp{flex-grow:1}
+.stats table,.stats .slist li,.stats .stile b,.stats .stile small,.stats .n{font-variant-numeric:tabular-nums}  /* after the font shorthands, which reset it */
+.stats .sempty,.stats .snote{margin:0;font:var(--ds-type-caption);color:var(--text3)} .stats .sstate{display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-2);padding:var(--sp-4) 0} .stats .sstate p{margin:0}
 .sheet.plain{width:560px;max-width:calc(100% - 2 * var(--sp-5));padding:var(--sp-5)}
 .sheet.plain h2{font-size:var(--fs-5);line-height:var(--lh-5)}
 .sheet .search{width:100%;height:32px;padding:0 var(--sp-3);font-size:var(--fs-3)} .sheet .search.proj{max-width:none}
@@ -1921,6 +1936,8 @@ function footer(){
   const np = ui.snap ? ui.snap.pucks.filter(p => isParked(p) && inView(p)).length : 0;
   if (np && !ui.page) kids.push(h("button", {class: "rescan", "aria-pressed": String(ui.showParked), title: "Workspaces whose goal says (parked)",
     onclick: () => { ui.showParked = !ui.showParked; render() }}, `${ui.showParked ? "Hide" : "Show"} parked (${np})`));
+  if (!ui.page) kids.push(h("button", {class: "rescan", id: "stats-btn", "aria-haspopup": "dialog", "aria-expanded": String(!!ui.stats),
+    title: "Spend, the harness scorecard and where workspaces wait", onclick: () => statsOpen(!ui.stats)}, "Stats"));
   const fn = ui.snap && !shows("hex") ? counts() : null;
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + STATE[k].label.toLowerCase()), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || STATE[k].label.toLowerCase())))));
@@ -2572,6 +2589,136 @@ function answerSheet(){
       answerBox(p)));
 }
 function closeAnswer(){ ui.answering = null; render() }
+
+/* ---------- Stats: an opt-in sheet over diag.py bench (dash.py stats), opened from the footer, never on the board ----------
+   Spend and token burn by repo and harness, the harness/model scorecard, where workspaces wait, and where steps get retried.
+   Every rate sits beside its n; Claude's cost is its own exact figure and nobody else's tokens are priced (DESIGN.md §11). */
+const STATS_WAIT = 30000;
+const statsNum = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
+function fmtTokens(n){ n = num(n); return n >= 1e9 ? statsNum.format(n / 1e9) + "B" : n >= 1e6 ? statsNum.format(n / 1e6) + "M" : n >= 1e4 ? statsNum.format(n / 1e3) + "k" : String(Math.round(n)) }
+function fmtUSD(cents){ return cents == null ? "—" : "$" + (num(cents) / 100).toFixed(num(cents) < 100 ? 3 : 2).replace(/(\.\d\d)0$/, "$1") }
+function fmtSecs(x){ if (x == null) return "—"; const v = num(x); return v < 60 ? `${Math.round(v)}s` : ago(v / 3600) }
+function fmtPct(r){ return r == null ? "—" : `${Math.round(num(r) * 100)}%` }
+const statsRepo = r => r.repo || (r.repo_h ? "Unnamed repo" : "No repo");
+const statsWho = r => r.model && r.model !== "default" ? `${r.harness} · ${r.model}` : r.harness;
+function statsTrap(e){
+  if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); statsOpen(false); return }
+  if (e.key !== "Tab") return;
+  const sh = document.querySelector("#stats .sheet"); if (!sh) return;
+  const fs = [...sh.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])")];
+  if (!fs.length) { e.preventDefault(); sh.focus(); return }
+  const first = fs[0], last = fs[fs.length - 1], cur = document.activeElement;
+  if (e.shiftKey ? (cur === first || cur === sh || !sh.contains(cur)) : (cur === last || !sh.contains(cur))) {
+    e.preventDefault(); (e.shiftKey ? last : first).focus();
+  }
+}
+function statsOpen(open){
+  document.getElementById("stats")?.remove();
+  if (!open) { ui.stats = null; footer(); document.getElementById("stats-btn")?.focus(); return }
+  ui.stats = {window: (ui.stats && ui.stats.window) || "7d", status: "loading", data: null, err: null, req: 0};
+  document.body.append(h("div", {class:"sheetbg", id:"stats", onclick: e => e.target === e.currentTarget && statsOpen(false), onkeydown: statsTrap},
+    h("div", {class:"sheet stats", role:"dialog", "aria-modal":"true", "aria-labelledby":"stats-t", tabindex:"-1"})));
+  statsAsk(); statsRender(); footer();
+  document.querySelector("#stats .sheet").focus();
+}
+function statsAsk(){
+  const st = ui.stats; if (!st) return;
+  st.status = "loading"; st.err = null; st.req = (statsAsk.seq = (statsAsk.seq || 0) + 1);
+  const req = st.req, w = st.window;
+  setTimeout(() => { if (ui.stats === st && st.req === req && st.status === "loading") gotStats({window: w, error: "no answer from the host", _req: req}) }, STATS_WAIT);
+  post({cmd: "stats", window: w});
+}
+function gotStats(r){
+  const st = ui.stats; if (!st || !r || r.window !== st.window || (r._req && r._req !== st.req)) return;  // a late answer for the other window
+  if (r.error) { st.status = "error"; st.err = String(r.error) } else { st.status = "ok"; st.data = r }
+  statsRender();
+}
+function statsWindow(w){ const st = ui.stats; if (!st || st.window === w) return; st.window = w; st.data = null; statsAsk(); statsRender() }
+function statsSpendBars(rows){  // one bar per (repo, harness): tokens; Claude's exact cost beside it, never another's
+  const by = {};
+  for (const r of rows) {
+    const k = statsRepo(r) + "\u0000" + r.harness, b = by[k] || (by[k] = {repo: statsRepo(r), harness: r.harness, tokens: 0, cost: null});
+    b.tokens += num(r.in_tokens) + num(r.out_tokens);
+    if (r.cost_cents != null) b.cost = num(b.cost) + num(r.cost_cents);
+  }
+  const bars = Object.values(by).sort((a, b) => b.tokens - a.tokens).slice(0, 12), max = Math.max(1, ...bars.map(b => b.tokens));
+  if (!bars.length) return h("p", {class:"sempty"}, "No chat turns or automation runs in this window.");
+  return h("div", {class:"schart", role:"list", "aria-label":"Tokens by repo and harness"}, bars.map(b => h("div", {class:"srow", role:"listitem", "data-harness": b.harness},
+    h("span", {class:"slab", title: `${b.repo} · ${b.harness}`}, h("span", {class:"srepo"}, b.repo), h("span", {class:"sharn dim"}, ` · ${b.harness}`)),
+    h("span", {class:"sval"}, `${fmtTokens(b.tokens)} tokens` + (b.cost != null ? ` · ${fmtUSD(b.cost)}` : "")),
+    s("svg", {class:"strack", viewBox:"0 0 100 8", preserveAspectRatio:"none", "aria-hidden":"true"},
+      s("rect", {x: 0, y: 0, width: Math.max(1, 100 * b.tokens / max).toFixed(2), height: 8, class:"sfill"})))));
+}
+function statsSpend(sp){
+  const tk = Object.entries(sp.tokens_by_harness || {}), tot = tk.reduce((a, [, t]) => a + num(t.in_tokens) + num(t.out_tokens), 0);
+  return h("section", {class:"ssec", "aria-labelledby":"stats-spend"}, h("h3", {id:"stats-spend"}, "Spend and token burn"),
+    h("div", {class:"stiles"},
+      h("div", {class:"stile", id:"stats-usd"}, h("b", {}, sp.claude_usd == null ? "—" : fmtUSD(sp.claude_usd * 100)),
+        h("span", {}, "USD (Claude exact)"), h("small", {}, sp.claude_cost_n ? `${sp.claude_cost_n} run${sp.claude_cost_n === 1 ? "" : "s"} reported a cost` : "No Claude cost reported")),
+      h("div", {class:"stile", id:"stats-tokens"}, h("b", {}, fmtTokens(tot)), h("span", {}, "Tokens in and out"),
+        h("small", {}, tk.length ? tk.map(([k, t]) => `${k} ${fmtTokens(num(t.in_tokens) + num(t.out_tokens))}`).join(" · ") : "None reported"))),
+    statsSpendBars(arr(sp.rows)),
+    h("p", {class:"snote"}, "Only Claude reports its own cost. Other harnesses show tokens, and Greenlight doesn't put a price on them."));
+}
+const statsN = n => h("span", {class:"n"}, `n ${num(n)}`);
+function statsCell(v, n){ return h("td", {}, n ? v : "—", n ? statsN(n) : null) }
+function statsScore(cards){
+  const head = ["Harness", "Dispatches", "First-pass audit", "Verify grade", "Rounds to merge", "Retries", "Tokens", "USD (Claude exact)"];
+  return h("section", {class:"ssec", "aria-labelledby":"stats-card"}, h("h3", {id:"stats-card"}, "Harness scorecard"),
+    cards.length ? h("div", {class:"stable"}, h("table", {id:"stats-score"},
+      h("thead", {}, h("tr", {}, head.map(x => h("th", {scope:"col"}, x)))),
+      h("tbody", {}, cards.map(c => h("tr", {"data-harness": c.harness},
+        h("th", {scope:"row"}, statsWho(c)),
+        h("td", {}, String(num(c.dispatches))),
+        statsCell(fmtPct(c.audit.first_pass_rate), c.audit.first_n),
+        statsCell(c.verify.avg_score == null ? "—" : `${num(c.verify.avg_score).toFixed(1)} / 5`, c.verify.score_n),
+        statsCell(c.rounds.avg == null ? "—" : num(c.rounds.avg).toFixed(1), c.rounds.n),
+        h("td", {}, String(num(c.retries))),
+        h("td", {}, c.turns ? fmtTokens(num(c.in_tokens) + num(c.out_tokens)) : "—"),
+        h("td", {class: c.cost_cents == null ? "dim" : ""}, c.cost_cents == null ? "—" : fmtUSD(c.cost_cents)))))))
+    : h("p", {class:"sempty"}, "No dispatches, audits or verifications in this window."));
+}
+function statsDwell(dw){
+  const steps = arr(dw && dw.steps).filter(x => x.n || x.asks);
+  return h("section", {class:"ssec", "aria-labelledby":"stats-dwell"}, h("h3", {id:"stats-dwell"}, "Where workspaces wait"),
+    steps.length ? h("ul", {class:"slist", id:"stats-steps"}, steps.map(x => h("li", {},
+      h("b", {}, x.step), h("span", {class:"sp"}),
+      x.n ? h("span", {class:"smet"}, `p50 ${fmtSecs(x.p50)} · p95 ${fmtSecs(x.p95)}`, statsN(x.n)) : null,
+      x.asks ? h("span", {class:"smet dim"}, `${x.asks} question${x.asks === 1 ? "" : "s"}`) : null)))
+      : h("p", {class:"sempty"}, "No step changes recorded in this window."));
+}
+function statsSpots(spots){
+  return h("section", {class:"ssec", "aria-labelledby":"stats-retry"}, h("h3", {id:"stats-retry"}, "Retry hotspots"),
+    spots.length ? h("ul", {class:"slist", id:"stats-spots"}, spots.map(x => {
+      const who = `${statsRepo(x)} · ${x.harness}`;
+      return h("li", {}, h("b", {}, x.step), h("span", {class:"swho dim", title: who}, who), h("span", {class:"sp"}),
+        h("span", {class:"smet"}, `${x.retries} retr${x.retries === 1 ? "y" : "ies"}`),
+        h("span", {class:"smet dim"}, `on ${x.workspaces} workspace${x.workspaces === 1 ? "" : "s"}`));
+    }))
+      : h("p", {class:"sempty"}, "No step was dispatched twice on the same workspace."));
+}
+function statsBody(st){
+  if (st.status === "error" && !st.data) return h("div", {class:"sstate", role:"alert"}, h("p", {}, `Couldn't load stats: ${short(st.err, 160)}`),
+    h("button", {class:"btn", id:"stats-retry-btn", onclick: () => { statsAsk(); statsRender() }}, "Retry"));
+  if (!st.data) return h("div", {class:"sstate", "aria-busy":"true"}, h("p", {class:"dim"}, "Loading…"));
+  const d = st.data, src = d.sources || {};
+  if (!num(src.events) && !num(src.runs) && !num(src.decisions)) return h("div", {class:"sstate", id:"stats-empty"},
+    h("p", {}, `Nothing recorded in the last ${d.window === "30d" ? "30" : "7"} days.`), h("p", {class:"dim"}, "These fill in as agents run, audits pass and steps move."));
+  return [statsSpend(d.spend || {}), statsScore(arr(d.scorecard)), statsDwell(d.dwell), statsSpots(arr(d.hotspots)),
+    h("p", {class:"snote"}, `From ${num(src.events)} events, ${num(src.runs)} automation runs and ${num(src.decisions)} questions. A small n is a hint, not a result.`)];
+}
+function statsRender(){
+  const st = ui.stats, el = document.querySelector("#stats .sheet"); if (!st || !el) return;
+  const act = document.activeElement, had = act && el.contains(act), win = had && act.dataset && act.dataset.window;
+  const id = had && act.id, close = had && act.getAttribute("aria-label") === "Close";
+  el.replaceChildren(
+    h("div", {class:"shd"}, h("h2", {id:"stats-t", style:"flex-grow:1"}, "Stats"),
+      h("div", {class:"seg", role:"group", "aria-label":"Window"}, ["7d", "30d"].map(w =>
+        h("button", {"aria-pressed": String(st.window === w), "data-window": w, onclick: () => statsWindow(w)}, w === "7d" ? "7 days" : "30 days"))),
+      h("button", {class:"btn ico", "aria-label":"Close", onclick: () => statsOpen(false)}, icon("close", 14))),
+    ...[statsBody(st)].flat());
+  if (had) ((win && el.querySelector(`[data-window="${win}"]`)) || (close && el.querySelector("button[aria-label='Close']")) || (id && document.getElementById(id)) || el).focus();
+}
 
 /* ---------- All output: the agent's recorded log (or transcript) over the whole window, refreshed while it's open ----------
    It lives outside #main, so a snapshot's re-render never resets it: new entries are appended, the scroll stays where you left it.
@@ -3489,7 +3636,7 @@ function sheetSpec(){
     ask ? [ask.p, ask.rev || 0, ask.qs.map(q => q.id)] : null])};
 }
 function syncSheet(){  // keep the open sheet mounted across renders so .sheet's open animation doesn't replay or drop hover/clicks
-  const spec = sheetSpec(), oldBg = document.querySelector("body > .sheetbg");
+  const spec = sheetSpec(), oldBg = document.querySelector("body > .sheetbg:not(#stats)");
   if (!spec) { if (oldBg) oldBg.remove(); return false }
   if (oldBg && oldBg.dataset.sheetKey === spec.key) {
     if (oldBg._sheetSig === spec.sig) return false;
@@ -3538,6 +3685,7 @@ function render(){
 function sigOf(p){ return p ? [p.was || p.state, p.step, p.owner, p.agent.state].join("|") : "" }  // a lift isn't a reason to re-fetch the page
 function openPage(name){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
+  if (ui.stats) statsOpen(false);
   ui.page = {name, resp: null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name))};
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
@@ -4302,6 +4450,7 @@ window.mc = {
     if (id === "focusSearch") { const q = document.getElementById("q"); if (q && !q.readOnly) { q.focus(); return true } return false }
     return false;
   },
+  stats(r){ gotStats(r) },  // dash.py stats, for the Stats sheet
   focus: () => ({page: ui.page?.name || "", view: ui.view, paths: viewPaths(), repos: ui.paths && arr(ui.repos)}),  // for Chief: what this window shows (paths: its projects' workspaces, repos: their repos, so a workspace made after this is in it too; null for all)
   pick(names, open){  // the hexes Chief's last reply is about; [] clears. Just one on screen: its card opens too, unless open is false (the app wasn't sure enough)
     const was = ui.picked; ui.picked = new Set(arr(names)); render();
@@ -4462,13 +4611,14 @@ window.mc = {
 document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
-  if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
+  if (e.key === "Escape" && ui.stats) statsOpen(false);
+  else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && ui.answering) closeAnswer();
   else if (e.key === "Escape" && ui.task.sheet) { ui.task.sheet = null; render() }
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.drill) drill(null);
-  else if (e.key === "/" && !ui.page && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
+  else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { renderMain(); footer() }, 60) });
 setInterval(() => { if (!document.hidden) footer() }, 5000);

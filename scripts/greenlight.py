@@ -1076,6 +1076,7 @@ def _emit_verify_diag(project, iid, rec):
     gates = rec.get("gates") or grade.get("gates") or []
     fields = {
         "mr_h": diag.h(f"{project}#{iid}"),
+        "repo_h": diag.h(project),
         "verdict": rec.get("verdict") or "unknown",
         "round": int(rec.get("round") or 0),
         "defects": len(rec.get("defects") or []),

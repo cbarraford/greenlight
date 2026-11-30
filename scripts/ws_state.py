@@ -625,6 +625,39 @@ def decision_records():
     return records
 
 
+def _step(stage):
+    """The lifecycle step in a stage string ("4.3 threads/agent" -> "threads")."""
+    return (stage or "").split(" ")[-1].split("/")[0]
+
+
+def step_since(transitions, step):
+    """When the run of `step` that ends at the newest transition began (transitions are newest first), or None."""
+    since = None
+    for t in transitions:
+        if _step(t.get("to")) != step:
+            break
+        since = t.get("ts")
+    return since
+
+
+def emit_step_move(row, transitions, old_stage, new_stage, now):
+    """One `step_move` diag event when a workspace leaves a step: how long it sat there (diag.py bench's dwell times).
+    Never raises; the names go hashed, a custom step as "custom" plus its hash."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import diag
+        old, new = _step(old_stage), _step(new_stage)
+        since = step_since(transitions, old)
+        step_tok, step_h = diag.step_token(old)
+        path = row.get("path")
+        diag.event("step_move", ws_h=diag.h(row.get("name")), repo_h=diag.h(row.get("project")),
+                   wt_h=diag.h(os.path.realpath(path)) if path else None,
+                   step=step_tok, step_h=step_h, to=diag.step_token(new)[0],
+                   secs=max(0, now - since) if isinstance(since, (int, float)) else None)
+    except Exception:  # noqa: BLE001 - the trail never breaks the card
+        pass
+
+
 def observe(row, contract=None, recs=None):
     """Refresh one card from a scan row. Returns (card, transition) where transition is (old stage, new stage) or None."""
     name = row["name"]
@@ -786,6 +819,8 @@ def observe(row, contract=None, recs=None):
         _observe_steward(c, row, old_mr, new_situation[3], sha, new_target or "")
         if moved:
             prev_stage = c["last_stage"]
+            if step_changed:
+                emit_step_move(row, c["transitions"], prev_stage, stage, now)
             c["transitions"] = [{"ts": now, "from": prev_stage, "to": stage}] + c["transitions"]
             c["last_stage"] = stage
             append_activity(c, f"{prev_stage or '(new)'} → {stage}", kind="stage",

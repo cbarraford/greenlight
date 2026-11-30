@@ -1,0 +1,286 @@
+"""Tests for scripts/bench.py (diag.py bench) and dash.py stats: the harness scorecard, spend, dwell and retry hotspots,
+from a synthetic trail in a tempdir GREENLIGHT_HOME."""
+import json
+import os
+import time
+
+import pytest
+
+import bench
+import dash
+import decisions as decisions_mod
+import diag
+import orchestrate
+import ws_state
+
+NOW = 1_800_000_000.0
+DAY = 86400
+WS1, WS2, WS3 = "a1b2c3d4e5", "b1b2c3d4e5", "c1b2c3d4e5"
+WT1, WT2, WT3 = "d1b2c3d4e5", "e1b2c3d4e5", "f1b2c3d4e5"
+MR1, MR2 = "aa11bb22cc", "bb11bb22cc"
+REPO_A, REPO_B = "ab12cd34ef", "ba12cd34ef"
+
+
+def ev(ts, kind, **f):
+    return {"ts": NOW - ts, "v": "abc1234", "comp": "t", "pid": 1, "kind": kind, **f}
+
+
+def dispatch(ts, ws, wt, mr, repo, step, harness):
+    return ev(ts, "orch", did="dispatched", ws_h=ws, wt_h=wt, mrid_h=mr, repo_h=repo, step=step, harness=harness)
+
+
+def write(f, recs):
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+
+@pytest.fixture()
+def home(gl_home, monkeypatch):
+    monkeypatch.setattr(diag, "app_path", lambda: gl_home / "no-app.jsonl")  # never the real app's log
+    monkeypatch.setattr(diag, "_leak", False)
+    return gl_home
+
+
+def trail():
+    """Two harnesses on two repos: claude passes audit first time and merges in 2 rounds; codex retries threads twice."""
+    return [
+        dispatch(9 * 3600, WS1, WT1, MR1, REPO_A, "ci_green", "claude"),
+        ev(8.5 * 3600, "audit", op="gate", gate="push", verdict="pass", wt_h=WT1, repo_h=REPO_A, harness="claude", ok=True, secs=40),
+        ev(8 * 3600, "verify", mr_h=MR1, repo_h=REPO_A, verdict="pass", round=0, score=4.5),
+        ev(7 * 3600, "step_move", ws_h=WS1, repo_h=REPO_A, step="ci_green", to="threads", secs=1200),
+        dispatch(6 * 3600, WS1, WT1, MR1, REPO_A, "threads", "claude"),
+        ev(5 * 3600, "step_move", ws_h=WS1, repo_h=REPO_A, step="threads", to="done", secs=3600),
+        dispatch(9 * 3600, WS2, WT2, MR2, REPO_B, "threads", "codex"),
+        ev(8.9 * 3600, "audit", op="gate", gate="push", verdict="blocked", wt_h=WT2, ok=True, secs=30),  # no harness: from the dispatch
+        ev(8.8 * 3600, "audit", op="gate", gate="push", verdict="pass", wt_h=WT2, ok=True, secs=30),
+        dispatch(8 * 3600, WS2, WT2, MR2, REPO_B, "threads", "codex"),
+        dispatch(7 * 3600, WS2, WT2, MR2, REPO_B, "threads", "codex"),
+        ev(6.5 * 3600, "verify", mr_h=MR2, repo_h=REPO_B, verdict="fail", round=1, score=2.5),
+        ev(6 * 3600, "step_move", ws_h=WS2, repo_h=REPO_B, step="threads", to="approved", secs=7200),
+        ev(3 * 3600, "chat_turn", harness="claude", model="opus", ok=True, in_tokens=1000, out_tokens=200, cost_cents=12.5),
+        ev(2 * 3600, "chat_turn", harness="codex", model="gpt-5", ok=True, in_tokens=5000, out_tokens=700),
+        ev(1 * 3600, "chat_turn", harness="codex", model="gpt-5", ok=True, in_tokens=4000, out_tokens=300, cost_cents=99),  # never priced
+        ev(40 * DAY, "chat_turn", harness="claude", model="opus", in_tokens=10 ** 6, cost_cents=5000),  # outside the window
+    ]
+
+
+def runs():
+    return [{"name": "nightly", "ts": NOW - 4 * 3600, "status": "ok", "engine": "claude", "model": "sonnet", "in_tokens": 300,
+             "out_tokens": 30, "cost_cents": 2.25, "repo_h": REPO_A, "summary": "free text that must never show"},
+            {"name": "sweep", "ts": NOW - 3 * 3600, "status": "ok", "engine": "gemini", "model": "pro", "in_tokens": 800, "out_tokens": 80},
+            {"name": "tick", "ts": NOW - 3 * 3600, "status": "ok", "engine": "orchestrator"}]
+
+
+def decisions():
+    return [{"id": "q1", "ts": NOW - 6 * 3600, "answered": NOW - 5.5 * 3600, "step": "threads", "repo": "acme/widgets",
+             "question": "Resolve the thread or leave it?", "answer": "resolve"},
+            {"id": "q2", "ts": NOW - 2 * 3600, "step": "my_private_stage", "repo": "acme/widgets", "question": "Deploy?"}]
+
+
+def setup(home, rotated=True):
+    t = trail()
+    if rotated:  # the older half sits in the rotated file: read() merges it back in
+        write(diag.path().with_name("events.jsonl.1"), t[:6])
+        write(diag.path(), t[6:])
+    else:
+        write(diag.path(), t)
+    write(home / "auto" / "runs.jsonl", runs())
+    write(home / "decisions.jsonl", decisions())
+
+
+def compute(days=30):
+    return bench.compute(NOW - days * DAY, now=NOW)
+
+
+def card(out, harness, model="default"):
+    return next(c for c in out["scorecard"] if c["harness"] == harness and c["model"] == model)
+
+
+def test_scorecard_audit_verify_rounds_retries(home):
+    setup(home)
+    out = compute()
+    cl, cx = card(out, "claude"), card(out, "codex")
+    assert out["sources"]["dispatches"] == 5 and out["sources"]["runs"] == 3 and out["sources"]["decisions"] == 2
+    assert (cl["dispatches"], cl["workspaces"], cl["retries"]) == (2, 1, 0)
+    assert (cx["dispatches"], cx["workspaces"], cx["retries"]) == (3, 1, 2)
+    assert cl["audit"] == {"n": 1, "pass_rate": 1.0, "first_n": 1, "first_pass_rate": 1.0}
+    assert cx["audit"] == {"n": 2, "pass_rate": 0.5, "first_n": 1, "first_pass_rate": 0.0}  # blocked first, attributed via wt_h
+    assert cl["verify"] == {"n": 1, "pass_rate": 1.0, "score_n": 1, "avg_score": 4.5}
+    assert cx["verify"] == {"n": 1, "pass_rate": 0.0, "score_n": 1, "avg_score": 2.5}
+    assert cl["rounds"] == {"n": 1, "avg": 2.0}  # merged (done) after two dispatches
+    assert cx["rounds"] == {"n": 0, "avg": None}  # never reached done: no rounds, and no made-up average
+
+
+def test_spend_keeps_claude_cost_exact_and_never_prices_others(home):
+    setup(home)
+    sp = compute()["spend"]
+    by = {(r["harness"], r["model"], r["source"]): r for r in sp["rows"]}
+    assert by[("claude", "opus", "chat")]["cost_cents"] == 12.5
+    assert by[("claude", "sonnet", "automation")]["cost_cents"] == 2.25 and by[("claude", "sonnet", "automation")]["repo_h"] == REPO_A
+    assert by[("codex", "gpt-5", "chat")]["cost_cents"] is None  # its cost_cents field is ignored: tokens only
+    assert by[("codex", "gpt-5", "chat")]["in_tokens"] == 9000 and by[("codex", "gpt-5", "chat")]["n"] == 2
+    assert by[("gemini", "pro", "automation")]["cost_cents"] is None
+    assert not any(r["harness"] == "orchestrator" for r in sp["rows"])
+    assert sp["claude_usd"] == round((12.5 + 2.25) / 100, 4) and sp["claude_cost_n"] == 2
+    assert sp["tokens_by_harness"]["codex"] == {"n": 2, "in_tokens": 9000, "out_tokens": 1000}
+    assert all(c["cost_cents"] is None for c in compute()["scorecard"] if c["harness"] != "claude")
+
+
+def test_window_excludes_old_events(home):
+    setup(home)
+    assert compute(30)["spend"]["claude_usd"] == round(14.75 / 100, 4)  # the 40-day-old $50 turn isn't in it
+    assert compute(60)["spend"]["claude_usd"] == round(5014.75 / 100, 4)
+
+
+def test_automation_events_used_only_without_runs_jsonl(home):
+    write(diag.path(), [ev(100, "automation", engine="claude", model="sonnet", status="ok", in_tokens=10, cost_cents=1.5),
+                        ev(100, "automation", status="failed")])  # a tick's failure: no engine, no run
+    sp = compute()["spend"]
+    assert [(r["harness"], r["n"], r["cost_cents"]) for r in sp["rows"]] == [("claude", 1, 1.5)]
+    write(home / "auto" / "runs.jsonl", runs()[:1])
+    sp = compute()["spend"]
+    assert [(r["harness"], r["cost_cents"]) for r in sp["rows"]] == [("claude", 2.25)]  # runs.jsonl wins; never both
+
+
+def test_dwell_hotspots_and_asks(home):
+    setup(home)
+    out = compute()
+    steps = {s["step"]: s for s in out["dwell"]["steps"]}
+    assert steps["threads"]["n"] == 2 and steps["threads"]["p50"] in (3600, 7200) and steps["threads"]["p95"] == 7200
+    assert steps["ci_green"] == {"step": "ci_green", "n": 1, "p50": 1200, "p95": 1200, "asks": 0, "answer": {"n": 0, "p50": None, "p95": None}}
+    assert steps["threads"]["asks"] == 1 and steps["threads"]["answer"]["n"] == 1 and steps["threads"]["answer"]["p50"] == 1800
+    assert steps["custom"]["asks"] == 1 and steps["custom"]["n"] == 0  # a custom stage name becomes "custom"
+    assert out["dwell"]["steps"][0]["step"] == "threads"  # the slowest p95 first
+    assert out["hotspots"] == [{"step": "threads", "repo_h": REPO_B, "harness": "codex", "retries": 2, "workspaces": 1, "worst": 3}]
+
+
+def test_steps_rows_by_harness_step_repo(home):
+    setup(home)
+    rows = {(r["harness"], r["step"], r["repo_h"]): r for r in compute()["steps"]}
+    assert rows[("codex", "threads", REPO_B)]["dispatches"] == 3 and rows[("codex", "threads", REPO_B)]["retries"] == 2
+    assert rows[("codex", "threads", REPO_B)]["audit"] == {"n": 2, "pass_rate": 0.5}
+    assert rows[("claude", "ci_green", REPO_A)]["verify"]["avg_score"] == 4.5
+
+
+def test_every_rate_has_its_n(home):
+    setup(home)
+    out = compute()
+    for c in out["scorecard"]:
+        assert "n" in c["audit"] and "first_n" in c["audit"] and "n" in c["verify"] and "score_n" in c["verify"] and "n" in c["rounds"]
+        for rate, n in ((c["audit"]["pass_rate"], c["audit"]["n"]), (c["verify"]["avg_score"], c["verify"]["score_n"]),
+                        (c["rounds"]["avg"], c["rounds"]["n"])):
+            assert (rate is None) == (n == 0)
+
+
+def test_output_is_hashed_and_free_of_text(home):
+    setup(home)
+    blob = json.dumps(compute())
+    for private in ("acme/widgets", "free text", "Resolve the thread", "my_private_stage", "nightly", "Deploy?"):
+        assert private not in blob
+
+
+def test_empty_trail(home):
+    out = compute()
+    assert out["scorecard"] == [] and out["steps"] == [] and out["hotspots"] == [] and out["dwell"]["steps"] == []
+    assert out["spend"]["rows"] == [] and out["spend"]["claude_usd"] is None and out["sources"]["events"] == 0
+
+
+def test_bad_lines_are_skipped(home):
+    diag.path().parent.mkdir(parents=True, exist_ok=True)
+    diag.path().write_text('not json\n{"ts": "x", "kind": "orch"}\n[1]\n' + json.dumps(dispatch(10, WS1, WT1, MR1, REPO_A, "plan", "claude")) + "\n")
+    (home / "auto").mkdir(exist_ok=True)
+    (home / "auto" / "runs.jsonl").write_text('{"ts": "bad"}\nnope\n')
+    assert card(compute(), "claude")["dispatches"] == 1
+
+
+def test_cli_json(home, capsys, monkeypatch):
+    write(diag.path(), [ev(-time.time() + NOW + 60, "chat_turn", harness="claude", model="opus", in_tokens=5, cost_cents=1.0)])
+    diag.main(["bench", "--since", "1d", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["spend"]["claude_cost_n"] == 1 and out["days"] == 1.0
+
+
+def test_event_helpers(home):
+    assert diag.step_token("threads") == ("threads", None)
+    tok, hh = diag.step_token("secret_stage")
+    assert tok == "custom" and diag.HASH.fullmatch(hh)
+    assert diag.step_token("") == (None, None)
+    assert diag.harness_env({"CLAUDECODE": "1"}) == "claude"
+    assert diag.harness_env({"CODEX_THREAD_ID": "x"}) == "codex"
+    assert diag.harness_env({}) is None
+    assert diag.REMOTE_RE.search("git@" + "gitlab.com:acme/widgets.git")[1] == "acme/widgets"
+    assert diag.REMOTE_RE.search("https://github.com/octo/greenlight")[1] == "octo/greenlight"
+    assert diag.repo_of(None) is None and diag.repo_of(str(home / "nope")) is None
+
+
+def test_step_move_event(home):
+    tr = [{"ts": NOW - 100, "from": "4.1 threads/agent", "to": "4.3 threads/me"},
+          {"ts": NOW - 500, "from": "3.2 ci_green/ci", "to": "4.1 threads/agent"},
+          {"ts": NOW - 900, "from": None, "to": "3.2 ci_green/ci"}]
+    assert ws_state.step_since(tr, "threads") == NOW - 500
+    ws_state.emit_step_move({"name": "ws", "project": "acme/widgets", "path": str(home)}, tr, "4.3 threads/me", "4.5 approved/me", NOW)
+    ws_state.emit_step_move({"name": "ws", "project": "acme/widgets"}, [], "4.3 my_stage/me", "5.3 done/done", NOW)
+    e1, e2 = [json.loads(x) for x in diag.path().read_text().splitlines()]
+    assert e1["kind"] == "step_move" and e1["step"] == "threads" and e1["to"] == "approved" and e1["secs"] == 500
+    assert e1["ws_h"] == diag.h("ws") and e1["repo_h"] == diag.h("acme/widgets") and e1["wt_h"] == diag.h(os.path.realpath(str(home)))
+    assert e2["step"] == "custom" and diag.HASH.fullmatch(e2["step_h"]) and e2["to"] == "done" and "secs" not in e2
+    assert "acme" not in diag.path().read_text()
+
+
+def test_dispatch_diag_attribution(home):
+    row = {"project": "acme/widgets", "path": str(home), "mr": {"iid": 7}}
+    d = orchestrate._dispatch_diag({"did": "dispatched codex (rereview)"}, row)
+    assert d == {"harness": "codex", "repo_h": diag.h("acme/widgets"), "wt_h": diag.h(os.path.realpath(str(home))),
+                 "mrid_h": diag.h("acme/widgets#7")}
+    assert orchestrate._dispatch_diag({"did": "dispatched someone-else"}, None) == {"harness": None}
+    assert orchestrate._dispatch_diag({"did": "ran glab mr merge"}, None) == {"harness": None}
+
+
+def test_dash_stats_resolves_repo_names(home, monkeypatch):
+    monkeypatch.setattr(decisions_mod, "STATE", home)
+    setup(home)
+    (home / "last.json").write_text(json.dumps({"rows": [{"project": "acme/widgets"}]}))
+    (home / "repos.json").write_text(json.dumps(["/tmp/archived-repo"]))
+    monkeypatch.setattr(diag, "repo_of", lambda p: "acme/archived" if p == "/tmp/archived-repo" else None)
+    real = bench.compute
+    monkeypatch.setattr(bench, "compute", lambda after: real(NOW - 7 * DAY, now=NOW))
+    out = dash.stats("7d")
+    assert out["window"] == "7d"
+    assert {r.get("repo") for r in out["hotspots"]} == {None}  # REPO_B is a synthetic hash: no name for it
+    names = dash._repo_names()
+    assert names[diag.h("acme/widgets")] == "acme/widgets"
+    assert names[diag.h("acme/archived")] == "acme/archived"
+    with pytest.raises(KeyError):
+        dash.stats("1y")
+
+
+def test_missing_ws_hash_not_counted_as_retry_or_hotspot(home):
+    write(diag.path(), [
+        dispatch(300, None, WT1, MR1, REPO_A, "threads", "codex"),
+        dispatch(200, None, WT2, MR2, REPO_A, "threads", "codex"),
+    ])
+    out = compute()
+    cx = card(out, "codex")
+    assert cx["dispatches"] == 2 and cx["retries"] == 0 and cx["workspaces"] == 0
+    assert out["hotspots"] == []
+
+
+def test_nonfinite_and_negative_values_are_ignored(home):
+    diag.path().parent.mkdir(parents=True, exist_ok=True)
+    diag.path().write_text(
+        f'{{"ts": {NOW - 60}, "kind": "chat_turn", "harness": "claude", "model": "opus", "in_tokens": NaN, "out_tokens": -5, "cost_cents": Infinity}}\n'
+        f'{{"ts": {NOW - 50}, "kind": "step_move", "ws_h": "{WS1}", "step": "threads", "to": "done", "secs": -10}}\n'
+        f'{{"ts": {NOW - 40}, "kind": "step_move", "ws_h": "{WS1}", "step": "threads", "to": "done", "secs": 120}}\n'
+    )
+    out = compute()
+    row = out["spend"]["rows"][0]
+    assert row["in_tokens"] == 0 and row["out_tokens"] == 0 and row["cost_cents"] is None and row["cost_n"] == 0
+    assert out["dwell"]["steps"][0]["n"] == 1 and out["dwell"]["steps"][0]["p50"] == 120
+    assert json.loads(json.dumps(out, allow_nan=False))  # strictly valid JSON
+
+
+def test_bench_main_cli(home, capsys):
+    write(diag.path(), [ev(-time.time() + NOW + 60, "chat_turn", harness="claude", model="opus", in_tokens=10, cost_cents=2.0)])
+    bench.main(["--since", "1d"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["spend"]["claude_cost_n"] == 1

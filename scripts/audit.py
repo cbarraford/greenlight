@@ -1845,7 +1845,10 @@ if __name__ == "__main__":
     op = next((a for a in sys.argv[1:] if a in ("checked-merge", "merge", "publish", "gate", "review")), None)  # known ops only: never a value
     gate = next((a for a in sys.argv[sys.argv.index("gate") + 1:][:1] if a in ("post", "pr", "push")), None) if op == "gate" else None
     tee = sys.stdout = _Tee(sys.stdout)
-    with diag.span("audit", op=op, gate=gate) as d:
+    where_at = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--path=")),
+                    sys.argv[sys.argv.index("--path", 1) + 1] if "--path" in sys.argv[1:-1] else ".")
+    top = diag.toplevel(where_at) if op in ("gate", "review") else None  # who ran it and where: bench.py's first-pass rate
+    with diag.span("audit", op=op, gate=gate, harness=diag.harness_env(), wt_h=diag.h(top), repo_h=diag.h(diag.repo_of(top))) as d:
         rc = main()
         d.update(rc=rc if isinstance(rc, int) else None, verdict="pass" if not rc else "blocked",
                  **({"reason": block_reason(tee.buf.getvalue())} if rc else {}))

@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""bench: the outcome scorecard behind `diag.py bench`, from the trails Greenlight already keeps.
+
+    diag.py bench [--since 30d] [--json]      (or bench.py [--since 30d])
+
+It correlates, oldest first:
+    diag/events.jsonl (and its rotated .1-.3)  orch dispatches (harness, step, repo_h, wt_h), audit spans (verdict, harness,
+                                               wt_h), verify events (score, verdict), step_move (seconds in a step), chat_turn
+    auto/runs.jsonl                            automation runs: engine, model, tokens, Claude's cost
+    decisions.jsonl                            the questions put to you, by step (only the step, the repo hashed and the times)
+
+and returns, all hashed or enum-like, every rate and average beside its sample count `n`:
+    spend       tokens in and out per (harness, model, repo_h, source); cost only where the harness reports it itself
+                (Claude: `cost_cents`). Codex, Gemini, agy and the rest report tokens only, and nothing here prices them.
+    scorecard   per (harness, model): dispatches, retries, first-pass audit rate, verify grade, rounds to merge, tokens
+    steps       per (harness, step, repo_h): dispatches, retries, audits, verify grades
+    dwell       per step: p50 / p95 seconds a workspace sat there before moving on, and how many questions it raised
+    hotspots    where the same step was dispatched again on the same workspace, most retries first
+
+Attribution: an audit names its harness from the agent CLI's environment, else the worktree's latest dispatch (wt_h);
+a verify event goes to the MR's latest dispatch (mrid_h); a workspace that reached `done` counts its dispatches as rounds
+for the harness that had its last one. What can't be attributed is "unknown", never guessed.
+Stdlib only; never imports greenlight.py.
+"""
+import bisect
+import contextlib
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
+
+COST_HARNESSES = frozenset({"claude"})  # the harnesses whose cost_cents is their own exact figure (DESIGN.md §11: no invented prices)
+GATE_OPS = frozenset({"gate", "review"})
+TOP = 10
+
+
+def _num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else None
+
+
+def _tok(v, fallback=None):
+    return v if isinstance(v, str) and diag.token(v) else fallback
+
+
+def _jsonl(f, after):
+    """Dict records from a JSON-lines file with a numeric ts at or after `after`; a bad line is skipped."""
+    out = []
+    with contextlib.suppress(OSError), open(f, errors="replace") as fh:
+        for line in fh:
+            with contextlib.suppress(ValueError):
+                r = json.loads(line)
+                if isinstance(r, dict) and _num(r.get("ts")) is not None and r["ts"] >= after:
+                    out.append(r)
+    return out
+
+
+def automation_runs(after):
+    return _jsonl(diag.home() / "auto" / "runs.jsonl", after)
+
+
+def decision_records(after):
+    """Only what bench needs from decisions.jsonl: when, the step (a token) and the repo (hashed). Never the text."""
+    out = []
+    for r in _jsonl(diag.home() / "decisions.jsonl", after):
+        step, _ = diag.step_token(r.get("step") if isinstance(r.get("step"), str) else None)
+        answered = _num(r.get("answered"))
+        out.append({"ts": r["ts"], "step": step, "repo_h": diag.h(r.get("repo")) if isinstance(r.get("repo"), str) else None,
+                    "wait": answered - r["ts"] if answered is not None and answered >= r["ts"] else None})
+    return out
+
+
+def dispatches(events):
+    """Every orchestrator dispatch, oldest first."""
+    return [{"ts": e["ts"], "ws_h": e.get("ws_h"), "wt_h": e.get("wt_h"), "mrid_h": e.get("mrid_h"), "repo_h": e.get("repo_h"),
+             "step": e.get("step") or "unknown", "harness": e.get("harness") or "unknown", "model": e.get("model") or "default"}
+            for e in events if e.get("kind") == "orch" and e.get("did") == "dispatched"]
+
+
+class Index:
+    """The latest dispatch on a worktree (wt_h) or MR (mrid_h) at a moment."""
+
+    def __init__(self, ds):
+        self.by: dict[tuple, list[dict[str, Any]]] = {}
+        for d in ds:
+            for k in ("wt_h", "mrid_h", "ws_h"):
+                if d.get(k):
+                    self.by.setdefault((k, d[k]), []).append(d)
+        self.ts = {k: [d["ts"] for d in v] for k, v in self.by.items()}
+
+    def latest(self, key, value, ts):
+        lst = self.by.get((key, value)) if value else None
+        if not lst:
+            return None
+        i = bisect.bisect_right(self.ts[(key, value)], ts)
+        return lst[i - 1] if i else lst[0]  # an audit before the first dispatch in the window: that worktree's agent all the same
+
+    def all(self, key, value):
+        return self.by.get((key, value), [])
+
+
+def _ratio(a, n):
+    return round(a / n, 3) if n else None
+
+
+def _avg(total, n):
+    return round(total / n, 3) if n else None
+
+
+def _spread(xs):
+    return {"n": len(xs), "p50": diag.pct(xs, .5), "p95": diag.pct(xs, .95)} if xs else {"n": 0, "p50": None, "p95": None}
+
+
+# ---- spend
+
+def _spend_row(rows, harness, model, repo_h, source):
+    key = (harness, model, repo_h, source)
+    return rows.setdefault(key, {"harness": harness, "model": model, "repo_h": repo_h, "source": source, "n": 0,
+                                 "in_tokens": 0, "out_tokens": 0, "cost_cents": None, "cost_n": 0})
+
+
+def _spend_add(rows, harness, model, repo_h, source, rec):
+    r = _spend_row(rows, harness, model, repo_h, source)
+    r["n"] += 1
+    r["in_tokens"] += max(0, int(_num(rec.get("in_tokens")) or 0))
+    r["out_tokens"] += max(0, int(_num(rec.get("out_tokens")) or 0))
+    cost = _num(rec.get("cost_cents"))
+    if harness in COST_HARNESSES and cost is not None and cost >= 0:  # another harness's cost field, if one ever appears, isn't used: tokens only
+        r["cost_cents"] = round((r["cost_cents"] or 0) + cost, 3)
+        r["cost_n"] += 1
+
+
+def spend(events, runs):
+    """Tokens and exact cost per (harness, model, repo_h, source). Automations come from runs.jsonl when it's there (the
+    complete record), else from the trail's automation events; never both, so nothing counts twice."""
+    rows: dict[tuple, dict[str, Any]] = {}
+    for e in events:
+        if e.get("kind") == "chat_turn":
+            _spend_add(rows, _tok(e.get("harness"), "unknown"), _tok(e.get("model"), "default"), None, "chat", e)
+    autos = [r for r in runs if r.get("engine") not in (None, "orchestrator")] if runs else \
+        [e for e in events if e.get("kind") == "automation" and e.get("engine") not in (None, "orchestrator")]
+    for r in autos:
+        repo_h = r.get("repo_h") if isinstance(r.get("repo_h"), str) and diag.HASH.fullmatch(r["repo_h"]) else None
+        _spend_add(rows, _tok(r.get("engine"), "unknown"), _tok(r.get("model"), "default"), repo_h, "automation", r)
+    out = sorted(rows.values(), key=lambda r: (-(r["cost_cents"] or 0), -(r["in_tokens"] + r["out_tokens"])))
+    tokens: dict[str, dict[str, int]] = {}
+    for r in out:
+        t = tokens.setdefault(r["harness"], {"n": 0, "in_tokens": 0, "out_tokens": 0})
+        for k in ("n", "in_tokens", "out_tokens"):
+            t[k] += r[k]
+    cost_n = sum(r["cost_n"] for r in out)
+    return {"rows": out, "tokens_by_harness": tokens,
+            "claude_usd": round(sum(r["cost_cents"] or 0 for r in out) / 100, 4) if cost_n else None, "claude_cost_n": cost_n}
+
+
+# ---- scorecard and per-step rows
+
+def _card(harness, model):
+    return {"harness": harness, "model": model, "dispatches": 0, "workspaces": set(), "retries": 0,
+            "audit": {"n": 0, "pass": 0, "first_n": 0, "first_pass": 0}, "verify": {"n": 0, "pass": 0, "score_n": 0, "score_sum": 0.0},
+            "rounds": {"n": 0, "sum": 0}, "turns": 0, "in_tokens": 0, "out_tokens": 0, "cost_cents": None, "cost_n": 0}
+
+
+def _audit_who(e, idx):
+    d = idx.latest("wt_h", e.get("wt_h"), e["ts"])
+    harness = _tok(e.get("harness")) or (d or {}).get("harness") or "unknown"
+    return harness, (d or {}).get("model", "default"), (d or {}).get("step", "unknown"), e.get("repo_h") or (d or {}).get("repo_h")
+
+
+def _verify_who(e, idx):
+    d = idx.latest("mrid_h", e.get("mr_h"), e["ts"])
+    return (d or {}).get("harness", "unknown"), (d or {}).get("model", "default"), (d or {}).get("step", "unknown"), \
+        e.get("repo_h") or (d or {}).get("repo_h")
+
+
+def _retry_groups(ds):
+    """(ws_h, step) -> the dispatches there: more than one is a retry."""
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    for d in ds:
+        groups.setdefault((d["ws_h"], d["step"]), []).append(d)
+    return groups
+
+
+def _add_dispatches(cards, steps, ds):
+    for (ws, _step), grp in _retry_groups(ds).items():
+        for i, d in enumerate(grp):
+            c = cards.setdefault((d["harness"], d["model"]), _card(d["harness"], d["model"]))
+            s = steps.setdefault((d["harness"], d["step"], d["repo_h"]), _step_row(d["harness"], d["step"], d["repo_h"]))
+            for x in (c, s):
+                x["dispatches"] += 1
+                x["retries"] += bool(ws) and i > 0  # the second and later dispatch on the same step of the same workspace
+                if ws:
+                    x["workspaces"].add(ws)
+
+
+def _add_audits(cards, steps, events, idx):
+    first_seen = set()
+    for e in events:
+        if e.get("kind") != "audit" or e.get("op") not in GATE_OPS or e.get("verdict") not in ("pass", "blocked"):
+            continue
+        harness, model, step, repo_h = _audit_who(e, idx)
+        ok = e["verdict"] == "pass"
+        c = cards.setdefault((harness, model), _card(harness, model))
+        s = steps.setdefault((harness, step, repo_h), _step_row(harness, step, repo_h))
+        for x in (c["audit"], s["audit"]):
+            x["n"] += 1
+            x["pass"] += ok
+        wt = e.get("wt_h")
+        if wt and wt not in first_seen:  # the worktree's first gate run in the window: did it pass without a fix?
+            first_seen.add(wt)
+            c["audit"]["first_n"] += 1
+            c["audit"]["first_pass"] += ok
+
+
+def _add_verifies(cards, steps, events, idx):
+    for e in events:
+        if e.get("kind") != "verify" or e.get("verdict") not in ("pass", "fail", "uncertain"):
+            continue
+        harness, model, step, repo_h = _verify_who(e, idx)
+        c = cards.setdefault((harness, model), _card(harness, model))
+        s = steps.setdefault((harness, step, repo_h), _step_row(harness, step, repo_h))
+        score = _num(e.get("score"))
+        for x in (c["verify"], s["verify"]):
+            x["n"] += 1
+            x["pass"] += e["verdict"] == "pass"
+            if score is not None:
+                x["score_n"] += 1
+                x["score_sum"] += score
+
+
+def _add_rounds(cards, events, idx):
+    """A workspace that reached done: its dispatches up to then are its rounds, credited to the harness of the last one."""
+    seen = set()
+    for e in events:
+        ws = e.get("ws_h")
+        if e.get("kind") != "step_move" or e.get("to") != "done" or not ws or ws in seen:
+            continue
+        mine = [d for d in idx.all("ws_h", ws) if d["ts"] <= e["ts"]]
+        if not mine:
+            continue
+        seen.add(ws)
+        last = mine[-1]
+        r = cards.setdefault((last["harness"], last["model"]), _card(last["harness"], last["model"]))["rounds"]
+        r["n"] += 1
+        r["sum"] += len(mine)
+
+
+def _add_tokens(cards, spend_rows):
+    for r in spend_rows:
+        c = cards.setdefault((r["harness"], r["model"]), _card(r["harness"], r["model"]))
+        c["turns"] += r["n"]
+        c["in_tokens"] += r["in_tokens"]
+        c["out_tokens"] += r["out_tokens"]
+        if r["cost_cents"] is not None:
+            c["cost_cents"] = round((c["cost_cents"] or 0) + r["cost_cents"], 3)
+            c["cost_n"] += r["cost_n"]
+
+
+def _step_row(harness, step, repo_h):
+    return {"harness": harness, "step": step, "repo_h": repo_h, "dispatches": 0, "retries": 0, "workspaces": set(),
+            "audit": {"n": 0, "pass": 0}, "verify": {"n": 0, "pass": 0, "score_n": 0, "score_sum": 0.0}}
+
+
+def _finish_verify(v):
+    return {"n": v["n"], "pass_rate": _ratio(v["pass"], v["n"]), "score_n": v["score_n"], "avg_score": _avg(v["score_sum"], v["score_n"])}
+
+
+def _finish_card(c):
+    a, r = c["audit"], c["rounds"]
+    return {"harness": c["harness"], "model": c["model"], "dispatches": c["dispatches"], "workspaces": len(c["workspaces"]),
+            "retries": c["retries"],
+            "audit": {"n": a["n"], "pass_rate": _ratio(a["pass"], a["n"]), "first_n": a["first_n"],
+                      "first_pass_rate": _ratio(a["first_pass"], a["first_n"])},
+            "verify": _finish_verify(c["verify"]), "rounds": {"n": r["n"], "avg": _avg(r["sum"], r["n"])},
+            "turns": c["turns"], "in_tokens": c["in_tokens"], "out_tokens": c["out_tokens"],
+            "cost_cents": c["cost_cents"], "cost_n": c["cost_n"]}
+
+
+def _finish_step(s):
+    return {"harness": s["harness"], "step": s["step"], "repo_h": s["repo_h"], "dispatches": s["dispatches"],
+            "workspaces": len(s["workspaces"]), "retries": s["retries"],
+            "audit": {"n": s["audit"]["n"], "pass_rate": _ratio(s["audit"]["pass"], s["audit"]["n"])},
+            "verify": _finish_verify(s["verify"])}
+
+
+def scorecard(events, ds, spend_rows):
+    """(per-harness/model cards, per-harness/step/repo rows)."""
+    idx = Index(ds)
+    cards: dict[tuple, dict[str, Any]] = {}
+    steps: dict[tuple, dict[str, Any]] = {}
+    _add_dispatches(cards, steps, ds)
+    _add_audits(cards, steps, events, idx)
+    _add_verifies(cards, steps, events, idx)
+    _add_rounds(cards, events, idx)
+    _add_tokens(cards, spend_rows)
+    out = sorted(map(_finish_card, cards.values()), key=lambda c: (-c["dispatches"], -c["turns"], c["harness"], c["model"]))
+    rows = sorted(map(_finish_step, steps.values()), key=lambda s: (-s["dispatches"], s["harness"], s["step"]))
+    return out, rows
+
+
+# ---- dwell and hotspots
+
+def dwell(events, decisions):
+    """Per step: how long workspaces sat in it (from step_move), and the questions asked there (decisions.jsonl)."""
+    secs: dict[str, list[float]] = {}
+    by_repo: dict[tuple, list[float]] = {}
+    asks: dict[str, int] = {}
+    waits: dict[str, list[float]] = {}
+    for e in events:
+        s = _num(e.get("secs"))
+        if e.get("kind") == "step_move" and e.get("step") and s is not None and s >= 0:
+            secs.setdefault(e["step"], []).append(s)
+            by_repo.setdefault((e["step"], e.get("repo_h")), []).append(s)
+    for d in decisions:
+        k = d["step"] or "unknown"
+        asks[k] = asks.get(k, 0) + 1
+        if d["wait"] is not None:
+            waits.setdefault(k, []).append(d["wait"])
+    steps = sorted(set(secs) | set(asks), key=lambda k: -(diag.pct(secs[k], .95) if k in secs else -1))
+    return {"steps": [{"step": k, **_spread(secs.get(k, [])), "asks": asks.get(k, 0), "answer": _spread(waits.get(k, []))} for k in steps],
+            "by_repo": sorted(({"step": k[0], "repo_h": k[1], **_spread(v)} for k, v in by_repo.items()),
+                              key=lambda r: -(r["p95"] or 0))[:TOP * 2]}
+
+
+def hotspots(ds):
+    """Steps dispatched more than once on the same workspace, by (step, repo_h, harness): most retries first."""
+    spots: dict[tuple, dict[str, Any]] = {}
+    for (ws, step), grp in _retry_groups(ds).items():
+        if not ws or len(grp) < 2:
+            continue
+        last = grp[-1]
+        k = (step, last["repo_h"], last["harness"])
+        s = spots.setdefault(k, {"step": step, "repo_h": last["repo_h"], "harness": last["harness"], "retries": 0,
+                                 "workspaces": 0, "worst": 0})
+        s["retries"] += len(grp) - 1
+        s["workspaces"] += 1
+        s["worst"] = max(s["worst"], len(grp))
+    return sorted(spots.values(), key=lambda s: (-s["retries"], -s["worst"], s["step"]))[:TOP]
+
+
+def compute(after, now=None):
+    """The whole bench payload since `after` (epoch seconds). Hashed and enum-like only, like the trail it reads."""
+    now = time.time() if now is None else now
+    events = [e for e in diag.read(after) if _num(e.get("ts")) is not None]
+    runs, decisions = automation_runs(after), decision_records(after)
+    ds = dispatches(events)
+    sp = spend(events, runs)
+    cards, steps = scorecard(events, ds, sp["rows"])
+    return {"since": round(after), "until": round(now), "days": round((now - after) / 86400, 1) if after else None,
+            "sources": {"events": len(events), "runs": len(runs), "decisions": len(decisions), "dispatches": len(ds)},
+            "spend": sp, "scorecard": cards, "steps": steps, "dwell": dwell(events, decisions), "hotspots": hotspots(ds),
+            "notes": {"cost": "cost_cents is the harness's own figure, reported by Claude only; other harnesses show tokens, never a price",
+                      "n": "every rate and average sits beside its sample count; read a small n as a hint, not a result"}}
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(prog="bench.py", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--since", default="30d")
+    a = ap.parse_args(argv)
+    with diag.span("bench"):
+        out = compute(diag.since(a.since))
+    print(json.dumps(out, indent=1))
+
+
+if __name__ == "__main__":
+    diag.install("bench")
+    main()

@@ -154,7 +154,7 @@ A model can only add to what the patterns find: it can add a hold or a draft but
 
 ## Diagnostics & privacy
 
-Greenlight keeps a local diagnostic trail so an AI can troubleshoot it: `scripts/diag.py summary | errors | tail | doctor` (JSON).
+Greenlight keeps a local diagnostic trail so an AI can troubleshoot it: `scripts/diag.py summary | errors | tail | doctor | bench` (JSON).
 It records structured events only (which command ran, how long it took, its exit code, the exception type and a class
 such as `auth` or `timeout`, the code location, the app's menu and button commands) in `~/.greenlight/diag/events.jsonl` and
 `~/Library/Logs/Greenlight/app.jsonl`, each capped at 5 MB × 4. It never records message text, titles, goals, argv,
@@ -193,7 +193,8 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/blocking.py` | opt-in: what you're blocking under a team's GitLab review rules |
 | `scripts/harness.py` | the agent CLIs |
 | `scripts/usage.py` | each agent's plan usage (Claude, Codex, pi through its Claude or ChatGPT sign-in, Antigravity and Gemini CLI through their Google sign-ins; OpenCode n/a) for the footer meters, read with the CLIs' own sign-ins and cached a minute |
-| `scripts/diag.py` | the diagnostic trail: structured, hashed events and the `summary`/`errors`/`tail` queries (see `AGENTS.md`) |
+| `scripts/diag.py` | the diagnostic trail: structured, hashed events and the `summary`/`errors`/`tail`/`bench` queries (see `AGENTS.md`) |
+| `scripts/bench.py` | harness outcome scorecard, spend/token burn, step dwell and retry hotspots behind `diag.py bench` and the Center's Stats sheet |
 | `scripts/update.py` | versioned backend installs for over-the-air updates: `install`, a locked `swap` with a smoke test, `rollback`, `adopt` (see `docs/UPDATES.md`) |
 | `scripts/release.py` | builds and signs releases for the `stable` and `main` channels: version, backend tarball, notes, the signed feed (see `docs/RELEASING.md`) |
 | `scripts/decide.py` | System One: quick calibrated decisions (Jev, Haiku, or none) |
