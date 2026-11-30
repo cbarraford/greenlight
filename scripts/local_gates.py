@@ -32,11 +32,13 @@ base is the merge-base with the target, so an unchanged tree answers in millisec
 Passes are cached; a failure for FAIL_TTL seconds and only for the orchestrator (`verify`: the push gate, which an agent
 reruns by hand, always runs a failed gate again), never a timeout, a command that couldn't start, or a gate that edited
 the worktree. A gate must not change files: one that does fails.
-One bullet is one line; a line that can't be parsed (a bullet wrapped onto a second line too) is reported and
-counted in diag, never run. A caller with a deadline (orchestrate's tick) passes a budget: a gate whose timeout doesn't
+One bullet is one line; a line that can't be parsed is reported and counted in diag, never run, and so is a bullet
+wrapped onto a second line (the line after it starts with a backtick or holds `Glob:`/`Timeout:`/`On:`): run with
+only its first line's settings, it would skip files or time out early. A caller with a deadline (orchestrate's tick) passes a budget: a gate whose timeout doesn't
 fit what's left is skipped, unless the cache answers it.
-Diag gets one `local_gate` span per gate with `result` (pass/fail/timeout/skipped), `rc` and `cached`: never the
-command, its output or the gate's name (hashed as `name_h`).
+Diag gets one `local_gate` span per gate with `result` (pass/fail/timeout/skipped/budget), `rc`, `cached` and
+`edited`, plus one `invalid` event with `n` per run that met unparsable lines (orchestrate adds `dirty` when it skips a
+dirty worktree): never the command, its output or the gate's name (hashed as `name_h`).
 """
 import contextlib
 import fnmatch
@@ -75,8 +77,11 @@ CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 def parse(text):
     """A `## Local Checks` section's body -> ([gate], [invalid line]). Each gate: {name, cmd, globs, timeout, on}."""
     gates, bad, seen = [], [], set()
-    for line in _items(text):
+    for line, wrapped in _items(text):
         m = ITEM_RE.match(line)
+        if wrapped:
+            bad.append(line.strip()[:200])
+            continue
         if not m or not NAME_RE.fullmatch(m[1]) or m[1] in seen or not m[2].strip() or ATTR_RE.sub("", m[3]).strip():
             bad.append(line.strip()[:200])
             continue
@@ -104,9 +109,18 @@ def parse(text):
 
 
 def _items(text):
-    """The bullets, one gate each. Prose is ignored, but a non-bullet line holding an attribute (a bullet wrapped onto a
-    second line) comes through as-is so parse() reports it rather than silently dropping its globs or timeout."""
-    return [x for x in (text or "").splitlines() if re.match(r"^\s*[-*]\s", x) or ATTR_RE.search(x)]
+    """The bullets as [(line, wrapped)]: wrapped when the line right after one continues it (starts with a backtick or
+    holds an attribute), joined so parse() reports the whole bullet. Other prose is ignored."""
+    items, after_bullet = [], False
+    for line in (text or "").splitlines():
+        if re.match(r"^\s*[-*]\s", line):
+            items.append((line, False))
+            after_bullet = True
+        elif after_bullet and line.strip() and (line.strip().startswith("`") or ATTR_RE.search(line)):
+            items[-1] = (items[-1][0] + " " + line.strip(), True)
+        else:
+            after_bullet = False
+    return items
 
 
 def _inside(f, root):
@@ -257,7 +271,7 @@ def _kill(p):
         p.kill()
 
 
-# Runs each gate in its own session, so a timeout kills its whole group; the group leader is this watchdog, which kills
+# Runs each gate (with -I, so nothing in the worktree or PYTHONPATH loads into it) in its own session, so a timeout kills its whole group; the group leader is this watchdog, which kills
 # the group when the lifeline closes: a caller killed outright (an agent harness's SIGKILL) never leaves a gate running.
 WATCHDOG = """import os, subprocess, sys, threading
 r, argv = int(sys.argv[1]), sys.argv[2:]
@@ -294,26 +308,6 @@ def _tail(buf):
         return ""
 
 
-@contextlib.contextmanager
-def _reap_on_term(p):
-    """A SIGTERM or SIGHUP to us (an agent's shell timeout, a closed pane) kills the gate's group too: it runs in its own
-    session, so neither reaches it otherwise. (SIGINT raises KeyboardInterrupt, and execute's finally kills it.)"""
-    import threading  # noqa: PLC0415
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def on_term(signum, _frame):
-        _kill(p)
-        raise SystemExit(128 + signum)
-    prev = {sig: signal.signal(sig, on_term) for sig in (signal.SIGTERM, signal.SIGHUP)}
-    try:
-        yield
-    finally:
-        for sig, h in prev.items():
-            signal.signal(sig, h)
-
-
 def execute(gate, path):
     """Run one gate in path with its timeout. -> {result: pass|fail|timeout, rc, secs, tail}."""
     t, limit = time.monotonic(), gate["timeout"]
@@ -327,7 +321,7 @@ def execute(gate, path):
     with tempfile.TemporaryFile() as buf:
         alive_r, alive_w = os.pipe()  # the watchdog's lifeline: EOF on it means we died, even by SIGKILL
         try:
-            p = subprocess.Popen([sys.executable, "-c", WATCHDOG, str(alive_r), *argv], cwd=str(path), stdout=buf,
+            p = subprocess.Popen([sys.executable, "-I", "-c", WATCHDOG, str(alive_r), *argv], cwd=str(path), stdout=buf,
                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env=env,
                                  pass_fds=(alive_r,))
         except OSError as e:
@@ -336,7 +330,7 @@ def execute(gate, path):
         finally:
             os.close(alive_r)
         note = ""
-        with contextlib.closing(_Fd(alive_w)), _reap_on_term(p):
+        with contextlib.closing(_Fd(alive_w)):  # our death by any signal closes it: the watchdog then kills the gate
             try:
                 p.wait(timeout=limit)
                 result = "pass" if p.returncode == 0 else "fail"
@@ -350,10 +344,11 @@ def execute(gate, path):
     return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)}
 
 
-def run_gate(gate, path, tree, phase, base=None):
-    """One gate, from the cache when this exact tree and base already ran it. A gate that edits the worktree fails."""
+def run_gate(gate, path, tree, phase, base=None, hit_rec=None):
+    """One gate, from the cache when this exact tree and base already ran it (hit_rec: the caller already looked).
+    A gate that edits the worktree fails."""
     with diag.span("local_gate", on=phase, name_h=diag.h(gate["name"])) as d:
-        rec = lookup(path, gate, tree, base, phase)
+        rec = hit_rec or lookup(path, gate, tree, base, phase)
         hit = rec is not None
         if not hit:
             rec = {"name": gate["name"], "tree": tree} | execute(gate, path)
@@ -361,7 +356,7 @@ def run_gate(gate, path, tree, phase, base=None):
                 rec |= {"result": "fail", "edited": True,
                         "tail": (rec.get("tail") or "") + "\n(the gate changed files in the worktree: a local check must not edit files)"}
             store(path, gate, tree, rec, base)
-        d.update(result=rec["result"], rc=rec.get("rc"), cached=hit, gate_secs=rec.get("secs"))
+        d.update(result=rec["result"], rc=rec.get("rc"), cached=hit, gate_secs=rec.get("secs"), edited=bool(rec.get("edited")))
     return rec | {"name": gate["name"], "cached": hit}
 
 
@@ -401,11 +396,12 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
     out["tree"], base = tree_of(path), merge_base(path, target, sha)
     end = time.monotonic() + budget if budget is not None else None
     for g in todo:
-        if end is not None and g["timeout"] > end - time.monotonic() and lookup(path, g, out["tree"], base, phase) is None:
+        hit = lookup(path, g, out["tree"], base, phase)
+        if end is not None and g["timeout"] > end - time.monotonic() and hit is None:
             out["skipped"].append(g["name"])
             diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
             continue
-        rec = run_gate(g, path, out["tree"], phase, base)
+        rec = run_gate(g, path, out["tree"], phase, base, hit)
         out["ran"].append(rec)
         if rec["result"] != "pass":
             out["ok"], out["failed"] = False, rec
@@ -433,6 +429,10 @@ def failure_text(res, n=1200):
     if not f:
         return ""
     head = f"local gate `{f['name']}` {'timed out' if f['result'] == 'timeout' else 'failed with exit ' + str(f['rc'])}"
+    if f.get("edited"):
+        head = (f"local gate `{f['name']}` changed files in the worktree (a check must not edit files): look at `git status`, "
+                "commit the changes if they're right (a formatter's output) or revert them; if the check always edits, "
+                "its lifecycle command needs a check-only mode")
     return head + (f":\n{f['tail'][-n:]}" if f.get("tail") else "")
 
 

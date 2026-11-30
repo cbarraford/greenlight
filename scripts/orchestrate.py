@@ -350,8 +350,8 @@ def _intake_context(r):
 def local_gate_failure(r, sha=None, phase="verify", target=None):
     """The lifecycle's local gates on this workspace's worktree (local_gates.py): the result when one failed, else None.
     Only while the worktree holds exactly the commit being judged (a dirty worktree isn't that commit). A gate that can't
-    run at all, doesn't fit the tick's budget, or edited files (the lifecycle's command is wrong, not the code) never
-    stops the step it guards."""
+    run at all or doesn't fit the tick's budget never stops the step it guards; one that edited files goes to the builder,
+    who commits the edits (a formatter's) or reverts them, so the worktree is clean and gated again."""
     global _gate_deadline
     path, mr = r.get("path"), r.get("mr") or {}
     sha = sha or mr.get("sha")
@@ -369,7 +369,7 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
         res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD", budget=budget)
     except Exception:  # noqa: BLE001 - the verifier or the audit still runs: they check everything a gate would
         return None
-    return None if res["ok"] or (res["failed"] or {}).get("edited") else res
+    return None if res["ok"] else res
 
 
 def as_builder_fix(r, res):

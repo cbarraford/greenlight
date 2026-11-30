@@ -447,15 +447,17 @@ def test_rereview_passes_action_target_to_local_gate_failure(branch, gl_home):
 # ---- review round 1 (#275): parsing, cache lifetime, worktree edits, budgets, dirty worktrees
 
 
-def test_parse_reports_wrapped_bullets_and_brace_globs_and_ignores_prose():
+def test_parse_rejects_wrapped_bullets_and_brace_globs_and_ignores_prose():
     text = ("- `lint` — `make lint` Glob: `scripts/*`\n  `tests/*` Timeout: `300`\n"
             "- `unit` — `make test` Glob: `src/*`\n  Runs the unit suite (about two minutes).\n"
-            "- `wrap` — `make wrap` Glob: `a/*`\n`b/*` On: `push`\n"
-            "- `web` — `make web` Glob: `app/*.{js,html}`\n")
+            "- `wrap` — `make wrap` Glob: `a/*`\n`b/*` `c/*`\n"
+            "- `web` — `make web` Glob: `app/*.{js,html}`\n\n"
+            "Tip: add On: `push` to keep a slow suite out of the orchestrator.\n")
     gates, bad = local_gates.parse(text)
-    assert [g["name"] for g in gates] == ["lint", "unit", "wrap"]  # an indented description line doesn't break its gate
-    assert gates[0]["globs"] == ["scripts/*"] and gates[1]["globs"] == ["src/*"]
-    assert len(bad) == 3 and "`tests/*` Timeout: `300`" in bad[0] and "`b/*` On: `push`" in bad[1] and "app/*.{js,html}" in bad[2]
+    assert [g["name"] for g in gates] == ["unit"]  # an indented description line doesn't break its gate
+    assert gates[0]["globs"] == ["src/*"]
+    assert len(bad) == 3  # a wrapped bullet is rejected whole (never run on half its settings); prose isn't a gate
+    assert "`lint`" in bad[0] and "Timeout: `300`" in bad[0] and "`wrap`" in bad[1] and "`c/*`" in bad[1] and "app/*.{js,html}" in bad[2]
 
 
 def test_bundled_lint_gate_covers_its_own_config():
@@ -566,11 +568,13 @@ def test_local_gate_failure_shares_one_budget_per_tick(branch, gl_home, monkeypa
     assert orchestrate.local_gate_failure(_row(branch)) is None
 
 
-def test_local_gate_failure_ignores_an_editing_gate(branch, gl_home, monkeypatch):
-    monkeypatch.setattr(orchestrate, "_gate_deadline", None)
+def test_local_gate_failure_sends_an_editing_gate_to_the_builder(branch, gl_home):
     _lifecycle(gl_home, f"- `fmt` — `{PY} -c \"open('scripts/tool.py', 'w').write('y = 1')\"`")
-    assert orchestrate.local_gate_failure(_row(branch)) is None  # the builder can't fix the lifecycle's command
-    assert any(e.get("result") == "fail" for e in diag.read() if e.get("kind") == "local_gate")
+    res = orchestrate.local_gate_failure(_row(branch))
+    assert res["failed"]["edited"]  # not swallowed: the edits would otherwise leave the worktree dirty and ungated
+    text = local_gates.failure_text(res)
+    assert "changed files in the worktree" in text and "commit the changes if they're right" in text and "revert" in text
+    assert any(e.get("edited") is True for e in diag.read() if e.get("kind") == "local_gate")
 
 
 def test_local_gate_failure_skips_a_dirty_worktree(branch, gl_home):
@@ -611,3 +615,30 @@ def test_a_gate_dies_with_a_caller_killed_outright(branch, tmp_path):
     p.wait()
     time.sleep(4.5)
     assert not marker.exists()
+
+
+def test_the_watchdog_never_imports_from_the_worktree(branch, monkeypatch):
+    """A branch's own subprocess.py at the repo root must not load into the process that runs a trusted gate."""
+    pwned = branch.parent / "pwned"
+    for mod in ("subprocess", "threading"):
+        (branch / f"{mod}.py").write_text(f"import pathlib; pathlib.Path({str(pwned)!r}).write_text('x')\n")
+    monkeypatch.setenv("PYTHONPATH", str(branch))
+    res = local_gates.execute(_gate("ok", cmd="true"), str(branch))
+    assert res["result"] == "pass" and not pwned.exists(), res
+
+
+def test_a_caller_that_ignores_sighup_keeps_running_its_gate(branch, tmp_path):
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import signal, sys\n"
+        "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+        f"sys.path.insert(0, {str(local_gates.HERE)!r})\n"
+        "import local_gates\n"
+        f"r = local_gates.execute({{'name': 's', 'cmd': {PY!r} + ' -c \"import time; time.sleep(3)\"', 'globs': [], 'timeout': 30, 'on': ['push']}}, {str(branch)!r})\n"
+        "print(r['result'])\n")
+    p = subprocess.Popen([PY, str(caller)], stdout=subprocess.PIPE, text=True)
+    time.sleep(1.5)
+    import signal
+    p.send_signal(signal.SIGHUP)
+    out, _ = p.communicate(timeout=20)
+    assert p.returncode == 0 and out.strip() == "pass"
