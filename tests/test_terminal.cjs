@@ -464,6 +464,21 @@ test("Chief's console opens the live agent session by name or worktree, ahead of
   await page.evaluate(() => term.ws("mc-1a2b3c4d"));
   await page.evaluate(() => term.tree({op: "rm", path: "/w/review"}));
   assert.equal((await posts(page, "close")).filter(m => m.session === "mc-1a2b3c4d").pop().keep, undefined, "a deleted workspace's agent session ends");
+  // deleted elsewhere (greenlight's cleanup): once a complete listing lacks a workspace its tab was listed under, the tab closes
+  // and its session ends; an incomplete listing (a failed fetch, a host still out) or a tab still working keeps it
+  await page.evaluate(t => term.workspaces(t), agentTrees);
+  await page.evaluate(() => term.ws("mc-1a2b3c4d"));
+  const gone = {trees: TREES.trees.filter(w => w.path !== "/w/review")}, open = () => page.evaluate(() => wsTabs("/w/review").length);
+  await page.evaluate(t => term.workspaces({...t, listOk: false}), gone);
+  assert.ok(await open(), "a failed fetch can't say it's gone");
+  await page.evaluate(() => { wsTabs("/w/review").forEach(t => paneOf(t).forEach(p => p.st = "work")) });
+  await page.evaluate(t => term.workspaces(t), gone);
+  assert.ok(await open(), "a tab still working waits");
+  await page.evaluate(() => { wsTabs("/w/review").forEach(t => paneOf(t).forEach(p => p.st = "idle")) });
+  await page.evaluate(t => term.workspaces(t), gone);
+  assert.equal(await open(), 0, "gone from a complete listing: its tabs close");
+  assert.equal((await posts(page, "close")).filter(m => m.session === "mc-1a2b3c4d").pop().keep, undefined, "and its agent session ends");
+  await page.evaluate(t => term.workspaces(t), agentTrees);
   // the Basement button's resume (its own way to stop an agent: close the tab) is unchanged
   await page.evaluate(() => term.ws("/w/review", {harness: "claude", session: "mc-1a2b3c4d"}));
   await page.evaluate(() => closeTab(latestTab(t => paneOf(t).some(p => p.session === "mc-1a2b3c4d"))));
@@ -691,6 +706,15 @@ test("a workspace opens a shell in its worktree; the strip shows only that works
   assert.equal(await strip(page), 1);
 });
 
+test("after a restart, a restored tab whose workspace was listed before and is gone now closes; one never listed stays", async page => {
+  const saved = {tabs: [{ws: "/w/widgets", tree: {s: "mc-aaaa1111"}}, {ws: "/w/deleted", listed: true, tree: {s: "mc-bbbb2222"}},
+    {ws: "/x/plain-dir", tree: {s: "mc-cccc3333"}}]};
+  const again = await boot(page.context().browser(), saved);
+  assert.deepEqual(await again.evaluate(() => tabs.map(t => t.ws)), ["/w/widgets", "/x/plain-dir"]);
+  assert.equal((await posts(again, "close")).find(m => m.session === "mc-bbbb2222")?.keep, undefined, "its session ends");
+  assert.equal(JSON.parse(await again.evaluate(() => snap())).tabs[0].listed, true, "a listed tab's flag saves with the layout");
+  assert.deepEqual(again._errs, []); await again.close();
+});
 test("the layout saves (splits by session) and a fresh page restores the same sessions", async page => {
   await page.click("#tree .ws:has-text('sidebar')");
   await page.keyboard.press("Meta+d");

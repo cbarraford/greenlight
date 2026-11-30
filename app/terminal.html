@@ -840,7 +840,7 @@ function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // sessi
   mount(); show(tab, true);
 }
 function mkTab(ws, o = {}){
-  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job};
+  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job, listed: !!o.listed};
   tabs.push(tab); $("stage").append(r); return tab;
 }
 const divider = down => { const dv = el("div", "dv"); dv.setAttribute("role", "separator"); dv.setAttribute("aria-orientation", down ? "horizontal" : "vertical"); dv.onmousedown = e => drag(e, dv, down); return dv };
@@ -897,6 +897,17 @@ function closePane(p){
   if (!left.length) return dropTab(tab);
   if (tab.focus === p) focusPane(left[left.length - 1]); else render();
   refit(tab);
+}
+// a workspace deleted outside this window (greenlight's cleanup, the ADE): once a complete listing (every host in, no failed fetch)
+// lacks a workspace a tab was listed under, its tabs close and their sessions end, as a delete from here does (op rm); left open,
+// a finished agent's tab rang "Needs you" for a workspace that's gone. A tab still working waits for the next listing.
+const listed = t => t.listed || treesSeen.has(t.ws);  // listed this run, or (the layout keeps it) before a restart
+function dropGone(){
+  if (!listOk || hostsPending) return;
+  const live = new Set(trees.map(w => w.path));
+  const gone = tabs.filter(t => t.ws && listed(t) && !live.has(t.ws) && !paneOf(t).some(p => p.st === "work"));
+  gone.forEach(t => closeTab(t, {end: true}));
+  if (gone.length) save();
 }
 function closeTab(tab = cur, o){ if (tab) { paneOf(tab).forEach(p => kill(p, o?.end === true)); dropTab(tab) } }
 function dropTab(tab){
@@ -2466,7 +2477,7 @@ const ser = n => n.classList.contains("pane")
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
 const snap = () => JSON.stringify({cur: tabs.indexOf(cur), side: sideW, shut: [...shut], noAskDel, uses, lights, skin, skinLight, skinHist, acct: acctCfg,
-  tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, tree: ser(x.r.firstElementChild)})), autoDone});
+  tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined, tree: ser(x.r.firstElementChild)})), autoDone});
 function save(){
   if (!restored) return;  // never overwrite the saved layout with the empty page that's about to restore it
   clearTimeout(saveT);
@@ -3302,7 +3313,7 @@ window.term = {
   closeAll: () => { restored = false; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; lastScrollTab = lastScrollWs = null; return out },
-  workspaces: o => { basementFoot(o?.usage); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false);
+  workspaces: o => { basementFoot(o?.usage); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
     Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {}); const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
