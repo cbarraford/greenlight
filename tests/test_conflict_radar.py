@@ -205,6 +205,25 @@ def test_annotate_sets_rows_and_card_persists(repo, gl_home):
     assert ws_state.blank("x")["overlaps"] == []
 
 
+def test_scan_finish_runs_radar_on_full_scans_and_keeps_it_on_one_row_scans(repo, gl_home):
+    import greenlight
+    one, two = repo("one"), repo("two")
+    edit(one, 10, 12)
+    edit(two, 12, 13)
+    rows = [row("one", one, 1), row("two", two, 2)]
+    greenlight._finish_rows(rows, {}, None, save=False)  # a full scan compares siblings
+    flagged = {r["id"]: r["overlaps"] for r in rows}
+    assert flagged["id-one"][0]["ws"] == "two" and flagged["id-two"][0]["ws"] == "one"
+    prev = {r["id"]: r for r in rows}
+    single = [row("one", one, 1)]  # a --workspace scan sees one row: no siblings, so it keeps the full scan's radar
+    with mock.patch.object(cr, "annotate", side_effect=AssertionError("radar ran on a one-row scan")):
+        greenlight._finish_rows(single, prev, "id-one", save=False)
+    assert single[0]["overlaps"] == flagged["id-one"]
+    fresh = [row("three", one, 3)]  # nothing from a full scan yet: no `overlaps` key, not a fake empty list
+    greenlight._finish_rows(fresh, prev, "id-three", save=False)
+    assert "overlaps" not in fresh[0]
+
+
 def test_annotate_survives_a_failing_radar(gl_home):
     rows = [{"id": "a"}]
     with mock.patch.object(cr, "radar", side_effect=RuntimeError("boom")), pytest.raises(RuntimeError):
