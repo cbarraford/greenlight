@@ -569,8 +569,11 @@ assert greenlight._carry_forward(_old, "timeout") is None and greenlight._carry_
 _row = {"id": "x", "forge": "gitlab", "agent": {"state": "none"}, "name": "x", "project": "acme/widgets"}
 assert greenlight.stale_forge_row(_row, _prev, "timeout")["_stale_since"] > 0
 assert greenlight.stale_forge_row(_row, _old, "timeout")["_stale_since"] == _old["_stale_since"]  # kept, not restarted
-_err = greenlight.stale_forge_row(_row, greenlight._carry_forward(_old, "timeout"), "timeout")
+_err = greenlight.stale_forge_row(_row, greenlight._carry_forward(_old, "timeout"), "timeout", since=_old["_stale_since"])
 assert _err["next"]["owner"] == "me" and _err["mr"] is None, _err["next"]
+assert "for over 31 min" in _err["next"]["action"] and _err["_stale_since"] == _old["_stale_since"], _err  # its age; no restart
+_again = greenlight.stale_forge_row(_row, greenlight._carry_forward(_err, "timeout"), "timeout", since=_err["_stale_since"])
+assert _again["next"]["step"] == "error" and _again["_stale_since"] == _old["_stale_since"]  # next scan: still the error
 # down is judged per forge: GitLab's login expired while GitHub listed fine (or 404'd) keeps GitLab's rows' facts
 _two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
 assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}
@@ -1012,6 +1015,13 @@ with fake_forge():
         res2 = greenlight.scan(save=False)
     assert rows_by_name(res2)["ws-b"]["mr"] is None and rows_by_name(res2)["ws-b"]["next"]["step"] == "error"
     assert not rows_by_name(res2)["ws-b"].get("_stale_forge")
+    # ... and the same 30-minute bound: one MR whose details keep timing out stops showing its old facts
+    with mock.patch.object(greenlight, "mr_details", side_effect=flaky_details), \
+            mock.patch.object(greenlight, "_previous_scan", return_value=({}, {r["id"]: r | {"_stale_since": int(time.time()) - 3600}
+                                                                             for r in res["rows"]})):
+        res3 = greenlight.scan(save=False)
+    b3 = rows_by_name(res3)["ws-b"]
+    assert b3["mr"] is None and b3["next"]["owner"] == "me" and "failing for over" in b3["next"]["action"], b3["next"]
 print("per-row stale fallback ok")
 
 # ---- whole-forge outage pings (@gitlab-down): pings once on auth/outage even if GitHub is up, auto-resolves, re-pings within 24h
