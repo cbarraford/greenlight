@@ -602,7 +602,10 @@ def test_local_gate_failure_skips_a_dirty_worktree(branch, gl_home):
     assert orchestrate.local_gate_failure(r) is None  # dirty: the result would judge the uncommitted edit, not the commit
     assert any(e.get("result") == "dirty" for e in diag.read() if e.get("kind") == "local_gate")
     _git(branch, "checkout", "-q", "--", ".")
+    (branch / "scripts" / "wip.py").write_text("def (:\n")  # a builder's untracked scratch file isn't the commit either
     _lifecycle(gl_home, "- `unit` — `false`")
+    assert orchestrate.local_gate_failure(r) is None
+    (branch / "scripts" / "wip.py").unlink()
     assert orchestrate.local_gate_failure(r)["failed"]["name"] == "unit"
 
 
@@ -684,9 +687,32 @@ def test_a_gate_after_one_that_adds_a_file_is_looked_up_on_the_new_tree(branch):
 
 def test_an_uncheckable_worktree_after_a_gate_is_never_a_pass(branch):
     g = _gate("ok")
-    real = local_gates.tree_of
+    real = local_gates.tracked_tree
     calls = []
-    with mock.patch.object(local_gates, "tree_of", side_effect=lambda p: calls.append(p) or (real(p) if len(calls) == 1 else None)):
+    with mock.patch.object(local_gates, "tracked_tree", side_effect=lambda p: calls.append(p) or (real(p) if len(calls) == 1 else None)):
         res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
-    assert not res["ok"] and res["failed"]["edited"]
+    assert not res["ok"] and res["failed"]["edited"] and "couldn't be checked" in res["failed"]["tail"]
     assert local_gates.run(str(branch), phase="verify", target="main", gates=[g])["ran"][0]["cached"] is False  # nothing stored
+
+
+def test_an_unreadable_untracked_file_doesnt_hide_or_fake_an_edit(branch):
+    lock = "open('out.lock', 'w').close(); os.chmod('out.lock', 0)"
+    quiet = _gate("lock", cmd=f"{PY} -c \"import os; {lock}\"")
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[quiet])["ok"]  # no tracked file changed
+    loud = _gate("edit", cmd=f"{PY} -c \"import os; open('README.md', 'a').write('x')\"")
+    for _ in range(2):  # the lock file makes tree_of fail, every run: the edit is still caught
+        assert local_gates.run(str(branch), phase="verify", target="main", gates=[loud])["failed"]["edited"]
+        _git(branch, "checkout", "-q", "--", "README.md")
+    (branch / "out.lock").chmod(0o600)  # let pytest clean up
+
+
+def test_an_edit_is_caught_from_a_subdirectory(branch):
+    g = _gate("edit", cmd=f"{PY} -c \"open('tool.py', 'a').write('y = 2')\"")
+    res = local_gates.run(str(branch / "scripts"), phase="verify", target="main", gates=[g])
+    assert not res["ok"] and res["failed"]["edited"]
+
+
+def test_a_gate_that_git_rms_a_tracked_file_is_an_edit(branch):
+    g = _gate("gitrm", cmd="git rm -q README.md")
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    assert not res["ok"] and res["failed"]["edited"]

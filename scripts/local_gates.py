@@ -350,19 +350,63 @@ def execute(gate, path):
     return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)}
 
 
-def _edited(path, before):
-    """Whether the gate changed or deleted a tracked file: untracked ones (a report it rewrites each run, a build dir)
-    are its output, not edits. When git can't say, it counts as one: a result nobody could check is never a pass."""
-    after = tree_of(path)
-    if not after:
-        return True
-    if after == before:
-        return False
-    changed = _git(path, "diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=DMT", before, after)
-    tracked = _git(path, "ls-files", "-z")
-    if changed is None or tracked is None:
-        return True
-    return bool({f for f in changed.split("\0") if f} & {f for f in tracked.split("\0") if f})
+def tracked_tree(path):
+    """The tree of the tracked files as they are on disk (HEAD plus edits and deletions, never untracked files, so an
+    unreadable lock file a gate leaves can't break it), or None if git can't say."""
+    with tempfile.TemporaryDirectory() as d:
+        env = os.environ | {"GIT_INDEX_FILE": os.path.join(d, "index")}
+        for a in (("read-tree", "HEAD"), ("add", "-u", "--", ":/"), ("write-tree",)):
+            try:
+                r = subprocess.run(["git", "-C", str(path), *a], env=env, capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if r.returncode:
+                return None
+        return r.stdout.strip() or None
+
+
+def untracked(path):
+    """Untracked, unignored files, repo-relative, or None."""
+    out = _git(path, "ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", ":/")
+    return None if out is None else {f for f in out.split("\0") if f}
+
+
+def _outputs_file(path):
+    return CACHE / f"gate-outputs-{hashlib.sha1(os.path.realpath(str(path)).encode()).hexdigest()[:20]}.json"
+
+
+def outputs(path):
+    """The untracked files this worktree's gates have written (reports, build dirs): theirs, not the builder's."""
+    try:
+        return set(json.loads(_outputs_file(path).read_text()))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _note_outputs(path, new):
+    if not new or new <= outputs(path):
+        return
+    with contextlib.suppress(OSError):
+        CACHE.mkdir(parents=True, exist_ok=True)
+        f = _outputs_file(path)
+        tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(sorted(outputs(path) | new)[-500:]))
+        tmp.replace(f)
+
+
+def dirty(path):
+    """Whether the worktree holds work that isn't in HEAD: tracked edits, or untracked files no gate wrote. None if git
+    can't say. (Gate outputs don't count: a gate that writes a report would otherwise switch the gates off.)"""
+    out = _git(path, "status", "--porcelain", "-z", "--untracked-files=all")
+    if out is None:
+        return None
+    mine, parts, i = outputs(path), out.split("\0"), 0
+    while i < len(parts) and parts[i]:
+        x = parts[i]
+        if not (x.startswith("?? ") and x[3:] in mine):
+            return True
+        i += 2 if any(c in x[:2] for c in "RC") else 1
+    return False
 
 
 def run_gate(gate, path, tree, phase, base, hit_rec):
@@ -371,10 +415,15 @@ def run_gate(gate, path, tree, phase, base, hit_rec):
         rec = hit_rec
         hit = rec is not None
         if not hit:
+            before, was = tracked_tree(path), untracked(path)
             rec = {"name": gate["name"], "tree": tree} | execute(gate, path)
-            if tree and _edited(path, tree):  # whatever the result: a timed-out formatter leaves its edits too
-                rec |= {"result": "fail", "edited": True,
-                        "tail": (rec.get("tail") or "") + "\n(the gate changed files in the worktree: a local check must not edit files)"}
+            after = tracked_tree(path)
+            if before is None or after != before:  # whatever the result: a timed-out formatter leaves its edits too
+                why = "changed tracked files in the worktree: a local check must not edit files" if before and after else \
+                    "left a worktree git couldn't read, so it couldn't be checked for edits"
+                rec |= {"result": "fail", "edited": True, "tail": (rec.get("tail") or "") + f"\n(the gate {why})"}
+            if was is not None:
+                _note_outputs(path, (untracked(path) or set()) - was)
             store(path, gate, tree, rec, base)
         d.update(result=rec["result"], rc=rec.get("rc"), cached=hit, gate_secs=rec.get("secs"), edited=bool(rec.get("edited")))
     return rec | {"name": gate["name"], "cached": hit}
