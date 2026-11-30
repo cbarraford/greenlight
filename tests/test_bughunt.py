@@ -1970,3 +1970,367 @@ def test_phase2_expanded_soak_diff_fuzz_and_swift_sanitizer(tmp_path):
     ns = argparse.Namespace(skip_sanitizer=True, skip_diff_fuzz=True, seed=7)
     assert bughunt._run_phase2_tracks(ns, ts_skip) == []
     assert ts_skip["sanitizer"]["status"] == "skipped" and ts_skip["diff_fuzz"]["status"] == "skipped"
+
+
+def test_phase3_track_b_context_and_repro_cmd(tmp_path):
+    # 3.1a: Track B injects diff_hunks, uncovered_lines, and checklist_items from bq.build_track_b_context
+    fake_bq = mock.Mock()
+    fake_bq.build_track_b_context.return_value = {
+        "diff_hunks": "@@ -10,2 +10,3 @@\n+foo = bar()\n",
+        "uncovered_lines": ["scripts/dash.py:42-50"],
+        "checklist_items": ["Verify narrow 700px empty state"],
+    }
+    captured_prompts: list[str] = []
+
+    def fake_agent(prompt, **_kw):
+        captured_prompts.append(prompt)
+        return (
+            '```bughunt-json\n{"status":"ok","uitest_started":true,"checks_run":3,"findings":[]}\n```',
+            0,
+            "claude",
+        )
+
+    commits = [{"sha": "abc1234", "subject": "feat: dash", "files": ["scripts/dash.py"]}]
+    with mock.patch.object(bughunt, "bq", fake_bq), \
+         mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt, "_get_recent_diff_stat", return_value="abc1234 feat"), \
+         mock.patch.object(bughunt, "_detached_explore_worktree") as m_wt, \
+         mock.patch.object(bughunt, "run_agent_with_fallback", side_effect=fake_agent):
+        m_wt.return_value.__enter__.return_value = tmp_path
+        st: dict = {}
+        bughunt.run_llm_explorer(tmp_path, commits, {"scripts/dash.py"}, tmp_path, status_out=st)
+    assert st["status"] == "ok"
+    fake_bq.build_track_b_context.assert_called_once_with(tmp_path, commits, {"scripts/dash.py"})
+    assert len(captured_prompts) == 1
+    p_txt = captured_prompts[0]
+    assert "+foo = bar()" in p_txt
+    assert "scripts/dash.py:42-50" in p_txt
+    assert "Verify narrow 700px empty state" in p_txt
+
+    # Graceful fallback when bq is None or raises
+    with mock.patch.object(bughunt, "bq", None):
+        assert bughunt._load_track_b_context(tmp_path, commits, set()) == {}
+    fake_bq.build_track_b_context.side_effect = RuntimeError("ctx boom")
+    with mock.patch.object(bughunt, "bq", fake_bq):
+        assert bughunt._load_track_b_context(tmp_path, commits, set()) == {}
+
+    # 3.1b: Strict allowlist for Track B standalone repro_cmd (NO shell=True, NO arbitrary code exec)
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "scripts" / "fuzz_backend.py").write_text("# stub\n")
+    (repo / "scripts" / "tokens.py").write_text("# stub\n")
+    (repo / "scripts" / "bughunt.py").write_text("# stub\n")
+    (repo / "tests" / "diff_fuzz.cjs").write_text("// stub\n")
+    (repo / "tests" / "test_sample.py").write_text("# stub\n")
+
+    ok_py = bughunt._parse_safe_repro_cmd("python3 scripts/fuzz_backend.py --seed 42 --json", repo)
+    assert ok_py is not None and ok_py[1] == "python3 scripts/fuzz_backend.py --seed 42 --json"
+    ok_node = bughunt._parse_safe_repro_cmd("node tests/diff_fuzz.cjs --seed 7 --json", repo)
+    assert ok_node is not None and ok_node[0][0] == "node"
+    ok_tok = bughunt._parse_safe_repro_cmd("python3 scripts/tokens.py check", repo)
+    assert ok_tok is not None
+    ok_test = bughunt._parse_safe_repro_cmd("python3 tests/test_sample.py", repo)
+    assert ok_test is not None
+
+    for bad_cmd in (
+        "python3 -c 'import os; os.system(\"id\")'",
+        "bash -c 'exit 1'",
+        "rm -rf /tmp/foo",
+        "python3 scripts/bughunt.py install",
+        "python3 scripts/tokens.py generate",
+        "node -e 'process.exit(1)'",
+        "python3 scripts/fuzz_backend.py --seed 1; touch /tmp/x",
+        "python3 scripts/../../etc/passwd",
+        "python3 scripts/fuzz_backend.py --out /etc/passwd",
+        "node tests/diff_fuzz.cjs --seed $(id)",
+    ):
+        assert bughunt._parse_safe_repro_cmd(bad_cmd, repo) is None, f"should reject {bad_cmd!r}"
+
+    # 3.1c: _build_llm_findings host-verifies allowlisted repro_cmd in isolated subprocess; unverified stays digest-only
+    seen_env: list[dict[str, str]] = []
+
+    def fake_repro_run(cmd, *, env=None, **_kw):
+        seen_env.append(dict(env or {}))
+        if "--seed" in cmd and "99" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="AssertionError: parser crashed\n")
+        if "--seed" in cmd and "77" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout='{"skipped": true}\n', stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="all good\n", stderr="")
+
+    raw_items = [
+        {
+            "title": "Fuzz crash seed 99", "oracle": "python_exception", "fixture": "backend",
+            "summary": "fuzz_backend crashed on seed 99", "where": "scripts/dash.py:12",
+            "reproducible": True, "repro_cmd": "python3 scripts/fuzz_backend.py --seed 99",
+        },
+        {
+            "title": "Passing repro cmd", "oracle": "python_exception", "fixture": "backend",
+            "summary": "claimed crash but exits 0", "where": "scripts/dash.py:20",
+            "reproducible": True, "repro_cmd": "python3 scripts/fuzz_backend.py --seed 10",
+        },
+        {
+            "title": "Skipped repro cmd", "oracle": "js_error", "fixture": "dashboard",
+            "summary": "skipped payload should not confirm", "where": "app/dashboard.html",
+            "reproducible": True, "repro_cmd": "python3 scripts/fuzz_backend.py --seed 77",
+        },
+        {
+            "title": "Forbidden shell cmd", "oracle": "security", "fixture": "default",
+            "summary": "forbidden command must never run", "where": "scripts/dash.py",
+            "reproducible": True, "repro_cmd": "bash -c 'exit 1'",
+        },
+    ]
+    with mock.patch.object(bughunt.subprocess, "run", side_effect=fake_repro_run) as m_run:
+        built = bughunt._build_llm_findings(raw_items, {"scripts/dash.py"}, tmp_path, repo_dir=repo)
+    assert m_run.call_count == 3  # forbidden bash command was never executed
+    assert all(e.get("GREENLIGHT_HOME", "").startswith(str(tmp_path.parent)) or "gl-bughunt-repro-" in e.get("GREENLIGHT_HOME", "") for e in seen_env)
+    assert all(e.get("GREENLIGHT_USAGE") == "off" for e in seen_env)
+    by_title = {f["title"]: f for f in built}
+    assert by_title["Fuzz crash seed 99"]["reproducible"] is True
+    assert by_title["Fuzz crash seed 99"]["auto_pr"] is True
+    assert by_title["Fuzz crash seed 99"]["repro_cmd"] == "python3 scripts/fuzz_backend.py --seed 99"
+    assert "Host-verified repro_cmd failed" in by_title["Fuzz crash seed 99"]["details"]
+    assert by_title["Passing repro cmd"]["reproducible"] is False and by_title["Passing repro cmd"]["auto_pr"] is False
+    assert by_title["Skipped repro cmd"]["reproducible"] is False and by_title["Skipped repro cmd"]["auto_pr"] is False
+    assert by_title["Forbidden shell cmd"]["reproducible"] is False and by_title["Forbidden shell cmd"]["auto_pr"] is False
+
+
+def test_phase3_tier_review_repair_demote_and_evidence(tmp_path):
+    # 3.2a: _verification_gates uses verify_grade.classify_diff for web-tier non-HTML files (e.g. .cjs / brand svg)
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/ruff"), \
+         mock.patch.object(bughunt, "_has_playwright", return_value=True), \
+         mock.patch.object(bughunt, "_has_playwright_browser", return_value=True), \
+         mock.patch.object(bughunt.sys, "platform", "linux"):
+        web_cjs = [g[0] for g in bughunt._verification_gates(["tests/test_dashboard.cjs"])]
+        assert "test-js" in web_cjs and "test-webkit" in web_cjs, web_cjs
+        py_only = [g[0] for g in bughunt._verification_gates(["scripts/dash.py", "tests/test_dash.py"])]
+        assert "test-js" not in py_only and "test-webkit" not in py_only, py_only
+
+    # Shared fake git/gh runner that records PR body and push attempts
+    def _make_git_runner(touched_out: str, captured: dict):
+        def _fake(cmd, **_kw):
+            if cmd[0] == "git" and "rev-list" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+            if cmd[0] == "git" and "diff" in cmd and "--name-only" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=touched_out, stderr="")
+            if cmd[0] == "git" and "push" in cmd:
+                captured["pushed"] = True
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[0] == "gh" and "pr" in cmd and "create" in cmd:
+                if "--body" in cmd:
+                    captured["pr_body"] = cmd[cmd.index("--body") + 1]
+                return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/acme/gl/pull/99\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return _fake
+
+    finding_app = bughunt.make_finding(
+        oracle="js_error", track="fuzz", fixture="default",
+        title="TypeError on narrow layout", summary="Cannot read width",
+        where="app/dashboard.html", files=["app/dashboard.html"], reproducible=True,
+    )
+
+    # 3.2b: Review pass + app/ try-out evidence embedding + home-path sanitization
+    cap_pass: dict = {}
+    bq_pass = mock.Mock()
+    bq_pass.review_and_grade_patch.return_value = {
+        "ok": True, "verdict": "pass", "score": 4.4, "reviewer": "claude",
+        "cross_model": True, "gates_failed": 0, "feedback": "",
+        "summary_md": "Cross-model grade 4.4/5 checked in /Users/alice/greenlight",
+    }
+    bq_pass.collect_app_tryout_evidence.return_value = {
+        "ran": True,
+        "markdown": "| Theme | Diff |\n|---|---|\n| light | 0.12% |",
+        "shots": ["light.png", "dark.png"],
+        "checklist_suggestion": "- Check narrow 700px rail gutter",
+    }
+    with mock.patch.object(bughunt, "bq", bq_pass), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=_make_git_runner("app/dashboard.html\ntests/test_dash.cjs\n", cap_pass)), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "codex")), \
+         mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "all PASS")), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
+        res = bughunt.patch_and_open_draft_pr(finding_app, repo_dir=tmp_path, base_ref="HEAD", run_dir=tmp_path)
+    assert res["status"] == "opened" and res["score"] == 4.4 and res["evidence"]["ran"] is True, res
+    assert cap_pass.get("pushed") is True
+    body = cap_pass["pr_body"]
+    assert "### Cross-model review & grade" in body and "Cross-model grade 4.4/5" in body
+    assert "/Users/alice" not in body and "<home>" in body
+    assert "### App try-out evidence" in body and "| light | 0.12% |" in body
+    assert "### Suggested checklist addition" in body and "narrow 700px rail gutter" in body
+    bq_pass.collect_app_tryout_evidence.assert_called_once()
+
+    # 3.2c: PII / leak.re hit inside evidence/review blocks Draft PR fail-closed before push
+    leak_home = tmp_path / "leak_home"
+    leak_home.mkdir()
+    (leak_home / "leak.re").write_text("TopSecretCodename\n")
+    cap_leak: dict = {}
+    bq_leak = mock.Mock()
+    bq_leak.review_and_grade_patch.return_value = {
+        "ok": True, "verdict": "pass", "score": 4.2, "reviewer": "claude",
+        "cross_model": True, "gates_failed": 0, "feedback": "", "summary_md": "ok",
+    }
+    bq_leak.collect_app_tryout_evidence.return_value = {
+        "ran": True, "markdown": "Leaked TopSecretCodename in table", "shots": [], "checklist_suggestion": "",
+    }
+    with mock.patch.dict(os.environ, {"GREENLIGHT_HOME": str(leak_home)}), \
+         mock.patch.object(bughunt, "bq", bq_leak), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=_make_git_runner("app/dashboard.html\ntests/test_dash.cjs\n", cap_leak)), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "codex")), \
+         mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "all PASS")):
+        res_leak = bughunt.patch_and_open_draft_pr(finding_app, repo_dir=tmp_path, base_ref="HEAD", run_dir=tmp_path)
+    assert res_leak["status"] == "privacy_blocked" and not cap_leak.get("pushed"), res_leak
+
+    # 3.2d: Review verdict == "repair" -> 1 targeted repair + re-verify -> second review passes (non-app skips evidence)
+    finding_py = bughunt.make_finding(
+        oracle="python_exception", track="backend_fuzz", fixture="backend",
+        title="KeyError in dash", summary="missing key", where="scripts/dash.py:10",
+        files=["scripts/dash.py"], reproducible=True,
+    )
+    cap_rep: dict = {}
+    bq_rep = mock.Mock()
+    bq_rep.review_and_grade_patch.side_effect = [
+        {"ok": False, "verdict": "repair", "score": 3.1, "reviewer": "claude", "cross_model": True,
+         "gates_failed": 1, "feedback": "Add empty-list boundary test", "summary_md": ""},
+        {"ok": True, "verdict": "pass", "score": 4.5, "reviewer": "claude", "cross_model": True,
+         "gates_failed": 0, "feedback": "", "summary_md": "Solid after repair 4.5/5"},
+    ]
+    agent_prompts: list[str] = []
+
+    def _capture_agent(prompt, **_kw):
+        agent_prompts.append(prompt)
+        return ("done", 0, "codex")
+
+    with mock.patch.object(bughunt, "bq", bq_rep), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=_make_git_runner("scripts/dash.py\ntests/test_dash.py\n", cap_rep)), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", side_effect=_capture_agent), \
+         mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "all PASS")) as m_ver, \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
+        res_rep = bughunt.patch_and_open_draft_pr(finding_py, repo_dir=tmp_path, base_ref="HEAD", run_dir=tmp_path)
+    assert res_rep["status"] == "opened" and res_rep["score"] == 4.5, res_rep
+    assert bq_rep.review_and_grade_patch.call_count == 2
+    assert m_ver.call_count == 2
+    assert len(agent_prompts) == 2 and "Add empty-list boundary test" in agent_prompts[1]
+    bq_rep.collect_app_tryout_evidence.assert_not_called()
+
+    # 3.2e: Review verdict == "demote" -> no repair, no push, clean demoted_review outcome
+    cap_dem: dict = {}
+    bq_dem = mock.Mock()
+    bq_dem.review_and_grade_patch.return_value = {
+        "ok": False, "verdict": "demote", "score": 2.3, "reviewer": "claude",
+        "cross_model": True, "gates_failed": 2, "feedback": "Masks symptom instead of root cause", "summary_md": "",
+    }
+    with mock.patch.object(bughunt, "bq", bq_dem), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=_make_git_runner("scripts/dash.py\ntests/test_dash.py\n", cap_dem)), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "codex")) as m_ag_dem, \
+         mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "all PASS")):
+        res_dem = bughunt.patch_and_open_draft_pr(finding_py, repo_dir=tmp_path, base_ref="HEAD", run_dir=tmp_path)
+    assert res_dem["status"] == "demoted_review" and res_dem["score"] == 2.3 and "Masks symptom" in res_dem["detail"], res_dem
+    assert not cap_dem.get("pushed") and m_ag_dem.call_count == 1
+
+    # 3.2f: Review verdict == "repair" that STILL fails on round 2 -> capped at 1 repair, demoted cleanly
+    cap_dem2: dict = {}
+    bq_dem2 = mock.Mock()
+    bq_dem2.review_and_grade_patch.side_effect = [
+        {"ok": False, "verdict": "repair", "score": 3.0, "reviewer": "claude", "cross_model": True,
+         "gates_failed": 1, "feedback": "First issue", "summary_md": ""},
+        {"ok": False, "verdict": "repair", "score": 3.2, "reviewer": "claude", "cross_model": True,
+         "gates_failed": 1, "feedback": "Still failing rubric", "summary_md": ""},
+    ]
+    with mock.patch.object(bughunt, "bq", bq_dem2), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=_make_git_runner("scripts/dash.py\ntests/test_dash.py\n", cap_dem2)), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "codex")) as m_ag2, \
+         mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "all PASS")):
+        res_dem2 = bughunt.patch_and_open_draft_pr(finding_py, repo_dir=tmp_path, base_ref="HEAD", run_dir=tmp_path)
+    assert res_dem2["status"] == "demoted_review" and res_dem2["score"] == 3.2 and not cap_dem2.get("pushed"), res_dem2
+    assert bq_dem2.review_and_grade_patch.call_count == 2 and m_ag2.call_count == 2
+
+
+def test_phase3_reaper_diag_telemetry_and_html_dossier(tmp_path):
+    # 3.3a: PR reaper runs BEFORE discovery in run_nightly, --skip-reap bypasses it, and latest.html renders
+    diag_home = tmp_path / "gl_home"
+    diag_home.mkdir()
+    call_order: list[str] = []
+    fake_bq = mock.Mock()
+
+    def _fake_reap(repo_dir, *, base_ref, dry_run, label):
+        call_order.append("pr_reaper")
+        assert label == bughunt.PR_LABEL
+        return [{"pr": 12, "action": "would_close" if dry_run else "closed", "reason": "passes on main"}]
+
+    def _fake_render(run_dir, ranked, pr_outcomes, metrics, track_status, *, evidence_map=None, latest_path=None):
+        call_order.append("render_html")
+        out_p = Path(run_dir) / "report.html"
+        out_p.write_text("<html>nightly</html>")
+        if latest_path is not None:
+            Path(latest_path).write_text("<html>latest</html>")
+        return out_p
+
+    fake_bq.reap_fixed_draft_prs.side_effect = _fake_reap
+    fake_bq.render_nightly_html.side_effect = _fake_render
+
+    def _fake_baseline(_repo):
+        call_order.append("baseline")
+        return []
+
+    with mock.patch.dict(os.environ, {"GREENLIGHT_HOME": str(diag_home)}), \
+         mock.patch.object(bughunt, "bq", fake_bq), \
+         mock.patch.object(bughunt, "run_baseline", side_effect=_fake_baseline), \
+         mock.patch.object(bughunt, "run_swift_sanitizer", return_value=[]), \
+         mock.patch.object(bughunt, "run_diff_fuzz", return_value=[]), \
+         mock.patch.object(bughunt, "run_backend_fuzz", return_value=[]), \
+         mock.patch.object(bughunt, "run_diag_track", return_value=([], [])), \
+         mock.patch.object(bughunt, "run_fuzz_matrix", return_value=([], {})), \
+         mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()), \
+         mock.patch.object(bughunt, "sync_closed_pr_suppressions", return_value=set()), \
+         mock.patch.object(bughunt.sys, "argv", [
+             "bughunt.py", "run", "--dry-run", "--skip-llm", "--base", "HEAD", "--fixtures", "default",
+         ]):
+        assert bughunt.main() == 0
+
+    assert call_order[:2] == ["pr_reaper", "baseline"], call_order
+    assert "render_html" in call_order
+    assert (diag_home / "bughunt" / "latest.html").is_file()
+    latest_md = (diag_home / "bughunt" / "latest.md").read_text()
+    assert "`pr_reaper`:** `ok`" in latest_md and "would_close=1" in latest_md, latest_md
+
+    # --skip-reap skips bq.reap_fixed_draft_prs cleanly
+    fake_bq.reap_fixed_draft_prs.reset_mock()
+    ts: dict = {}
+    bughunt._run_reaper_phase(argparse.Namespace(skip_reap=True, dry_run=False), "HEAD", ts)
+    assert ts["pr_reaper"]["status"] == "skipped"
+    fake_bq.reap_fixed_draft_prs.assert_not_called()
+
+    # Graceful skip when bq is None
+    st_none: dict = {}
+    with mock.patch.object(bughunt, "bq", None):
+        assert bughunt.run_pr_reaper(tmp_path, status_out=st_none) == []
+        assert st_none["status"] == "skipped"
+        assert bughunt._maybe_render_html_dossier(tmp_path, [], [], {}, {}) is None
+
+    # 3.3b: Granular diag.event telemetry has zero dropped fields and zero free text/paths
+    with mock.patch.dict(os.environ, {"GREENLIGHT_HOME": str(diag_home)}):
+        bughunt._emit_bughunt_diag(
+            "patch",
+            status="ok",
+            tier="web",
+            outcome="opened",
+            verdict="pass",
+            engine="/Users/alice/bad path",  # must be filtered out, never written
+            score=4.5,
+            round=1,
+            gates_failed=0,
+        )
+    events_path = diag_home / "diag" / "events.jsonl"
+    assert events_path.is_file()
+    bughunt_events = [
+        json.loads(line)
+        for line in events_path.read_text().splitlines()
+        if line.strip() and json.loads(line).get("kind") == "bughunt"
+    ]
+    phases = {ev.get("phase") for ev in bughunt_events}
+    assert {"pr_reaper", "baseline", "summary", "patch"} <= phases, phases
+    for ev in bughunt_events:
+        assert ev.get("dropped") is None, f"unexpected dropped fields in diag event: {ev}"
+        raw_ev = json.dumps(ev)
+        assert "/Users/" not in raw_ev and "/home/" not in raw_ev, raw_ev
+    patch_ev = next(ev for ev in bughunt_events if ev.get("phase") == "patch" and ev.get("outcome") == "opened")
+    assert "engine" not in patch_ev and patch_ev["score"] == 4.5 and patch_ev["tier"] == "web"
