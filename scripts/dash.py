@@ -884,9 +884,19 @@ def ade_call(n):
     return greenlight.orca_cli if n == "orca" else ade.get(n).call
 
 
-def trees():
+def _ade_worktrees(name, failed=None):
+    """One ADE's worktree listing, [] when its CLI raises (its name appended to `failed`)."""
+    try:
+        return ade_call(name)("worktree", "ps", "--limit", "10000")["worktrees"]
+    except Exception:
+        if failed is not None:
+            failed.append(name)
+        return []
+
+
+def trees(failed=None):
     """Every installed ADE's worktrees merged, first ADE wins a shared path. An ADE whose CLI is missing or
-    app isn't running raises, and is skipped."""
+    app isn't running raises, and is skipped (its name appended to `failed`: the listing is incomplete)."""
     out, seen = [], set()
     try:  # greenlight's last scan: the MR, CI, threads and "needs you" for the workspaces it tracks (no API calls here)
         raw_rows = json.loads((greenlight.STATE / "last.json").read_text()).get("rows")
@@ -897,11 +907,7 @@ def trees():
     except (OSError, ValueError, KeyError, AttributeError):
         scan, blk = {}, None
     for name in ades():
-        try:
-            call = ade_call(name)
-            ws = call("worktree", "ps", "--limit", "10000")["worktrees"]
-        except Exception:
-            continue
+        ws = _ade_worktrees(name, failed)
         bases = greenlight.base_branches(ws)
         for w in ws:
             if w.get("isArchived") or not w.get("path") or w["path"] in seen:
@@ -989,19 +995,34 @@ def resume_agent(ag):
 def add_resume(pucks, agents):
     """Each puck's `resume`, what its page's Basement button opens (last_agent.py): the last agent's own tmux session while it
     still runs there, else its harness to continue there. Records what's running now first: the ADE's agents and the app's
-    Claude panes."""
+    Claude panes. Returns whether tmux answered (False: no session is listed, but one may well run)."""
     try:
         ab = importlib.import_module("ade_basement")
-        tm, is_agent = ab.panes(cmd=True), lambda t: ab.state(t) is not None
+        tm, is_agent, ok = ab.panes(cmd=True), lambda t: ab.state(t) is not None, True
     except Exception:  # no tmux, or no server yet: nothing to attach to
-        tm, is_agent = [], lambda t: False
+        tm, is_agent, ok = [], lambda t: False, False
     with contextlib.suppress(OSError):  # a read-only or full GREENLIGHT_HOME: the button falls back to what it knew
         last_agent.observe(agents, tm, is_agent)
     recs, now = last_agent.load(), dict(agents)  # now: the live agent (a puck's own may be the last scan's)
+    running = agent_sessions(tm, [p["path"] for p in pucks])
     for p in pucks:
+        p["agentSessions"] = running.get(p["path"], [])
         rec = recs.get(p["path"])
         p["resume"] = last_agent.resume(rec, tm, busy=(now.get(p["path"]) or {}).get("state") in ("working", "waiting"),
                                         created=created(p["path"]), binary=rec and harness_bin(rec["harness"]))
+    return ok
+
+
+def agent_sessions(panes, paths):
+    """{worktree: [our tmux sessions with a pane running an agent's command there]}, by what runs (not a title a quit agent
+    leaves behind): the console keeps an attached agent's tab while its session is one of these."""
+    names = set().union(*last_agent.CMDS.values())
+    out: dict[str, set[str]] = {}
+    for p in panes:
+        s, w = p.get("session") or "", last_agent.owner(p.get("cwd") or "", paths)
+        if w and last_agent.SESSION_RE.fullmatch(s) and last_agent.cmd(p) in names:
+            out.setdefault(w, set()).add(s)
+    return {w: sorted(v) for w, v in out.items()}
 
 
 _CODEX_HEAD_CACHE: dict[tuple[str, int, int], tuple[str, str, str]] = {}
@@ -3287,8 +3308,11 @@ def main():
     elif a[:1] == ["forge"] and (len(a) == 1 or len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1])):
         print(forge(a[1] if len(a) == 2 else None))
     elif a[:1] == ["trees"]:
-        ts = trees()
-        print(json.dumps({"trees": ts, "panes": basement_panes(), "repoHosts": repo_hosts(ts),
+        failed: list[str] = []
+        ts = trees(failed)
+        tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts])
+        # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
+        print(json.dumps({"trees": ts, "listOk": tmux_ok and not failed, "panes": basement_panes(), "repoHosts": repo_hosts(ts),
                           "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": usage_now(), **scan_facts()}))
     elif a[:1] == ["turn"] and len(a) == 2 and SESSION_RE.match(a[1]):
         try:
