@@ -63,6 +63,7 @@ import bins  # noqa: E402
 import external  # noqa: E402
 import audit  # noqa: E402
 import blocking  # noqa: E402
+import ci_intel  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
 import host_metrics  # noqa: E402
@@ -120,7 +121,7 @@ def block_of(r, blk):
 
 PROMPTS = greenlight.ROOT / "prompts"  # the defaults everyone starts from: <kind>.md
 COMMON = ("mr", "url", "title", "branch", "target", "sha", "rules", "checklist")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
-KINDS = {"review": ("last_review_sha",), "threads": ("threads",), "ci": ("failed_jobs", "pipeline_url"), "conflicts": (),
+KINDS = {"review": ("last_review_sha",), "threads": ("threads",), "ci": ("failed_jobs", "pipeline_url", "ci_notes"), "conflicts": (),
          "verify": ("goal", "project", "iid")}  # card order is MOVES
 
 
@@ -234,6 +235,14 @@ def _attach_auto(out, r, mr, mine, on_auto, stuck):
             m["audit"] = "auditing"
 
 
+def _ci_notes(r):
+    """ci_intel.py's read of the failed jobs, for the Fix CI prompt's {ci_notes}; never breaks the prompt."""
+    try:
+        return ci_intel.notes_for(r)
+    except Exception:  # noqa: BLE001 - an unreadable ledger only drops the notes
+        return []
+
+
 def moves(r, blk=None, card=None, attempts=None):
     """Both hover cards' (and the page's) buttons for this row's open MR, most urgent first: conflicts › ci › threads (the MR's fixes) ›
     review (your review is the next move) › merge (greenlight can merge now; never beside a fix) › ready (take it out of
@@ -271,7 +280,7 @@ def moves(r, blk=None, card=None, attempts=None):
                              doc["rules"] or None, doc["checklist"] or None)),
                 last_review_sha=mr.get("reviewed_sha"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
                 failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
-                goal=goal or None, project=r["project"], iid=mr.get("iid"))
+                goal=goal or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if on["ci"] else None)
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:

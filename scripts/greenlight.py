@@ -1252,7 +1252,7 @@ def mr_details(project, iid, forge="gitlab"):
         mr["_reviewed_sha"] = max(mine, key=lambda n: n["created_at"])["position"]["head_sha"] if mine else None
         pl = mr.get("head_pipeline") or {}
         if pl.get("status") == "failed":  # the Fix CI prompt's {failed_jobs}
-            mr["_failed_jobs"] = [{"name": j["name"], "stage": j["stage"], "url": j["web_url"]}
+            mr["_failed_jobs"] = [{"name": j["name"], "stage": j["stage"], "url": j["web_url"], "id": j.get("id")}
                                   for j in gl_all(f"projects/{pid(project)}/pipelines/{pl['id']}/jobs?scope[]=failed") if not j.get("allow_failure")]
         if pl.get("id") and any(s["done"].startswith("check=") for s in lifecycle_doc(project)["stages"]):
             mr["_checks"] = [{"name": j["name"], "stage": j.get("stage") or "", "status": j["status"]}
