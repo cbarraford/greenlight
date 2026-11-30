@@ -442,3 +442,20 @@ def test_basement_worktrees_and_dash_end_to_end(gl_home):
           mock.patch.object(dash.blocking, "cached", return_value={})):
         tr = dash.trees()
         assert "make lint" in tr[0]["why"] and "`make lint`" in tr[0]["life"]["do"], tr[0]
+
+
+def test_claude_prompt_suggestion_is_not_an_unsent_draft():
+    """Claude Code greys a suggested next prompt into its ❯ box after a turn; read with colours (capture-pane -e) it's empty."""
+    rule = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m"
+    screen = ["\x1b[38;5;246m✻\x1b[39m Sautéed for 29s", rule, "\x1b[39m❯ \x1b[2mrun greenlight\x1b[0m", rule,
+              "  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m (shift+tab to cycle)\x1b[39m"]
+    assert ade_common.screen_line(screen[2]).strip() == "❯"
+    assert ade_common.screen_state(screen)["state"] != "unsent_draft"
+    assert "draft" not in ade_common.agent_state(screen)
+    # text the user typed is not dim: still a draft, and dim text off the input line is still read
+    typed = [*screen[:2], "\x1b[39m❯ run greenlight", *screen[3:]]
+    assert ade_common.screen_state(typed)["state"] == "unsent_draft"
+    assert ade_common.screen_line("\x1b[2mesc to interrupt\x1b[0m") == "esc to interrupt"
+    # Claude's footer under the box's bottom rule (permission mode, status line) is never part of a draft
+    assert ade_common.draft(["Done.", "─" * 20, "❯ ", "─" * 20, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]) == ""
+    assert ade_common.draft(["Done.", "─" * 20, "❯ fix it", "  and the tests", "─" * 20, "  [Opus 5.5] ░░░"]) == "fix it\nand the tests"

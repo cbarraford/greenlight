@@ -925,7 +925,7 @@ with mock.patch.object(ade_basement, "tmux", side_effect=_cap), \
     assert dash.turn("mc-ask")["state"] == "waiting_for_user", "a question asked in prose isn't finished"
     assert dash.turn("mc-done")["state"] == "finished"
     assert dash.turn("mc-limit")["state"] == "rate_limited"
-assert _seen[0] == ("capture-pane", "-p", "-t", "=mc-ask:"), _seen[0]
+assert _seen[0] == ("capture-pane", "-p", "-e", "-t", "=mc-ask:"), _seen[0]
 for _argv, _want in ((["dash.py", "turn", "mc-done"], {"session": "mc-done", "state": "finished"}),
                      (["dash.py", "turn", "mc-x"], {"session": "mc-x", "error": "tmux down"})):
     _turn_out = _io.StringIO()

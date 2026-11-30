@@ -26,6 +26,14 @@ def plain(line, ghost=True):
     return ANSI_RE.sub("", line if ghost else DIM_RE.sub("", line))
 
 
+def screen_line(line):
+    """A screen line as plain text, with the dim ghost text dropped from an input line (❯ › >): Claude's prompt suggestion
+    and the placeholders are grey, so read with its colours (capture-pane -e) it isn't mistaken for an unsent draft."""
+    t = plain(line)
+    lead = t.lstrip()[:1]
+    return plain(line, ghost=False) if lead and lead in "❯›>" else t
+
+
 def git(path, *args):
     p = subprocess.run(bins.argv(["git", "-C", path, *args]), capture_output=True, text=True, timeout=30)
     return p.stdout.strip() if p.returncode == 0 else ""
@@ -88,6 +96,8 @@ def draft(lines):
         t = x.strip()
         if t.lower() == "? for shortcuts":
             continue  # Codex's passive footer is below its editor
+        if re.fullmatch(r"[─━═╰╯]{3,}", t.replace(" ", "")):
+            break  # the box's bottom rule: Claude's footer (permission mode, status line) sits below it, not in the draft
         if not t or re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t):
             continue
         inner = BOX_RE.sub("", t).strip() if BOX_RE.search(t) else ""
@@ -310,7 +320,7 @@ def _state_result(label, p, ask=None):
 
 
 def _trim_tail(lines):
-    ls = [plain(str(x)).rstrip() for x in lines]
+    ls = [screen_line(str(x)).rstrip() for x in lines]
     while ls and not ls[-1].strip():
         ls.pop()
     return ls[-60:]
