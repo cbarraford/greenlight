@@ -69,19 +69,23 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
 INFRA_RES = [(c, re.compile(p, re.I)) for c, p in INFRA]
 TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest
     re.compile(r"^FAILED ([\w./-]+\.py(?:::[\w\[\]./-]+)+)"),
-    re.compile(r"^\s*--- FAIL: (\w+)"),
+    re.compile(r"^\s*--- FAIL: ([\w/.-]+)"),
     re.compile(r"^FAIL\s+([\w.-]+/[\w./-]+)\s"),
     re.compile(r"^\s*(?:FAIL|✕)\s+([\w./-]+\.(?:test|spec)\.[jt]sx?)"),
     re.compile(r"^test ([\w:]+) \.\.\. FAILED"),
     re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)"),
 )
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# GitHub Actions (`<job>\t<step>\t<ISO-Z> `) and timestamped GitLab lines (`<ISO> `)
+PREFIX_RE = re.compile(r"^(?:[^\t\n]+\t){1,2}\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+|"
+                       r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\s+")
 ERROR_RE = re.compile(r"\b(?:error|fail(?:ed|ure)?|fatal|panic|exception|traceback|assert(?:ion)?|killed)\b", re.I)
 NOISE_RE = re.compile(r"^(?:section_(?:start|end)|\$ |Running with gitlab-runner|Preparing|Getting source|Executing|"
                       r"Cleaning up|Uploading artifacts|WARNING: )|0 failed|no errors?\b|--fail", re.I)
 TESTFILE_RE = re.compile(r"[\w-]*(?:_test\.go|test_[\w-]*\.py|[\w-]*_test\.py|\.(?:test|spec)\.[jt]sx?)\b")
 PATH_RE = re.compile(r"(?<![\w/])((?:[\w.-]+/)*[\w.-]+\.(?:py|go|js|jsx|ts|tsx|rs|swift|rb|java|kt|c|cc|cpp|h|sh))\b")
 NORMALIZE = (  # order matters: the longest / most specific first
-    (re.compile(r"\x1b\[[0-9;]*[A-Za-z]"), ""),
+    (ANSI_RE, ""),
     (re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"), "<ts>"),
     (re.compile(r"\b\d\d:\d\d:\d\d(?:[.,]\d+)?\b"), "<ts>"),
     (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<uuid>"),
@@ -143,7 +147,9 @@ def first_error(lines):
 
 def classify(job_name, log):
     """{sig, kind: infra|test|unknown, infra, tests, paths, line}: deterministic for the same failure."""
-    lines = [ln for ln in re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(log or "")).splitlines() if ln.strip()]
+    raw = ANSI_RE.sub("", str(log or "")).splitlines()
+    lines = [PREFIX_RE.sub("", ln) for ln in raw if ln.strip()]
+    lines = [ln for ln in lines if ln.strip()]
     tests = failing_tests(lines)
     infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in lines)), None)
     err = first_error(lines)
@@ -214,9 +220,13 @@ def save(led):
     prune(led)
     STATE.mkdir(parents=True, exist_ok=True)
     tmp = LEDGER.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(led, separators=(",", ":")))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, LEDGER)
+    try:
+        tmp.write_text(json.dumps(led, separators=(",", ":")))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, LEDGER)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def branch_h(branch):
@@ -229,21 +239,30 @@ def record_failure(led, project, branch, sha, info, base=False, now=None):
     s = led["sigs"].setdefault(info["sig"], {"first": now, "seen": [], "passed": [], "verified": False})
     s.update({k: info[k] for k in ("kind", "infra", "tests", "paths", "line", "job")}, last=now)
     b, sha = branch_h(branch), (sha or "")[:12]
-    if not any(x["p"] == project and x["b"] == b and x["sha"] == sha for x in s["seen"]):
+    hit = next((x for x in s["seen"] if x["p"] == project and x["b"] == b and x["sha"] == sha), None)
+    if hit is None:
         s["seen"].append({"p": project, "b": b, "sha": sha, "ts": now, "base": bool(base)})
-    pend = led["pending"].setdefault(f"{project}|{sha}", {"sigs": [], "ts": now})
-    if info["sig"] not in pend["sigs"]:
-        pend["sigs"].append(info["sig"])
+    else:
+        hit["ts"] = now
+        hit["base"] = bool(hit.get("base") or base)
+    if sha:
+        pend = led["pending"].setdefault(f"{project}|{sha}", {"sigs": [], "ts": now})
+        pend["ts"] = now
+        if info["sig"] not in pend["sigs"]:
+            pend["sigs"].append(info["sig"])
 
 
 def record_pass(led, project, sha, now=None):
     """The pipeline passed at `sha`: every signature that failed at that same commit is a verified flake. -> [sig]"""
+    sha = (sha or "")[:12]
+    if not sha:
+        return []
     now = now or time.time()
-    pend = led["pending"].pop(f"{project}|{(sha or '')[:12]}", None)
+    pend = led["pending"].pop(f"{project}|{sha}", None)
     out = []
     for sig in (pend or {}).get("sigs", []):
         if s := led["sigs"].get(sig):
-            s["passed"].append({"p": project, "sha": sha[:12], "ts": now})
+            s["passed"].append({"p": project, "sha": sha, "ts": now})
             s["verified"] = True
             out.append(sig)
     return out
@@ -288,11 +307,11 @@ def fetch_cmd(forge, project, job):
 
 
 def retry_cmd(forge, project, job):
-    run_id, jid = job_ref(job)
+    _, jid = job_ref(job)
     if not jid:
         return None
     if forge == "github":
-        return ["gh", "run", "rerun", run_id, "--job", jid, "-R", project] if run_id else None
+        return ["gh", "run", "rerun", "--job", jid, "-R", project]
     return ["glab", "ci", "retry", jid, "-R", project]
 
 
@@ -303,9 +322,15 @@ def _log_file(project, jid):
 def _cache_log(project, jid, text):
     LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
     f = _log_file(project, jid)
-    with open(f, "w", encoding="utf-8", errors="replace") as fh:
-        fh.write(text)
-    os.chmod(f, 0o600)
+    tmp = f.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, f)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     logs = sorted(LOGS.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old in logs[MAX_LOGS:]:
         old.unlink(missing_ok=True)
@@ -374,16 +399,34 @@ def _job_info(led, forge, project, job, budget, run, now):
     return info
 
 
-def _observe_row(led, r, budget, o, run, now):
+def _base_branches(rows):
+    """{project: {base/target branch names}} from row metadata and open MRs targeting another branch."""
+    out: dict[str, set[str]] = {}
+    for r in rows:
+        proj = r.get("project") or ""
+        if not proj:
+            continue
+        s = out.setdefault(proj, set())
+        if b := r.get("_base_branch"):
+            s.add(b)
+        mr = r.get("mr") or {}
+        tgt, src = mr.get("target_branch"), mr.get("source_branch") or r.get("branch")
+        if tgt and tgt != src:
+            s.add(tgt)
+    return out
+
+
+def _observe_row(led, r, budget, o, run, now, base_names=()):
     """Classify a red row's failed jobs into r["_ci"]."""
     mr, project, forge = r.get("mr") or {}, r.get("project") or "", r.get("forge") or "gitlab"
     sha, jobs = mr.get("sha") or "", []
-    base = bool(mr.get("source_branch")) and mr.get("source_branch") == r.get("_base_branch")
+    src = mr.get("source_branch") or r.get("branch")
+    base = bool(src) and (src == r.get("_base_branch") or src in base_names)
     for job in (mr.get("failed_jobs") or [])[:JOBS_PER_ROW]:
         info = _job_info(led, forge, project, job, budget, run, now)
         entry = {"name": job.get("name"), "stage": job.get("stage") or "", "url": job.get("url"), "id": job.get("id")}
         if info:
-            record_failure(led, project, mr.get("source_branch") or r.get("branch"), sha, info, base=base, now=now)
+            record_failure(led, project, src, sha, info, base=base, now=now)
             s = led["sigs"][info["sig"]]
             entry |= {k: info[k] for k in ("sig", "kind", "infra", "tests", "paths", "line")} | {
                 "verified": bool(s.get("verified")), "outage": None}  # set once every row's sighting is in
@@ -402,6 +445,7 @@ def phase(rows, cards=None, run=None, now=None):
     """orchestrate.py's `ci` phase: ledger updates and r["_ci"] on red ci_green rows. -> summary dict."""
     o, now = opts(), now or time.time()
     budget, flakes, red = Budget(o["max_fetch"]), 0, 0
+    bases = _base_branches(rows)
     with diag.span("ci_intel") as d, locked() as led:
         for r in rows:
             mr = r.get("mr") or {}
@@ -413,7 +457,7 @@ def phase(rows, cards=None, run=None, now=None):
                 continue
             if nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and mr.get("pipeline") == "failed":
                 red += 1
-                _observe_row(led, r, budget, o, run, now)
+                _observe_row(led, r, budget, o, run, now, bases.get(r.get("project") or "", ()))
         for r in rows:
             for j in (r.get("_ci") or {}).get("jobs") or []:
                 if "sig" in j:
@@ -421,15 +465,25 @@ def phase(rows, cards=None, run=None, now=None):
         groups = outage_groups(rows, o, now)
         d.update(n=red, fetched=budget.used, flakes=flakes, outages=len(groups))
     for r in rows:
-        if r.get("_ci") and r.get("card"):
-            with contextlib.suppress(Exception):
-                _note_card(r)
+        _sync_card(r, cards)
     return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped}
 
 
-def _note_card(r):
-    import ws_state  # noqa: PLC0415 - lazy: stdlib-only, but keeps classify/CLI imports light
-    ws_state.set_ci_intel(r["card"], notes(r))
+def _sync_card(r, cards=None):
+    key = r.get("card")
+    if not key:
+        return
+    if r.get("_ci"):
+        lines = notes(r)
+    elif (r.get("mr") or {}).get("pipeline") != "failed" and (cards is None or (cards.get(key) or {}).get("ci_intel")):
+        lines = []
+    else:
+        return
+    with contextlib.suppress(Exception):
+        import ws_state  # noqa: PLC0415 - lazy: stdlib-only, but keeps classify/CLI imports light
+        c = ws_state.set_ci_intel(key, lines)
+        if cards is not None:
+            cards[key] = c
 
 
 def notes(r):
@@ -447,39 +501,48 @@ def notes(r):
     return out[:JOBS_PER_ROW]
 
 
-def notes_for(r):
+def notes_for(r, now=None):
     """{ci_notes} for a row outside a tick (the dashboard's button): from the ledger's cached classifications."""
     if r.get("_ci"):
         return notes(r)
-    led, mr = load(), r.get("mr") or {}
+    led, mr, o = load(), r.get("mr") or {}, opts()
+    project, now = r.get("project") or "", now or time.time()
     jobs = []
     for job in mr.get("failed_jobs") or []:
         _, jid = job_ref(job)
-        hit = led["jobs"].get(f"{r.get('project')}|{jid}") if jid else None
+        hit = led["jobs"].get(f"{project}|{jid}") if jid else None
         sig = hit["sig"] if hit else ""
         s = led["sigs"].get(sig)
         jobs.append({"name": job.get("name")} | ({"sig": sig, **{k: s.get(k) for k in ("kind", "infra", "tests", "line")},
-                                                 "verified": s.get("verified"), "outage": None} if s else {}))
+                                                 "verified": s.get("verified"),
+                                                 "outage": outage(led, project, sig, o, now)} if s else {}))
     return [n for n in notes({"_ci": {"jobs": jobs}}) if "not classified" not in n]
 
 
 # ---- the gate
 
 
+def _protected(job):
+    """Verified and audit stages/jobs are never auto-retried or held behind an outage."""
+    return bool(PROTECTED.search(job.get("stage") or "") or PROTECTED.search(job.get("name") or ""))
+
+
 def touches(paths, touched):
     """Does a failing test's path intersect the branch's changed files?"""
     for p in paths:
-        p = p.strip("/")
+        p = str(p).strip("/")
+        if not p:
+            continue
         for f in touched or ():
             f = str(f).strip("/")
-            if p == f or f.startswith(p + "/") or p.endswith("/" + f) or f.endswith("/" + p):
+            if f and (p == f or f.startswith(p + "/") or p.endswith("/" + f) or f.endswith("/" + p)):
                 return True
     return False
 
 
 def retryable(job, touched):
     """Why this job may be retried mechanically, or None."""
-    if PROTECTED.search(job.get("stage") or "") or PROTECTED.search(job.get("name") or ""):
+    if _protected(job):
         return None
     if job.get("kind") == "infra" and job.get("infra"):
         return f"infra ({job['infra']})"
@@ -495,7 +558,7 @@ def retry_key(sha, job):
 def _held(r, ci, o, now):
     """The outage hold for a row whose every failed job is in one active outage."""
     jobs = ci["jobs"]
-    if not jobs or any(not j.get("outage") or PROTECTED.search(j.get("stage") or "") for j in jobs):
+    if not jobs or any(not j.get("outage") or _protected(j) for j in jobs):
         return None
     first = min(jobs, key=lambda j: j["sig"])
     key = outage_key(r.get("project") or "", first["sig"])
@@ -513,7 +576,7 @@ def gate(r, card, o=None, now=None):
         return None
     o, now = o or opts(), now or time.time()
     jobs = ci["jobs"]
-    if any(PROTECTED.search(j.get("stage") or "") or PROTECTED.search(j.get("name") or "") for j in jobs):
+    if any(_protected(j) for j in jobs):
         return None  # a verified/audit stage is never bypassed: the agent (or the user) owns it
     if any("sig" not in j for j in jobs):
         since = ci.get("deferred_since")
@@ -526,6 +589,9 @@ def gate(r, card, o=None, now=None):
     reasons = [retryable(j, card.get("touched_files") if card else []) for j in jobs]
     if not jobs or not all(reasons):
         return None
+    forge, project = r.get("forge") or "gitlab", r.get("project") or ""
+    if not all(retry_cmd(forge, project, j) for j in jobs):
+        return None  # cannot retry mechanically: let an agent look at it
     if any(tried.get(retry_key(ci["sha"], j), 0) >= o["retry_cap"] for j in jobs):
         return None  # retried already at this commit: an agent looks at it now
     return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)),
@@ -554,7 +620,7 @@ def outage_groups(rows, o=None, now=None):
     o, now = o or opts(), now or time.time()
     for r in rows:
         nxt = r.get("next") or {}
-        if nxt.get("step") == "ci_green" and (ci := r.get("_ci")) and (h := _held(r, ci, o, now)):
+        if nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and (ci := r.get("_ci")) and (h := _held(r, ci, o, now)):
             g = groups.setdefault(h["group"], {"class": h["class"], "sig": h["sig"], "project": r.get("project"), "ws": [], "names": []})
             g["ws"].append(r["id"])
             g["names"].append(r["name"])

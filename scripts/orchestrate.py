@@ -1693,7 +1693,7 @@ def _act_ci_retry(r, name, a):
     """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
     o, key = ci_intel.opts(), r["card"]
     tried = ws_state.load(key).get("ci_retries") or {}
-    keys = [ci_intel.retry_key(a["sha"], j) for j in a["jobs"]]
+    keys = list(dict.fromkeys(ci_intel.retry_key(a["sha"], j) for j in a["jobs"]))
     if any(tried.get(k, 0) >= o["retry_cap"] for k in keys):
         return [f"left {name}: CI auto-retry cap ({o['retry_cap']}) reached at {a['sha'][:8]}"]
     cmds = [ci_intel.retry_cmd(r.get("forge") or "gitlab", r["project"], j) for j in a["jobs"]]
