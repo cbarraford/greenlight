@@ -2530,3 +2530,24 @@ def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(tmp_path):
             raise AssertionError("expected TimeoutExpired")
     assert any("remove" in c and "--force" in c for c in wt_calls), wt_calls
     assert any("prune" in c for c in wt_calls), wt_calls
+
+
+def test_clt_build_env_takes_sdkroot_from_app_sdk_sh(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("SDKROOT", None)
+        # No picker (an old checkout): the plain Command Line Tools env
+        env = bughunt._clt_build_env(repo)
+        assert env["DEVELOPER_DIR"] == "/Library/Developer/CommandLineTools" and "SDKROOT" not in env
+        (repo / "app" / "sdk.sh").write_text("echo /fake/SDKs/MacOSX26.5.sdk\n")
+        assert bughunt._clt_build_env(repo)["SDKROOT"] == "/fake/SDKs/MacOSX26.5.sdk"
+        # A failing or odd picker leaves SDKROOT unset rather than wrong
+        (repo / "app" / "sdk.sh").write_text("echo nonsense\n")
+        assert "SDKROOT" not in bughunt._clt_build_env(repo)
+        (repo / "app" / "sdk.sh").write_text("exit 3\n")
+        assert "SDKROOT" not in bughunt._clt_build_env(repo)
+        # An explicit SDKROOT wins without running the picker
+        (repo / "app" / "sdk.sh").write_text("echo /fake/other.sdk\n")
+        os.environ["SDKROOT"] = "/mine.sdk"
+        assert bughunt._clt_build_env(repo)["SDKROOT"] == "/mine.sdk"
