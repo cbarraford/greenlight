@@ -966,7 +966,8 @@ def test_upgrades_pull_playwright_stub_backend_fuzz_and_flows():
         shutil.rmtree(tmp_stub, ignore_errors=True)
 
     # 4. Deterministic backend parser/validator fuzzer passes cleanly on real parsers & reports exceptions
-    assert bughunt.run_backend_fuzz(seed=42) == []
+    with mock.patch.dict(sys.modules, {"fuzz_backend": None}):
+        assert bughunt.run_backend_fuzz(seed=42) == []
 
     def boom(_x):
         raise ValueError("bad parser state")
@@ -1287,19 +1288,37 @@ def test_phase0_resource_guardrails_replay_shrink_and_ping(tmp_path):
     assert not old_run.exists() and new_run.exists()
     assert not old_wt.exists() and fresh_wt.exists() and other_dir.exists()
 
-    # 4. replay_trace detects stuck spinner & layout issue; prefix-first shrink cuts tail in 1 probe
+    # 4. replay_trace detects stuck spinner (>5s settle), ignores transient spinner, & detects layout issue
     class _SpinnerReplaySession(_FakeSession):
+        def __init__(self, transient=False, **kw):
+            super().__init__(**kw)
+            self._transient = transient
+            self._sp_calls = 0
+
         def eval(self, target, js, record=True):
             if "ui.page.loading" in js:
+                self._sp_calls += 1
+                if self._transient and self._sp_calls > 1:
+                    return {"ok": True, "result": []}
                 return {"ok": True, "result": ["workspace page still loading"]}
             return super().eval(target, js, record=record)
 
+    import itertools
+    clock = itertools.count(0.0, 3.0)
     with mock.patch.object(bughunt.uitest, "UITestSession", side_effect=lambda **_k: _SpinnerReplaySession(layout_issues=["horizontal overflow"])), \
+         mock.patch.object(bughunt.time, "monotonic", side_effect=lambda: next(clock)), \
          mock.patch.object(bughunt.time, "sleep", return_value=None):
         ok_sp, hits_sp = bughunt.replay_trace([{"op": "action", "args": {"name": "floor", "to": "center"}}], target_oracle="hang")
         assert ok_sp is True and any(h["oracle"] == "hang" for h in hits_sp)
         ok_lay, _ = bughunt.replay_trace([{"op": "action", "args": {"name": "floor", "to": "center"}}], target_oracle="layout_issue")
         assert ok_lay is True
+
+    clock2 = itertools.count(0.0, 0.5)
+    with mock.patch.object(bughunt.uitest, "UITestSession", side_effect=lambda **_k: _SpinnerReplaySession(transient=True)), \
+         mock.patch.object(bughunt.time, "monotonic", side_effect=lambda: next(clock2)), \
+         mock.patch.object(bughunt.time, "sleep", return_value=None):
+        ok_tr, hits_tr = bughunt.replay_trace([{"op": "action", "args": {"name": "floor", "to": "center"}}], target_oracle="hang")
+        assert ok_tr is False and not any(h["oracle"] == "hang" for h in hits_tr), (ok_tr, hits_tr)
 
     probes: list[int] = []
     steps = [{"seq": i, "op": "action", "args": {"name": f"s{i}"}} for i in range(40)]
@@ -1382,10 +1401,14 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
     ok_sig, sig_note = bughunt._check_tests_not_weakened(repo, base_sha)
     assert ok_sig is False and "GenuineFix" in sig_note, (ok_sig, sig_note)
 
-    # 3. Bounded repair loop recovers from initial verify_failed + max_attempts cap
+    # 3. Bounded repair loop recovers from initial verify_failed + passes trace_path.parent via add_dirs + max_attempts cap
+    trace_file = tmp_path / "run_traces" / "min.jsonl"
+    trace_file.parent.mkdir(parents=True, exist_ok=True)
+    trace_file.write_text('{"meta": true, "fixture": "default"}\n')
     finding = bughunt.make_finding(
         oracle="python_exception", track="backend_fuzz", fixture="backend",
-        title="Fix calc", summary="calc wrong", where="scripts/calc.py", reproducible=True,
+        title="Fix calc", summary="calc wrong", where="scripts/calc.py",
+        trace_path=str(trace_file), reproducible=True,
     )
     def fake_git(cmd, **_kw):
         if cmd[0] == "git" and "rev-list" in cmd:
@@ -1402,6 +1425,7 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
          mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
         res = bughunt.patch_and_open_draft_pr(finding, repo_dir=repo, base_ref="HEAD", run_dir=tmp_path, max_repair_rounds=2)
         assert res["status"] == "opened" and m_agent.call_count == 2, (res, m_agent.call_count)
+        assert all(call.kwargs.get("add_dirs") == [trace_file.parent] for call in m_agent.call_args_list), m_agent.call_args_list
 
     # max_attempts defaults to max_prs + 1 (caps runaway retries)
     cands = [
@@ -1412,7 +1436,8 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
         outs = bughunt.open_top_draft_prs(cands, repo_dir=repo, base_ref="HEAD", run_dir=tmp_path, max_prs=2, dry_run=False)
         assert len(outs) == 3 and m_p.call_count == 3, (len(outs), m_p.call_count)
 
-    # 4. Closed-PR suppression ledger suppresses rejected PRs for 30d and unsuppresses on file change
+    # 4. Closed-PR suppression ledger suppresses rejected PRs for 30d, auto-unsuppresses on file change,
+    #    and stays unsuppressed on subsequent syncs of the SAME old closed PR (only a newer PR re-suppresses)
     ledger_home = tmp_path / "ledger_home"
     now_ts = 1_800_000_000.0
     iso_recent = bughunt.dt.datetime.fromtimestamp(now_ts - 86400, tz=bughunt.dt.timezone.utc).isoformat()
@@ -1428,13 +1453,17 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
          mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=closed_prs, stderr="")):
         sup1 = bughunt.sync_closed_pr_suppressions(repo, home_dir=ledger_home, now=now_ts)
         assert sup1 == {"deadbeef0001"}, sup1  # merged PR is not suppressed
-    # When scripts/calc.py blob changes, deadbeef0001 auto-unsuppresses
-    with mock.patch.object(bughunt.shutil, "which", return_value=None), \
-         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v2"):
+    # When scripts/calc.py blob changes, deadbeef0001 auto-unsuppresses AND stays unsuppressed next night when gh returns PR #10 again
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/gh"), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]), \
+         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v2"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=closed_prs, stderr="")):
         sup2 = bughunt.sync_closed_pr_suppressions(repo, home_dir=ledger_home, now=now_ts + 3600)
         assert sup2 == set(), sup2
+        sup3 = bughunt.sync_closed_pr_suppressions(repo, home_dir=ledger_home, now=now_ts + 86400)
+        assert sup3 == set(), sup3
 
-    # 5. Soft-import wiring for fuzz_backend and bughunt_diag (+ diag context injected into Track B prompt)
+    # 5. Soft-import wiring for fuzz_backend and bughunt_diag (+ single-bullet diag context injected into Track B prompt)
     fake_fb = mock.Mock()
     fake_fb.run_all.return_value = [{
         "oracle": "python_exception", "track": "backend_fuzz", "fixture": "ws_state",
@@ -1449,13 +1478,14 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
     fake_diag.run_diag_hunter.return_value = (
         [{"oracle": "hang", "track": "diag", "fixture": "prod_diag", "title": "Main hang",
           "summary": "hang 4.2s", "details": "run=abc", "where": "app", "reproducible": True}],
-        ["hang app x3 max=4.2s"],
+        ["- hang app x3 max=4.2s"],
     )
     with mock.patch.dict(sys.modules, {"bughunt_diag": fake_diag}):
         d_hits, d_ctx = bughunt.run_diag_track(since_hours=48, diag_host="mini")
-        assert len(d_hits) == 1 and d_hits[0]["reproducible"] is False and d_ctx == ["hang app x3 max=4.2s"]
+        assert len(d_hits) == 1 and d_hits[0]["reproducible"] is False and d_ctx == ["- hang app x3 max=4.2s"]
     p_with_diag = bughunt._build_llm_explorer_prompt("- abc fix", tmp_path, diag_context=d_ctx)
-    assert "Recent production diagnostic clusters" in p_with_diag and "hang app x3 max=4.2s" in p_with_diag
+    assert "Recent production diagnostic clusters" in p_with_diag and "\n- hang app x3 max=4.2s\n" in p_with_diag
+    assert "- - " not in p_with_diag
 
 
 def test_phase1_coverage_edge_cases(tmp_path, capsys):
@@ -1496,6 +1526,20 @@ def test_phase1_coverage_edge_cases(tmp_path, capsys):
          mock.patch.object(bughunt.harness, "is_capped", return_value=None), \
          mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_dir)}, clear=False):
         assert bughunt._probe_agent_auth("codex") == (True, "installed+auth")
+    with mock.patch.object(bughunt.harness, "installed", return_value=True), \
+         mock.patch.object(bughunt.harness, "is_capped", return_value=None), \
+         mock.patch.object(bughunt.harness, "binary", return_value="claude"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess(
+             [], 0, stdout='{"loggedIn": true, "analyticsDisabled": false}\n', stderr="",
+         )):
+        assert bughunt._probe_agent_auth("claude") == (True, "installed+auth")
+    with mock.patch.object(bughunt.harness, "installed", return_value=True), \
+         mock.patch.object(bughunt.harness, "is_capped", return_value=None), \
+         mock.patch.object(bughunt.harness, "binary", return_value="claude"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess(
+             [], 0, stdout='{"loggedIn": false}\n', stderr="",
+         )):
+        assert bughunt._probe_agent_auth("claude") == (False, "logged out")
     with mock.patch.object(bughunt.harness, "installed", return_value=True), \
          mock.patch.object(bughunt.harness, "is_capped", return_value=None), \
          mock.patch.object(bughunt.harness, "binary", return_value="claude"), \

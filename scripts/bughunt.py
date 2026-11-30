@@ -569,6 +569,7 @@ def _record_closed_pr_in_ledger(
                 "pr_number": pr.get("number"),
                 "files": files_map,
                 "reason": "closed_unmerged",
+                "unsuppressed": False,
             }
             changed = True
     return changed
@@ -609,10 +610,13 @@ def sync_closed_pr_suppressions(
         if t_now - float(rec.get("closed_at") or 0) >= ttl_secs:
             expired.append(fp)
             continue
+        if rec.get("unsuppressed"):
+            continue
         raw_files = rec.get("files")
         recorded_files: dict[str, Any] = raw_files if isinstance(raw_files, dict) else {}
         if any(_git_blob_sha(repo_dir, path) != blob for path, blob in recorded_files.items()):
-            expired.append(fp)
+            rec["unsuppressed"] = True
+            dirty = True
             continue
         active.add(fp)
     for fp in expired:
@@ -1489,6 +1493,12 @@ def _poll_replay_extra_oracles(
     with contextlib.suppress(OSError, ValueError):
         st_r = sess.eval("dashboard", _SPINNER_STUCK_JS, record=False)
         stuck = st_r.get("result") if st_r.get("ok") and isinstance(st_r.get("result"), list) else []
+        if stuck:
+            deadline = time.monotonic() + 5.0
+            while stuck and time.monotonic() < deadline and sess.is_alive():
+                time.sleep(0.2)
+                st_r = sess.eval("dashboard", _SPINNER_STUCK_JS, record=False)
+                stuck = st_r.get("result") if st_r.get("ok") and isinstance(st_r.get("result"), list) else []
         for msg in stuck:
             key = f"hang:spinner:{msg}"
             if key not in seen:
@@ -2028,12 +2038,14 @@ def _wrap_external_finding(item: dict[str, Any], default_track: str, *, force_un
 def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
     """Fast deterministic backend fuzzer; delegates to `fuzz_backend.run_all` when installed."""
     with diag.span("bughunt", phase="backend_fuzz"):
+        fuzz_mod: Any = None
         try:
-            import fuzz_backend  # type: ignore[import-not-found]
+            import fuzz_backend as _fb  # type: ignore[import-not-found]
+            fuzz_mod = _fb
         except ImportError:
-            fuzz_backend = None
-        if fuzz_backend is not None and hasattr(fuzz_backend, "run_all"):
-            raw = fuzz_backend.run_all(seed) or []
+            pass
+        if fuzz_mod is not None and hasattr(fuzz_mod, "run_all"):
+            raw = fuzz_mod.run_all(seed) or []
             return [_wrap_external_finding(item, "backend_fuzz") for item in raw if isinstance(item, dict)]
 
         rng = random.Random(seed)
@@ -2065,13 +2077,15 @@ def run_backend_fuzz(seed: int = 42) -> list[dict[str, Any]]:
 def run_diag_track(since_hours: int = 72, diag_host: str | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     """Track D: ingest production diag-trail & `.ips` crash clusters via `bughunt_diag` when installed."""
     with diag.span("bughunt", phase="diag"):
+        diag_mod: Any = None
         try:
-            import bughunt_diag  # type: ignore[import-not-found]
+            import bughunt_diag as _bd  # type: ignore[import-not-found]
+            diag_mod = _bd
         except ImportError:
             return [], []
-        if not hasattr(bughunt_diag, "run_diag_hunter"):
+        if diag_mod is None or not hasattr(diag_mod, "run_diag_hunter"):
             return [], []
-        raw, ctx = bughunt_diag.run_diag_hunter(since_hours=since_hours, diag_host=diag_host)
+        raw, ctx = diag_mod.run_diag_hunter(since_hours=since_hours, diag_host=diag_host)
         findings = [
             _wrap_external_finding(item, "diag", force_unrepro=True)
             for item in (raw or [])
@@ -2098,8 +2112,10 @@ def _build_llm_explorer_prompt(
     focus_block = f"\nTonight's rotating deep-dive focus (in addition to recent commits):\n- {focus_area}\n" if focus_area else ""
     diag_block = ""
     if diag_context:
-        d_items = "\n".join(f"- {line}" for line in diag_context[:10])
-        diag_block = f"\nRecent production diagnostic clusters to investigate & reproduce:\n{d_items}\n"
+        cleaned = [line.lstrip("- ").strip() for line in diag_context[:10] if line.lstrip("- ").strip()]
+        if cleaned:
+            d_items = "\n".join(f"- {line}" for line in cleaned)
+            diag_block = f"\nRecent production diagnostic clusters to investigate & reproduce:\n{d_items}\n"
     known_block = ""
     if known_titles:
         items = "\n".join(f"- {t}" for t in known_titles[:12])
@@ -2791,10 +2807,13 @@ def patch_and_open_draft_pr(
             return result
 
         local_replay = f"python3 scripts/bughunt.py replay {finding['trace_path']}" if finding.get("trace_path") else str(finding.get("repro_cmd") or "See details below")
+        patch_add_dirs = [Path(finding["trace_path"]).parent] if finding.get("trace_path") else None
         log_path = run_dir / f"patch-{fp}.log"
         prompt = _build_patch_prompt(finding, wt_dir, base_ref, branch, local_replay)
         with diag.span("bughunt", phase="patch"):
-            out, rc, eng = run_agent_with_fallback(prompt, cwd=wt_dir, timeout_mins=20, mode="patch")
+            out, rc, eng = run_agent_with_fallback(
+                prompt, cwd=wt_dir, timeout_mins=20, mode="patch", add_dirs=patch_add_dirs,
+            )
             log_path.write_text(f"=== round 0 (engine={eng} rc={rc}) ===\n{out}\n")
 
         ok_cm, cm_err = _commit_worktree_changes(wt_dir, f"fix: {finding['title'][:72]} (bughunt {fp})")
@@ -2813,7 +2832,9 @@ def patch_and_open_draft_pr(
                 break
             repair_prompt = _build_repair_prompt(finding, wt_dir, branch, verify_notes, r_idx, max_repair_rounds)
             with diag.span("bughunt", phase="patch_repair"):
-                r_out, r_rc, r_eng = run_agent_with_fallback(repair_prompt, cwd=wt_dir, timeout_mins=8, mode="patch")
+                r_out, r_rc, r_eng = run_agent_with_fallback(
+                    repair_prompt, cwd=wt_dir, timeout_mins=8, mode="patch", add_dirs=patch_add_dirs,
+                )
                 with open(log_path, "a") as lf:
                     lf.write(f"\n=== repair {r_idx} (engine={r_eng} rc={r_rc}) ===\n{r_out}\n")
             ok_cm, cm_err = _commit_worktree_changes(wt_dir, f"fix: repair verification gate #{r_idx} (bughunt {fp})")
@@ -3157,8 +3178,16 @@ def _probe_agent_auth(eng: str) -> tuple[bool, str]:
     if eng == "claude":
         try:
             p = subprocess.run([b, "auth", "status"], capture_output=True, text=True, timeout=10)
-            out = (p.stdout or "") + "\n" + (p.stderr or "")
-            if p.returncode == 0 and not harness.is_unavailable_error(out) and "false" not in out.lower():
+            stdout = (p.stdout or "").strip()
+            if stdout:
+                try:
+                    data = json.loads(stdout)
+                    if isinstance(data, dict) and "loggedIn" in data:
+                        return (True, "installed+auth") if data["loggedIn"] is True else (False, "logged out")
+                except ValueError:
+                    pass
+            out = f"{stdout}\n{p.stderr or ''}"
+            if p.returncode == 0 and not harness.is_unavailable_error(out):
                 return True, "installed+auth"
             return False, "logged out"
         except (OSError, subprocess.SubprocessError):
