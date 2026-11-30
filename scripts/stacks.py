@@ -78,10 +78,10 @@ def update(change):
 def parents(listing):
     """{child key: parent key or None} for one scan's open MRs/PRs. listing: [{forge, project, iid, source, target, sha}].
     A parent is the open MR/PR in the same project whose source branch the child targets (never itself)."""
-    by_source = {(m["project"], m["source"]): m for m in listing if m.get("source")}
+    by_source = {(m["forge"], m["project"], m["source"]): m for m in listing if m.get("source")}
     out = {}
     for m in listing:
-        p = by_source.get((m["project"], m.get("target")))
+        p = by_source.get((m["forge"], m["project"], m.get("target")))
         out[key(m["forge"], m["project"], m["iid"])] = key(p["forge"], p["project"], p["iid"]) if p and p["iid"] != m["iid"] else None
     return out
 
@@ -151,11 +151,22 @@ def observe(data, listing, scanned_projects, now=None):
                         "parent_sha": p.get("sha"), "seen": now}
     for k in list(edges):
         e = edges[k]
-        gone = e.get("project") in scanned_projects and k not in by_key
+        gone = (e.get("project") in scanned_projects or (e.get("forge"), e.get("project")) in scanned_projects) and k not in by_key
         stale = now - max(e.get("seen", 0), (e.get("cascade") or {}).get("ts", 0)) > TTL
         if gone or stale:
             edges.pop(k)
     return data
+
+
+def _fill_meta(edge, k):
+    """Ensure a cascade-only edge still carries forge/project/iid so observe() can prune it once the child closes."""
+    if "project" not in edge and ":" in k and "#" in k:
+        forge, rest = k.split(":", 1)
+        project, iid_s = rest.rsplit("#", 1)
+        edge.setdefault("forge", forge)
+        edge.setdefault("project", project)
+        if iid_s.isdigit():
+            edge.setdefault("iid", int(iid_s))
 
 
 def apply(data, changes, now=None):
@@ -165,11 +176,15 @@ def apply(data, changes, now=None):
     for k, cascade in changes:
         if cascade is None:
             if k in edges:
-                edges[k].pop("cascade", None)
+                old = edges[k].pop("cascade", None)
+                if not old or edges[k].get("parent") == old.get("parent"):
+                    for f in PARENT_FIELDS:
+                        edges[k].pop(f, None)
                 if not edges[k].get("parent"):
                     edges.pop(k)
             continue
         e = edges.setdefault(k, {})
+        _fill_meta(e, k)
         e["cascade"] = {**cascade, "ts": now}
         e.setdefault("seen", now)
     return data
@@ -208,6 +223,8 @@ def phase(mr, edge, cycle, lookup):
         return None, False
     # it targets something other than the parent we saw: the forge (or someone) retargeted it after the parent went away
     hit = lookup(edge["parent"]) or {}
+    if hit.get("state") in ("opened", "closed"):
+        return None, None  # retargeted away while the parent wasn't merged: drop the stale edge
     if hit.get("state") != "merged":
         return None, False
     c = {"parent": edge["parent"], "parent_sha": hit.get("sha") or edge.get("parent_sha"), "target": base, "sha": sha}
@@ -231,7 +248,9 @@ def _list(args):
         return 0
     for k, e in sorted(edges.items()):
         c = e.get("cascade")
-        print(f"{k}  ← #{e.get('parent')} ({e.get('parent_branch')} → {e.get('parent_target')})"
+        parent = e.get("parent") or (c or {}).get("parent")
+        branch = f" ({e.get('parent_branch')} → {e.get('parent_target')})" if e.get("parent_branch") else ""
+        print(f"{k}  ← #{parent}{branch}"
               + (f"  cascade: onto {c.get('target')}{' (retargeted)' if c.get('sha') else ''}" if c else ""))
     return 0
 

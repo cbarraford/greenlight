@@ -7,10 +7,13 @@ import pytest
 
 import audit
 import campaigns
+import cleanup
+import dash
 import greenlight
 import lifestage
 import orchestrate
 import stacks
+import ws_state
 
 U = lambda n: {"username": n}  # noqa: E731
 
@@ -230,7 +233,16 @@ def test_after_the_retarget_the_rebase_runs_once_then_the_cascade_ends(home, mon
     greenlight.cascade_of(row(), m, c)
     assert "_cascade" not in m and c["changes"] == [(k, None)]  # pushed: done
     data = stacks.apply({"edges": {k: edge(cascade=cascade)}}, c["changes"])
-    assert "cascade" not in data["edges"][k]
+    assert k not in data["edges"]  # old parent edge cleared too so the next scan cannot re-trigger rebase
+    # Next scan after the rebase finished: zero forge lookups and no infinite rebase loop
+    c2, m2 = ctx(data["edges"]), mr(sha="rebased")
+    with mock.patch.object(greenlight, "mr_state", side_effect=AssertionError("finished cascade must not re-poll parent")):
+        greenlight.cascade_of(row(), m2, c2)
+    assert "_cascade" not in m2 and c2["changes"] == []
+    # Re-parented onto a still-open grandparent (#3): finishing #4's cascade keeps #3's parent edge intact
+    gp_edge = edge(parent=3, parent_branch="gp", cascade=cascade)
+    gp_data = stacks.apply({"edges": {k: gp_edge}}, [(k, None)])
+    assert gp_data["edges"][k]["parent"] == 3 and "cascade" not in gp_data["edges"][k]
 
 
 def test_a_forge_side_retarget_is_still_caught_for_the_rebase(home, monkeypatch):
@@ -511,3 +523,135 @@ def test_scan_remembers_the_stack_then_retargets_after_the_parent_merges(home, m
     nxt = second["rows"][0]["next"]
     assert (nxt["owner"], nxt["cmd"]) == ("greenlight", ["gh", "pr", "edit", "5", "-R", "octo/app", "--base", "main"])
     assert stacks.load()["edges"]["github:octo/app#5"]["cascade"]["target"] == "main"
+
+
+# --- edge cases: un-stacking, cross-forge isolation, cascade briefs, campaign persistence & live merge guards --------
+
+
+def test_manual_retarget_away_from_unmerged_parent_drops_stale_edge(home):
+    k = stacks.key("github", "octo/app", 5)
+    for state in ("opened", "closed"):
+        c, m = ctx({k: edge()}), mr()
+        with mock.patch.object(greenlight, "mr_state", return_value={"state": state, "target": "main"}):
+            greenlight.cascade_of(row(), m, c)
+        assert "_cascade" not in m and c["changes"] == [(k, None)]
+        assert k not in stacks.apply({"edges": {k: edge()}}, c["changes"])["edges"]
+    # A transient lookup failure keeps the edge for retry on the next scan
+    c, m = ctx({k: edge()}), mr()
+    with mock.patch.object(greenlight, "mr_state", return_value=None):
+        greenlight.cascade_of(row(), m, c)
+    assert "_cascade" not in m and c["changes"] == []
+
+
+def test_cascade_without_prior_edge_populates_metadata_and_prunes(home, capsys):
+    k = stacks.key("github", "octo/app", 5)
+    data = stacks.apply({"edges": {}}, [(k, {"parent": 4, "target": "main", "sha": None})], now=100)
+    assert data["edges"][k]["forge"] == "github" and data["edges"][k]["project"] == "octo/app" and data["edges"][k]["iid"] == 5
+    stacks.update(lambda d: d["edges"].update(data["edges"]))
+    capsys.readouterr()
+    assert stacks.main(["list"]) == 0
+    out = capsys.readouterr().out
+    assert "← #4" in out and "None" not in out and "cascade: onto main" in out
+    # Once #5 leaves the scanned project's open listing, observe() prunes it instead of leaking until TTL
+    assert stacks.observe(data, [], {("github", "octo/app")}, now=200)["edges"] == {}
+
+
+def test_parents_and_observe_isolate_same_project_across_forges():
+    rows = [listed(1, "feat", "main", forge="github"), listed(2, "child", "feat", forge="gitlab")]
+    graph = stacks.parents(rows)
+    assert graph == {stacks.key("github", "octo/app", 1): None, stacks.key("gitlab", "octo/app", 2): None}
+    data = {"edges": {stacks.key("gitlab", "octo/app", 2): {"forge": "gitlab", "project": "octo/app", "parent": 9, "seen": 100}}}
+    # Scanning github:octo/app must not prune gitlab:octo/app edges
+    assert stacks.key("gitlab", "octo/app", 2) in stacks.observe(data, [], {("github", "octo/app")}, now=110)["edges"]
+
+
+def test_stack_step_handles_missing_default_branch(home, monkeypatch):
+    auto(monkeypatch)
+    e = greenlight.evaluate(ws(), mr(target_branch="parent", _default_branch=None, _cascade=casc("orphan", target=None)), None)
+    assert e["owner"] == "me" and e.get("cmd") is None and "None" not in e["action"]
+    e2 = greenlight.evaluate(ws(), mr(target_branch="other", _default_branch=None, _cascade={"phase": "cycle", "members": ["github:octo/app#5"]}), None)
+    assert e2["owner"] == "me" and "the default branch" in e2["action"] and "None" not in e2["action"]
+
+
+def test_orchestrate_brief_preserves_cascade_onto_with_and_without_conflicts(home, monkeypatch):
+    auto(monkeypatch)
+    e = greenlight.evaluate(ws(), mr(has_conflicts=True, _cascade=casc("rebase", sha="c0ffee")), None)
+    r = {"id": "id-c", "name": "child", "path": "/nonexistent", "branch": "child", "project": "octo/app", "forge": "github",
+         "goal": "Merge #5: child", "comment": "", "agent": {"state": "none"}, "next": e,
+         "mr": {"iid": 5, "ref": "#5", "web_url": "u", "title": "child", "sha": "c0ffee", "state": "opened",
+                "source_branch": "child", "target_branch": "main", "conflicts": True, "role": "author"}}
+    card = ws_state.load("id-c")
+    with_conflicts = orchestrate.brief(r, card)
+    assert "git rebase --onto origin/main deadbeefcafe" in with_conflicts and "do not merge" in with_conflicts
+    r_clean = {**r, "mr": {**r["mr"], "conflicts": False}}
+    without_conflicts = orchestrate.brief(r_clean, card)
+    assert "git rebase --onto origin/main deadbeefcafe" in without_conflicts and "--force-with-lease" in without_conflicts
+
+
+def test_campaigns_duplicate_dangling_and_unnormalized_edge_cases(home):
+    dup = {"id": "c1", "title": "C1", "members": [{"path": "/w/a"}, {"path": "/w/b", "depends_on": ["/w/a", "/w/a"]}],
+           "merged": {"/w/a/": 1}}
+    assert campaigns.order(dup) == (["/w/a", "/w/b"], set())
+    assert campaigns.merged_of(dup, {}) == {"/w/a"}
+    assert campaigns.hold_of(dup, "/w/b", {}) is None
+    dangling = {"id": "c2", "title": "C2", "members": [{"path": "/w/b", "depends_on": ["/w/ghost"]}], "merged": {}}
+    h = campaigns.hold_of(dangling, "/w/b", {})
+    assert h and h["ask"] is True and "isn't in campaign" in h["hold"]
+
+
+def test_campaigns_multi_campaign_rollup_prefers_holding_campaign(home):
+    d = campaigns.create({"campaigns": []}, "camp-hold", "Holding")
+    campaigns.add(d, "camp-hold", "/w/api")
+    campaigns.add(d, "camp-hold", "/w/sdk", ["/w/api"])
+    campaigns.create(d, "camp-free", "Free")
+    campaigns.add(d, "camp-free", "/w/sdk")
+    rows = [{"path": "/w/sdk", "name": "sdk", "mr": {"state": "opened"}}, {"path": "", "name": "empty"}]
+    prev = [srow("/w/api", "api", "opened"), srow("/w/sdk", "sdk", "opened")]
+    campaigns.annotate(rows, d, prev)
+    campaigns.rollup(rows, d, prev)
+    assert rows[0]["campaign"]["id"] == "camp-hold" and rows[0]["campaign"]["hold"]
+    assert "campaign" not in rows[1]
+
+
+def test_campaigns_remember_merged_and_closed_across_cleanup(home):
+    d = gate_data()
+    campaigns.update(lambda x: x["campaigns"].extend(d["campaigns"]))
+    # If api was merged in prev_rows and cleanup removed it before the next scan, rollup still records it
+    newly = campaigns.rollup([srow("/w/sdk", "sdk")], campaigns.load(), [srow("/w/api", "api", "merged"), srow("/w/sdk", "sdk")])
+    assert newly == {"proto-v2": ["/w/api"]}
+    # Closed upstream remembered across cleanup, and cleared if reopened
+    d2 = gate_data()
+    campaigns.sync_closed(d2, [srow("/w/api", "api", "closed"), srow("/w/sdk", "sdk")], now=10)
+    assert d2["campaigns"][0]["closed"] == {"/w/api": 10}
+    h = campaigns.hold_of(d2["campaigns"][0], "/w/sdk", {})  # api workspace gone after cleanup
+    assert h and h["ask"] is True and "closed without merging" in h["hold"]
+    st = campaigns.status(d2, [srow("/w/sdk", "sdk")], "proto-v2")[0]
+    assert st["members"][0]["state"] == "closed"
+    campaigns.sync_closed(d2, [srow("/w/api", "api", "opened"), srow("/w/sdk", "sdk")], now=20)
+    assert d2["campaigns"][0]["closed"] == {}
+    # cleanup helper persists merged / closed state directly
+    cleanup._record_campaign_cleanup({"path": "/w/api", "reason": "MR !1 closed"})
+    assert "/w/api" in campaigns.load()["campaigns"][0]["closed"]
+    cleanup._record_campaign_cleanup({"path": "/w/api", "reason": "MR !1 merged"})
+    loaded = campaigns.load()["campaigns"][0]
+    assert "/w/api" in loaded["merged"] and "/w/api" not in loaded.get("closed", {})
+
+
+def test_live_campaign_hold_blocks_guard_merge_and_dash_auto_merge(home):
+    d = gate_data()
+    campaigns.update(lambda x: x["campaigns"].extend(d["campaigns"]))
+    merge = ["glab", "mr", "merge", "5", "-R", "octo/app", "--yes"]
+    r = {"id": "id-s", "name": "sdk", "path": "/w/sdk", "branch": "sdk", "project": "octo/app", "forge": "gitlab",
+         "goal": "Merge !5: sdk", "comment": "", "mr": {"iid": 5, "sha": "c0ffee", "state": "opened", "target_branch": "main"},
+         "next": {"step": "merge", "owner": "greenlight", "action": "merge", "cmd": merge}}
+    cmd, why = orchestrate.guard_merge(r, merge, peers=[srow("/w/api", "api", "opened"), r])
+    assert cmd is None and "campaign hold" in why
+    (home / "last.json").write_text(json.dumps({"rows": [srow("/w/api", "api", "opened"), r]}))
+    with mock.patch.object(dash, "moves", return_value=[{"kind": "merge", "auto": True}]), \
+            mock.patch.object(dash, "_live_goal_guard", return_value=None):
+        res = dash.tree_merge("/w/sdk", automatic=True)
+    assert "campaign hold" in res.get("error", "")
+    # dash._advice_me handles cascade phases deterministically
+    assert "cycle" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "cycle", "action": ""}})
+    assert "approvals" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "rebase", "action": ""}})
+    assert "retarget" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "retarget", "action": ""}})

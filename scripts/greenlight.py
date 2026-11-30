@@ -1492,21 +1492,23 @@ def stack_step(ws, mr):
     if not c:
         return None
     iid, proj, forge = mr["iid"], ws["project"], ws.get("forge")
-    github, pref = forge == "github", ref(forge, c.get("parent"))
+    github = forge == "github"
+    pref = ref(forge, c["parent"]) if c.get("parent") is not None else "its parent"
     target = c.get("target") or mr.get("_default_branch")
-    retarget = (["gh", "pr", "edit", str(iid), "-R", proj, "--base", target] if github
-                else ["glab", "mr", "update", str(iid), "-R", proj, "--target-branch", target])
+    retarget = ((["gh", "pr", "edit", str(iid), "-R", proj, "--base", target] if github
+                 else ["glab", "mr", "update", str(iid), "-R", proj, "--target-branch", target]) if target else None)
     auto = repo_auto_stack(proj)
     if c["phase"] == "cycle":
         loop = " → ".join(ref(forge, int(m.rsplit("#", 1)[1])) for m in c.get("members") or [])
-        return "me", f"stacked {'PRs' if github else 'MRs'} target each other in a cycle ({loop}): retarget one onto {target} by hand", None
+        return "me", f"stacked {'PRs' if github else 'MRs'} target each other in a cycle ({loop}): retarget one onto {target or 'the default branch'} by hand", None
     if c["phase"] == "orphan":
-        return "me", f"targets {mr.get('target_branch')}, but {pref} was closed without merging: retarget onto {target}?", retarget
+        ask = f"retarget onto {target}?" if target else "retarget it by hand?"
+        return "me", f"targets {mr.get('target_branch')}, but {pref} was closed without merging: {ask}", retarget
     if c["phase"] == "retarget":
-        if auto and not c.get("branch_alive"):
+        if auto and retarget and not c.get("branch_alive"):
             return "greenlight", f"retarget onto {target}: {pref} merged (stack cascade)", retarget
         why = f"its branch {mr.get('target_branch')} is still there" if c.get("branch_alive") else "auto_stack is off"
-        return "me", f"{pref} merged: retarget onto {target}? (stack cascade; {why})", retarget
+        return "me", f"{pref} merged: retarget onto {target or 'the default branch'}? (stack cascade; {why})", retarget
     if not auto:
         return None  # rebase phase without auto_stack: the lifecycle as usual (a conflict still asks for a rebase)
     rebase = ["gh", "pr", "update-branch", str(iid), "-R", proj, "--rebase"] if github else ["glab", "mr", "rebase", str(iid), "-R", proj]
@@ -2693,14 +2695,16 @@ class RowScanner:
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
         self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
+        self.campaigns = None  # (campaigns.json as loaded, this scan's rows, the previous scan's): sync_closed's inputs
 
     def persist(self):
         """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
         never re-pins a cascade)."""
         if ctx := self.stack_ctx:
             stacks.update(lambda d: stacks.observe(stacks.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
-        if self.newly_merged:
-            campaigns.update(lambda d: campaigns.mark_merged(d, self.newly_merged))
+        if self.campaigns and self.campaigns[0]["campaigns"]:
+            _, rows, prev_list = self.campaigns
+            campaigns.update(lambda d: campaigns.sync_closed(campaigns.mark_merged(d, self.newly_merged), rows, prev_list))
 
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
@@ -2787,7 +2791,7 @@ def stack_context(listed, failed, pairs):
     _, depth, cycles = stacks.order(graph)
     return {"graph": graph, "depth": depth, "cycles": cycles, "edges": stacks.load()["edges"], "listing": listing,
             "open": {(m["project"], m["source"]) for m in listing}, "changes": [],
-            "scanned": {proj for forge, proj in pairs if (forge, proj) not in failed}}
+            "scanned": {(forge, proj) for forge, proj in pairs if (forge, proj) not in failed}}
 
 
 def _previous_scan():
@@ -2807,13 +2811,15 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         p = prev_rows.get(r["id"])
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
+    prev_list = list(prev_rows.values())
     camps = campaigns.load()
-    campaigns.annotate(rows, camps, list(prev_rows.values()))  # r["_campaign"]: a member's merge waits on its upstream ones
+    campaigns.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     stale = [stale_forge_row(r, prev_rows.get(r["id"]), failed[(r["forge"], r["project"])], scanner.roster)
              for r in rows if (r["forge"], r["project"]) in failed]
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
-    scanner.newly_merged = campaigns.rollup(rows, camps)  # r["campaign"]: its campaign's progress and its place in it
+    scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
+    scanner.campaigns = (camps, rows, prev_list)
     return rows
 
 

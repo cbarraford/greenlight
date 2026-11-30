@@ -80,8 +80,10 @@ def _need(data, cid):
 def order(camp):
     """Members' paths, upstream first (Kahn: always terminates) -> (ordered, paths on or behind a cycle).
     A depends_on naming a path outside the campaign is ignored here (status shows it)."""
-    members = [norm(m["path"]) for m in camp.get("members") or []]
-    deps = {norm(m["path"]): [d for d in map(norm, m.get("depends_on") or []) if d in members] for m in camp.get("members") or []}
+    members = list(dict.fromkeys(norm(m["path"]) for m in camp.get("members") or [] if m.get("path")))
+    member_set = set(members)
+    deps = {norm(m["path"]): list(dict.fromkeys(d for d in map(norm, m.get("depends_on") or []) if d in member_set))
+            for m in camp.get("members") or [] if m.get("path")}
     left = {p: len(deps.get(p, [])) for p in members}
     queue, ordered = [p for p in members if left[p] == 0], []
     while queue:
@@ -132,6 +134,8 @@ def remove(data, cid, path=None):
     c["members"] = [{**m, "depends_on": [d for d in m.get("depends_on") or [] if norm(d) != path]}
                     for m in c["members"] if norm(m["path"]) != path]
     c.get("merged", {}).pop(path, None)
+    if isinstance(c.get("closed"), dict):
+        c["closed"].pop(path, None)
     return data
 
 
@@ -145,8 +149,22 @@ def _mr_state(r):
 
 def merged_of(camp, rows_by_path):
     """Members that have merged: remembered in campaigns.json, or merged in the given scan rows."""
-    paths = {norm(m["path"]) for m in camp.get("members") or []}
-    return {p for p in paths if p in (camp.get("merged") or {}) or _mr_state(rows_by_path.get(p)) == "merged"}
+    paths = {norm(m["path"]) for m in camp.get("members") or [] if m.get("path")}
+    remembered = {norm(p) for p in (camp.get("merged") or {})}
+    return {p for p in paths if p in remembered or _mr_state(rows_by_path.get(p)) == "merged"}
+
+
+def closed_of(camp, rows_by_path):
+    """Members closed without merging: currently closed in rows_by_path, or remembered closed after cleanup removed them."""
+    paths = {norm(m["path"]) for m in camp.get("members") or [] if m.get("path")}
+    merged = merged_of(camp, rows_by_path)
+    remembered = {norm(p) for p in (camp.get("closed") or {})}
+    out = set()
+    for p in paths - merged:
+        st = _mr_state(rows_by_path.get(p))
+        if st == "closed" or (p not in rows_by_path and p in remembered):
+            out.add(p)
+    return out
 
 
 def _label(path, rows_by_path):
@@ -158,18 +176,46 @@ def hold_of(camp, path, rows_by_path):
     title, cyclic = camp.get("title") or camp["id"], order(camp)[1]
     if path in cyclic:
         return {"hold": f"campaign {title}'s depends_on forms a cycle: fix it (campaigns.py remove/add) before merging", "ask": True}
-    member: dict = next((m for m in camp["members"] if norm(m["path"]) == path), {})
+    members = camp.get("members") or []
+    member_paths = {norm(m["path"]) for m in members if m.get("path")}
+    member: dict = next((m for m in members if m.get("path") and norm(m["path"]) == path), {})
     merged = merged_of(camp, rows_by_path)
-    waiting = [d for d in map(norm, member.get("depends_on") or []) if d not in merged]
+    waiting = [d for d in dict.fromkeys(map(norm, member.get("depends_on") or [])) if d not in merged]
     if not waiting:
         return None
-    closed = [d for d in waiting if _mr_state(rows_by_path.get(d)) == "closed"]
+    missing = [d for d in waiting if d not in member_paths]
+    if missing:
+        names = ", ".join(_label(d, rows_by_path) for d in missing)
+        return {"hold": f"upstream {names} isn't in campaign {title}: fix depends_on (campaigns.py add/remove) before merging", "ask": True}
+    closed_set = closed_of(camp, rows_by_path)
+    closed = [d for d in waiting if d in closed_set]
     if closed:
         names = ", ".join(_label(d, rows_by_path) for d in closed)
         return {"hold": f"upstream {names} was closed without merging (campaign {title}): merge anyway, "
                         f"or drop it from the campaign (campaigns.py remove {camp['id']} …)?", "ask": True}
     return {"hold": f"waiting on {', '.join(_label(d, rows_by_path) for d in waiting)} to merge first (campaign {title})", "ask": False,
             "waiting_on": [_label(d, rows_by_path) for d in waiting]}
+
+
+def _combine_holds(holds):
+    ask = next((h for h in holds if h["ask"]), None)  # a question beats a wait
+    if ask or len(holds) == 1:
+        return ask or holds[0]
+    return {"hold": "; ".join(h["hold"] for h in holds), "ask": False,
+            "waiting_on": [w for h in holds for w in h.get("waiting_on", [])]}
+
+
+def active_hold(path, rows):
+    """Live hold for `path` against fresh campaigns.json (used as a pre-merge safety guard)."""
+    if not path:
+        return None
+    data = load()
+    if not data["campaigns"]:
+        return None
+    p, by = norm(path), _by_path(rows)
+    holds = [h for c in data["campaigns"] if p in {norm(m["path"]) for m in c.get("members") or [] if m.get("path")}
+             if (h := hold_of(c, p, by))]
+    return _combine_holds(holds) if holds else None
 
 
 def annotate(rows, data, prev_rows):
@@ -179,35 +225,44 @@ def annotate(rows, data, prev_rows):
         return rows
     prev = _by_path(prev_rows)
     for r in rows:
-        path = norm(r.get("path") or "")
-        holds = [h for c in data["campaigns"] if path in {norm(m["path"]) for m in c.get("members") or []}
+        if not r.get("path"):
+            continue
+        path = norm(r["path"])
+        holds = [h for c in data["campaigns"] if path in {norm(m["path"]) for m in c.get("members") or [] if m.get("path")}
                  if (h := hold_of(c, path, prev))]
         if holds:
-            ask = next((h for h in holds if h["ask"]), None)  # a question beats a wait
-            if ask or len(holds) == 1:
-                r["_campaign"] = ask or holds[0]
-            else:  # in two campaigns, waiting in both
-                r["_campaign"] = {"hold": "; ".join(h["hold"] for h in holds), "ask": False,
-                                  "waiting_on": [w for h in holds for w in h.get("waiting_on", [])]}
+            r["_campaign"] = _combine_holds(holds)
     return rows
 
 
-def rollup(rows, data):
+def rollup(rows, data, prev_rows=None):
     """After the scan: r["campaign"] on every member's row (progress, place, what it waits on). -> {campaign id: [paths
     merged in this scan that campaigns.json doesn't remember yet]}."""
-    now, newly = _by_path(rows), {}
+    now = _by_path(rows)
+    prev = _by_path(prev_rows) if prev_rows is not None else None
+    combined = (prev | now) if prev is not None else now
+    newly = {}
     for c in data["campaigns"]:
         ordered, cyclic = order(c)
-        merged = merged_of(c, now)
-        newly[c["id"]] = sorted(p for p in merged if p not in (c.get("merged") or {}))
+        merged = merged_of(c, combined)
+        remembered = {norm(p) for p in (c.get("merged") or {})}
+        newly[c["id"]] = sorted(p for p in merged if p not in remembered)
         for r in rows:
-            path = norm(r.get("path") or "")
+            if not r.get("path"):
+                continue
+            path = norm(r["path"])
             if path not in ordered and path not in cyclic:
                 continue
-            h = (r.get("_campaign") or {}) if path in ordered else {"hold": "depends_on cycle", "ask": True}
-            r["campaign"] = {"id": c["id"], "title": c.get("title") or c["id"], "members": len(c.get("members") or []),
-                             "merged": len(merged), "position": ordered.index(path) + 1 if path in ordered else None,
-                             "hold": h.get("hold"), "ask": bool(h.get("ask"))}
+            if prev is not None:
+                h = hold_of(c, path, prev) or {}
+            else:
+                h = (r.get("_campaign") or {}) if path in ordered else {"hold": "depends_on cycle", "ask": True}
+            entry = {"id": c["id"], "title": c.get("title") or c["id"], "members": len(c.get("members") or []),
+                     "merged": len(merged), "position": ordered.index(path) + 1 if path in ordered else None,
+                     "hold": h.get("hold"), "ask": bool(h.get("ask"))}
+            cur = r.get("campaign")
+            if not cur or (entry["ask"], bool(entry["hold"])) > (bool(cur.get("ask")), bool(cur.get("hold"))):
+                r["campaign"] = entry
     return {k: v for k, v in newly.items() if v}
 
 
@@ -216,7 +271,61 @@ def mark_merged(data, newly, now=None):
     for cid, paths in newly.items():
         if c := find(data, cid):
             c.setdefault("merged", {}).update(dict.fromkeys(paths, now))
+            if isinstance(c.get("closed"), dict):
+                for p in paths:
+                    c["closed"].pop(p, None)
     return data
+
+
+def sync_closed(data, rows, prev_rows=(), now=None):
+    """Remember closed upstream members (so cleanup removing their workspace keeps asking the user) and clear reopened ones."""
+    now = int(now or time.time())
+    live = _by_path(rows)
+    combined = _by_path(prev_rows) | live
+    for c in data["campaigns"]:
+        merged = merged_of(c, combined)
+        for m in c.get("members") or []:
+            if not m.get("path"):
+                continue
+            p = norm(m["path"])
+            st = _mr_state(combined.get(p))
+            if p in merged or (p in live and st != "closed"):
+                if isinstance(c.get("closed"), dict):
+                    c["closed"].pop(p, None)
+            elif st == "closed":
+                c.setdefault("closed", {}).setdefault(p, now)
+    return data
+
+
+def record_merged_path(path, now=None):
+    """Mark `path` merged in every campaign it belongs to (called by dash.tree_merge / cleanup.py)."""
+    if not path:
+        return
+    p, ts = norm(path), int(now or time.time())
+
+    def _mark(d):
+        for c in d["campaigns"]:
+            if p in {norm(m["path"]) for m in c.get("members") or [] if m.get("path")}:
+                c.setdefault("merged", {}).setdefault(p, ts)
+                if isinstance(c.get("closed"), dict):
+                    c["closed"].pop(p, None)
+
+    update(_mark)
+
+
+def record_closed_path(path, now=None):
+    """Mark `path` closed in every campaign it belongs to unless already merged (called by cleanup.py)."""
+    if not path:
+        return
+    p, ts = norm(path), int(now or time.time())
+
+    def _mark(d):
+        for c in d["campaigns"]:
+            if p in {norm(m["path"]) for m in c.get("members") or [] if m.get("path")}:
+                if p not in {norm(k) for k in (c.get("merged") or {})}:
+                    c.setdefault("closed", {}).setdefault(p, ts)
+
+    update(_mark)
 
 
 def status(data, rows, cid=None):
@@ -227,13 +336,13 @@ def status(data, rows, cid=None):
         if cid and c["id"] != cid:
             continue
         ordered, cyclic = order(c)
-        merged, members = merged_of(c, by), []
-        deps = {norm(m["path"]): [norm(d) for d in m.get("depends_on") or []] for m in c["members"]}
+        merged, closed, members = merged_of(c, by), closed_of(c, by), []
+        deps = {norm(m["path"]): [norm(d) for d in m.get("depends_on") or []] for m in c["members"] if m.get("path")}
         for p in ordered + sorted(cyclic):
             r = by.get(p) or {}
+            st = "merged" if p in merged else "closed" if p in closed else _mr_state(r) or ("gone" if not r else "no MR")
             members.append({"path": p, "name": _label(p, by), "mr": (r.get("mr") or {}).get("ref"),
-                            "state": "merged" if p in merged else _mr_state(r) or ("gone" if not r else "no MR"),
-                            "step": (r.get("next") or {}).get("step"), "owner": (r.get("next") or {}).get("owner"),
+                            "state": st, "step": (r.get("next") or {}).get("step"), "owner": (r.get("next") or {}).get("owner"),
                             "depends_on": [_label(d, by) for d in deps.get(p, [])],
                             "hold": (hold_of(c, p, by) or {}).get("hold")})
         out.append({"id": c["id"], "title": c.get("title") or c["id"], "merged": len(merged), "total": len(c["members"]),

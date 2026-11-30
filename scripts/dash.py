@@ -322,6 +322,10 @@ def tree_merge(path, automatic=False):
         return {"error": "greenlight doesn't say this can merge now"}
     if automatic and (goal_err := _live_goal_guard(path, r)):
         return {"error": goal_err}
+    if automatic:
+        import campaigns  # noqa: PLC0415
+        if camp_hold := campaigns.active_hold(path, original["rows"]):
+            return {"error": f"campaign hold: {camp_hold['hold']}"}
     mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))
     if drift_err := audit.check_merge_drift(r.get("forge"), r.get("project"), r["mr"].get("iid"),
                                             r["mr"].get("target_branch") or "", r["mr"].get("sha") or ""):
@@ -345,6 +349,9 @@ def tree_merge(path, automatic=False):
         pin = "--match-head-commit" if manual[0] == "gh" else "--sha"
         guarded = manual if manual[-2:] == [pin, r["mr"]["sha"]] else manual + [pin, r["mr"]["sha"]]
     greenlight.run(guarded, timeout=90)
+    import campaigns  # noqa: PLC0415
+    with contextlib.suppress(Exception):
+        campaigns.record_merged_path(path)
     # ponytail: mark it merged in the snapshot so the card stops offering it; greenlight's next scan rewrites the row anyway
     post = greenlight.post_merge(r["project"])  # steps after merge: the next scan asks for them; until then it's not done
     r["mr"]["state"], r["next"] = "merged", {"step": post[0], "owner": "me", "action": f"merged from Greenlight; next: {post[0].replace('_', ' ')}"} \
@@ -647,6 +654,12 @@ def _advice_me(r):
         return "If the reason to keep it a draft is gone, take it out of draft; otherwise leave it."
     if step == "milestone":
         return "Pick the release milestone on the MR yourself: two share the latest due date."
+    if step == "no_conflicts" and (phase := nxt.get("cascade")):
+        if phase == "cycle":
+            return "Break the stacked target-branch cycle by retargeting one MR/PR onto the default branch."
+        if phase == "rebase":
+            return "Confirm the rebase in chat when you're ready to reset existing human approvals or threads."
+        return "Confirm the retarget in chat to point this stacked MR/PR at its new base branch."
     if step == "merge":
         if "goal says hold" in a:
             return "Merge from here when the hold is over, or take the hold out of the goal."
