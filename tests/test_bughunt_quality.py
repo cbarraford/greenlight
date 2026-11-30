@@ -173,8 +173,8 @@ def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_hom
 
     seen_calls: list[dict] = []
 
-    def fake_runner(prompt, cwd=None, timeout_mins=8, agents=None, mode="explore"):
-        seen_calls.append({"cwd": cwd, "agents": agents, "mode": mode, "prompt": prompt})
+    def fake_runner(prompt, cwd=None, timeout_mins=8, agents=None, mode="review"):
+        seen_calls.append({"cwd": cwd, "agents": agents, "mode": mode, "prompt": prompt, "cwd_exists": Path(cwd).is_dir() if cwd else False, "cwd_entries": list(Path(cwd).iterdir()) if cwd else []})
         resp = {
             "verdict": "pass",
             "scores": {"root_cause": 4.5, "test_rigor": 4.0, "minimalism": 4.5, "safety": 4.0},
@@ -184,7 +184,12 @@ def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_hom
         }
         return f"Review complete:\n```review-json\n{json.dumps(resp)}\n```", 0, "codex"
 
-    finding = {"title": "Fix foo bug", "oracle": "python_exception", "summary": "Crash on foo", "where": "scripts/foo.py"}
+    finding = {
+        "title": "Fix foo bug in /Users/alice/secret-repo",
+        "oracle": "python_exception",
+        "summary": "Crash on /home/bob/work/foo.py",
+        "where": "/Users/alice/secret-repo/scripts/foo.py",
+    }
     res = bq.review_and_grade_patch(wt, "base-ref", finding, author_engine="claude", runner=fake_runner, agents=["claude", "codex"])
     assert res["ok"] is True
     assert res["verdict"] == "pass"
@@ -193,7 +198,10 @@ def test_review_and_grade_patch_passes_cross_model(git_repo, monkeypatch, gl_hom
     assert res["cross_model"] is True
     assert res["gates_failed"] == 0
     assert "cross-model vs `claude`" in res["summary_md"]
-    assert seen_calls and seen_calls[0]["agents"] == ["codex"] and seen_calls[0]["mode"] == "explore"
+    assert seen_calls and seen_calls[0]["agents"] == ["codex"] and seen_calls[0]["mode"] == "review"
+    assert seen_calls[0]["cwd"] != wt and seen_calls[0]["cwd_exists"] is True and seen_calls[0]["cwd_entries"] == []
+    assert "/Users/alice" not in seen_calls[0]["prompt"]
+    assert "/home/bob" not in seen_calls[0]["prompt"]
 
 
 def test_review_and_grade_patch_app_requires_ux_craft(git_repo, monkeypatch, gl_home):
@@ -364,11 +372,15 @@ def test_reap_fixed_draft_prs_closes_fixed_and_keeps_failing(git_repo, tmp_path,
     _git(repo, "commit", "-q", "-m", "main fixed")
     _git(repo, "push", "-q", "-u", "origin", "main")
 
-    # PR #101: test passes on origin/main (bug already fixed!)
+    # PR #101: test passes on origin/main and verifies isolated reaper env (bug already fixed!)
     _git(repo, "checkout", "-q", "-b", "bughunt/2026-11-30-aaa111")
     (repo / "tests" / "test_already_fixed.py").write_text(
-        "import sys; sys.path.insert(0, 'scripts'); import calc\n"
-        "def test_ok():\n    assert calc.add(1, 2) == 3\n"
+        "import os, sys; sys.path.insert(0, 'scripts'); import calc\n"
+        "def test_ok():\n"
+        "    assert os.environ['GREENLIGHT_USAGE'] == 'off'\n"
+        "    assert os.environ['GREENLIGHT_TMUX_SOCKET'].startswith('gl-reap-')\n"
+        f"    assert os.environ['GREENLIGHT_HOME'] != {str(gl_home)!r}\n"
+        "    assert calc.add(1, 2) == 3\n"
     )
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "pr 101")
@@ -384,17 +396,32 @@ def test_reap_fixed_draft_prs_closes_fixed_and_keeps_failing(git_repo, tmp_path,
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "pr 102")
     _git(repo, "push", "-q", "origin", "bughunt/2026-11-30-bbb222")
+
+    # PR #107: empty test file must never exit 0 and falsely close the PR
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "checkout", "-q", "-b", "bughunt/2026-11-30-eee555")
+    (repo / "tests").mkdir(exist_ok=True)
+    (repo / "tests" / "test_empty_only.py").write_text('"""No tests here."""\n')
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "pr 107")
+    _git(repo, "push", "-q", "origin", "bughunt/2026-11-30-eee555")
     _git(repo, "checkout", "-q", "main")
 
     prs_json = json.dumps([
         {"number": 101, "headRefName": "bughunt/2026-11-30-aaa111", "title": "Fixed bug", "isDraft": True,
-         "files": [{"path": "tests/test_already_fixed.py"}, {"path": "scripts/calc.py"}]},
+         "isCrossRepository": False, "files": [{"path": "tests/test_already_fixed.py"}, {"path": "scripts/calc.py"}]},
         {"number": 102, "headRefName": "bughunt/2026-11-30-bbb222", "title": "Still open bug", "isDraft": True,
-         "files": [{"path": "tests/test_still_buggy.py"}]},
+         "isCrossRepository": False, "files": [{"path": "tests/test_still_buggy.py"}]},
         {"number": 103, "headRefName": "bughunt/2026-11-30-ccc333", "title": "Ready PR", "isDraft": False,
-         "files": [{"path": "tests/test_already_fixed.py"}]},
+         "isCrossRepository": False, "files": [{"path": "tests/test_already_fixed.py"}]},
         {"number": 104, "headRefName": "bughunt/2026-11-30-ddd444", "title": "No tests", "isDraft": True,
-         "files": [{"path": "scripts/calc.py"}]},
+         "isCrossRepository": False, "files": [{"path": "scripts/calc.py"}]},
+        {"number": 105, "headRefName": "bughunt/2026-11-30-aaa111", "title": "Fork PR", "isDraft": True,
+         "isCrossRepository": True, "files": [{"path": "tests/test_already_fixed.py"}]},
+        {"number": 106, "headRefName": "feature/manual-pr", "title": "Manual branch", "isDraft": True,
+         "isCrossRepository": False, "files": [{"path": "tests/test_already_fixed.py"}]},
+        {"number": 107, "headRefName": "bughunt/2026-11-30-eee555", "title": "Empty test", "isDraft": True,
+         "isCrossRepository": False, "files": [{"path": "tests/test_empty_only.py"}]},
     ])
 
     gh_calls: list[list[str]] = []
@@ -404,6 +431,7 @@ def test_reap_fixed_draft_prs_closes_fixed_and_keeps_failing(git_repo, tmp_path,
         if isinstance(cmd, list) and cmd and cmd[0] == "gh":
             gh_calls.append(list(cmd))
             if cmd[:3] == ["gh", "pr", "list"]:
+                assert "isCrossRepository" in " ".join(cmd)
                 return subprocess.CompletedProcess(cmd, 0, prs_json, "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return real_run(cmd, *a, **kw)
@@ -414,14 +442,20 @@ def test_reap_fixed_draft_prs_closes_fixed_and_keeps_failing(git_repo, tmp_path,
     # Dry-run: never posts comment or closes PR
     dry = bq.reap_fixed_draft_prs(repo, base_ref="origin/main", dry_run=True)
     by_pr_dry = {r["pr"]: r["action"] for r in dry}
-    assert by_pr_dry == {101: "would_close", 102: "kept", 103: "skipped", 104: "skipped"}
+    assert by_pr_dry == {
+        101: "would_close", 102: "kept", 103: "skipped", 104: "skipped",
+        105: "skipped", 106: "skipped", 107: "skipped",
+    }
     assert not any(c[:3] in (["gh", "pr", "close"], ["gh", "pr", "comment"]) for c in gh_calls)
 
     # Live run: comments with short SHA and closes PR #101 with --delete-branch
     gh_calls.clear()
     live = bq.reap_fixed_draft_prs(repo, base_ref="origin/main", dry_run=False)
     by_pr_live = {r["pr"]: r["action"] for r in live}
-    assert by_pr_live == {101: "closed", 102: "kept", 103: "skipped", 104: "skipped"}
+    assert by_pr_live == {
+        101: "closed", 102: "kept", 103: "skipped", 104: "skipped",
+        105: "skipped", 106: "skipped", 107: "skipped",
+    }
     comment_calls = [c for c in gh_calls if c[:3] == ["gh", "pr", "comment"]]
     close_calls = [c for c in gh_calls if c[:3] == ["gh", "pr", "close"]]
     assert len(comment_calls) == 1 and "101" in comment_calls[0]

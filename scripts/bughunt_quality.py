@@ -474,17 +474,23 @@ def _run_patch_contracts(diff_text: str, goal: str, touched_files: list[str]) ->
     return True, False, []
 
 
-def _build_review_prompt(finding: dict[str, Any], diff_text: str, req_dims: tuple[str, ...]) -> str:
+def _build_review_prompt(
+    finding: dict[str, Any], diff_text: str, req_dims: tuple[str, ...], wt_dir: Path | None = None,
+) -> str:
     dims_json = ",\n    ".join(f'"{d}": 4.0' for d in req_dims)
-    safe_diff = _sanitize_text(diff_text[:18000])
+    safe_title = _sanitize_text(finding.get("title", ""), wt_dir)
+    safe_oracle = _sanitize_text(finding.get("oracle", ""), wt_dir)
+    safe_where = _sanitize_text(finding.get("where", ""), wt_dir)
+    safe_summary = _sanitize_text(finding.get("summary", ""), wt_dir)
+    safe_diff = _sanitize_text(diff_text[:18000], wt_dir)
     return f"""You are an independent fresh-context code reviewer grading a nightly bug-hunter Draft PR patch.
 Do NOT modify any files. Review ONLY the goal and diff below.
 
 Bug finding:
-- Title: {finding.get('title', '')}
-- Oracle: {finding.get('oracle', '')}
-- Location: {finding.get('where', '')}
-- Summary: {finding.get('summary', '')}
+- Title: {safe_title}
+- Oracle: {safe_oracle}
+- Location: {safe_where}
+- Summary: {safe_summary}
 
 Patch diff:
 ```diff
@@ -513,10 +519,10 @@ Respond with a single fenced ```review-json``` block:
 """
 
 
-def _invoke_review_runner(runner: Any, prompt: str, wt_dir: Path, reviewer: str) -> tuple[Any, int, str]:
+def _call_runner_in_cwd(runner: Any, prompt: str, review_cwd: Path, reviewer: str) -> Any:
     if runner is None:
         import bughunt
-        return bughunt.run_agent_with_fallback(prompt, cwd=wt_dir, timeout_mins=8, agents=[reviewer], mode="explore")
+        return bughunt.run_agent_with_fallback(prompt, cwd=review_cwd, timeout_mins=8, agents=[reviewer], mode="review")
     try:
         sig = inspect.signature(runner)
         params = list(sig.parameters.values())
@@ -525,20 +531,24 @@ def _invoke_review_runner(runner: Any, prompt: str, wt_dir: Path, reviewer: str)
     except (TypeError, ValueError):
         has_kw, names, params = False, set(), []
     if has_kw or ("cwd" in names and "agents" in names):
-        kw: dict[str, Any] = {"cwd": wt_dir, "agents": [reviewer]}
+        kw: dict[str, Any] = {"cwd": review_cwd, "agents": [reviewer]}
         if has_kw or "timeout_mins" in names:
             kw["timeout_mins"] = 8
         if has_kw or "mode" in names:
-            kw["mode"] = "explore"
-        raw = runner(prompt, **kw)
-    else:
-        pos = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-        if len(pos) <= 1:
-            raw = runner(prompt)
-        elif len(pos) == 2:
-            raw = runner(prompt, wt_dir)
-        else:
-            raw = runner(prompt, wt_dir, reviewer)
+            kw["mode"] = "review"
+        return runner(prompt, **kw)
+    pos = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if len(pos) <= 1:
+        return runner(prompt)
+    if len(pos) == 2:
+        return runner(prompt, review_cwd)
+    return runner(prompt, review_cwd, reviewer)
+
+
+def _invoke_review_runner(runner: Any, prompt: str, reviewer: str) -> tuple[Any, int, str]:
+    """Run the reviewer strictly inside a fresh empty tempdir with `mode='review'` so live `wt_dir` cannot be mutated."""
+    with tempfile.TemporaryDirectory(prefix="gl-bq-review-") as empty_dir:
+        raw = _call_runner_in_cwd(runner, prompt, Path(empty_dir), reviewer)
     if isinstance(raw, tuple):
         if len(raw) >= 3:
             return raw[0], int(raw[1]), str(raw[2] or reviewer)
@@ -671,8 +681,8 @@ def review_and_grade_patch(
             "feedback": _sanitize_text(fb, wt), "summary_md": md,
         }
 
-    prompt = _build_review_prompt(finding, diff_text, req_dims)
-    raw_out, rc, actual_reviewer = _invoke_review_runner(runner, prompt, wt, reviewer)
+    prompt = _build_review_prompt(finding, diff_text, req_dims, wt_dir=wt)
+    raw_out, rc, actual_reviewer = _invoke_review_runner(runner, prompt, reviewer)
     payload = _parse_review_payload(raw_out) if rc == 0 else None
     patch_scores = _extract_patch_scores((payload or {}).get("scores"))
     missing = [d for d in req_dims if d not in patch_scores]
@@ -829,6 +839,38 @@ def _extract_pr_test_files(pr: dict[str, Any]) -> list[str]:
     return sorted(set(files))
 
 
+def _detect_reaper_node_path(wt: Path) -> str | None:
+    candidates: list[Path] = [wt / "node_modules", Path.home() / "node_modules"]
+    workshop = Path.home() / "workshop"
+    if workshop.is_dir():
+        candidates.extend(sorted(p / "node_modules" for p in workshop.iterdir() if p.is_dir()))
+    for cand in candidates:
+        if (cand / "playwright-core").is_dir():
+            return str(cand)
+    return None
+
+
+def _build_reaper_env(wt: Path, tmp_root: Path) -> dict[str, str]:
+    """Build an isolated environment so PR-supplied tests can never touch real ~/.greenlight or host tmux."""
+    home = tmp_root / "home"
+    dev_home = tmp_root / "dev-home"
+    home.mkdir(parents=True, exist_ok=True)
+    dev_home.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.pop("GREENLIGHT_RUN", None)
+    env["GREENLIGHT_HOME"] = str(home)
+    env["GREENLIGHT_DEV_HOME"] = str(dev_home)
+    env["GREENLIGHT_USAGE"] = "off"
+    env["GREENLIGHT_ADE"] = "native"
+    env["GREENLIGHT_ME"] = "octo"
+    env["GREENLIGHT_TMUX_SOCKET"] = f"gl-reap-{os.getpid()}"
+    if not env.get("NODE_PATH"):
+        found = _detect_reaper_node_path(wt)
+        if found:
+            env["NODE_PATH"] = found
+    return env
+
+
 def _reap_test_cmd(wt: Path, rel_path: str) -> list[str] | None:
     full = wt / rel_path
     if not full.is_file():
@@ -841,6 +883,8 @@ def _reap_test_cmd(wt: Path, rel_path: str) -> list[str] | None:
         try:
             import run_py_tests
             kind = run_py_tests.classify_test_file(full)
+            if kind == "empty":
+                return None
             if kind in ("pytest", "both"):
                 return run_py_tests.pytest_cmd([full])
             return run_py_tests.script_cmd(full)
@@ -852,19 +896,21 @@ def _reap_test_cmd(wt: Path, rel_path: str) -> list[str] | None:
 
 
 def _run_reaper_tests(wt: Path, test_files: list[str]) -> tuple[bool, int]:
-    """Run PR test files on `base_ref` worktree; returns (all_passed, executed_count)."""
+    """Run PR test files on `base_ref` worktree in an isolated env; returns (all_passed, executed_count)."""
     ran = 0
-    for rel in test_files:
-        cmd = _reap_test_cmd(wt, rel)
-        if cmd is None:
-            return False, ran
-        ran += 1
-        try:
-            p = subprocess.run(cmd, cwd=str(wt), capture_output=True, text=True, timeout=180)
-        except (OSError, subprocess.SubprocessError):
-            return False, ran
-        if p.returncode != 0:
-            return False, ran
+    with tempfile.TemporaryDirectory(prefix="gl-bq-reap-env-") as env_dir:
+        env = _build_reaper_env(wt, Path(env_dir))
+        for rel in test_files:
+            cmd = _reap_test_cmd(wt, rel)
+            if cmd is None:
+                return False, ran
+            ran += 1
+            try:
+                p = subprocess.run(cmd, cwd=str(wt), env=env, capture_output=True, text=True, timeout=180)
+            except (OSError, subprocess.SubprocessError):
+                return False, ran
+            if p.returncode != 0:
+                return False, ran
     return ran > 0, ran
 
 
@@ -887,6 +933,23 @@ def _close_reaped_pr(repo_dir: Path, pr_num: int, base_ref: str, short_sha: str,
     return True, f"regression test(s) pass on {base_ref} ({short_sha})"
 
 
+def _check_reaper_pr_eligible(pr: dict[str, Any]) -> tuple[str | None, list[str], str]:
+    """Validate draft status, same-repo provenance, `bughunt/*` branch prefix, and runnable test files."""
+    if not pr.get("isDraft"):
+        return None, [], "not a draft PR"
+    if pr.get("isCrossRepository"):
+        return None, [], "cross-repository/fork PR"
+    head_ref = str(pr.get("headRefName") or "").strip()
+    if not head_ref or not _SAFE_BRANCH_RE.fullmatch(head_ref):
+        return None, [], "invalid headRefName"
+    if not head_ref.startswith("bughunt/"):
+        return None, [], "headRefName is not a bughunt/* branch"
+    test_files = _extract_pr_test_files(pr)
+    if not test_files:
+        return None, [], "no runnable tests under tests/"
+    return head_ref, test_files, ""
+
+
 def _evaluate_one_draft_pr(
     repo_dir: Path,
     pr: dict[str, Any],
@@ -896,14 +959,9 @@ def _evaluate_one_draft_pr(
     repo_args: list[str],
 ) -> dict[str, Any]:
     pr_num = int(pr.get("number") or 0)
-    if not pr.get("isDraft"):
-        return {"pr": pr_num, "action": "skipped", "reason": "not a draft PR"}
-    head_ref = str(pr.get("headRefName") or "").strip()
-    if not head_ref or not _SAFE_BRANCH_RE.fullmatch(head_ref):
-        return {"pr": pr_num, "action": "skipped", "reason": "invalid headRefName"}
-    test_files = _extract_pr_test_files(pr)
-    if not test_files:
-        return {"pr": pr_num, "action": "skipped", "reason": "no runnable tests under tests/"}
+    head_ref, test_files, skip_reason = _check_reaper_pr_eligible(pr)
+    if head_ref is None:
+        return {"pr": pr_num, "action": "skipped", "reason": skip_reason}
 
     try:
         with _temp_detached_worktree(repo_dir, base_ref, prefix=f"gl-bq-reap-{pr_num}-") as wt:
@@ -946,7 +1004,7 @@ def reap_fixed_draft_prs(
     try:
         p = subprocess.run(
             ["gh", "pr", "list", *repo_args, "--state", "open", "--label", label,
-             "--json", "number,headRefName,title,isDraft,files"],
+             "--json", "number,headRefName,title,isDraft,isCrossRepository,files"],
             cwd=str(root), capture_output=True, text=True, timeout=30,
         )
         if p.returncode != 0 or not p.stdout.strip():
