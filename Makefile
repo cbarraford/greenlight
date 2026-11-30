@@ -17,6 +17,7 @@ lint: ## ruff bug/security lint, static safety checks, design tokens, JS static 
 	$(PY) scripts/check_safety.py
 	$(PY) scripts/tokens.py check
 	$(PY) scripts/icons.py check
+	$(PY) scripts/diffjs.py check
 	$(PY) scripts/js_lint.py
 	shellcheck -S warning app/build.sh app/bundle.sh app/release.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
 

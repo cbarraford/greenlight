@@ -151,10 +151,13 @@ func actedLine(_ who: String, _ what: String, _ why: String?, _ o: [String: Any]
 }
 
 /// The sidebar menu's dash.py tree ops (App's "tree" message): all but info, diff and preview change board state, so actedVerb names them.
-let sidebarOps = ["info", "rm", "goal", "cfg", "merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview"]
+let sidebarOps = ["info", "rm", "goal", "cfg", "merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold"]
+/// The Center workspace page's dash.py tree ops (the dashboard's "tree" message, answered with mc.tree): its Diff, goal, Hold and Delete.
+let pageTreeOps = ["info", "rm", "goal", "diff", "feedback", "hold"]
 /// The buttons Chief hears about (Core.acted), by dash.py's op: the dashboard's and the sidebar's say the same.
 let actedVerb = ["merge": "merge", "ready": "mark ready", "signoff": "sign off", "rm": "delete the workspace", "new": "new workspace", "goal": "set the goal",
-                 "cfg": "save the repo's .greenlight.json", "attempt": "record a stage attempt", "reset-attempts": "reset stage attempts"]
+                 "cfg": "save the repo's .greenlight.json", "attempt": "record a stage attempt", "reset-attempts": "reset stage attempts",
+                 "feedback": "send review notes to its agent", "hold": "set the merge hold"]
 
 /// The watch's news split by the window you're in (focusScope's JSON, the same rule as dash.py's board): `ask` is about its
 /// worktrees or repos, `hold` is another project's and waits until you're in a window that shows it. nil scope: every project's.
