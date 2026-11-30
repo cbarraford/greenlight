@@ -31,7 +31,7 @@ tree is the worktree as it is on disk (HEAD^{tree} when clean, uncommitted and u
 base is the merge-base with the target, so an unchanged tree answers in milliseconds and any edit runs the gate again.
 Passes are cached; a failure for FAIL_TTL seconds and only for the orchestrator (`verify`: the push gate, which an agent
 reruns by hand, always runs a failed gate again), never a timeout, a command that couldn't start, or a gate that edited
-the worktree. A gate must not change files: one that does fails.
+the worktree. A gate must not change or delete files: one that does fails (a new untracked file, a report or build output, doesn't).
 One bullet is one line; a line that can't be parsed is reported and counted in diag, never run, and so is a bullet
 wrapped onto a second line (the line after it starts with a backtick or holds `Glob:`/`Timeout:`/`On:`): run with
 only its first line's settings, it would skip files or time out early. A caller with a deadline (orchestrate's tick) passes a budget: a gate whose timeout doesn't
@@ -69,6 +69,7 @@ OUT_MAX = 200_000
 TAIL_LINES, TAIL_CHARS = 30, 3000
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
 ITEM_RE = re.compile(r"^\s*[-*]\s+`([^`]+)`\s*(?:—|–|-|:)?\s*`([^`]+)`(.*)$")
+TICKS_ONLY_RE = re.compile(r"^\s*(?:`[^`]*`[\s,]*)+$")  # a wrapped glob list: `tests/*` `app/*`
 ATTR_RE = re.compile(r"(Glob|Timeout|On):\s*((?:`[^`]*`[\s,]*)+)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -109,17 +110,22 @@ def parse(text):
 
 
 def _items(text):
-    """The bullets as [(line, wrapped)]: wrapped when the line right after one continues it (starts with a backtick or
-    holds an attribute), joined so parse() reports the whole bullet. Other prose is ignored."""
-    items, after_bullet = [], False
+    """The bullets as [(line, wrapped)]. A bullet's block is the lines after it that are indented, blank, or (Markdown's
+    lazy continuation) unindented right under a non-blank one; a block line holding a setting or only backticked tokens
+    continues the bullet, so it's joined and parse() rejects the whole bullet. Other prose is ignored."""
+    items, in_block, prev_blank = [], False, False
     for line in (text or "").splitlines():
         if re.match(r"^\s*[-*]\s", line):
             items.append((line, False))
-            after_bullet = True
-        elif after_bullet and line.strip() and (line.strip().startswith("`") or ATTR_RE.search(line)):
-            items[-1] = (items[-1][0] + " " + line.strip(), True)
+            in_block, prev_blank = True, False
+        elif not line.strip():
+            prev_blank = True
+        elif in_block and (line[:1].isspace() or not prev_blank):
+            if ATTR_RE.search(line) or TICKS_ONLY_RE.match(line):
+                items[-1] = (items[-1][0] + " " + line.strip(), True)
+            prev_blank = False
         else:
-            after_bullet = False
+            in_block = prev_blank = False
     return items
 
 
@@ -344,15 +350,27 @@ def execute(gate, path):
     return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)}
 
 
-def run_gate(gate, path, tree, phase, base=None, hit_rec=None):
-    """One gate, from the cache when this exact tree and base already ran it (hit_rec: the caller already looked).
-    A gate that edits the worktree fails."""
+_UNLOOKED = object()
+
+
+def _edited(path, before):
+    """Whether the gate changed or deleted a file it found: a new untracked file (a report, a build dir) isn't an edit."""
+    after = tree_of(path)
+    if not after or after == before:
+        return False
+    changed = _git(path, "diff-tree", "-r", "--no-renames", "--name-only", "--diff-filter=DMT", before, after)
+    return changed is None or bool(changed.strip())
+
+
+def run_gate(gate, path, tree, phase, base=None, hit_rec=_UNLOOKED):
+    """One gate, from the cache when this exact tree and base already ran it (hit_rec: what the caller's own lookup
+    found, None for a miss). A gate that edits the worktree fails."""
     with diag.span("local_gate", on=phase, name_h=diag.h(gate["name"])) as d:
-        rec = hit_rec or lookup(path, gate, tree, base, phase)
+        rec = lookup(path, gate, tree, base, phase) if hit_rec is _UNLOOKED else hit_rec
         hit = rec is not None
         if not hit:
             rec = {"name": gate["name"], "tree": tree} | execute(gate, path)
-            if tree and tree_of(path) != tree:  # whatever the result: a timed-out formatter leaves its edits too
+            if tree and _edited(path, tree):  # whatever the result: a timed-out formatter leaves its edits too
                 rec |= {"result": "fail", "edited": True,
                         "tail": (rec.get("tail") or "") + "\n(the gate changed files in the worktree: a local check must not edit files)"}
             store(path, gate, tree, rec, base)

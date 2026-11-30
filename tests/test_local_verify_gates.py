@@ -460,6 +460,23 @@ def test_parse_rejects_wrapped_bullets_and_brace_globs_and_ignores_prose():
     assert "`lint`" in bad[0] and "Timeout: `300`" in bad[0] and "`wrap`" in bad[1] and "`c/*`" in bad[1] and "app/*.{js,html}" in bad[2]
 
 
+
+def test_parse_finds_settings_anywhere_in_a_bullets_block():
+    text = ("- `unit` — `make test` Glob: `src/*`\n  Runs the unit suite (about ten minutes).\n  Timeout: `900`\n"
+            "- `lint` — `make lint` Glob: `scripts/*`\n\n  Glob: `tests/*` Timeout: `600`\n"
+            "- `doc` — `make doc` Glob: `docs/*`\n  `make doc` is slow; keep it scoped.\n\n  More about it.\n"
+            "\nUse On: `push` for push-only gates.\n")
+    gates, bad = local_gates.parse(text)
+    assert [g["name"] for g in gates] == ["doc"]  # a description that opens with code isn't a wrapped setting
+    assert len(bad) == 2 and "Timeout: `900`" in bad[0] and "Glob: `tests/*`" in bad[1]
+
+
+def test_run_reads_the_cache_once_per_gate(branch):
+    with mock.patch.object(local_gates, "cached", wraps=local_gates.cached) as c:
+        local_gates.run(str(branch), target="main", gates=[_gate("once")])
+    assert c.call_count == 1
+
+
 def test_bundled_lint_gate_covers_its_own_config():
     gates, _ = local_gates.parse(greenlight.lifecycle_doc("cbarraford/greenlight")["local_checks"])
     lint = next(g for g in gates if g["name"] == "lint")
@@ -642,3 +659,11 @@ def test_a_caller_that_ignores_sighup_keeps_running_its_gate(branch, tmp_path):
     p.send_signal(signal.SIGHUP)
     out, _ = p.communicate(timeout=20)
     assert p.returncode == 0 and out.strip() == "pass"
+
+
+def test_a_gate_that_only_adds_untracked_files_is_not_an_edit(branch):
+    g = _gate("junit", cmd=f"{PY} -c \"open('report.xml', 'w').write('<ok/>')\"")
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    assert res["ok"] and not res["ran"][0].get("edited")
+    rm = _gate("rm", cmd=f"{PY} -c \"import os; os.remove('README.md')\"")
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[rm])["failed"]["edited"]  # deleting is
