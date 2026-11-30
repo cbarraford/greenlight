@@ -1018,7 +1018,7 @@ func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool
         return ["id": id, "name": name, "color": color, "repos": rs, "paths": paths, "busy": busy]
     }
 }
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuItemValidation {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuItemValidation, NSPopoverDelegate {
     /// A window with chat docked: 480pt of dashboard, a 320pt chat pane and the thin divider between them.
     static let paneMinWidth: CGFloat = 480 + 320 + 1
 
@@ -1035,6 +1035,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let greenlight = Core()
     let glance = Glance()
     var glancePop: NSPopover?
+    var glanceClosedOnIconAt = Date.distantPast
     var timer: Timer?
     var uitestServer: UITestServer?
 
@@ -3855,6 +3856,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if greenlight.prompting, tab.isVisible != NSApp.isActive { NSApp.isActive ? tab.orderFront(nil) : tab.orderOut(nil) }  // the prompt waits with the recorder
         if case let t = l1Title(l1Floor.project), window.title != t { window.title = t }  // the Window menu tells the Greenlight Centers apart
         if NSApp.appearance?.name != appAppearance?.name { NSApp.appearance = appAppearance }  // Settings › Appearance: System, Light or Dark, every window
+        if let p = glancePop, p.isShown, p.appearance?.name != appAppearance?.name { p.appearance = appAppearance }
         if pushedDark != isDark { pushedDark = isDark; greenlight.look += 1 }  // the appearance flipped, so every view re-renders
         if pushedTerm != theme.name { pushedTerm = theme.name  // the terminals' chrome follows the mode; their screens stay as they are
             let m = termMode; termWebs.forEach { $0.callJS("window.term && term.mode", [m["mode"]!, m["lightBg"]!, m["lightFg"]!]) }
@@ -3960,13 +3962,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The glance (MenuBarPopover.swift): a transient popover under the icon; a click outside, Esc or the icon again closes it.
     func toggleGlance() {
         if let p = glancePop, p.isShown { p.performClose(nil); return }
+        if shouldSuppressGlanceReopen(closedOnIconAt: glanceClosedOnIconAt) { glanceClosedOnIconAt = .distantPast; return }
         guard let b = item?.button else { return }
         glance.update(asked: askedWorkspaces)
         let p = NSPopover()
         p.behavior = .transient  // closes on a click outside and on Esc
         p.animates = greenlight.rideTime > 0  // Animations off: it appears and goes at once
         p.appearance = appAppearance
-        let host = NSHostingController(rootView: GlanceView(c: greenlight, g: glance) { [weak self] a in self?.glanceDid(a) })
+        p.delegate = self
+        let host = NSHostingController(rootView: GlanceView(c: greenlight, v: greenlight.voice, g: glance) { [weak self] a in self?.glanceDid(a) })
         host.sizingOptions = [.preferredContentSize]
         p.contentViewController = host
         glancePop = p
@@ -3974,25 +3978,46 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         p.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
         p.contentViewController?.view.window?.makeKey()
     }
-    func closeGlance() { if let p = glancePop, p.isShown { p.performClose(nil) } }
+    func closeGlance() {
+        glanceClosedOnIconAt = .distantPast
+        if let p = glancePop, p.isShown { p.performClose(nil) }
+    }
+    func popoverWillClose(_ n: Notification) {
+        guard (n.object as? NSPopover) === glancePop else { return }
+        if let e = NSApp.currentEvent, (e.type == .leftMouseDown || e.type == .rightMouseDown),
+           let b = item?.button, e.window === b.window {
+            glanceClosedOnIconAt = Date()
+        }
+    }
+    func popoverDidClose(_ n: Notification) {
+        if (n.object as? NSPopover) === glancePop { glancePop = nil }
+    }
 
     /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
     var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { $0.ws ?? [] }) }
 
-    /// One tap in the glance: it closes, then this happens.
+    /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
     func glanceDid(_ a: GlanceAction) {
-        if case .quiet = a { greenlight.quiet.toggle(); return }  // a toggle: the glance stays open to show it
+        switch a {
+        case .quiet: greenlight.quiet.toggle(); return
+        case .answered: glance.update(asked: askedWorkspaces); return
+        default: break
+        }
         closeGlance()
         switch a {
-        case .filter(let k): show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
-        case .task: show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
+        case .filter(let k):
+            greenlight.inboxOpen = false; greenlight.settingsOpen = false
+            show(); web(showing: "hex").callJS("window.mc && mc.glance", [k])
+        case .task:
+            greenlight.inboxOpen = false; greenlight.settingsOpen = false
+            show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
         case .center: show()
         case .basement: basement()
         case .voice: appLive()
-        case .inbox: greenlight.inboxOpen = true; show()
+        case .inbox: greenlight.settingsOpen = false; greenlight.inboxOpen = true; show()
         case .open(let name): greenlight.openPage(name)
         case .quit: NSApp.terminate(nil)
-        case .quiet: break
+        case .quiet, .answered: break
         }
     }
 

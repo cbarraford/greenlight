@@ -1120,14 +1120,21 @@ test("menu bar glance: a count opens the list filtered to it, its chip clears it
   await page.evaluate(() => mc.glance("working"));
   assert.deepEqual(await rows(), ["plan-b"], "a plain state filters as its own chip does");
   assert.equal(await page.locator(".lchip[aria-pressed=true]").count(), 1, "no second chip for a state filter");
+  await page.evaluate(() => mc.glance("crashed"));
+  assert.deepEqual(await rows(), [], "0-count state filter matches nothing");
+  assert.equal(await page.textContent(".lchip[aria-pressed=true]"), "Crashed0", "0-count active state chip stays visible so it can be cleared");
+  await page.click(".lchip[aria-pressed=true]");
+  assert.equal(await page.evaluate(() => ui.listOnly), null, "clicking 0-count active chip clears it");
   await page.evaluate(() => mc.glance("merge"));
   await page.click(".lchip[aria-pressed=true]");
   assert.equal(await page.evaluate(() => ui.listOnly), null, "its chip clears it");
   assert.equal((await rows()).length, 3);
   await page.evaluate(() => mc.glance("bogus"));
   assert.equal(await page.evaluate(() => ui.listOnly), null);
-  await page.evaluate(r => { mc.glance("task"); mc.tasked(r) }, REPOS);
-  assert.ok(await sheet(page), "New task's sheet opens");
+  await page.evaluate(r => { ui.answering = "plan-a"; render(); mc.glance("task"); mc.tasked(r) }, REPOS);
+  assert.ok(await sheet(page), "New task's sheet opens even if an Answer sheet was up");
+  await page.evaluate(() => mc.glance("you"));
+  assert.equal(await sheet(page), null, "a glance filter closes an open New task sheet");
   assert.deepEqual(page._errs, []);
 });
 

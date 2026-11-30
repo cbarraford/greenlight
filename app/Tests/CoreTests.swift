@@ -1860,9 +1860,40 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     check("menu bar click: Window toggles the window on a left click and opens the glance on a right click",
           menuClickTarget(right: false, pref: "window") == .window && menuClickTarget(right: true, pref: "window") == .glance)
 
+    let t0 = Date(timeIntervalSince1970: now)
+    check("glance reopen guard: suppresses immediate mouse-up after icon-click close, allows later clicks",
+          shouldSuppressGlanceReopen(closedOnIconAt: t0, now: t0.addingTimeInterval(0.08))
+          && !shouldSuppressGlanceReopen(closedOnIconAt: t0, now: t0.addingTimeInterval(0.6))
+          && !shouldSuppressGlanceReopen(closedOnIconAt: .distantPast, now: t0))
+
+    let qShort = Question(text: "Ship it?", options: ["Yes", "No"], ping: true, key: "ws-1")
+    let qMany = Question(text: "Pick one", options: ["A", "B", "C", "D"], ping: true, key: "ws-1")
+    let qFree = Question(text: "What next?", options: [], ping: true, key: "ws-1")
+    let qGeneral = Question(text: "General ping", options: ["OK"], ping: true)
+    let rShort = glanceQuestionOpen(qShort), rMany = glanceQuestionOpen(qMany), rFree = glanceQuestionOpen(qFree), rGen = glanceQuestionOpen(qGeneral)
+    check("glance question button: 1-3 options opens workspace (or inbox if none); >3 or 0 options opens inbox to answer",
+          rShort.title == "Open" && rShort.action == .open("ws-1")
+          && rMany.title == "Answer…" && rMany.action == .inbox
+          && rFree.title == "Answer…" && rFree.action == .inbox
+          && rGen.title == "Open" && rGen.action == .inbox)
+
+    let waitPucks: [[String: Any]] = [
+        ["name": "hidden-w", "state": "needs", "hidden": true, "agent": ["state": "waiting", "last": "Hidden?", "idle_h": 9.0]],
+        ["name": "w-new", "state": "needs", "agent": ["state": "waiting", "last": "Pick A or B?", "idle_h": 0.5], "mr": ["ref": "!42"]],
+        ["name": "w-old", "state": "needs", "why": "Fallback why", "agent": ["state": "waiting", "last": "   ", "idle_h": 3.0], "mr": ["iid": 99]],
+        ["name": "w-work", "state": "working", "agent": ["state": "working", "last": "Busy", "idle_h": 5.0]],
+    ]
+    let pr = glancePrompt(waitPucks)
+    check("glance prompt: picks longest-idle visible waiting agent, falls back to why, formats MR ref, counts more",
+          pr.top == GlancePrompt(name: "w-old", mr: "!99", text: "Fallback why", idleHours: 3.0) && pr.more == 1)
+    check("glance prompt: none when no agent is waiting", glancePrompt(pucks).top == nil && glancePrompt(pucks).more == 0)
+
     let g = Glance()
+    g.update(pucks: waitPucks, usage: usage, asked: [])
+    check("Glance: updates prompt and more alongside counts and meters", g.prompt?.name == "w-old" && g.promptMore == 1 && !g.meters.isEmpty)
     g.update(pucks: pucks, usage: usage, asked: [])
     let before = g.counts
     g.update(asked: ["c"])
-    check("Glance: a question change recounts from the last pucks, keeping the meters", g.counts.needs == before.needs + 1 && !g.meters.isEmpty)
+    check("Glance: a question change recounts from the last pucks, keeping the meters and clearing stale prompt",
+          g.counts.needs == before.needs + 1 && !g.meters.isEmpty && g.prompt == nil && g.promptMore == 0)
 }

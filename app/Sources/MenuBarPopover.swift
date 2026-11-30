@@ -62,38 +62,93 @@ func menuClickTarget(right: Bool, pref: String) -> MenuClickTarget {
     pref == "window" ? (right ? .glance : .window) : (right ? .menu : .glance)
 }
 
+/// True when the transient popover just closed because of a mouse-down on the status item itself, so the matching mouse-up
+/// shouldn't immediately reopen it.
+func shouldSuppressGlanceReopen(closedOnIconAt: Date, now: Date = Date()) -> Bool {
+    let dt = now.timeIntervalSince(closedOnIconAt)
+    return dt >= 0 && dt < 0.5
+}
+
 /// The agent's mark for a plan meter.
 func glanceMark(_ id: String) -> String { ["claude": "claude", "codex": "openai", "agy": "agy", "gemini": "agy"][id] ?? "terminal" }
+
+/// A waiting agent prompt from the snapshot, shown when the inbox has no ping waiting.
+struct GlancePrompt: Equatable {
+    let name: String
+    let mr: String?
+    let text: String
+    let idleHours: Double?
+}
+
+/// Picks the highest-priority waiting agent prompt (non-hidden, state == "needs", agent.state == "waiting", longest idle first)
+/// and returns how many other waiting agent prompts sit behind it.
+func glancePrompt(_ pucks: [[String: Any]]) -> (top: GlancePrompt?, more: Int) {
+    var items: [(GlancePrompt, Double)] = []
+    for p in pucks where p["hidden"] as? Bool != true {
+        guard p["state"] as? String == "needs",
+              let name = p["name"] as? String, !name.isEmpty,
+              let ag = p["agent"] as? [String: Any], ag["state"] as? String == "waiting" else { continue }
+        let last = (ag["last"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let why = (p["why"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = last.isEmpty ? why : last
+        guard !text.isEmpty else { continue }
+        let mrObj = p["mr"] as? [String: Any]
+        let ref = (mrObj?["ref"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (mrObj?["iid"] as? NSNumber).map { "!\($0.intValue)" }
+        let idle = (ag["idle_h"] as? NSNumber)?.doubleValue
+        items.append((GlancePrompt(name: name, mr: ref, text: text, idleHours: idle), idle ?? -1))
+    }
+    guard !items.isEmpty else { return (nil, 0) }
+    items.sort { $0.1 > $1.1 }
+    return (items[0].0, items.count - 1)
+}
+
+/// Label and target for the waiting question's trailing button: when options overflow (>3) or there are none, open the inbox
+/// where every choice and the Reply box live; otherwise Open goes straight to the workspace page (or the inbox if none).
+func glanceQuestionOpen(_ q: Question) -> (title: String, action: GlanceAction) {
+    let needRoom = q.options.count > 3 || q.options.isEmpty
+    return (needRoom ? "Answer…" : "Open", needRoom ? .inbox : (q.about.map { .open($0) } ?? .inbox))
+}
 
 /// The glance's live data, refreshed from each snapshot (App.publishDashSnap) and whenever a question changes (App.tick).
 final class Glance: ObservableObject {
     @Published var counts = GlanceCounts()
     @Published var meters: [GlanceMeter] = []
+    @Published var prompt: GlancePrompt?
+    @Published var promptMore = 0
     private var pucks: [[String: Any]] = []
     func update(pucks p: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, asked: Set<String>) {
-        if let p { pucks = p }
+        if let p {
+            pucks = p
+            let found = glancePrompt(p)
+            if found.top != prompt { prompt = found.top }
+            if found.more != promptMore { promptMore = found.more }
+        }
         let n = glanceCounts(pucks, asked: asked)
         if n != counts { counts = n }
         if let usage { let m = glanceMeters(usage); if m != meters { meters = m } }
     }
 }
 
-/// A tap in the glance. The App closes the popover first, then acts.
-enum GlanceAction { case filter(String), center, basement, voice, quiet, task, inbox, open(String), quit }
+/// A tap in the glance. The App closes the popover first, then acts (except toggles and inline answers).
+enum GlanceAction: Equatable { case filter(String), center, basement, voice, quiet, task, inbox, open(String), answered, quit }
 
 struct GlanceView: View {
     @ObservedObject var c: Core
+    @ObservedObject var v: Voice
     @ObservedObject var g: Glance
     let act: (GlanceAction) -> Void
 
     var body: some View {
+        let _ = c.look  // re-render when appearance, accent or text size flips while open
         VStack(alignment: .leading, spacing: DS.Space.s16) {  // sections parted by space, not lines (§4)
             strip
             if let q = c.waiting.first { question(q, more: c.waiting.count - 1) }
+            else if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
             if !g.meters.isEmpty { meters }
             triggers
         }
-        .padding(DS.Space.s12).frame(width: 340, alignment: .leading)
+        .padding(DS.Space.s12).frame(width: 352, alignment: .leading)
         .background(Color(DS.Palette.bgRaised, dark: isDark))
         .preferredColorScheme(isDark ? .dark : .light)
         .accessibilityElement(children: .contain).accessibilityLabel("Greenlight glance")
@@ -105,7 +160,7 @@ struct GlanceView: View {
         let n = g.counts
         return HStack(spacing: DS.Space.s4) {
             GlanceChip(count: n.needs, label: "Needs you", glyph: n.needs > 0 ? "needs-fill" : "needs", ink: n.needs > 0 ? StatusInk.needs : nil) { act(.filter("you")) }
-            GlanceChip(count: n.working, label: "Working", glyph: "working", ink: nil) { act(.filter("working")) }
+            GlanceChip(count: n.working, label: "Working", glyph: "working", ink: nil, spin: n.working > 0) { act(.filter("working")) }
             GlanceChip(count: n.merge, label: "To merge", glyph: "merge", ink: nil) { act(.filter("merge")) }
             GlanceChip(count: n.blocked, label: "Blocked", glyph: n.blocked > 0 ? "crashed-fill" : "crashed", ink: n.blocked > 0 ? StatusInk.crashed : nil) { act(.filter("crashed")) }
         }
@@ -135,12 +190,34 @@ struct GlanceView: View {
         }.accessibilityElement(children: .contain).accessibilityLabel("Waiting question")
     }
 
+    func agentPrompt(_ p: GlancePrompt, more: Int) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            HStack(spacing: DS.Space.s8) {
+                Image(ds: "needs-fill", size: 12).foregroundColor(StatusInk.needs).accessibilityHidden(true)
+                Text(p.name).font(ds(DS.TypeRole.label)).fontWeight(.semibold).foregroundColor(fg).lineLimit(1)
+                if let mr = p.mr { Text(mr).font(ds(DS.TypeRole.label)).foregroundColor(sub).lineLimit(1) }
+                Spacer(minLength: 0)
+                if let h = p.idleHours, h >= 0 {
+                    Text(ago(Date().addingTimeInterval(-h * 3600))).font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim)
+                }
+            }
+            Text(p.text).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: DS.Space.s8) {
+                GlanceButton(title: "Answer…", glyph: "external") { act(.open(p.name)) }
+                if more > 0 {
+                    Button { act(.filter("you")) } label: { Text("+\(more) more waiting").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(sub) }
+                        .buttonStyle(.plain).accessibilityLabel("\(more) more waiting agents: open in Greenlight Center")
+                }
+            }
+        }.accessibilityElement(children: .contain).accessibilityLabel("Waiting agent prompt")
+    }
+
     @ViewBuilder func answers(_ q: Question, _ opts: [String]) -> some View {
-        ForEach(opts, id: \.self) { o in
-            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { c.answer(q, o) }
+        ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
+            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { c.answer(q, o); act(.answered) }
         }
-        // More than three choices, or none: open it where there's room to answer
-        GlanceButton(title: opts.count < q.options.count || q.options.isEmpty ? "Answer…" : "Open", glyph: "external") { act(q.about.map { .open($0) } ?? .inbox) }
+        let open = glanceQuestionOpen(q)
+        GlanceButton(title: open.title, glyph: "external") { act(open.action) }
     }
 
     // MARK: plan meters
@@ -178,7 +255,7 @@ struct GlanceView: View {
                 GlanceButton(title: "New task", glyph: "plus", wide: true) { act(.task) }
             }
             HStack(spacing: DS.Space.s16) {
-                GlanceSwitch(title: "Voice", on: c.voice.on || c.voice.starting) { act(.voice) }
+                GlanceSwitch(title: "Voice", on: v.on || v.starting) { act(.voice) }
                     .help("Live voice chat with Chief (⇧⌘L)")
                 GlanceSwitch(title: "Quiet", on: c.quiet) { act(.quiet) }
                     .help(c.quiet ? "Notifications are off. Questions still wait in the inbox." : "Turn notifications off; questions still wait in the inbox")
@@ -197,16 +274,17 @@ func glanceSays(_ b: GlanceBar?) -> String { b.map { $0.pct.map { "\(Int($0.roun
 /// A count in the status strip: the count over its label, neutral until it needs you (§10.5, §12: colour only there).
 struct GlanceChip: View {
     let count: Int, label: String, glyph: String, ink: Color?
+    var spin = false
     let action: () -> Void
     @StateObject private var hover = Flag()
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 HStack(spacing: DS.Space.s4) {
-                    Image(ds: glyph, size: 12).foregroundColor(ink ?? dim)
+                    Image(ds: glyph, size: 12).foregroundColor(ink ?? dim).modifier(Spin(active: spin))
                     Text("\(count)").font(ds(DS.TypeRole.titleSm).monospacedDigit()).foregroundColor(count > 0 ? fg : dim)
                 }
-                Text(label).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1)
+                Text(label).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1).minimumScaleFactor(0.85)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4)
                 .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(hover.on ? DS.Palette.elementHover : DS.Palette.bgRaised, dark: isDark)))
                 .contentShape(Rectangle())
