@@ -2643,8 +2643,7 @@ function answerSheet(){
 }
 function closeAnswer(){
   const back = ui.answerBack; ui.answering = ui.answerBack = null; render();
-  const el = back && document.querySelector(`#main .lrow[data-name="${CSS.escape(back)}"],#main .cell[data-name="${CSS.escape(back)}"]`);  // a (from j/k): back where it was
-  if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false }
+  ringBack(back);  // a (from j/k): back where it was
 }
 
 /* ---------- Stats: an opt-in sheet over diag.py bench (dash.py stats), opened from the footer, never on the board ----------
@@ -3650,7 +3649,7 @@ function renderMain(){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
-  const fname = !fid && document.hasFocus() && fe && fe.matches && fe.matches("#main .lrow[data-name],#main .cell[data-name]") && fe.dataset.name;  // j/k's ring: the same workspace after a refresh
+  const fname = !fid && document.hasFocus() && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh
   main.replaceChildren(); main.classList.remove("ov"); main.style.overflowY = ""; ui.dk = {};
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
@@ -3674,7 +3673,7 @@ function renderMain(){
   main.querySelectorAll(".w-log").forEach((e, i) => { if (inner[i]) e.scrollTop = inner[i] });  // ponytail: matched by order; key them if a layout ever reorders logs
   const fi = fid && document.getElementById(fid);
   if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
-  const fn = fname && main.querySelector(`.lrow[data-name="${CSS.escape(fname)}"],.cell[data-name="${CSS.escape(fname)}"]`);
+  const fn = fname && main.querySelector(`:is(${NAV})[data-name="${CSS.escape(fname)}"]`);
   if (fn) { ui.cardBack = true; fn.focus({preventScroll: true}); ui.cardBack = false }  // no card replayed: it's the same hex
 }
 function sheetSpec(){
@@ -3747,7 +3746,8 @@ function sigOf(p){ return p ? [p.was || p.state, p.step, p.owner, p.agent.state]
 function openPage(name){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
-  ui.page = {name, resp: null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name))};
+  hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
+  ui.page = {name, resp: null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name)), back: navName(document.activeElement)};
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
 }
@@ -3760,7 +3760,7 @@ function requestPage(fresh){
   post({cmd: "page", name: ui.page.name, fresh, req});
   render();
 }
-function closePage(){ ui.page = null; render() }
+function closePage(){ const back = ui.page && ui.page.back; ui.page = null; render(); ringBack(back) }  // Esc from a page opened off the ring: the ring comes back
 function drill(name){ ui.drill = name; ui.openStack = null; render() }
 
 /* ---------- hover card ---------- */
@@ -4296,8 +4296,9 @@ ui.task = {sheet: null, repos: null, busy: false, err: "", done: null, fresh: nu
 const TASK_CAP = 15 << 20;  // all files together; dash.py task new refuses more
 const PLUS = icon("plus", 14, "");
 function taskSlug(t){ return String(t).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "") || "untitled" }  // dash.py _slug
+function closeTask(){ const back = ui.task.back; ui.task.sheet = ui.task.back = null; render(); ringBack(back) }
 function taskSheet(){
-  hideCard();
+  hideCard(); ui.task.back = navName(document.activeElement);
   const repo = localGet("taskRepo") || "";
   ui.task.sheet = {repo, text: localGet("taskDraft") || "", files: [], fileRev: 0}; ui.task.err = ""; ui.task.ask = null;
   post({cmd: "task", op: "repos", arg: "-"});  // every open: a repo added to Orca shows up without a relaunch
@@ -4319,7 +4320,7 @@ function attach(files){
 }
 function taskSheetEl(){
   const sh = ui.task.sheet; if (!sh) return null;
-  const close = () => { ui.task.sheet = null; render() }, busy = ui.task.busy, repos = ui.task.repos;
+  const close = () => closeTask(), busy = ui.task.busy, repos = ui.task.repos;
   const size = sh.files.reduce((n, f) => n + f.size, 0), big = size > TASK_CAP;
   const failed = sh.files.filter(f => f.error);
   const line = () => (String(sh.text).split("\n").find(l => l.trim()) || "").trim();  // live: typing doesn't re-render the sheet
@@ -4716,7 +4717,12 @@ function pickProjects(list, only, here = true){
   d.replaceChildren(f); d.hidden = false; mode(); find.focus();
 }
 /* ---------- keyboard-first Center: j/k between workspaces, single keys for the focused one (never while typing or in a dialog) ---------- */
-const navName = el => el && el.closest && el.closest("#main") && el.closest(".lrow[data-name],.cell[data-name]")?.dataset.name || null;
+const NAV = ".lrow[data-name],.cell[data-name],.fp[data-name]";  // a row, a hex, or a stack's member (focusing it fans the stack out)
+const navName = el => el && el.closest && el.closest("#main") && el.closest(NAV)?.dataset.name || null;
+function ringBack(name){  // put j/k's ring back on a workspace after a sheet or its page closes (no hover card replayed)
+  const el = name && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(name)}"]`);
+  if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false; el.scrollIntoView({block: "nearest"}) }
+}
 function focusedWs(){ return ui.page ? ui.page.name : navName(document.activeElement) }  // the workspace the keys act on: its page, or the hex or row with the ring
 function answerFor(name){
   const p = puckOf(name);
@@ -4771,11 +4777,11 @@ function goaled(r){  // mc.goaled: dash.py tree goal's answer
   note("Goal saved", `${g.name}: the next scan picks it up`);
 }
 function navEls(){
-  const main = document.getElementById("main"), all = [...main.querySelectorAll(".lrow[data-name],.cell[data-name]")].filter(e => e.offsetParent);
+  const main = document.getElementById("main"), all = [...main.querySelectorAll(NAV)].filter(e => e.offsetParent);
   const live = all.filter(e => !e.classList.contains("dim")), els = live.length ? live : all;
   if (!els.length || els[0].classList.contains("lrow")) return els;
-  const at = new Map(els.map(e => { const r = e.getBoundingClientRect(); return [e, [Math.round(r.top / 24), r.left]] }));  // the hive in reading order
-  return els.sort((a, b) => at.get(a)[0] - at.get(b)[0] || at.get(a)[1] - at.get(b)[1]);
+  const at = new Map(els.map((e, i) => { const r = (e.closest(".fan") || e).getBoundingClientRect(); return [e, [Math.round((r.top + r.height / 2) / 24), r.left + r.width / 2, i]] }));
+  return els.sort((a, b) => at.get(a)[0] - at.get(b)[0] || at.get(a)[1] - at.get(b)[1] || at.get(a)[2] - at.get(b)[2]);  // the hive in reading order; a stack's members together, at its spot (open or not), in its order
 }
 function navMove(d){
   const els = navEls(); if (!els.length) return false;
@@ -4990,7 +4996,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && ui.answering) closeAnswer();
-  else if (e.key === "Escape" && ui.task.sheet) { ui.task.sheet = null; render() }
+  else if (e.key === "Escape" && ui.task.sheet) closeTask();
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.drill) drill(null);

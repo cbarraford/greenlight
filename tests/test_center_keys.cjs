@@ -83,6 +83,27 @@ test("j/k move a focus ring through the list and the hive; ↵ opens the page; E
   await page.keyboard.press("j"); assert.equal((await active(page)).name, "auth-login", "j moved onto dimmed hexes");
 });
 
+test("j/k reach a stack's members in the hive (fanning it out) and walk them in order; Esc from a page or New task gives the ring back", async page => {
+  const many = ["w1", "w2", "w3", "w4"].map(n => puck(n, "Stacked " + n, "working"));  // 3+ working/freeform/parked fold into one hex
+  await page.evaluate(s => mc.update({...s, pucks: [s.pucks[0], ...s.extra]}), {...SNAP, extra: many});
+  assert.ok(await page.$("#main .fan .hub"), "the four didn't stack");
+  const seen = [];
+  for (let i = 0; i < 5; i++) { await page.keyboard.press("j"); seen.push((await active(page)).name) }
+  assert.deepEqual(seen.filter(n => n.startsWith("w")), ["w1", "w2", "w3", "w4"], `j skipped or reordered the stack: ${seen}`);
+  assert.equal(new Set(seen).size, 5, `j missed a workspace: ${seen}`);
+  await page.keyboard.press("k"); await page.keyboard.press("k");
+  const on = (await active(page)).name; assert.ok(on.startsWith("w"), `k left the stack early: ${on}`);
+  assert.ok(await page.$("#main .fan.open"), "a ring on a member didn't fan the stack out");
+  await page.keyboard.press("Enter"); assert.deepEqual((await posts(page, "page")).map(m => m.name), [on]);
+  await page.keyboard.press("Escape");
+  assert.equal((await active(page)).name, on, "closing the page lost the ring");
+  await page.keyboard.press("n"); assert.ok(await taskOpen(page));
+  await page.keyboard.press("Escape"); assert.equal(await taskOpen(page), null);
+  assert.equal((await active(page)).name, on, "closing New task lost the ring");
+  await page.keyboard.press("n"); await page.click(".sheet[aria-label='New task'] button[aria-label='Close']");
+  assert.equal((await active(page)).name, on, "New task's × lost the ring");
+});
+
 test("single keys act on the focused workspace: b Basement, a Answer, g goal (saved through mc.goaled)", async page => {
   await list(page);
   await page.keyboard.press("j");
