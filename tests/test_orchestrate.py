@@ -1072,6 +1072,28 @@ with mock.patch.object(orchestrate, "launch", side_effect=lambda agent, *a: (quo
     assert "linked workspace active" in orchestrate.dispatch(quota_handoff, ws_state.load("quota-handoff"), first="claude",
         assignment=ws_state.situation_token(ws_state.load("quota-handoff")), peers=[quota_peer])[1]
 assert quota_calls == ["claude"]  # peer started while the first launch failed; no fallback launch
+# the step's prompt picked its own agent (Settings › Repositories › Prompts): that harness leads, with its model; a fallback gets none
+import dash
+dash.settings("prompt-agent-set", "app/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "high"}))
+picked = row("picked-agent")
+ws_state.observe(picked); picked["card"] = "picked-agent"
+pick_calls = []
+def _pick_launch(agent, wid, prompt, model=None, effort=None):
+    pick_calls.append((agent, model, effort))
+    if agent == "codex":
+        raise RuntimeError("usage limit reached")
+with mock.patch.object(orchestrate, "launch", side_effect=_pick_launch), \
+        mock.patch.object(orchestrate, "live_worktree", return_value={"comment": "", "branch": picked["branch"], "linkedPR": 1, "agents": []}):
+    orchestrate.dispatch(picked, ws_state.load("picked-agent"), assignment=ws_state.situation_token(ws_state.load("picked-agent")))
+assert pick_calls[0] == ("codex", "gpt-5.5", "high"), pick_calls
+assert pick_calls[1:] and all(a != "codex" and (m, e) == (None, None) for a, m, e in pick_calls[1:]), pick_calls
+assert orchestrate.prompt_pick({**picked, "next": {**picked["next"], "step": "review"}}) is None  # no prompt kind for the step
+dash.settings("prompt-agent-set", "app/ci", "{}")
+pick_calls.clear()
+with mock.patch.object(orchestrate, "launch", side_effect=_pick_launch), \
+        mock.patch.object(orchestrate, "live_worktree", return_value={"comment": "", "branch": picked["branch"], "linkedPR": 1, "agents": []}):
+    orchestrate.dispatch(picked, ws_state.load("picked-agent"), assignment=ws_state.situation_token(ws_state.load("picked-agent")))
+assert pick_calls and pick_calls[0] == ("claude", None, None), pick_calls  # unset: the default agent, no flags, as before
 free_quota = row("free-quota", step="freeform", mr=False, goal="Improve docs")
 ws_state.observe(free_quota); free_quota["card"] = "free-quota"
 quota_calls.clear()

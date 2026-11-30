@@ -1367,6 +1367,8 @@ final class RulesStore: ObservableObject {
     @Published var reviewDefault = ""
     @Published var reviewOwn = false
     @Published var reviewVars = [String]()
+    @Published var promptModel = ""  // the agent and model this kind's button runs on ("" = the default agent); dash.py's prompts/<repo>/agents.json
+    @Published var promptEffort = ""
     @Published var kind = "review"
     static let kinds = [("review", "Review"), ("verify", "Verify"), ("threads", "Resolve threads"), ("ci", "Fix CI"), ("conflicts", "Fix conflicts")]
     @Published var autoKinds = [(kind: String, when: String, gates: [String])]()  // Auto-run: dash.py's AUTO, and this repo's {kind: gate}
@@ -1514,7 +1516,7 @@ final class RulesStore: ObservableObject {
             delegate.removeRepoHost(r, forgePath: forge)
             if aliases.contains(self.repo) {
                 self.repo = ""; self.stages = []; self.options = [:]; self.rules = ""; self.checklist = ""
-                self.intro = ""; self.source = ""; self.autoOn = [:]; self.review = ""; self.reviewOwn = false
+                self.intro = ""; self.source = ""; self.autoOn = [:]; self.review = ""; self.reviewOwn = false; self.promptModel = ""; self.promptEffort = ""
             }
             let note = j["note"] as? String ?? ""
             self.status = note.isEmpty ? "Removed \(r)." : note
@@ -1636,10 +1638,16 @@ final class RulesStore: ObservableObject {
         guard j["kind"] as? String == kind else { return }  // an answer for the tab you just left
         review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
         reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
+        promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
         let r = repo, own = reviewOwn && !review.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        call("prompt-set", "\(r)/\(kind)", own ? review : "") { [weak self] j in if self?.repo == r { self?.gotReview(j); self?.status = own ? "Saved the prompt." : "Using the default prompt." } }
+        let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: promptModel.isEmpty ? [:] : ["model": promptModel, "effort": promptEffort])) ?? Data(), as: UTF8.self)
+        call("prompt-agent-set", "\(r)/\(kind)", pick) { [weak self] a in
+            guard let self, self.repo == r else { return }
+            if let e = a["error"] as? String { self.status = "Couldn't save the agent: \(e)."; return }
+            self.call("prompt-set", "\(r)/\(kind)", own ? self.review : "") { [weak self] j in if self?.repo == r { self?.gotReview(j); self?.status = own ? "Saved the prompt." : "Using the default prompt." } }
+        }
     }
     func got(_ j: [String: Any], for targetRepo: String? = nil, clearOnChange: Bool = false, applyHost: Bool = true) {
         let r = targetRepo ?? repo

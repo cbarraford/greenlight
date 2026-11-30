@@ -1207,13 +1207,14 @@ let defAgent = "claude";  // first of config agents (from dash.py trees), defaul
 const normAgent = a => { const s = String(a || "").trim().toLowerCase(); return s === "antigravity" ? "agy" : s || "claude" };
 const agentLabel = a => ({claude: "Claude", codex: "Codex", agy: "Antigravity", gemini: "Gemini", opencode: "OpenCode", pi: "Pi"}[normAgent(a)] || a || "Claude");
 const agentIcon = (a, w) => (I[normAgent(a)] || I.shell)(w);
-const agentCmd = (a, prompt) => {
-  const k = normAgent(a);
-  if (!prompt) return k;
-  if (k === "agy" || k === "gemini") return `${k} -i ${ansi(prompt)}`;
-  if (k === "opencode") return `${k} --prompt ${ansi(prompt)}`;
-  return `${k} -- ${ansi(prompt)}`;
+const agentCmd = (a, prompt, flags) => {  // flags: a move's own model and effort args (dash.py moves, from Settings › Repositories › Prompts)
+  const k = normAgent(a), c = [k, ...(Array.isArray(flags) ? flags.map(ansi) : [])].join(" ");
+  if (!prompt) return c;
+  if (k === "agy" || k === "gemini") return `${c} -i ${ansi(prompt)}`;
+  if (k === "opencode") return `${c} --prompt ${ansi(prompt)}`;
+  return `${c} -- ${ansi(prompt)}`;
 };
+const moveCmd = (x, text = x.prompt) => agentCmd(x.agent || defAgent, text, x.flags);  // a move runs on its prompt's own agent, else the default
 const paneIcon = (p, w) => isClaude(p) ? I.claude(w) : isCodex(p) ? I.codex(w) : isAgy(p) ? I.agy(w) : I.shell(w);  // ⌬: codex, ◈: agy (tmux set-titles-string)
 const tabName = tab => tab.name || paneTitle(tab.focus);
 const shown = t => t === "~" || t === HOME ? "Session" : /^[~/]\S*\/\S/.test(t) ? t.split("/").filter(Boolean).pop() : t;  // display only: "~" reads as noise, a path by its last folder (the tooltip has it all)
@@ -1737,9 +1738,9 @@ function wsMenu(e, ws, w){
   // the smart button: this MR's most urgent move (dash.py moves, in order); the others it also needs sit under it as "Also"
   const all = w.moves || [], land = all.filter(x => ["merge", "ready", "signoff"].includes(x.kind)), mv = all.filter(x => !land.includes(x) && Object.hasOwn(MOVE, x.kind)), top = [];
   const att = w.attempts || null, stuck = !!(att && att.stuck && !busy);
-  const recordAttempt = (kind, source = "basement") => post({cmd: "tree", op: "attempt", path: ws, text: JSON.stringify({kind, agent: defAgent, source})});
+  const recordAttempt = (kind, source = "basement", agent = defAgent) => post({cmd: "tree", op: "attempt", path: ws, text: JSON.stringify({kind, agent, source})});
   const resetAttempts = () => { post({cmd: "tree", op: "reset-attempts", path: ws}); const info = wsInfo(ws); if (info) delete info.attempts };
-  const run = x => act(() => { recordAttempt(x.kind); newTab(ws, agentCmd(defAgent, x.prompt)); cur.job = x.kind; save() });  // job: auto-run won't start the same one beside it
+  const run = x => act(() => { recordAttempt(x.kind, "basement", x.agent || defAgent); newTab(ws, moveCmd(x)); cur.job = x.kind; save() });  // job: auto-run won't start the same one beside it
   if (mv[0]) {
     const x = mv[0], [label, sub, shortL] = MOVE[x.kind](m, x), pv = el("pre", "rvp");
     pv.textContent = x.prompt; pv.hidden = true;
@@ -3126,7 +3127,7 @@ function palRender(){
 }
 const palMoves = it => { const m = it.w?.mr, ci = it.w?.moves?.find(x => x.kind === "ci");
   return it.kind === "act" ? [["Run", "↵", it.go, 1]] : [["Jump", "↵", it.go, 1], ["New set of tabs", "⌘↵", () => newTab(it.ws, undefined, true)],
-    ci && ["Fix CI", "⌘F", () => newTab(it.ws, agentCmd(defAgent, ci.prompt))], m?.web_url && [`Open ${m.ref || "MR"}`, "⌘O", () => post({cmd: "url", url: m.web_url})]].filter(Boolean) };
+    ci && ["Fix CI", "⌘F", () => newTab(it.ws, moveCmd(ci))], m?.web_url && [`Open ${m.ref || "MR"}`, "⌘O", () => post({cmd: "url", url: m.web_url})]].filter(Boolean) };
 const palRun = fn => { palette(false); fn() };
 const palSplit = it => { const had = it.tab || wsTabs(it.ws).length; it.go(); if (had && cur) split(cur.focus) };  // ⌥↵: there, then a shell beside it (a pane lives in its tab's workspace)
 function palDraw(){
@@ -3818,8 +3819,8 @@ function autoRun(){
     if (!x || here.some(t => t.auto || t.job === x.kind || tabBusy(t)) || w.agent === "working" || w.external) continue;
     autoDone = [...autoDone, key(x)].slice(-300); save();
     if (x.kind === "merge") { autoMerge.add(w.path); post({cmd: "tree", op: "auto-merge", path: w.path}); continue }
-    post({cmd: "tree", op: "attempt", path: w.path, text: JSON.stringify({kind: x.kind, agent: defAgent, source: "autorun"})});
-    const was = cur; newTab(w.path, agentCmd(defAgent, x.auto));
+    post({cmd: "tree", op: "attempt", path: w.path, text: JSON.stringify({kind: x.kind, agent: x.agent || defAgent, source: "autorun"})});
+    const was = cur; newTab(w.path, moveCmd(x, x.auto));
     const nm = Object.hasOwn(AUTO_NAME, x.kind) ? AUTO_NAME[x.kind](x) : x.kind;
     Object.assign(cur, {name: `${nm} · ${w.mr?.ref || wsName(w.path)}`, manual: true, auto: {kind: x.kind, sha: x.sha}});
     if (was) show(was); else render();

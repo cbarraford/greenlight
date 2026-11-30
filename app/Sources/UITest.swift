@@ -365,6 +365,7 @@ final class UITestServer {
                 done(["ok": true, "chatShown": app.chatShown])
             case "openSettings":
                 if let tab = (req["tab"] ?? req["to"]) as? String, !tab.isEmpty { app.greenlight.settingsTab = tab }  // a pane by name, for screenshots
+                if let r = req["path"] as? String, !r.isEmpty { app.greenlight.settingsTab = "Repositories"; app.greenlight.settingsRepo = r }  // "repo" or "repo/kind": its Prompts tab
                 app.greenlight.settingsOpen = true
                 app.presentWindow(app.settingsWindow)
                 done(["ok": true, "settingsOpen": true, "tab": app.greenlight.settingsTab])

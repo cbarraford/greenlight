@@ -132,6 +132,24 @@ with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName":
     _waiting["paneKey"] = "parent:leaf"
 with mock.patch.object(dash, "live_agents", return_value={}):
     assert "no workspace" in dash.run("ws", "do it")["error"]
+_row = {"project": "octo/widgets", "name": "ws", "next": {"step": "ci_green"}}
+dash.settings("prompt-agent-set", "widgets/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "low"}))
+_live = {"w1": ({"displayName": "ws", "worktreeId": "w1"}, {"state": "done"})}
+_launches = []
+def _fake_launch(*a):
+    _launches.append(a)
+    if a[a.index("--agent") + 1] == "codex":
+        raise RuntimeError("usage limit reached")
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value=_row), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=_fake_launch), mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"]}):
+    assert dash.run("ws", "fix it", kind="ci")["agent"] == "claude"
+    assert _launches[0][3] == "codex" and _launches[0][-4:] == ("--model", "gpt-5.5", "--effort", "low"), _launches[0]
+    assert "--model" not in _launches[1] and _launches[1][3] == "claude"  # never codex's model id on claude
+    _launches.clear()
+    dash.run("ws", "do it", kind="suggest")  # not a prompt kind: the default agent, no flags
+    assert _launches[0][3] == "claude" and "--model" not in _launches[0]
+dash.settings("prompt-agent-set", "widgets/ci", "{}")
+assert dash.prompt_agent("widgets", "ci") is None and not dash._agents_file("widgets").exists()
 # console transcript: prompts, replies, tool calls; drops reminders, meta and subagent lines
 import json
 import tempfile
@@ -542,6 +560,18 @@ g = dash.settings("prompt-get", "greenlight/review", "")
 assert g["own"] and g["text"].startswith("Mine") and "{last_review_sha}" in g["default"] and "last_review_sha" in g["vars"], g
 assert not dash.settings("prompt-set", "greenlight/review", "  ")["own"] and not dash.settings("prompt-get", "greenlight/review", "")["own"]
 assert dash.settings("prompt-get", "../x/review", "")["error"] and dash.settings("prompt-get", "greenlight/nope", "")["error"]
+# each prompt's own agent: harness + model + effort (Settings › Repositories › Prompts); unset: the default agent, as before
+assert g["model"] == "" and g["effort"] == "" and "agent" not in dash.moves(r)[0]
+assert dash.settings("prompt-agent-set", "greenlight/review", '{"model": "claude:--evil"}')["error"] == "bad model id"
+assert dash.settings("prompt-agent-set", "greenlight/review", '{"model": "-x"}')["error"] and dash.settings("prompt-agent-set", "greenlight/review", "[1]")["error"]
+ga = dash.settings("prompt-agent-set", "greenlight/review", json.dumps({"model": "claude-opus-5-5", "effort": "high"}))
+assert (ga["model"], ga["effort"], ga["own"]) == ("claude-opus-5-5", "high", False), ga  # the default prompt text, on its own model
+dash.settings("prompt-agent-set", "greenlight/ci", json.dumps({"model": "codex:gpt-5.5", "effort": "nope"}))
+assert dash.prompt_agent("greenlight", "ci") == ("codex", "gpt-5.5", None) and dash.prompt_agent("greenlight", "threads") is None
+assert dash.launch_flags(dash.prompt_agent("greenlight", "review")) == ["--model", "claude-opus-5-5", "--effort", "high"] and dash.launch_flags(None) == []
+mv = dash.moves(r)[0]
+assert mv["agent"] == "claude" and mv["flags"][-4:] == ["--model", "claude-opus-5-5", "--effort", "high"], mv  # the Basement's launch
+assert dash.settings("prompt-set", "greenlight/review", "")["model"] == "claude-opus-5-5"  # back to the default prompt keeps the agent
 # conflicts › ci › threads › review, on your MR or one you review; merge only when none of those apply
 mine = {**r, "next": {"owner": "greenlight", "step": "merge", "action": "merge", "cmd": ["glab", "mr", "merge", "58", "-R", "octo/greenlight", "--yes", "--squash"]},
         "mr": {**r["mr"], "role": "author", "conflicts": True, "pipeline": "failed", "pipeline_url": "https://ci/1",
@@ -1445,6 +1475,7 @@ with tempfile.TemporaryDirectory() as _rr_tmp:
         dash.settings("lifecycle-set", "keep", json.dumps({"stages": _stages}))
         dash.settings("prompt-set", "widgets/ci", "Custom CI")
         dash.settings("prompt-set", "keep/ci", "Keep CI")
+        dash.settings("prompt-agent-set", "widgets/review", json.dumps({"model": "claude-opus-5-5"}))
         dash.settings("autorun-set", "widgets", json.dumps({"ci": 0}))
         dash.settings("autorun-set", "keep", json.dumps({"ci": 0}))
 
@@ -1457,6 +1488,7 @@ with tempfile.TemporaryDirectory() as _rr_tmp:
         assert _res["still_in_ade"] is False and "note" not in _res
         assert _ab.saved() == [str(_r2.resolve())] and _r1.is_dir()
         assert not (_rr / "lifecycles" / "widgets.md").exists()
+        assert not (_rr / "prompts" / "widgets" / "agents.json").exists()  # its prompts' agent picks go with it
         assert not (_rr / "lifecycles" / "acme__widgets.md").exists()
         assert not (_rr / "prompts" / "widgets").exists()
         assert "widgets" not in dash.autorun()

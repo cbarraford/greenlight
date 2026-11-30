@@ -119,6 +119,8 @@ const XSS_URL = 'javascript:window.__pwned=6';
           agyFlag: agentCmd("agy", "-x"),
           opencodeFlag: agentCmd("opencode", "--bad"),
           claudeEmpty: agentCmd("claude", ""),
+          picked: moveCmd({kind: "ci", prompt: "go", agent: "codex", flags: ["-m", "gpt-5.5; rm -rf ~"]}),
+          unpicked: moveCmd({kind: "ci", prompt: "go"}),
         };
       }, {img: XSS_IMG, scr: XSS_SCRIPT, attr: XSS_ATTR, url: XSS_URL});
       await page.waitForTimeout(150);
@@ -133,6 +135,9 @@ const XSS_URL = 'javascript:window.__pwned=6';
       assert.equal(secChecks.agyFlag, "agy -i $'-x'", "agy agentCmd uses -i");
       assert.equal(secChecks.opencodeFlag, "opencode --prompt $'--bad'", "opencode agentCmd uses --prompt");
       assert.equal(secChecks.claudeEmpty, "claude", "empty prompt returns bare agent name");
+      // a prompt's own agent pick: its harness, its flags each one quoted word, the prompt still after --
+      assert.equal(secChecks.picked, "codex $'-m' $'gpt-5.5; rm -rf ~' -- $'go'", "moveCmd must quote each pick flag");
+      assert.equal(secChecks.unpicked, "claude -- $'go'", "a move with no pick runs the default agent as before");
       assert.deepEqual(errs, [], "terminal.html page errors: " + errs.join("; "));
       await page.close();
       console.log(`ok  terminal.html adversarial XSS & CSP (${ENGINE})`);

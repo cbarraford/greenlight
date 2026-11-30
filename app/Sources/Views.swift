@@ -2094,13 +2094,21 @@ struct SettingsView: View {
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }.padding(.horizontal, DS.Space.s12).padding(.vertical, 10)
             VStack(alignment: .leading, spacing: DS.Space.s8) {
-                note("What the \(kindName) button hands Claude. Private to you: \(greenlightHome)/prompts/\(rs.repo)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")
+                note("What the \(kindName) button hands its agent. Private to you: \(greenlightHome)/prompts/\(rs.repo)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")
                 if rs.reviewOwn { editor($rs.review, "\(kindName) prompt for \(rs.repo)", height: 240) }
                 else {
                     ScrollView { Text(rs.reviewDefault).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                         .padding(DS.Space.s8).frame(height: 240).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(surface)).overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(edge))
                 }
             }.padding(DS.Space.s12).overlay(alignment: .top) { Rectangle().fill(line).frame(height: 1) }
+            row("Agent", "Who runs the \(kindName) button, and on which model. Default: the agent Greenlight picks, on its own model.") {
+                Picker("Agent", selection: Binding(get: { !rs.promptModel.isEmpty }, set: { on in
+                    if on { rs.promptModel = c.model.isEmpty ? models[0].1 : c.model; rs.promptEffort = c.effort } else { rs.promptModel = ""; rs.promptEffort = "" }
+                })) { Text("Choose").tag(true); Text("Default").tag(false) }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            if !rs.promptModel.isEmpty {
+                ruled(ModelSelector(c: c, title: "\(kindName) model", hint: "Any harness: Claude Code, Codex, Antigravity, OpenCode, Pi or Gemini CLI.", model: $rs.promptModel, effort: $rs.promptEffort, tier: .capable))
+            }
         }
         saveRow("Save prompt", rs.saveReview)
     }

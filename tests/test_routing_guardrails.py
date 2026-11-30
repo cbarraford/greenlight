@@ -1,4 +1,5 @@
 """Per-step model routing, the fleet concurrency cap, quota-headroom throttling and the stall watchdog (guardrails.py)."""
+import json
 import time
 from unittest import mock
 
@@ -83,6 +84,35 @@ def test_route_order_lead_and_verifier(cfg):
     assert orchestrate.route_order(row("e"), card) == [("claude", None), ("codex", None)]  # unrouted: as before
 
 
+def test_route_order_and_dispatch_lead_with_prompt_pick(cfg, monkeypatch):
+    import dash  # noqa: PLC0415
+    greenlight.CONFIG["routing"] = ROUTING
+    card = ws_state.load("x")
+    dash.settings("prompt-agent-set", "app/conflicts", json.dumps({"model": "codex:gpt-5.5", "effort": "high"}))
+    # Settings › Repositories › Prompts' pick beats routing's lead and stands in for codex's default; routing's models follow
+    assert orchestrate.route_order(row("p", "no_conflicts", mr=True), card) == [("codex", "gpt-5.5"), ("claude", "sonnet")]
+    handed = row("q", "no_conflicts", mr=True, nxt={"agent": "claude"})  # a handoff (out of tokens) still leads; the pick follows
+    assert orchestrate.route_order(handed, card) == [("claude", "sonnet"), ("codex", "gpt-5.5")]
+    assert orchestrate.route_order(row("r", "no_conflicts"), card)[0] == ("claude", "sonnet")  # no MR: no prompt kind runs
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+
+    def fake_launch(agent, wid, prompt, model=None, effort=None):
+        launched.append((agent, model, effort))
+        if agent == "codex":
+            raise RuntimeError("orca agent launch: You've hit your usage limit")
+    monkeypatch.setattr(orchestrate, "launch", fake_launch)
+    monkeypatch.setattr(orchestrate, "current_mr_state", lambda r: "same")  # the MR didn't move before the fallback
+    monkeypatch.setattr(orchestrate, "scanned_mr_state", lambda r: "same")
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": []})
+    r = row("ws", "no_conflicts", mr=True)
+    r["card"] = "ws"
+    assert orchestrate.dispatch(r, ws_state.load("ws")) == ("claude", "")
+    assert launched == [("codex", "gpt-5.5", "high"), ("claude", "sonnet", None)]  # the fallback never gets the pick's effort
+    assert [e.get("model") for e in cfg if e.get("guard") == "routing"] == ["sonnet"]  # the pick's launch isn't a routing one
+    dash.settings("prompt-agent-set", "app/conflicts", "{}")
+
+
 def _dispatch_env(monkeypatch, launched, fail=()):
     def fake_launch(agent, wid, prompt, model=None):
         launched.append((agent, model))
@@ -137,7 +167,9 @@ def test_orca_launch_argv_carries_model(cfg, monkeypatch):
     monkeypatch.setattr(greenlight, "orca", lambda *a, **k: calls.append(a))
     orchestrate.launch("claude", "w1", "go", model="opus")
     orchestrate.launch("codex", "w1", "go")
+    orchestrate.launch("claude", "w1", "go", model="opus", effort="high")
     assert calls[0][-2:] == ("--model", "opus") and "--model" not in calls[1]
+    assert calls[2][-4:] == ("--model", "opus", "--effort", "high") and "--effort" not in calls[0]
 
 
 # ---- harness.interactive / ade_basement.launch ---------------------------------------------------------------------
