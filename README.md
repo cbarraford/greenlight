@@ -207,6 +207,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/web_env.py` | web & full-stack workbench: deterministic per-worktree ports and `COMPOSE_PROJECT_NAME`, `.env.greenlight`, dev servers in Basement panes with healthchecks, and Playwright light/dark × desktop/mobile screenshots with console, page-error and network-failure evidence packs (`greenlight.py web …`; driver `scripts/web_snap.cjs`) |
 | `scripts/ios_bridge.py` | Linux ↔ Mac SSH bridge for `ios.py` and `macos_app.py`: syncs a Linux worktree to your Mac, runs Xcode/Simulator/macOS commands there, and pulls back screenshots and evidence |
 | `app/` | the macOS menubar app (Swift + `dashboard.html`, `terminal.html`) |
+| `app/diff.js` | the Diff workbench both pages share; `scripts/diffjs.py generate` inlines it into them after an edit (`check` runs in `make lint`) |
 | `lifecycles/`, `prompts/` | bundled defaults (including `lifecycles/ios.md`, `lifecycles/macos.md` and `lifecycles/web.md`); yours in `~/.greenlight/` override them |
 | `examples/` | a sample lifecycle |
 | `brand/` | names, colors, icons |

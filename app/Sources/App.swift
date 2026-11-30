@@ -1747,7 +1747,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
         } else if cmd != "ready" && cmd != "context" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
-        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "park", "task", "basement", "connectSession", "editPrompt", "steward", "askChief", "resetAttempts"].contains(cmd) { greenlight.active() }
+        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "park", "task", "basement", "connectSession", "editPrompt", "steward", "askChief", "resetAttempts", "tree"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
             if let gone = b["gone"] as? [String] {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
@@ -1956,6 +1956,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 let js = safeJSON(out, fallback: ["op": op, "path": path, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
                 from.evaluateJavaScript("mc.merged(\(js))")
             })
+        }
+        // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|info|rm|feedback <path>, answered with mc.tree
+        if cmd == "tree", let op = b["op"] as? String, pageTreeOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 20000,
+           let path = b["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") {
+            var out = ""
+            let who = greenlight.wsName(path: path), h = workspaceHost(path: path, fallback: winHost)
+            if op != "info" && op != "diff" { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
+            ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
+                onLine: { out += $0 }, onExit: { [weak self, weak from] code in
+                if op != "info" && op != "diff" { chief.acted(who, actedVerb[op] ?? op, code, out); self?.pushTrees() }
+                let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                    ?? ["op": op, "path": path, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                from?.callJS("window.mc && mc.tree", [obj])
+            })
+        }
+        // The workspace page's Diff past its cut: Open in editor (Zed, Cursor or VS Code), on the workspace's host, as the Basement's
+        if cmd == "edit", let path = b["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") {
+            let fail = { (why: String) in from.callJS("window.mc && mc.tree", [["op": "edit", "path": path, "error": why]]) }
+            guard let (bid, app, _) = editorApp() else { return fail("No Zed, Cursor or VS Code installed") }
+            let h = workspaceHost(path: path, fallback: winHost)
+            switch editorOpen(bid: bid, host: h, cwd: path) {
+            case .folder(let dir)?: NSWorkspace.shared.open([URL(fileURLWithPath: dir)], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            case .zedCLI(let arg)?:
+                let p = Process(); p.executableURL = app.appendingPathComponent("Contents/MacOS/cli"); p.arguments = [arg]; try? p.run()
+            case .url(let u)?: NSWorkspace.shared.open(u)
+            case nil: fail("Couldn't open it on \(hostDisplayName(h))")
+            }
         }
         if cmd == "editPrompt", let r = b["repo"] as? String, r.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil, !r.hasPrefix(".") {
             let k = b["kind"] as? String ?? "", kind = RulesStore.kinds.contains { $0.0 == k } ? "/" + k : ""
@@ -3487,8 +3514,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 })
         case "suggest":  // the sidebar card's next-step button: dash.py suggest (cached per state), answered with term.suggest
             if let name = b["name"] as? String, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil { suggest(name) }
-        case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff <path>, answered with term.tree(json)
-            guard let op = b["op"] as? String, sidebarOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 8192, let path = b["path"] as? String,
+        case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path>, answered with term.tree(json)
+            guard let op = b["op"] as? String, sidebarOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 20000, let path = b["path"] as? String,
                   path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") else { return }
             var out = ""
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)

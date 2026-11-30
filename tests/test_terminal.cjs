@@ -1131,7 +1131,7 @@ test("workspace card: a long name, branch and next step stay inside the card", a
   assert.ok(await page.$("#card .nx:not([hidden])"), "the next step shows");
   assert.deepEqual(over, []);
 });
-test("diff: files and the patch as text; a note on a line goes to the workspace's Claude, pasted not sent", async page => {
+test("diff: files and the patch as text; a note on a line goes to the workspace's Claude, sent to it when no pane is open (Copy still copies)", async page => {
   await page.evaluate(() => term.workspaces({trees: [{ade: "basement", project: "octo/g", name: "df", path: "/w/df", branch: "df", main: false, agent: "none"}]}));
   await page.locator(".ws", {hasText: "df"}).first().click({button: "right"});
   await page.waitForSelector("#card:not([hidden])"); await page.click("#card button:has-text('Diff')");
@@ -1142,9 +1142,16 @@ test("diff: files and the patch as text; a note on a line goes to the workspace'
   assert.equal(await page.$eval("#dlg .dsum", d => d.textContent), "1 file · +1 −1");
   assert.equal(await page.$("#dlg .dfv img"), null, "patch text is text");
   await page.click("#dlg .dl.ad"); await page.fill("#dlg .dn textarea", "why?");
-  assert.equal(await page.$eval("#dlg button.pri", b => b.textContent), "Copy 1 note");
+  assert.equal(await page.$eval("#dlg button.pri", b => b.textContent), "Send 1 note to Claude");
+  await page.click("#dlg button:has-text('Copy notes')");
+  assert.match((await posts(page, "copy")).pop().text, /^Notes on the diff \(this branch vs origin\/main\):\n- a\.js:2: why\?$/, "Copy notes: copied");
   await page.click("#dlg button.pri");
-  assert.match((await posts(page, "copy")).pop().text, /^Notes on the diff \(this branch vs origin\/main\):\n- a\.js:2: why\?$/, "no Claude open: copied");
+  const fb = (await posts(page, "tree")).pop();
+  assert.equal(fb.op, "feedback", "no Claude open: sent through dash.py, which starts one if idle"); assert.equal(fb.path, "/w/df");
+  assert.match(fb.text, /^Notes on the diff \(this branch vs origin\/main\):\n- a\.js:2: why\?$/);
+  assert.equal(await page.evaluate(() => dnotes.get("/w/df").length), 1, "kept until dash.py says it landed");
+  await page.evaluate(() => term.tree({op: "feedback", path: "/w/df", ok: true, via: "launch", agent: "claude", notes: 1}));
+  assert.equal(await page.evaluate(() => dnotes.has("/w/df")), false, "landed: the notes go");
 });
 test("new workspace: the branch is the goal's slug; a taken branch opens Advanced and says so", async page => {
   await page.click("#shead button[aria-label='New workspace']"); await page.waitForSelector("#dlg:not([hidden]) textarea:focus");

@@ -1,0 +1,242 @@
+/* The Diff workbench, shared by Center's workspace page (dashboard.html) and the Basement's Diff dialog (terminal.html).
+   The source is app/diff.js; scripts/diffjs.py inlines it into both pages' <script id="ds-diff"> blocks (their CSP allows no
+   script file), so edit this file, then run `diffjs.py generate`. It needs dsIcon (the ds-icons block, before it).
+   dash.py tree diff's answer in, a view out: files (a jump list with each file's Viewed box and an "X / Y viewed" badge,
+   kept per workspace and HEAD), the patch unified or side by side (the choice is kept), and notes anchored to a line or a
+   shift-clicked range, gathered for the page to send to the workspace's agent. Patch text is only ever text. */
+const GLDiff = (() => {
+  "use strict";
+  const STATUS = {M: "Modified", A: "Added", D: "Deleted", R: "Renamed", U: "Untracked"};
+  const SKIP = /^(index |--- |\+\+\+ |new file|deleted file|similarity|rename |old mode|new mode|Binary files)/;
+  const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+  const PREF = {layout: "gl.diff.layout", collapse: "gl.diff.collapse", viewed: "gl.diff.viewed"}, KEEP = 40;  // viewed sets kept (workspace × HEAD)
+  const get = k => { try { return localStorage.getItem(k) } catch { return null } };
+  const set = (k, v) => { try { localStorage.setItem(k, v) } catch {} };
+  const num = v => +v || 0;
+  const hash = s => { let x = 0x811c9dc5; for (let i = 0; i < s.length; i++) x = Math.imul(x ^ s.charCodeAt(i), 0x01000193); return (x >>> 0).toString(36) };  // FNV-1a: a file's patch changed since it was viewed
+  function el(tag, cls, text){ const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e }
+  function ico(name, px){ return typeof dsIcon === "function" ? dsIcon(name, px) : el("span") }
+  function btn(cls, text, on, icon){ const b = el("button", cls); b.type = "button"; if (icon) b.append(ico(icon, 14)); if (text) b.append(text); b.onclick = on; return b }
+
+  const renamed = p => p.replace(/\{[^{}]* => ([^{}]*)\}/g, "$1").split(" => ").pop().replace(/\/+/g, "/").replace(/^\//, "");  // numstat's dir/{old => new}
+  /* dash.py's patch → [{path, label, add, del, status, hunks: [{head, lines: [{k: " "|"+"|"-", t, o, n}]}], note}], in o.files' order;
+     a file listed with no patch section (binary, past the cut) keeps its row with no hunks */
+  function parse(o){
+    const files = [], by = new Map(), list = Array.isArray(o.files) ? o.files : [];
+    list.forEach(([raw, a, d], i) => {
+      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""};
+      files.push(f); by.set(path, f); by.set(raw, f);
+    });
+    let f = null, hk = null, on = 0, nn = 0;
+    for (const l of String(o.patch || "").split("\n")) {
+      if (l.startsWith("diff --git ")) {
+        const dm = l.match(/^diff --git (?:"a\/.*?"|a\/.*) (?:"b\/(.*)"|b\/(.*))$/);
+        const path = dm ? (dm[1] ?? dm[2]) : l.replace(/^diff --git a\/.* b\//, "");
+        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
+        hk = null; continue;
+      }
+      if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
+      const m = l.match(HUNK);
+      if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f.text += l + "\n"; continue }
+      if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"
+      hk.lines.push({k: l[0], t: l.slice(1), o: l[0] === "+" ? null : on++, n: l[0] === "-" ? null : nn++});
+      f.text += l + "\n";
+    }
+    return files;
+  }
+  /* a hunk side by side: context on both sides, each run of removals paired with the additions after it, row by row */
+  function pairs(lines){
+    const out = []; let i = 0;
+    while (i < lines.length) {
+      if (lines[i].k === " ") { out.push([lines[i], lines[i]]); i++; continue }
+      const del = [], add = [];
+      while (i < lines.length && lines[i].k === "-") del.push(lines[i++]);
+      while (i < lines.length && lines[i].k === "+") add.push(lines[i++]);
+      for (let j = 0; j < Math.max(del.length, add.length); j++) out.push([del[j] || null, add[j] || null]);
+    }
+    return out;
+  }
+  const ref = n => `${n.f}:${n.at}${n.end != null && n.end !== n.at ? "-" + n.end : ""}${n.side === "old" ? " (removed)" : ""}`;
+  /* the notes with text, as one message for the agent: what the diff compares, then a `file:line: note` per note */
+  function payload(notes, o){
+    const k = notes.filter(n => String(n.text || "").trim());
+    return `Notes on the diff (${o.mode === "head" ? "uncommitted changes" : "this branch vs " + o.base}):\n` + k.map(n => `- ${ref(n)}: ${n.text.trim()}`).join("\n");
+  }
+  function viewedLoad(key){ try { const all = JSON.parse(get(PREF.viewed) || "{}"); return all && typeof all === "object" && all[key] && typeof all[key].f === "object" ? all[key].f : {} } catch { return {} } }
+  function viewedSave(key, map){
+    let all = {}; try { all = JSON.parse(get(PREF.viewed) || "{}") || {} } catch {}
+    if (Object.keys(map).length) all[key] = {t: Date.now(), f: map}; else delete all[key];
+    const ks = Object.keys(all).sort((a, b) => (all[b].t || 0) - (all[a].t || 0)); ks.slice(KEEP).forEach(k => delete all[k]);  // the newest KEEP only
+    set(PREF.viewed, JSON.stringify(all));
+  }
+  let uid = 0;
+
+  /* the workbench: o is dash.py tree diff's answer; opts {ws, notes (kept by the caller across reopens), who() → the agent's
+     name, onChange(n notes), onEditor(), editor (its name), page (Center: the view scrolls in the page's own panel)} */
+  function mount(o, opts = {}){
+    css();
+    const notes = opts.notes || [], who = opts.who || (() => "the agent"), files = parse(o), vkey = `${opts.ws || ""}@${o.head || ""}:${o.mode || ""}`;
+    let viewed = viewedLoad(vkey), layout = get(PREF.layout) === "split" ? "split" : "unified", collapse = get(PREF.collapse) !== "0", last = null;
+    const st = {top: 0, nav: 0, open: new Set()};  // st.open: viewed files opened again by hand
+    const root = el("div", "gldiff" + (opts.page ? " page" : "")), bar = el("div", "dtb"), body = el("div", "dfb"), nav = el("nav"), view = el("section", "dfv");
+    nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, body);
+    view.addEventListener("scroll", () => { st.top = view.scrollTop }); nav.addEventListener("scroll", () => { st.nav = nav.scrollTop });
+    const isViewed = f => viewed[f.path] === hash(f.text + f.note);
+    const nn = new Map(), heads = new Map();
+    const add = files.reduce((n, f) => n + num(f.add), 0), del = files.reduce((n, f) => n + num(f.del), 0);
+
+    // the toolbar: Unified | Split, the viewed badge, and whether viewed files fold away
+    const seg = el("div", "seg"); seg.setAttribute("role", "radiogroup"); seg.setAttribute("aria-label", "Layout");
+    const lay = [["Unified", "unified"], ["Split", "split"]].map(([t, m]) => { const b = btn("", t, () => { layout = m; set(PREF.layout, m); draw() }); b.setAttribute("role", "radio"); b.dataset.layout = m; seg.append(b); return b });
+    const badge = el("span", "dvw"), fold = btn("lite dfold", "Collapse viewed", () => { collapse = !collapse; set(PREF.collapse, collapse ? "1" : "0"); st.open.clear(); draw() });
+    badge.setAttribute("role", "status"); bar.append(seg, el("span", "gap"), badge, fold);
+
+    const sum = el("div", "dsum"); sum.append(`${files.length} file${files.length === 1 ? "" : "s"} · `, el("span", "pl", `+${add}`), " ", el("span", "mi", `−${del}`)); nav.append(sum);
+    const rows = new Map();  // `${f}|${side}|${line}` → its row, where a note goes
+    const count = () => {
+      const k = notes.filter(n => String(n.text || "").trim()).length, v = files.filter(isViewed).length;
+      nn.forEach((x, p) => { const m = notes.filter(n => n.f === p).length; x.textContent = m || ""; x.hidden = !m });
+      badge.textContent = `${v} / ${files.length} viewed`; badge.classList.toggle("all", !!files.length && v === files.length);
+      opts.onChange?.(k);
+      return k;
+    };
+    const toggleViewed = (f, on) => {
+      if (on) viewed[f.path] = hash(f.text + f.note); else delete viewed[f.path];
+      st.open.delete(f.path); viewedSave(vkey, viewed); draw();
+      if (on && collapse) heads.get(f.path)?.scrollIntoView?.({block: "nearest"});
+    };
+    const noteBox = (r, n) => {
+      const box = el("div", "dn"), col = el("div"), lb = el("span", "lb"), ta = el("textarea"), id = "dn-" + (n.id ||= ++uid);
+      Object.assign(ta, {rows: 2, maxLength: 2000, value: n.text, id}); box.dataset.note = n.id;
+      lb.textContent = `Note to ${who()} on ${ref(n)}`; ta.setAttribute("aria-label", `Note on ${ref(n)}`);
+      ta.oninput = () => { n.text = ta.value; count() };
+      ta.onkeydown = e => { if (e.key === "Escape" && !ta.value.trim()) { e.stopPropagation(); x.click() } };
+      const x = btn("lite", "Remove", () => {
+        const i = notes.indexOf(n); if (i >= 0) notes.splice(i, 1);
+        box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        notes.forEach(m => { if (m.end != null) mark(m) }); count();
+      });
+      col.append(lb, ta); box.append(col, x); (r.closest(".dl2") || r).after(box); return ta;
+    };
+    const rowOf = (f, side, n) => rows.get(`${f}|${side}|${n}`);
+    // a click on a line opens (or focuses) its note; shift-click another line of the same file and side: one note on the range
+    const pick = (e, f, side, at) => {
+      const r = rowOf(f, side, at);
+      if (e.shiftKey && last && last.f === f && last.side === side && last.at !== at) {
+        const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: ""};
+        const was = notes.find(x => x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
+        if (was) { notes.splice(notes.indexOf(was), 1); root.querySelector(`.dn[data-note="${was.id}"]`)?.remove() }
+        notes.push(n); last = null; mark(n); noteBox(rowOf(f, side, hi) || r, n).focus(); count(); return;
+      }
+      last = {f, side, at};
+      const open = notes.find(n => n.f === f && n.side === side && (n.end ?? n.at) === at);
+      if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
+      const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
+    };
+    const mark = n => {
+      const hi = n.end ?? n.at;
+      if (hi - n.at <= 2000) { for (let i = n.at; i <= hi; i++) rowOf(n.f, n.side, i)?.classList.add("sel"); return }
+      const pre = `${n.f}|${n.side}|`;
+      rows.forEach((r, k) => { if (k.startsWith(pre)) { const i = +k.slice(pre.length); if (i >= n.at && i <= hi) r.classList.add("sel") } });
+    };
+    const line = (f, x, side) => {  // one row: its gutter number and the line, + or − kept (colour is never the only signal)
+      const r = el("div", "dl" + (x ? x.k === "+" ? " ad" : x.k === "-" ? " rm" : "" : " nil"));
+      if (!x) return r;
+      const s = x.k === "-" ? "old" : "new", at = s === "old" ? x.o : x.n, numAt = (side || s) === "old" ? x.o : x.n;  // context lines anchor to "new" on both sides of Split so notes survive layout switches
+      r.append(el("i", "", String(numAt ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
+      r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
+      r.onclick = e => pick(e, f.path, s, at);
+      if (side !== "old" || x.k === "-") rows.set(`${f.path}|${s}|${at}`, r);
+      return r;
+    };
+    function draw(){
+      rows.clear(); nn.clear(); heads.clear(); view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
+      lay.forEach(b => b.setAttribute("aria-checked", String(b.dataset.layout === layout)));
+      fold.setAttribute("aria-pressed", String(collapse)); root.classList.toggle("split", layout === "split");
+      for (const f of files) {
+        const v = isViewed(f), shut = v && collapse && !st.open.has(f.path), sec = el("div", "dff" + (v ? " vw" : "")), hd = el("div", "dfh");
+        const chev = btn("dch", "", () => { if (shut) st.open.add(f.path); else if (v) st.open.delete(f.path); else return; draw() }, shut ? "chevron-right" : "chevron-down");
+        chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`); chev.setAttribute("aria-expanded", String(!shut)); chev.disabled = !v;
+        const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
+        const cb = el("input"); cb.type = "checkbox"; cb.checked = v; cb.onchange = () => toggleViewed(f, cb.checked);
+        const lbl = el("label", "dvc"); lbl.append(cb, "Viewed"); lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
+        hd.append(chev, stv, el("span", "fp", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
+        sec.append(hd); heads.set(f.path, hd);
+        if (!shut) {
+          for (const hk of f.hunks) {
+            const hr = el("div", "dl hk", hk.head); sec.append(hr);
+            if (layout === "split") for (const [a, b] of pairs(hk.lines)) { const r = el("div", "dl2"); r.append(line(f, a, "old"), line(f, b, "new")); sec.append(r) }
+            else for (const x of hk.lines) sec.append(line(f, x));
+          }
+          if (f.note) sec.append(el("div", "dcut", f.note));
+          else if (!f.hunks.length) sec.append(el("div", "dcut", f.add === "-" ? "Binary file: not shown." : o.cut ? "Past the cut: open it in your editor." : "No line changes."));
+        }
+        view.append(sec);
+        const b = el("button", v ? "vw" : ""); b.type = "button"; b.title = `${STATUS[k] || k}${v ? " · viewed" : ""}`;
+        b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
+        const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c); b.append(c, v ? ico("check", 12) : el("span", "ck"));
+        b.onclick = () => { hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true}) }; nav.append(b);
+      }
+      if (o.cut) {
+        const c = el("div", "dcut big"); c.append(el("span", "", "The rest is cut (over 300 KB): open it in your editor."));
+        if (opts.onEditor) c.append(btn("btn sm", `Open in ${opts.editor || "editor"}`, opts.onEditor, "external"));
+        view.append(c);
+      }
+      if (!files.length) view.append(el("div", "dcut", o.mode === "head" ? "Nothing uncommitted." : `No changes from ${o.base || "its base"}.`));
+      for (const n of notes) { const r = rowOf(n.f, n.side || "new", n.end ?? n.at); if (r) { if (n.end != null) mark(n); noteBox(r, n) } }  // notes written before a switch or a reopen
+      count();
+    }
+    for (const n of notes) n.side ||= "new";
+    draw();
+    return {
+      el: root, notes, count, files,
+      payload: () => payload(notes, o),
+      clear(){ notes.length = 0; draw() },
+      reattach(){ view.scrollTop = st.top; nav.scrollTop = st.nav },  // a page re-render moves the node: its scroll comes back
+      set layout(m){ layout = m === "split" ? "split" : "unified"; set(PREF.layout, layout); draw() },
+    };
+  }
+  /* tokens only (brand/DESIGN.md §10.16: code on bg.sunken, diff.add / diff.remove, hunk heads label fg.muted) */
+  const CSS = `
+.gldiff{display:flex;flex-direction:column;min-height:0;min-width:0;color:var(--ds-fg-default)}
+.gldiff .dtb{display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);box-shadow:inset 0 -1px 0 var(--ds-border-subtle)}
+.gldiff .dtb .gap{flex:1}
+.gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
+.gldiff .seg button{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-xs);cursor:pointer}
+.gldiff .seg button[aria-checked=true]{background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
+.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px}
+.gldiff .dvw{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest)}
+.gldiff .dvw.all{color:var(--ds-diff-add-fg);background:var(--ds-diff-add-bg)}
+.gldiff .lite{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);cursor:pointer;padding:var(--ds-space-4) var(--ds-space-8);border-radius:var(--ds-radius-xs)}
+.gldiff .lite:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)} .gldiff .dfold[aria-pressed=true]{color:var(--ds-fg-default)}
+.gldiff .dfb{flex:1;display:flex;min-height:0}
+.gldiff .dfb nav{flex:0 0 240px;display:flex;flex-direction:column;gap:var(--ds-space-2);padding:var(--ds-space-8) var(--ds-space-4);overflow-y:auto;box-shadow:inset -1px 0 0 var(--ds-border-subtle)}
+.gldiff .dfb nav button{display:flex;align-items:center;gap:var(--ds-space-8);border:0;background:none;text-align:left;padding:var(--ds-space-4) var(--ds-space-8);border-radius:var(--ds-radius-xs);color:var(--ds-fg-default);font:var(--ds-type-label);cursor:pointer;min-width:0}
+.gldiff .dfb nav button:hover{background:var(--ds-element-hover)} .gldiff .dfb nav button.vw span:nth-child(2){color:var(--ds-fg-muted)}
+.gldiff .dfb nav button span:nth-child(2){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gldiff .dfb nav .ck{flex:0 0 12px} .gldiff .dfb nav .dsi{flex:0 0 auto;color:var(--ds-diff-add-fg)}
+.gldiff .dsum{padding:var(--ds-space-4) var(--ds-space-8);color:var(--ds-fg-muted);font:var(--ds-type-label-sm);font-variant-numeric:tabular-nums}
+.gldiff .pl{color:var(--ds-diff-add-fg);font-variant-numeric:tabular-nums} .gldiff .mi{color:var(--ds-diff-remove-fg);font-variant-numeric:tabular-nums}
+.gldiff .st{flex:0 0 auto;width:12px;font-weight:600;color:var(--ds-fg-muted)} .gldiff .st.A,.gldiff .st.U{color:var(--ds-diff-add-fg)} .gldiff .st.D{color:var(--ds-diff-remove-fg)}
+.gldiff .nn{flex:0 0 auto;min-width:16px;height:16px;box-sizing:border-box;padding:0 var(--ds-space-4);border-radius:var(--ds-radius-full);background:var(--ds-element-active);color:var(--ds-fg-default);font:var(--ds-type-label-sm);line-height:16px;text-align:center;font-variant-numeric:tabular-nums}
+.gldiff .dfv{flex:1;min-width:0;overflow:auto;background:var(--ds-bg-sunken);font:var(--ds-type-code)}
+.gldiff .dfh{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-4) var(--ds-space-12) var(--ds-space-4) var(--ds-space-4);background:var(--ds-bg-surface);color:var(--ds-fg-muted);font:var(--ds-type-label);box-shadow:inset 0 -1px 0 var(--ds-border-subtle)}
+.gldiff .dfh .fp{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ds-fg-default)} .gldiff .dff.vw .dfh .fp{color:var(--ds-fg-muted)}
+.gldiff .dch{display:inline-flex;border:0;background:none;color:var(--ds-fg-muted);padding:var(--ds-space-2);border-radius:var(--ds-radius-xs);cursor:pointer} .gldiff .dch:disabled{cursor:default;opacity:.4}
+.gldiff .dvc{display:inline-flex;align-items:center;gap:var(--ds-space-4);cursor:pointer;color:var(--ds-fg-muted);font:var(--ds-type-label-sm)} .gldiff .dvc input{margin:0}
+.gldiff .dl{white-space:pre;padding-right:var(--ds-space-12);min-height:18px} .gldiff .dl i{display:inline-block;width:44px;padding-right:var(--ds-space-8);text-align:right;color:var(--ds-fg-faint);font-style:normal;user-select:none}
+.gldiff .dl[title]{cursor:pointer} .gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
+.gldiff .dl.ad{background:var(--ds-diff-add-bg);color:var(--ds-diff-add-fg)} .gldiff .dl.rm{background:var(--ds-diff-remove-bg);color:var(--ds-diff-remove-fg)}
+.gldiff .dl.hk{color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-4) var(--ds-space-12)}
+.gldiff .dl2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)} .gldiff .dl2 .dl{overflow:hidden;text-overflow:ellipsis} .gldiff .dl2 .dl+.dl{box-shadow:inset 1px 0 0 var(--ds-border-subtle)}
+.gldiff .dl.nil{background:var(--ds-element-rest)}
+.gldiff .dcut{padding:var(--ds-space-8) var(--ds-space-12);color:var(--ds-fg-muted);font:var(--ds-type-label)} .gldiff .dcut.big{display:flex;align-items:center;gap:var(--ds-space-12)}
+.gldiff .dn{display:flex;gap:var(--ds-space-8);align-items:flex-start;margin:var(--ds-space-4) var(--ds-space-12) var(--ds-space-4) 52px;padding:var(--ds-space-8);border-radius:var(--ds-radius-md);background:var(--ds-bg-raised);box-shadow:var(--ds-elevation-1);font:var(--ds-type-body-copy)}
+.gldiff .dn>div{flex:1;display:grid;gap:var(--ds-space-4)} .gldiff .dn .lb{color:var(--ds-fg-muted);font:var(--ds-type-label)}
+.gldiff .dn textarea{flex:1;resize:vertical;font:var(--ds-type-body-copy);color:var(--ds-fg-default);background:var(--ds-bg-surface);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-sm);padding:var(--ds-space-4) var(--ds-space-8)}
+.gldiff .dn button.lite{color:var(--ds-diff-remove-fg)}
+.gldiff.page{border-radius:var(--ds-radius-md);overflow:hidden;background:var(--ds-bg-surface);box-shadow:inset 0 0 0 1px var(--ds-border-subtle);height:min(720px,calc(100vh - 220px));min-height:360px}
+@media (max-width:720px){.gldiff .dfb nav{display:none}}`;
+  function css(){ if (!document.getElementById("gl-diff-css")) { const s = el("style"); s.id = "gl-diff-css"; s.textContent = CSS; document.head.append(s) } }
+  return {parse, pairs, payload, ref, mount, hash};
+})();

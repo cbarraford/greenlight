@@ -16,11 +16,12 @@
     dash.py trees                                   one JSON line: every native Worktrunk workspace, for the terminal's sidebar
                                                     (and `usage`, the footer's plan meters: usage.py)
     dash.py turn <mc-session>                       one JSON line: how a Basement pane's agent ended its turn (ade_common.agent_state)
-    dash.py tree info|rm|goal|cfg|new|diff <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
+    dash.py tree info|rm|goal|cfg|new|diff|feedback|hold <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
                                                     the worktree (refuses a dirty, unpushed or pinned one without --force; stdin: the
                                                     teardown to run); set the goal (stdin); write the main checkout's .greenlight.json
                                                     (stdin); a new worktree of path's repo (stdin {name, base, goal, agent, setup, answers, force}: as task new);
-                                                    the diff (stdin: head | branch)
+                                                    the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
+                                                    agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
                                                     (a "done" agent: its last message in full, for a chat's reply)
     dash.py answer <ws> [--chat] < text             answer the waiting agent (a menu choice number, or a reply + Enter);
@@ -1805,7 +1806,64 @@ def tree_diff(path, mode):
             else:
                 patch += git("diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", f).stdout
     renamed = lambda f: re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", f).split(" => ")[-1].replace("//", "/")  # numstat's dir/{old => new}  # noqa: E731
-    return {"mode": mode, "base": label, "files": files, "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files], "patch": patch[:DIFF_CAP], "cut": len(patch) > DIFF_CAP}
+    head = git("rev-parse", "HEAD").stdout.strip()[:40]  # the Diff's viewed files are kept per workspace and HEAD
+    return {"mode": mode, "base": label, "head": head, "files": files, "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files], "patch": patch[:DIFF_CAP], "cut": len(patch) > DIFF_CAP}
+
+
+FEEDBACK_MAX = 8000  # chars of review notes: a message, not a document
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")  # CSI and OSC sequences, whole
+
+
+def _agent_term(w, ag):
+    """The terminal handle of the workspace's live agent: its own pane, else its newest agent terminal; None when none is open."""
+    pane = (ag or {}).get("paneKey")
+    terms = [t for t in greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+             if t.get("worktreeId") == w["worktreeId"]
+             and (f'{t.get("tabId")}:{t.get("leafId")}' == pane if pane else t.get("agentIdentity"))]
+    return max(terms, key=lambda t: t.get("lastOutputAt") or 0)["handle"] if terms else None
+
+
+def feedback(path, text):
+    """The Diff's review notes for the workspace's agent, never the clipboard: typed into its live pane (at its prompt, or
+    queued behind its turn while it works), else a new agent launched with them (run) when none is live. Refuses while the
+    agent waits on a question (the notes would answer it) or has unsent text in its input box."""
+    lines = [" ".join(str(_strip_ctrl(ANSI_RE.sub("", x))).split()) for x in str(text or "").splitlines()]
+    lines = [x for x in lines if x]
+    if not lines:
+        return {"error": "no notes to send"}
+    n = sum(x.startswith("- ") for x in lines) or 1
+    w, ag = next(((w, ag) for w, ag in live_agents().values() if w.get("path") == path and not w.get("isArchived")), (None, None))
+    if not w:
+        return {"error": f"no workspace at {path}"}
+    ag = ag or {}
+    state = ag.get("state")
+    if state == "waiting":
+        return {"error": "its agent is waiting on an answer; answer it first, then send the notes"}
+    h = _agent_term(w, ag) if state in ("working", "done") and not ag.get("external") else None
+    if h:
+        rd = greenlight.orca("terminal", "read", "--terminal", h, "--limit", "60")["terminal"]
+        if (rd.get("draft") or "").strip():
+            return {"error": "there's unsent text in that agent's input box; send the notes from its workspace"}
+        greenlight.orca("terminal", "send", "--terminal", h, "--text", " ".join(lines)[:FEEDBACK_MAX], "--enter")  # one line: a newline submits
+        hf = greenlight.history_file(w["displayName"])
+        hf.parent.mkdir(parents=True, exist_ok=True)
+        with hf.open("a") as f:
+            f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you sent its agent {n} review note{'s' * (n != 1)} from the Diff\n")
+        return {"ok": True, "via": "pane", "queued": state == "working", "notes": n}
+    r = run(w["displayName"], "\n".join(lines)[:FEEDBACK_MAX], worktree_id=w["worktreeId"], kind="review")
+    return {**r, "via": "launch", "notes": n} if r.get("ok") else r
+
+
+def tree_hold(path, on):
+    """The page's Hold toggle: a merge hold in the goal (greenlight never merges a held MR), added as "(hold)" or taken out."""
+    _, w = tree(path)
+    goal = " ".join((w.get("comment") or "").split())
+    if on and not greenlight.HOLD_RE.search(goal):
+        goal = f"{goal[:493].rstrip()} (hold)".strip()
+    elif not on:
+        goal = " ".join(re.sub(r"\(\s*\)", "", greenlight.HOLD_RE.sub("", goal)).split())
+    goal = goal[:500]
+    return {**tree_goal(path, goal), "goal": goal, "hold": bool(greenlight.HOLD_RE.search(goal))}
 
 
 def listeners(lsof):
@@ -3483,7 +3541,7 @@ def main():
             oops(a, e)
             out = {"error": str(e)[:300]}
         print(json.dumps({"op": a[1], "name": a[2], **out}))
-    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
+    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
         try:
             op, arg = a[1], a[2]
             out = tree_info(arg) if op == "info" else tree_merge(arg, automatic=op == "auto-merge") if op in ("merge", "auto-merge") else tree_ready(arg) if op == "ready" else tree_signoff(arg) if op == "signoff" else tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]) if op == "rm" \
@@ -3491,7 +3549,9 @@ def main():
                 else tree_new(arg, json.loads(sys.stdin.read(8193) or "{}")) if op == "new" \
                 else tree_attempt(arg, sys.stdin.read(2048)) if op == "attempt" \
                 else tree_reset_attempts(arg) if op == "reset-attempts" \
-                else tree_preview(arg, sys.stdin.read(4096)) if op == "preview" else tree_cfg(arg, sys.stdin.read(8193))
+                else tree_preview(arg, sys.stdin.read(4096)) if op == "preview" \
+                else feedback(arg, sys.stdin.read(FEEDBACK_MAX * 2)) if op == "feedback" \
+                else tree_hold(arg, sys.stdin.read(8).strip() == "on") if op == "hold" else tree_cfg(arg, sys.stdin.read(8193))
         except Exception as e:
             oops(a, e)
             out = {"error": str(e)[:300]}
