@@ -112,7 +112,7 @@ for flag in ("--help", "-h", "help"):
 code, out, _ = cli("scan", "--help")
 assert code == 0 and "greenlight.py report" in out
 for argv in (("bogus",), ("--bogus",), ("scan", "--jsn"), ("report", "extra"), ("precheck", "--workspace", "x"),
-             ("report", "--workspace", "x"), ("scan", "--workspace")):
+             ("scan", "--workspace")):
     code, _, err = cli(*argv)
     assert code == 2 and "greenlight.py" in err, (argv, code, err)
 assert "unknown subcommand 'bogus'" in cli("bogus")[2]
@@ -138,6 +138,31 @@ with mock.patch.object(greenlight, "scan", side_effect=greenlight.WorkspaceNotFo
     except SystemExit as e:
         assert e.code == 2
 assert not (STATE / "scan_error.json").exists()
+
+# report --workspace (orchestrate.py's micro-tick): rescans just that one; a workspace gone since renders last.json, exit 0
+assert greenlight.SCAN_WORKSPACE
+assert greenlight.scan_args(["report", "--workspace", "/w"]) == ("report", {"json": False, "workspace": "/w", "fresh": False})
+calls = []
+with mock.patch.object(greenlight, "scan", side_effect=lambda **kw: calls.append(kw) or {"rows": []}), \
+        mock.patch.object(greenlight, "report", return_value="<html>"), \
+        mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "report", "--workspace", "/w"]), \
+        contextlib.redirect_stdout(io.StringIO()):
+    greenlight.main()
+assert calls == [{"save": True, "workspace": "/w", "reuse": True}]
+had_last = (STATE / "last.json").exists()
+prior_last = (STATE / "last.json").read_text() if had_last else None
+(STATE / "last.json").write_text(json.dumps({"rows": [], "scan_id": "s0"}))
+seen = []
+with mock.patch.object(greenlight, "scan", side_effect=greenlight.WorkspaceNotFound("gone")), \
+        mock.patch.object(greenlight, "report", side_effect=lambda res: seen.append(res) or "<html>"), \
+        mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "report", "--workspace", "/gone"]), \
+        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    greenlight.main()  # no SystemExit
+assert seen == [{"rows": [], "scan_id": "s0"}]
+if had_last:
+    (STATE / "last.json").write_text(prior_last)
+else:
+    (STATE / "last.json").unlink()
 print("cli ok")
 
 

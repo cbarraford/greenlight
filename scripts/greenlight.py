@@ -8,7 +8,8 @@
                                   --workspace scans just that workspace (`.` = this one) and merges its row into last.json: use
                                   it before a push. Unchanged MRs reuse cached details (mr_cache.json, by updated_at, with a TTL)
     greenlight.py --help          this text
-    greenlight.py report          scan, then write ~/.greenlight/report.html (needs-you first)
+    greenlight.py report [--workspace <path|id|name>]
+                                  scan (or rescan just that workspace), then write ~/.greenlight/report.html (needs-you first)
     greenlight.py precheck        automation gate: exit 0 when something is actionable (or cleanup.py has a workspace
                                   to delete), 1 when nothing is, 2 when the scan itself failed (its cause on stdout)
     greenlight.py note <ws> <text>  append a dated line to ~/.greenlight/history/<ws>.md
@@ -3331,6 +3332,7 @@ def repos_cli(argv):
 
 
 SCAN_CMDS = ("scan", "report", "precheck")
+SCAN_WORKSPACE = True  # scan/report take --workspace: orchestrate.py's micro-ticks rescan just their one workspace
 OTHER_CMDS = ("note", "ping", "resolve", "ade", "pane", "import", "repos", "signoff", "verify", "ios", "macos", "tryout", "history")
 
 
@@ -3361,8 +3363,8 @@ def _scan_flags(cmd, rest):
                 usage_error(f"{a} needs a workspace path, worktree id or name")
         else:
             usage_error(f"unknown argument {a!r} for {cmd}")
-    if opts["workspace"] is not None and cmd != "scan":
-        usage_error(f"--workspace works with scan, not {cmd}")
+    if opts["workspace"] is not None and cmd == "precheck":
+        usage_error("--workspace works with scan and report, not precheck")
     return opts
 
 
@@ -3453,7 +3455,9 @@ def scan_main(argv):
         res = scan_cli(cmd, workspace=opts["workspace"], reuse=not opts["fresh"])
     except WorkspaceNotFound as e:  # --workspace named nothing scannable
         print(f"greenlight.py: {e}", file=sys.stderr)
-        sys.exit(2)
+        if cmd != "report" or not (STATE / "last.json").exists():
+            sys.exit(2)
+        res = json.loads((STATE / "last.json").read_text())  # a micro-tick for a gone workspace: nothing to rescan, skip cleanly
     if cmd == "precheck":
         precheck_cli(res)
     if cmd == "report":
