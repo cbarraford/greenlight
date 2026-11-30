@@ -227,14 +227,18 @@ def _check_disk_free_gb(path: Path | None = None, min_gb: float = MIN_DISK_GB) -
     return free_gb >= min_gb, free_gb
 
 
+SLOT_EMPTY_GRACE_SECS = 30.0
+
+
 def _slot_lock_path(home_dir: Path | None = None) -> Path:
     """Resolve slot lock path compatible with tryout.py (`~/.greenlight-tryout/locks/slot-1.lock`)."""
-    if home_dir is not None or os.environ.get("GREENLIGHT_HOME"):
-        return (home_dir or bughunt_home()) / "slot.lock"
-    tryout_locks = Path.home() / ".greenlight-tryout" / "locks"
-    if tryout_locks.is_dir():
-        return tryout_locks / "slot-1.lock"
-    return bughunt_home() / "slot.lock"
+    if home_dir is not None:
+        return home_dir / "slot.lock"
+    default_gl = (Path.home() / ".greenlight").resolve()
+    env_gl = os.environ.get("GREENLIGHT_HOME")
+    if env_gl and Path(env_gl).expanduser().resolve() != default_gl:
+        return bughunt_home() / "slot.lock"
+    return Path.home() / ".greenlight-tryout" / "locks" / "slot-1.lock"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -250,32 +254,63 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _read_lock_pid(lock_dir: Path) -> int | None:
+    meta_file = lock_dir / "meta.json"
+    if meta_file.is_file():
+        try:
+            info = json.loads(meta_file.read_text())
+            if isinstance(info, dict):
+                raw = info.get("pid")
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                    return raw
+        except (OSError, ValueError):
+            return None
     pid_file = lock_dir / "pid" if lock_dir.is_dir() else lock_dir
     try:
-        return int(pid_file.read_text().strip())
+        val = int(pid_file.read_text().strip())
+        return val if val > 0 else None
     except (OSError, ValueError):
         return None
 
 
+def _reclaim_slot_if_dead(lock_dir: Path) -> bool:
+    """Reclaim lock_dir only when its owner PID is dead or an empty lock dir is older than 30s."""
+    old_pid = _read_lock_pid(lock_dir)
+    if old_pid is not None:
+        if _pid_alive(old_pid):
+            return False
+        shutil.rmtree(lock_dir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            lock_dir.unlink(missing_ok=True)
+        return True
+    try:
+        age = time.time() - lock_dir.stat().st_mtime
+    except OSError:
+        return False
+    if age > SLOT_EMPTY_GRACE_SECS:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            lock_dir.unlink(missing_ok=True)
+        return True
+    return False
+
+
 @contextlib.contextmanager
 def _acquire_slot_lock(lock_path: Path | None = None):
-    """Acquire an atomic directory slot lock (compatible with tryout.py) with dead-PID reclaim."""
+    """Acquire an atomic directory slot lock (compatible with tryout.py meta.json) with dead-PID reclaim."""
     target = lock_path or _slot_lock_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     acquired = False
     for _ in range(2):
         try:
             target.mkdir(mode=0o700)
-            (target / "pid").write_text(str(os.getpid()))
+            tmp_meta = target / f".meta.{os.getpid()}.tmp"
+            tmp_meta.write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": "bughunt"}))
+            os.replace(tmp_meta, target / "meta.json")
             acquired = True
             break
         except FileExistsError:
-            old_pid = _read_lock_pid(target)
-            if old_pid is not None and _pid_alive(old_pid):
+            if not _reclaim_slot_if_dead(target):
                 break
-            shutil.rmtree(target, ignore_errors=True)
-            with contextlib.suppress(OSError):
-                target.unlink(missing_ok=True)
     try:
         yield acquired
     finally:
@@ -407,6 +442,8 @@ def merge_and_rank_findings(findings: list[dict], recent_files: set[str] | None 
             cur["recent_commit_overlap"] = bool(cur.get("recent_commit_overlap") or f.get("recent_commit_overlap"))
             if not cur.get("trace_path") and f.get("trace_path"):
                 cur["trace_path"] = f["trace_path"]
+            if not cur.get("verify_fingerprint") and f.get("verify_fingerprint"):
+                cur["verify_fingerprint"] = f["verify_fingerprint"]
             if not cur.get("screenshot_path") and f.get("screenshot_path"):
                 cur["screenshot_path"] = f["screenshot_path"]
             if len(f.get("details", "")) > len(cur.get("details", "")):
@@ -544,14 +581,19 @@ def _parse_iso_ts(val: str | None, fallback: float) -> float:
 
 
 def _record_closed_pr_in_ledger(
-    suppressed: dict[str, Any], pr: dict[str, Any], repo_dir: Path, now_ts: float,
+    suppressed: dict[str, Any], pr: dict[str, Any], repo_dir: Path,
 ) -> bool:
     if pr.get("mergedAt"):
+        return False
+    raw_closed_at = pr.get("closedAt")
+    if not raw_closed_at or not str(raw_closed_at).strip():
         return False
     fps = _extract_pr_fingerprints(pr)
     if not fps:
         return False
-    closed_ts = _parse_iso_ts(pr.get("closedAt"), now_ts)
+    closed_ts = _parse_iso_ts(str(raw_closed_at), -1.0)
+    if closed_ts <= 0:
+        return False
     files_map: dict[str, str] = {}
     for item in pr.get("files") or []:
         path = item.get("path") if isinstance(item, dict) else str(item)
@@ -563,7 +605,7 @@ def _record_closed_pr_in_ledger(
     changed = False
     for fp in fps:
         prev = suppressed.get(fp)
-        if not isinstance(prev, dict) or closed_ts > float(prev.get("closed_at") or 0):
+        if not isinstance(prev, dict) or int(closed_ts) > int(prev.get("closed_at") or 0):
             suppressed[fp] = {
                 "closed_at": int(closed_ts),
                 "pr_number": pr.get("number"),
@@ -595,7 +637,7 @@ def sync_closed_pr_suppressions(
             )
             if p.returncode == 0 and p.stdout.strip():
                 for pr in json.loads(p.stdout):
-                    if isinstance(pr, dict) and _record_closed_pr_in_ledger(suppressed, pr, repo_dir, t_now):
+                    if isinstance(pr, dict) and _record_closed_pr_in_ledger(suppressed, pr, repo_dir):
                         dirty = True
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
@@ -778,6 +820,14 @@ def run_baseline(repo_dir: Path = ROOT) -> list[dict]:
     checks: list[tuple[str, list[str], int]] = []
     if shutil.which("ruff"):
         checks.append(("ruff-lint", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"], 120))
+    if shutil.which("shellcheck"):
+        sh_targets = [
+            *(str(p.relative_to(repo_dir)) for p in sorted((repo_dir / "app").glob("*.sh"))),
+            *(str(p.relative_to(repo_dir)) for p in sorted((repo_dir / "scripts").glob("*.sh"))),
+            *(rel for rel in (".githooks/pre-commit", ".githooks/pre-push") if (repo_dir / rel).is_file()),
+        ]
+        if sh_targets:
+            checks.append(("shellcheck", ["shellcheck", "-S", "warning", *sh_targets], 60))
     checks.extend([
         ("safety-check", [*py, "scripts/check_safety.py"], 60),
         ("tokens-check", [*py, "scripts/tokens.py", "check"], 60),
@@ -1751,32 +1801,13 @@ def run_fuzz_matrix(
 # Headless agent runner (uses Greenlight's harness.py with limit fallback)
 # ---------------------------------------------------------------------------
 
-def _strip_codex_sandbox_args(args: list[str]) -> list[str]:
-    out: list[str] = []
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok == "--dangerously-bypass-approvals-and-sandbox":
-            i += 1
-            continue
-        if tok == "-c" and i + 1 < len(args) and args[i + 1].startswith("sandbox_mode="):
-            i += 2
-            continue
-        out.append(tok)
-        i += 1
-    return out
-
-
 def _augment_codex_cmd(
     cmd: list[str], mode: str, add_dirs: list[Path] | None, cwd: Path | None,
 ) -> list[str]:
     has_stdin = bool(cmd and cmd[-1] == "-")
     body = list(cmd[:-1]) if has_stdin else list(cmd)
     extra: list[str] = []
-    if mode == "explore":
-        body = _strip_codex_sandbox_args(body)
-        extra.extend(["-c", "sandbox_mode=read-only"])
-    elif mode == "patch":
+    if mode in ("explore", "patch"):
         dirs = [str(d) for d in (add_dirs or ())]
         tmp_dir = tempfile.gettempdir()
         if tmp_dir not in dirs:
@@ -2167,20 +2198,94 @@ If commands could not run, set `"status": "blocked"`, `"uitest_started": false`,
 # Track B: Diff-Aware Commit Regression LLM Explorer
 # ---------------------------------------------------------------------------
 
-def _verify_llm_repro_steps(item: dict[str, Any], fixture: str, oracle: str, run_dir: Path) -> tuple[bool, str | None]:
+def _verify_llm_repro_steps(
+    item: dict[str, Any], fixture: str, oracle: str, run_dir: Path,
+) -> tuple[bool, str | None, str | None]:
     """Independently verify LLM-supplied `repro_steps` on a fresh `--uitest` session; never trust self-attestation."""
     steps = item.get("repro_steps")
     if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) and s.get("op") for s in steps):
-        return False, None
+        return False, None, None
     try:
-        ok, _ = replay_trace(steps, fixture=fixture, target_oracle=oracle)
+        ok, observed = replay_trace(steps, fixture=fixture, target_oracle=oracle)
     except Exception:
-        return False, None
-    if not ok:
-        return False, None
-    fp = make_fingerprint(oracle, str(item.get("summary") or ""), str(item.get("where") or ""))
-    trace_p = save_trace_file(run_dir / "traces" / f"llm-{fixture}-{fp}.jsonl", fixture, steps)
-    return True, str(trace_p)
+        return False, None, None
+    matched = next(
+        (
+            f for f in (observed or [])
+            if isinstance(f, dict) and f.get("oracle") == oracle and f.get("fingerprint")
+        ),
+        None,
+    )
+    if not ok or matched is None:
+        return False, None, None
+    verify_fp = str(matched["fingerprint"])
+    trace_p = save_trace_file(run_dir / "traces" / f"llm-{fixture}-{verify_fp}.jsonl", fixture, steps)
+    return True, str(trace_p), verify_fp
+
+
+@contextlib.contextmanager
+def _detached_explore_worktree(repo_dir: Path):
+    """Create a detached temporary git worktree for Track B so exploration can never dirty `repo_dir`."""
+    explore_wt = Path(tempfile.mkdtemp(prefix="gl-bughunt-wt-explore-"))
+    shutil.rmtree(explore_wt, ignore_errors=True)
+    added = False
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(explore_wt), "HEAD"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if cp.returncode != 0:
+            err = (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()
+            raise RuntimeError(f"git worktree add failed: {err[:200]}")
+        added = True
+        yield explore_wt
+    finally:
+        if added:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(explore_wt)],
+                    capture_output=True, timeout=30,
+                )
+        shutil.rmtree(explore_wt, ignore_errors=True)
+
+
+def _build_llm_findings(
+    raw_items: list[dict[str, Any]], recent_files: set[str], run_dir: Path,
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict) or not item.get("summary") or _is_placeholder_finding(item):
+            continue
+        oracle = str(item.get("oracle") or "visual_issue")
+        if oracle not in ORACLE_SCORES:
+            oracle = "visual_issue"
+        fixture = str(item.get("fixture") or "default")
+        raw_files = item.get("files")
+        files: list[str] = [str(x) for x in raw_files] if isinstance(raw_files, list) else []
+        where_s = str(item.get("where") or "")
+        overlap = (
+            oracle == "commit_regression"
+            or bool(set(files) & recent_files)
+            or any(Path(rf).name in where_s for rf in recent_files if rf)
+        )
+        verified_repro, trace_path, verify_fp = _verify_llm_repro_steps(item, fixture, oracle, run_dir)
+        finding = make_finding(
+            oracle=oracle,
+            track="llm_diff",
+            fixture=fixture,
+            title=str(item.get("title") or item["summary"][:100]),
+            summary=str(item["summary"]),
+            details=str(item.get("details") or ""),
+            where=where_s,
+            files=files,
+            reproducible=verified_repro,
+            trace_path=trace_path,
+            recent_commit_overlap=overlap,
+        )
+        if verify_fp:
+            finding["verify_fingerprint"] = verify_fp
+        findings.append(finding)
+    return findings
 
 
 def run_llm_explorer(
@@ -2217,10 +2322,15 @@ def run_llm_explorer(
             focus_area=focus_area,
             diag_context=diag_context,
         )
-        with diag.span("bughunt", phase="llm_explorer"):
-            out, rc, eng = run_agent_with_fallback(
-                prompt, cwd=repo_dir, timeout_mins=15, mode="explore", add_dirs=[shots_stage],
-            )
+        try:
+            with _detached_explore_worktree(repo_dir) as explore_wt, diag.span("bughunt", phase="llm_explorer"):
+                out, rc, eng = run_agent_with_fallback(
+                    prompt, cwd=explore_wt, timeout_mins=15, mode="explore", add_dirs=[shots_stage],
+                )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if status_out is not None:
+                status_out.update({"status": "error", "detail": str(exc)[:200]})
+            return []
         for shot_file in shots_stage.glob("*"):
             if shot_file.is_file():
                 with contextlib.suppress(OSError):
@@ -2239,38 +2349,7 @@ def run_llm_explorer(
     (run_dir / "llm-explorer.log").write_text(
         f"engine={eng} rc={rc} status={run_status['status']} detail={run_status['detail']}\n\n{out}"
     )
-
-    findings = []
-    for item in raw_items:
-        if not isinstance(item, dict) or not item.get("summary") or _is_placeholder_finding(item):
-            continue
-        oracle = str(item.get("oracle") or "visual_issue")
-        if oracle not in ORACLE_SCORES:
-            oracle = "visual_issue"
-        fixture = str(item.get("fixture") or "default")
-        raw_files = item.get("files")
-        files: list[str] = [str(x) for x in raw_files] if isinstance(raw_files, list) else []
-        where_s = str(item.get("where") or "")
-        overlap = (
-            oracle == "commit_regression"
-            or bool(set(files) & recent_files)
-            or any(Path(rf).name in where_s for rf in recent_files if rf)
-        )
-        verified_repro, trace_path = _verify_llm_repro_steps(item, fixture, oracle, run_dir)
-        findings.append(make_finding(
-            oracle=oracle,
-            track="llm_diff",
-            fixture=fixture,
-            title=str(item.get("title") or item["summary"][:100]),
-            summary=str(item["summary"]),
-            details=str(item.get("details") or ""),
-            where=where_s,
-            files=files,
-            reproducible=verified_repro,
-            trace_path=trace_path,
-            recent_commit_overlap=overlap,
-        ))
-    return findings
+    return _build_llm_findings(raw_items, recent_files, run_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -2334,7 +2413,8 @@ def _verify_trace_replay(wt_dir: Path, finding: dict[str, Any], touched_files: l
         old_root = uitest.ROOT
         try:
             uitest.ROOT = wt_dir
-            still_fails, _ = replay_trace(tr_steps, fixture=fx, binary=wt_bin, target_fingerprint=finding["fingerprint"])
+            target_fp = finding.get("verify_fingerprint") or finding["fingerprint"]
+            still_fails, _ = replay_trace(tr_steps, fixture=fx, binary=wt_bin, target_fingerprint=target_fp)
         finally:
             uitest.ROOT = old_root
         if still_fails:
@@ -2463,39 +2543,53 @@ def _check_tests_not_weakened(wt_dir: Path, base_ref: str) -> tuple[bool, str]:
     return True, f"test-signals: PASS ({sig})"
 
 
-def _run_targeted_test_on_base(base_wt: Path, rel_path: str, env: dict[str, str]) -> tuple[bool, str]:
-    """Run one regression test file on unpatched `base_wt`. Returns (failed_as_expected, detail)."""
+def _targeted_test_cmd(base_wt: Path, rel_path: str) -> tuple[list[str] | None, bool, str]:
+    """Resolve (cmd, is_pytest, skip_or_error_msg) for running one targeted test file on `base_wt`."""
     full = base_wt / rel_path
     if not full.is_file():
-        return False, f"{rel_path} missing in base worktree"
+        return None, False, f"{rel_path} missing in base worktree"
     if rel_path.endswith(".py"):
         try:
             ast.parse(full.read_text(), filename=rel_path)
         except SyntaxError as e:
-            return False, f"{rel_path} has SyntaxError on base_ref: {e}"
+            return None, False, f"{rel_path} has SyntaxError on base_ref: {e}"
         try:
             import run_py_tests
             kind = run_py_tests.classify_test_file(full)
-            cmd = run_py_tests.pytest_cmd([full]) if kind in ("pytest", "both") else run_py_tests.script_cmd(full)
+            is_pytest = kind in ("pytest", "both")
+            cmd = run_py_tests.pytest_cmd([full]) if is_pytest else run_py_tests.script_cmd(full)
+            return cmd, is_pytest, ""
         except Exception:
-            cmd = [*_python_cmd(), str(full)]
-    elif rel_path.endswith(".cjs"):
+            return [*_python_cmd(), str(full)], False, ""
+    if rel_path.endswith(".cjs"):
         if not _has_playwright(base_wt):
-            return False, f"{rel_path} skipped (playwright unavailable)"
-        cmd = ["node", str(full)]
-    elif rel_path.startswith("app/Tests/") and rel_path.endswith(".swift"):
+            return None, False, f"{rel_path} skipped (playwright unavailable)"
+        return ["node", str(full)], False, ""
+    if rel_path.startswith("app/Tests/") and rel_path.endswith(".swift"):
         if sys.platform != "darwin":
-            return False, f"{rel_path} skipped (macOS only)"
-        cmd = ["make", "test-swift"]
-    else:
-        return False, f"{rel_path} unsupported test runner"
+            return None, False, f"{rel_path} skipped (macOS only)"
+        return ["make", "test-swift"], False, ""
+    return None, False, f"{rel_path} unsupported test runner"
+
+
+def _run_targeted_test_on_base(base_wt: Path, rel_path: str, env: dict[str, str]) -> tuple[bool, str]:
+    """Run one regression test file on unpatched `base_wt`. Returns (failed_as_expected, detail)."""
+    cmd, is_pytest, err = _targeted_test_cmd(base_wt, rel_path)
+    if cmd is None:
+        return False, err
     try:
         p = subprocess.run(cmd, cwd=str(base_wt), env=env, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"{rel_path} errored on base: {e}"
-    if p.returncode != 0:
-        return True, f"{rel_path} failed on {base_wt.name} (rc={p.returncode})"
-    return False, f"{rel_path} passed unexpectedly on base_ref"
+    if p.returncode == 0:
+        return False, f"{rel_path} passed unexpectedly on base_ref"
+    if is_pytest and p.returncode != 1:
+        return False, f"{rel_path} failed collection/setup on base_ref (pytest rc={p.returncode})"
+    if rel_path.endswith(".py"):
+        combined_out = f"{p.stdout or ''}\n{p.stderr or ''}"
+        if re.search(r"\b(?:ImportError|ModuleNotFoundError)\b", combined_out):
+            return False, f"{rel_path} failed with ImportError/ModuleNotFoundError on base_ref"
+    return True, f"{rel_path} failed on {base_wt.name} (rc={p.returncode})"
 
 
 def _verify_red_on_base(wt_dir: Path, test_files: list[str], base_ref: str) -> tuple[bool, str]:

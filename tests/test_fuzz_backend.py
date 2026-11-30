@@ -128,7 +128,9 @@ def test_synthetic_exception_detection_and_dedup(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(fuzz_backend, "SUITES", fake_suites)
     out = fuzz_backend.run_all(seed=5)
     assert len(out) == 2
-    assert {f["oracle"] for f in out} == {"security", "python_exception"}
+    assert {f["oracle"] for f in out} == {"security", "harness_error"}
+    harness_hit = next(f for f in out if f["oracle"] == "harness_error")
+    assert harness_hit["reproducible"] is False
     for f in out:
         _assert_valid_finding(f)
 
@@ -243,4 +245,44 @@ def test_main_in_process_and_synthetic_guard_findings(gl_home: Path, monkeypatch
     with fuzz_backend.isolated_env(3) as (home, _):
         hits_tar = fuzz_backend._fuzz_branch_and_tar_security(home, seed=3)
     assert any(h["oracle"] == "security" and "update._members_ok" in h["title"] for h in hits_tar)
+
+
+def test_review_fixes_session_loops_and_toctou_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import pane_log
+    import term_bridge
+
+    # MEDIUM #7: pane_log accepting first payload ("-evil") must NOT skip term_bridge checks on later payloads ("../sock")
+    monkeypatch.setattr(pane_log, "valid_session", lambda s: s if s == "-evil" else (_ for _ in ()).throw(ValueError("bad")))
+    monkeypatch.setattr(term_bridge, "valid_session", lambda s: s if s == "../sock" else None)
+    sec_hits = fuzz_backend._fuzz_secret_and_session_security(seed=9)
+    wheres = {h["where"] for h in sec_hits}
+    assert "scripts/pane_log.py:valid_session" in wheres, sec_hits
+    assert "scripts/term_bridge.py:valid_session" in wheres, sec_hits
+    for h in sec_hits:
+        _assert_valid_finding(h)
+
+    # LOW #11: _fuzz_tmux_toctou requires 2/2 confirmation passes before setting reproducible=True
+    flake_home = tmp_path / "flake"
+    confirm_home = tmp_path / "confirm"
+    flake_home.mkdir()
+    confirm_home.mkdir()
+    monkeypatch.setattr(fuzz_backend, "_init_temp_git_repo", lambda _p: None)
+    calls = iter([(RuntimeError("transient glitch"), "scripts/ade_basement.py:worktrees"), None])
+    monkeypatch.setattr(fuzz_backend, "_run_tmux_toctou_pass", lambda *_a: next(calls))
+    flake_hits = fuzz_backend._fuzz_tmux_toctou(flake_home, "gl-sock-1", seed=4)
+    assert len(flake_hits) == 1
+    _assert_valid_finding(flake_hits[0])
+    assert flake_hits[0]["reproducible"] is False
+    assert "1/2" in flake_hits[0]["details"]
+
+    monkeypatch.setattr(
+        fuzz_backend,
+        "_run_tmux_toctou_pass",
+        lambda *_a: (RuntimeError("consistent toctou"), "scripts/ade_basement.py:worktrees"),
+    )
+    confirmed_hits = fuzz_backend._fuzz_tmux_toctou(confirm_home, "gl-sock-2", seed=4)
+    assert len(confirmed_hits) == 1
+    _assert_valid_finding(confirmed_hits[0])
+    assert confirmed_hits[0]["reproducible"] is True
+    assert "2/2" in confirmed_hits[0]["details"]
 

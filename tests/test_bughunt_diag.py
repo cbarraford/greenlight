@@ -474,3 +474,41 @@ def test_cli_json_and_invalid_host_exit_code(
 
     assert bughunt_diag.main(["--diag-host=-bad"]) == 2
     assert bughunt_diag.main(["--diag-host", "bad;host"]) == 2
+
+
+def test_remote_ssh_exports_homebrew_path_and_ips_handles_non_numeric_offset(
+    gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # MEDIUM #4: _fetch_remote_events exports PATH before invoking python3 over non-interactive SSH
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(bughunt_diag.subprocess, "run", fake_run)
+    bughunt_diag._fetch_remote_events("mini.local", since_hours=24, cutoff=0.0)
+    assert len(captured_cmds) == 1
+    remote_cmd = captured_cmds[0][-1]
+    assert remote_cmd.startswith('export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" && '), remote_cmd
+
+    # MEDIUM #5: _parse_ips_file handles null/string/bool imageOffset & bool faultingThread without TypeError
+    now = time.time()
+    ips_dir = tmp_path / "DiagnosticReports"
+    _write_ips(
+        ips_dir / "Greenlight-null-offset.ips",
+        frames=[
+            {"imageIndex": 1, "imageOffset": None},
+            {"imageIndex": 1, "imageOffset": "not-an-int"},
+            {"imageIndex": 1, "imageOffset": True},
+            {"imageIndex": 1, "symbol": "App.recover"},
+        ],
+        mtime=now - 30,
+    )
+    findings, _ = bughunt_diag.run_diag_hunter(
+        since_hours=24, greenlight_home=gl_home, app_log=tmp_path / "no-app.jsonl", ips_dir=ips_dir,
+    )
+    _assert_finding_contract(findings)
+    assert len(findings) == 1
+    assert "Greenlight:0x0" in findings[0]["details"]
+    assert "Greenlight:App.recover" in findings[0]["details"]

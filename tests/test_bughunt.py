@@ -1146,13 +1146,14 @@ def test_phase0_auth_fallback_codex_sandbox_and_doctor(tmp_path, capsys):
         out, rc, eng = bughunt.run_agent_with_fallback("fix bug", cwd=tmp_path, agents=["claude", "codex"])
         assert rc == 0 and eng == "codex" and out == "fixed by codex", (out, rc, eng)
 
-    # 2. Codex sandbox augmentation: explore enforces read-only before '-', patch adds --add-dir & trust before '-'
+    # 2. Codex sandbox augmentation: explore & patch preserve workspace-write/bypass and pass --add-dir + tempdir & trust before '-'
     base_codex = ["codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-"]
     with mock.patch.object(bughunt.harness, "trust", return_value=["-c", 'projects={"/w"={trust_level="trusted"}}']):
-        exp_cmd = bughunt._augment_agent_cmd("codex", base_codex, mode="explore", cwd=tmp_path)
+        exp_cmd = bughunt._augment_agent_cmd("codex", base_codex, mode="explore", add_dirs=[tmp_path / "shots"], cwd=tmp_path)
         assert exp_cmd[-1] == "-"
-        assert "--dangerously-bypass-approvals-and-sandbox" not in exp_cmd
-        assert "sandbox_mode=read-only" in exp_cmd
+        assert "--dangerously-bypass-approvals-and-sandbox" in exp_cmd
+        assert "sandbox_mode=read-only" not in exp_cmd
+        assert "--add-dir" in exp_cmd and str(tmp_path / "shots") in exp_cmd and tempfile.gettempdir() in exp_cmd
         pat_cmd = bughunt._augment_agent_cmd(
             "codex", ["codex", "exec", "-c", "sandbox_mode=workspace-write", "-"],
             mode="patch", add_dirs=[tmp_path / "extra"], cwd=tmp_path,
@@ -1256,15 +1257,17 @@ def test_phase0_resource_guardrails_replay_shrink_and_ping(tmp_path):
     with mock.patch.object(bughunt, "_total_ram_gb", return_value=16.0):
         assert bughunt._default_workers() == 2
 
-    # 2. Atomic slot lock acquires, blocks live holder, reclaims dead PID
+    # 2. Atomic slot lock acquires (meta.json compatible with tryout.py), blocks live holder, reclaims dead PID
     slot = tmp_path / "slot.lock"
     with bughunt._acquire_slot_lock(slot) as got1:
-        assert got1 is True and (slot / "pid").is_file()
+        assert got1 is True and (slot / "meta.json").is_file()
+        meta = json.loads((slot / "meta.json").read_text())
+        assert meta["pid"] == os.getpid() and meta["label"] == "bughunt"
         with bughunt._acquire_slot_lock(slot) as got2:
             assert got2 is False
     assert not slot.exists()
     slot.mkdir()
-    (slot / "pid").write_text("999999")
+    (slot / "meta.json").write_text(json.dumps({"pid": 999999, "ts": 1, "label": "tryout"}))
     with mock.patch.object(bughunt, "_pid_alive", return_value=False), bughunt._acquire_slot_lock(slot) as got3:
         assert got3 is True
     assert not slot.exists()
@@ -1344,11 +1347,16 @@ def test_phase0_resource_guardrails_replay_shrink_and_ping(tmp_path):
             "repro_steps": [{"op": "action", "args": {"name": "floor", "to": "center"}}],
         }],
     })
+    observed_js = bughunt.make_finding(
+        oracle="js_error", track="replay", fixture="default",
+        title="Observed replay JS error", summary="TypeError: cannot read x of null", where="dashboard",
+    )
     with mock.patch.object(bughunt.sys, "platform", "darwin"), \
          mock.patch.object(bughunt, "run_agent_with_fallback", return_value=(f"```bughunt-json\n{verified_payload}\n```", 0, "codex")), \
-         mock.patch.object(bughunt, "replay_trace", return_value=(True, [])):
+         mock.patch.object(bughunt, "replay_trace", return_value=(True, [observed_js])):
         v_hits = bughunt.run_llm_explorer(ROOT, [], set(), tmp_path)
         assert len(v_hits) == 1 and v_hits[0]["reproducible"] is True and v_hits[0]["auto_pr"] is True
+        assert v_hits[0]["verify_fingerprint"] == observed_js["fingerprint"]
 
     # 6. Signal-only greenlight.ping(): silent on clean run, pings on opened PR or track error
     import greenlight as _gl
@@ -1372,13 +1380,13 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
     (repo / "scripts").mkdir()
     (repo / "tests").mkdir()
     (repo / "scripts" / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    (repo / "tests" / "test_calc.py").write_text("from scripts.calc import add\nassert add(2, 0) == 2\n")
+    (repo / "tests" / "test_calc.py").write_text("import sys\nsys.path.insert(0, '.')\nfrom scripts.calc import add\nassert add(2, 0) == 2\n")
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
     base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
 
     (repo / "scripts" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
-    (repo / "tests" / "test_calc.py").write_text("from scripts.calc import add\nassert add(2, 0) == 2\nassert add(2, 3) == 5\n")
+    (repo / "tests" / "test_calc.py").write_text("import sys\nsys.path.insert(0, '.')\nfrom scripts.calc import add\nassert add(2, 0) == 2\nassert add(2, 3) == 5\n")
     (repo / "debug.png").write_bytes(b"png")
     ok_st, staged, err_st = bughunt._stage_intended_changes(repo)
     assert ok_st and err_st == "" and "debug.png" not in staged and not (repo / "debug.png").exists(), (ok_st, staged)
@@ -1600,3 +1608,184 @@ def test_phase1_coverage_edge_cases(tmp_path, capsys):
     with mock.patch.object(bughunt, "run_doctor", return_value=0) as m_doc, \
          mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "doctor", "--json"]):
         assert bughunt.main() == 0 and m_doc.called
+
+
+def test_review_fixes_slot_lock_tryout_compat_and_path(tmp_path):
+    import tryout
+
+    # HIGH #1a: _slot_lock_path shares ~/.greenlight-tryout/locks/slot-1.lock even when GREENLIGHT_HOME=~/.greenlight
+    fake_home = tmp_path / "fakehome"
+    default_gl = fake_home / ".greenlight"
+    default_gl.mkdir(parents=True)
+    expected_shared = fake_home / ".greenlight-tryout" / "locks" / "slot-1.lock"
+    with mock.patch.object(bughunt.Path, "home", return_value=fake_home), \
+         mock.patch.dict(os.environ, {"GREENLIGHT_HOME": str(default_gl)}, clear=False):
+        assert bughunt._slot_lock_path() == expected_shared
+
+    # Custom non-default GREENLIGHT_HOME isolates under bughunt_home()/slot.lock
+    custom_gl = tmp_path / "custom-gl"
+    with mock.patch.object(bughunt.Path, "home", return_value=fake_home), \
+         mock.patch.dict(os.environ, {"GREENLIGHT_HOME": str(custom_gl)}, clear=False):
+        assert bughunt._slot_lock_path() == custom_gl / "bughunt" / "slot.lock"
+
+    # HIGH #1b: Mutual exclusion in BOTH directions with tryout.acquire_slot & 30s empty-dir grace window
+    locks_dir = tmp_path / "locks"
+    slot_path = locks_dir / "slot-1.lock"
+    with tryout.acquire_slot(locks_dir, max_slots=1, wait_secs=1, label="tryout-test"):
+        with bughunt._acquire_slot_lock(slot_path) as got:
+            assert got is False
+        assert (slot_path / "meta.json").is_file()  # bughunt must NOT rmtree a live tryout lock
+
+    with bughunt._acquire_slot_lock(slot_path) as got:
+        assert got is True
+        assert tryout._reclaim_if_dead(slot_path) is False  # tryout must NOT reclaim live bughunt lock
+    assert not slot_path.exists()
+
+    # Empty lock dir within 30s grace window is NOT reclaimed; >30s orphaned empty dir IS reclaimed
+    slot_path.mkdir(parents=True)
+    with bughunt._acquire_slot_lock(slot_path) as got_fresh:
+        assert got_fresh is False
+    assert slot_path.is_dir()
+    old_t = bughunt.time.time() - 60
+    os.utime(slot_path, (old_t, old_t))
+    with bughunt._acquire_slot_lock(slot_path) as got_stale:
+        assert got_stale is True
+    assert not slot_path.exists()
+
+
+def test_review_fixes_explore_worktree_and_llm_verify_fingerprint(tmp_path):
+    # HIGH #2: Track B runs inside a detached temporary git worktree (never in repo_dir) and cleans it up
+    repo = tmp_path / "exp_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@localhost"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    seen_cwds: list[Path] = []
+
+    def fake_agent(_prompt, *, cwd, **_kw):
+        seen_cwds.append(cwd)
+        (cwd / "explorer_scratch.txt").write_text("dirty inside temp worktree\n")
+        return '```bughunt-json\n{"status":"ok","uitest_started":true,"checks_run":1,"findings":[]}\n```', 0, "codex"
+
+    with mock.patch.object(bughunt.sys, "platform", "darwin"), \
+         mock.patch.object(bughunt, "run_agent_with_fallback", side_effect=fake_agent):
+        bughunt.run_llm_explorer(repo, [], set(), tmp_path / "run1")
+    assert len(seen_cwds) == 1
+    assert seen_cwds[0].resolve() != repo.resolve()
+    assert not seen_cwds[0].exists()  # cleaned up in finally:
+    assert not (repo / "explorer_scratch.txt").exists()  # repo_dir stays spotless
+
+    # Non-git repo_dir fails closed (never falls back to running unrestricted explorer in repo_dir)
+    non_git = tmp_path / "not_a_repo"
+    non_git.mkdir()
+    st_fail: dict = {}
+    with mock.patch.object(bughunt.sys, "platform", "darwin"):
+        res_fail = bughunt.run_llm_explorer(non_git, [], set(), tmp_path / "run2", status_out=st_fail)
+    assert res_fail == [] and st_fail["status"] == "error"
+
+    # HIGH #3: _verify_llm_repro_steps requires a matching observed finding and _verify_trace_replay checks verify_fingerprint
+    item = {
+        "title": "LLM described error", "oracle": "js_error", "summary": "free text description",
+        "where": "app/dashboard.html", "repro_steps": [{"op": "action", "args": {"name": "floor", "to": "center"}}],
+    }
+    with mock.patch.object(bughunt, "replay_trace", return_value=(True, [])):
+        assert bughunt._verify_llm_repro_steps(item, "default", "js_error", tmp_path) == (False, None, None)
+
+    obs = bughunt.make_finding(
+        oracle="js_error", track="replay", fixture="default",
+        title="Observed", summary="TypeError: actual runtime boom", where="dashboard",
+    )
+    with mock.patch.object(bughunt, "replay_trace", return_value=(True, [obs])):
+        ok_v, tr_p, v_fp = bughunt._verify_llm_repro_steps(item, "default", "js_error", tmp_path)
+    assert ok_v is True and tr_p is not None and v_fp == obs["fingerprint"]
+
+    finding = bughunt.make_finding(
+        oracle="js_error", track="llm_diff", fixture="default",
+        title=item["title"], summary=item["summary"], where=item["where"],
+        trace_path=tr_p, reproducible=True,
+    )
+    finding["verify_fingerprint"] = v_fp
+    assert finding["fingerprint"] != finding["verify_fingerprint"]
+    seen_target_fps: list[str | None] = []
+
+    def fake_replay(_steps, **_kw):
+        seen_target_fps.append(_kw.get("target_fingerprint"))
+        return True, [obs]
+
+    with mock.patch.object(bughunt.uitest, "build_test_binary", return_value=Path("/tmp/bin")), \
+         mock.patch.object(bughunt, "replay_trace", side_effect=fake_replay):
+        ok_vr, msg_vr = bughunt._verify_trace_replay(repo, finding, touched_files=["app/dashboard.html"])
+    assert seen_target_fps == [v_fp]
+    assert ok_vr is False and "still reproduces" in msg_vr
+
+
+def test_review_fixes_red_on_base_ledger_and_shellcheck(tmp_path):
+    # MEDIUM #8: _run_targeted_test_on_base rejects pytest rc=2 (collection error), rc>=3, and ImportError/ModuleNotFoundError
+    wt = tmp_path / "red_wt"
+    (wt / "tests").mkdir(parents=True)
+    (wt / "tests" / "test_pt.py").write_text("def test_x():\n    assert False\n")
+    (wt / "tests" / "test_sc.py").write_text("assert False\n")
+
+    with mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, stdout="", stderr="ERROR collecting")):
+        ok_rc2, msg_rc2 = bughunt._run_targeted_test_on_base(wt, "tests/test_pt.py", {})
+    assert ok_rc2 is False and "rc=2" in msg_rc2
+
+    with mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 4, stdout="", stderr="usage error")):
+        ok_rc4, _ = bughunt._run_targeted_test_on_base(wt, "tests/test_pt.py", {})
+    assert ok_rc4 is False
+
+    with mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="ImportError: cannot import new_sym", stderr="")):
+        ok_imp_pt, msg_imp_pt = bughunt._run_targeted_test_on_base(wt, "tests/test_pt.py", {})
+    assert ok_imp_pt is False and "ImportError" in msg_imp_pt
+
+    with mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="ModuleNotFoundError: No module named 'brand_new'")):
+        ok_imp_sc, msg_imp_sc = bughunt._run_targeted_test_on_base(wt, "tests/test_sc.py", {})
+    assert ok_imp_sc is False and "ImportError" in msg_imp_sc
+
+    with mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="AssertionError: expected 5", stderr="")):
+        ok_real, _ = bughunt._run_targeted_test_on_base(wt, "tests/test_pt.py", {})
+    assert ok_real is True
+
+    # LOW #9: fractional-second closedAt does NOT clobber unsuppressed=True, and missing closedAt is skipped
+    ledger_home = tmp_path / "ledger_fix"
+    now_ts = 1_800_000_000.0
+    iso_frac = bughunt.dt.datetime.fromtimestamp(now_ts - 86400 + 0.75, tz=bughunt.dt.timezone.utc).isoformat()
+    prs_json = json.dumps([
+        {"number": 21, "mergedAt": None, "closedAt": iso_frac, "body": "bughunt-fingerprint: aaaa11112222",
+         "headRefName": "bughunt/2026-11-28-aaaa11112222", "files": [{"path": "scripts/calc.py"}]},
+        {"number": 22, "mergedAt": None, "closedAt": None, "body": "bughunt-fingerprint: bbbb33334444",
+         "headRefName": "bughunt/2026-11-28-bbbb33334444", "files": [{"path": "scripts/calc.py"}]},
+        {"number": 23, "mergedAt": None, "closedAt": "", "body": "bughunt-fingerprint: cccc55556666",
+         "headRefName": "bughunt/2026-11-28-cccc55556666", "files": [{"path": "scripts/calc.py"}]},
+    ])
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/gh"), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]), \
+         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v1"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=prs_json, stderr="")):
+        sup1 = bughunt.sync_closed_pr_suppressions(ROOT, home_dir=ledger_home, now=now_ts)
+        assert sup1 == {"aaaa11112222"}, sup1  # missing/empty closedAt PRs skipped
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/gh"), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]), \
+         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v2"), \
+         mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=prs_json, stderr="")):
+        assert bughunt.sync_closed_pr_suppressions(ROOT, home_dir=ledger_home, now=now_ts + 100) == set()
+        # Next run with same fractional-second closedAt MUST stay unsuppressed
+        assert bughunt.sync_closed_pr_suppressions(ROOT, home_dir=ledger_home, now=now_ts + 200) == set()
+
+    # LOW #10: run_baseline runs shellcheck -S warning on shell scripts & hooks when shellcheck is on PATH
+    seen_cmds: list[list[str]] = []
+    with mock.patch.object(bughunt, "_has_playwright", return_value=False), \
+         mock.patch.object(bughunt.sys, "platform", "linux"), \
+         mock.patch.object(bughunt.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("ruff", "shellcheck") else None), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=lambda cmd, **_k: (seen_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))[1]):
+        assert bughunt.run_baseline(ROOT) == []
+    sc_cmds = [c for c in seen_cmds if c and c[0] == "shellcheck"]
+    assert len(sc_cmds) == 1
+    assert sc_cmds[0][:3] == ["shellcheck", "-S", "warning"]
+    assert "app/build.sh" in sc_cmds[0]
+    assert ".githooks/pre-commit" in sc_cmds[0] and ".githooks/pre-push" in sc_cmds[0]
+    assert any(arg.startswith("scripts/") and arg.endswith(".sh") for arg in sc_cmds[0])

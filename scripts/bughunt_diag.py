@@ -116,6 +116,7 @@ def _fetch_remote_events(host: str, since_hours: int, cutoff: float) -> list[dic
     safe_host = validate_diag_host(host)
     hours = max(1, int(since_hours))
     remote_cmd = (
+        'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" && '
         f"if [ -f ~/.claude/skills/greenlight/scripts/diag.py ]; then "
         f"python3 ~/.claude/skills/greenlight/scripts/diag.py tail -n {REMOTE_TAIL_LINES} --since {hours}h; "
         f"else "
@@ -159,7 +160,7 @@ def _parse_ips_file(path: Path, cutoff: float) -> dict[str, Any] | None:
             text = fh.read()
         head_s, body_s = text.split("\n", 1)
         head, body = json.loads(head_s), json.loads(body_s)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return None
     if not isinstance(head, dict) or not isinstance(body, dict):
         return None
@@ -172,7 +173,7 @@ def _parse_ips_file(path: Path, cutoff: float) -> dict[str, Any] | None:
     ]
     threads = body.get("threads") or []
     fault_idx = body.get("faultingThread", 0)
-    if not isinstance(fault_idx, int) or not (0 <= fault_idx < len(threads)):
+    if not isinstance(fault_idx, int) or isinstance(fault_idx, bool) or not (0 <= fault_idx < len(threads)):
         return None
     frames = _extract_ips_frames(threads[fault_idx], imgs)
     raw_exc = body.get("exception")
@@ -195,7 +196,9 @@ def _extract_ips_frames(thread: Any, imgs: list[str]) -> list[str]:
             continue
         idx = fr.get("imageIndex")
         img = imgs[idx] if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(imgs) else "?"
-        sym = fr.get("symbol") or hex(int(fr.get("imageOffset", 0)))
+        off = fr.get("imageOffset")
+        sym_off = hex(off) if isinstance(off, int) and not isinstance(off, bool) else "0x0"
+        sym = fr.get("symbol") or sym_off
         frame = _redact_pii(f"{img}:{sym}")[:160]
         if "/" in frame or "\\" in frame or not _FRAME_SAFE_RE.fullmatch(frame):
             continue

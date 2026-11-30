@@ -36,7 +36,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import diag  # noqa: E402
 
-VALID_ORACLES = frozenset({"python_exception", "security", "process_leak"})
+VALID_ORACLES = frozenset({"python_exception", "security", "process_leak", "harness_error"})
 ADVERSARIAL_STRINGS = (
     "",
     "   ",
@@ -652,21 +652,7 @@ def _init_temp_git_repo(repo_dir: Path) -> None:
     )
 
 
-def _fuzz_tmux_toctou(home: Path, sock: str, seed: int) -> list[dict[str, Any]]:
-    import ade_basement
-
-    findings: list[dict[str, Any]] = []
-    repo_dir = home / "repo-toctou"
-    _init_temp_git_repo(repo_dir)
-    (home / "repos.json").write_text(json.dumps([str(repo_dir)]), encoding="utf-8")
-
-    # Patch ade_basement module globals directly (in case imported here for first time)
-    orig = (ade_basement.HOME, ade_basement.REPOS, ade_basement.BRIEFS, ade_basement.TMUX_SOCKET)
-    ade_basement.HOME = home
-    ade_basement.REPOS = home / "repos.json"
-    ade_basement.BRIEFS = home / "briefs"
-    ade_basement.TMUX_SOCKET = sock
-
+def _run_tmux_toctou_pass(ade_basement: Any, repo_dir: Path, sock: str) -> tuple[Exception, str] | None:
     stop_ev = threading.Event()
 
     def _churn_panes() -> None:
@@ -694,24 +680,48 @@ def _fuzz_tmux_toctou(home: Path, sock: str, seed: int) -> list[dict[str, Any]]:
                 ade_basement.terminals()
                 ade_basement.pane_states()
             except Exception as exc:
-                where = _tb_where(exc, "scripts/ade_basement.py:worktrees")
-                findings.append(
-                    make_finding(
-                        oracle="python_exception",
-                        fixture="tmux_bridge",
-                        title=f"ade_basement TOCTOU crash under tmux pane churn: {type(exc).__name__}",
-                        summary=f"Concurrent pane exit caused {type(exc).__name__}: {str(exc)[:200]}",
-                        details=f"where={where}",
-                        where=where,
-                        reproducible=True,
-                        repro_cmd=_repro(seed, "tmux_bridge"),
-                    )
-                )
-                break
+                return exc, _tb_where(exc, "scripts/ade_basement.py:worktrees")
             time.sleep(0.02)
     finally:
         stop_ev.set()
         churn_t.join(timeout=4.0)
+    return None
+
+
+def _fuzz_tmux_toctou(home: Path, sock: str, seed: int) -> list[dict[str, Any]]:
+    import ade_basement
+
+    findings: list[dict[str, Any]] = []
+    repo_dir = home / "repo-toctou"
+    _init_temp_git_repo(repo_dir)
+    (home / "repos.json").write_text(json.dumps([str(repo_dir)]), encoding="utf-8")
+
+    # Patch ade_basement module globals directly (in case imported here for first time)
+    orig = (ade_basement.HOME, ade_basement.REPOS, ade_basement.BRIEFS, ade_basement.TMUX_SOCKET)
+    ade_basement.HOME = home
+    ade_basement.REPOS = home / "repos.json"
+    ade_basement.BRIEFS = home / "briefs"
+    ade_basement.TMUX_SOCKET = sock
+
+    try:
+        hit1 = _run_tmux_toctou_pass(ade_basement, repo_dir, sock)
+        if hit1 is not None:
+            exc, where = hit1
+            hit2 = _run_tmux_toctou_pass(ade_basement, repo_dir, sock)
+            confirmed = hit2 is not None
+            findings.append(
+                make_finding(
+                    oracle="python_exception",
+                    fixture="tmux_bridge",
+                    title=f"ade_basement TOCTOU crash under tmux pane churn: {type(exc).__name__}",
+                    summary=f"Concurrent pane exit caused {type(exc).__name__}: {str(exc)[:200]}",
+                    details=f"where={where}\nconfirmed_passes={'2/2' if confirmed else '1/2'}",
+                    where=where,
+                    reproducible=confirmed,
+                    repro_cmd=_repro(seed, "tmux_bridge"),
+                )
+            )
+    finally:
         ade_basement.HOME, ade_basement.REPOS, ade_basement.BRIEFS, ade_basement.TMUX_SOCKET = orig
     return findings
 
@@ -1016,7 +1026,8 @@ def _fuzz_secret_and_session_security(seed: int) -> list[dict[str, Any]]:
                 )
                 break
 
-    for bad_id in ("-evil", "../sock", "mc-a;id", "mc-a$(id)", "mc-a`id`", "mc-a b", "mc-a\nb"):
+    bad_session_ids = ("-evil", "../sock", "mc-a;id", "mc-a$(id)", "mc-a`id`", "mc-a b", "mc-a\nb")
+    for bad_id in bad_session_ids:
         if term_bridge.valid_session(bad_id) is not None:
             findings.append(
                 make_finding(
@@ -1031,6 +1042,7 @@ def _fuzz_secret_and_session_security(seed: int) -> list[dict[str, Any]]:
                 )
             )
             break
+    for bad_id in bad_session_ids:
         with contextlib.suppress(ValueError):
             pane_log.valid_session(bad_id)
             findings.append(
@@ -1211,13 +1223,13 @@ def run_all(seed: int = 0, suites: list[str] | None = None) -> list[dict[str, An
             where = _tb_where(exc, f"scripts/fuzz_backend.py:{name}")
             hits = [
                 make_finding(
-                    oracle="python_exception",
+                    oracle="harness_error",
                     fixture=name,
                     title=f"Fuzz suite `{name}` raised {type(exc).__name__}",
                     summary=str(exc)[:200],
                     details=traceback.format_exc()[-1500:],
                     where=where,
-                    reproducible=True,
+                    reproducible=False,
                     repro_cmd=_repro(seed, name),
                 )
             ]
