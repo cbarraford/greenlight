@@ -68,13 +68,28 @@ if [ -n "$apple" ] && [ -z "$team" ]; then echo "build.sh: error: couldn't read 
 # Command Line Tools swiftc: avoids needing the Xcode license accepted.
 # Production builds compile ONLY Sources/*.swift without -DGREENLIGHT_TESTS so Tests/*.swift never ships in Greenlight.app.
 DEVELOPER_DIR=/Library/Developer/CommandLineTools swiftc "$([ -n "$dev" ] && echo -Onone || echo -O)" Sources/*.swift -o "$bin"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 mv "$bin" "$app/Contents/MacOS/$name"
+if [ -f Tools/gl-sim.swift ]; then
+  DEVELOPER_DIR=/Library/Developer/CommandLineTools swiftc "$([ -n "$dev" ] && echo -Onone || echo -O)" Tools/gl-sim.swift -o "$app/Contents/Helpers/gl-sim"
+fi
 ver=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 # shellcheck source=app/bundle.sh
 . ./bundle.sh  # the Info.plist and resources a release (release.sh) has too
 gl_plist "$app/Contents/Info.plist" "$id" "$name" 1.0 "$ver" "$dev"
 gl_resources "$app"
+gl_sign_helper() {
+  local helper="$app/Contents/Helpers/gl-sim"
+  [ -f "$helper" ] || return 0
+  if [ -n "$team" ]; then
+    codesign -fs "$apple" --timestamp=none "$helper"
+  elif [ -z "$devid" ]; then
+    codesign -fs - "$helper"
+  else
+    codesign -fs "$devid" --keychain "$kc" "$helper" || codesign -fs - "$helper"
+  fi
+}
+gl_sign_helper
 if [ -n "$team" ] && codesign -fs "$apple" --timestamp=none -r="designated => anchor apple generic and certificate leaf[subject.OU] = \"$team\" and certificate leaf[subject.CN] = \"$cn\"" "$app"; then :
 elif [ -n "$apple" ]; then
   # not Greenlight Dev instead: a build signed by the other one has a requirement your mic, speech and Keychain grants don't match

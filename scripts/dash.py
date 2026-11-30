@@ -773,6 +773,14 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
                      for s in (greenlight.lifecycle_doc(r["project"])["stages"] if r.get("forge") else [])
                      if s["key"] not in greenlight.BUILTIN}
         mr = r.get("mr") or {}
+        mr_out = mr and {k: mr.get(k) for k in ("iid", "ref", "forge", "web_url", "title", "role", "draft", "author", "state",
+                                                "pipeline", "conflicts", "threads", "approvals", "approvals_required", "mergeable",
+                                                "source_branch", "target_branch", "labels", "milestone", "approved_by",
+                                                "pipeline_url", "threads_total", "sha", "verify", "updated_at")}
+        if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):
+            thumbs = _verify_thumbs(r.get("path") or "", mr_out["verify"])
+            if thumbs:
+                mr_out["verify"] = {**mr_out["verify"], "thumbs": thumbs}
         page = cached_page(r["name"])
         pucks.append({
             "name": r["name"], "path": r["path"], "project": r["project"], "repo": r["repo"], "goal": r["goal"], "goal_live": w.get("comment") or "", "state": state, "why": why,
@@ -781,10 +789,7 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             "owner": r["next"]["owner"], "hidden": bool(greenlight.PARKED_RE.search(w.get("comment") or "")
                                                         and (r.get("mr") or {}).get("state") not in ("merged", "closed")),
             "action": r["next"].get("action", ""), "changed": r.get("changed"),
-            "agent": r["agent"], "mr": mr and {k: mr.get(k) for k in ("iid", "ref", "forge", "web_url", "title", "role", "draft", "author", "state",
-                                                     "pipeline", "conflicts", "threads", "approvals", "approvals_required", "mergeable",
-                                                     "source_branch", "target_branch", "labels", "milestone", "approved_by",
-                                                     "pipeline_url", "threads_total", "sha", "verify", "updated_at")},
+            "agent": r["agent"], "mr": mr_out,
             "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
             "host": placement.host_of(w, ms), "away": placement.is_misplaced(w, ms, home, repo_target=repo_target),
             "steward": bool(card.get("steward")),
@@ -1484,6 +1489,111 @@ def tree_goal(path, goal):
     return {"ok": True}
 
 
+def _safe_mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _verify_thumbs(ws_path, verify_rec=None, limit=4):
+    """Load up to `limit` base64 image thumbnails strictly under $GREENLIGHT_HOME/verify for Center/Basement preview."""
+    import base64
+    import ios
+
+    verify_root = (greenlight.STATE / "verify").resolve()
+    candidates: list[Path] = []
+    if isinstance(verify_rec, dict):
+        candidates.extend(Path(s.strip()) for s in (verify_rec.get("screenshots") or []) if isinstance(s, str) and s.strip())
+    if ws_path:
+        slug = ios.workspace_slug(ios.canonical_ws_path(ws_path))
+        for plat in ("ios", "macos"):
+            d = verify_root / plat / slug
+            with contextlib.suppress(OSError):
+                if d.is_dir():
+                    candidates.extend(sorted(d.glob("*.png"), key=_safe_mtime, reverse=True))
+    mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    out: list[dict[str, str]] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        if len(out) >= limit:
+            break
+        try:
+            rp = p.resolve()
+            if not rp.is_relative_to(verify_root) or rp in seen or not rp.is_file():
+                continue
+            mime = mime_map.get(rp.suffix.lower())
+            if not mime or rp.stat().st_size > 512 * 1024:
+                continue
+            seen.add(rp)
+            b64 = base64.b64encode(rp.read_bytes()).decode("ascii")
+            out.append({"label": rp.stem, "data_uri": f"data:{mime};base64,{b64}"})
+        except OSError:
+            continue
+    return out
+
+
+def _preview_error(out: dict) -> str:
+    if out.get("error"):
+        return str(out["error"])
+    errs = out.get("errors") or []
+    if errs and isinstance(errs[0], dict):
+        e0 = errs[0]
+        loc = f"{e0['file']}:{e0['line']}: " if e0.get("file") else ""
+        return f"{loc}{e0.get('message', 'build failed')}"[:300]
+    return f"action failed ({out.get('error_count', 0)} errors)"
+
+
+def tree_preview(path, payload_text=""):
+    """Live Apple app preview actions for the Basement drawer: status, run, snap, stop, appearance."""
+    import ios
+    import macos_app
+
+    try:
+        req = json.loads(payload_text) if payload_text.strip() else {}
+    except ValueError:
+        req = {}
+    if not isinstance(req, dict):
+        req = {}
+    action = str(req.get("action") or "status").strip().lower()
+    ios_info = ios.inspect_project(path)
+    mac_info = macos_app.inspect_project(path)
+    want_plat = str(req.get("platform") or "").strip().lower()
+    if want_plat not in ("ios", "macos"):
+        want_plat = "ios" if ios_info.get("is_ios") else "macos" if mac_info.get("is_macos") else "none"
+    res: dict = {"ok": True, "action": action, "platform": want_plat, "is_ios": bool(ios_info.get("is_ios")),
+                 "is_macos": bool(mac_info.get("is_macos")),
+                 "scheme": (ios_info if want_plat == "ios" else mac_info).get("scheme") or Path(path).name,
+                 "device": ios_info.get("device") if want_plat == "ios" else "macOS Desktop",
+                 "sim_udid": ios_info.get("sim_udid") or "", "bundle_id": (ios_info if want_plat == "ios" else mac_info).get("bundle_id") or "",
+                 "isolated_bundle_id": mac_info.get("isolated_bundle_id") or ""}
+    if want_plat == "none":
+        res["shots"] = _verify_thumbs(path)
+        return res
+    out: dict | None = None
+    if action == "run":
+        out = ios.run_app(path) if want_plat == "ios" else macos_app.run_app(path)
+        res.update({k: out[k] for k in ("ok", "error", "crashes", "sim_udid", "bundle_id") if k in out})
+    elif action == "snap":
+        out = ios.snap_matrix(path) if want_plat == "ios" else macos_app.snap_windows(path)
+        res.update({k: out[k] for k in ("ok", "error", "evidence") if k in out})
+    elif action == "stop":
+        out = ios.sim_action("shutdown", path) if want_plat == "ios" else macos_app.stop_app(path)
+        res.update({k: out[k] for k in ("ok", "error") if k in out})
+    elif action == "appearance" and want_plat == "ios":
+        mode = str(req.get("mode") or "dark").lower()
+        out = ios.ui_action("appearance", path, {"mode": mode})
+        if out.get("ok"):
+            ios.snap_matrix(path, variants=[mode], name="preview")
+        res.update({k: out[k] for k in ("ok", "error", "appearance") if k in out})
+    if out and out.get("ok") is False and not res.get("error"):
+        res["error"] = _preview_error(out)
+    res["shots"] = _verify_thumbs(path)
+    crash_bid = mac_info.get("isolated_bundle_id") or "" if want_plat == "macos" else ios_info.get("bundle_id") or ""
+    res.setdefault("crashes", ios.find_crashes(path, bundle_id=crash_bid, since_mins=60).get("crashes", [])[:5])
+    return res
+
+
 def native_in_use():
     try:
         return ade.is_native()
@@ -1820,7 +1930,12 @@ def facts(name):
     if p["mr"] and p["mr"].get("iid") and p["mr"].get("state") == "opened":
         f["mr_live"] = mr_facts(p["project"], p["mr"]["iid"], p["mr"].get("forge") or "gitlab")
     if p["mr"] and p["mr"].get("iid"):  # the verify step's receipt, live (the snapshot's is as of the last scan)
-        f["verify"] = greenlight.verify_status(p["project"], p["mr"]["iid"], p["mr"].get("sha"))
+        vs = greenlight.verify_status(p["project"], p["mr"]["iid"], p["mr"].get("sha"))
+        if isinstance(vs, dict):
+            thumbs = _verify_thumbs(p.get("path") or "", vs)
+            if thumbs:
+                vs = {**vs, "thumbs": thumbs}
+        f["verify"] = vs
     return f
 
 
@@ -2894,7 +3009,7 @@ def repo_hosts(tree_rows=None):
         if not d.is_dir():
             continue
         for f in sorted(d.glob("*.md")):
-            if f.name == "default.md":
+            if f.name == "default.md" or (d == greenlight.ROOT / "lifecycles" and f.name in ("ios.md", "macos.md")):
                 continue
             names.add(f.stem.replace("__", "/"))
     out = {n: greenlight.resolve_repo_host(n, path=paths.get(n) or paths.get(n.rsplit("/", 1)[-1]))
@@ -3328,14 +3443,15 @@ def main():
             oops(a, e)
             out = {"error": str(e)[:300]}
         print(json.dumps({"op": a[1], "name": a[2], **out}))
-    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
+    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
         try:
             op, arg = a[1], a[2]
             out = tree_info(arg) if op == "info" else tree_merge(arg, automatic=op == "auto-merge") if op in ("merge", "auto-merge") else tree_ready(arg) if op == "ready" else tree_signoff(arg) if op == "signoff" else tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]) if op == "rm" \
                 else tree_goal(arg, sys.stdin.read()[:2000]) if op == "goal" else tree_diff(arg, sys.stdin.read(20).strip()) if op == "diff" \
                 else tree_new(arg, json.loads(sys.stdin.read(8193) or "{}")) if op == "new" \
                 else tree_attempt(arg, sys.stdin.read(2048)) if op == "attempt" \
-                else tree_reset_attempts(arg) if op == "reset-attempts" else tree_cfg(arg, sys.stdin.read(8193))
+                else tree_reset_attempts(arg) if op == "reset-attempts" \
+                else tree_preview(arg, sys.stdin.read(4096)) if op == "preview" else tree_cfg(arg, sys.stdin.read(8193))
         except Exception as e:
             oops(a, e)
             out = {"error": str(e)[:300]}

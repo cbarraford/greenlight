@@ -1854,6 +1854,33 @@ test("show() debounces focusWs hints and avoids standby thrash on synchronous ba
   await page.waitForFunction(() => window.__posts.filter(m => m.cmd === "focusWs").pop()?.ws === "/w/sidebar", null, {timeout: 2000});
 });
 
+test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs actions, and renders screenshots", async page => {
+  await page.evaluate(() => { newTab("/w/fix-login") });
+  await page.click("#pvbtn");
+  assert.equal(await page.$eval("#preview", e => e.hidden), false, "preview drawer opened");
+  const reqs = await posts(page, "tree");
+  assert.ok(reqs.some(m => m.op === "preview" && m.path === "/w/fix-login"), "requested preview status for active workspace");
+  const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  await page.evaluate(uri => term.tree({
+    op: "preview", ok: true, path: "/w/fix-login", platform: "ios", scheme: "PulseApp", device: "iPhone 16",
+    sim_udid: "SIM-12345678", shots: [{label: "home-dark", data_uri: uri}], crashes: [{signal: "SIGABRT"}]
+  }), tinyPng);
+  assert.match(await page.textContent("#preview"), /PulseApp/);
+  assert.match(await page.textContent("#preview"), /SIGABRT/);
+  assert.equal(await page.$$eval("#preview .pvshot img", imgs => imgs.length), 1);
+  await page.click("#preview .pva button:has-text('Capture')");
+  assert.equal(await page.$eval("#preview .pva button", b => b.disabled), true, "action buttons disable while preview request is in flight");
+  const cap = (await posts(page, "tree")).filter(m => m.op === "preview").pop();
+  assert.equal(JSON.parse(cap.text).action, "snap");
+  // Stale response for another workspace is ignored and does not overwrite the active workspace's preview
+  await page.evaluate(() => term.tree({op: "preview", ok: true, path: "/w/other-ws", platform: "macos", scheme: "WrongApp", shots: []}));
+  assert.match(await page.textContent("#preview"), /PulseApp/);
+  await page.click("#preview .pvh button[aria-label='Close preview']");
+  assert.equal(await page.$eval("#preview", e => e.hidden), true, "close button shuts preview drawer");
+  await page.keyboard.press("Meta+Shift+I");
+  assert.equal(await page.$eval("#preview", e => e.hidden), false, "⌘⇧I reopens preview drawer");
+});
+
 test("restore() discards corrupt partial tab trees cleanly without crashing show/render/snap (BUG-UI-4)", async page => {
   const b = page.context().browser();
   // One corrupt split tab (kids missing second child) followed by one valid tab

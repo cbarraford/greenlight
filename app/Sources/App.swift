@@ -3166,7 +3166,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 onLine: { out += $0 }, onExit: { [weak self, weak web] code in
                 let js = safeJSON(out, fallback: ["op": op, "path": path, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
                 web?.evaluateJavaScript("term.tree(\(js))")
-                if op != "info" && op != "diff" { self?.pushTrees() }
+                if op != "info" && op != "diff" && op != "preview" { self?.pushTrees() }
                 if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }
             })
         case "dwim":  // ⌘J's palette, typed with nothing to jump to: a board command (dwim.py), else a question for Chief in the chat

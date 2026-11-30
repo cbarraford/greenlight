@@ -141,7 +141,23 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 .tab .dot{width:12px;height:12px}
 /* ---- panes (§10.12): each tab is a tree of two-child splits joined by draggable dividers. One pane: just the terminal.
    Split: every pane gets a 24-tall header; the focused one is framed by a 1px accent ring, the rest dim ---- */
-#stage{position:relative;flex:1;min-height:0;background:var(--term-bg)}
+#work{display:flex;flex:1;min-height:0;min-width:0}
+#stage{position:relative;flex:1;min-width:0;min-height:0;background:var(--term-bg)}
+#preview{display:flex;flex-direction:column;width:300px;min-width:240px;max-width:460px;flex-shrink:0;background:var(--surface);border-left:1px solid var(--hair);color:var(--fg);-webkit-user-select:none;user-select:none}
+#preview[hidden]{display:none}
+#preview .pvh{display:flex;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
+#preview .pvh b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-strong)}
+#preview .pva{display:flex;flex-wrap:wrap;gap:var(--ds-space-4);padding:var(--ds-space-8) var(--ds-space-12);border-bottom:1px solid var(--hair)}
+#preview .pva button{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-sm);padding:0 var(--ds-space-8);border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:var(--ds-type-label)}
+#preview .pva button:hover:not(:disabled){background:var(--fill-h)} #preview .pva button:disabled{opacity:.5}
+#preview .pvb{flex:1;overflow-y:auto;padding:var(--ds-space-12);display:flex;flex-direction:column;gap:var(--ds-space-12)}
+#preview .pvm{color:var(--dim);font:var(--ds-type-caption)}
+#preview .pve{padding:var(--ds-space-8);border-radius:var(--r-sm);background:var(--ds-status-crashed-bg);color:var(--ds-status-crashed-fg);font:var(--ds-type-caption)}
+#preview .pvshots{display:grid;grid-template-columns:1fr;gap:var(--ds-space-8)}
+#preview .pvshot{margin:0;padding:var(--ds-space-4);border-radius:var(--r-md);background:var(--bg);border:1px solid var(--hair);cursor:pointer}
+#preview .pvshot img{width:100%;height:auto;display:block;border-radius:var(--r-sm)}
+#preview .pvshot figcaption{margin-top:var(--ds-space-4);color:var(--dim);font:var(--ds-type-caption);text-align:center}
+.tools button.on{background:var(--fill-a);color:var(--fg)}
 /* the Basement's footer (§10.11), as Greenlight Center's: live, greenlight's last scan (↻ runs one) and why it failed, this window's workspaces by state, after each agent's plan usage (issue 193). Not in the Pipe */
 #bfoot{box-sizing:border-box;flex-shrink:0;display:flex;align-items:center;gap:var(--ds-space-12);height:var(--ds-layout-footer-height);padding:0 var(--ds-space-12);background:var(--ds-bg-chrome);border-top:1px solid var(--ds-border-subtle);
   color:var(--ds-fg-muted);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;-webkit-user-select:none;user-select:none} body.noside:not(.sliding) #bfoot{display:none}
@@ -476,7 +492,7 @@ function dsIconHTML(name, px = 16, opts = {}){ return dsIcon(name, px, opts).out
 <button id="jump" type="button"><span>Jump to…</span><kbd>⌘J</kbd></button>
 <div id="tree" role="tree"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
 <div id="main"><div id="bar"><div id="tabs" role="tablist"></div><div class="tools" id="tools"></div></div>
-<div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
+<div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div></div><aside id="preview" aria-label="App preview" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
 <div id="adopt" role="dialog" aria-label="Adopt this repo's colors" hidden></div><div id="toast" role="status" hidden><span class="tx"><b></b><small></small></span><button type="button">Undo</button></div><div id="card" role="dialog" hidden></div><div id="menu" role="menu" hidden></div><div id="dlg" hidden></div>
 <div id="pal" hidden><div class="pbox" role="dialog" aria-label="Jump"><div class="hd"><span id="pmode" class="mode" hidden>Actions</span><input id="pq" aria-label="Jump to" role="combobox" aria-controls="pres" aria-expanded="true" autocomplete="off" spellcheck="false"><div id="pscope" class="scope" role="tablist" aria-label="Scope"></div><span id="phint" class="hint" hidden>⌫ back to Jump</span></div><div class="bd"><div id="pres" role="listbox" aria-label="Results"></div><div id="pv"></div></div><div id="pft" class="ft"></div></div></div>
 <script>
@@ -791,7 +807,9 @@ function focusPane(p){
 let lastFocusWs = null, focusWsT = 0;
 function show(tab, fitted = false){
   if (tab !== cur) $("find").hidden = true;
+  const prevWs = curWs;
   cur = tab; curWs = tab.ws; tab.used = Date.now();
+  if (pvOpen && curWs !== prevWs) previewAction("status");
   tabs.forEach(x => x.r.hidden = x !== tab);
   paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit() });
   render({foot: false}); tab.focus.t.focus();
@@ -1384,6 +1402,10 @@ async function treeDone(o){
     newTab(o.path, undefined, true, SESSION_OK(o.session) ? o.session : undefined);  // the agent's own session when the Basement started it, else a shell there
     made.set(o.path, wsInfo(o.repo)?.project || ""); reveal(o.path); save(); return render();
   }
+  if (o.op === "preview") {
+    if (o.path && o.path !== curWs) return;
+    pvBusy = false; return renderPreview(o);
+  }
   if (o.op === "cfg") {  // Save to repo: the file is the look now, so yours goes (Undo brings it back)
     if (o.error) return ask({icon: "warn", title: "Couldn't save to the repo", text: esc(o.error), cancel: false});
     const w = wsInfo(o.path); if (w) w.cfg = o.cfg; merge(); setLook("local", {}); toast(`Saved to ${o.path.split("/").pop()}/.greenlight.json: commit it to share`, true);
@@ -1430,8 +1452,72 @@ addEventListener("mouseover", e => {
   if (r?._ws && quiet) c.hidden ? hoverT = setTimeout(go, 350) : aiming() ? hoverT = setTimeout(go, 180) : go();
 });
 document.documentElement.addEventListener("mouseleave", () => { hoverRow = null; unhover() });
-// right side: split the focused pane
-$("tools").append(iconBtn("", I.splitR(18), "Split right  ⌘D", () => cur && split(cur.focus, false), "Split right"), iconBtn("", I.splitD(18), "Split down  ⌘⇧D", () => cur && split(cur.focus, true), "Split down"));
+// right side: split the focused pane + Apple app preview drawer (⌘⇧I)
+let pvOpen = false, pvData = null, pvBusy = false;
+const pvBtn = iconBtn("", ico("window", 16), "App preview  ⌘⇧I", () => togglePreview(), "App preview");
+pvBtn.id = "pvbtn";
+$("tools").append(pvBtn, iconBtn("", I.splitR(18), "Split right  ⌘D", () => cur && split(cur.focus, false), "Split right"), iconBtn("", I.splitD(18), "Split down  ⌘⇧D", () => cur && split(cur.focus, true), "Split down"));
+function previewAction(action, extra = {}){
+  if (!curWs || curWs.startsWith("@")) { pvBusy = false; return renderPreview({ok: true, platform: "none", path: curWs || "", shots: []}) }
+  pvBusy = true;
+  const base = pvData && pvData.path === curWs ? pvData : {ok: true, path: curWs, scheme: wsName(curWs)};
+  renderPreview(base);
+  post({cmd: "tree", op: "preview", path: curWs, text: JSON.stringify({action, ...extra})});
+}
+function togglePreview(force){
+  pvOpen = force == null ? !pvOpen : !!force;
+  $("preview").hidden = !pvOpen; pvBtn.classList.toggle("on", pvOpen);
+  if (pvOpen) previewAction("status");
+  else cur && cur.focus?.t?.focus();
+  if (cur) refit(cur);
+}
+function renderPreview(o){
+  pvData = o;
+  const box = $("preview"); if (!pvOpen) return;
+  const hadFocus = box.contains(document.activeElement);
+  box.innerHTML = "";
+  const platLabel = o.platform === "ios" ? "iOS" : o.platform === "macos" ? "macOS" : "Preview";
+  const hd = el("div", "pvh", `<b>${esc(o.scheme || wsName(o.path || curWs))}</b><span class="tag">${esc(platLabel)}</span>`);
+  hd.append(iconBtn("", I.x(14), "Close preview  ⌘⇧I", () => togglePreview(false), "Close preview"));
+  box.append(hd);
+  const acts = el("div", "pva");
+  const addAct = (label, ic, fn, dis = false) => {
+    const b = el("button", "", `${ico(ic, 14)}<span>${esc(label)}</span>`);
+    b.type = "button"; b.disabled = pvBusy || dis; b.onclick = fn; acts.append(b);
+  };
+  const isApple = o.platform === "ios" || o.platform === "macos";
+  if (isApple) {
+    addAct("Run", "play", () => previewAction("run", {platform: o.platform}));
+    addAct("Capture", "refresh", () => previewAction("snap", {platform: o.platform}));
+    if (o.platform === "ios") {
+      addAct("Light", "contrast", () => previewAction("appearance", {platform: "ios", mode: "light"}));
+      addAct("Dark", "contrast", () => previewAction("appearance", {platform: "ios", mode: "dark"}));
+    }
+    addAct("Stop", "stop", () => previewAction("stop", {platform: o.platform}));
+  } else addAct("Refresh", "refresh", () => previewAction("status"));
+  box.append(acts);
+  const bd = el("div", "pvb");
+  if (o.error || o.ok === false) bd.append(el("div", "pve", esc(o.error || "Preview action failed")));
+  const crashes = Array.isArray(o.crashes) ? o.crashes : [];
+  if (crashes.length) bd.append(el("div", "pve", `${crashes.length} crash report${crashes.length === 1 ? "" : "s"} detected (${esc(crashes[0].signal || crashes[0].exception || "crash")})`));
+  const metaBits = [o.device, o.sim_udid ? `Sim ${o.sim_udid.slice(0, 8)}` : o.isolated_bundle_id || ""].filter(Boolean);
+  if (metaBits.length) bd.append(el("div", "pvm", esc(metaBits.join(" · "))));
+  const shots = Array.isArray(o.shots) ? o.shots.filter(s => s && typeof s.data_uri === "string" && /^data:image\/(png|jpeg|webp);base64,/.test(s.data_uri)) : [];
+  if (shots.length) {
+    const grid = el("div", "pvshots");
+    for (const s of shots) {
+      const fig = el("figure", "pvshot");
+      const img = Object.assign(document.createElement("img"), {src: s.data_uri, alt: s.label || "Screenshot"});
+      fig.append(img, el("figcaption", "", esc(s.label || "")));
+      grid.append(fig);
+    }
+    bd.append(grid);
+  } else {
+    bd.append(el("div", "pvm", isApple ? "No screenshots yet. Click Run or Capture to snapshot this worktree." : "Open a native Swift iOS or macOS workspace to build, run, and preview it here."));
+  }
+  box.append(bd);
+  if (hadFocus && cur) cur.focus?.t?.focus();
+}
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it
 const wsInfo = ws => trees.find(w => w.path === ws);
@@ -2329,6 +2415,7 @@ addEventListener("keydown", e => {
   const wss = [...(isShut("§host") ? [] : homes()), ...sideOrder()], t = cur.focus.t, inT = e.target.closest?.(".t"), only = !e.shiftKey && !e.altKey && !e.ctrlKey;
   if (k === "j" && !e.shiftKey) palette(true);
   else if (k === "b" && !e.shiftKey) toggleSide();
+  else if (k === "i" && e.shiftKey) togglePreview();
   else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) { if (wss.length) openWs(wss[(wss.indexOf(curWs) + (e.key === "ArrowDown" ? 1 : -1) + wss.length) % wss.length]) }
   else if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) paneToward(e.key === "ArrowLeft" ? -1 : 1);
   else if (e.ctrlKey && e.key.startsWith("Arrow")) nudge(cur.focus, e.key);

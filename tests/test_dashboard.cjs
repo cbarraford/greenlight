@@ -3113,6 +3113,23 @@ test("classic scrollbars: a tall Agents strip, a board at its floor or a honeyco
   } finally { await b.close() }
 });
 
+test("verification screenshots render in hover card and open zoom lightbox on click", async page => {
+  const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0].mr = {
+    iid: 42, ref: "#42", forge: "github", title: "iOS onboarding flow", state: "opened",
+    verify: {verdict: "pass", phase: "pass", summary: "Light & dark verified", thumbs: [{label: "home-light", data_uri: tinyPng}, {label: "home-dark", data_uri: tinyPng}]}
+  };
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.hover(".cell[data-dock='plan-a']");
+  await page.waitForSelector("#hcard .vthumbs");
+  assert.equal(await page.$$eval("#hcard .vthumb img", xs => xs.length), 2);
+  await page.click("#hcard .vthumb");
+  await page.waitForSelector(".vzoom img");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$(".vzoom"), null, "Escape closes screenshot zoom lightbox");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

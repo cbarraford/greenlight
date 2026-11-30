@@ -1,0 +1,612 @@
+"""Tests for scripts/ios.py and its Greenlight integrations (lifecycle, doctor, verify screenshots, cleanup, basement)."""
+from __future__ import annotations
+
+import json
+import plistlib
+import subprocess
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+import ade_basement
+import diag
+import greenlight
+import ios
+
+
+def _cp(argv, rc=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(argv, rc, stdout, stderr)
+
+
+def _sim_list_json(devices=None):
+    devs = devices if devices is not None else [
+        {"udid": "BASE-16", "name": "iPhone 16", "state": "Shutdown", "isAvailable": True},
+        {"udid": "BASE-SE", "name": "iPhone SE (3rd generation)", "state": "Shutdown", "isAvailable": True},
+    ]
+    return json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-18-2": devs}})
+
+
+# ---- Project discovery, scaffolding & bootstrap
+
+
+def test_scaffold_inspect_and_needs_mac(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(ios.shutil, "which", lambda _tool: None)
+    dest = tmp_path / "PulseApp"
+    res = ios.scaffold_app("PulseApp", dest_dir=dest, bundle_id="dev.acme.pulse", min_ios="18.0", init_git=True)
+    assert res["ok"] is True
+    assert res["bundle_id"] == "dev.acme.pulse"
+    assert (dest / "project.yml").is_file()
+    assert (dest / "Sources" / "PulseAppApp.swift").is_file()
+    assert (dest / "Sources" / "ContentView.swift").is_file()
+    assert (dest / "Tests" / "PulseAppTests.swift").is_file()
+    assert (dest / "UITests" / "PulseAppUITests.swift").is_file()
+    assert (dest / ".greenlight.json").is_file()
+    assert (dest / ".git").is_dir()
+
+    info = ios.inspect_project(dest)
+    assert info["is_ios"] is True
+    assert info["generator"] == "xcodegen"
+    assert info["scheme"] == "PulseApp"
+    assert info["bundle_id"] == "dev.acme.pulse"
+    assert info["deployment_target"] == "18.0"
+    assert greenlight.needs_mac_reason(dest) in ("Xcode project", "GUI tests")
+
+    # Invalid names & non-empty target refusal
+    with pytest.raises(ValueError):
+        ios.scaffold_app("123bad", dest_dir=tmp_path / "bad")
+    with pytest.raises(ValueError):
+        ios.scaffold_app("GoodApp", dest_dir=tmp_path / "badplat", platform="windows")
+    with pytest.raises(RuntimeError):
+        ios.scaffold_app("PulseApp", dest_dir=dest)
+
+    # Multiplatform (iOS + macOS) scaffolding creates AppIsolation.swift + entitlements
+    multi_dir = tmp_path / "UniversalApp"
+    multi = ios.scaffold_app("UniversalApp", dest_dir=multi_dir, platform="multiplatform", bundle_id="dev.acme.univ")
+    assert multi["ok"] is True and multi["platform"] == "multiplatform"
+    assert (multi_dir / "Sources" / "AppIsolation.swift").is_file()
+    assert (multi_dir / "UniversalApp.entitlements").is_file()
+    multi_cfg = json.loads((multi_dir / ".greenlight.json").read_text())
+    assert "ios" in multi_cfg and "macos" in multi_cfg
+
+
+def test_inspect_xcodeproj_spm_and_greenlight_json(gl_home, tmp_path, monkeypatch):
+    # .xcodeproj + shared scheme
+    proj_dir = tmp_path / "legacy"
+    scheme_dir = proj_dir / "Demo.xcodeproj" / "xcshareddata" / "xcschemes"
+    scheme_dir.mkdir(parents=True)
+    (scheme_dir / "DemoApp.xcscheme").write_text("<Scheme/>")
+    (proj_dir / "Demo.xctestplan").write_text("{}")
+    info = ios.inspect_project(proj_dir)
+    assert info["is_ios"] is True
+    assert info["project"] == "Demo.xcodeproj"
+    assert "DemoApp" in info["schemes"]
+    assert info["test_plans"] == ["Demo.xctestplan"]
+
+    # Pure SwiftPM iOS package
+    spm_dir = tmp_path / "spm"
+    spm_dir.mkdir()
+    (spm_dir / "Package.swift").write_text('let pkg = Package(name: "Kit", platforms: [.iOS(.v17)])\n')
+    assert ios.is_ios_project(spm_dir) is True
+
+    # Non-iOS directory stays is_ios=False even with global GREENLIGHT_IOS_HOST configured
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("GREENLIGHT_IOS_HOST", "global-mac")
+    assert ios.inspect_project(plain)["is_ios"] is False
+    monkeypatch.delenv("GREENLIGHT_IOS_HOST")
+    assert ios.is_ios_project(plain) is False
+    (plain / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Custom", "mac_host": "my-mac"}}))
+    assert ios.is_ios_project(plain) is True
+    assert greenlight.needs_mac_reason(plain) == "iOS app"
+    assert ios.load_ios_config(plain)["mac_host"] == "my-mac"
+
+    # Global repo_hosts excludes bundled ios.md / macos.md templates
+    import dash
+
+    rh = dash.repo_hosts([])
+    assert "ios" not in rh and "macos" not in rh
+
+    # Remote UI boolean flags serialize cleanly (--clear omitted when False, flag-only when True)
+    assert ios._serialize_ui_args("status-bar", {"clear": False, "time": "9:41", "out": "/local/x.png"}) == ["status-bar", "--time", "9:41"]
+    assert ios._serialize_ui_args("status-bar", {"clear": True}) == ["status-bar", "--clear"]
+
+    # verify_html rejects external/data URL schemes in screenshots
+    rec_url = greenlight.verify_record("acme/sec", 9, "pass", sha="1234567", screenshots=["https://evil.test/x.png", "data:image/png;base64,AAA"])
+    assert "evil.test" not in Path(rec_url["evidence"]).read_text()
+
+    # macOS xcodebuild -list -json discovery
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 0, json.dumps({"project": {"schemes": ["LiveScheme"]}})))
+    live_info = ios.inspect_project(proj_dir)
+    assert "LiveScheme" in live_info["schemes"]
+
+
+def test_bootstrap_copies_files_safely_and_runs_generator(gl_home, git_repo, tmp_path, monkeypatch):
+    main = git_repo("ios-main")
+    (main / "project.yml").write_text("name: Demo\n")
+    (main / ".greenlight.json").write_text(json.dumps({"ios": {"copy_files": ["Config/Secrets.xcconfig", "missing.plist"]}}))
+    (main / "Config").mkdir()
+    (main / "Config" / "Secrets.xcconfig").write_text("API_KEY = test\n")
+    subprocess.run(["git", "-C", str(main), "add", "project.yml", ".greenlight.json"], check=True)
+    subprocess.run(["git", "-C", str(main), "commit", "-q", "-m", "init"], check=True)
+
+    wt = tmp_path / "ios-wt"
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "feat/x", str(wt)], check=True)
+
+    ran = []
+
+    def fake_run(argv, cwd=None, **_kw):
+        ran.append((argv, str(cwd)))
+        if argv[:2] == ["xcodegen", "generate"]:
+            (Path(cwd) / "Demo.xcodeproj").mkdir(exist_ok=True)
+            return _cp(argv, 0, "Generated")
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+
+    monkeypatch.setattr(ios.shutil, "which", lambda tool: "/opt/homebrew/bin/xcodegen" if tool == "xcodegen" else None)
+    monkeypatch.setattr(ios, "_run", fake_run)
+
+    res = ios.bootstrap_worktree(wt)
+    assert res["ok"] is True
+    assert "Config/Secrets.xcconfig" in res["copied"]
+    assert "missing.plist" in res["skipped"]
+    assert res["generated"] == ["xcodegen"]
+    assert (wt / "Config" / "Secrets.xcconfig").read_text() == "API_KEY = test\n"
+
+    # Path traversal is rejected
+    (wt / ".greenlight.json").write_text(json.dumps({"ios": {"copy_files": ["../escape.txt"]}}))
+    with pytest.raises(ValueError):
+        ios.bootstrap_worktree(wt, force=True)
+
+
+# ---- Doctor (macOS + Linux)
+
+
+def test_doctor_macos_and_linux(gl_home, tmp_path, monkeypatch):
+    # macOS with full Xcode, runtimes, signing identity
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(ios.shutil, "which", lambda t: "/usr/local/bin/" + t if t == "xcodegen" else None)
+
+    def fake_mac_run(argv, **_kw):
+        if argv[:2] == ["xcode-select", "-p"]:
+            return _cp(argv, 0, "/Applications/Xcode.app/Contents/Developer\n")
+        if argv[:2] == ["xcodebuild", "-version"]:
+            return _cp(argv, 0, "Xcode 16.2\nBuild version 16C5032a\n")
+        if argv[:4] == ["xcrun", "simctl", "list", "runtimes"]:
+            return _cp(argv, 0, json.dumps({"runtimes": [{"name": "iOS 18.2", "isAvailable": True}]}))
+        if argv[:2] == ["security", "find-identity"]:
+            return _cp(argv, 0, '  1) ' + 'A' * 40 + ' "Apple Development: Dev (TEAM123)"\n')
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_mac_run)
+    doc = ios.doctor(tmp_path)
+    assert doc["platform"] == "macos"
+    by_name = {c["name"]: c for c in doc["checks"]}
+    assert by_name["xcode_select"]["ok"] is True
+    assert by_name["xcodebuild"]["ok"] is True
+    assert by_name["ios_runtimes"]["count"] == 1
+    assert by_name["signing_identity"]["state"] == "ready"
+    assert by_name["tool_xcodegen"]["installed"] is True
+
+    # Linux unconfigured vs configured bridge
+    monkeypatch.setattr(ios.sys, "platform", "linux")
+    monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
+    doc_linux = ios.doctor(tmp_path)
+    assert {c["name"]: c for c in doc_linux["checks"]}["ios_mac_bridge"]["state"] == "unconfigured"
+
+    import ios_bridge
+
+    monkeypatch.setenv("GREENLIGHT_IOS_HOST", "my-mac")
+    monkeypatch.setattr(ios_bridge, "status", lambda _h: {"ok": True, "xcode_ok": True})
+    doc_bridge = ios.doctor(tmp_path)
+    assert {c["name"]: c for c in doc_bridge["checks"]}["ios_mac_bridge"]["ok"] is True
+
+
+# ---- Simulator lifecycle, isolation, cleanup & pruning
+
+
+def test_sim_clone_reuse_actions_and_prune(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "app-wt"
+    ws.mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "App", "bundle_id": "com.acme.app"}}))
+    devices = [{"udid": "BASE-16", "name": "iPhone 16", "state": "Shutdown", "isAvailable": True}]
+    calls = []
+
+    def fake_run(argv, **_kw):
+        calls.append(argv)
+        if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return _cp(argv, 0, _sim_list_json(devices))
+        if argv[:3] == ["xcrun", "simctl", "clone"]:
+            new_udid = "CLONED-UDID-1"
+            devices.append({"udid": new_udid, "name": argv[4], "state": "Shutdown", "isAvailable": True})
+            return _cp(argv, 0, new_udid + "\n")
+        if argv[:3] == ["xcrun", "simctl", "boot"]:
+            devices[-1]["state"] = "Booted"
+            return _cp(argv, 0, "")
+        if argv[:3] == ["xcrun", "simctl", "bootstatus"]:
+            return _cp(argv, 0, "")
+        if argv[:3] in (["xcrun", "simctl", "shutdown"], ["xcrun", "simctl", "erase"], ["xcrun", "simctl", "delete"]):
+            if argv[2] == "delete":
+                devices[:] = [d for d in devices if d["udid"] != argv[3]]
+            return _cp(argv, 0, "")
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+
+    ensured = ios.sim_action("ensure", ws)
+    assert ensured["udid"] == "CLONED-UDID-1" and ensured["reused"] is False
+    reused = ios.sim_action("ensure", ws)
+    assert reused["udid"] == "CLONED-UDID-1" and reused["reused"] is True
+    assert ios.workspace_env(ws)["GREENLIGHT_SIM_UDID"] == "CLONED-UDID-1"
+
+    assert ios.sim_action("boot", ws)["state"] == "Booted"
+    assert ios.sim_action("shutdown", ws)["ok"] is True
+    assert ios.sim_action("erase", ws)["ok"] is True
+    assert ios.sim_action("env", ws)["env"]["GREENLIGHT_SIM_UDID"] == "CLONED-UDID-1"
+    assert ios.sim_action("list", ws)["ok"] is True
+
+    # Create DerivedData and verify cleanup_workspace removes both simulator and DerivedData
+    dd = Path(ensured["derived_data"])
+    dd.mkdir(parents=True, exist_ok=True)
+    (dd / "marker").write_text("x")
+    cleaned = ios.sim_action("delete", ws)
+    assert cleaned["removed_sim"] is True and cleaned["removed_derived"] is True
+    assert not dd.exists()
+
+    # Orphan pruning removes stale workspace records, stale derived dirs, and stray gl-* simulators
+    gone = tmp_path / "gone-wt"
+    ios.save_workspace_record(gone, {"sim_udid": "ORPHAN-1", "sim_name": f"gl-{ios.workspace_slug(gone)}"})
+    orphan_dd = ios.ios_root() / "derived" / "stale-dir-12345678"
+    orphan_dd.mkdir(parents=True)
+    devices.append({"udid": "ORPHAN-2", "name": "gl-stray-00000000", "state": "Shutdown", "isAvailable": True})
+    pruned = ios.prune_orphans()
+    assert str(gone.resolve()) in pruned["removed_records"]
+    assert "stale-dir-12345678" in pruned["removed_derived"]
+    assert "gl-stray-00000000" in pruned["removed_sims"]
+
+
+# ---- Parsers, build, test, run, crashes
+
+
+def test_parsers_xcodebuild_xctest_and_xcresult(gl_home, tmp_path, monkeypatch):
+    build_out = (
+        "/src/App.swift:12:5: warning: unused variable 'x'\n"
+        "/src/App.swift:12:5: warning: unused variable 'x'\n"
+        "/src/App.swift:20:9: error: cannot find 'foo' in scope\n"
+        "ld: error: undefined symbol _bar\n"
+        "** BUILD FAILED **\n"
+    )
+    parsed = ios.parse_xcodebuild_output(build_out)
+    assert parsed["succeeded"] is False
+    assert parsed["error_count"] == 2
+    assert parsed["warning_count"] == 1
+    assert parsed["errors"][0]["line"] == 20
+
+    test_out = (
+        "/src/AppTests.swift:18: error: -[AppTests testLogin] : XCTAssertEqual failed: (\"1\") is not equal to (\"2\")\n"
+        "Test Case '-[AppTests testLogin]' failed (0.123 seconds).\n"
+        "Executed 4 tests, with 1 failure (0 unexpected) in 0.456 (0.500) seconds\n"
+    )
+    tp = ios.parse_xctest_output(test_out)
+    assert tp["executed"] == 4 and tp["passed"] == 3 and tp["failed"] == 1
+    assert tp["failures"][0]["test"] == "AppTests testLogin"
+
+    swift_testing = "Test run with 5 tests passed after 0.21 seconds.\n"
+    st = ios.parse_xctest_output(swift_testing)
+    assert st["executed"] == 5 and st["passed"] == 5 and st["failed"] == 0
+
+    bundle = tmp_path / "run.xcresult"
+    bundle.mkdir()
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        ios,
+        "_run",
+        lambda argv, **_kw: _cp(
+            argv,
+            0,
+            json.dumps({
+                "result": "Failed",
+                "totalTestCount": 3,
+                "passedTests": 2,
+                "failedTests": 1,
+                "skippedTests": 0,
+                "testFailures": [{"testName": "testBoom", "message": "boom"}],
+            }),
+        ),
+    )
+    xc = ios.parse_xcresult(bundle)
+    assert xc is not None and xc["failed"] == 1 and xc["failures"][0]["test"] == "testBoom"
+
+
+def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "swiftapp"
+    ws.mkdir()
+    (ws / "Demo.xcodeproj").mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+
+    dd = ios.derived_dir(ws)
+    app_bundle = dd / "Build" / "Products" / "Debug-iphonesimulator" / "Demo.app"
+    app_bundle.mkdir(parents=True)
+    (app_bundle / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.acme.demo"}))
+
+    # Plant a matching .ips crash file
+    crashes_dir = tmp_path / "DiagnosticReports"
+    crashes_dir.mkdir()
+    ips_header = json.dumps({"app_name": "Demo", "bundleID": "com.acme.demo", "timestamp": "2026-11-28 12:00:00"})
+    ips_body = json.dumps({
+        "exception": {"type": "EXC_CRASH", "signal": "SIGABRT"},
+        "faultingThread": 0,
+        "threads": [{"frames": [{"imageIndex": 0, "symbol": "Demo.crash()"}]}],
+    })
+    (crashes_dir / "Demo-2026.ips").write_text(ips_header + "\n" + ips_body)
+    monkeypatch.setattr(ios, "crash_reports_dir", lambda: crashes_dir)
+
+    devices = [{"udid": "SIM-1", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Shutdown", "isAvailable": True}]
+
+    def fake_run(argv, **_kw):
+        if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return _cp(argv, 0, _sim_list_json(devices))
+        if argv[0] == "xcodebuild" and "-list" in argv:
+            return _cp(argv, 0, json.dumps({"project": {"schemes": ["Demo"]}}))
+        if argv[0] == "xcodebuild" and "build" in argv:
+            return _cp(argv, 0, "** BUILD SUCCEEDED **\n")
+        if argv[0] == "xcodebuild" and "test" in argv:
+            return _cp(argv, 0, "Executed 2 tests, with 0 failures (0 unexpected) in 0.20 (0.25) seconds\n** TEST SUCCEEDED **\n")
+        if argv[:3] == ["xcrun", "simctl", "launch"]:
+            return _cp(argv, 0, "com.acme.demo: 4242\n")
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+
+    b = ios.build_app(ws)
+    assert b["ok"] is True and b["succeeded"] is True and Path(b["log"]).is_file()
+
+    t = ios.test_app(ws, test_plan="All", only="DemoTests/testA")
+    assert t["ok"] is True and t["tests"]["passed"] == 2
+
+    r = ios.run_app(ws, launch_args=["-uitest"])
+    assert r["ok"] is True and r["bundle_id"] == "com.acme.demo"
+    assert len(r["crashes"]) == 1 and r["crashes"][0]["signal"] == "SIGABRT"
+
+    # Linux without mac_host raises helpful error
+    monkeypatch.setattr(ios.sys, "platform", "linux")
+    monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
+    with pytest.raises(RuntimeError, match="macOS or a configured Mac bridge"):
+        ios.build_app(ws)
+
+
+# ---- UI driving, snap visual evidence, and physical devices
+
+
+def test_ui_actions_snap_matrix_and_devices(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "uiapp"
+    ws.mkdir()
+    (ws / "Demo.xcodeproj").mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    devices = [{"udid": "SIM-UI", "name": f"gl-{ios.workspace_slug(ws)}", "state": "Booted", "isAvailable": True}]
+
+    def fake_run(argv, **_kw):
+        if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return _cp(argv, 0, _sim_list_json(devices))
+        if argv[:4] == ["xcrun", "simctl", "io", "SIM-UI"] and argv[4] == "screenshot":
+            Path(argv[5]).write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            return _cp(argv, 0, "")
+        if argv[:3] == ["xcrun", "simctl", "spawn"]:
+            return _cp(argv, 0, "12:00 Demo[123] launched\n")
+        if argv[:4] == ["xcrun", "devicectl", "list", "devices"]:
+            out_path = Path(argv[argv.index("--json-output") + 1])
+            out_path.write_text(json.dumps({
+                "result": {
+                    "devices": [{
+                        "identifier": "DEV-IPHONE-1",
+                        "hardwareProperties": {"platform": "iOS", "marketingName": "iPhone 16 Pro"},
+                        "deviceProperties": {"name": "Test iPhone", "osVersionNumber": "18.2"},
+                        "connectionProperties": {"transportType": "wired", "tunnelState": "connected"},
+                    }]
+                }
+            }))
+            return _cp(argv, 0, "")
+        if argv[0] == "xcodebuild" and "build" in argv:
+            prod = ios.derived_dir(ws) / "Build" / "Products" / "Debug-iphoneos" / "Demo.app"
+            prod.mkdir(parents=True, exist_ok=True)
+            (prod / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.acme.demo.branch"}))
+            return _cp(argv, 0, "** BUILD SUCCEEDED **\n")
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+
+    assert ios.ui_action("open-url", ws, {"url": "demo://home"})["ok"] is True
+    assert ios.ui_action("appearance", ws, {"mode": "dark"})["appearance"] == "dark"
+    assert ios.ui_action("status-bar", ws, {})["ok"] is True
+    assert ios.ui_action("status-bar", ws, {"clear": True})["ok"] is True
+    assert ios.ui_action("privacy", ws, {"action": "grant", "service": "photos"})["ok"] is True
+    assert ios.ui_action("location", ws, {"lat": "37.77", "lon": "-122.41"})["ok"] is True
+    assert ios.ui_action("push", ws, {"payload": "/tmp/p.apns"})["ok"] is True
+    assert ios.ui_action("terminate", ws, {})["ok"] is True
+    assert "launched" in ios.ui_action("logs", ws, {"last": "5m"})["lines"][0]
+
+    with pytest.raises(ValueError):
+        ios.ui_action("appearance", ws, {"mode": "neon"})
+
+    snap = ios.snap_matrix(ws, variants=["light", "dark"], name="home")
+    assert snap["ok"] is True
+    assert len(snap["shots"]) == 2
+    ev_html = Path(snap["evidence"])
+    assert ev_html.is_file()
+    text = ev_html.read_text()
+    assert "home-light.png" in text and "home-dark.png" in text
+
+    listed = ios.list_devices(ws_path=ws)
+    assert listed["ok"] is True and listed["devices"][0]["id"] == "DEV-IPHONE-1"
+
+    dep = ios.deploy_device(ws, bundle_suffix="branch")
+    assert dep["ok"] is True and dep["bundle_id"] == "com.acme.demo.branch"
+
+
+# ---- CLI & Greenlight cross-module integrations
+
+
+def test_cli_and_greenlight_integrations(gl_home, tmp_path, monkeypatch, capsys):
+    # CLI inspect + error path
+    dest = tmp_path / "CliApp"
+    assert ios.main(["new", "CliApp", "--dir", str(dest), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+
+    assert ios.main(["inspect", str(dest), "--json"]) == 0
+    ins = json.loads(capsys.readouterr().out)
+    assert ins["scheme"] == "CliApp"
+
+    assert ios.main(["new", "1bad", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # Bundled lifecycles/ios.md loads and round-trips cleanly
+    doc = greenlight.lifecycle_doc("acme/ios")
+    assert doc["source"] == "bundled"
+    assert doc["options"].get("host") == "auto"
+    assert any(s["key"] == "verified" for s in doc["stages"])
+    assert "ios.py" in doc["rules"] and "ios.py" in doc["checklist"]
+    md = greenlight.lifecycle_md("ios", doc)
+    assert "Options: `host=auto`" in md and "## Rules" in md and "## Checklist" in md
+
+    # greenlight.verify_record embeds screenshots in verify HTML
+    shot = tmp_path / "screen-dark.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    rec = greenlight.verify_record(
+        "acme/iosapp", 12, "pass", sha="abcdef1", summary="looks great", screenshots=[str(shot)]
+    )
+    assert rec["screenshots"] == [str(shot)]
+    assert "screen-dark.png" in Path(rec["evidence"]).read_text()
+
+    # diag.doctor() includes optional ios check cleanly on macOS & Linux
+    monkeypatch.setattr(diag, "app_path", lambda: gl_home / "no-app.jsonl")
+    monkeypatch.setattr(diag, "crash_dir", lambda: gl_home / "crashes")
+    with (
+        mock.patch.object(diag.sys, "platform", "darwin"),
+        mock.patch.object(diag.subprocess, "run", return_value=_cp(["xcode-select"], 0, "/Applications/Xcode.app/Contents/Developer\n")),
+    ):
+        d = diag.doctor(quick=True)
+        assert any(c.get("check") == "ios_xcode" and c["ok"] is True for c in d["checks"])
+
+    # ade_basement.launch passes GREENLIGHT_SIM_UDID / GREENLIGHT_DERIVED_DATA via tmux -e
+    ios.save_workspace_record(dest, {"sim_udid": "UDID-99", "derived_data": "/tmp/dd"})
+    tmux_calls = []
+    monkeypatch.setattr(ade_basement, "outside", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *args: tmux_calls.append(args) or "%1")
+    ade_basement.launch(str(dest), "claude", "hi")
+    new_sess = next(c for c in tmux_calls if c and c[0] == "new-session")
+    assert "GREENLIGHT_SIM_UDID=UDID-99" in new_sess
+    assert "GREENLIGHT_DERIVED_DATA=/tmp/dd" in new_sess
+
+    # Human output formatting branches & extra CLI subcommands
+    ios._print_human("sim", {"env": {"GREENLIGHT_SIM_UDID": "U1"}})
+    assert "export GREENLIGHT_SIM_UDID=U1" in capsys.readouterr().out
+    ios._print_human("build", {"ok": False, "scheme": "App", "secs": 1.2, "error_count": 1, "warning_count": 0, "errors": [{"file": "A.swift", "line": 3, "message": "oops"}]})
+    assert "FAIL: build App" in capsys.readouterr().out
+    ios._print_human("test", {"ok": True, "scheme": "App", "secs": 2.0, "tests": {"passed": 4, "failed": 1, "failures": [{"test": "t1", "message": "bad"}]}})
+    assert "ok: test App" in capsys.readouterr().out
+    assert ios.main(["doctor", "--cwd", str(dest), "--json"]) in (0, 1)
+    assert "checks" in json.loads(capsys.readouterr().out)
+    assert ios.main(["crashes", "--cwd", str(dest), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert ios.main(["cleanup", str(dest), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert ios.main(["sim", "env", "--cwd", str(dest)]) == 0
+    capsys.readouterr()
+
+
+def test_ios_error_branches_and_remote_delegation(gl_home, tmp_path, monkeypatch):
+    ws = tmp_path / "err-app"
+    ws.mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "ErrApp", "mac_host": "builder-mac"}}))
+
+    # Linux remote delegation via ios_bridge
+    monkeypatch.setattr(ios.sys, "platform", "linux")
+    import ios_bridge
+
+    seen = []
+    monkeypatch.setattr(ios_bridge, "run_remote", lambda host, p, args, **_kw: seen.append((host, args)) or {"ok": True, "bridge": host})
+    assert ios.build_app(ws)["bridge"] == "builder-mac"
+    assert ios.test_app(ws)["bridge"] == "builder-mac"
+    assert ios.run_app(ws)["bridge"] == "builder-mac"
+    assert ios.snap_matrix(ws)["bridge"] == "builder-mac"
+    assert ios.list_devices(ws_path=ws)["bridge"] == "builder-mac"
+    assert ios.deploy_device(ws)["bridge"] == "builder-mac"
+    assert ios.sim_action("shutdown", ws)["bridge"] == "builder-mac"
+    assert len(seen) == 7
+
+    # Invalid scheme, invalid bundle suffix, missing simulator base, bad UI subcommands
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(ios, "_maybe_delegate_mac", lambda *_a, **_kw: None)
+    with pytest.raises(ValueError):
+        ios._xcodebuild_base_argv({"derived_data": "/tmp/d", "spm_cache": "/tmp/s"}, "../bad", "U1")
+    with pytest.raises(ValueError):
+        ios.sim_action("explode", ws)
+    with mock.patch.object(ios, "ensure_simulator", return_value={"udid": "U1"}):
+        with pytest.raises(ValueError):
+            ios.ui_action("privacy", ws, {"action": "bad", "service": "photos"})
+        with pytest.raises(ValueError):
+            ios.ui_action("unknown-op", ws, {})
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 0, _sim_list_json([])))
+    with pytest.raises(RuntimeError, match="No available iOS Simulator"):
+        ios.ensure_simulator(ws)
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 1, "", "simctl boom"))
+    with pytest.raises(RuntimeError, match="simctl list devices failed"):
+        ios._simctl_devices()
+    with pytest.raises(RuntimeError, match="simctl boot failed"):
+        ios.boot_simulator("U1")
+
+    # deploy_device bad suffix & no device connected
+    monkeypatch.setattr(ios, "list_devices", lambda **_kw: {"ok": True, "devices": []})
+    assert ios.deploy_device(ws)["ok"] is False
+    with pytest.raises(ValueError):
+        ios.deploy_device(ws, device_id="D1", bundle_suffix="bad suffix!")
+
+
+def test_gl_sim_ax_driver_and_dash_preview_thumbs(gl_home, tmp_path, monkeypatch):
+    import dash
+
+    ws = tmp_path / "axapp"
+    ws.mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "AxApp", "bundle_id": "dev.acme.ax"}}))
+
+    # gl_sim_bin + run_gl_sim + ios.ui_action (ax-check, tree, tap, type)
+    fake_bin = tmp_path / "gl-sim"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(ios, "gl_sim_bin", lambda: fake_bin)
+    monkeypatch.setattr(ios, "ensure_simulator", lambda *_a, **_kw: {"udid": "SIM-AX", "name": "gl-axapp"})
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 0, json.dumps({"ok": True, "trusted": True, "cmd": argv[1]})))
+
+    assert ios.ui_action("ax-check", ws)["trusted"] is True
+    assert ios.ui_action("tree", ws, {"max_depth": "6"})["cmd"] == "tree"
+    assert ios.ui_action("tap", ws, {"id": "increment-button"})["cmd"] == "press"
+    assert ios.ui_action("type", ws, {"label": "Email", "text": "user@example.com"})["cmd"] == "set-value"
+    with pytest.raises(ValueError):
+        ios.ui_action("tap", ws, {})
+
+    # dash._verify_thumbs loads valid PNG inside $GREENLIGHT_HOME/verify and ignores outside paths
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\nsecret")
+    vdir = ios.verify_ios_dir(ws)
+    vdir.mkdir(parents=True, exist_ok=True)
+    inside = vdir / "home-dark.png"
+    inside.write_bytes(b"\x89PNG\r\n\x1a\ninside")
+    thumbs = dash._verify_thumbs(str(ws), {"screenshots": [str(outside), str(inside)]})
+    assert len(thumbs) == 1 and thumbs[0]["label"] == "home-dark"
+    assert thumbs[0]["data_uri"].startswith("data:image/png;base64,")
+
+    # dash.tree_preview status / run / snap / appearance / stop
+    monkeypatch.setattr(ios, "run_app", lambda _p: {"ok": True, "sim_udid": "SIM-AX", "bundle_id": "dev.acme.ax", "crashes": []})
+    monkeypatch.setattr(ios, "snap_matrix", lambda _p, **_kw: {"ok": True, "evidence": str(vdir / "evidence.html")})
+    monkeypatch.setattr(ios, "sim_action", lambda _act, _p: {"ok": True})
+    monkeypatch.setattr(ios, "find_crashes", lambda _p, **_kw: {"ok": True, "crashes": []})
+    st = dash.tree_preview(str(ws), json.dumps({"action": "status"}))
+    assert st["ok"] is True and st["platform"] == "ios" and len(st["shots"]) == 1
+    assert dash.tree_preview(str(ws), json.dumps({"action": "run"}))["ok"] is True
+    assert dash.tree_preview(str(ws), json.dumps({"action": "snap"}))["ok"] is True
+    assert dash.tree_preview(str(ws), json.dumps({"action": "stop"}))["ok"] is True
