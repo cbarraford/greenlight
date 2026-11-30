@@ -131,6 +131,8 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
             "claude": ["--tools", "", "--no-session-persistence"],
             "codex": ["-c", "sandbox_mode=read-only"],
             "opencode": [],
+            # Headless Gemini refuses to start in an untrusted folder (FatalUntrustedWorkspaceError);
+            # ask() runs it in a fresh 0700 empty tempdir under STATE so --skip-trust loads no repo .gemini/.env.
             "gemini": ["--approval-mode", "default", "--skip-trust"],
             "agy": [],
             "pi": None,
@@ -683,6 +685,9 @@ def _emit_fallback(from_h: str, to_h: str, to_model: str | None, reason: str) ->
     diag.event("model_fallback", harness=from_h, to=to_h, model=tok_model if diag.token(tok_model) else "custom", reason=reason)
 
 
+_TOOLLESS_ISOLATE_CWD = frozenset({"opencode", "gemini", "agy"})
+
+
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=()):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
@@ -693,7 +698,14 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
     ordered, skipped = order_by_availability(chain)
     if ordered[0][0] != chain[0][0]:
         _emit_fallback(chain[0][0], ordered[0][0], ordered[0][1], skipped.get(chain[0][0], "usage_cap"))
-    with tempfile.TemporaryDirectory(prefix="greenlight-llm-") as empty:
+    tmp_dir = greenlight.STATE / "tmp"
+    tmp_root: Path | None = tmp_dir
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(tmp_dir, 0o700)
+    except OSError:
+        tmp_root = None
+    with tempfile.TemporaryDirectory(prefix="greenlight-llm-", dir=tmp_root) as empty:
         for idx, (h, m, eff) in enumerate(ordered):
             has_next = idx + 1 < len(ordered)
             try:
@@ -703,8 +715,10 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
                     _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "unavailable")
                     continue
                 raise
+            # Harnesses without a native tool-disable flag always run in an isolated empty tempdir.
+            run_cwd = empty if h in _TOOLLESS_ISOLATE_CWD else (cwd or empty)
             try:
-                p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=timeout, cwd=cwd or empty)
+                p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=timeout, cwd=run_cwd)
             except FileNotFoundError:
                 if has_next:
                     _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")

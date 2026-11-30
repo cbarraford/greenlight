@@ -1,25 +1,14 @@
 """Deterministic property-based & fuzz invariant tests across critical Greenlight parsers and guards."""
 import json
-import os
 import random
 import string
-import sys
-import tempfile
 import time
-from pathlib import Path
 
-_BOOT = tempfile.mkdtemp(prefix="gl-props-")
-os.environ.setdefault("GREENLIGHT_HOME", _BOOT)
-os.environ.setdefault("GREENLIGHT_ME", "octo")
-
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-
-import ade_common  # noqa: E402
-import audit  # noqa: E402
-import auto  # noqa: E402
-import diag  # noqa: E402
-import dwim  # noqa: E402
+import ade_common
+import audit
+import auto
+import diag
+import dwim
 
 
 def test_property_cron_due_invariants():
@@ -93,7 +82,9 @@ def test_property_audit_secrets_resists_line_separator_obfuscation():
     ]
     for sep in seps:
         for tok in tokens:
-            diff = f"diff --git a/x.py b/x.py\n@@ -0,0 +1,2 @@\n+safe{sep}+{tok}\n"
+            # Non-LF separators must NOT have a second '+' after sep: str.splitlines() would drop the token line if regressed.
+            prefix = "+" if "\n" in sep else ""
+            diff = f"diff --git a/x.py b/x.py\n@@ -0,0 +1,2 @@\n+safe{sep}{prefix}{tok}\n"
             hits = audit.secrets(diff, diff=True)
             assert hits, f"audit.secrets missed token {tok!r} with separator {sep!r}"
 
