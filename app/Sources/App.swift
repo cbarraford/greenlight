@@ -1964,11 +1964,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let who = greenlight.wsName(path: path), h = workspaceHost(path: path, fallback: winHost)
             if op != "info" && op != "diff" { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
             ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
-                onLine: { out += $0 }, onExit: { [weak self] code in
+                onLine: { out += $0 }, onExit: { [weak self, weak from] code in
                 if op != "info" && op != "diff" { chief.acted(who, actedVerb[op] ?? op, code, out); self?.pushTrees() }
                 let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                     ?? ["op": op, "path": path, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
-                from.callJS("window.mc && mc.tree", [obj])
+                from?.callJS("window.mc && mc.tree", [obj])
             })
         }
         // The workspace page's Diff past its cut: Open in editor (Zed, Cursor or VS Code), on the workspace's host, as the Basement's
@@ -3514,8 +3514,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 })
         case "suggest":  // the sidebar card's next-step button: dash.py suggest (cached per state), answered with term.suggest
             if let name = b["name"] as? String, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil { suggest(name) }
-        case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff <path>, answered with term.tree(json)
-            guard let op = b["op"] as? String, sidebarOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 8192, let path = b["path"] as? String,
+        case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path>, answered with term.tree(json)
+            guard let op = b["op"] as? String, sidebarOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 20000, let path = b["path"] as? String,
                   path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") else { return }
             var out = ""
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)

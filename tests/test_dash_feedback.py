@@ -98,6 +98,9 @@ try:
     assert dash.tree_hold("/w/fix-a", False)["goal"] == "Ship it, until Friday (parked)"  # park stays: a separate toggle
     _cur["comment"] = "security-hold rollout"  # a name, not an instruction: Hold adds one
     assert dash.tree_hold("/w/fix-a", True)["goal"] == "security-hold rollout (hold)"
+    _cur["comment"] = "g" * 500  # at the 500-char cap: "(hold)" still fits and isn't cut off
+    res = dash.tree_hold("/w/fix-a", True)
+    assert res["hold"] is True and res["goal"].endswith("(hold)") and len(res["goal"]) <= 500, res
 finally:
     dash.tree, dash.tree_goal = _tree, _goal
 

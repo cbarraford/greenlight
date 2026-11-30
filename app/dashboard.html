@@ -99,7 +99,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg{display:inline-flex;padding:2px;border-radius:var(--r-1);background:var(--fill)}
 .seg button{height:24px;padding:0 var(--sp-3);border:0;border-radius:var(--r-0);background:none;font-size:var(--fs-2);font-weight:500;color:var(--text2)}
 .seg button:hover{color:var(--text)}
-.seg button[aria-pressed=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
+.seg button[aria-pressed=true],.seg button[aria-checked=true]{background:light-dark(var(--sheet),var(--ds-element-active));color:var(--text);box-shadow:var(--shadow-sm)}
 .search.proj{width:auto;max-width:160px;padding:0 var(--sp-2)}
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
@@ -938,16 +938,21 @@ const GLDiff = (() => {
   function ico(name, px){ return typeof dsIcon === "function" ? dsIcon(name, px) : el("span") }
   function btn(cls, text, on, icon){ const b = el("button", cls); b.type = "button"; if (icon) b.append(ico(icon, 14)); if (text) b.append(text); b.onclick = on; return b }
 
-  /* dash.py's patch → [{path, add, del, status, hunks: [{head, lines: [{k: " "|"+"|"-", t, o, n}]}], note}], in o.files' order;
+  const renamed = p => p.replace(/\{[^{}]* => ([^{}]*)\}/g, "$1").split(" => ").pop().replace(/\/+/g, "/").replace(/^\//, "");  // numstat's dir/{old => new}
+  /* dash.py's patch → [{path, label, add, del, status, hunks: [{head, lines: [{k: " "|"+"|"-", t, o, n}]}], note}], in o.files' order;
      a file listed with no patch section (binary, past the cut) keeps its row with no hunks */
   function parse(o){
     const files = [], by = new Map(), list = Array.isArray(o.files) ? o.files : [];
-    list.forEach(([path, a, d], i) => { const f = {path, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) });
+    list.forEach(([raw, a, d], i) => {
+      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""};
+      files.push(f); by.set(path, f); by.set(raw, f);
+    });
     let f = null, hk = null, on = 0, nn = 0;
     for (const l of String(o.patch || "").split("\n")) {
       if (l.startsWith("diff --git ")) {
-        const path = l.replace(/^diff --git a\/.* b\//, "");
-        f = by.get(path); if (!f) { f = {path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
+        const dm = l.match(/^diff --git (?:"a\/.*?"|a\/.*) (?:"b\/(.*)"|b\/(.*))$/);
+        const path = dm ? (dm[1] ?? dm[2]) : l.replace(/^diff --git a\/.* b\//, "");
+        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
       if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
@@ -1026,7 +1031,11 @@ const GLDiff = (() => {
       lb.textContent = `Note to ${who()} on ${ref(n)}`; ta.setAttribute("aria-label", `Note on ${ref(n)}`);
       ta.oninput = () => { n.text = ta.value; count() };
       ta.onkeydown = e => { if (e.key === "Escape" && !ta.value.trim()) { e.stopPropagation(); x.click() } };
-      const x = btn("lite", "Remove", () => { notes.splice(notes.indexOf(n), 1); box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel")); count() });
+      const x = btn("lite", "Remove", () => {
+        const i = notes.indexOf(n); if (i >= 0) notes.splice(i, 1);
+        box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        notes.forEach(m => { if (m.end != null) mark(m) }); count();
+      });
       col.append(lb, ta); box.append(col, x); (r.closest(".dl2") || r).after(box); return ta;
     };
     const rowOf = (f, side, n) => rows.get(`${f}|${side}|${n}`);
@@ -1044,15 +1053,21 @@ const GLDiff = (() => {
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
       const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
     };
-    const mark = n => { for (let i = n.at; i <= (n.end ?? n.at); i++) rowOf(n.f, n.side, i)?.classList.add("sel") };
+    const mark = n => {
+      const hi = n.end ?? n.at;
+      if (hi - n.at <= 2000) { for (let i = n.at; i <= hi; i++) rowOf(n.f, n.side, i)?.classList.add("sel"); return }
+      const pre = `${n.f}|${n.side}|`;
+      rows.forEach((r, k) => { if (k.startsWith(pre)) { const i = +k.slice(pre.length); if (i >= n.at && i <= hi) r.classList.add("sel") } });
+    };
     const line = (f, x, side) => {  // one row: its gutter number and the line, + or − kept (colour is never the only signal)
       const r = el("div", "dl" + (x ? x.k === "+" ? " ad" : x.k === "-" ? " rm" : "" : " nil"));
       if (!x) return r;
-      const s = side || (x.k === "-" ? "old" : "new"), at = s === "old" ? x.o : x.n;
-      r.append(el("i", "", String(at ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
+      const s = x.k === "-" ? "old" : "new", at = s === "old" ? x.o : x.n, numAt = (side || s) === "old" ? x.o : x.n;  // context lines anchor to "new" on both sides of Split so notes survive layout switches
+      r.append(el("i", "", String(numAt ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
       r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
       r.onclick = e => pick(e, f.path, s, at);
-      rows.set(`${f.path}|${s}|${at}`, r); return r;
+      if (side !== "old" || x.k === "-") rows.set(`${f.path}|${s}|${at}`, r);
+      return r;
     };
     function draw(){
       rows.clear(); nn.clear(); heads.clear(); view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
@@ -1065,7 +1080,7 @@ const GLDiff = (() => {
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
         const cb = el("input"); cb.type = "checkbox"; cb.checked = v; cb.onchange = () => toggleViewed(f, cb.checked);
         const lbl = el("label", "dvc"); lbl.append(cb, "Viewed"); lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
-        hd.append(chev, stv, el("span", "fp", f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
+        hd.append(chev, stv, el("span", "fp", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
         sec.append(hd); heads.set(f.path, hd);
         if (!shut) {
           for (const hk of f.hunks) {
@@ -1078,7 +1093,7 @@ const GLDiff = (() => {
         }
         view.append(sec);
         const b = el("button", v ? "vw" : ""); b.type = "button"; b.title = `${STATUS[k] || k}${v ? " · viewed" : ""}`;
-        b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
+        b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
         const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c); b.append(c, v ? ico("check", 12) : el("span", "ck"));
         b.onclick = () => { hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true}) }; nav.append(b);
       }
@@ -2186,7 +2201,7 @@ function mrFacts(p, ml){
   const mr = p.mr || {};
   if (!mr.iid) return h("section", {class:"panel"}, h("h2", {}, "Workspace"), h("dl", {class:"facts"},
     h("dt", {}, "Branch"), h("dd", {class:"mono"}, p.branch || p.name), h("dt", {}, "Project"), h("dd", {}, p.project || "none"),
-    p.host ? [h("dt", {}, "Host"), h("dd", {}, hostFact(p))] : null, h("dt", {}, "Goal"), h("dd", {}, p.goal || "No goal in the Orca comment.")));
+    p.host ? [h("dt", {}, "Host"), h("dd", {}, hostFact(p))] : null, h("dt", {}, "Goal"), h("dd", {}, pageGoal(p) || "No goal in the Orca comment.")));
   const [ci, tn, ic] = ciSay(ml, mr), cis = h("span", {class:"fv", style: tn ? `color:${ink({ok:"--green", run:"--blue", bad:"--red"}[tn])}` : null},
     icon(ic, 14), (tn === "run" ? "running" : tn === "bad" ? "failed" : tn === "ok" ? "passed" : "") + (tn && arr(ml.jobs).length ? " · " : "") + (arr(ml.jobs).length || !tn ? ci : ""));
   const appr = ml.approved_by || [], need = Math.max(mr.approvals_required || 0, appr.length), un = ml.unresolved != null ? ml.unresolved : mr.threads || 0;
@@ -2269,7 +2284,8 @@ function renderPage(main){
    Steward and Park through their own messages. The Diff tab is app/diff.js on dash.py tree diff; its notes go to the agent
    with dash.py tree feedback, which types them into its live pane, or starts one with them when it's idle. */
 const HOLD_RE = /(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])/i;  // greenlight.HOLD_RE: a merge hold in the goal
-const pageGoal = p => String(p.goal_live || p.goal || "");
+const pageGoal = p => String(typeof p.goal_live === "string" ? p.goal_live : p.goal || "");
+const badTreePath = path => !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d./@+-]{1,300}$/u.test(path || "") || path.includes("..");  // the app drops these without a reply (App.swift)
 const pageNotes = new Map();  // path → the Diff's notes, kept until they're sent
 function pageBar(p){
   const pg = ui.page, mv = arr(p.moves), mr = p.mr || {}, ref = mr.iid ? mrRef(mr) : "", busy = !!ui.acting[p.name];
@@ -2300,14 +2316,20 @@ function pageBar(p){
         onclick: () => { pg.goal = pg.goal ? null : {draft: pageGoal(p), saving: false}; render(); if (pg.goal) document.getElementById("wp-goaltext")?.focus() }}, icon("edit", 13), "Edit goal"),
       tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
-      tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => { park([p.name], !parked); render() }),
+      tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
-        () => { pg.holding = true; post({cmd: "tree", op: "hold", path: p.path, text: held ? "off" : "on"}); render() }, pg.holding),
+        () => { if (badTreePath(p.path)) return note("Couldn't change the hold", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+          pg.holding = true; post({cmd: "tree", op: "hold", path: p.path, text: held ? "off" : "on"}); render() }, pg.holding),
       h("button", {type:"button", id:"wp-del", class:"btn sm" + (pg.del ? " on" : ""), "aria-expanded": String(!!pg.del), title: "Delete the worktree (its branch stays)",
-        onclick: () => { if (pg.del) pg.del = null; else { pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}) } render() }}, icon("trash", 13), "Delete")));
+        onclick: () => { if (pg.del) pg.del = null; else if (badTreePath(p.path)) return note(`Couldn't delete ${p.name}`, "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+          else { pg.del = {loading: true}; post({cmd: "tree", op: "info", path: p.path}) } render() }}, icon("trash", 13), "Delete")));
 }
 function goalBox(p){
-  const g = ui.page.goal, save = () => { const v = " ".join ? null : null; if (g.saving) return; g.saving = true; post({cmd: "tree", op: "goal", path: p.path, text: g.draft.trim()}); render() };
+  const g = ui.page.goal, save = () => {
+    if (g.saving) return;
+    if (badTreePath(p.path)) return note("Couldn't save the goal", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+    g.saving = true; post({cmd: "tree", op: "goal", path: p.path, text: g.draft.trim()}); render();
+  };
   const cancel = () => { ui.page.goal = null; render() };
   return h("form", {class:"panel wgoal", onsubmit: e => { e.preventDefault(); save() }},
     h("label", {for:"wp-goaltext", class:"sect"}, "Goal"),
@@ -2346,20 +2368,20 @@ function pageTabs(p){
 }
 function loadDiff(p, mode = (ui.page.diff && ui.page.diff.mode) || localGet("gl.diff.compare") || "branch"){
   localSet("gl.diff.compare", mode);
-  const bad = !/^\/[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200c\u200d./@+-]{1,300}$/u.test(p.path || "") || p.path.includes("..");  // the app drops these without a reply (App.swift), as act() says
+  const bad = badTreePath(p.path);
   ui.page.diff = {path: p.path, mode, loading: !bad, inst: null, err: bad ? "Greenlight can't read a workspace at this path (spaces or unusual characters)." : null, sending: false};
   if (!bad) post({cmd: "tree", op: "diff", path: p.path, text: mode});
 }
 function diffHint(p){
-  const who = agentMeta(p.agent.type).name, st = p.agent.state;
+  const a = p.agent || {}, who = agentMeta(a.type).name, st = a.state;
   return st === "waiting" ? [`${who} is waiting on a question: answer it, then send`, true] : st === "working" ? [`Queued for ${who}: it reads them when its turn ends`, false]
     : st === "done" ? [`Typed into ${who}'s prompt and sent`, false] : [`Starts ${who} in this workspace with them`, false];
 }
 function diffPanel(p){
-  const pg = ui.page, d = pg.diff || {}, o = d.o || {}, [hint, blocked] = diffHint(p), who = agentMeta(p.agent.type).name;
+  const pg = ui.page, d = pg.diff || {}, o = d.o || {}, [hint, blocked] = diffHint(p), who = agentMeta((p.agent || {}).type).name;
   const k = d.inst ? d.inst.notes.filter(n => String(n.text || "").trim()).length : 0;
   const seg = h("div", {class:"seg", role:"radiogroup", "aria-label":"Compare"}, [["Uncommitted", "head"], [`Branch vs ${o.base || "its base"}`, "branch"]].map(([t, m]) =>
-    h("button", {type:"button", role:"radio", "aria-checked": String(d.mode === m), "aria-pressed": String(d.mode === m), disabled: !!d.loading, onclick: () => { loadDiff(p, m); render() }}, t)));
+    h("button", {type:"button", role:"radio", "aria-checked": String(d.mode === m), disabled: !!d.loading, onclick: () => { loadDiff(p, m); render() }}, t)));
   const send = h("button", {type:"button", id:"wp-dsend", class:"btn sm primary", disabled: !k || blocked || !!d.sending, title: hint,
     onclick: () => sendNotes(p)}, d.sending ? "Sending\u2026" : k ? `Send ${k} note${k > 1 ? "s" : ""} to ${who}` : `Send notes to ${who}`);
   const body = d.loading ? h("div", {class:"wdload", role:"status"}, h("i", {class:"spin"}), " Loading the diff\u2026")
@@ -2376,9 +2398,9 @@ function diffShown(o){  // dash.py tree diff answered: the workbench, its notes 
   d.loading = false;
   if (o.error) { d.err = o.error; render(); return }
   const notes = pageNotes.get(o.path) || []; pageNotes.set(o.path, notes);
-  d.o = o; d.inst = GLDiff.mount(o, {ws: o.path, notes, page: true, who: () => agentMeta((puckOf(pg.name) || p).agent.type).name, editor: "editor",
+  d.o = o; d.inst = GLDiff.mount(o, {ws: o.path, notes, page: true, who: () => agentMeta(((puckOf(pg.name) || p).agent || {}).type).name, editor: "editor",
     onEditor: () => post({cmd: "edit", path: o.path}),
-    onChange: n => { const b = document.getElementById("wp-dsend"), hi = document.getElementById("wp-dhint"), q = puckOf(pg.name) || p, [hint, blocked] = diffHint(q), w = agentMeta(q.agent.type).name;
+    onChange: n => { const b = document.getElementById("wp-dsend"), hi = document.getElementById("wp-dhint"), q = puckOf(pg.name) || p, [hint, blocked] = diffHint(q), w = agentMeta((q.agent || {}).type).name;
       if (b && !d.sending) { b.disabled = !n || blocked; b.textContent = n ? `Send ${n} note${n > 1 ? "s" : ""} to ${w}` : `Send notes to ${w}` }
       if (hi) hi.textContent = n ? hint : "Click a line to leave a note \u00b7 Shift-click another for a range" }});
   render();
@@ -2386,11 +2408,13 @@ function diffShown(o){  // dash.py tree diff answered: the workbench, its notes 
 function sendNotes(p){
   const d = ui.page.diff; if (!d || !d.inst || d.sending) return;
   if (!d.inst.notes.some(n => String(n.text || "").trim())) return;
-  d.sending = true; post({cmd: "tree", op: "feedback", path: p.path, text: d.inst.payload()}); render();
+  if (badTreePath(p.path)) return note("The notes didn't send", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
+  d.sending = true; post({cmd: "tree", op: "feedback", path: p.path, text: d.inst.payload().slice(0, 16000)}); render();
 }
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
 function pageTree(o){
   const pg = ui.page, p = pg && puckOf(pg.name), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
+  const setLiveGoal = g => { p.goal_live = g; const raw = puckOf(pg.name, true); if (raw) raw.goal_live = g };
   if (o.op === "diff") return diffShown(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
@@ -2403,13 +2427,13 @@ function pageTree(o){
   if (o.op === "goal") {
     if (mine && pg.goal) pg.goal.saving = false;
     if (o.error) { note("Couldn't save the goal", o.error, true); render(); return }
-    if (mine) { if (pg.goal) p.goal_live = pg.goal.draft.trim(); pg.goal = null }
+    if (mine) { if (pg.goal) setLiveGoal(pg.goal.draft.trim()); pg.goal = null }
     note("Goal saved", "Greenlight steers by it from its next scan"); render(); return;
   }
   if (o.op === "hold") {
     if (mine) pg.holding = false;
     if (o.error) { note("Couldn't change the hold", o.error, true); render(); return }
-    if (mine && o.goal != null) p.goal_live = o.goal;
+    if (mine && o.goal != null) setLiveGoal(o.goal);
     note(o.hold ? `${who} is held` : `Released the hold on ${who}`, o.hold ? "Greenlight won't merge it" : "Greenlight may merge it when it's ready"); render(); return;
   }
   if (o.op === "info") {

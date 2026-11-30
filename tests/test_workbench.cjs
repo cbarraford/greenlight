@@ -293,6 +293,60 @@ test("replies for another workspace's page don't land on this one; dark mode ren
   assert.notEqual(bg, fg); assert.notEqual(bg, "rgba(0, 0, 0, 0)", "diff.add has a fill");
 });
 
+test("edge cases: renamed files don't duplicate, split context notes survive layout switch, removing one range keeps others, empty goal/hold clears live state", async page => {
+  // renamed file in numstat matches diff --git destination without duplicating the file or viewed count
+  const renPatch = "diff --git a/dir/old.py b/dir/new.py\nsimilarity index 80%\nrename from dir/old.py\nrename to dir/new.py\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n";
+  const renDiff = {op: "diff", path: "/w/feat-x", mode: "branch", base: "main", head: "c".repeat(40), cut: false,
+    files: [["dir/{old.py => new.py}", "1", "1"]], status: ["R"], patch: renPatch};
+  await openDiff(page, "feat-x", renDiff);
+  assert.equal(await page.$$eval("#main .dff", s => s.length), 1, "renamed file appears once");
+  assert.equal(await page.$eval("#main .dff .fp", e => e.textContent), "dir/{old.py => new.py}");
+  assert.equal(await page.$eval("#main .dvw", e => e.textContent), "0 / 1 viewed");
+  await page.click("#main .dl.ad"); await page.fill("#main .dn textarea", "check rename");
+  assert.match(await page.$eval("#main .dn .lb", e => e.textContent), /dir\/new\.py:2$/, "note anchors to destination path");
+
+  // split mode: clicking a context line on the left side anchors as normal line (not removed) and survives switching to Unified
+  await openDiff(page, "feat-x", DIFF);
+  await page.click("#main .gldiff .seg button[data-layout=split]");
+  await page.click("#main .dff:first-child .dl2 >> nth=0 >> .dl >> nth=0");  // left side of context line 1
+  await page.fill("#main .dn textarea", "context note");
+  assert.equal(await page.$eval("#main .dn .lb", e => e.textContent), "Note to Claude on src/a.py:1");
+  await page.click("#main .gldiff .seg button[data-layout=unified]");
+  assert.equal(await page.$$eval("#main .dn textarea", ts => ts.map(t => t.value)).then(a => a.includes("context note")), true, "context note survives Split -> Unified");
+
+  // removing one range note preserves .sel highlight on a second range note
+  await page.click("#main .dff:first-child .dl.ad >> nth=0");
+  await page.click("#main .dff:first-child .dl.ad >> nth=1", {modifiers: ["Shift"]});
+  await page.keyboard.type("range one");
+  await page.click("#main .dff:first-child .dl.rm >> nth=0");
+  await page.click("#main .dff:first-child .dl.rm >> nth=1", {modifiers: ["Shift"]});
+  await page.keyboard.type("range two");
+  assert.equal(await page.$$eval("#main .dl.sel", rs => rs.length), 4, "both ranges highlighted");
+  await page.click("#main .dn:has(textarea) >> nth=1 >> button:has-text('Remove')");  // remove range one
+  assert.equal(await page.$$eval("#main .dl.sel", rs => rs.length), 2, "remaining range stays highlighted");
+
+  // clearing a goal or releasing a hold-only goal clears pageGoal and mrFacts instead of falling back to stale p.goal
+  await page.evaluate(() => {
+    const p = puckOf("deploy-z"); p.goal = "(hold)"; p.goal_live = "(hold)";
+    const raw = puckOf("deploy-z", true); if (raw) { raw.goal = "(hold)"; raw.goal_live = "(hold)" }
+    openPage("deploy-z");
+  });
+  assert.equal(await page.$eval("#wp-hold", b => b.getAttribute("aria-pressed")), "true");
+  await page.click("#wp-hold");
+  await page.evaluate(() => window.mc.tree({op: "hold", path: "/w/deploy-z", ok: true, goal: "", hold: false}));
+  assert.equal(await page.$eval("#wp-hold", b => b.getAttribute("aria-pressed")), "false", "empty goal_live doesn't fall back to stale p.goal");
+  assert.match(await page.textContent("#main .facts"), /No goal in the Orca comment/);
+
+  // invalid workspace path fails cleanly with toast instead of hanging
+  await page.evaluate(() => {
+    const p = puckOf("deploy-z"); p.path = "/w/has space";
+    openPage("deploy-z");
+  });
+  await page.click("#wp-del");
+  assert.equal(await page.$("#main .wdel"), null, "bad path refuses Delete instead of hanging");
+  assert.match(await page.textContent(".toast"), /Couldn't delete deploy-z/);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

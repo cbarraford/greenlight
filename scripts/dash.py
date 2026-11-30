@@ -1857,12 +1857,12 @@ def feedback(path, text):
 def tree_hold(path, on):
     """The page's Hold toggle: a merge hold in the goal (greenlight never merges a held MR), added as "(hold)" or taken out."""
     _, w = tree(path)
-    goal = w.get("comment") or ""
+    goal = " ".join((w.get("comment") or "").split())
     if on and not greenlight.HOLD_RE.search(goal):
-        goal = f"{goal} (hold)"
+        goal = f"{goal[:493].rstrip()} (hold)".strip()
     elif not on:
-        goal = re.sub(r"\(\s*\)", "", greenlight.HOLD_RE.sub("", goal))
-    goal = " ".join(goal.split())[:500]
+        goal = " ".join(re.sub(r"\(\s*\)", "", greenlight.HOLD_RE.sub("", goal)).split())
+    goal = goal[:500]
     return {**tree_goal(path, goal), "goal": goal, "hold": bool(greenlight.HOLD_RE.search(goal))}
 
 

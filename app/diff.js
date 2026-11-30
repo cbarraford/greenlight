@@ -18,16 +18,21 @@ const GLDiff = (() => {
   function ico(name, px){ return typeof dsIcon === "function" ? dsIcon(name, px) : el("span") }
   function btn(cls, text, on, icon){ const b = el("button", cls); b.type = "button"; if (icon) b.append(ico(icon, 14)); if (text) b.append(text); b.onclick = on; return b }
 
-  /* dash.py's patch → [{path, add, del, status, hunks: [{head, lines: [{k: " "|"+"|"-", t, o, n}]}], note}], in o.files' order;
+  const renamed = p => p.replace(/\{[^{}]* => ([^{}]*)\}/g, "$1").split(" => ").pop().replace(/\/+/g, "/").replace(/^\//, "");  // numstat's dir/{old => new}
+  /* dash.py's patch → [{path, label, add, del, status, hunks: [{head, lines: [{k: " "|"+"|"-", t, o, n}]}], note}], in o.files' order;
      a file listed with no patch section (binary, past the cut) keeps its row with no hunks */
   function parse(o){
     const files = [], by = new Map(), list = Array.isArray(o.files) ? o.files : [];
-    list.forEach(([path, a, d], i) => { const f = {path, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) });
+    list.forEach(([raw, a, d], i) => {
+      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""};
+      files.push(f); by.set(path, f); by.set(raw, f);
+    });
     let f = null, hk = null, on = 0, nn = 0;
     for (const l of String(o.patch || "").split("\n")) {
       if (l.startsWith("diff --git ")) {
-        const path = l.replace(/^diff --git a\/.* b\//, "");
-        f = by.get(path); if (!f) { f = {path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
+        const dm = l.match(/^diff --git (?:"a\/.*?"|a\/.*) (?:"b\/(.*)"|b\/(.*))$/);
+        const path = dm ? (dm[1] ?? dm[2]) : l.replace(/^diff --git a\/.* b\//, "");
+        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
       if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
@@ -106,7 +111,11 @@ const GLDiff = (() => {
       lb.textContent = `Note to ${who()} on ${ref(n)}`; ta.setAttribute("aria-label", `Note on ${ref(n)}`);
       ta.oninput = () => { n.text = ta.value; count() };
       ta.onkeydown = e => { if (e.key === "Escape" && !ta.value.trim()) { e.stopPropagation(); x.click() } };
-      const x = btn("lite", "Remove", () => { notes.splice(notes.indexOf(n), 1); box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel")); count() });
+      const x = btn("lite", "Remove", () => {
+        const i = notes.indexOf(n); if (i >= 0) notes.splice(i, 1);
+        box.remove(); root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        notes.forEach(m => { if (m.end != null) mark(m) }); count();
+      });
       col.append(lb, ta); box.append(col, x); (r.closest(".dl2") || r).after(box); return ta;
     };
     const rowOf = (f, side, n) => rows.get(`${f}|${side}|${n}`);
@@ -124,15 +133,21 @@ const GLDiff = (() => {
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
       const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
     };
-    const mark = n => { for (let i = n.at; i <= (n.end ?? n.at); i++) rowOf(n.f, n.side, i)?.classList.add("sel") };
+    const mark = n => {
+      const hi = n.end ?? n.at;
+      if (hi - n.at <= 2000) { for (let i = n.at; i <= hi; i++) rowOf(n.f, n.side, i)?.classList.add("sel"); return }
+      const pre = `${n.f}|${n.side}|`;
+      rows.forEach((r, k) => { if (k.startsWith(pre)) { const i = +k.slice(pre.length); if (i >= n.at && i <= hi) r.classList.add("sel") } });
+    };
     const line = (f, x, side) => {  // one row: its gutter number and the line, + or − kept (colour is never the only signal)
       const r = el("div", "dl" + (x ? x.k === "+" ? " ad" : x.k === "-" ? " rm" : "" : " nil"));
       if (!x) return r;
-      const s = side || (x.k === "-" ? "old" : "new"), at = s === "old" ? x.o : x.n;
-      r.append(el("i", "", String(at ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
+      const s = x.k === "-" ? "old" : "new", at = s === "old" ? x.o : x.n, numAt = (side || s) === "old" ? x.o : x.n;  // context lines anchor to "new" on both sides of Split so notes survive layout switches
+      r.append(el("i", "", String(numAt ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
       r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
       r.onclick = e => pick(e, f.path, s, at);
-      rows.set(`${f.path}|${s}|${at}`, r); return r;
+      if (side !== "old" || x.k === "-") rows.set(`${f.path}|${s}|${at}`, r);
+      return r;
     };
     function draw(){
       rows.clear(); nn.clear(); heads.clear(); view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
@@ -145,7 +160,7 @@ const GLDiff = (() => {
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
         const cb = el("input"); cb.type = "checkbox"; cb.checked = v; cb.onchange = () => toggleViewed(f, cb.checked);
         const lbl = el("label", "dvc"); lbl.append(cb, "Viewed"); lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
-        hd.append(chev, stv, el("span", "fp", f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
+        hd.append(chev, stv, el("span", "fp", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
         sec.append(hd); heads.set(f.path, hd);
         if (!shut) {
           for (const hk of f.hunks) {
@@ -158,7 +173,7 @@ const GLDiff = (() => {
         }
         view.append(sec);
         const b = el("button", v ? "vw" : ""); b.type = "button"; b.title = `${STATUS[k] || k}${v ? " · viewed" : ""}`;
-        b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
+        b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
         const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c); b.append(c, v ? ico("check", 12) : el("span", "ck"));
         b.onclick = () => { hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true}) }; nav.append(b);
       }
