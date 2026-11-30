@@ -1113,6 +1113,40 @@ test("list: Enter or Space on a row opens it; Enter on its Answer button doesn't
   assert.notEqual(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
 });
 
+test("menu bar glance: a count opens the list filtered to it, its chip clears it; task opens New task; unknown keys do nothing", async page => {
+  await page.evaluate(s => {
+    const merge = JSON.parse(JSON.stringify(s.pucks[1])); Object.assign(merge, {name: "plan-m", path: "/w/plan-m", state: "raised", step: "merge", sig: "m"});
+    merge.agent.state = "idle"; mc.update({...s, pucks: [...s.pucks, merge]});
+    ui.page = {name: "plan-b"}; render();
+  }, JSON.parse(JSON.stringify(SNAP)));
+  const rows = () => page.$$eval("#main .lrow[data-name]", es => es.map(e => e.dataset.name).sort());
+  await page.evaluate(() => mc.glance("you"));
+  assert.equal(await page.evaluate(() => [ui.view, ui.listOnly, ui.page]).then(JSON.stringify), JSON.stringify(["list", "you", null]), "a page in the way closes");
+  assert.deepEqual(await rows(), ["plan-a", "plan-m"], "needs you: needs and your move");
+  assert.equal(await page.textContent(".lchip[aria-pressed=true]"), "Needs you2");
+  await page.evaluate(() => mc.glance("merge"));
+  assert.deepEqual(await rows(), ["plan-m"], "ready to merge: at the merge step");
+  await page.evaluate(() => mc.glance("working"));
+  assert.deepEqual(await rows(), ["plan-b"], "a plain state filters as its own chip does");
+  assert.equal(await page.locator(".lchip[aria-pressed=true]").count(), 1, "no second chip for a state filter");
+  await page.evaluate(() => mc.glance("crashed"));
+  assert.deepEqual(await rows(), [], "0-count state filter matches nothing");
+  assert.equal(await page.textContent(".lchip[aria-pressed=true]"), "Crashed0", "0-count active state chip stays visible so it can be cleared");
+  await page.click(".lchip[aria-pressed=true]");
+  assert.equal(await page.evaluate(() => ui.listOnly), null, "clicking 0-count active chip clears it");
+  await page.evaluate(() => mc.glance("merge"));
+  await page.click(".lchip[aria-pressed=true]");
+  assert.equal(await page.evaluate(() => ui.listOnly), null, "its chip clears it");
+  assert.equal((await rows()).length, 3);
+  await page.evaluate(() => mc.glance("bogus"));
+  assert.equal(await page.evaluate(() => ui.listOnly), null);
+  await page.evaluate(r => { ui.answering = "plan-a"; render(); mc.glance("task"); mc.tasked(r) }, REPOS);
+  assert.ok(await sheet(page), "New task's sheet opens even if an Answer sheet was up");
+  await page.evaluate(() => mc.glance("you"));
+  assert.equal(await sheet(page), null, "a glance filter closes an open New task sheet");
+  assert.deepEqual(page._errs, []);
+});
+
 test("empty: no workspaces at all starts a task; a filter that hides them all offers Clear filters", async page => {
   await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
   assert.equal(await page.isDisabled("#bar .seg button >> nth=0"), true, "nothing to switch between");

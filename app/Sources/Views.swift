@@ -1158,6 +1158,10 @@ struct SettingsView: View {
             row("Name", "What the chat calls itself. ⌃⌥M shows or hides it from any app.") {
                 TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 220)
             }
+            row("Menu bar click", "Glance shows what needs you, plan usage and quick actions under the icon; right-click opens the menu. Window shows or hides Greenlight, and right-click opens the glance.") {
+                Picker("Menu bar click", selection: $c.menuClick) { Text("Glance").tag("glance"); Text("Window").tag("window") }
+                    .labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
             row("Dock icon", "Debug is the same icon with a grey light. Dev copies start on it.") {
                 HStack(spacing: DS.Space.s16) { ForEach(["Default", "Debug"], id: \.self) { dockTile($0, $0) } }
             }

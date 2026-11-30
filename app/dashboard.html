@@ -2035,18 +2035,24 @@ function listRow(p){
     listAgent(p),
     h("span", {class:"lage", style: mine ? `color:${ink("--orange")}` : null}, ago(p.agent.idle_h)));
 }
+/* the menu bar glance's filters beyond a single state (mc.glance): what needs you (needs or your move) and what's ready to merge */
+const LIST_GLANCE = {you: {label: "Needs you", glyph: "needs", keep: p => p.state === "needs" || p.state === "raised"},
+  merge: {label: "Ready to merge", glyph: "merge", keep: p => p.step === "merge" && p.state !== "done" && p.state !== "crashed"}};
+const listKeeps = p => !ui.listOnly || (LIST_GLANCE[ui.listOnly] ? LIST_GLANCE[ui.listOnly].keep(p) : p.state === ui.listOnly);
 function renderList(main){
   const all = shown(), n = counts(), by = LGROUP[ui.listBy] ? ui.listBy : "state";
   const list = h("div", {class:"list" + (main.clientWidth < 1100 ? " narrow" : "")});
   list.append(h("div", {class:"lsum"},
-    h("div", {class:"lchips"}, ORDER.filter(k => n[k]).map(k => h("button", {class:"lchip", "aria-pressed": String(ui.listOnly === k),
-        onclick: () => { ui.listOnly = ui.listOnly === k ? null : k; renderMain() }}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, n[k])))),
+    h("div", {class:"lchips"}, (g => g ? [h("button", {class:"lchip", "aria-pressed":"true", title:"Show every workspace",
+        onclick: () => { ui.listOnly = null; renderMain() }}, icon(g.glyph, 12, ""), g.label, h("b", {}, all.filter(g.keep).length))] : [])(LIST_GLANCE[ui.listOnly]),
+      ORDER.filter(k => n[k] || ui.listOnly === k).map(k => h("button", {class:"lchip", "aria-pressed": String(ui.listOnly === k),
+        onclick: () => { ui.listOnly = ui.listOnly === k ? null : k; renderMain() }}, stateGlyph(STATE[k]), STATE[k].label, h("b", {}, n[k] || 0)))),
     h("div", {class:"lgrp"}, "Group by",
       h("div", {class:"seg", role:"group", "aria-label":"Group by"}, [["state", "State"], ["project", "Project"], ["step", "Step"]].map(([k, t]) =>
         h("button", {"aria-pressed": String(by === k), onclick: () => { ui.listBy = k; localSet("listBy", k); renderMain() }}, t))),
       h("span", {id:"lshow"}))));
   list.append(h("div", {class:"lrow lhead", "aria-hidden":"true"}, h("span"), h("span", {}, "Merge request"), h("span", {}, "Lifecycle"), h("span", {}, "Signals"), h("span", {}, "Agent · next"), h("span", {style:"text-align:right"}, "Age")));
-  const ps = all.filter(p => matches(p) && (!ui.listOnly || p.state === ui.listOnly)), groups = new Map();
+  const ps = all.filter(p => matches(p) && listKeeps(p)), groups = new Map();
   if (ps.length < all.length) list.querySelector("#lshow").textContent = `${ps.length} of ${all.length}`;  // only when a filter hides some
   if (by === "state") ORDER.forEach(k => groups.set(k, []));
   for (const p of ps) { const k = LGROUP[by](p); groups.has(k) || groups.set(k, []); groups.get(k).push(p) }
@@ -4321,6 +4327,11 @@ window.mc = {
     render(); renderDock();
   },
   openPage(name){ openPage(name) },
+  glance(k){  // the menu bar glance: a count opens the list filtered to it; "task" opens New task
+    if (k === "task") { ui.answering = null; ui.out = null; taskSheet(); return }
+    if (!LIST_GLANCE[k] && !STATE[k]) return;
+    ui.page = null; ui.answering = null; ui.task.sheet = null; ui.out = null; ui.view = "list"; ui.listOnly = k; render();
+  },
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
   dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },

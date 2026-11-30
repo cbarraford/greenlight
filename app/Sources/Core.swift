@@ -369,6 +369,8 @@ final class Core: ObservableObject {
     // Settings' own light/dark toggle is gone: appearance is one setting for every window (§2.2).
     @Published var settingsRepo = ""  // the hover card's "Edit <repo>'s prompt…": Repositories opens on it
     @Published var orbsHidden = ud.bool(forKey: "orbsHidden") { didSet { ud.set(orbsHidden, forKey: "orbsHidden") } }
+    @Published var quiet = ud.bool(forKey: "quiet") { didSet { ud.set(quiet, forKey: "quiet") } }  // the glance's Quiet: no banners; questions still wait in the inbox
+    @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
     @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
     /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
     @Published var rideTime = ud.object(forKey: "rideTime") as? Double ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) { didSet { ud.set(rideTime, forKey: "rideTime") } }
@@ -1415,6 +1417,7 @@ final class Core: ObservableObject {
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false) {
         if selftest || uitest || devDir != nil { return }  // fake pings / --uitest shouldn't pop banners on the real Mac, nor a copy repeat Greenlight's
+        if ud.bool(forKey: "quiet") { return }  // every window's chat: the glance's Quiet: the inbox and the menu bar count still say what waits
         let c = UNMutableNotificationContent()
         c.title = title
         if let subtitle { c.subtitle = subtitle }
