@@ -72,6 +72,7 @@ LOG = greenlight.STATE / "log.jsonl"
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
 FIX_KIND = {"ci_green": "ci", "no_conflicts": "conflicts", "threads": "threads", "verified": "verify"}  # step → prompts/<kind>.md
 LOCK_BUSY = 75  # EX_TEMPFAIL: `tick --workspace` found another tick holding the lock; microtick.py retries it
+GATE_BUDGET = 360  # seconds a tick spends on one workspace's local gates (microtick kills a tick at 900): past it the step runs
 MAX_SAME_STEP = 3  # the third dispatch for one step is a fork, whatever the commit
 FORK = ["dispatch again", "hand it to the next agent", "ask the user"]
 BRIEF = """/goal {goal}
@@ -346,7 +347,8 @@ def _intake_context(r):
 
 def local_gate_failure(r, sha=None, phase="verify", target=None):
     """The lifecycle's local gates on this workspace's worktree (local_gates.py): the result when one failed, else None.
-    Only while the worktree holds the commit being judged; a gate that can't run at all never stops the step it guards."""
+    Only while the worktree holds exactly the commit being judged (a dirty worktree isn't that commit); a gate that can't
+    run at all, or runs out of the tick's GATE_BUDGET, never stops the step it guards."""
     path, mr = r.get("path"), r.get("mr") or {}
     sha = sha or mr.get("sha")
     if not path or not os.path.isdir(path):
@@ -355,10 +357,12 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
         import local_gates  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return None
-        res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD")
+        if local_gates.tree_of(path) != (local_gates._git(path, "rev-parse", "HEAD^{tree}") or "").strip():
+            return None  # uncommitted or untracked files: a result would judge them, not the commit
+        res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD", budget=GATE_BUDGET)
     except Exception:  # noqa: BLE001 - the verifier or the audit still runs: they check everything a gate would
         return None
-    return None if res["ok"] else res
+    return None if res["ok"] or (res["failed"] or {}).get("budget") else res
 
 
 def as_builder_fix(r, res):
@@ -367,7 +371,8 @@ def as_builder_fix(r, res):
     mr = r.get("mr") or {}
     v = {"phase": "fix", "defects": [local_gates.failure_text(res)],
          "evidence": "deterministic local gate before the fresh verifier; no verifier ran"}
-    return {**r, "mr": {**mr, "verify": v}}
+    nxt = {**(r.get("next") or {}), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
+    return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
 def launch(agent, wid, prompt, model=None):
