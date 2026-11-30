@@ -150,6 +150,7 @@ for err, want in (("GraphQL: Could not resolve to a Repository with the name 'ac
                   # wording fallback: only is_rate_limited() may say rate_limit, never a name
                   ("ERROR: project acme/rate-limiter not found", "not_found"),
                   ("could not find merge request 429 in acme/api", "other"),
+                  ("ERROR: project acme/token-svc not found", "not_found"),
                   ('no pull requests found for branch "fix-429"', "other"),
                   ("HTTP 404: Not Found (https://api.github.com/repos/acme/token-svc/pulls)", "not_found"),
                   ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth"),
@@ -168,6 +169,14 @@ for err, want in (("GraphQL: Could not resolve to a Repository with the name 'ac
                   ("HTTP 410: Gone (https://api.github.com/repos/o/r/pulls)", "rejected"),
                   ("HTTP 400: Bad Request", "rejected")):
     assert greenlight.forge_class(err) == want, (err, greenlight.forge_class(err))
+# a 520 (Cloudflare) on a read is retried like any 5xx; a write still isn't resent
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 520: <none>"), proc(0, out="ok")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"):
+    assert greenlight.run(["glab", "api", "projects"], tries=3) == "ok" and ran.call_count == 2
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 520: <none>"), proc(0, out="dup")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "-X", "POST", "projects/1/merge_requests/2/notes"], tries=1)
+assert ran.call_count == 1
 # a 404 whose URL holds "/502/" isn't a transient failure to retry
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="GET https://gitlab.example/api/v4/projects/502/"
                                                                        "merge_requests: 404 Not Found")) as ran, \
@@ -383,14 +392,20 @@ assert cache.get("gitlab", "p", 1, ["gitlab", "t"])["x"] == [1], "hits are copie
 assert cache.get("gitlab", "p", 1, ["gitlab", "other"]) is None
 assert greenlight.mr_fingerprint({"updatedAt": "t", "headRefOid": "s"})[0] == "github"
 assert greenlight.mr_fingerprint({"iid": 1}) is None
-# GitHub's updatedAt doesn't move when the base does or a review lands: those fields are in its fingerprint
-_gh = {"updatedAt": "t", "headRefOid": "s", "isDraft": False, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
-       "reviewDecision": "REVIEW_REQUIRED"}
-for field, val in (("mergeable", "CONFLICTING"), ("mergeStateStatus", "BEHIND"), ("reviewDecision", "APPROVED")):
+# GitHub's updatedAt doesn't move when a review lands or the base branch changes: those are in its fingerprint
+_gh = {"updatedAt": "t", "headRefOid": "s", "isDraft": False, "baseRefName": "main", "reviewDecision": "REVIEW_REQUIRED"}
+for field, val in (("reviewDecision", "APPROVED"), ("baseRefName", "develop")):
     assert greenlight.mr_fingerprint(_gh | {field: val}) != greenlight.mr_fingerprint(_gh), field
 with mock.patch.object(greenlight, "gh", return_value=[]) as _listing:
     greenlight.gh_open_prs("acme/widgets")
-assert {"mergeable", "mergeStateStatus", "reviewDecision"} <= set(_listing.call_args.args[-1].split(","))
+assert "reviewDecision" in _listing.call_args.args[-1].split(",")
+# mergeStateStatus times out 500-PR listings, so it isn't listed: a GitHub entry is reused for GITHUB_CACHE_TTL at most
+_ghc = greenlight.MrCache(full_scan=False, ttl=600, every=0)
+_ghc.put("github", "o/r", 1, ["github", "t"], {"state": "opened", "head_pipeline": {"status": "success"}})
+_ghc.put("gitlab", "o/r", 1, ["gitlab", "t"], {"state": "opened", "head_pipeline": {"status": "success"}})
+for _k in _ghc.entries:
+    _ghc.entries[_k]["at"] = time.time() - greenlight.GITHUB_CACHE_TTL - 1
+assert _ghc.get("github", "o/r", 1, ["github", "t"]) is None and _ghc.get("gitlab", "o/r", 1, ["gitlab", "t"]) is not None
 # ... and a failed GitHub run can be re-run without touching the listing: failed CI is never cached there
 _failed = {"state": "opened", "head_pipeline": {"status": "failed"}}
 assert greenlight.mr_reusable(_failed, "gitlab") and not greenlight.mr_reusable(_failed, "github")
@@ -546,6 +561,16 @@ with mock.patch.object(greenlight, "gl_all", side_effect=[greenlight._cmd_error(
         mock.patch.object(greenlight, "ping"):
     _failed = greenlight.list_projects(set(_pairs), notify=True)[4]  # sorted: gadgets lists first
 assert _failed == {("gitlab", "acme/gadgets"): "not_found", ("gitlab", "acme/widgets"): "network"}, _failed
+# one repo failing alone with a "blip" for longer than stale_forge_max_secs stops showing old facts: an error row says so
+_prev = {"mr": {"iid": 1}, "next": {"step": "merge", "owner": "greenlight", "action": "merge"}}
+assert greenlight._carry_forward(_prev, "timeout") is _prev
+_old = _prev | {"_stale_since": int(time.time()) - greenlight.STALE_FORGE_MAX_SECS - 60}
+assert greenlight._carry_forward(_old, "timeout") is None and greenlight._carry_forward(_old, "timeout", True) is _old
+_row = {"id": "x", "forge": "gitlab", "agent": {"state": "none"}, "name": "x", "project": "acme/widgets"}
+assert greenlight.stale_forge_row(_row, _prev, "timeout")["_stale_since"] > 0
+assert greenlight.stale_forge_row(_row, _old, "timeout")["_stale_since"] == _old["_stale_since"]  # kept, not restarted
+_err = greenlight.stale_forge_row(_row, greenlight._carry_forward(_old, "timeout"), "timeout")
+assert _err["next"]["owner"] == "me" and _err["mr"] is None, _err["next"]
 # down is judged per forge: GitLab's login expired while GitHub listed fine (or 404'd) keeps GitLab's rows' facts
 _two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
 assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}

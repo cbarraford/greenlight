@@ -1568,8 +1568,10 @@ def main(argv=None):
             if not str(row.get("goal") or "").strip():
                 raise RuntimeError(f"no principal goal for {path} in the latest scan")
             if unread_row(row):  # without its MR facts the gate would skip the head/target/fork checks
-                raise RuntimeError(f"the latest scan couldn't read this workspace's repo ({row.get('_stale_class') or 'error'}); "
-                                   "fix access or wait for the forge, then rescan before the push audit")
+                raise RuntimeError(f"the latest scan couldn't read this workspace's repo ({row['_stale_class']}); fix access or "
+                                   "wait for the forge, then rescan before the push audit" if row.get("_stale_class") else
+                                   "the latest scan couldn't evaluate this workspace's MR; fix what its row says, then rescan "
+                                   "before the push audit")
             dirty = git(path, "status", "--porcelain=v1", "--untracked-files=all")
             if dirty is None or dirty.strip():
                 raise RuntimeError(f"worktree is not clean in {path}; commit changes before the push audit")

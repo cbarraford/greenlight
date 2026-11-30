@@ -146,6 +146,7 @@ URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
 FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
 # gh offline, and Go's dropped connection on the RAW stderr (`Get "https://…": EOF`, `Post https://…: read tcp …: EOF`):
 # a method and a URL before the EOF, so "could not prompt: EOF" or a config parser's EOF stay local failures
+REPO_PATH_RE = re.compile(r"[\w.-]+(?:/[\w.-]+)+")  # owner/repo (and group/sub/repo) paths
 OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|"
                         r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\"?https?://\S+?\"?:\s.*\bEOF\s*$", re.I | re.M)
 STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
@@ -238,7 +239,8 @@ def forge_class(err):
         return "network"
     if is_rate_limited(err):
         return "rate_limit"
-    return next((c for c, r in diag.CLASS_RES if c != "rate_limit" and r.search(bare)), "other")
+    words = REPO_PATH_RE.sub(" ", bare)  # unquoted names too (acme/token-svc): only the message's own words count
+    return next((c for c, r in diag.CLASS_RES if c != "rate_limit" and r.search(words)), "other")
 
 
 def _http_status(err):
@@ -360,7 +362,8 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
                 raise failure
         else:
             fails += 1
-            if fails >= max(1, tries) or not TRANSIENT_RE.search(scrub(err)):
+            if fails >= max(1, tries) or not (TRANSIENT_RE.search(scrub(err)) or
+                                              tool in FORGE_TOOLS and cls in ("transient", "timeout", "network")):
                 raise failure
             wait = retry_wait(fails - 1)
         time.sleep(wait)
@@ -1353,6 +1356,7 @@ def mr_details(project, iid, forge="gitlab"):
 
 # ---- incremental scans: an MR whose listing fingerprint hasn't moved reuses its cached details
 MR_CACHE = "mr_cache.json"
+GITHUB_CACHE_TTL = 120  # GitHub's listing can't see the base moving (mergeStateStatus is too costly to list): reuse briefly
 LIVE_PIPELINE = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
 LIVE_MERGE_STATUS = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing"})
 
@@ -1362,9 +1366,10 @@ def mr_fingerprint(listed):
     if not isinstance(listed, dict):
         return None
     if listed.get("updatedAt"):  # gh_open_prs
-        # GitHub doesn't bump updatedAt when the base moves (BEHIND/DIRTY) or a review lands, so those are listed too
+        # GitHub doesn't bump updatedAt when a review lands, so that's listed too. Nor when the base moves (BEHIND/DIRTY),
+        # but mergeStateStatus is computed per PR and times out 500-PR listings: GITHUB_CACHE_TTL bounds that instead.
         return ["github", listed["updatedAt"], listed.get("headRefOid"), bool(listed.get("isDraft")), listed.get("baseRefName"),
-                listed.get("mergeable"), listed.get("mergeStateStatus"), listed.get("reviewDecision")]
+                listed.get("reviewDecision")]
     if not listed.get("updated_at"):
         return None
     ms = listed.get("milestone")
@@ -1424,7 +1429,7 @@ class MrCache:
             self.seen.add(k)
             e = self.entries.get(k)
             if self.refresh or not fp or not isinstance(e, dict) or e.get("fp") != fp or \
-                    time.time() - float(e.get("at") or 0) > self.ttl:
+                    time.time() - float(e.get("at") or 0) > (min(self.ttl, GITHUB_CACHE_TTL) if forge == "github" else self.ttl):
                 self.misses += 1
                 return None
             self.hits += 1
@@ -1524,8 +1529,7 @@ def gh(*args):
 
 def gh_open_prs(project):
     return gh("pr", "list", "-R", project, "--state", "open", "--limit", "500",
-              "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft,"
-                        "mergeable,mergeStateStatus,reviewDecision")
+              "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft,reviewDecision")
 
 
 def mr_state(forge, project, iid):
@@ -2498,10 +2502,12 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None):
         out["next"] = {k: v for k, v in prev["next"].items() if k != "cmd"}
         if isinstance(out.get("_base_next"), dict):
             out["_base_next"].pop("cmd", None)
+        out["_stale_since"] = prev.get("_stale_since") or int(time.time())  # when its facts were last read
     else:
         out["mr"] = None
-        action = reason or (f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}); "
-                            "it tries again on the next scan")
+        action = reason or (f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls})"
+                            + (f" for over {int(time.time() - since) // 60} min" if (since := (prev or {}).get("_stale_since"))
+                               else "") + "; it tries again on the next scan")
         out["next"] = {"step": "error", "owner": "me", "action": action}
         out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
                                     r["agent"].get("asking"))
@@ -2964,11 +2970,20 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     return rows
 
 
+STALE_FORGE_MAX_SECS = 1800  # one repo failing alone this long (its forge fine) turns into an error row that says why
+
+
 def _carry_forward(prev, cls, forge_is_down=False):
     """The last good row to keep while a listing fails: for a blip (429, 5xx, timeout, network), or while its whole forge
     is down (an expired login too: the row's facts didn't change, the access did; the outage ping says so). One repo's
     404 or rejection won't clear by itself, so that row turns into an owner-`me` error that says why."""
-    return prev if cls in RETRYABLE_FORGE_CLASSES or forge_is_down else None
+    if forge_is_down:  # the outage ping speaks for these rows
+        return prev
+    since = (prev or {}).get("_stale_since")
+    limit = float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS))
+    if cls not in RETRYABLE_FORGE_CLASSES or since and time.time() - since > limit:
+        return None  # a lasting failure, or a "blip" that never cleared on its own: say so instead of showing old facts
+    return prev
 
 
 def _finish_rows(rows, prev_rows, only, save):

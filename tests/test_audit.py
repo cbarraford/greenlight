@@ -1149,8 +1149,13 @@ _gone = {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": No
          "_stale_class": "not_found", "next": {"step": "error", "owner": "me", "action": "couldn't list"}}
 assert audit.push_scan_stale(mwt, _gone)
 # ... and so is a row whose listing worked but whose MR couldn't be evaluated (an error row with no MR facts)
-assert audit.push_scan_stale(mwt, {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None,
-                                   "next": {"step": "error", "owner": "me", "action": "greenlight couldn't evaluate: x"}})
+_crashed = {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None,
+            "next": {"step": "error", "owner": "me", "action": "greenlight couldn't evaluate: x"}}
+assert audit.push_scan_stale(mwt, _crashed)
+_out = io.StringIO()
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_crashed), contextlib.redirect_stdout(_out):
+    assert audit.main(["gate", "push", "--path", mwt]) == 4
+assert "couldn't evaluate this workspace's MR" in _out.getvalue(), _out.getvalue()  # not "wait for the forge"
 _out = io.StringIO()
 with mock.patch.object(audit, "refresh_stale_scan", return_value=_gone), contextlib.redirect_stdout(_out):
     assert audit.main(["gate", "push", "--path", mwt]) == 4
