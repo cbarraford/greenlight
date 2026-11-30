@@ -1301,7 +1301,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func stageUnder(_ w: NSWindow) -> Core? {
         let r = w.firstResponder
         return ([(chat as NSView, greenlight)] + l1s.values.map { ($0.chat as NSView, $0.c) }).first { v, c in
-            c.voice.on && !c.voice.transcript && !c.settingsOpen && !c.inboxOpen && v.window === w && !v.isHiddenOrHasHiddenAncestor && !v.visibleRect.isEmpty
+            c.voice.on && !c.settingsOpen && !c.inboxOpen && v.window === w && !v.isHiddenOrHasHiddenAncestor && !v.visibleRect.isEmpty
                 && (r === w || ((r as? NSView).map { $0.isDescendant(of: v) && !($0 is NSTextView) } ?? false))
         }?.1
     }

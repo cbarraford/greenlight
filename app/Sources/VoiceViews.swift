@@ -1501,6 +1501,7 @@ struct Live {
     var label: String { voiceTalkLabel(talk, micMuted: v.micMuted) }
     var hint: String { v.micMuted ? (v.pttOn ? pttHint() : mutedHint) : talk == .speaking ? (!v.fallback.isEmpty && !v.isLive ? "Apple's voice: \(v.fallback)" : voiceInterruptible(live: v.isLive, vp: v.vp, bargeIn: v.bargeIn) ? "talk to interrupt" : "speaking") : talk == .thinking ? "say “stop” to cancel" : "say “goodbye” to end voice mode" }
     var heard: String { v.captions ? v.heard : "" }
+    var said: String { v.captions ? v.caption : "" }  // the sentence being spoken: the stage shows the [screen] text, which can differ
     var frac: Double { c.ctxFull }
     var pct: Int { Int((frac * 100).rounded()) }
     var known: Bool { c.window > 0 }  // else tokens only: an unknown window is no "0%"
@@ -1518,9 +1519,10 @@ struct Live {
         } else if c.liveLine, let r = c.run { Activity(c: c, r: r, fg: ink ?? hx(l.text), dim: hx(l.dim), accent: accent ?? hx(l.accent), size: size).frame(maxWidth: .infinity, alignment: .leading) }
     }
     func clear() { v.run(.reset) }
-    /// The stage, inset in its card so the card's rounded corners show (the web view itself is square).
+    /// The stage, inset in its card so the card's rounded corners show (the web view itself is square); the header's
+    /// transcript knob swaps in the conversation as text, without leaving voice mode.
     func stage(_ l: Look, r: CGFloat = DS.Radius.md, pad: CGFloat = DS.Space.s8, border: Color? = nil) -> some View {
-        StageWeb(web: v.stageWeb).padding(pad).frame(maxWidth: .infinity, maxHeight: .infinity)
+        Group { if v.transcript { StageTranscript(c: c) } else { StageWeb(web: v.stageWeb).padding(pad) } }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(RoundedRectangle(cornerRadius: r).fill(hx(l.stage)))
             .overlay(RoundedRectangle(cornerRadius: r).stroke(border ?? .clear))
     }
@@ -1530,6 +1532,27 @@ struct Live {
     }
     func clearButton<L: View>(@ViewBuilder _ label: () -> L) -> some View {
         Button(action: clear) { label() }.buttonStyle(.plain).help("Clear the context and start a new conversation (or say “reset”)").accessibilityLabel("Clear the context")
+    }
+}
+
+/// Voice mode's transcript, in the stage's card: the chat's messages, without its composer (you talk), newest in view.
+struct StageTranscript: View {
+    @ObservedObject var c: Core
+    var body: some View {
+        ScrollViewReader { sv in
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.Space.s12) {
+                    ForEach(c.shown) { m in
+                        MsgView(m: m, c: c, name: c.name, ask: c.question(for: m), busy: c.run != nil || c.clearing > 0, isClaude: c.isClaude)
+                    }
+                    if let r = c.run { RunCard(r: r, c: c) }
+                    Color.clear.frame(height: 1).id("bottom")
+                }.padding(DS.Space.s12)
+            }.lineLimit(nil)  // Phosphor caps its stage column at 4 lines: not the messages
+            .onAppear { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after layout, or it lands short
+            .onChange(of: c.msgs.count) { sv.scrollTo("bottom") }
+            .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom") }
+        }
     }
 }
 
@@ -1715,11 +1738,12 @@ struct DefaultLook: View {
                 Text(s.hint).font(ds(DS.TypeRole.caption)).foregroundColor(muted).lineLimit(1)
             }
             s.stage(l, r: DS.Radius.md, pad: DS.Space.s8, border: hx(l.line))
-            if !s.heard.isEmpty {  // your words; Chief's are on the stage (#208: no "said" caption under it)
+            if !s.heard.isEmpty {  // captions: your words, in a bubble
                 HStack { Spacer(minLength: DS.Space.s48)
                     Text(s.heard).font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(hx(l.text)).lineLimit(4)
                         .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: DS.Radius.md).fill(hx(l.card))) }
             }
+            if !s.said.isEmpty { Text(s.said).font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(hx(l.text)).lineLimit(4).frame(maxWidth: .infinity, alignment: .leading) }  // and what's being said
             s.activity(l)
             HStack(spacing: DS.Space.s12) {
                 Bars(m: s.v.meter, n: 40, on: hx(l.accent), off: Color(DS.Palette.borderDefault, dark: l.dark))
@@ -1753,6 +1777,7 @@ struct PhosphorLook: View {
                 Text("$ stage --live").foregroundColor(faint)
                 s.stage(l, r: 0, pad: 0)
                 if !s.heard.isEmpty { Text("\(Text("you> ").foregroundColor(faint))\(Text(s.heard).foregroundColor(hx(l.you)))") }
+                if !s.said.isEmpty { Text("\(Text("\(s.name.lowercased())> ").foregroundColor(faint))\(s.said)\(s.talk == .speaking ? " █" : "")") }
                 s.activity(l, accent: ink, size: DS.TypeRole.code.size)
             }.lineLimit(4).padding(DS.Space.s16)
             HStack(spacing: DS.Space.s12) { Text(s.talk == .speaking ? s.name.lowercased() : s.talk == .listening ? "you" : s.talk == .muted ? "muted" : "wait").foregroundColor(faint); Glyphs(m: s.v.meter, talk: s.talk) }
@@ -1830,9 +1855,7 @@ struct VoiceButtons: View, Looked {
         let t = tips
         HStack(spacing: DS.Space.s4) {
             if v.on {
-                if !v.transcript {  // the stage has no composer: its +. Drops on the stage and ⌘V attach too
-                    knob("attach", t.attach) { c.pickFiles(NSApp.keyWindow) }
-                }
+                knob("attach", t.attach) { c.pickFiles(NSApp.keyWindow) }  // voice mode has no composer (its transcript neither): its +. Drops and ⌘V attach too
                 knob(v.transcript ? "waveform" : "chat-text", t.view) { v.transcript.toggle() }
                 knob(v.captions ? "captions-fill" : "captions", t.caption) { v.captions.toggle() }
                 Button(action: v.toggleMic) {  // muted: filled in a warning color the look's accent (the voice button's) isn't

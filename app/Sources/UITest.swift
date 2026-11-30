@@ -398,6 +398,14 @@ final class UITestServer {
                 }
                 app.greenlight.send(text)
                 done(["ok": true])
+            case "voiceDemo":  // --to stage|transcript|off [--text "your words\nChief's"]: voice mode's screen without the mic, for screenshots
+                let v = app.greenlight.voice, to = req["to"] as? String ?? "stage"
+                v.on = to != "off"; v.transcript = to == "transcript"
+                if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
+                done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
+            case "voiceCaptions":  // the header's captions knob
+                app.greenlight.voice.captions.toggle()
+                done(["ok": true, "captions": app.greenlight.voice.captions])
             case "toggleCanvas":  // the chat canvas's header (#208): collapse or show it
                 app.greenlight.canvas.collapsed.toggle()
                 done(["ok": true, "collapsed": app.greenlight.canvas.collapsed])
