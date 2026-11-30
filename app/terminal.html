@@ -2572,7 +2572,7 @@ function pickDesign(opts, title = "Pick a design"){
   dlgForm(title, body, "Use this", () => { setLook("own", {...worn(), ...opts[sel].colors}, opts[sel].light); toast("Restyled this window", true); return true }, () => { preview = null; paint() });
   pick(0);
 }
-$("jump").onclick = () => palette(true);
+$("jump").onclick = () => openPalette("jump");
 $("sdv").onmousedown = e => {
   e.preventDefault(); $("sdv").classList.add("drag"); document.body.style.cursor = "col-resize";
   const move = m => { sideW = Math.max(200, Math.min(520, m.clientX)); $("side").style.width = sideW + "px"; basementFit(); umPlace() };
@@ -2677,6 +2677,150 @@ const hay = (w, tab) => [
     ["Assigned", (m.assignees || []).map(a => a.name).join(", ")], ["Labels", (m.labels || []).join(", ")], ["Failing", (w.moves || []).flatMap(x => x.jobs || []).join(", ")], ["Description", m.description]] : [])(w?.mr),
 ].filter(x => x[1]);
 const near = (s, i, n) => (i > 12 ? "…" : "") + s.slice(Math.max(0, i - 12), i + n + 28).replace(/\s+/g, " ");
+const NATIVE_PALETTE = q.get("nativePalette") === "1";
+function openPalette(mode = "jump"){
+  if (NATIVE_PALETTE) { post({cmd: "palette", mode}); return }
+  palette(true);
+  if (mode === "actions") { $("pq").value = ">"; palRender() }
+}
+function paletteSnapshot(){
+  const strip = cur ? setTabs(cur) : [];
+  const lastLinesOf = tab => {
+    try {
+      const b = tab?.focus?.t?.buffer?.active; if (!b) return "";
+      const l = [];
+      for (let y = Math.max(0, b.length - 80); y < b.length; y++) {
+        const s = b.getLine(y)?.translateToString(true);
+        if (s?.trim()) l.push(s);
+      }
+      return l.slice(-12).join("\n");
+    } catch { return "" }
+  };
+  const tabSnap = [...tabs].sort((a, b) => b.used - a.used).map(x => {
+    const n = strip.indexOf(x), ps = paneOf(x), ts = wsTabs(x.ws), sets = [...new Set(ts.map(y => y.set))];
+    const st = setTabs(x);
+    return {
+      key: String(x.key),
+      name: shown(tabName(x)),
+      ws: x.ws || "",
+      wsName: wsName(x.ws),
+      set: String(x.set),
+      active: x === cur,
+      bell: ps.some(p => p.st === "wait" || p.bell),
+      working: ps.some(p => p.st === "work"),
+      agent: agentOf(x.focus) || "",
+      shortcut: n >= 0 && n < 9 ? "⌘" + (n + 1) : "",
+      used: x.used || 0,
+      setIndex: Math.max(0, sets.indexOf(x.set)) + 1,
+      tabIndex: Math.max(0, st.indexOf(x)) + 1,
+      setCount: st.length,
+      paneTitles: ps.map(p => (p.title || "").replace(SPIN, "")).filter(Boolean),
+      cwds: ps.map(p => p.cwd || "").filter(Boolean),
+      lastLines: lastLinesOf(x),
+    };
+  });
+  const savedCmds = curWs ? cmdsOf(curWs).map((c, idx) => ({
+    id: `cmd:${idx}`,
+    name: c.name,
+    run: c.run,
+    agent: !!c.agent,
+    agentLabel: agentLabel(defAgent),
+    cfgFile: cfgFile(),
+  })) : [];
+  const resumeObj = cur?.focus && (cur.focus.restoredResume || cur.focus.resume);
+  const paneCount = cur ? paneOf(cur).length : 0;
+  const wsRec = wsInfo(curWs);
+  const termActions = [];
+  if (cur) {
+    termActions.push(
+      {id: "splitRight", group: "This tab", title: "Split right", icon: "split-right", shortcut: "⌘D", desc: `Opens a shell beside the pane you're in, in ${wsName(curWs)}.`},
+      {id: "splitDown", group: "This tab", title: "Split down", icon: "split-down", shortcut: "⌘⇧D", desc: "Opens a shell under the pane you're in."},
+      {id: "renameTab", group: "This tab", title: "Rename tab…", icon: "edit", shortcut: "", desc: "A name you type sticks: nothing auto-names over it again."}
+    );
+    if (paneCount > 1) termActions.push(
+      {id: "closePane", group: "This tab", title: "Close pane", icon: "close", shortcut: "⌘W", desc: "Ends the focused pane's session; the others fill its space."},
+      {id: "zoomPane", group: "This tab", title: "Zoom pane", icon: "zoom", shortcut: "⌘⇧↵", desc: "The focused pane fills the tab; again to put the others back."},
+      {id: "balancePanes", group: "This tab", title: "Balance panes", icon: "split-right", shortcut: "⌘⌃=", desc: "Distributes space evenly across every split pane."}
+    );
+    termActions.push(
+      {id: "closeTab", group: "This tab", title: "Close tab", icon: "close", shortcut: "⌥⌘W", desc: "Closes its panes and ends their sessions."},
+      {id: "find", group: "This tab", title: "Find…", icon: "search", shortcut: "⌘F", desc: "Searches the focused pane's screen, wrapped lines and tmux history."},
+      {id: "copyMode", group: "This tab", title: "Copy mode", icon: "copy", shortcut: "⌃⇧Space", desc: "Vim-style keyboard navigation and selection over the pane's scrollback."},
+      {id: "prevPrompt", group: "This tab", title: "Previous prompt", icon: "chevron-up", shortcut: "⌘⇧↑", desc: "Jumps to the previous OSC 133 shell prompt mark."},
+      {id: "nextPrompt", group: "This tab", title: "Next prompt", icon: "chevron-down", shortcut: "⌘⇧↓", desc: "Jumps to the next OSC 133 shell prompt mark."}
+    );
+    if (resumeObj?.exe) termActions.push(
+      {id: "resumePane", group: "This tab", title: `Resume ${resumeObj.exe}`, icon: "play", shortcut: "", desc: "Runs the saved OSC 7577 resume command in this pane."}
+    );
+    termActions.push({id: "clear", group: "This tab", title: "Clear", icon: "clear", shortcut: "⌘K", desc: "Clears the screen and scrollback; the shell draws its prompt again."});
+  }
+  if (wsRec?.ade) {
+    termActions.push(
+      {id: "diff", group: "This tab", title: "Diff…", icon: "diff", shortcut: "", desc: `What ${wsName(curWs)} changes; click a line to leave Claude a note.`},
+      {id: "openEditor", group: "This tab", title: `Open in ${EDITOR}`, icon: "edit", shortcut: "", desc: "Zed, Cursor or VS Code, whichever you have; over ssh for a remote host."}
+    );
+  }
+  const sideHidden = document.body.classList.contains("noside");
+  termActions.push(
+    {id: "newWs", group: "Basement", title: "New workspace…", icon: "plus", shortcut: "", desc: `A git worktree on a new branch: its repo's setup runs, then ${agentLabel(defAgent)} starts on the goal.`},
+    {id: "newTab", group: "Basement", title: "New tab", icon: "plus", shortcut: "⌘T", desc: `A shell in ${wsName(curWs)}, in the set of tabs you're in.`},
+    {id: "newSet", group: "Basement", title: "New set of tabs in this workspace", icon: "plus", shortcut: "", desc: "A fresh tab strip in the same workspace; the set you're in stays as it is."},
+    {id: "toggleSide", group: "Basement", title: sideHidden ? "Show the sidebar (the Basement)" : "Hide the sidebar (the Pipe)", icon: "sidebar", shortcut: "⌘B", desc: "Slides the sidebar in or out."},
+    {id: "renameLocal", group: "Basement", title: "Rename this Mac…", icon: "edit", shortcut: "", desc: `How ${LOCALNAME} shows in Hosts. Empty: its hostname.`}
+  );
+  return {
+    curWs: curWs || "",
+    curTabKey: cur ? String(cur.key) : "",
+    curTabName: cur ? shown(tabName(cur)) : "",
+    curWsName: curWs ? wsName(curWs) : "",
+    sideHidden,
+    editor: EDITOR,
+    localName: LOCALNAME,
+    defAgent: agentLabel(defAgent),
+    tabs: tabSnap,
+    commands: savedCmds,
+    actions: termActions,
+  };
+}
+function runPaletteAction(id, arg){
+  const tabByKey = k => tabs.find(t => String(t.key) === String(k));
+  switch (id) {
+    case "showTab": { const t = tabByKey(arg); if (t) { show(t); return true } return false }
+    case "showTabSplit": { const t = tabByKey(arg); if (t) { show(t); split(cur.focus); return true } return false }
+    case "openWs": { if (typeof arg === "string" && arg) { openWs(arg); return true } return false }
+    case "openWsNewSet": { if (typeof arg === "string" && arg) { newTab(arg, undefined, true); return true } return false }
+    case "openWsSplit": { if (typeof arg === "string" && arg) { const had = wsTabs(arg).length > 0; openWs(arg); if (had && cur) split(cur.focus); return true } return false }
+    case "fixCI": { if (arg && typeof arg.ws === "string" && typeof arg.prompt === "string") { newTab(arg.ws, agentCmd(defAgent, arg.prompt)); return true } return false }
+    case "splitRight": if (cur) { split(cur.focus); return true } return false;
+    case "splitDown": if (cur) { split(cur.focus, true); return true } return false;
+    case "renameTab": if (cur) { rename(cur); return true } return false;
+    case "closePane": if (cur && paneOf(cur).length > 1) { closePane(cur.focus); return true } return false;
+    case "closeTab": if (cur) { closeTab(cur); return true } return false;
+    case "zoomPane": if (cur && paneOf(cur).length > 1) { zoomPane(cur); return true } return false;
+    case "balancePanes": if (cur && paneOf(cur).length > 1) { equalize(cur); return true } return false;
+    case "find": if (cur) { find(true); return true } return false;
+    case "copyMode": if (cur) { enterCopyMode(cur.focus); return true } return false;
+    case "prevPrompt": if (cur) { jumpPrompt(cur.focus, -1); return true } return false;
+    case "nextPrompt": if (cur) { jumpPrompt(cur.focus, 1); return true } return false;
+    case "resumePane": if (cur && (cur.focus.restoredResume || cur.focus.resume)) { runPaneResume(cur.focus); return true } return false;
+    case "clear": if (cur) { clearPane(cur.focus); return true } return false;
+    case "diff": if (curWs && wsInfo(curWs)?.ade) { diffOpen(curWs); return true } return false;
+    case "openEditor": if (curWs && wsInfo(curWs)?.ade) { post({cmd: "edit", ws: curWs}); return true } return false;
+    case "newWs": newWsDialog(); return true;
+    case "newTab": newTab(); return true;
+    case "newSet": newTab(curWs, undefined, true); return true;
+    case "toggleSide": toggleSide(); return true;
+    case "renameLocal": renameLocal(); return true;
+    case "savedCmd": {
+      const idx = typeof arg === "string" && arg.startsWith("cmd:") ? Number(arg.slice(4)) : Number(arg);
+      const c = curWs ? cmdsOf(curWs)[idx] : null;
+      if (!c) return false;
+      c.agent ? toAgent(curWs, c.run) : newTab(curWs, c.run);
+      return true;
+    }
+    default: return false;
+  }
+}
 function palette(open = $("pal").hidden){
   $("pal").hidden = !open;
   if (!open) return cur && cur.focus.t.focus();
@@ -2843,7 +2987,7 @@ addEventListener("keydown", e => {
   if (!e.metaKey || !free) return;
   const k = e.key.toLowerCase(), ws = setTabs(cur), i = ws.indexOf(cur), mine = paneOf(cur), j = mine.indexOf(cur.focus);
   const wss = [...(isShut("§host") ? [] : homes()), ...sideOrder()], t = cur.focus.t, inT = e.target.closest?.(".t"), only = !e.shiftKey && !e.altKey && !e.ctrlKey;
-  if (k === "j" && !e.shiftKey) palette(true);
+  if (k === "j" && !e.shiftKey) openPalette("jump");
   else if (k === "b" && !e.shiftKey) toggleSide();
   else if (k === "i" && e.shiftKey) togglePreview();
   else if (e.shiftKey && !e.altKey && !e.ctrlKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) jumpPrompt(cur.focus, e.key === "ArrowUp" ? -1 : 1);
@@ -2858,7 +3002,7 @@ addEventListener("keydown", e => {
   else if (inT && only && k === "c" && t.hasSelection()) post({cmd: "copy", text: t.getSelection()});
   else if (e.code === "KeyW" && e.altKey && !e.shiftKey) closeTab(cur);
   else if (e.key === "Enter" && e.shiftKey) zoomPane(cur);
-  else if (k === "p" && e.shiftKey) { palette(true); $("pq").value = ">"; palRender() }
+  else if (k === "p" && e.shiftKey) openPalette("actions");
   else if (k === "f" && !e.shiftKey && !e.ctrlKey) find(true);
   else if (k === "e" && !e.shiftKey) find(true, t.getSelection());
   else if (k === "g" && !$("find").hidden) findGo(e.shiftKey ? -1 : 1);  // ⌘⇧G is the app's Up while find is shut
@@ -3431,6 +3575,8 @@ window.term = {
     setTitle(); render(); if (!$("pal").hidden) palRender(); autoRun() },
   setHostMetrics: m => applyHostMetrics(m, true),
   palette: open => restored && palette(open),
+  paletteSnapshot: () => restored ? paletteSnapshot() : null,
+  runPaletteAction: (id, arg) => restored ? runPaletteAction(id, arg) : false,
 };
 // Auto-run (Settings › Repositories › Auto-run): dash.py marks a move `auto` (its prompt plus what the run may do; merge: true).
 // The main window runs it once per workspace, job and head commit, in a tab of its own that doesn't take focus; one job per workspace,

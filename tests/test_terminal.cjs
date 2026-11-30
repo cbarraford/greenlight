@@ -2328,6 +2328,58 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   await p.close();
 });
 
+test("command palette bridge: term.paletteSnapshot() and term.runPaletteAction() expose tabs, commands, and Basement actions", async page => {
+  await page.evaluate(() => {
+    openWs("/w/sidebar");
+    newTab("/w/fix-login");
+    term.workspaces({
+      ...window.__T,
+      trees: window.__T.trees.map(w => w.name === "widgets" ? {...w, cfg: {commands: [{name: "Run tests", run: "pytest -q"}]}} : w),
+    });
+  });
+  const snap = await page.evaluate(() => term.paletteSnapshot());
+  assert.ok(snap && Array.isArray(snap.tabs) && snap.tabs.length >= 2, "paletteSnapshot returns open tabs");
+  assert.equal(snap.curWs, "/w/fix-login");
+  assert.equal(snap.commands.length, 1);
+  assert.equal(snap.commands[0].name, "Run tests");
+  assert.ok(snap.actions.some(a => a.id === "splitRight") && snap.actions.some(a => a.id === "clear"), "includes tab-local actions");
+
+  const sidebarTab = snap.tabs.find(t => t.ws === "/w/sidebar");
+  assert.ok(sidebarTab, "snapshot contains sidebar tab");
+  assert.equal(await page.evaluate(k => term.runPaletteAction("showTab", k), sidebarTab.key), true);
+  assert.equal(await page.evaluate(() => curWs), "/w/sidebar", "showTab activates target tab");
+
+  assert.equal(await page.evaluate(() => term.runPaletteAction("splitRight")), true);
+  assert.equal(await page.evaluate(() => paneOf(cur).length), 2, "splitRight adds a split pane");
+
+  assert.equal(await page.evaluate(() => term.runPaletteAction("find")), true);
+  assert.equal(await page.$eval("#find", e => e.hidden), false, "find action opens Find bar");
+  await page.keyboard.press("Escape");
+
+  assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "/w/fix-login")), true);
+  const beforeTabs = await page.evaluate(() => tabs.length);
+  assert.equal(await page.evaluate(() => term.runPaletteAction("savedCmd", "cmd:0")), true);
+  assert.equal(await page.evaluate(() => tabs.length), beforeTabs + 1, "savedCmd runs command in a new tab");
+  assert.equal(await page.evaluate(() => term.runPaletteAction("unknownAction")), false, "unknown action returns false");
+});
+
+test("nativePalette=1 forwards ⌘J, ⌘⇧P, and #jump to Swift while keeping ⌘K clear screen untouched", async page => {
+  await page.evaluate(() => openWs("/w/fix-login"));
+  await page.click("#jump");
+  await page.keyboard.press("Meta+j");
+  await page.keyboard.press("Meta+Shift+p");
+  assert.equal(await page.$eval("#pal", e => e.hidden), true, "nativePalette=1 does not open web #pal");
+  const palPosts = await posts(page, "palette");
+  assert.deepEqual(palPosts.map(m => m.mode), ["jump", "jump", "actions"], "forwards jump and actions modes to Swift");
+
+  // ⌘K must still clear screen & scrollback (sends Ctrl+L \x0c to the active terminal pane)
+  await page.evaluate(() => cur.focus.t.focus());
+  const inBefore = (await posts(page, "in")).length;
+  await page.keyboard.press("Meta+k");
+  const inAfter = (await posts(page, "in")).slice(inBefore);
+  assert.ok(inAfter.some(m => m.d === "\x0c"), "⌘K still clears the terminal pane");
+  assert.equal((await posts(page, "palette")).length, palPosts.length, "⌘K never triggers palette");
+}, "?nativePalette=1");
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

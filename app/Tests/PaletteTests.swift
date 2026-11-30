@@ -1,0 +1,204 @@
+import AppKit
+import Carbon
+import Foundation
+
+// MARK: command palette unit tests
+
+/// Deterministic offline unit tests for CommandPalette.swift (fuzzy ranking, scope filtering,
+/// `>` actions mode, DWIM fallback, cross-floor item generation, panel geometry, and ⌘K preservation).
+func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
+    // 1. Fuzzy matcher: contiguous runs & word starts beat scattered hits; non-matching returns nil.
+    let exact = paletteFuzzy("login", "fix-login")
+    let scattered = paletteFuzzy("login", "l_o_g_i_n_extra_chars")
+    let miss = paletteFuzzy("zzz", "fix-login")
+    check("palette fuzzy: contiguous word-start beats scattered match and rejects non-match",
+          exact != nil && scattered != nil && exact!.score > scattered!.score
+          && exact!.hits == [4, 5, 6, 7, 8] && miss == nil
+          && paletteFuzzy("", "anything")?.hits.isEmpty == true)
+
+    // 2. Cross-floor item builder: pucks, tabs, projects, hosts, forwarded ports, settings, actions & saved commands.
+    let pucks: [[String: Any]] = [
+        [
+            "name": "acme/fix-login",
+            "path": "/w/acme/fix-login",
+            "repo": "acme/widgets",
+            "branch": "fix-login",
+            "state": "needs",
+            "why": "CI failed on unit tests",
+            "goal": "Fix OAuth redirect edge case",
+            "host": "devbox",
+            "agent": ["state": "waiting", "type": "claude"],
+            "mr": [
+                "ref": "!51",
+                "title": "Fix OAuth login callback",
+                "state": "opened",
+                "pipeline": "failed",
+                "web_url": "https://gitlab.example/acme/widgets/-/merge_requests/51",
+                "by": ["name": "Ada Lovelace"],
+                "labels": ["auth", "urgent"],
+            ],
+            "moves": [["kind": "ci", "jobs": ["test-auth"], "prompt": "Fix the failing auth test"]],
+        ],
+        [
+            "name": "acme/refactor-api",
+            "path": "/w/acme/refactor-api",
+            "repo": "acme/widgets",
+            "branch": "refactor-api",
+            "state": "working",
+            "goal": "Clean up handlers",
+            "host": "local",
+        ],
+    ]
+    let treesObj: [String: Any] = [
+        "trees": [
+            ["name": "acme/fix-login", "path": "/w/acme/fix-login", "project": "acme/widgets", "branch": "fix-login", "host": "devbox"],
+            ["name": "scratch-tree", "path": "/w/scratch-tree", "project": "other/repo", "branch": "main", "host": "devbox"],
+        ],
+        "hostMetrics": [
+            "devbox": ["level": "warn", "cpu": ["pct": 88.0], "mem": ["pct": 81.2], "disk": ["pct": 55.0]],
+        ],
+    ]
+    let termSnap: [String: Any] = [
+        "curWs": "/w/acme/fix-login",
+        "tabs": [
+            ["key": "1", "name": "auth tests", "ws": "/w/acme/fix-login", "wsName": "fix-login", "set": "1", "active": true, "bell": true, "agent": "claude", "shortcut": "⌘1", "used": 200, "lastLines": "FAIL TestOAuthRedirect"],
+            ["key": "2", "name": "shell", "ws": "/w/acme/refactor-api", "wsName": "refactor-api", "set": "2", "active": false, "bell": false, "agent": "", "shortcut": "⌘2", "used": 100, "lastLines": "$ go test ./..."],
+        ],
+        "commands": [
+            ["id": "cmd:0", "name": "Run auth suite", "run": "pytest tests/test_auth.py", "agent": false, "agentLabel": "Claude", "cfgFile": ".greenlight.json"],
+        ],
+        "actions": [
+            ["id": "splitRight", "group": "This tab", "title": "Split right", "icon": "split-right", "shortcut": "⌘D", "desc": "Opens a shell beside the pane."],
+            ["id": "clear", "group": "This tab", "title": "Clear", "icon": "clear", "shortcut": "⌘K", "desc": "Clears screen and scrollback."],
+        ],
+    ]
+    let projects: [[String: Any]] = [
+        ["id": "p1", "name": "Widgets", "repos": ["acme/widgets"], "dirs": []],
+    ]
+    let items = PaletteBuilder.buildItems(
+        pucks: pucks,
+        treesObj: treesObj,
+        termSnap: termSnap,
+        sshHosts: ["devbox", "gpu-box"],
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        savedProjects: projects,
+        forwardedPorts: ["devbox:3000"],
+        currentFloor: "center",
+        settingsMac: SettingsView.mac,
+        settingsGl: SettingsView.gl
+    )
+
+    let hasNeeds = items.contains { $0.id == "ws:/w/acme/fix-login" && $0.group == "needs" && $0.ciPrompt == "Fix the failing auth test" && $0.mrRef == "!51" }
+    let hasTab = items.contains { $0.id == "tab:1" && $0.kind == .tab && $0.previewText.contains("FAIL TestOAuthRedirect") && $0.shortcut == "⌘1" }
+    let hasProject = items.contains { $0.id == "proj:p1" && $0.kind == .project } && items.contains { $0.id == "proj:__all__" }
+    let hasHosts = items.contains { $0.id == "host:@local" && $0.title == "Studio Mac" }
+        && items.contains { $0.id == "host:@devbox" && $0.statusLabel == "Warning" && $0.statusTone == .needs }
+        && items.contains { $0.id == "host:@gpu-box" && $0.statusLabel == nil }
+    let hasPort = items.contains { $0.id == "port:devbox:3000" && $0.kind == .port && $0.title == "localhost:3000" }
+    let hasSetting = items.contains { $0.id == "setting:Appearance" && $0.kind == .setting }
+    let hasSavedCmd = items.contains { $0.id == "savedCmd:cmd:0" && $0.group == "Commands" && $0.previewIsCode }
+    let hasCrossFloor = items.contains { $0.id == "appAct:goCenter" } && items.contains { $0.id == "appAct:toggleChat" }
+    check("palette builder: generates workspaces/MRs, tabs, projects, hosts (with metrics tone), ports, settings, saved commands, and cross-floor actions",
+          hasNeeds && hasTab && hasProject && hasHosts && hasPort && hasSetting && hasSavedCmd && hasCrossFloor)
+
+    // 3. Ranking, field search (MR number / author), and top-hit promotion.
+    let model = PaletteModel()
+    model.reset(items: items, actionsMode: false, showPreview: true)
+    let initialHasNoActions = !model.ranked.contains { $0.item.kind == .action || $0.item.kind == .setting }
+    check("palette default All view hides actions/settings until typed or scoped", initialHasNoActions && !model.ranked.isEmpty)
+
+    model.query = "51"
+    check("palette field search matches MR number !51 and promotes top hit",
+          model.topHit?.item.id == "ws:/w/acme/fix-login" && (model.topHit?.viaField?.contains("MR:") == true))
+
+    model.query = "ada lovelace"
+    check("palette field search matches MR author across words",
+          model.topHit?.item.id == "ws:/w/acme/fix-login" && (model.topHit?.viaField?.contains("Author:") == true))
+
+    model.query = "3000"
+    check("palette search surfaces forwarded port localhost:3000",
+          model.ranked.contains { $0.item.id == "port:devbox:3000" })
+
+    // 4. Scope filtering & cycling.
+    model.query = ""
+    model.scope = .tab
+    let onlyTabs = !model.ranked.isEmpty && model.ranked.allSatisfy { $0.item.kind == .tab }
+    model.scope = .host
+    let onlyHostsAndPorts = !model.ranked.isEmpty && model.ranked.allSatisfy { $0.item.kind == .host || $0.item.kind == .port }
+    model.scope = .action
+    let onlyActionsAndSettings = !model.ranked.isEmpty && model.ranked.allSatisfy { $0.item.kind == .action || $0.item.kind == .setting }
+    model.scope = .all
+    model.cycleScope()
+    let cycledToTab = model.scope == .tab
+    model.cycleScope(reverse: true)
+    let cycledBack = model.scope == .all
+    check("palette scope filtering & Tab/⇧Tab cycling isolate kinds accurately",
+          onlyTabs && onlyHostsAndPorts && onlyActionsAndSettings && cycledToTab && cycledBack)
+
+    // 5. `>` prefix triggers Actions mode and Backspace on empty exits back to Jump.
+    model.reset(items: items, actionsMode: false)
+    model.query = ">split"
+    let enteredActions = model.actionsMode && model.query == "split"
+        && model.ranked.allSatisfy { $0.item.kind == .action || $0.item.kind == .setting }
+        && model.topHit?.item.id == "termAct:splitRight"
+    model.query = ""
+    let exitedActions = model.exitActionsModeIfEmpty() && !model.actionsMode
+    check("palette `>` prefix enters actions mode and strips `>`, empty backspace returns to Jump",
+          enteredActions && exitedActions)
+
+    // 6. DWIM fallback when 0 matches in Jump mode (never in Actions mode).
+    var executed: [PaletteActionTarget] = []
+    var closedCount = 0
+    model.onExecute = { executed.append($0) }
+    model.onClose = { closedCount += 1 }
+    model.reset(items: items, actionsMode: false)
+    model.query = "park the red ones"
+    let dwimReady = model.ranked.isEmpty && model.canRunDWIM
+    model.executeSelected()
+    let dwimRan = executed == [.dwim(text: "park the red ones")] && closedCount == 1
+    model.reset(items: items, actionsMode: true)
+    model.query = "zzzz-not-an-action"
+    let noDwimInActions = model.ranked.isEmpty && !model.canRunDWIM
+    check("palette DWIM fallback activates on 0 matches in Jump mode and never in Actions mode",
+          dwimReady && dwimRan && noDwimInActions)
+
+    // 7. Escape clears non-empty query first, then closes on second Escape.
+    closedCount = 0
+    model.reset(items: items, actionsMode: false)
+    model.query = "fix"
+    model.handleEscape()
+    let escCleared = model.query.isEmpty && closedCount == 0
+    model.handleEscape()
+    let escClosed = closedCount == 1
+    check("palette Escape clears query first and closes on empty query", escCleared && escClosed)
+
+    // 8. ⌘K is NEVER captured by palette key handler; ⌘↵ / ⌥↵ dispatch secondary targets.
+    executed.removeAll()
+    model.reset(items: items, actionsMode: false)
+    model.query = "fix-login"
+    let cmdK = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                windowNumber: 0, context: nil, characters: "k", charactersIgnoringModifiers: "k",
+                                isARepeat: false, keyCode: UInt16(kVK_ANSI_K))
+    let cmdKIgnored = cmdK.map { !model.handleKey($0) } ?? false
+    model.executeSelected(cmd: true, opt: false)
+    model.reset(items: items, actionsMode: false)
+    model.query = "fix-login"
+    model.executeSelected(cmd: false, opt: true)
+    check("palette never captures ⌘K, and ⌘↵ / ⌥↵ dispatch new-set and split-right targets",
+          cmdKIgnored
+          && executed == [
+              .openWorkspace(path: "/w/acme/fix-login", newSet: true, split: false),
+              .openWorkspace(path: "/w/acme/fix-login", newSet: false, split: true),
+          ])
+
+    // 9. Panel geometry matches DESIGN.md §10.15 (880pt with preview, drops to 640pt when narrow, 20% from top).
+    let wideHost = NSRect(x: 100, y: 100, width: 1200, height: 800)
+    let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let wideGeom = paletteFrame(host: wideHost, screen: screen, height: 500)
+    let narrowHost = NSRect(x: 100, y: 100, width: 680, height: 700)
+    let narrowGeom = paletteFrame(host: narrowHost, screen: screen, height: 500)
+    check("palette geometry: 880pt with preview on wide host, drops preview at 640pt on narrow host, positioned ~20% from top",
+          wideGeom.withPreview && wideGeom.frame.width == 880 && abs(wideGeom.frame.maxY - (wideHost.maxY - wideHost.height * 0.20)) <= 1
+          && !narrowGeom.withPreview && narrowGeom.frame.width == 640)
+}

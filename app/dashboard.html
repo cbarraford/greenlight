@@ -123,6 +123,10 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .btn.ico .badge{position:absolute;inset:-6px -6px auto auto;transform:none;min-width:16px;height:16px;padding:0 var(--sp-1);border-radius:var(--r-full);background:var(--fill-active);color:var(--text);
   font-size:var(--fs-1);line-height:16px;font-weight:600;font-style:normal;text-align:center;box-shadow:0 0 0 2px var(--bar)}
 .btn.ico .badge.needs{background:var(--orange);color:var(--on-orange)}
+.pal-btn{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:var(--ds-layout-control-height-md);padding:0 var(--ds-space-8);border:0;border-radius:var(--ds-radius-sm);background:var(--ds-element-rest);color:var(--ds-fg-muted);font:var(--ds-type-label);white-space:nowrap}
+.pal-btn:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)}
+.pal-btn:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.pal-btn kbd{font:var(--ds-type-caption);color:var(--ds-fg-muted);padding:0 var(--ds-space-4);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-xs)}
 .back{background:none;color:var(--text2);padding:0 var(--sp-2) 0 var(--sp-1);font-size:var(--fs-3)} .back:hover:not(:disabled){color:var(--text)}
 main{flex-grow:1;position:relative;overflow:auto}
 body.hasdock main{padding-right:var(--dock-w)}
@@ -1474,8 +1478,15 @@ function topBar(){
       oninput: e => { ui.q = e.target.value; renderMain() }})), ...barTail().filter(Boolean));
 
 }
-function barTail(){  // the bell and the chat toggle, the same in both modes; Settings is ⌘, and the app menu
+function palButton(){
+  const b = h("button", {type:"button", id:"pal-btn", class:"pal-btn", title:"Command Palette  ⌘J", "aria-label":"Command Palette"});
+  b.innerHTML = dsIconHTML("search", 14) + "<kbd>⌘J</kbd>";
+  b.addEventListener("click", () => post({cmd:"palette", mode:"jump"}));
+  return b;
+}
+function barTail(){  // palette trigger, bell and chat toggle; Settings is ⌘, and the app menu
   return [
+    palButton(),
     h("button", {class:"btn ico" + (ui.bell.open ? " on" : ""), "aria-pressed": String(ui.bell.open), onclick: () => post({cmd:"inbox"}),
         title: ui.bell.n ? `${ui.bell.n} question${ui.bell.n > 1 ? "s" : ""} waiting for you` : "No questions waiting for you", "aria-label": ui.bell.n ? `Questions waiting: ${ui.bell.n}` : "Questions waiting: none"},
       bellSvg(16, !!ui.bell.n),
@@ -3831,8 +3842,23 @@ function pickProjects(list, only, here = true){
   f.onkeydown = e => { e.stopPropagation(); if (e.key === "Escape") end() };
   d.replaceChildren(f); d.hidden = false; mode(); find.focus();
 }
-addEventListener("keydown", e => { if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "n") { e.preventDefault(); post({cmd: "pickNew"}) } });  // ⌘⇧N, as on B1/B2: Open projects, New window
+addEventListener("keydown", e => {
+  if (!e.metaKey || e.altKey || e.ctrlKey) return;
+  const k = e.key.toLowerCase();
+  if (e.shiftKey && k === "n") { e.preventDefault(); post({cmd: "pickNew"}) }  // ⌘⇧N, as on B1/B2: Open projects, New window
+  else if (!e.shiftKey && k === "j") { e.preventDefault(); post({cmd: "palette", mode: "jump"}) }
+  else if (e.shiftKey && k === "p") { e.preventDefault(); post({cmd: "palette", mode: "actions"}) }
+});
 window.mc = {
+  paletteAction(id, arg){
+    if (id === "view" && (arg === "overview" || arg === "list")) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
+    if (id === "openPage" && typeof arg === "string" && arg) { openPage(arg); return true }
+    if (id === "closePage") { closePage(); return true }
+    if (id === "newTask") { taskSheet(); return true }
+    if (id === "rescan") { ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer(); return true }
+    if (id === "focusSearch") { const q = document.getElementById("q"); if (q && !q.readOnly) { q.focus(); return true } return false }
+    return false;
+  },
   focus: () => ({page: ui.page?.name || "", view: ui.view, paths: viewPaths(), repos: ui.paths && arr(ui.repos)}),  // for Chief: what this window shows (paths: its projects' workspaces, repos: their repos, so a workspace made after this is in it too; null for all)
   pick(names, open){  // the hexes Chief's last reply is about; [] clears. Just one on screen: its card opens too, unless open is false (the app wasn't sure enough)
     const was = ui.picked; ui.picked = new Set(arr(names)); render();

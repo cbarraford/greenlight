@@ -1126,6 +1126,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             return c.vimKeys.key(k, tv) ? nil : e
         }
         floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (B2 → B1 → L1 → B2), ⌘↓ down, round the loop
+            if let self, let panel = self.palettePanel, panel.isVisible, e.window === panel {
+                return self.paletteModel.handleKey(e) ? nil : e
+            }
+            if let self, self.capture == nil {
+                let mods = e.modifierFlags.intersection([.command, .control, .option, .shift])
+                let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
+                if mods == .command && ch == "j" { self.togglePalette(actionsMode: false); return nil }
+                if mods == [.command, .shift] && ch == "p" { self.togglePalette(actionsMode: true); return nil }
+            }
             if let self, self.capture == nil, self.greenlight.inboxOpen, e.window === self.window, !(e.window?.firstResponder is NSTextView),
                self.greenlight.inboxKey(e) { return nil }  // the inbox's keys, unless a reply is being typed
             if let self, self.capture == nil, e.keyCode == kVK_Escape, self.greenlight.voice.on || self.greenlight.voice.starting,  // Esc leaves live chat, or stops it starting (sheets keep theirs)
@@ -1769,6 +1778,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         }
         if cmd == "settings" { appSettings() }  // the top bar's gear: its own window, to the front
+        if cmd == "palette" { openPalette(actionsMode: (b["mode"] as? String) == "actions", from: from.window) }
         if cmd == "inbox" { greenlight.settingsOpen = false; if l != nil { show(); greenlight.inboxOpen = true } else { greenlight.inboxOpen.toggle() } }  // one inbox, the main window's
         // An answer from a lifted workspace's page: the same as answering that question in the bell.
         if cmd == "answerPing", let id = b["id"] as? String, let text = b["text"] as? String,
@@ -2026,7 +2036,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = view
         NSApp.windowsMenu = menu("Window", [("Minimize", "performMiniaturize:", "m"), ("Zoom", "performZoom:", ""), ("Close", "performClose:", "w"),
                                             ("-", "", ""), ("Show/Hide Chat", "appToggleChat", "C"), ("Live Chat", "appLive", "L"), (micMenuTitle(muted: false), "appMuteMic", "M"),
-                                            ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"), ("Jump to Terminal…", "appJumpTerm", "j"),
+                                            ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"),
+                                            ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
                                             ("Reload Dashboard", "appReload", "r")], target: self)
         _ = menu("Help", [("Report a Bug…", "appReportBug", "")], target: self)
         NSApp.mainMenu = bar
@@ -2151,9 +2162,206 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
     @objc func appToggleTerm() { toggleTerm() }
-    @objc func appJumpTerm() {  // ⌘J from any window: the terminal with its jump palette open (the page catches ⌘J itself when it has focus)
-        if !(termWindow.isVisible && termWindow.isKeyWindow) { toggleTerm() }
-        (termWindow.contentView as? WKWebView)?.evaluateJavaScript("window.term && term.palette(true)")
+    let paletteModel = PaletteModel()
+    var palettePanel: PalettePanel?
+    weak var paletteReturnWindow: NSWindow?
+    weak var paletteTermWeb: WKWebView?
+
+    private func ensurePalettePanel() -> PalettePanel {
+        if let p = palettePanel { return p }
+        let p = PalettePanel()
+        let hostView = NSHostingView(rootView: CommandPaletteView(model: paletteModel, core: greenlight))
+        hostView.sizingOptions = []
+        p.contentView = hostView
+        p.onDismiss = { [weak self] in self?.closePalette(restoreFocus: false) }
+        paletteModel.onClose = { [weak self] in self?.closePalette(restoreFocus: true) }
+        paletteModel.onExecute = { [weak self] target in self?.executePaletteAction(target) }
+        palettePanel = p
+        return p
+    }
+
+    /// ⌘J from any floor: unified cross-floor Command Palette (DESIGN.md §10.15).
+    @objc func appJumpTerm() { togglePalette(actionsMode: false) }
+    /// ⌘⇧P from any floor: Command Palette directly in `>` Actions mode.
+    @objc func appPaletteActions() { togglePalette(actionsMode: true) }
+
+    func togglePalette(actionsMode: Bool) {
+        if let p = palettePanel, p.isVisible {
+            if actionsMode && !paletteModel.actionsMode {
+                paletteModel.actionsMode = true
+            } else {
+                closePalette(restoreFocus: true)
+            }
+            return
+        }
+        openPalette(actionsMode: actionsMode, from: NSApp.keyWindow)
+    }
+
+    func openPalette(actionsMode: Bool, from hostWin: NSWindow?) {
+        let anchorWin = (hostWin === palettePanel ? paletteReturnWindow : hostWin) ?? NSApp.keyWindow
+        paletteReturnWindow = anchorWin
+        let activeTermId = anchorWin.flatMap { w in termWins.first { $0.value === w }?.key }
+        let termWeb: WKWebView? = activeTermId.flatMap { termWins[$0]?.contentView as? WKWebView }
+            ?? (termLoaded ? termWins[0]?.contentView as? WKWebView : nil)
+        paletteTermWeb = termWeb
+        let currentFloor: String = activeTermId.map { floors[$0]?.at ?? "basement" } ?? "center"
+
+        let build: ([String: Any]?) -> [PaletteItem] = { [weak self] termSnap in
+            guard let self else { return [] }
+            return PaletteBuilder.buildItems(
+                pucks: self.greenlight.pucks,
+                treesObj: self.lastTreesObj,
+                termSnap: termSnap,
+                sshHosts: sshHosts(),
+                primaryHost: host,
+                localHostLabel: self.greenlight.localShown,
+                savedProjects: self.effectiveProjList(),
+                forwardedPorts: Array(self.tunnels.keys),
+                currentFloor: currentFloor,
+                settingsMac: SettingsView.mac,
+                settingsGl: SettingsView.gl
+            )
+        }
+
+        let panel = ensurePalettePanel()
+        panel.appearance = appAppearance
+        let screenFrame = (anchorWin?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let geom = paletteFrame(host: anchorWin?.frame, screen: screenFrame)
+        paletteModel.reset(items: build(nil), actionsMode: actionsMode, showPreview: geom.withPreview)
+        panel.setFrame(geom.frame, display: true)
+        panel.makeKeyAndOrderFront(nil)
+        Diag.event("action", ["cmd": "palette"])
+
+        if let web = termWeb {
+            web.callJS("window.term && term.paletteSnapshot", []) { [weak self] res, _ in
+                guard let self, let snap = res as? [String: Any], self.palettePanel?.isVisible == true else { return }
+                self.paletteModel.allItems = build(snap)
+            }
+        }
+    }
+
+    func closePalette(restoreFocus: Bool) {
+        guard let p = palettePanel, p.isVisible else { return }
+        p.orderOut(nil)
+        if restoreFocus, let ret = paletteReturnWindow, ret.isVisible {
+            ret.makeKey()
+        }
+    }
+
+    private func paletteTargetTermWeb() -> WKWebView? {
+        if let w = paletteTermWeb, w.window?.isVisible == true { return w }
+        return termWindow.contentView as? WKWebView
+    }
+
+    private func runPaletteDWIM(_ text: String, from web: WKWebView?) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count <= 300 else { return }
+        let c = greenlight
+        let onToast: (DwimToast?) -> Void = { [weak web] toastItem in
+            guard let toastItem else { return }
+            let msg = toastItem.pending ? "\(toastItem.text) in \(Int(Core.launchGrace)) s" : toastItem.text
+            let act = toastItem.undoable ? (toastItem.pending ? "Cancel" : "Undo") : ""
+            web?.callJS("window.term && term.dwimToast", [msg, act, toastItem.id.uuidString])
+        }
+        let ask: (String) -> Void = { [weak self, weak web] note in
+            c.send(note + t, shown: t)
+            self?.setChat(hidden: false)
+            if let web { self?.toastTerm(web, "Asked \(c.name): the answer is in the chat") }
+        }
+        if dwimCandidate(t) { c.dwim(t, source: "jump", onToast: onToast, otherwise: ask) } else { ask("") }
+    }
+
+    func executePaletteAction(_ target: PaletteActionTarget) {
+        switch target {
+        case let .showTab(key, ws, split):
+            let web = paletteTargetTermWeb()
+            if let win = web?.window, win !== termWindow, win.isVisible { presentWindow(win) }
+            else { upstairs ? ride(up: false) : basement() }
+            if termLoaded {
+                web?.callJS("window.term && term.runPaletteAction", [split ? "showTabSplit" : "showTab", key])
+            } else if !ws.isEmpty {
+                toWorkspace(ws)
+            }
+        case let .openWorkspace(path, newSet, split):
+            if !newSet && !split {
+                toWorkspace(path)
+            } else {
+                upstairs ? ride(up: false) : basement()
+                if termLoaded {
+                    paletteTargetTermWeb()?.callJS("window.term && term.runPaletteAction", [newSet ? "openWsNewSet" : "openWsSplit", path])
+                } else {
+                    toWorkspace(path)
+                }
+            }
+        case let .openCenterPage(name):
+            fluid.callJS("window.mc && mc.openPage", [name])
+            show()
+        case let .openHost(hostKey, newSet, split):
+            if !newSet && !split {
+                toWorkspace(hostKey)
+            } else {
+                upstairs ? ride(up: false) : basement()
+                if termLoaded {
+                    paletteTargetTermWeb()?.callJS("window.term && term.runPaletteAction", [newSet ? "openWsNewSet" : "openWsSplit", hostKey])
+                } else {
+                    toWorkspace(hostKey)
+                }
+            }
+        case let .switchProject(id, _):
+            setPick(id.map { [$0] })
+        case let .openPort(h, port):
+            guard let u = URL(string: "http://localhost:\(port)") else { return }
+            let key = "\(h):\(port)"
+            if isLocalHost(h) || tunnels[key]?.isRunning == true {
+                NSWorkspace.shared.open(u)
+            } else {
+                termMessage(["cmd": "port", "port": port, "ws": "@\(h)"], from: termWins[0]?.contentView as? WKWebView)
+            }
+        case let .closePort(h, port):
+            let key = "\(h):\(port)"
+            if let p = tunnels.removeValue(forKey: key) { p.terminate() }
+            tunnelState(key, "closed")
+        case let .openSetting(tab):
+            greenlight.settingsTab = tab
+            appSettings()
+        case let .termAction(id, arg):
+            let web = paletteTargetTermWeb()
+            if let win = web?.window, win !== termWindow, win.isVisible { presentWindow(win) }
+            else { upstairs ? ride(up: false) : basement() }
+            let args: [Any] = arg.map { [id, $0] } ?? [id]
+            web?.callJS("window.term && term.runPaletteAction", args)
+        case let .appAction(id):
+            switch id {
+            case "goCenter": appGoUp()
+            case "goBasement": basement()
+            case "toggleChat": appToggleChat()
+            case "toggleLive": appLive()
+            case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
+            case "newTask": show(); fluid.callJS("window.mc && mc.paletteAction", ["newTask"])
+            case "dashOverview": show(); fluid.callJS("window.mc && mc.paletteAction", ["view", "overview"])
+            case "dashList": show(); fluid.callJS("window.mc && mc.paletteAction", ["view", "list"])
+            case "rescan": rescan()
+            case "reloadDash": appReload()
+            case "openProjects": openProjects(in: paletteReturnWindow)
+            case "newWindow": newWindow(in: paletteReturnWindow)
+            case "newL1": appNewL1()
+            case "settings": appSettings()
+            case "appearanceAuto": greenlight.restyle { ud.set("auto", forKey: "appearance") }; tick()
+            case "appearanceLight": greenlight.restyle { ud.set("light", forKey: "appearance") }; tick()
+            case "appearanceDark": greenlight.restyle { ud.set("dark", forKey: "appearance") }; tick()
+            case "reportBug": appReportBug()
+            default: break
+            }
+        case let .openURL(url):
+            if let u = URL(string: url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") {
+                NSWorkspace.shared.open(u)
+            }
+        case let .fixCI(wsPath, _, prompt):
+            upstairs ? ride(up: false) : basement()
+            paletteTargetTermWeb()?.callJS("window.term && term.runPaletteAction", ["fixCI", ["ws": wsPath, "prompt": prompt]])
+        case let .dwim(text):
+            runPaletteDWIM(text, from: paletteTermWeb)
+        }
     }
     var lastToggle = Date.distantPast
     @objc func appLive() {  // ⇧⌘L: live chat on (showing the chat first) or off
@@ -2694,7 +2902,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let b = look["background"], b.count == 7 { web.underPageBackgroundColor = hex(String(b.dropFirst())) }  // the terminal screen's, not white, under a resize (§10.1)
         if let b = isDark ? look["background"] : look["lightBg"], b.count == 7 { web.window?.backgroundColor = hex(String(b.dropFirst())).blended(withFraction: isDark ? 0.22 : 0.05, of: .black) }  // the page's band follows  // the tab strip's color, so the title band is part of it
         let json = String(data: (try? JSONSerialization.data(withJSONObject: look)) ?? Data(), encoding: .utf8) ?? "{}"
-        q.queryItems = [.init(name: "main", value: main ? "1" : "0"), .init(name: "dev", value: devName ?? ""), .init(name: "look", value: json), .init(name: "home", value: host.isEmpty || host == "local" ? NSHomeDirectory() : ""), .init(name: "host", value: host), .init(name: "localname", value: greenlight.localShown), .init(name: "editor", value: editorApp()?.name ?? ""), .init(name: "side", value: main && opensBasement ? "1" : "0"),
+        q.queryItems = [.init(name: "main", value: main ? "1" : "0"), .init(name: "dev", value: devName ?? ""), .init(name: "look", value: json), .init(name: "home", value: host.isEmpty || host == "local" ? NSHomeDirectory() : ""), .init(name: "host", value: host), .init(name: "localname", value: greenlight.localShown), .init(name: "editor", value: editorApp()?.name ?? ""), .init(name: "side", value: main && opensBasement ? "1" : "0"), .init(name: "nativePalette", value: "1"),
                         .init(name: "hosts", value: String(data: (try? JSONSerialization.data(withJSONObject: sshHosts())) ?? Data(), encoding: .utf8))]
         if let only { q.queryItems?.append(.init(name: "only", value: String(data: (try? JSONSerialization.data(withJSONObject: only)) ?? Data(), encoding: .utf8))) }
         web.loadFileURL(q.url!, allowingReadAccessTo: u.deletingLastPathComponent())
@@ -3266,20 +3474,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if op != "info" && op != "diff" && op != "preview" { self?.pushTrees() }
                 if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }
             })
+        case "palette":
+            openPalette(actionsMode: (b["mode"] as? String) == "actions", from: web?.window)
         case "dwim":  // ⌘J's palette, typed with nothing to jump to: a board command (dwim.py), else a question for Chief in the chat
-            guard let t = (b["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 300 else { return }
-            let c = greenlight
-            let onToast: (DwimToast?) -> Void = { [weak web] t in  // each palette command reports its own toast to its window
-                guard let t else { return }
-                let d = (try? JSONSerialization.data(withJSONObject: [t.pending ? "\(t.text) in \(Int(Core.launchGrace)) s" : t.text, t.undoable ? (t.pending ? "Cancel" : "Undo") : "", t.id.uuidString])).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
-                web?.evaluateJavaScript("window.term && term.dwimToast && term.dwimToast(...\(d))")
-            }
-            let ask = { [weak self, weak web] (note: String) in
-                c.send(note + t, shown: t)
-                self?.setChat(hidden: false)
-                self?.toastTerm(web, "Asked \(c.name): the answer is in the chat")
-            }
-            if dwimCandidate(t) { c.dwim(t, source: "jump", onToast: onToast, otherwise: ask) } else { ask("") }
+            guard let t = b["text"] as? String else { return }
+            runPaletteDWIM(t, from: web)
         case "dwimUndo": greenlight.undoToast((b["id"] as? String).flatMap(UUID.init(uuidString:)))
         case "url":  // a link in a terminal: web links only, the output isn't ours to trust
             if let u = URL(string: b["url"] as? String ?? ""), ["http", "https"].contains(u.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(u) }
