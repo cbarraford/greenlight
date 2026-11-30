@@ -135,11 +135,14 @@ final class Voice: NSObject, ObservableObject {
     /// Phosphor always wears dark; Default follows its window (nil), so the stage flips with the app.
     var stageAppearance: NSAppearance? { look.id == "phosphor" ? NSAppearance(named: .darkAqua) : nil }
     private var stageNav: StageNav?
-    private var stageWebLoaded = false
+    private(set) var stageWebLoaded = false
+    /// Returns `stageWeb` only if already instantiated, so passive probes never force-create a hidden WebView.
+    var loadedStageWeb: WKWebView? { stageWebLoaded ? stageWeb : nil }
     lazy var stageWeb: WKWebView = {  // no message handlers: nothing on the stage can reach the app
         stageWebLoaded = true
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()
+        UITestServer.installErrorCollector(cfg)
         let u = page("stage")
         let nav = StageNav(u); stageNav = nav
         nav.option = { [weak self] i in self?.pickOption(i) }
@@ -1539,9 +1542,14 @@ final class Canvas: ObservableObject {
     weak var core: Core?
     private var nav: Voice.StageNav?, pending = [(String, [Any])]()
     var queued: Int { pending.count }  // calls waiting for the page (tests)
+    private(set) var webLoaded = false
+    /// Returns `web` only if already instantiated, so passive probes never force-create a hidden WebView.
+    var loadedWeb: WKWebView? { webLoaded ? web : nil }
     private(set) lazy var web: WKWebView = {
+        webLoaded = true
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()
+        UITestServer.installErrorCollector(cfg)
         let u = page("stage"), n = Voice.StageNav(u); nav = n
         let v = WKWebView(frame: .zero, configuration: cfg)  // no message handlers: nothing on the canvas can reach the app
         v.navigationDelegate = n; v.uiDelegate = n

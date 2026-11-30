@@ -1,0 +1,50 @@
+# ThreadSanitizer suppressions for Greenlight macOS builds (`swiftc -sanitize=thread`).
+#
+# Usage:
+#   TSAN_OPTIONS="suppressions=scripts/tsan.supp" ./Greenlight --unittest
+#
+# Policy:
+# - Suppress known Apple system framework false positives (uninstrumented system
+#   libraries, lock-free caches, ObjC/CF lazy initialization, and internal IPC/UI
+#   threads) using `race_top:` so only accesses originating inside Apple frameworks
+#   are suppressed.
+# - NEVER suppress `Greenlight` app or test frames (avoid broad `called_from_lib:`
+#   or `race:` rules on `AppKit`/`CoreFoundation`/`libdispatch`/`Foundation`, which
+#   sit beneath almost every Swift callback stack).
+
+# WebKit / WebCore / JavaScriptCore internals
+race_top:WebCore
+race_top:JavaScriptCore
+race_top:WebKit
+race:^WebCore::
+race:^JSC::
+race:^WTF::
+race:^bmalloc::
+
+# AppKit / UI / WindowServer / Graphics internals
+race_top:AppKit
+race_top:QuartzCore
+race_top:CoreGraphics
+race_top:SkyLight
+race_top:HIToolbox
+race_top:SwiftUI
+race_top:AttributeGraph
+
+# CoreFoundation / Foundation / ObjC runtime / libdispatch internals
+race_top:CoreFoundation
+race_top:Foundation
+race_top:libdispatch
+race_top:libobjc
+race_top:libsystem_pthread
+race_top:libsystem_c
+race_top:libsystem_malloc
+race_top:libxpc
+race_top:dyld
+
+# Networking / Audio / Speech / Security system frameworks
+race_top:CFNetwork
+race_top:libnetwork
+race_top:Security
+race_top:AudioToolbox
+race_top:AVFAudio
+race_top:CoreAudio

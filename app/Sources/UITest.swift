@@ -42,9 +42,12 @@ final class UITestServer {
     /// Per-process in-memory web storage so `--uitest` instances never share `localStorage`/cookies with each other or the real app.
     private static let nonPersistentStore = WKWebsiteDataStore.nonPersistent()
 
+    /// Installs `--uitest` JS error/console collectors via pure `WKUserScript` (zero `WKScriptMessageHandler`, safe for `stageWeb`/`canvas.web`).
     static func installErrorCollector(_ cfg: WKWebViewConfiguration) {
         guard uitest else { return }
-        cfg.websiteDataStore = nonPersistentStore
+        if cfg.websiteDataStore.isPersistent {
+            cfg.websiteDataStore = nonPersistentStore
+        }
         let script = WKUserScript(source: errorCollectorJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         cfg.userContentController.addUserScript(script)
     }
@@ -185,7 +188,18 @@ final class UITestServer {
         case "terminal", "term", "basement", "pipe": return app.termWindow.contentView as? WKWebView
         case "stage": return app.greenlight.voice.stageWeb
         case "canvas": return app.greenlight.canvas.web  // typed chat's canvas (#208)
-        default: return l1(target, app: app)?.web ?? view(target, app: app)?.contentView as? WKWebView
+        default:
+            if target.hasPrefix("l1:") {
+                let parts = target.split(separator: ":", omittingEmptySubsequences: false)
+                if parts.count == 2, let id = Int(parts[1]) { return app.l1s[id]?.web }
+                if parts.count == 3, let id = Int(parts[1]), let win = app.l1s[id] {
+                    if parts[2] == "stage" { return win.c.voice.stageWeb }
+                    if parts[2] == "canvas" { return win.c.canvas.web }
+                }
+                return nil
+            }
+            return view(target, app: app)?.contentView as? WKWebView
+                ?? termWin(target, app: app)?.contentView as? WKWebView
         }
     }
 
@@ -195,7 +209,7 @@ final class UITestServer {
         case "terminal", "term", "basement", "pipe": return app.termWindow
         case "settings": return app.settingsWindow
         case "orb": return app.termOrb  // the floating orb's own panel
-        default: return l1(target, app: app)?.w ?? view(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
+        default: return l1(target, app: app)?.w ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
         }
     }
 
@@ -207,6 +221,37 @@ final class UITestServer {
 
     /// "view:<name>": a view the main window gave its own window (its pop-out button).
     private func view(_ target: String, app: App) -> NSWindow? { target.hasPrefix("view:") ? app.viewWindows[String(target.dropFirst(5))] : nil }
+
+    /// "term:<id>": a terminal window by id (`0` is the main `termWindow`, `>0` are secondary terminal windows).
+    private func termWin(_ target: String, app: App) -> NSWindow? {
+        guard target.hasPrefix("term:"), let id = Int(target.dropFirst(5)) else { return nil }
+        return id == 0 ? app.termWindow : app.termWins[id]
+    }
+
+    /// Every active WebView surface in the process for health checks, error clearing, and appearance syncing.
+    /// `dashboard` and `terminal` are always included (backward-compatible keys);
+    /// `stage` and `canvas` use `loadedStageWeb`/`loadedWeb` so passive probes never force-instantiate lazy WebViews.
+    private func activeWebViews(app: App) -> [(String, WKWebView?)] {
+        var targets: [(String, WKWebView?)] = [
+            ("dashboard", app.fluid),
+            ("terminal", app.termWindow.contentView as? WKWebView),
+            ("stage", app.greenlight.voice.loadedStageWeb),
+            ("canvas", app.greenlight.canvas.loadedWeb),
+        ]
+        for id in app.l1s.keys.sorted() {
+            guard let l = app.l1s[id] else { continue }
+            targets.append(("l1:\(id)", l.web))
+            if let sw = l.c.voice.loadedStageWeb { targets.append(("l1:\(id):stage", sw)) }
+            if let cw = l.c.canvas.loadedWeb { targets.append(("l1:\(id):canvas", cw)) }
+        }
+        for name in app.viewWindows.keys.sorted() {
+            targets.append(("view:\(name)", app.viewWindows[name]?.contentView as? WKWebView))
+        }
+        for id in app.termWins.keys.sorted() where id != 0 {
+            targets.append(("term:\(id)", app.termWins[id]?.contentView as? WKWebView))
+        }
+        return targets
+    }
 
     /// A window's frame (AppKit's: origin bottom-left) and whether it's full screen, on the active Space, a full-screen auxiliary.
     static func winState(_ w: NSWindow) -> [String: Any] {
@@ -266,6 +311,8 @@ final class UITestServer {
                     "feedCount": app.greenlight.feed.lines.count,
                     "webErrors": errors,
                     "consoleErrors": consoleErrors,
+                    "appearance": appearanceMode == "auto" ? "system" : appearanceMode,
+                    "effectiveDark": isDark,
                     "metrics": [
                         "rssMb": rssMb,
                         "cpuSecs": cpuSecs,
@@ -363,9 +410,15 @@ final class UITestServer {
                 done(["ok": true])
             case "clearErrors":
                 let js = "(() => { window.__uitestErrors = []; window.__uitestConsoleErrors = []; return true; })()"
-                app.fluid.evaluateJavaScript(js, completionHandler: nil)  // safety-ok
-                (app.termWindow.contentView as? WKWebView)?.evaluateJavaScript(js, completionHandler: nil)  // safety-ok
-                done(["ok": true])
+                var cleared = [String]()
+                for (key, web) in activeWebViews(app: app) {
+                    guard let web else { continue }
+                    web.evaluateJavaScript(js, completionHandler: nil)  // safety-ok
+                    cleared.append(key)
+                }
+                done(["ok": true, "cleared": cleared])
+            case "setAppearance":
+                applyAppearance(req, app: app, done: done)
             case "openWorkspace":
                 guard let path = req["path"] as? String else { return done(["ok": false, "error": "missing path"]) }
                 app.toWorkspace(path)
@@ -416,6 +469,9 @@ final class UITestServer {
                 done(["ok": false, "error": "unknown action: \(name)"])
             }
 
+        case "setAppearance":
+            applyAppearance(req, app: app, done: done)
+
         case "screenshot":
             let target = req["window"] as? String ?? "active"
             guard let path = req["path"] as? String, !path.isEmpty else {
@@ -446,14 +502,53 @@ final class UITestServer {
         }
     }
 
+    private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let raw = (req["mode"] ?? req["appearance"] ?? req["to"] ?? req["value"]) as? String ?? ""
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stored: String
+        let normalized: String
+        let jsMode: String
+        switch lower {
+        case "light":
+            stored = "light"; normalized = "light"; jsMode = "light"
+        case "dark":
+            stored = "dark"; normalized = "dark"; jsMode = "dark"
+        case "system", "auto":
+            stored = "auto"; normalized = "system"; jsMode = ""
+        default:
+            return done(["ok": false, "error": "invalid appearance: \(raw) (expected light, dark, or system)"])
+        }
+        app.greenlight.restyle { ud.set(stored, forKey: "appearance") }
+        NSApp.appearance = appAppearance
+        for l in app.l1s.values { l.c.look += 1 }
+        if let sw = app.greenlight.voice.loadedStageWeb { sw.appearance = app.greenlight.voice.stageAppearance }
+        for l in app.l1s.values {
+            if let sw = l.c.voice.loadedStageWeb { sw.appearance = l.c.voice.stageAppearance }
+        }
+        app.tick()
+        let webs: [(String, WKWebView)] = activeWebViews(app: app).compactMap { key, web in web.map { (key, $0) } }
+        guard !webs.isEmpty else {
+            return done(["ok": true, "appearance": normalized, "effectiveDark": isDark, "targets": [String]()])
+        }
+        let pushFn = "((m) => { if (m) { document.documentElement.dataset.appearance = m; } else { delete document.documentElement.dataset.appearance; } if (window.term && typeof term.mode === 'function') { term.mode(m); } return document.documentElement.dataset.appearance || 'system'; })"
+        var remaining = webs.count
+        let updated = webs.map(\.0)
+        for (_, web) in webs {
+            web.callJS(pushFn, [jsMode]) { _, _ in
+                remaining -= 1
+                if remaining == 0 {
+                    done(["ok": true, "appearance": normalized, "effectiveDark": isDark, "targets": updated])
+                }
+            }
+        }
+    }
+
     private func collectWebHealth(app: App, done: @escaping ([String: [String]], [String: [String]], [String: Int]) -> Void) {
         var errs = [String: [String]]()
         var consoleErrs = [String: [String]]()
         var domNodes = [String: Int]()
-        let targets: [(String, WKWebView?)] = [
-            ("dashboard", app.fluid),
-            ("terminal", app.termWindow.contentView as? WKWebView),
-        ]
+        let targets = activeWebViews(app: app)
+        guard !targets.isEmpty else { return done(errs, consoleErrs, domNodes) }
         let probeJS = """
         (() => JSON.stringify({
           e: window.__uitestErrors || [],
