@@ -597,6 +597,7 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 .empty .ehex svg{position:absolute;inset:0;fill:var(--red-tint)} .empty .ehex svg path{vector-effect:non-scaling-stroke;stroke-width:1.5} .empty .ehex.wait{color:var(--text2)} .empty .ehex.wait svg{fill:var(--fill)} .empty .ehex .spin{position:relative;width:18px;height:18px} .empty .ehex b{position:relative;font-size:var(--fs-5);font-weight:700;color:var(--red-ink)}
 .empty .etry{min-height:16px;font-size:var(--fs-2);line-height:var(--lh-2);font-variant-numeric:tabular-nums;color:var(--text3)} .empty .etry .mono{font-size:var(--fs-2)}
 @keyframes spin{to{transform:rotate(360deg)}}
+svg[data-icon="working"]{animation:spin .9s linear infinite}
 .rescan{margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;padding:0 var(--sp-1);border-radius:var(--r-0);opacity:.8}
 .rescan:hover{opacity:1;background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
 
@@ -822,7 +823,7 @@ body:has(>main.ov){background:var(--canvas)}
 /* toast: the one inverted surface, so it reads as passing (DESIGN.md §10.14) */
 .toast{position:fixed;left:50%;transform:translateX(-50%);z-index:90;display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);width:max-content;max-width:min(560px,calc(100vw - 32px));padding:var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--text);color:var(--bg);box-shadow:var(--elev);font-size:var(--fs-3);animation:tin var(--t-base) var(--ease)}
 @keyframes tin{from{opacity:0;translate:0 8px}}
-@media (prefers-reduced-motion: reduce){.toast,.sheet{animation:none}}
+@media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on{animation:none}}
 .toast .tbadge{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:inherit} .toast.bad .tbadge{color:inherit}
 .toast .tmsg{display:flex;flex-direction:column;gap:1px;flex:1 1 160px;min-width:0;line-height:var(--lh-2)} .toast .tmsg b{font-weight:600} .toast .tmsg>span{opacity:.75;font-size:var(--fs-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .toast.bad .tmsg>span{white-space:normal;overflow-wrap:anywhere} .toast .tmsg .mono{font-size:var(--fs-2)}
 .toast .btn{flex-shrink:0;background:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bg) 35%,transparent);color:inherit;font-size:var(--fs-2)} .toast .btn:hover:not(:disabled){background:color-mix(in srgb,var(--bg) 14%,transparent)}

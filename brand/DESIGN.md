@@ -332,7 +332,7 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
 |---|---|---|---|---|
 | needs | needs you | amber 62 | diamond with ! | hex fill, list dot, Dock badge |
 | your_move | your move (raised) | yellow 95 | arrow in a circle | hex outline + tint |
-| working | an agent is working | blue 252 | open ring (spins only when it's the focus) | dot, progress |
+| working | an agent is working | blue 252 | open ring (spins at the `spinner` period; still under reduced motion) | dot, progress |
 | crashed | crashed or failed | red 25 | octagon with × | hex fill, banner |
 | queued | queued | neutral | dotted circle | — |
 | waiting | waiting on others | neutral | hourglass | — |
@@ -425,7 +425,7 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
 
 - **Properties:** animate `transform` and `opacity` only, plus colour on hover. Never `transition: all`. Every animation is interruptible.
 - **Loops:**
-  - The only infinite loops allowed are the working spinner (only when it's the focused item; otherwise a static open ring), the needs pulse, and the voice stage's oscillator field (§10.18), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
+  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, and the voice stage's oscillator field (§10.18), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
   - The needs pulse runs 3 cycles of 2.4s when a workspace becomes needs-you, then rests on a static halo. No breathing segments, no ambient pulses.
 - **Spinners** wait 200ms before appearing and stay at least 400ms. Updates are optimistic with Undo.
 - **The ride between floors** stays, as the rare moment:
@@ -544,7 +544,7 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
 |---|---|
 | needs | a diamond (a square turned 45°, 1.5px radius) with a short bar and a dot |
 | your-move | a circle with a right arrow |
-| working | an open ring, 270°; it spins at the `spinner` period only on the focused item |
+| working | an open ring, 270°; spins at the `spinner` period (still under reduced motion) |
 | crashed | an octagon with × |
 | queued | a dotted circle |
 | waiting | an hourglass |
@@ -907,7 +907,7 @@ Every ban comes with the move to make instead. The critique agent (§13) checks 
 | Shape | Radii outside 4/6/8/12/full; a child rounder than its parent | The radius tokens, concentric (inner = outer − padding) |
 | Shape | Hexagons as decoration | The hex only for the workspace cell and the mark |
 | Motion | Animating frequent or keyboard actions (⌘K, tabs, row selection) | Instant |
-| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the spinner on the focused item, and the stage's thinking field while Chief works (§10.18) only |
+| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, and the stage's thinking field while Chief works (§10.18) only |
 | Motion | `transition: all`, animating layout properties, ease-in, starting from `scale(0)` | `transform` and `opacity` with the `out` curve, from scale .96 |
 | Motion | Ignoring Reduce Motion in any file | A 150ms fade, loops stopped, nothing hidden |
 | Buttons | More than one primary per view; ghost, gradient or shadowed buttons; one-off variants | The five button variants (§10.2), one primary |

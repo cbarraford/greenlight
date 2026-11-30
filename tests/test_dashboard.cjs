@@ -3130,6 +3130,15 @@ test("verification screenshots render in hover card and open zoom lightbox on cl
   assert.equal(await page.$(".vzoom"), null, "Escape closes screenshot zoom lightbox");
 });
 
+test("working rings spin across Center hexes, legends, and pills, and stop under reduced motion", async page => {
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [{...puck("busy", "Working on fix", "working"), state: "working"}]});
+  const anims = await page.evaluate(() => [...document.querySelectorAll('svg[data-icon="working"]')].map(e => getComputedStyle(e).animationName));
+  assert.ok(anims.length >= 2 && anims.every(n => n === "spin"), `expected all working rings spinning in Center, got ${anims}`);
+  await page.emulateMedia({reducedMotion: "reduce"});
+  const reduced = await page.evaluate(() => [...document.querySelectorAll('svg[data-icon="working"]')].map(e => getComputedStyle(e).animationName));
+  assert.ok(reduced.length >= 2 && reduced.every(n => n === "none"), `expected all working rings stopped under reduced motion, got ${reduced}`);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

@@ -1571,7 +1571,7 @@ struct DefaultLook: View {
         VStack(spacing: DS.Space.s12) {
             HStack(spacing: DS.Space.s8) {
                 Text(s.name).font(ds(DS.TypeRole.strong)).foregroundColor(hx(l.text))
-                Label { Text(voiceTalkLabel(s.talk, micMuted: s.v.micMuted)) } icon: { Image(ds: talkGlyph(s.talk), size: iconSize(DS.TypeRole.label.size)) }
+                Label { Text(voiceTalkLabel(s.talk, micMuted: s.v.micMuted)) } icon: { Image(ds: talkGlyph(s.talk), size: iconSize(DS.TypeRole.label.size)).modifier(Spin(active: s.talk == .thinking)) }
                     .font(ds(DS.TypeRole.label)).foregroundColor(s.talk == .thinking ? Color(DS.Palette.statusWorkingFg, dark: l.dark) : muted)
                 Spacer(minLength: DS.Space.s8)
                 Text(s.hint).font(ds(DS.TypeRole.caption)).foregroundColor(muted).lineLimit(1)
