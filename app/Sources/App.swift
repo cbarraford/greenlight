@@ -1751,7 +1751,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
         } else if cmd != "ready" && cmd != "context" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
-        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "task", "basement", "connectSession", "editPrompt", "steward", "askChief", "resetAttempts", "tree"].contains(cmd) { greenlight.active() }
+        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "task", "basement", "connectSession", "editPrompt", "steward", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
             if let gone = b["gone"] as? [String] {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
@@ -1930,6 +1930,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 chief.acted(name, on ? "park" : "unpark", code, out)
                 let js = safeJSON(out, fallback: ["name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
                 from.evaluateJavaScript("mc.parked(\(js))")
+            })
+        }
+        // g on Center's focused workspace: its goal, through dash.py tree goal (as the Basement sidebar's Edit goal), answered with mc.goaled
+        if cmd == "goal", let path = b["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains(".."),
+           let goal = b["text"] as? String, goal.count <= 2000 {
+            var out = ""
+            let h = workspaceHost(path: path, fallback: winHost), who = chief.wsName(path: path)
+            chief.log(.greenlight, who, .action, "setting the goal")
+            ssh("\(pyCmd(on: h))/dash.py tree goal '\(path)'", on: h, stdin: goal, onLine: { out += $0 }, onExit: { [weak self] code in
+                chief.acted(who, actedVerb["goal"] ?? "set the goal", code, out)
+                var o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                o["path"] = path
+                from.callJS("window.mc && mc.goaled", [o])
+                self?.pushTrees()
             })
         }
         // Steward mode & drift confirmation on a workspace card: dash.py steward on|off|confirm <name>

@@ -36,7 +36,7 @@ async function boot(browser, store = {}){
   return page;
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
-async function newTask(page){  // the sheet's one way in: the empty page's button (the bar's is gone)
+async function newTask(page){  // the empty page's button (the bar's New task and n: tests/test_center_keys.cjs)
   await page.evaluate(s => window.mc.update({...s, pucks: []}), SNAP);
   await page.click("#main .empty button:has-text('New task')");
   await page.evaluate(r => window.mc.tasked(r), REPOS);
@@ -60,10 +60,10 @@ test("agent avatars use the OpenAI and Claude logos", async page => {
   assert.equal(await page.locator(".acard .av").allTextContents().then(xs => xs.join("")), "");
 });
 
-test("the Plan view is gone: Build is the only view; the bar has no New task, the empty page's opens the sheet", async page => {
+test("the Plan view is gone: Build is the only view; the bar keeps New task, the empty page's opens the sheet", async page => {
   assert.equal(await page.$(".mode"), null);
   assert.equal(await page.evaluate(() => document.getElementById("main").innerText.includes("Plan")), false);
-  assert.equal(await page.$("#bar button[aria-label='New task'], #bar button:has-text('New task')"), null, "the bar still has New task");
+  assert.equal((await page.$$("#bar button[aria-label='New task']")).length, 1, "the bar has no New task (or two) with workspaces on the board");
   await newTask(page);
   assert.ok(await sheet(page), "the sheet opened");
   assert.deepEqual((await posts(page, "task")).map(m => m.op), ["repos"]);
