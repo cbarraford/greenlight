@@ -268,7 +268,7 @@ private func isPaletteBoundary(_ ch: Character) -> Bool {
     ch.isWhitespace || ch == "/" || ch == "_" || ch == "." || ch == "-" || ch == ":"
 }
 
-private func paletteSnippet(_ text: String, matchStart: Int, matchLen: Int) -> String {
+func paletteSnippet(_ text: String, matchStart: Int, matchLen: Int) -> String {
     let chars = Array(text)
     let lo = max(0, matchStart - 12)
     let hi = min(chars.count, matchStart + matchLen + 28)
