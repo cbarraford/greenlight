@@ -2663,10 +2663,9 @@ function statsTrap(e){
   const sh = document.querySelector("#stats .sheet"); if (!sh) return;
   const fs = [...sh.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])")];
   if (!fs.length) { e.preventDefault(); sh.focus(); return }
-  const first = fs[0], last = fs[fs.length - 1], cur = document.activeElement;
-  if (e.shiftKey ? (cur === first || cur === sh || !sh.contains(cur)) : (cur === last || !sh.contains(cur))) {
-    e.preventDefault(); (e.shiftKey ? last : first).focus();
-  }
+  const at = fs.indexOf(document.activeElement);
+  e.preventDefault();
+  fs[e.shiftKey ? (at <= 0 ? fs.length - 1 : at - 1) : (at < 0 || at === fs.length - 1 ? 0 : at + 1)].focus();
 }
 function statsOpen(open){
   document.getElementById("stats")?.remove();
@@ -2767,12 +2766,16 @@ function statsRender(){
   const st = ui.stats, el = document.querySelector("#stats .sheet"); if (!st || !el) return;
   const act = document.activeElement, had = act && el.contains(act), win = had && act.dataset && act.dataset.window;
   const id = had && act.id, close = had && act.getAttribute("aria-label") === "Close";
-  el.replaceChildren(
+  if (!el.firstElementChild) el.append(
     h("div", {class:"shd"}, h("h2", {id:"stats-t", style:"flex-grow:1"}, "Stats"),
       h("div", {class:"seg", role:"group", "aria-label":"Window"}, ["7d", "30d"].map(w =>
-        h("button", {"aria-pressed": String(st.window === w), "data-window": w, onclick: () => statsWindow(w)}, w === "7d" ? "7 days" : "30 days"))),
-      h("button", {class:"btn ico", "aria-label":"Close", onclick: () => statsOpen(false)}, icon("close", 14))),
-    ...[statsBody(st)].flat());
+        h("button", {"aria-pressed": String(st.window === w), "data-window": w, onclick: e => { statsWindow(w); e.currentTarget.focus() }}, w === "7d" ? "7 days" : "30 days"))),
+      h("button", {class:"btn ico", "aria-label":"Close", onclick: () => statsOpen(false)}, icon("close", 14))));
+  const head = el.firstElementChild;
+  for (const button of head.querySelectorAll("[data-window]"))
+    button.setAttribute("aria-pressed", String(st.window === button.dataset.window));
+  while (head.nextSibling) head.nextSibling.remove();
+  el.append(...[statsBody(st)].flat());
   if (had) ((win && el.querySelector(`[data-window="${win}"]`)) || (close && el.querySelector("button[aria-label='Close']")) || (id && document.getElementById(id)) || el).focus();
 }
 

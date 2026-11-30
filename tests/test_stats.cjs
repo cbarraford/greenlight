@@ -135,13 +135,28 @@ test("snapshot refreshes keep the Stats sheet mounted, focus stays trapped and '
   await page.keyboard.press("/");
   assert.notEqual(await page.evaluate(() => document.activeElement?.id), "q", "'/' stole focus to background search");
   await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Close", "Tab skipped the close control");
   await page.keyboard.press("Tab");
-  assert.ok(await page.evaluate(() => document.querySelector("#stats .sheet").contains(document.activeElement)), "Tab escaped the Stats sheet");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.window), "7d", "Tab did not wrap within Stats");
   await page.keyboard.press("Shift+Tab");
-  assert.ok(await page.evaluate(() => document.querySelector("#stats .sheet").contains(document.activeElement)), "Shift+Tab escaped the Stats sheet");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Close", "Shift+Tab did not wrap within Stats");
   await page.evaluate(() => document.body.focus());
   await page.keyboard.press("Escape");
   assert.equal(await page.$("#stats"), null, "global Escape did not close Stats");
+});
+
+test("the active window control survives a click and its stats response", async page => {
+  await open(page);
+  const windowButton = await page.$("#stats [data-window='30d']");
+  await page.click("#stats [data-window='30d']");
+  assert.equal(await windowButton.evaluate(button => button.isConnected), true, "window click replaced its control");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.window), "30d", "window click lost focus");
+  await page.evaluate(d => window.mc.stats(d), DATA("30d"));
+  assert.equal(await windowButton.evaluate(button => button.isConnected), true, "stats response replaced its control");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.window), "30d", "stats response lost focus");
+  assert.equal(await page.getAttribute("#stats [data-window='30d']", "aria-pressed"), "true");
+  await page.click("#stats [data-window='7d']");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.window), "7d", "returning to 7 days lost focus");
 });
 
 test("long repo names keep harness labels visible and narrow retry rows do not wrap counts", async page => {
