@@ -12,12 +12,16 @@ Every command streams JSON lines (events, see Norm) for the Greenlight app:
   chat.py stop                       # kill the running turn
   chat.py bg                         # one JSON line: this chat's background shells + working Orca agents
   chat.py bgstop <task_id>           # kill one background shell
+  chat.py send --approve ID[,ID] [--always]   # the user approved these denied calls: Greenlight runs an exec one
+                                     # itself first (--always: and keeps its Always-allow rules), a rule one rides on --allowedTools
+  chat.py allow [list] | allow rm <rule>      # the Always-allow rules every window's Chief runs with (chief_perms)
 """
-import contextlib, fcntl, glob, hashlib, io, json, math, os, random, re, signal, subprocess, sys, threading, time, urllib.parse, uuid
+import contextlib, fcntl, glob, hashlib, io, json, math, os, random, re, signal, subprocess, sys, threading, time, uuid
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import attach  # noqa: E402
+import chief_perms  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
@@ -45,52 +49,24 @@ def asked_path():
 
 APPROVALS = "approvals"  # + scope_suffix() + .json: the calls the last turn was denied, by id, for `send --approve`
 APPROVAL_TTL = 3600  # an approval the user doesn't give within the hour is gone: ask again
-CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u0085\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-# claude's --allowedTools splits on comma/space/parens, globs `*`, fails on trailing `\`; reject control/BiDi chars too
-BASH_UNSAFE = re.compile(r"[()*,]|\\\Z|" + CTRL_BIDI_RE.pattern)
-HOST_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z", re.ASCII)
-MCP_TOOL_RE = re.compile(r"mcp__[A-Za-z0-9_-]{1,64}__[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
+RUN_TIMEOUT = 120  # an approved command Greenlight runs for Chief (send --approve)
+RUN_OUT_MAX = 20000  # chars of its output that ride into Chief's turn: the head and the tail
 
 
 def approvals_path():
     return os.path.join(DIR, APPROVALS + scope_suffix() + ".json")
 
 
-def _valid_approval_rule(rule):
-    """Validate a persisted --allowedTools rule before passing it to claude."""
-    if not isinstance(rule, str) or not rule:
+def _valid_record(rec):
+    """A stored approval: exec (the exact command Greenlight runs, and the Always-allow rules it offered) or rule."""
+    if not isinstance(rec, dict):
         return False
-    if rule.startswith("Bash(") and rule.endswith(")"):
-        cmd = rule[5:-1]
-        return bool(cmd.strip()) and not BASH_UNSAFE.search(cmd)
-    if rule.startswith("WebFetch(domain:") and rule.endswith(")"):
-        return bool(HOST_RE.fullmatch(rule[16:-1]))
-    return rule == "WebSearch" or bool(MCP_TOOL_RE.fullmatch(rule))
-
-
-def _denial_parts(tool, inp):
-    """(rule, prefix, detail) for claude's --allowedTools, or None when the call cannot be scoped safely."""
-    inp = inp if isinstance(inp, dict) else {}
-    if tool == "Bash":
-        cmd = inp.get("command")
-        if isinstance(cmd, str) and cmd.strip() and not BASH_UNSAFE.search(cmd):
-            return f"Bash({cmd})", "", cmd
-        return None
-    if tool == "WebFetch":
-        url = inp.get("url")
-        if not isinstance(url, str) or "\\" in url or CTRL_BIDI_RE.search(url):
-            return None
-        try:
-            parsed = urllib.parse.urlparse(url)
-        except ValueError:
-            return None
-        host = parsed.hostname if parsed.scheme in ("http", "https") else None
-        if host and "@" not in parsed.netloc and parsed.username is None and parsed.password is None and HOST_RE.fullmatch(host):
-            return f"WebFetch(domain:{host})", f"Any WebFetch to {host}", url[:240]
-        return None
-    if tool == "WebSearch" or (isinstance(tool, str) and MCP_TOOL_RE.fullmatch(tool)):
-        return tool, f"Allow any {tool} call this turn", json.dumps(inp)[:300]
-    return None
+    if rec.get("kind") == "exec":
+        cmd, always = rec.get("command"), rec.get("always", [])
+        return (isinstance(cmd, str) and bool(cmd.strip()) and len(cmd) <= chief_perms.EXEC_MAX
+                and not chief_perms.CTRL_BIDI_RE.search(cmd.replace("\n", "").replace("\t", ""))
+                and isinstance(always, list) and all(isinstance(r, str) and r.startswith("Bash(") and chief_perms.valid_rule(r) for r in always))
+    return rec.get("kind", "rule") == "rule" and chief_perms.valid_rule(rec.get("rule"))
 
 
 def _ensure_chat_dir():
@@ -148,39 +124,52 @@ def _write_approvals(store):
         raise
 
 
+def _approval_entry(tool, item, now, by_key, store, items):
+    """Add one denial_item to the store and the event's items, merging repeats (an exec by command, a rule by rule)."""
+    kind = item["kind"]
+    key = f"{kind}:{tool}:{item['what']}" if kind == "blocked" else f"{kind}:{item.get('command') or item.get('rule')}"
+    if key in by_key:
+        if kind == "rule":
+            it, pfx, details, seen = by_key[key]
+            if item["what"] not in seen:
+                seen.add(item["what"])
+                details.append(item["what"])
+                it["what"] = _format_merged_what(pfx, details)
+        return
+    aid = uuid.uuid4().hex[:12]
+    out = {"id": aid, "tool": tool or "tool", "kind": kind, "what": item["what"]}
+    if kind == "exec":
+        store[aid] = {"kind": "exec", "command": item["command"], "always": item["always"], "at": now}
+        out["always"] = item["always"]
+    elif kind == "rule":
+        store[aid] = {"kind": "rule", "rule": item["rule"], "at": now}
+        out["what"] = _format_merged_what(item["prefix"], [item["what"]])
+    by_key[key] = (out, item.get("prefix", ""), [item["what"]], {item["what"]})
+    items.append(out)
+
+
 def save_denials_unlocked(denials):
-    """Persist permission_denials (caller holds scope_lock) and return `approval` items; [] if write fails."""
+    """Persist permission_denials (caller holds scope_lock) and return `approval` items; [] if write fails.
+    Every denied call gets an item: exec (Run once: Greenlight runs it), rule, or blocked (shown, never approvable)."""
     store: dict[str, dict] = {}
     items: list[dict] = []
-    by_rule: dict[str, tuple[dict, str, list[str], set[str]]] = {}
+    by_key: dict[str, tuple] = {}
     now = time.time()
-    for d in denials if isinstance(denials, list) else []:
-        if not isinstance(d, dict):
-            continue
+    good = [d for d in denials if isinstance(d, dict)] if isinstance(denials, list) else []
+    dirs = chief_perms.profile()["permissions"]["additionalDirectories"] if good else []
+    for d in good:
         tool = str(d.get("tool_name") or "")
-        parts = _denial_parts(tool, d.get("tool_input"))
-        if not parts:
-            continue
-        rule, prefix, detail = parts
-        if rule in by_rule:
-            item, pfx, details, seen = by_rule[rule]
-            if detail not in seen:
-                seen.add(detail)
-                details.append(detail)
-                item["what"] = _format_merged_what(pfx, details)
-            continue
-        aid = uuid.uuid4().hex[:12]
-        store[aid] = {"rule": rule, "at": now}
-        details, seen = [detail], {detail}
-        item = {"id": aid, "tool": tool, "what": _format_merged_what(prefix, details)}
-        by_rule[rule] = (item, prefix, details, seen)
-        items.append(item)
+        _approval_entry(tool, chief_perms.denial_item(tool, d.get("tool_input"), dirs), now, by_key, store, items)
     try:
         _write_approvals(store)
     except OSError:
         with contextlib.suppress(OSError):
             os.remove(approvals_path())
         return []
+    if items:
+        kinds = [i["kind"] for i in items]
+        diag.event("chat_approval", n=len(items), exec=kinds.count("exec"), rule=kinds.count("rule"),
+                   blocked=kinds.count("blocked"), always=sum(1 for i in items if i.get("always")))
     return items
 
 
@@ -189,23 +178,27 @@ def save_denials(denials):
         return save_denials_unlocked(denials)
 
 
-def take_approvals_unlocked(ids):
-    """Validate and consume all requested approval ids atomically (caller holds scope_lock); [] if any is missing/expired."""
-    req = list(dict.fromkeys(aid.strip() for aid in ids if isinstance(aid, str) and aid.strip()))
-    if not req:
-        return []
+def _load_approvals():
     try:
         fd = os.open(approvals_path(), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "r") as fh:
             store = json.load(fh)
     except (OSError, ValueError):
+        return None
+    return store if isinstance(store, dict) else None
+
+
+def take_approvals_unlocked(ids, rules_ok=True):
+    """Validate and consume all requested approval ids atomically (caller holds scope_lock): their records, or [] when
+    any is missing, expired or (rules_ok False: the turn isn't Claude's) a rule. Nothing is consumed on []."""
+    req = list(dict.fromkeys(aid.strip() for aid in ids if isinstance(aid, str) and aid.strip()))
+    store = _load_approvals() if req else None
+    if store is None:
         return []
-    if not isinstance(store, dict):
-        return []
-    now, rules = time.time(), []
+    now, recs = time.time(), []
     for aid in req:
         rec = store.get(aid)
-        if not isinstance(rec, dict) or not _valid_approval_rule(rec.get("rule")):
+        if not _valid_record(rec) or (rec.get("kind", "rule") == "rule" and not rules_ok):
             return []
         try:
             at = float(rec.get("at") or 0)
@@ -213,19 +206,19 @@ def take_approvals_unlocked(ids):
             return []
         if not math.isfinite(at) or now - at >= APPROVAL_TTL or at > now + 300:
             return []
-        rules.append(rec["rule"])
+        recs.append(dict(rec, kind=rec.get("kind", "rule")))
     for aid in req:
         store.pop(aid, None)
     try:
         _write_approvals(store)
     except OSError:
         return []
-    return rules
+    return recs
 
 
-def take_approvals(ids):
+def take_approvals(ids, rules_ok=True):
     with scope_lock():
-        return take_approvals_unlocked(ids)
+        return take_approvals_unlocked(ids, rules_ok)
 
 
 def chat_identity():
@@ -245,9 +238,12 @@ PROMPT = (
     "A request that changes something (code, docs, settings, an external system) goes to an agent in the appropriate "
     "Greenlight workspace, creating one with a goal if none fits; then report back what you dispatched and where. "
     "AskUserQuestion is unavailable here: ask in plain text, one question at a time. "
-    "A tool call denied for lack of permission shows the user that exact call with an Approve button in the app, and approving "
-    "it runs your next turn with that call allowed: say in one line what you tried and why, and that they can approve it. Never "
-    "retry a denied call in another form (an env prefix, other flags, another tool) to get around the denial. "
+    "A tool call denied for lack of permission shows the user that exact call on a card in the app (Run once, Always allow, Deny); "
+    "when they approve a command, Greenlight runs it exactly as shown and your next turn gets its output under APPROVED RUN. "
+    "So when a call is denied, stop and reply `blocked: <the exact call>` and what you needed it for, in one line: never answer "
+    "from inference or memory as if you had the data, and never retry it in another form (an env prefix, other flags, a split "
+    "command, another tool) to get around the denial. "
+    "Read a worktree's git with `git -C <worktree path> log|status|diff|show`, never `cd <path> && git …` (always denied). "
     "Files the user attaches come after their message under ATTACHED FILES: they're part of the message, so read them "
     "and answer with them in mind; when you dispatch work about one, give the agent its path. "
     "Answer concisely: the answer first, only what was asked, no preamble, no restating the question, no closing offers. "
@@ -1771,16 +1767,96 @@ def asked_question(reply):
 
 
 def _reserve_approvals_unlocked(approve_ids, model, allow):
-    """Consume approve_ids inside turn()'s scope_lock only when the turn is Claude and every id is valid."""
+    """Consume approve_ids inside turn()'s scope_lock when every id is valid: (allow + their rules, exec records, None),
+    else (None, None, err). Rule approvals need a Claude turn (claude's --allowedTools); exec ones run on any harness."""
     if not approve_ids:
-        return tuple(allow), None
-    engine, _ = harness.route(model)
-    if engine != "claude":
-        return None, "Approvals only apply to Claude turns; switch back to Claude or ask again."
-    rules = take_approvals_unlocked(approve_ids)
-    if not rules:
-        return None, "That approval expired or was already used. Ask again and approve the new one."
-    return tuple(allow) + tuple(rules), None
+        return tuple(allow), [], None
+    claude = harness.route(model)[0] == "claude"
+    recs = take_approvals_unlocked(approve_ids, rules_ok=claude)
+    if not recs:
+        if not claude and _any_rule_approval(approve_ids):
+            return None, None, "Approvals only apply to Claude turns; switch back to Claude or ask again."
+        return None, None, "That approval expired or was already used. Ask again and approve the new one."
+    rules = tuple(r["rule"] for r in recs if r["kind"] == "rule")
+    return tuple(allow) + rules, [r for r in recs if r["kind"] == "exec"], None
+
+
+def _any_rule_approval(ids):
+    store = _load_approvals() or {}
+    return any(isinstance(store.get(i), dict) and store[i].get("kind", "rule") == "rule" for i in ids)
+
+
+def _chief_settings():
+    """The permission profile for a safe-mode Claude Chief (chief_perms.profile); None when its bypass is on."""
+    if harness.conf("claude").get("bypass") is True:
+        return None
+    try:
+        return chief_perms.profile()
+    except OSError:
+        return None
+
+
+def _cap_output(out):
+    if len(out) <= RUN_OUT_MAX:
+        return out
+    head, tail = RUN_OUT_MAX * 2 // 5, RUN_OUT_MAX * 3 // 5
+    return out[:head] + f"\n… ({len(out) - head - tail} chars cut) …\n" + out[-tail:]
+
+
+def run_approved(cmd):
+    """Run one command the user approved, exactly as the card showed it: (exit code or None when it couldn't run or was
+    stopped, its output). Registered like a harness child, so Stop and Clear kill it."""
+    sid = "approved-" + uuid.uuid4().hex[:8]
+    emit(e="step", id=sid, title=short("Approved: " + cmd_title(cmd), 80), detail=short(cmd), call=f"Bash({short(cmd, 100)})")
+    t0 = time.monotonic()
+    p, birth, err = _spawn_run_proc(["/bin/bash", "-c", cmd])
+    if err:
+        emit(e="step_done", id=sid, ok=False, out=err)
+        return None, err
+
+    def _kill():
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(p.pid, signal.SIGTERM)
+
+    old = _install_run_signals(_kill)
+    timed_out = False
+    try:
+        try:
+            out, errs = p.communicate(input="", timeout=RUN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill()
+            out, errs = p.communicate(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        out, errs = "", ""
+    finally:
+        _cleanup_run_proc(p, birth, old, _kill)
+    rc = p.returncode
+    text = _cap_output((out or "") + (("\n" if out else "") + errs if errs else ""))
+    if timed_out:
+        text += f"\n(timed out after {RUN_TIMEOUT}s)"
+    diag.event("chat_approval_run", ok=rc == 0 and not timed_out, rc=rc if isinstance(rc, int) else None, secs=round(time.monotonic() - t0, 2))
+    emit(e="step_done", id=sid, ok=rc == 0 and not timed_out, out=short(text or f"exit {rc}", 120))
+    return (None if rc is None or (rc < 0 and not timed_out) else rc), text
+
+
+def _run_approved(execs, text, reservation, always=False):
+    """send --approve: run the approved commands before Chief's turn and hand it their output. (text, None) to go on,
+    (text, done) when the user stopped it."""
+    if not execs:
+        return text, None
+    notes = []
+    if always:
+        added = chief_perms.add_always([r for rec in execs for r in rec.get("always") or []])
+        if added:
+            notes.append("Always allowed from now on: " + ", ".join(added))
+    for rec in execs:
+        rc, out = run_approved(rec["command"])
+        if rc is None or not reservation_current(*reservation):
+            return text, {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
+        notes.append(f"$ {rec['command']}\n(exit {rc})\n{out}")
+    return (text + "\n\nAPPROVED RUN: Greenlight already ran what the user approved, exactly as shown, outside your tools. "
+            "Use this output and don't run it again:\n\n" + "\n\n".join(notes)), None
 
 
 def _check_turn_ready_unlocked(path, model, approve_ids):
@@ -1802,12 +1878,10 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
     birth = auto.process_start(os.getpid())
     if not birth:
         return None, "This chat could not verify its process identity; retry this message."
-    if approve_ids and harness.route(model)[0] != "claude":
-        return None, "Approvals only apply to Claude turns; switch back to Claude or ask again."
     return birth, None
 
 
-def turn(text, model, effort, compact=False, name=None, verbose=False, files=None, done="", allow=(), approve_ids=(), fallbacks=None):
+def turn(text, model, effort, compact=False, name=None, verbose=False, files=None, done="", allow=(), approve_ids=(), fallbacks=None, always=False):
     """Reserve this chat through answer handling, harness work, and pending-question commit."""
     global SCOPE_EXPECTED, SCOPE_DIR, SCOPE_TURN_TOKEN
     path = os.path.join(DIR, ACTIVE_TURN)
@@ -1832,7 +1906,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
                       if delivery_state == "stale" else "the previous reply was interrupted before its question reached the user")
             TURN["stale_note"] = stale_question_notice(reason)
             TURN["stale_cleared"] = True
-        allow, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
+        allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
         if err_msg:
             return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
         with open(path, "w") as af:
@@ -1846,8 +1920,11 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         TURN["allow"] = tuple(allow)  # send --approve: the calls the user approved, allowed for this turn only
         TURN["fallbacks"] = fallbacks
         TURN.pop("pending_denials", None)
-        terminal = _turn_owned(text, model, effort, compact=compact, name=name, verbose=verbose, files=files,
-                               reservation=(token, reserved_gen))
+        text, terminal = _run_approved(execs, text, (token, reserved_gen), always)
+        TURN["settings"] = _chief_settings()  # after: an Always allow just given counts this turn
+        if terminal is None:
+            terminal = _turn_owned(text, model, effort, compact=compact, name=name, verbose=verbose, files=files,
+                                   reservation=(token, reserved_gen))
     finally:
         with scope_lock():
             owned = False
@@ -1864,6 +1941,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             had_stale = TURN.pop("stale_cleared", False)
             TURN.pop("stale_note", None)
             TURN.pop("allow", None)
+            TURN.pop("settings", None)
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
             pending_denials = TURN.pop("pending_denials", None)
@@ -1969,7 +2047,8 @@ def _run_chat_attempt(
     """Run one provider attempt (including IGNORED retry and non-limit session-lost retry).
     Returns (new_sid, err, norm, seen, missing_bin, unusable)."""
     mk = lambda s, t, allow=(): harness.argv(engine, t, model=model, effort=None if compact else effort, sid=s, system=prompt, stream=True,
-                                             images=attach.images(stored), allow=allow)
+                                             images=attach.images(stored), allow=allow,
+                                             settings=TURN.get("settings"))
     emit(e="start", engine=engine, model=model or "default")
     norm = Norm(verbose)
     TURN["norm"], norm.base = norm, codex_base(sid) if engine == "codex" and sid else (0, 0)
@@ -2437,7 +2516,14 @@ def send_turn(args, opt):
     except ValueError as e:
         return emit(e="done", ok=False, text=str(e), context=0, window=None, ms=None)
     turn(text.strip(), opt("--model"), opt("--effort"), name=opt("--name"), verbose="--verbose" in args, files=files,
-         done=opt("--done") or "", approve_ids=approve_ids, fallbacks=fallbacks)
+         done=opt("--done") or "", approve_ids=approve_ids, fallbacks=fallbacks, always="--always" in args and bool(approve_ids))
+
+
+def allow_cmd(args):
+    if args[:1] == ["rm"] and len(args) == 2:
+        print(json.dumps({"ok": chief_perms.remove_always(args[1])}))
+    else:
+        print(json.dumps({"rules": chief_perms.load_always()}))
 
 
 def dispatch(args):
@@ -2452,6 +2538,8 @@ def dispatch(args):
         print(json.dumps(background()))
     elif cmd == "bgstop":
         print(json.dumps({"ok": stop_shell(args[1]) if len(args) > 1 else False}))
+    elif cmd == "allow":  # the Always-allow rules (Settings): `allow list`, `allow rm <rule>`
+        allow_cmd(args[1:])
     elif cmd == "compact":
         apply_only(opt)  # the window's own session, as `send` resumes it; without --only, the every-project one
         with scope_lock():

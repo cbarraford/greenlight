@@ -2664,7 +2664,9 @@ test("detached Agents window fills the full height (no 240px cap or empty box be
 test("issue 236: 5s stream updates do not tear down or flicker the answer sheet or workspace page answer box", async page => {
   const snap = JSON.parse(JSON.stringify(SNAP));
   snap.pucks[0].state = "needs";
-  snap.pucks[0].agent = {type: "claude", state: "waiting", since: "2026-04-06T12:00:00Z", last: "Which approach should we take?"};
+  // since sits exactly 5 min back, so the sheet's "waiting N min" (Math.round of minutes, part of its sig) can't roll over
+  // mid-test: a fixed past since flipped it whenever the test straddled :30 past a minute, and the sheet rightly rebuilt.
+  snap.pucks[0].agent = {type: "claude", state: "waiting", since: new Date(Date.now() - 5 * 60000).toISOString(), last: "Which approach should we take?"};
   await page.evaluate(s => window.mc.update({...s, ts: Math.floor(Date.now() / 1000)}), snap);
   await page.evaluate(() => openAnswer("plan-a"));
   await page.evaluate(() => window.mc.asked({name: "plan-a", kind: "menu", question: "Which approach should we take?",

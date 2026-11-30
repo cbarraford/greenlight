@@ -3367,6 +3367,11 @@ def settings(op, arg, stdin):
         doc = greenlight.lifecycle_doc(arg)
         return {**doc, "builtins": greenlight.BUILTIN,
                 "host_info": greenlight.resolve_repo_host(arg, path=_find_repo_path(arg), opts=doc["options"])}
+    if op in ("chat-allow-list", "chat-allow-rm"):  # Settings → Instructions: the rules Chief's Always allow kept (chief_perms)
+        import chief_perms
+        if op == "chat-allow-rm":
+            chief_perms.remove_always(arg)
+        return {"rules": chief_perms.load_always()}
     if op in ("instructions-get", "instructions-set"):
         f = greenlight.STATE / "instructions.md"
         if op == "instructions-set":

@@ -1327,6 +1327,10 @@ with tempfile.TemporaryDirectory() as _s10_tmp:
         assert dash.settings("instructions-set", "-", "Run tests")["text"].strip() == "Run tests"
         assert dash.settings("instructions-get", "-", "")["text"].strip() == "Run tests"
         assert dash.settings("instructions-set", "-", "")["text"] == ""
+        import chief_perms as _cp
+        _cp.add_always(["Bash(gh pr view:*)", "Bash(orca host list:*)"])  # Chief's Always allow rules: listed and removed from Settings
+        assert dash.settings("chat-allow-list", "-", "") == {"rules": ["Bash(gh pr view:*)", "Bash(orca host list:*)"]}
+        assert dash.settings("chat-allow-rm", "Bash(gh pr view:*)", "") == {"rules": ["Bash(orca host list:*)"]}
         assert dash.settings("memory-delete", "nonexistent", "") == {"notes": []}
         assert dash.settings("memory-list", "-", "") == {"notes": []}
         assert "error" in dash.settings("memory-set", "../bad", "nope")

@@ -91,9 +91,9 @@ final class Core: ObservableObject {
         if changed { saveTranscript() }
         return changed
     }
-    private func expireApprovals(as reason: String = "expired", save: Bool = true) {
+    private func expireApprovals(as reason: String = "expired", save: Bool = true, only: (Msg) -> Bool = { _ in true }) {
         var changed = false
-        for o in msgs where o.decided == nil && !o.approvals.isEmpty { o.decided = reason; changed = true }
+        for o in msgs where o.decided == nil && !o.approvals.isEmpty && only(o) { o.decided = reason; changed = true }
         if changed && save { saveTranscript() }
     }
     @Published var run: Run?
@@ -197,7 +197,7 @@ final class Core: ObservableObject {
                 modelFallbacks = updated
             }
             if harnessOf(model) != harnessOf(oldValue) {
-                expireApprovals(as: "expired_harness", save: false)
+                expireApprovals(as: "expired_harness", save: false, only: { $0.approvals.contains(where: \.needsClaude) })  // exec ones run on any harness
                 msgs.append(Msg(.note, isClaude ? "Back to the Claude conversation." : "\(modelName) keeps its own conversation, separate from Claude's."))
                 context = 0; window = 0; run?.meterStale = true  // the meter was the other harness's: tokens only until this one reports
                 if run == nil && clearing == 0 { next() }
@@ -645,7 +645,8 @@ final class Core: ObservableObject {
         }
         let open = msgs.filter { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
         let approvals: [[String: Any]] = open.map { m in
-            ["id": m.id.uuidString, "ts": m.approvalsAt?.timeIntervalSince1970 ?? 0, "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(2000))] }]
+            ["id": m.id.uuidString, "ts": m.approvalsAt?.timeIntervalSince1970 ?? 0,
+             "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(4000)), "kind": $0.kind ?? "rule", "always": $0.always ?? []] }]
         }
         return ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
     }
@@ -653,10 +654,10 @@ final class Core: ObservableObject {
         (try? JSONSerialization.data(withJSONObject: decisions, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     }
     /// The queue's Approve & run / Deny, by the reply's id (only one still waiting on a decision).
-    func decideApproval(_ id: String, approve ok: Bool) {
+    func decideApproval(_ id: String, approve ok: Bool, always: Bool = false) {
         expireStaleApprovals()
         guard let m = msgs.first(where: { $0.id.uuidString == id && $0.decided == nil && !$0.approvals.isEmpty }) else { return }
-        ok ? approve(m) : deny(m)
+        ok ? approve(m, always: always) : deny(m)
     }
 
     /// A reply typed into a notification banner.
@@ -758,17 +759,29 @@ final class Core: ObservableObject {
         })
     }
 
-    /// Approve & run: the next turn runs with exactly the calls this reply was denied allowed (chat.py send --approve), once.
-    func approve(_ m: Msg) {
+    /// Whether this reply's denied calls can be approved now: a rule one needs a Claude Chief, an exec one any.
+    func canApprove(_ m: Msg) -> Bool {
+        let live = m.approvals.filter(\.runnable)
+        return !live.isEmpty && (isClaude || !live.contains(where: \.needsClaude))
+    }
+
+    /// Approve & run: Greenlight runs each approved command exactly as shown and Chief's next turn gets the output; a rule
+    /// call is allowed on that turn only (chat.py send --approve). always: also keep the commands' prefix rules for good.
+    func approve(_ m: Msg, always: Bool = false) {
         expireStaleApprovals()
-        guard isClaude, run == nil, clearing == 0, m.decided == nil, !m.approvals.isEmpty else { return }
+        guard run == nil, clearing == 0, m.decided == nil, canApprove(m) else { return }
+        let live = m.approvals.filter(\.runnable)
+        let keep = always ? live.flatMap { $0.always ?? [] } : []
         active()
-        m.decided = "approved"
-        let list = m.approvals.map { "`\($0.what)`" }.joined(separator: ", ")
-        let shown = "Approved: " + m.approvals.map(\.what).joined(separator: ", ")
+        m.decided = keep.isEmpty ? "approved" : "always"
+        let list = live.map { "`\($0.what)`" }.joined(separator: ", ")
+        let shown = (keep.isEmpty ? "Approved: " : "Always allowed: ") + live.map(\.what).joined(separator: ", ")
         msgs.append(Msg(.you, shown))
-        let body = "(Greenlight, not typed by the user: they approved what your last turn was denied: \(list). It's allowed for this turn only: run it now as it was, then carry on with what they asked.)"
-        start(Run(shown, on: chatHost), chatSend + " --approve " + shellQuote(m.approvals.map(\.id).joined(separator: ",")), stdin: voice.on ? voiceNote + body : body)
+        let body = "(Greenlight, not typed by the user: they approved what your last turn was denied: \(list). An approved command "
+            + "Greenlight has already run for you, its output below; any other approved call is allowed for this turn only: make it now as it was. "
+            + "Then carry on with what they asked.)"
+        let flags = " --approve " + shellQuote(live.map(\.id).joined(separator: ",")) + (keep.isEmpty ? "" : " --always")
+        start(Run(shown, on: chatHost), chatSend + flags, stdin: voice.on ? voiceNote + body : body)
     }
 
     /// Deny: the calls stay denied; Chief hears it with the next message.
@@ -1281,7 +1294,10 @@ final class Core: ObservableObject {
         case "approval":
             for i in j["items"] as? [[String: Any]] ?? [] {
                 guard let id = i["id"] as? String, id.range(of: "^[0-9a-f]{12}$", options: .regularExpression) != nil else { continue }  // one chat.py made: it reaches a shell
-                r.approvals.append(Approval(id: id, tool: i["tool"] as? String ?? "tool", what: i["what"] as? String ?? ""))
+                let kind = (i["kind"] as? String).flatMap { ["exec", "rule", "blocked"].contains($0) ? $0 : nil } ?? "rule"
+                let always = (i["always"] as? [String] ?? []).filter { $0.hasPrefix("Bash(") && $0.hasSuffix(")") && $0.count <= 4000 }
+                r.approvals.append(Approval(id: id, tool: i["tool"] as? String ?? "tool", what: i["what"] as? String ?? "", kind: kind,
+                                            always: kind == "exec" && !always.isEmpty ? always : nil))
             }
             log(.chief, name, .status, "denied, waiting for your approval: " + r.approvals.map { "\($0.tool)(\($0.what))" }.joined(separator: ", "))
         case "think": log(.chief, name, .think, j["delta"] as? String ?? "")
@@ -1339,7 +1355,8 @@ final class Core: ObservableObject {
         m.options = options
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
-            if isClaude { m.approvalsAt = Date() } else { m.decided = "expired_harness" }
+            if !m.approvals.contains(where: \.runnable) { m.decided = "blocked" }  // nothing to approve: it doesn't hold the queue
+            else if canApprove(m) { m.approvalsAt = Date() } else { m.decided = "expired_harness" }
         }
         expireApprovals(as: "expired_replaced", save: false)  // chat.py keeps the last turn's only
         m.failed = !ok

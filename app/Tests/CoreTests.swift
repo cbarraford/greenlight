@@ -1691,6 +1691,61 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && harnessExpired && blockedNonClaude && replacedExpired && ttlNotPending && ttlExpired && watchUnblocked)
     }
 
+    // 10b. Chief approvals (#292): exec calls Greenlight runs (any harness, Always allow), blocked calls never hold the queue
+    do {
+        let ec = Core(session: -9098)
+        defer {
+            try? FileManager.default.removeItem(at: ec.transcriptFile)
+            try? FileManager.default.removeItem(at: ec.questionsURL)
+        }
+        ec.model = "claude-opus-5-5"
+        var calls: [(remote: String, stdin: String)] = []
+        responder = { r, _, stdin in
+            if r.contains("chat.py send") {
+                calls.append((r, stdin))
+                if stdin.contains("compound") {
+                    return ([#"{"e":"approval","items":[{"id":"0123456789ab","tool":"Bash","kind":"exec","what":"gh pr view 1 --json a,b | head","always":["Bash(gh pr view:*)","rm -rf"]},{"id":"0123456789ac","tool":"Write","kind":"blocked","what":"/etc/x"}]}"#,
+                             #"{"e":"done","ok":true,"text":"blocked: gh pr view"}"#], 0)
+                }
+                if stdin.contains("only blocked") {
+                    return ([#"{"e":"approval","items":[{"id":"0123456789ad","tool":"Write","kind":"blocked","what":"/etc/x"}]}"#,
+                             #"{"e":"done","ok":true,"text":"blocked: Write"}"#], 0)
+                }
+                return ([#"{"e":"done","ok":true,"text":"Done."}"#], 0)
+            }
+            return ([], 0)
+        }
+        ec.send("compound")
+        let em = ec.msgs.last
+        let parsed = em?.approvals.map(\.kind) == ["exec", "blocked"] && em?.approvals.first?.always == ["Bash(gh pr view:*)"]  // a non-Bash rule is dropped
+            && em?.approvalsAt != nil && ec.hasPendingApproval
+        let d = ec.decisions["approvals"] as? [[String: Any]] ?? []
+        let dcalls = d.first?["calls"] as? [[String: Any]] ?? []
+        let payload = dcalls.map { $0["kind"] as? String ?? "" } == ["exec", "blocked"] && (dcalls.first?["always"] as? [String]) == ["Bash(gh pr view:*)"]
+        // exec approvals survive a switch away from Claude and run there; Always allow sends --always with the live ids only
+        ec.model = "codex"
+        let survives = em?.decided == nil && em.map(ec.canApprove) == true
+        calls.removeAll()
+        if let em { ec.decideApproval(em.id.uuidString, approve: true, always: true) }
+        let always = em?.decided == "always" && calls.count == 1 && calls[0].remote.contains("--approve") && calls[0].remote.contains("0123456789ab") && calls[0].remote.hasSuffix(" --always")
+            && !calls[0].remote.contains("0123456789ac") && ec.msgs.contains { $0.role == .you && $0.text.hasPrefix("Always allowed: gh pr view") }
+        ec.model = "claude-opus-5-5"
+        // a reply whose every call is blocked is answered at once: nothing to approve, nothing held
+        ec.send("only blocked")
+        let bm = ec.msgs.last
+        let blocked = bm?.decided == "blocked" && !ec.hasPendingApproval && bm.map(ec.canApprove) == false
+        // a plain approve sends no --always
+        let pm = Msg(.greenlight, "needs"); pm.approvals = [Approval(id: "aaaabbbbcccc", tool: "Bash", what: "ls /x", kind: "exec", always: ["Bash(ls:*)"])]; pm.approvalsAt = Date()
+        ec.msgs.append(pm); calls.removeAll()
+        ec.approve(pm)
+        let plain = pm.decided == "approved" && calls.count == 1 && !calls[0].remote.contains("--always")
+        // a saved exec approval round-trips through the transcript
+        let back = (try? JSONEncoder().encode(pm.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        let roundTrip = back?.approvals.first?.kind == "exec" && back?.approvals.first?.always == ["Bash(ls:*)"]
+        check("core: exec approvals run on any harness, Always allow sends --always, blocked calls never hold the queue (#292)",
+              parsed && payload && survives && always && blocked && plain && roundTrip)
+    }
+
     // 14. Fast terminal tab launch: direct Pty exec, SshMux socket/args, and paneLaunch (no outer login shells)
     do {
         let env = Pty.ptyEnv()

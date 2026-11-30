@@ -1,0 +1,102 @@
+"""Tests for scripts/chief_perms.py: Chief's permission profile, denial items and Always-allow rules (#292)."""
+import json
+import os
+import stat
+
+import pytest
+
+import chief_perms as cp
+
+
+@pytest.fixture()
+def home(gl_home, monkeypatch):
+    monkeypatch.setattr(cp, "home", lambda: str(gl_home))
+    return gl_home
+
+
+@pytest.mark.parametrize("cmd, rules", [
+    ("gh pr view 288 --json title,state", ["Bash(gh pr view:*)"]),
+    ("gh pr view 288 --json title | head -5", ["Bash(gh pr view:*)"]),  # a filter after a pipe needs no rule
+    ("glab mr view 12 && glab issue list --assignee=@me", ["Bash(glab mr view:*)", "Bash(glab issue list:*)"]),
+    ("git -C /w/repo log -3 --oneline", ["Bash(git -C /w/repo log:*)"]),
+    ("cd /w/repo && ls -la | wc -l", ["Bash(ls:*)"]),  # cd into a dir Chief may read: no rule
+    ("python3 /s/scripts/ws_state.py steward x log", ["Bash(python3 /s/scripts/ws_state.py steward:*)"]),
+    ("python3 /s/scripts/diag.py", ["Bash(python3 /s/scripts/diag.py:*)"]),
+    ("orca host list; orca worktree ps", ["Bash(orca host list:*)", "Bash(orca worktree ps:*)"]),
+    ("ls | head", ["Bash(ls:*)"]),
+    ("'gh' pr view 1", ["Bash(gh pr view:*)"]),  # quotes read like the shell reads them
+])
+def test_always_rules_scope_each_part(cmd, rules):
+    assert cp.always_rules(cmd, dirs=["/w/repo"]) == rules
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo $(whoami)", "echo `id`", "ls > /tmp/x", "cat < /etc/passwd", "sleep 1 &", "cat <<EOF\nx\nEOF",  # substitution, redirects, jobs
+    "bash -c 'gh pr view 1'", "sh -c x", "env FOO=1 gh pr view", "xargs rm", "sudo ls", "eval ls", "ssh host ls",  # wrappers
+    "python3 -c 'print(1)'", "python3 relative.py", "node", "find . -delete", "awk '{system(\"id\")}'",  # interpreters, exec-capable
+    "FOO=1 gh pr view 1",  # an env prefix
+    "rm -rf /", "cd /etc && ls", "cd /w/repo && git log",  # one word that isn't read-only; cd out of Chief's dirs
+    "head /etc/passwd",  # a filter reading a file of its own isn't piped: no rule
+    "gh pr view 1 && ", "&& ls", "ls ||| x", "echo 'unterminated",  # malformed
+    "x" * (cp.EXEC_MAX + 1),
+])
+def test_always_rules_refuse_what_cant_be_scoped(cmd):
+    assert cp.always_rules(cmd, dirs=["/w/repo"]) is None
+
+
+def test_valid_rule():
+    good = ["Bash(gh pr view:*)", "Bash(orca host list)", "Bash(gh pr view 1 --json a,b)", "WebFetch(domain:example.com)",
+            "Read(//var/log/x.log)", "Read(//var/log/**)", "WebSearch", "mcp__demo__ping"]
+    bad = ["Bash()", "Bash(:*)", "Bash(ls *)", "Bash(ls) Bash(rm)", "Bash(a\\)", "Bash(ls\n)", "Bash(ls‮)", "Write", "Edit(//x)",
+           "Read(relative)", "Read(/single)", "Read(//a b)", "WebFetch(domain:.x)", "mcp__github", "", None, 3]
+    assert all(cp.valid_rule(r) for r in good)
+    assert not any(cp.valid_rule(r) for r in bad), [r for r in bad if cp.valid_rule(r)]
+
+
+def test_denial_items():
+    item = cp.denial_item("Bash", {"command": "cd /w/repo && git log | head"}, dirs=["/w/repo"])
+    assert item == {"kind": "exec", "command": "cd /w/repo && git log | head", "what": "cd /w/repo && git log | head", "always": []}
+    assert cp.denial_item("Bash", {"command": "echo $(id)"})["always"] == []
+    assert cp.denial_item("Bash", {"command": "a\x00b"})["kind"] == "blocked"
+    assert cp.denial_item("Bash", {"command": "ls \u202e# x"})["kind"] == "blocked"  # the card must show what runs
+    assert cp.denial_item("Bash", {"command": "ls\r rm -rf ~"})["kind"] == "blocked"
+    assert cp.denial_item("Bash", {"command": "ls\n\tpwd"})["kind"] == "exec"  # newlines and tabs show as they are
+    assert cp.denial_item("Read", {"file_path": "/v/../etc/x"})["rule"] == "Read(//etc/x)"
+    assert cp.denial_item("Grep", {"pattern": "x", "path": "/var/log"})["rule"] == "Read(//var/log/**)"
+    assert cp.denial_item("Glob", {"pattern": "*"})["kind"] == "blocked"
+    assert cp.denial_item("Edit", {"file_path": "/x"})["kind"] == "blocked"
+    assert cp.denial_item("WebFetch", {"url": "https://a.example.org/x"})["rule"] == "WebFetch(domain:a.example.org)"
+    assert cp.denial_item("Bash", "junk")["kind"] == "blocked"
+
+
+def test_profile(home, tmp_path, monkeypatch):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (home / "last.json").write_text(json.dumps({"rows": [{"path": str(wt)}, {"path": "/gone"}, {"path": "/a (b)"}, "junk"]}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".claude" / "projects").mkdir(parents=True)
+    cp.add_always(["Bash(orca host list:*)"])
+    perms = cp.profile()["permissions"]
+    assert perms["additionalDirectories"] == [cp.SKILL, str(home), str(wt), str(tmp_path / ".claude" / "projects")]
+    assert f"Bash(git -C {wt} log:*)" in perms["allow"] and "Bash(gh pr view:*)" in perms["allow"]
+    assert "Bash(orca host list:*)" in perms["allow"] and all(cp.valid_rule(r) for r in perms["allow"])
+    assert f"Edit(/{wt}/**)" in perms["deny"] and f"Write(/{home}/*)" in perms["deny"] and f"Edit(/{cp.SKILL}/scripts/**)" in perms["deny"]
+    assert not any("memory" in r for r in perms["deny"])  # Chief keeps its memory notes (SKILL.md)
+    assert f"python3 {cp.SCRIPTS}/diag.py summary:*" in " ".join(perms["allow"])
+    assert not any("diag.py report" in r or "steward" in r for r in perms["allow"])  # mutating subcommands still ask
+    (home / "last.json").write_text("{bad")
+    assert cp.worktrees() == []
+
+
+def test_always_store(home):
+    assert cp.load_always() == []
+    assert cp.add_always(["Bash(gh pr view:*)", "Bash(gh pr view:*)", "Write", "WebSearch", "Bash(ls *)"]) == ["Bash(gh pr view:*)"]
+    assert cp.add_always(["Bash(gh pr view:*)", "Bash(orca host list:*)"]) == ["Bash(orca host list:*)"]
+    assert cp.load_always() == ["Bash(gh pr view:*)", "Bash(orca host list:*)"]
+    assert stat.S_IMODE(os.stat(home / "chat-allow.json").st_mode) == 0o600
+    assert cp.remove_always("Bash(gh pr view:*)") is True and cp.remove_always("Bash(gh pr view:*)") is False
+    assert cp.load_always() == ["Bash(orca host list:*)"]
+    (home / "chat-allow.json").write_text(json.dumps({"rules": [{"rule": "Write"}, {"rule": "Bash(ok:*)"}, "x"]}))
+    assert cp.load_always() == ["Bash(ok:*)"]  # a tampered store keeps only valid Bash rules
+    (home / "chat-allow.json").write_text("[]")
+    assert cp.load_always() == []
