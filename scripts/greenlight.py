@@ -142,7 +142,9 @@ RATE_LIMIT_RE = re.compile(r"too many requests|rate limit (?:exceeded|reached)|e
                            r"secondary rate limit|API rate limit|requested too many times|(?:^|\s):\s*429\b", re.I)
 # A URL up to (not including) the ": " go-gitlab puts before the status: `POST https://…/merge: 429 {message: …}`
 URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
-FORGE_NAME_RE = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[!#]\d+\b")  # quoted repo/branch names and !N / #N refs
+# Quoted repo/branch names ('acme/x', "fix-429": no spaces, so contractions and quoted messages stay) and !N / #N refs
+FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
+OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|\bEOF\b", re.I)  # gh / Go's bare network errors
 STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
                 504: "transient"}
 RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
@@ -217,6 +219,8 @@ def forge_class(err):
         return STATUS_CLASS[code]
     if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
         return "not_found"
+    if OFFLINE_RE.search(bare):  # gh offline prints only "error connecting to api.github.com"
+        return "network"
     return diag.classify(bare)
 
 
@@ -2340,6 +2344,7 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
+FORGE_ANSWERED = frozenset({"not_found", "conflict"})  # failures only a reachable forge returns
 RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy"})
 # A whole forge failing this way is down, not one repo gone; "busy" (every local forge slot taken) is this machine's queue.
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
@@ -2381,7 +2386,8 @@ def _sync_forge_outage_pings(pairs, failed):
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True)
-        elif key in open_pings:
+        elif key in open_pings and (len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)):
+            # the forge answered (a listing, a 404, a conflict): busy slots or a local crash alone prove nothing
             with contextlib.suppress(Exception):
                 resolve(key, f"{label} is responding again")
 
@@ -2391,7 +2397,7 @@ def _outage_class(classes):
     return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
 
 
-def list_projects(pairs, notify=False):
+def list_projects(pairs, notify=False, strict=False):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
     good state, flagged `_stale_forge`. When every listing fails the forge is down for this scan, and that still raises."""
@@ -2424,10 +2430,11 @@ def list_projects(pairs, notify=False):
             milestones[proj] = None
     if notify and pairs:
         _sync_forge_outage_pings(pairs, failed)
-    if failed and len(failed) == len(pairs) and (not notify or any(c in FORGE_OUTAGE_CLASSES for c in failed.values())):
-        # the forge is down (or the login is), or a one-workspace scan (the push gate) couldn't read its repo: fail
-        # loudly; a full scan where every repo 404s shows per-row errors instead
-        cls = _outage_class(list(failed.values())) if any(c in FORGE_OUTAGE_CLASSES for c in failed.values()) else None
+    down = [c for c in failed.values() if c in FORGE_OUTAGE_CLASSES]
+    if failed and len(failed) == len(pairs) and (strict or down):
+        # the forge is down (or the login is), or a strict one-workspace scan (the push gate) couldn't read its repo:
+        # fail loudly; a full scan where every repo 404s shows per-row errors instead
+        cls = _outage_class(down) if down else None
         raise next(e for k, e in errors.items() if cls is None or failed[k] == cls)
     return open_by_branch, closes, milestones, listed, failed
 
@@ -2985,7 +2992,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
 
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
     pairs = {(r["forge"], r["project"]) for r in rows}
-    open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None)
+    open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
@@ -3523,7 +3530,8 @@ def scan_cli(cmd, workspace=None, reuse=True):
             except WorkspaceNotFound:
                 raise
             except Exception as e:
-                info = scan_failed(e, started_ns=scan_start_ns)
+                if workspace is None:  # one workspace's repo failing isn't the fleet's: no dashboard footer for it
+                    info = scan_failed(e, started_ns=scan_start_ns)
                 raise
             finally:
                 _flight.span = None

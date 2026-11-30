@@ -141,7 +141,13 @@ for err, want in (("GraphQL: Could not resolve to a Repository with the name 'ac
                   ("failed to merge merge request !429: 405 Method Not Allowed", "other"),
                   ('no pull requests found for branch "fix-429"', "other"),
                   ("HTTP 404: Not Found (https://api.github.com/repos/acme/token-svc/pulls)", "not_found"),
-                  ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth")):
+                  ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth"),
+                  # gh offline prints only this (the DNS error stays in debug output); Go's dropped connection is a bare EOF
+                  ("error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com", "network"),
+                  ('Get "https://gitlab.com/api/v4/projects/1/merge_requests": EOF', "network"),
+                  # only space-free quoted names go: a contraction or a quoted message keeps its words
+                  ("couldn't connect: connection refused; you're offline", "network"),
+                  ('error: "rate limit exceeded"', "rate_limit")):
     assert greenlight.forge_class(err) == want, (err, greenlight.forge_class(err))
 # a 404 whose URL holds "/502/" isn't a transient failure to retry
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="GET https://gitlab.example/api/v4/projects/502/"
@@ -499,6 +505,26 @@ with fake_forge():
             assert e._gl_class == "auth", e._gl_class
     assert "login expired" in pinged.call_args.args[0], pinged.call_args
     DOWN.clear(), DOWN_CLASS.clear()
+# an open @gitlab-down resolves only once GitLab answered (a listing, or a 404): busy local slots prove nothing
+_pairs = [("gitlab", "acme/widgets"), ("gitlab", "acme/gadgets")]
+for failed, resolves in (({p: "busy" for p in _pairs}, False), ({_pairs[0]: "busy"}, True),
+                         ({p: "not_found" for p in _pairs}, True), ({p: "other" for p in _pairs}, False)):
+    with mock.patch.object(greenlight, "pinged", return_value={"@gitlab-down": {}}), \
+            mock.patch.object(greenlight, "resolve") as resolved, mock.patch.object(greenlight, "ping"):
+        greenlight._sync_forge_outage_pings(_pairs, failed)
+    assert resolved.called == resolves, (failed, resolved.call_args)
+# a one-workspace scan that can't read its repo fails, but leaves the dashboard footer (scan_error.json) alone
+(STATE / "scan_error.json").unlink(missing_ok=True)
+with mock.patch.object(greenlight, "scan", side_effect=greenlight._cmd_error("glab: 404", tool="glab", msg_class="not_found")):
+    with contextlib.suppress(RuntimeError):
+        greenlight.scan_cli("scan", workspace="ws-a")
+    assert not (STATE / "scan_error.json").exists()
+    with contextlib.suppress(RuntimeError):
+        greenlight.scan_cli("scan")
+    assert (STATE / "scan_error.json").exists(), "a full scan's failure still reaches the footer"
+(STATE / "scan_error.json").unlink(missing_ok=True)
+import bughunt_diag  # noqa: E402
+assert "busy" in bughunt_diag.TRANSIENT_CLASSES, "slot contention is transient, not a bug to file"
 
 # orchestrate: a stale row is skipped in plan(), refused in act(), and never pinged about
 stale_row = {"id": "id-x", "name": "x", "path": "/x", "project": "acme/gadgets", "forge": "gitlab", "goal": "Merge !3: x",
