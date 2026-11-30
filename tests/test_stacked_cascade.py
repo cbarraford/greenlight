@@ -655,3 +655,22 @@ def test_live_campaign_hold_blocks_guard_merge_and_dash_auto_merge(home):
     assert "cycle" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "cycle", "action": ""}})
     assert "approvals" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "rebase", "action": ""}})
     assert "retarget" in dash._advice_me({"next": {"step": "no_conflicts", "cascade": "retarget", "action": ""}})
+
+
+def test_stack_context_from_listings_and_failed_projects_keep_edges(home):
+    listed_ = {("octo/app", 1): {"number": 1, "headRefName": "a", "baseRefName": "main", "headRefOid": "s1"},
+               ("octo/app", 2): {"number": 2, "headRefName": "b", "baseRefName": "a", "headRefOid": "s2"},
+               ("grp/lib", 7): {"iid": 7, "source_branch": "x", "target_branch": "main", "sha": "s7"}}
+    pairs = {("github", "octo/app"), ("gitlab", "grp/lib"), ("gitlab", "grp/down")}
+    ctx = greenlight.stack_context(listed_, {("gitlab", "grp/down"): "timeout"}, pairs)
+    assert ctx["graph"] == {"github:octo/app#1": None, "github:octo/app#2": "github:octo/app#1", "gitlab:grp/lib#7": None}
+    assert ctx["depth"]["github:octo/app#2"] == 1 and not ctx["cycles"]
+    assert ("octo/app", "a") in ctx["open"] and ("grp/lib", "x") in ctx["open"]
+    assert ctx["scanned"] == {("github", "octo/app"), ("gitlab", "grp/lib")}  # a failed listing never prunes its edges
+    down = {"edges": {"gitlab:grp/down#3": {"forge": "gitlab", "project": "grp/down", "iid": 3, "parent": 2, "seen": 10**10}}}
+    assert "gitlab:grp/down#3" in stacks.observe(down, ctx["listing"], ctx["scanned"], now=10**10)["edges"]
+
+
+def test_github_retarget_refetches_cached_details():
+    base = {"updatedAt": "t", "headRefOid": "s", "isDraft": False, "baseRefName": "a"}
+    assert greenlight.mr_fingerprint(base) != greenlight.mr_fingerprint(base | {"baseRefName": "main"})
