@@ -154,7 +154,9 @@ RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-Aft
 HTTP_STATUS_RE = re.compile(
     r"\bHTTP(?:/[\d.]+)?\s+([45]\d\d)\b|\bstatus(?:\s+code)?[:\s]+([45]\d\d)\b|"
     r"\b([45]\d\d)\s+(?:Too Many Requests|Bad Gateway|Service Unavailable|Gateway Time-?out|"
-    r"Unauthori[sz]ed|Forbidden|Not Found|Conflict|Internal Server Error)\b", re.I,
+    r"Unauthori[sz]ed|Forbidden|Not Found|Conflict|Internal Server Error|Method Not Allowed|Gone|Bad Request|"
+    r"Unprocessable Entity|Request Time-?out)\b|"
+    r":\s*([45]\d\d)\s*\{", re.I,  # go-gitlab: `POST <url>: 405 {message: …}`, `glab: 520 {message: …}`
 )
 FORGE_TOOLS = frozenset({"glab", "gh"})
 RATE_LIMIT_TRIES = 6  # tries for a rate-limited forge call, whatever the caller asked for
@@ -216,19 +218,27 @@ def is_rate_limited(err):
 
 
 def forge_class(err):
-    """A failure's class from scrub(stderr): its HTTP status when it prints one, else diag.classify."""
+    """A failure's class from scrub(stderr): its HTTP status when it prints one, else its wording (diag's classes,
+    except that only is_rate_limited() says rate_limit: a repo called rate-limiter mustn't)."""
     bare = scrub(err)
-    if (code := _http_status(bare)) in STATUS_CLASS:
+    code = _http_status(bare)
+    if code in STATUS_CLASS:
         return STATUS_CLASS[code]
+    if code and code >= 500:  # 501, 505, Cloudflare's 520-524: the forge's front end, not the request
+        return "transient"
+    if code == 408:
+        return "timeout"
     if code and 400 <= code < 500 and code != 403:  # 400, 405, 410, 422...: the forge answered and said no (403: auth or rate)
         # an OAuth 400 ({"error":"invalid_grant"}: quoted, so judged with only URLs removed) is the login failing
-        return "auth" if re.search(r"invalid_grant|invalid_token|bad credentials|unauthori[sz]ed", URL_RE.sub(" ", err or ""),
-                                   re.I) else "rejected"
+        return "auth" if re.search(r"invalid_grant|invalid_token|bad credentials", URL_RE.sub(" ", err or ""), re.I) \
+            else "rejected"
     if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
         return "not_found"
     if OFFLINE_RE.search(err or ""):  # gh offline prints only "error connecting to api.github.com"
         return "network"
-    return diag.classify(bare)
+    if is_rate_limited(err):
+        return "rate_limit"
+    return next((c for c, r in diag.CLASS_RES if c != "rate_limit" and r.search(bare)), "other")
 
 
 def _http_status(err):
@@ -330,8 +340,9 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
             time.sleep(retry_wait(fails - 1))
             continue
         except OSError as e:  # glab/gh not on PATH is "missing", never the forge's "not_found" (a gone repo)
-            cls = "missing" if tool in FORGE_TOOLS and isinstance(e, FileNotFoundError) and (
-                cwd is None or os.path.isdir(cwd)) else diag.classify(e)  # a deleted cwd isn't a missing CLI
+            gone_cwd = cwd is not None and not os.path.isdir(cwd)  # a deleted cwd isn't a missing CLI (nor its path's words)
+            cls = "other" if gone_cwd else "missing" if tool in FORGE_TOOLS and isinstance(e, FileNotFoundError) \
+                else diag.classify(e)
             d.update(msg_class=cls)
             raise _cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=tool, msg_class=cls) from None
         if p.returncode == 0:
@@ -2415,6 +2426,16 @@ def forge_down(classes, total):
         "auth" in classes or not any(c in FORGE_ANSWERED for c in classes) and any(c in FORGE_OUTAGE_CLASSES for c in classes))
 
 
+def down_forges(pairs, failed):
+    """The forges whose every listing failed the forge_down() way this scan."""
+    out = set()
+    for forge in {f for f, _ in pairs}:
+        fp = [p for p in pairs if p[0] == forge]
+        if forge_down([failed[p] for p in fp if p in failed], len(fp)):
+            out.add(forge)
+    return out
+
+
 def _outage_class(classes):
     """The class a down forge is reported under: auth first (it has a fix), else the first outage class."""
     return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
@@ -2456,7 +2477,8 @@ def list_projects(pairs, notify=False, strict=False):
     if notify and pairs:
         _sync_forge_outage_pings(pairs, failed)
     down = [c for c in failed.values() if c in FORGE_OUTAGE_CLASSES]
-    if failed and len(failed) == len(pairs) and (strict or forge_down(list(failed.values()), len(pairs))):
+    forges = {f for f, _ in pairs}
+    if failed and len(failed) == len(pairs) and (strict or forges <= down_forges(pairs, failed)):
         # the forge is down (or the login is), or a strict one-workspace scan (the push gate) couldn't read its repo:
         # fail loudly; a full scan where every repo 404s shows per-row errors instead
         cls = _outage_class(down) if down else None
@@ -2932,7 +2954,8 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     prev_list = list(prev_rows.values())
     camps = campaigns.load()
     campaigns.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
-    stale = [stale_forge_row(r, _carry_forward(prev_rows.get(r["id"]), cls), cls, scanner.roster)
+    down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
+    stale = [stale_forge_row(r, _carry_forward(prev_rows.get(r["id"]), cls, r["forge"] in down), cls, scanner.roster)
              for r in rows if (cls := failed.get((r["forge"], r["project"])))]
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
@@ -2941,10 +2964,11 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     return rows
 
 
-def _carry_forward(prev, cls):
-    """The last good row to keep while a listing fails, only for a blip (429, 5xx, timeout, network): an auth, 404 or
-    permission failure won't clear by itself, so the row turns into an owner-`me` error that says why."""
-    return prev if cls in RETRYABLE_FORGE_CLASSES else None
+def _carry_forward(prev, cls, forge_is_down=False):
+    """The last good row to keep while a listing fails: for a blip (429, 5xx, timeout, network), or while its whole forge
+    is down (an expired login too: the row's facts didn't change, the access did; the outage ping says so). One repo's
+    404 or rejection won't clear by itself, so that row turns into an owner-`me` error that says why."""
+    return prev if cls in RETRYABLE_FORGE_CLASSES or forge_is_down else None
 
 
 def _finish_rows(rows, prev_rows, only, save):

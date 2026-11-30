@@ -142,7 +142,14 @@ for err, want in (("GET https://gitlab.example/api/v4/projects/acme%2Flogin-serv
             assert e._gl_class == want, (err, e._gl_class)
 # names a forge CLI prints outside URLs don't pick the class either; an HTTP status does
 for err, want in (("GraphQL: Could not resolve to a Repository with the name 'acme/login-service'. (repository)", "not_found"),
-                  ("failed to merge merge request !429: 405 Method Not Allowed", "other"),
+                  ("failed to merge merge request !429: 405 Method Not Allowed", "rejected"),
+                  ("POST https://gitlab.com/api/v4/projects/1/merge_requests/3/merge: 405 {message: 405 Method Not Allowed}",
+                   "rejected"),
+                  ("HTTP 522: <none> (https://gitlab.com/api/v4/projects)", "transient"),
+                  ("glab: 520 {message: 520 Origin Error}", "transient"), ("HTTP 408: Request Timeout", "timeout"),
+                  # wording fallback: only is_rate_limited() may say rate_limit, never a name
+                  ("ERROR: project acme/rate-limiter not found", "not_found"),
+                  ("could not find merge request 429 in acme/api", "other"),
                   ('no pull requests found for branch "fix-429"', "other"),
                   ("HTTP 404: Not Found (https://api.github.com/repos/acme/token-svc/pulls)", "not_found"),
                   ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth"),
@@ -539,6 +546,17 @@ with mock.patch.object(greenlight, "gl_all", side_effect=[greenlight._cmd_error(
         mock.patch.object(greenlight, "ping"):
     _failed = greenlight.list_projects(set(_pairs), notify=True)[4]  # sorted: gadgets lists first
 assert _failed == {("gitlab", "acme/gadgets"): "not_found", ("gitlab", "acme/widgets"): "network"}, _failed
+# down is judged per forge: GitLab's login expired while GitHub listed fine (or 404'd) keeps GitLab's rows' facts
+_two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
+assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}
+assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth", ("github", "acme/site"): "not_found"}) == {"gitlab"}
+assert greenlight._carry_forward({"mr": {"iid": 1}}, "auth", True) == {"mr": {"iid": 1}}
+assert greenlight._carry_forward({"mr": {"iid": 1}}, "auth", False) is None
+with mock.patch.object(greenlight, "gl_all", side_effect=greenlight._cmd_error("x: 401", tool="glab", msg_class="auth", rc=1)), \
+        mock.patch.object(greenlight, "gh_open_prs", side_effect=greenlight._cmd_error("x: 404", tool="gh", msg_class="not_found", rc=1)), \
+        mock.patch.object(greenlight, "ping"):
+    _failed = greenlight.list_projects(_two, notify=True)[4]  # GitHub answered: not every forge is down, so no raise
+assert _failed == {("gitlab", "acme/widgets"): "auth", ("github", "acme/site"): "not_found"}, _failed
 # glab off PATH is "missing" (this machine), never "not_found" (a gone repo): rows ride it out, the scan says so
 with mock.patch.object(greenlight.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory")):
     try:

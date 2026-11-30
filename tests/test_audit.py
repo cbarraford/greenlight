@@ -1148,6 +1148,9 @@ assert not audit.push_scan_stale(mwt, {"path": mwt, "goal": "g"})  # no MR: noth
 _gone = {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None, "_stale_forge": True,
          "_stale_class": "not_found", "next": {"step": "error", "owner": "me", "action": "couldn't list"}}
 assert audit.push_scan_stale(mwt, _gone)
+# ... and so is a row whose listing worked but whose MR couldn't be evaluated (an error row with no MR facts)
+assert audit.push_scan_stale(mwt, {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None,
+                                   "next": {"step": "error", "owner": "me", "action": "greenlight couldn't evaluate: x"}})
 _out = io.StringIO()
 with mock.patch.object(audit, "refresh_stale_scan", return_value=_gone), contextlib.redirect_stdout(_out):
     assert audit.main(["gate", "push", "--path", mwt]) == 4
