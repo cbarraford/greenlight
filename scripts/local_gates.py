@@ -29,9 +29,12 @@ one inside the worktree under test (a PR branch can't choose the commands run on
 Each result is cached per (worktree, gate, command) in $GREENLIGHT_HOME/stages/, valid for one tree and base: the
 tree is the worktree as it is on disk (HEAD^{tree} when clean, uncommitted and untracked files included otherwise), the
 base is the merge-base with the target, so an unchanged tree answers in milliseconds and any edit runs the gate again.
-Passes are cached; a failure for FAIL_TTL seconds (a flaky test or a missing tool gets another run), never a timeout,
-a command that couldn't start, or a gate that edited the worktree. A gate must not change files: one that does fails.
-A bullet may wrap onto indented lines; a line that can't be parsed is reported (and counted in diag), never run.
+Passes are cached; a failure for FAIL_TTL seconds and only for the orchestrator (`verify`: the push gate, which an agent
+reruns by hand, always runs a failed gate again), never a timeout, a command that couldn't start, or a gate that edited
+the worktree. A gate must not change files: one that does fails.
+One bullet is one line; a line that can't be parsed (a bullet wrapped onto a second line too) is reported and
+counted in diag, never run. A caller with a deadline (orchestrate's tick) passes a budget: a gate whose timeout doesn't
+fit what's left is skipped, unless the cache answers it.
 Diag gets one `local_gate` span per gate with `result` (pass/fail/timeout/skipped), `rc` and `cached`: never the
 command, its output or the gate's name (hashed as `name_h`).
 """
@@ -101,16 +104,9 @@ def parse(text):
 
 
 def _items(text):
-    """Each bullet as one line: an indented line under a bullet continues it (a wrapped long line)."""
-    items = []
-    for line in (text or "").splitlines():
-        if re.match(r"^\s*[-*]\s", line):
-            items.append(line)
-        elif line.strip() and items and items[-1] is not None and line[:1].isspace():
-            items[-1] += " " + line.strip()
-        elif line.strip():
-            items.append(None)  # prose between bullets ends the one above
-    return [x for x in items if x]
+    """The bullets, one gate each. Prose is ignored, but a non-bullet line holding an attribute (a bullet wrapped onto a
+    second line) comes through as-is so parse() reports it rather than silently dropping its globs or timeout."""
+    return [x for x in (text or "").splitlines() if re.match(r"^\s*[-*]\s", x) or ATTR_RE.search(x)]
 
 
 def _inside(f, root):
@@ -187,7 +183,7 @@ def tree_of(path):
         return None
 
 
-def _cache_file(path, gate, tree=None):
+def _cache_file(path, gate):
     """One file per (worktree, gate, command): the record names the tree and base it holds, so the files never pile up."""
     cmd_h = hashlib.sha256(gate["cmd"].encode()).hexdigest()[:16]
     k = "\0".join((os.path.realpath(str(path)), gate["name"], cmd_h, str(gate["timeout"])))
@@ -261,6 +257,33 @@ def _kill(p):
         p.kill()
 
 
+# Runs each gate in its own session, so a timeout kills its whole group; the group leader is this watchdog, which kills
+# the group when the lifeline closes: a caller killed outright (an agent harness's SIGKILL) never leaves a gate running.
+WATCHDOG = """import os, subprocess, sys, threading
+r, argv = int(sys.argv[1]), sys.argv[2:]
+try:
+    p = subprocess.Popen(argv)
+except FileNotFoundError:
+    print("command not found: " + argv[0], flush=True)
+    sys.exit(127)
+except OSError as e:
+    print("can't run " + argv[0] + ": " + str(e.strerror), flush=True)
+    sys.exit(126)
+threading.Thread(target=lambda: os.read(r, 1) or os.killpg(0, 9), daemon=True).start()
+rc = p.wait()
+sys.exit(rc if rc >= 0 else 128 - rc)
+"""
+
+
+class _Fd:
+    def __init__(self, fd):
+        self.fd = fd
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            os.close(self.fd)
+
+
 def _tail(buf):
     """The last OUT_MAX bytes a gate wrote: its output goes to a file, so a noisy command never fills memory."""
     try:
@@ -273,7 +296,8 @@ def _tail(buf):
 
 @contextlib.contextmanager
 def _reap_on_term(p):
-    """A SIGTERM to us (an agent's shell timeout, a stopped tick) kills the gate's group too: it runs in its own session."""
+    """A SIGTERM or SIGHUP to us (an agent's shell timeout, a closed pane) kills the gate's group too: it runs in its own
+    session, so neither reaches it otherwise. (SIGINT raises KeyboardInterrupt, and execute's finally kills it.)"""
     import threading  # noqa: PLC0415
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -282,16 +306,17 @@ def _reap_on_term(p):
     def on_term(signum, _frame):
         _kill(p)
         raise SystemExit(128 + signum)
-    prev = signal.signal(signal.SIGTERM, on_term)
+    prev = {sig: signal.signal(sig, on_term) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, prev)
+        for sig, h in prev.items():
+            signal.signal(sig, h)
 
 
-def execute(gate, path, timeout=None):
-    """Run one gate in path with its timeout (or a shorter one). -> {result: pass|fail|timeout, rc, secs, tail}."""
-    t, limit = time.monotonic(), timeout or gate["timeout"]
+def execute(gate, path):
+    """Run one gate in path with its timeout. -> {result: pass|fail|timeout, rc, secs, tail}."""
+    t, limit = time.monotonic(), gate["timeout"]
     try:
         argv = shlex.split(gate["cmd"])
     except ValueError as e:
@@ -300,15 +325,18 @@ def execute(gate, path, timeout=None):
         return {"result": "fail", "rc": 2, "secs": 0.0, "tail": "empty command"}
     env = os.environ | {"GREENLIGHT_LOCAL_GATE": gate["name"]}
     with tempfile.TemporaryFile() as buf:
+        alive_r, alive_w = os.pipe()  # the watchdog's lifeline: EOF on it means we died, even by SIGKILL
         try:
-            p = subprocess.Popen(argv, cwd=str(path), stdout=buf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                 start_new_session=True, env=env)
-        except FileNotFoundError:
-            return {"result": "fail", "rc": 127, "secs": round(time.monotonic() - t, 3), "tail": f"command not found: {argv[0]}"}
+            p = subprocess.Popen([sys.executable, "-c", WATCHDOG, str(alive_r), *argv], cwd=str(path), stdout=buf,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, env=env,
+                                 pass_fds=(alive_r,))
         except OSError as e:
-            return {"result": "fail", "rc": 126, "secs": round(time.monotonic() - t, 3), "tail": f"can't run {argv[0]}: {e.strerror}"}
+            os.close(alive_w)
+            return {"result": "fail", "rc": 126, "secs": round(time.monotonic() - t, 3), "tail": f"can't start the gate: {e.strerror}"}
+        finally:
+            os.close(alive_r)
         note = ""
-        with _reap_on_term(p):
+        with contextlib.closing(_Fd(alive_w)), _reap_on_term(p):
             try:
                 p.wait(timeout=limit)
                 result = "pass" if p.returncode == 0 else "fail"
@@ -322,21 +350,25 @@ def execute(gate, path, timeout=None):
     return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)}
 
 
-def run_gate(gate, path, tree, phase, base=None, timeout=None):
+def run_gate(gate, path, tree, phase, base=None):
     """One gate, from the cache when this exact tree and base already ran it. A gate that edits the worktree fails."""
     with diag.span("local_gate", on=phase, name_h=diag.h(gate["name"])) as d:
-        rec = cached(path, gate, tree, base)
+        rec = lookup(path, gate, tree, base, phase)
         hit = rec is not None
         if not hit:
-            rec = {"name": gate["name"], "tree": tree} | execute(gate, path, timeout)
-            if tree and rec["result"] != "timeout" and tree_of(path) != tree:
+            rec = {"name": gate["name"], "tree": tree} | execute(gate, path)
+            if tree and tree_of(path) != tree:  # whatever the result: a timed-out formatter leaves its edits too
                 rec |= {"result": "fail", "edited": True,
                         "tail": (rec.get("tail") or "") + "\n(the gate changed files in the worktree: a local check must not edit files)"}
-            if timeout and rec["result"] == "timeout":
-                rec["budget"] = True  # cut short by the caller's budget, not the gate's own timeout
             store(path, gate, tree, rec, base)
         d.update(result=rec["result"], rc=rec.get("rc"), cached=hit, gate_secs=rec.get("secs"))
     return rec | {"name": gate["name"], "cached": hit}
+
+
+def lookup(path, gate, tree, base, phase):
+    """The cached result this phase may use: the push gate never replays a failure (its agent reruns it to retry a flake)."""
+    rec = cached(path, gate, tree, base)
+    return None if rec and rec["result"] == "fail" and phase == "push" else rec
 
 
 def merge_base(path, target=None, sha="HEAD"):
@@ -346,8 +378,8 @@ def merge_base(path, target=None, sha="HEAD"):
 
 def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, budget=None):
     """Every gate for this phase whose globs match the diff, in order, stopping at the first that doesn't pass.
-    budget: seconds all of them may take (a caller inside a timed tick); a gate that doesn't fit is skipped, and one cut
-    short by it is a timeout marked `budget` (the caller can't tell it from a pass, so it shouldn't block on it).
+    budget: seconds all of them may take (a caller inside a timed tick); a gate whose timeout doesn't fit what's left
+    is skipped unless the cache answers it, so nothing is started only to be cut short.
     -> {ok, ran: [result], failed: result|None, skipped: [name], tree, untrusted, invalid}."""
     info = {"gates": gates, "invalid": [], "untrusted": False} if gates is not None else declared(project, path)
     out = {"ok": True, "ran": [], "failed": None, "skipped": [], "tree": None,
@@ -367,14 +399,13 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
     if not todo:
         return out
     out["tree"], base = tree_of(path), merge_base(path, target, sha)
-    end = time.monotonic() + budget if budget else None
+    end = time.monotonic() + budget if budget is not None else None
     for g in todo:
-        left = int(end - time.monotonic()) if end else None
-        if left is not None and left < 5:
+        if end is not None and g["timeout"] > end - time.monotonic() and lookup(path, g, out["tree"], base, phase) is None:
             out["skipped"].append(g["name"])
-            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="skipped", ok=True)
+            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
             continue
-        rec = run_gate(g, path, out["tree"], phase, base, left if left is not None and left < g["timeout"] else None)
+        rec = run_gate(g, path, out["tree"], phase, base)
         out["ran"].append(rec)
         if rec["result"] != "pass":
             out["ok"], out["failed"] = False, rec
