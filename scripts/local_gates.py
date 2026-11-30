@@ -31,7 +31,7 @@ tree is the worktree as it is on disk (HEAD^{tree} when clean, uncommitted and u
 base is the merge-base with the target, so an unchanged tree answers in milliseconds and any edit runs the gate again.
 Passes are cached; a failure for FAIL_TTL seconds and only for the orchestrator (`verify`: the push gate, which an agent
 reruns by hand, always runs a failed gate again), never a timeout, a command that couldn't start, or a gate that edited
-the worktree. A gate must not change or delete files: one that does fails (a new untracked file, a report or build output, doesn't).
+the worktree. A gate must not change or delete a tracked file: one that does fails (untracked output, a report or build dir, is fine).
 One bullet is one line; a line that can't be parsed is reported and counted in diag, never run, and so is a bullet
 wrapped onto a second line (the line after it starts with a backtick or holds `Glob:`/`Timeout:`/`On:`): run with
 only its first line's settings, it would skip files or time out early. A caller with a deadline (orchestrate's tick) passes a budget: a gate whose timeout doesn't
@@ -350,23 +350,25 @@ def execute(gate, path):
     return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)}
 
 
-_UNLOOKED = object()
-
-
 def _edited(path, before):
-    """Whether the gate changed or deleted a file it found: a new untracked file (a report, a build dir) isn't an edit."""
+    """Whether the gate changed or deleted a tracked file: untracked ones (a report it rewrites each run, a build dir)
+    are its output, not edits. When git can't say, it counts as one: a result nobody could check is never a pass."""
     after = tree_of(path)
-    if not after or after == before:
+    if not after:
+        return True
+    if after == before:
         return False
-    changed = _git(path, "diff-tree", "-r", "--no-renames", "--name-only", "--diff-filter=DMT", before, after)
-    return changed is None or bool(changed.strip())
+    changed = _git(path, "diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=DMT", before, after)
+    tracked = _git(path, "ls-files", "-z")
+    if changed is None or tracked is None:
+        return True
+    return bool({f for f in changed.split("\0") if f} & {f for f in tracked.split("\0") if f})
 
 
-def run_gate(gate, path, tree, phase, base=None, hit_rec=_UNLOOKED):
-    """One gate, from the cache when this exact tree and base already ran it (hit_rec: what the caller's own lookup
-    found, None for a miss). A gate that edits the worktree fails."""
+def run_gate(gate, path, tree, phase, base, hit_rec):
+    """One gate: hit_rec (run()'s cache lookup, None for a miss), else a fresh run. A gate that edits a tracked file fails."""
     with diag.span("local_gate", on=phase, name_h=diag.h(gate["name"])) as d:
-        rec = lookup(path, gate, tree, base, phase) if hit_rec is _UNLOOKED else hit_rec
+        rec = hit_rec
         hit = rec is not None
         if not hit:
             rec = {"name": gate["name"], "tree": tree} | execute(gate, path)
@@ -420,6 +422,8 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
             diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
             continue
         rec = run_gate(g, path, out["tree"], phase, base, hit)
+        if not rec["cached"]:
+            out["tree"] = tree_of(path) or out["tree"]  # a report the gate added is part of what the next gate sees
         out["ran"].append(rec)
         if rec["result"] != "pass":
             out["ok"], out["failed"] = False, rec

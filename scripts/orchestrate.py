@@ -349,7 +349,7 @@ def _intake_context(r):
 
 def local_gate_failure(r, sha=None, phase="verify", target=None):
     """The lifecycle's local gates on this workspace's worktree (local_gates.py): the result when one failed, else None.
-    Only while the worktree holds exactly the commit being judged (a dirty worktree isn't that commit). A gate that can't
+    Only while the worktree holds the commit being judged with no uncommitted edits to tracked files. A gate that can't
     run at all or doesn't fit the tick's budget never stops the step it guards; one that edited files goes to the builder,
     who commits the edits (a formatter's) or reverts them, so the worktree is clean and gated again."""
     global _gate_deadline
@@ -361,8 +361,9 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
         import local_gates  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return None
-        if local_gates.tree_of(path) != (local_gates._git(path, "rev-parse", "HEAD^{tree}") or "").strip():
-            diag.event("local_gate", on=phase, result="dirty", ok=True)  # a result would judge uncommitted files, not the commit
+        status = local_gates._git(path, "status", "--porcelain", "--untracked-files=no")
+        if status is None or status.strip():  # uncommitted edits: a result would judge them, not the commit
+            diag.event("local_gate", on=phase, result="dirty", ok=True)  # (untracked files don't count: gate reports, scratch)
             return None
         _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))

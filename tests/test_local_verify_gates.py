@@ -598,10 +598,10 @@ def test_local_gate_failure_skips_a_dirty_worktree(branch, gl_home):
     _lifecycle(gl_home, f"- `clean` — `{PY} -c \"import subprocess, sys; sys.exit(bool(subprocess.run(['git', 'status', '--porcelain'], capture_output=True).stdout))\"`")
     r = _row(branch)
     assert orchestrate.local_gate_failure(r) is None  # clean: passes
-    (branch / "scratch.py").write_text("half an edit\n")
-    assert orchestrate.local_gate_failure(r) is None  # dirty: the result would judge the scratch file, not the commit
+    (branch / "README.md").write_text("half an edit\n")
+    assert orchestrate.local_gate_failure(r) is None  # dirty: the result would judge the uncommitted edit, not the commit
     assert any(e.get("result") == "dirty" for e in diag.read() if e.get("kind") == "local_gate")
-    (branch / "scratch.py").unlink()
+    _git(branch, "checkout", "-q", "--", ".")
     _lifecycle(gl_home, "- `unit` — `false`")
     assert orchestrate.local_gate_failure(r)["failed"]["name"] == "unit"
 
@@ -661,9 +661,32 @@ def test_a_caller_that_ignores_sighup_keeps_running_its_gate(branch, tmp_path):
     assert p.returncode == 0 and out.strip() == "pass"
 
 
-def test_a_gate_that_only_adds_untracked_files_is_not_an_edit(branch):
-    g = _gate("junit", cmd=f"{PY} -c \"open('report.xml', 'w').write('<ok/>')\"")
-    res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
-    assert res["ok"] and not res["ran"][0].get("edited")
+def test_a_gate_that_only_writes_untracked_files_is_not_an_edit(branch, gl_home):
+    g = _gate("junit", cmd=f"{PY} -c \"import time; open('report.xml', 'w').write(str(time.time()))\"")
+    for _ in range(3):  # it rewrites its own report every run
+        res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+        assert res["ok"] and not res["ran"][0].get("edited"), res
+    _lifecycle(gl_home, f"- `junit` — `{PY} -c \"open('report.xml', 'w').write('x')\"`\n- `unit` — `false`")
+    for _ in range(2):  # its leftover report doesn't make orchestrate skip the gates as dirty
+        orchestrate._gate_deadline = None
+        assert orchestrate.local_gate_failure(_row(branch))["failed"]["name"] == "unit"
     rm = _gate("rm", cmd=f"{PY} -c \"import os; os.remove('README.md')\"")
     assert local_gates.run(str(branch), phase="verify", target="main", gates=[rm])["failed"]["edited"]  # deleting is
+
+
+def test_a_gate_after_one_that_adds_a_file_is_looked_up_on_the_new_tree(branch):
+    adds = _gate("adds", cmd=f"{PY} -c \"open('report.xml', 'w').write('<ok/>')\"")
+    checks = _gate("checks", cmd=f"{PY} -c \"import os, sys; sys.exit(os.path.exists('report.xml'))\"")
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[checks])["ok"]  # cached pass on the clean tree
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[adds, checks])
+    assert res["failed"]["name"] == "checks" and not res["failed"]["cached"]  # not the stale pass
+
+
+def test_an_uncheckable_worktree_after_a_gate_is_never_a_pass(branch):
+    g = _gate("ok")
+    real = local_gates.tree_of
+    calls = []
+    with mock.patch.object(local_gates, "tree_of", side_effect=lambda p: calls.append(p) or (real(p) if len(calls) == 1 else None)):
+        res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    assert not res["ok"] and res["failed"]["edited"]
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[g])["ran"][0]["cached"] is False  # nothing stored
