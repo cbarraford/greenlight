@@ -4,7 +4,7 @@
     conflict_radar.py show [--json]   the radar over ~/.greenlight/last.json's rows (read-only git diffs)
 
 Each active workspace (not parked, done or being planned; its MR not merged or closed; its worktree on disk) is diffed
-against the merge base with its target branch: `git diff --unified=0 <merge-base>` covers its commits and its
+against the merge base with its target branch: `git diff-index -p --unified=0 <merge-base>` covers its commits and its
 uncommitted tracked edits in one pass, in the base's line numbers, so two siblings' hunks compare directly. Untracked
 files count as new files (an add/add collision). Workspaces are grouped by repository (Orca's repoId, else forge and
 project); two worktrees of one MR or branch are the same work, not siblings.
@@ -166,7 +166,8 @@ def changes(row):
     mb = (ws_state.git(p, "merge-base", base, "HEAD") or "").strip()
     if not mb:
         return None
-    diff = ws_state.git(p, "-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff",
+    # Plumbing diff-index, not `git diff`: the porcelain refreshes stat-dirty entries and rewrites the index.
+    diff = ws_state.git(p, "-c", "core.quotepath=false", "diff-index", "-p", "--unified=0", "--no-color", "--no-ext-diff",
                         "--no-renames", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", mb)
     untracked = ws_state.git(p, "ls-files", "--others", "--exclude-standard", "-z")
     if diff is None or untracked is None:

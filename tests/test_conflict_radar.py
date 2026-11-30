@@ -156,7 +156,7 @@ def test_siblings_need_same_repo_active_rows_and_distinct_work(repo, tmp_path):
 
 def tree_state(p):
     index = git(p, "rev-parse", "--path-format=absolute", "--git-path", "index").strip()
-    return (git(p, "status", "--porcelain=v2", "--untracked-files=all"), git(p, "rev-parse", "HEAD"),
+    return (git(p, "--no-optional-locks", "status", "--porcelain=v2", "--untracked-files=all"), git(p, "rev-parse", "HEAD"),
             os.stat(index).st_mtime_ns, (p / "a.py").read_text())
 
 
@@ -165,6 +165,8 @@ def test_radar_is_read_only(repo):
     edit(one, 10, 12)
     edit(two, 11, 11, commit=False)
     (two / "untracked.txt").write_text("u\n")
+    for p in (one, two):  # b.py is stat-dirty but unchanged: a refreshing `git diff` would rewrite the index
+        os.utime(p / "b.py", ns=(os.stat(p / "b.py").st_mtime_ns - 10**9,) * 2)
     before = {p: tree_state(p) for p in (one, two)}
     assert cr.radar([row("one", one, 1), row("two", two, 2)])
     assert {p: tree_state(p) for p in (one, two)} == before
