@@ -78,6 +78,7 @@ DEFAULTS = {
     "require_human_approval": True,   # without automerge a human signs off: a reviewer where the forge requires approvals, else you ("merge it?");
                                       # False: a mergeable MR with no other human's approval merges anyway
     "adopt": {"cap": 10, "roles": ["author", "reviewer"]},  # adopt.py: creates per run, which of your MRs get a workspace
+    "intake": None,                   # intake.py: tagged tracker issues -> workspaces; off unless {"enabled": true, "sources": [...]}
     "blocking": None,                 # blocking.py roster ({repos, people, teams, lead}); None turns it off
     "suggest_rules": [],              # extra rules for the dashboard's suggested prompts
     "name": "greenlight",                  # what the dashboard's LLM prompts call it

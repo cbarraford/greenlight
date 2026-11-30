@@ -94,6 +94,7 @@ State and config live in `$GREENLIGHT_HOME` (default `~/.greenlight`). `config.j
 | `merge_method` | `"merge"` | `merge`, `squash` or `rebase` |
 | `require_human_approval` | `true` | without `automerge`, a human signs off every merge: a reviewer where the forge requires approvals, else you ("merge it?"); `false`: a mergeable MR with no other human's approval merges anyway |
 | `adopt` | `{"cap": 10, "roles": ["author", "reviewer"]}` | workspaces `adopt.py` creates per run, and for which of your MRs |
+| `intake` | `null` | `intake.py`: tracker issues (GitHub, GitLab, Linear, Jira) tagged with a label or state, by an allowlisted author or labeler, become workspaces (`{"enabled": true, "cap": 2, "max_active": 2, "sources": [...]}`, see its docstring); `null` turns it off |
 | `blocking` | `null` | GitLab only: a team roster for `blocking.py` (see its docstring); `null` turns it off |
 | `suggest_rules` | `[]` | extra rules for the dashboard's suggested prompts |
 | `name` | `"greenlight"` | what the dashboard's LLM prompts call it |
@@ -173,6 +174,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `AGENTS.md` | notes for coding agents (Codex, agy; `CLAUDE.md` and `GEMINI.md` point at it): the diagnostic trail and its privacy rules |
 | `scripts/greenlight.py` | scan, next step per workspace, report, pings |
 | `scripts/adopt.py` | a workspace for each open MR/PR of yours or awaiting your review |
+| `scripts/intake.py` | opt-in: a workspace for each allowlisted, tagged tracker issue (GitHub, GitLab, Linear, Jira), and the ticket hears when its MR opens and merges |
 | `scripts/placement.py` | where each workspace's agent runs; flags and recreates ones not on the host greenlight runs on |
 | `scripts/lifestage.py` | where each change is in its lifecycle (stage and sub-stage), who holds it, the suggested move |
 | `scripts/dwim.py` | the fast path for board commands said, typed in the chat or in ⌘J (“park the two auth ones”, “hold #42”, “fix CI on the red ones”): done in under a second with an Undo toast, or handed to Chief when it’s ambiguous or destructive; and the voice stage’s instant table / timeline / diff / lifecycle card |

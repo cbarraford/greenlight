@@ -8,6 +8,8 @@
 
 Each phase is the same step SKILL.md describes, done the same way:
   adopt      `adopt.py apply` (workspaces for open MRs that have none)
+  intake     with config intake.enabled: `intake.py poll` (workspaces for allowlisted, tagged tracker issues) before the scan,
+             `intake.py sync` (the ticket hears its MR opened / merged, once each) after it
   scan       `greenlight.py report` (last.json + report.html; it closes stale pings)
   cards      ws_state.observe() on every row: the handoff card, updated at each transition
   next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold)
@@ -300,7 +302,18 @@ def brief(r, card, handoff=""):
                             lifecycle=doc.get("file") or "(no MR: free-form goal)", custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=extra, rules=_brief_rules(doc), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
-    return body + (f"\n\n{handoff}" if handoff else "") + "\n\n" + ws_state.brief(card)
+    return body + _intake_context(r) + (f"\n\n{handoff}" if handoff else "") + "\n\n" + ws_state.brief(card)
+
+
+def _intake_context(r):
+    """The linked tracker ticket (intake.py), fenced as untrusted data, or ""."""
+    if (greenlight.CONFIG.get("intake") or {}).get("enabled") is not True:
+        return ""
+    try:
+        import intake  # noqa: PLC0415 - only when intake is on
+        return intake.context(r)
+    except Exception:  # noqa: BLE001 - a missing ticket context never blocks a dispatch
+        return ""
 
 
 def launch(agent, wid, prompt, model=None):
@@ -1600,11 +1613,19 @@ def tick(workspace=None):
         code, text = script("adopt.py", "apply")
         adopt_failed = bool(code)
         out["phases"]["adopt"] = {"ok": code == 0, "out": text[-1500:]}
+    # intake.py is fleet-wide like adopt: scheduled ticks only. Poll after adopt, so new workspaces are scanned this tick.
+    intake_on = not workspace and (greenlight.CONFIG.get("intake") or {}).get("enabled") is True
+    if intake_on:
+        code, text = script("intake.py", "poll")
+        out["phases"]["intake"] = {"ok": code == 0, "out": text[-1500:]}
     code, text = script("greenlight.py", *scan_args(workspace))
     out["phases"]["scan"] = {"ok": code == 0, "out": text[-300:]}
     if code:
         out["error"] = "scan failed: nothing dispatched"
         return out
+    if intake_on:  # before cleanup can delete a merged workspace: its ticket hears about the merge first
+        code, text = script("intake.py", "sync")
+        out["phases"]["intake_sync"] = {"ok": code == 0, "out": text[-1500:]}
     res = json.loads((greenlight.STATE / "last.json").read_text())
     peers = res["rows"]
     if workspace:
@@ -1655,11 +1676,12 @@ def show(out):
     if out.get("skipped"):
         lines.append(f"skipped: {out['skipped']}")
     ph = out.get("phases", {})
-    for k in ("adopt", "scan", "cleanup"):
+    for k in ("adopt", "intake", "scan", "intake_sync", "cleanup"):
         if k in ph and not ph[k]["ok"]:
             lines.append(f"{k} failed: {ph[k]['out'][-200:]}")
     created = [l for l in (ph.get("adopt", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
     lines += [f"adopted {l[4:]}" for l in created]
+    lines += [f"intake created {l[4:]}" for l in (ph.get("intake", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
     lines += ph.get("watchdog", {}).get("done", [])
     lines += ph.get("act", {}).get("done", [])
     lines += [f"deleted {l[4:]}" for l in (ph.get("cleanup", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
