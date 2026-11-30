@@ -3340,6 +3340,8 @@ def settings(op, arg, stdin):
             data = json.loads(stdin)
             if "checklist" not in data:  # an older app that doesn't know the checklist keeps it, rather than clearing it
                 data["checklist"] = greenlight.lifecycle_doc(arg)["checklist"]
+            if "local_checks" not in data:  # nor does it know the local gates: kept, never cleared by an older editor
+                data["local_checks"] = greenlight.lifecycle_doc(arg).get("local_checks", "")
             md = greenlight.lifecycle_md(arg, data)
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(md)

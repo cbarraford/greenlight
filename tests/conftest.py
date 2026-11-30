@@ -67,6 +67,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "dwim": {"STATE": home, "DWIM": home / "dwim"},
         "last_agent": {"HOME": home, "FILE": home / "last_agent.json"},
         "lifestage": {"STATE": home, "CHECKS": home / "checks"},
+        "local_gates": {"STATE": home, "CACHE": home / "stages"},
         "orchestrate": {"LOG": home / "log.jsonl"},
         "trust": {"HOME": home, "STORE": home / "trusted_playbooks.json"},
         "stacks": {"STATE": home, "FILE": home / "stacks.json"},

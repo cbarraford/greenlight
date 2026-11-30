@@ -2,9 +2,11 @@
 """audit: principal-agent contracts an unattended agent's work must keep before it leaves the box, and the outbound review gate.
 
     audit.py gate push [--path DIR] [--target BRANCH] [--execute] [--force-with-lease]
-                                                    before an unattended push: the branch's diff against the goal (`--execute`
-                                                    pushes the audited commit). Exit 0 pass, 3 blocked (each failed contract on
-                                                    its own line), 4 the audit couldn't run
+                                                    before an unattended push: the lifecycle's matching `## Local Checks`
+                                                    first (local_gates.py; a failure blocks before any model is asked), then
+                                                    the branch's diff against the goal (`--execute` pushes the audited commit).
+                                                    Exit 0 pass, 3 blocked (a failed local gate, or each failed contract on its
+                                                    own line), 4 the audit couldn't run
     audit.py gate post <comments.json> [--path DIR] [--kind review|reply] [--execute]
                                                     before posting review comments or thread replies: one JSON line {post, draft,
                                                     drop, failed}. `--execute` posts approved comments and resolves approved replies
@@ -1459,6 +1461,13 @@ def brief(kind, gate, audit=None):
 # ---- cli
 
 
+class LocalGateFailed(Exception):
+    """A lifecycle's local gate failed before the push audit asked any model."""
+    def __init__(self, res):
+        super().__init__("local gate failed")
+        self.res = res
+
+
 def _arg(args, flag, default=None):
     if flag in args:
         i = args.index(flag)
@@ -1578,6 +1587,10 @@ def main(argv=None):
             target_oid = (git(path, "rev-parse", f"origin/{target}") or "").strip()
             if execute and not scoped and (not target_oid or remote_branch_sha(path, destination, target) != target_oid):
                 raise RuntimeError("local target ref is stale; fetch and rescan before the push audit")
+            import local_gates  # noqa: PLC0415 - deterministic local checks first: a broken build never reaches a model
+            gates = local_gates.run(path, row.get("project"), "push", target, sha)
+            if not gates["ok"]:
+                raise LocalGateFailed(gates)
             diff = branch_diff(path, target, sha)
             if not diff or not diff.strip():
                 raise RuntimeError(f"git diff failed in {path}")
@@ -1601,13 +1614,20 @@ def main(argv=None):
                 (git(path, "config", f"branch.{local_branch}.remote") or "").strip() != "origin" or
                 (git(path, "config", f"branch.{local_branch}.merge") or "").strip() != f"refs/heads/{source_branch}"):
                 raise RuntimeError("checked-out branch does not track the MR source on origin")
+        except LocalGateFailed as e:
+            import local_gates  # noqa: PLC0415
+            print("\n".join(local_gates.report(e.res)) + "\nfix it, commit, and run the push gate again: don't push")
+            return 3
         except Exception as e:  # noqa: BLE001
             print(f"AUDIT ERROR {type(e).__name__}: {e}: don't push")
             return 4
         if res.get("error"):
             print(f"AUDIT ERROR {res['error']}: don't push")
             return 4
-        print("\n".join(lines(res)) or "audit passed: push")
+        import local_gates  # noqa: PLC0415
+        if gates["untrusted"]:
+            print("local gates not run: the lifecycle lives in the worktree under test (run the installed skill's audit.py)")
+        print("\n".join([*local_gates.report(gates), "\n".join(lines(res)) or "audit passed: push"]))
         if not res["ok"]:
             return 3
         if execute:
@@ -1797,6 +1817,8 @@ BLOCK_REASONS = (("scanned MR head or local target ref is stale", "stale_scan"),
 def block_reason(out):
     """The token for a gate's printed output, or None when nothing in it blocked."""
     for line in out.splitlines():
+        if line.startswith("LOCAL GATE FAILED"):
+            return "local_gate"
         if line.startswith("AUDIT ERROR"):
             return next((tok for frag, tok in BLOCK_REASONS if frag in line), "other")
         if m := re.match(r"BLOCKED (\w+) \(\w+(?:#\d+)?(?:@\w+)?, p=[\d.]+, (\w+)\)", line):

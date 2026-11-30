@@ -755,17 +755,18 @@ RUN_RE = re.compile(r"\s*Run:\s*`([^`]+)`")  # a signoff step's command: the car
 OWNER_RE = re.compile(r"\s*Owner:\s*`(agent|me|reviewers|ci)`")
 PHASE_RE = re.compile(r"\s*Phase:\s*`(define|build|verify|review|land)`")
 # a lifecycle's standing rules and its diff-triggered checklist, either order; "## Rules (all agents)" or "## Rules:" too, as the old partition took them
-SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist)\b[^\n]*$", re.M)
+# and its deterministic `## Local Checks` (local_gates.py: commands run before any LLM audit or fresh verifier)
+SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.M)
 
 
 def lifecycle_doc(project):
-    """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, intro, file, source}.
+    """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source}.
     A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` / `Phase:`."""
     f, text, source = lifecycle_source(project)
     parts = SECTION_RE.split(text)
     head, sections = parts[0], dict[str, str]()
     for i in range(1, len(parts) - 1, 2):  # a section given twice keeps both
-        k = parts[i].lower()
+        k = parts[i].lower().replace(" ", "_")
         sections[k] = "\n\n".join(x for x in (sections.get(k, ""), parts[i + 1].strip()) if x)
     stages = []
     for key, rest in STAGE_RE.findall(head):
@@ -782,7 +783,8 @@ def lifecycle_doc(project):
     intro = "" if f.name == "default.md" and f.parent == ROOT / "lifecycles" else \
         re.sub(r"^Options:.*$|\A#.*$", "", head[:first.start()] if first else head, flags=re.M).strip()
     return {"stages": stages, "options": dict(re.findall(r"`(\w+)=?([^`]*)`", m[1])) if m else {},
-            "rules": sections.get("rules", ""), "checklist": sections.get("checklist", ""), "intro": intro, "file": str(f),
+            "rules": sections.get("rules", ""), "checklist": sections.get("checklist", ""),
+            "local_checks": sections.get("local_checks", ""), "intro": intro, "file": str(f),
             "source": source}
 
 
@@ -839,6 +841,8 @@ def lifecycle_md(repo, doc):
         out += ["", "## Rules", "", doc["rules"].strip()]
     if doc.get("checklist", "").strip():
         out += ["", "## Checklist", "", doc["checklist"].strip()]
+    if (doc.get("local_checks") or "").strip():
+        out += ["", "## Local Checks", "", doc["local_checks"].strip()]
     return "\n".join(out) + "\n"
 
 
