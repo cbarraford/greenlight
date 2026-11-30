@@ -581,7 +581,8 @@ def test_agent_llm_vm_and_patcher_pipeline():
                 return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/acme/gl/pull/99\n", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        with mock.patch.object(bughunt.subprocess, "run", side_effect=fake_subproc), \
+        with mock.patch.object(bughunt, "bq", None), \
+             mock.patch.object(bughunt.subprocess, "run", side_effect=fake_subproc), \
              mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "claude")), \
              mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "ruff: PASS\ntest-py: PASS")), \
              mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
@@ -1428,7 +1429,8 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
             return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/acme/gl/pull/42\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    with mock.patch.object(bughunt.subprocess, "run", side_effect=fake_git), \
+    with mock.patch.object(bughunt, "bq", None), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=fake_git), \
          mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("done", 0, "codex")) as m_agent, \
          mock.patch.object(bughunt, "verify_patch_worktree", side_effect=[(False, "ruff failed"), (True, "all PASS")]), \
          mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
@@ -2014,24 +2016,27 @@ def test_phase3_track_b_context_and_repro_cmd(tmp_path):
     with mock.patch.object(bughunt, "bq", fake_bq):
         assert bughunt._load_track_b_context(tmp_path, commits, set()) == {}
 
-    # 3.1b: Strict allowlist for Track B standalone repro_cmd (NO shell=True, NO arbitrary code exec)
+    # 3.1b: Strict per-script allowlist for Track B standalone repro_cmd (no shell, no mutating flags)
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir(parents=True)
     (repo / "scripts" / "fuzz_backend.py").write_text("# stub\n")
+    (repo / "scripts" / "check_safety.py").write_text("# stub\n")
+    (repo / "scripts" / "js_lint.py").write_text("# stub\n")
+    (repo / "scripts" / "verify_grade.py").write_text("# stub\n")
     (repo / "scripts" / "tokens.py").write_text("# stub\n")
     (repo / "scripts" / "bughunt.py").write_text("# stub\n")
     (repo / "tests" / "diff_fuzz.cjs").write_text("// stub\n")
     (repo / "tests" / "test_sample.py").write_text("# stub\n")
 
-    ok_py = bughunt._parse_safe_repro_cmd("python3 scripts/fuzz_backend.py --seed 42 --json", repo)
-    assert ok_py is not None and ok_py[1] == "python3 scripts/fuzz_backend.py --seed 42 --json"
-    ok_node = bughunt._parse_safe_repro_cmd("node tests/diff_fuzz.cjs --seed 7 --json", repo)
+    ok_py = bughunt._parse_safe_repro_cmd("python3 scripts/fuzz_backend.py --seed 42 --suite dash --json", repo)
+    assert ok_py is not None and ok_py[1] == "python3 scripts/fuzz_backend.py --seed 42 --suite dash --json"
+    ok_node = bughunt._parse_safe_repro_cmd("node tests/diff_fuzz.cjs --seed 7 --steps 20 --json", repo)
     assert ok_node is not None and ok_node[0][0] == "node"
-    ok_tok = bughunt._parse_safe_repro_cmd("python3 scripts/tokens.py check", repo)
-    assert ok_tok is not None
-    ok_test = bughunt._parse_safe_repro_cmd("python3 tests/test_sample.py", repo)
-    assert ok_test is not None
+    assert bughunt._parse_safe_repro_cmd("python3 scripts/check_safety.py", repo) is not None
+    assert bughunt._parse_safe_repro_cmd("python3 scripts/js_lint.py --strict", repo) is not None
+    assert bughunt._parse_safe_repro_cmd("python3 scripts/tokens.py check", repo) is not None
+    assert bughunt._parse_safe_repro_cmd("python3 tests/test_sample.py", repo) is not None
 
     for bad_cmd in (
         "python3 -c 'import os; os.system(\"id\")'",
@@ -2039,6 +2044,12 @@ def test_phase3_track_b_context_and_repro_cmd(tmp_path):
         "rm -rf /tmp/foo",
         "python3 scripts/bughunt.py install",
         "python3 scripts/tokens.py generate",
+        "python3 scripts/check_safety.py --update-drift --allow-raise",
+        "python3 scripts/verify_grade.py grade bundle.json --out evil.html",
+        "python3 scripts/fuzz_backend.py --bogus",
+        "python3 scripts/fuzz_backend.py --seed notanint",
+        "node tests/diff_fuzz.cjs --out evil.json",
+        "python3 tests/test_sample.py --extra",
         "node -e 'process.exit(1)'",
         "python3 scripts/fuzz_backend.py --seed 1; touch /tmp/x",
         "python3 scripts/../../etc/passwd",
@@ -2047,15 +2058,24 @@ def test_phase3_track_b_context_and_repro_cmd(tmp_path):
     ):
         assert bughunt._parse_safe_repro_cmd(bad_cmd, repo) is None, f"should reject {bad_cmd!r}"
 
-    # 3.1c: _build_llm_findings host-verifies allowlisted repro_cmd in isolated subprocess; unverified stays digest-only
+    # 3.1c: _build_llm_findings host-verifies allowlisted repro_cmd in detached worktree + isolated env;
+    #       rejects rc==2, argparse usage, ImportError, skipped JSON, and forbidden commands.
     seen_env: list[dict[str, str]] = []
+    seen_cwds: list[str] = []
+    fake_repro_wt = tmp_path / "detached_repro_wt"
+    fake_repro_wt.mkdir()
 
-    def fake_repro_run(cmd, *, env=None, **_kw):
+    def fake_repro_run(cmd, *, cwd=None, env=None, **_kw):
         seen_env.append(dict(env or {}))
+        seen_cwds.append(str(cwd))
         if "--seed" in cmd and "99" in cmd:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="AssertionError: parser crashed\n")
         if "--seed" in cmd and "77" in cmd:
             return subprocess.CompletedProcess(cmd, 1, stdout='{"skipped": true}\n', stderr="")
+        if "--seed" in cmd and "22" in cmd:
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="usage: fuzz_backend.py\n")
+        if "--seed" in cmd and "33" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ModuleNotFoundError: No module named 'foo'\n")
         return subprocess.CompletedProcess(cmd, 0, stdout="all good\n", stderr="")
 
     raw_items = [
@@ -2075,24 +2095,36 @@ def test_phase3_track_b_context_and_repro_cmd(tmp_path):
             "reproducible": True, "repro_cmd": "python3 scripts/fuzz_backend.py --seed 77",
         },
         {
+            "title": "Argparse rc 2 cmd", "oracle": "python_exception", "fixture": "backend",
+            "summary": "rc 2 must not confirm", "where": "scripts/dash.py:30",
+            "reproducible": True, "repro_cmd": "python3 scripts/fuzz_backend.py --seed 22",
+        },
+        {
+            "title": "ImportError cmd", "oracle": "python_exception", "fixture": "backend",
+            "summary": "missing import must not confirm", "where": "scripts/dash.py:31",
+            "reproducible": True, "repro_cmd": "python3 scripts/fuzz_backend.py --seed 33",
+        },
+        {
             "title": "Forbidden shell cmd", "oracle": "security", "fixture": "default",
             "summary": "forbidden command must never run", "where": "scripts/dash.py",
             "reproducible": True, "repro_cmd": "bash -c 'exit 1'",
         },
     ]
-    with mock.patch.object(bughunt.subprocess, "run", side_effect=fake_repro_run) as m_run:
+    with mock.patch.object(bughunt, "_detached_explore_worktree") as m_det, \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=fake_repro_run) as m_run:
+        m_det.return_value.__enter__.return_value = fake_repro_wt
         built = bughunt._build_llm_findings(raw_items, {"scripts/dash.py"}, tmp_path, repo_dir=repo)
-    assert m_run.call_count == 3  # forbidden bash command was never executed
-    assert all(e.get("GREENLIGHT_HOME", "").startswith(str(tmp_path.parent)) or "gl-bughunt-repro-" in e.get("GREENLIGHT_HOME", "") for e in seen_env)
+    assert m_run.call_count == 5  # forbidden bash command was never executed
+    assert all(c == str(fake_repro_wt) for c in seen_cwds), seen_cwds
+    assert all("gl-bughunt-repro-" in e.get("GREENLIGHT_HOME", "") for e in seen_env)
     assert all(e.get("GREENLIGHT_USAGE") == "off" for e in seen_env)
     by_title = {f["title"]: f for f in built}
     assert by_title["Fuzz crash seed 99"]["reproducible"] is True
     assert by_title["Fuzz crash seed 99"]["auto_pr"] is True
     assert by_title["Fuzz crash seed 99"]["repro_cmd"] == "python3 scripts/fuzz_backend.py --seed 99"
     assert "Host-verified repro_cmd failed" in by_title["Fuzz crash seed 99"]["details"]
-    assert by_title["Passing repro cmd"]["reproducible"] is False and by_title["Passing repro cmd"]["auto_pr"] is False
-    assert by_title["Skipped repro cmd"]["reproducible"] is False and by_title["Skipped repro cmd"]["auto_pr"] is False
-    assert by_title["Forbidden shell cmd"]["reproducible"] is False and by_title["Forbidden shell cmd"]["auto_pr"] is False
+    for non_repro in ("Passing repro cmd", "Skipped repro cmd", "Argparse rc 2 cmd", "ImportError cmd", "Forbidden shell cmd"):
+        assert by_title[non_repro]["reproducible"] is False and by_title[non_repro]["auto_pr"] is False, non_repro
 
 
 def test_phase3_tier_review_repair_demote_and_evidence(tmp_path):
@@ -2242,6 +2274,34 @@ def test_phase3_tier_review_repair_demote_and_evidence(tmp_path):
         res_dem2 = bughunt.patch_and_open_draft_pr(finding_py, repo_dir=tmp_path, base_ref="HEAD", run_dir=tmp_path)
     assert res_dem2["status"] == "demoted_review" and res_dem2["score"] == 3.2 and not cap_dem2.get("pushed"), res_dem2
     assert bq_dem2.review_and_grade_patch.call_count == 2 and m_ag2.call_count == 2
+
+    # 3.2g: Strict read-only mode="review" strips bypass/write flags on codex, claude, and agy
+    codex_bypass = ["codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-"]
+    codex_rev = bughunt._augment_agent_cmd("codex", codex_bypass, mode="review", add_dirs=[tmp_path], cwd=tmp_path)
+    assert "--dangerously-bypass-approvals-and-sandbox" not in codex_rev
+    assert "--add-dir" not in codex_rev and codex_rev[-3:] == ["-c", "sandbox_mode=read-only", "-"], codex_rev
+
+    codex_ws = ["codex", "exec", "-c", "sandbox_mode=workspace-write", "-"]
+    codex_ws_rev = bughunt._augment_agent_cmd("codex", codex_ws, mode="review", cwd=tmp_path)
+    assert "sandbox_mode=workspace-write" not in codex_ws_rev and "sandbox_mode=read-only" in codex_ws_rev
+
+    claude_rev = bughunt._augment_agent_cmd("claude", ["claude", "-p", "--permission-mode", "bypassPermissions"], mode="review")
+    assert "--disallowedTools" in claude_rev and "Edit,Write,NotebookEdit,Bash" in claude_rev
+
+    agy_rev = bughunt._augment_agent_cmd("agy", ["agy", "--dangerously-skip-permissions"], mode="review", add_dirs=[tmp_path])
+    assert "--dangerously-skip-permissions" not in agy_rev and "--add-dir" not in agy_rev
+
+    # 3.2h: _format_pr_quality_sections does not duplicate ### headings when summary_md/evidence_md already have them
+    q_md = bughunt._format_pr_quality_sections(
+        tmp_path,
+        review_summary_md="### Cross-model review\nScore 4.6/5",
+        evidence_md="### App Try-Out Evidence\n| light | 0.0% |",
+        checklist_suggestion="- Check narrow rail",
+    )
+    assert q_md.count("### Cross-model review") == 1
+    assert q_md.count("### App Try-Out Evidence") == 1
+    assert "### App try-out evidence" not in q_md
+    assert "### Suggested checklist addition" in q_md
 
 
 def test_phase3_reaper_diag_telemetry_and_html_dossier(tmp_path):

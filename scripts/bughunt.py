@@ -193,15 +193,14 @@ _SAFE_REPRO_PY_SCRIPTS = frozenset({
     "scripts/js_lint.py",
     "scripts/tokens.py",
     "scripts/icons.py",
-    "scripts/verify_grade.py",
 })
-_SAFE_REPRO_ARG_RE = re.compile(r"^[A-Za-z0-9_.:,=+-]{1,128}\Z")
-_FORBIDDEN_REPRO_TOKENS = frozenset({
-    "-c", "-m", "-e", "--eval", "-p", "--print", "-r", "--require",
-    "--execute", "--write", "--fix", "--in-place", "-i",
-    "generate", "install", "uninstall", "push", "delete", "close", "report",
-})
+_REPRO_INT_RE = re.compile(r"^\d{1,10}\Z")
+_REPRO_IDENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}\Z")
 _SHELL_META_RE = re.compile(r"[;&|`$><\r\n]")
+_BAD_REPRO_OUTPUT_RE = re.compile(
+    r"(?:^usage:|unrecognized arguments|\b(?:ImportError|ModuleNotFoundError|SyntaxError)\b)",
+    re.I | re.M,
+)
 _DIAG_STR_KEYS = frozenset({"phase", "status", "tier", "outcome", "verdict", "engine"})
 _DIAG_NUM_KEYS = frozenset({"round", "score", "gates_failed", "findings", "eligible", "prs_opened"})
 _DIAG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:+-]{1,64}\Z")
@@ -2201,12 +2200,35 @@ def run_fuzz_matrix(
 # Headless agent runner (uses Greenlight's harness.py with limit fallback)
 # ---------------------------------------------------------------------------
 
+def _strip_codex_write_flags(body: list[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        tok = body[i]
+        if tok in ("--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--yolo"):
+            i += 1
+            continue
+        if tok == "-c" and i + 1 < len(body) and body[i + 1].startswith("sandbox_mode="):
+            i += 2
+            continue
+        if tok.startswith("--sandbox"):
+            i += 1 if "=" in tok else 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _augment_codex_cmd(
     cmd: list[str], mode: str, add_dirs: list[Path] | None, cwd: Path | None,
 ) -> list[str]:
     has_stdin = bool(cmd and cmd[-1] == "-")
     body = list(cmd[:-1]) if has_stdin else list(cmd)
     extra: list[str] = []
+    if mode == "review":
+        body = _strip_codex_write_flags(body)
+        extra.extend(["-c", "sandbox_mode=read-only"])
+        return [*body, *extra, *(["-"] if has_stdin else [])]
     if mode in ("explore", "patch"):
         dirs = [str(d) for d in (add_dirs or ())]
         tmp_dir = tempfile.gettempdir()
@@ -2230,6 +2252,8 @@ def _augment_agent_cmd(
     if eng == "codex":
         return _augment_codex_cmd(cmd, mode=mode, add_dirs=add_dirs, cwd=cwd)
     if eng == "agy":
+        if mode == "review":
+            return [tok for tok in cmd if tok != "--dangerously-skip-permissions"]
         extra: list[str] = []
         for d in add_dirs or ():
             extra.extend(["--add-dir", str(d)])
@@ -2240,6 +2264,9 @@ def _augment_agent_cmd(
         return cmd
     is_bypass = bool(harness and harness.conf(eng).get("bypass") is True)
     extra = []
+    if mode == "review":
+        extra.extend(["--disallowedTools", "Edit,Write,NotebookEdit,Bash"])
+        return [*cmd, *extra]
     if mode == "explore":
         extra.extend(["--disallowedTools", "Edit,Write,NotebookEdit"])
         if not is_bypass:
@@ -2782,6 +2809,53 @@ def _split_repro_argv(repro_cmd: Any) -> list[str] | None:
     return parts if 2 <= len(parts) <= 20 else None
 
 
+def _validate_flag_args(
+    rest: list[str], bool_flags: frozenset[str], value_flags: dict[str, re.Pattern[str]],
+) -> bool:
+    """Validate optional CLI flags strictly against per-script bool and value-flag allowlists."""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in bool_flags:
+            i += 1
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            rx = value_flags.get(flag)
+            if rx is None or not rx.fullmatch(val):
+                return False
+            i += 1
+            continue
+        rx = value_flags.get(tok)
+        if rx is None or i + 1 >= len(rest) or not rx.fullmatch(rest[i + 1]):
+            return False
+        i += 2
+    return True
+
+
+def _validate_repro_args(norm: str, rest: list[str]) -> bool:
+    """Strict per-script argument allowlist so Track B `repro_cmd` can never invoke mutating flags."""
+    if norm == "scripts/check_safety.py":
+        return rest == []
+    if norm in ("scripts/tokens.py", "scripts/icons.py"):
+        return rest == ["check"]
+    if norm == "scripts/js_lint.py":
+        return rest in ([], ["--strict"])
+    if norm == "scripts/fuzz_backend.py":
+        return _validate_flag_args(
+            rest,
+            frozenset({"--json"}),
+            {"--seed": _REPRO_INT_RE, "--suite": _REPRO_IDENT_RE},
+        )
+    if norm == "tests/diff_fuzz.cjs":
+        return _validate_flag_args(
+            rest,
+            frozenset({"--json"}),
+            {"--seed": _REPRO_INT_RE, "--steps": _REPRO_INT_RE},
+        )
+    return rest == []
+
+
 def _validate_repro_target(prog: str, target: str, rest: list[str], repo_dir: Path) -> tuple[str, str, str] | None:
     if not target or target.startswith(("-", "/", "~")) or ".." in target or "\\" in target:
         return None
@@ -2791,19 +2865,18 @@ def _validate_repro_target(prog: str, target: str, rest: list[str], repo_dir: Pa
         return None
     if prog in ("python3", "python"):
         is_test = norm.startswith("tests/test_") and norm.endswith(".py")
-        if norm not in _SAFE_REPRO_PY_SCRIPTS and not is_test:
-            return None
-        if norm in ("scripts/tokens.py", "scripts/icons.py") and rest != ["check"]:
+        if (norm not in _SAFE_REPRO_PY_SCRIPTS and not is_test) or not _validate_repro_args(norm, rest):
             return None
         return sys.executable, "python3", norm
     if prog == "node":
-        if norm == "tests/diff_fuzz.cjs" or (norm.startswith("tests/test_") and norm.endswith(".cjs")):
+        is_cjs = norm == "tests/diff_fuzz.cjs" or (norm.startswith("tests/test_") and norm.endswith(".cjs"))
+        if is_cjs and _validate_repro_args(norm, rest):
             return "node", "node", norm
     return None
 
 
 def _parse_safe_repro_cmd(repro_cmd: Any, repo_dir: Path = ROOT) -> tuple[list[str], str] | None:
-    """Strictly allowlist standalone Track B `repro_cmd` argv (argv-only, no shell or arbitrary code execution)."""
+    """Strictly allowlist standalone Track B `repro_cmd` argv (argv-only, no shell or mutating flags)."""
     parts = _split_repro_argv(repro_cmd)
     if not parts:
         return None
@@ -2811,30 +2884,27 @@ def _parse_safe_repro_cmd(repro_cmd: Any, repo_dir: Path = ROOT) -> tuple[list[s
     validated = _validate_repro_target(prog, target, rest, repo_dir)
     if validated is None:
         return None
-    for arg in rest:
-        if arg in _FORBIDDEN_REPRO_TOKENS or arg.startswith("/") or ".." in arg or not _SAFE_REPRO_ARG_RE.fullmatch(arg):
-            return None
     exec_prog, display_prog, norm_target = validated
     return [exec_prog, norm_target, *rest], " ".join([display_prog, norm_target, *rest])
 
 
 def _verify_llm_repro_cmd(item: dict[str, Any], repo_dir: Path = ROOT) -> tuple[bool, str | None, str]:
-    """Host-verify an allowlisted standalone `repro_cmd` in an isolated argv-only subprocess."""
+    """Host-verify an allowlisted standalone `repro_cmd` in a detached worktree + isolated env."""
     parsed = _parse_safe_repro_cmd(item.get("repro_cmd"), repo_dir=repo_dir)
     if parsed is None:
         return False, None, ""
     argv, display_cmd = parsed
     if argv[0] == "node" and not shutil.which("node"):
         return False, None, ""
-    with tempfile.TemporaryDirectory(prefix="gl-bughunt-repro-") as tmp:
-        env = _playwright_env(repo_dir) if argv[0] == "node" else dict(os.environ)
-        env["GREENLIGHT_HOME"] = str(Path(tmp) / "home")
-        env["GREENLIGHT_USAGE"] = "off"
-        try:
-            cp = subprocess.run(argv, cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            return False, None, ""
-    if cp.returncode in (0, 126, 127):
+    try:
+        with _detached_explore_worktree(repo_dir) as repro_wt, tempfile.TemporaryDirectory(prefix="gl-bughunt-repro-") as tmp:
+            env = _playwright_env(repro_wt) if argv[0] == "node" else dict(os.environ)
+            env["GREENLIGHT_HOME"] = str(Path(tmp) / "home")
+            env["GREENLIGHT_USAGE"] = "off"
+            cp = subprocess.run(argv, cwd=str(repro_wt), env=env, capture_output=True, text=True, timeout=60)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False, None, ""
+    if cp.returncode in (0, 2, 126, 127):
         return False, None, ""
     out_s = (cp.stdout or "").strip()
     if out_s.startswith("{"):
@@ -2842,8 +2912,10 @@ def _verify_llm_repro_cmd(item: dict[str, Any], repo_dir: Path = ROOT) -> tuple[
             payload = json.loads(out_s)
             if isinstance(payload, dict) and payload.get("skipped"):
                 return False, None, ""
-    tail = f"{cp.stdout or ''}\n{cp.stderr or ''}".strip()[-600:]
-    return True, display_cmd, f"Host-verified repro_cmd failed (rc={cp.returncode}): {tail}"
+    combined = f"{cp.stdout or ''}\n{cp.stderr or ''}".strip()
+    if _BAD_REPRO_OUTPUT_RE.search(combined):
+        return False, None, ""
+    return True, display_cmd, f"Host-verified repro_cmd failed (rc={cp.returncode}): {combined[-600:]}"
 
 
 def _verify_llm_repro_steps(
@@ -3479,15 +3551,15 @@ def _format_pr_quality_sections(
     checklist_suggestion: str = "",
 ) -> str:
     sections: list[str] = []
-    safe_review = _sanitize_outbound_text(review_summary_md, repo_dir=wt_dir).strip()
-    if safe_review:
-        sections.append(f"\n### Cross-model review & grade\n{safe_review}\n")
-    safe_evidence = _sanitize_outbound_text(evidence_md, repo_dir=wt_dir).strip()
-    if safe_evidence:
-        sections.append(f"\n### App try-out evidence\n{safe_evidence}\n")
-    safe_checklist = _sanitize_outbound_text(checklist_suggestion, repo_dir=wt_dir).strip()
-    if safe_checklist:
-        sections.append(f"\n### Suggested checklist addition\n{safe_checklist}\n")
+    for raw, heading in (
+        (review_summary_md, "### Cross-model review & grade"),
+        (evidence_md, "### App try-out evidence"),
+        (checklist_suggestion, "### Suggested checklist addition"),
+    ):
+        safe = _sanitize_outbound_text(raw, repo_dir=wt_dir).strip()
+        if not safe:
+            continue
+        sections.append(f"\n{safe}\n" if safe.startswith("#") else f"\n{heading}\n{safe}\n")
     return "".join(sections)
 
 
