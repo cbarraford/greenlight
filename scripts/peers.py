@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Workspaces on the other hosts that run greenlight (#292): Chief sees them on its board and acts on them there.
+
+    peers.py boards [--refresh] [--json]          every peer's unfinished workspaces (cached PEERS_TTL seconds)
+    peers.py locate <name|path|id>                the peer a workspace lives on (exit 1: none known)
+    peers.py run <peer> -- <script> <args…>       an allowlisted greenlight script on the peer, over ssh
+
+Peers are config.json `peers` (ssh host aliases, e.g. ["buildbox"]) plus GREENLIGHT_PEERS (comma-separated; the Mac
+app sets its GREENLIGHT_HOST there when Chief runs on the Mac). This host is never its own peer. A peer that doesn't
+answer is listed as unreachable, never silently dropped. Nothing here records a host name in diag: counts only.
+"""
+
+import concurrent.futures
+import contextlib
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PEERS_TTL = 120  # seconds a listing is reused; dash.board refreshes it in the background past that
+HINT_MAX_AGE = 86400  # a day-old listing still says where a workspace lives; older ones say nothing
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+LIST_TIMEOUT = 30
+RUN_TIMEOUT = 600
+REMOTE_SCRIPTS = '"$HOME/.claude/skills/greenlight/scripts"'  # the skill checkout on every host (AGENTS.md); $HOME: the peer's
+HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # an ssh alias: never an option (-o…), a user@ or a path
+# What `run` may start on a peer: script -> allowed leading arguments (an empty tuple allows any). Workspace actions
+# only: Chief creates workspaces where it runs (greenlight.ELSEWHERE), so `ade worktree create` isn't here.
+RUN_OK = {
+    "greenlight.py": (("ade", "worktree", "ps"), ("ade", "worktree", "list"), ("ade", "worktree", "set"),
+                      ("ade", "worktree", "rm"), ("ade", "agent", "launch"), ("ade", "terminal", "list"),
+                      ("ade", "terminal", "read"), ("ade", "terminal", "send"), ("history",), ("note",), ("scan",)),
+    "dash.py": (("board",),),
+    "placement.py": (("list",),),
+    "ws_state.py": (("show",), ("brief",), ("top",), ("steward",)),
+    "orchestrate.py": ((),),
+}
+
+
+def home():
+    return Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+
+
+def here():
+    """This machine's short name (greenlight.here(), without importing greenlight: ade_basement imports this module)."""
+    return socket.gethostname().split(".")[0].lower()
+
+
+def _short(h):
+    return str(h).split(".")[0].lower()
+
+
+def peers():
+    """The configured peers, valid ssh aliases only, this host left out, each once."""
+    try:
+        conf = json.loads((home() / "config.json").read_text()).get("peers") or []
+    except (OSError, ValueError, AttributeError):
+        conf = []
+    env = [p.strip() for p in os.environ.get("GREENLIGHT_PEERS", "").split(",")]
+    out: list[str] = []
+    for p in [*(conf if isinstance(conf, list) else []), *env]:
+        if isinstance(p, str) and HOST_RE.fullmatch(p) and p != "local" and _short(p) != here() \
+                and _short(p) not in map(_short, out):
+            out.append(p)
+    return out
+
+
+def _cache_path():
+    return home() / "peers-cache.json"
+
+
+def read_cache():
+    try:
+        c = json.loads(_cache_path().read_text())
+        return c if isinstance(c, dict) and isinstance(c.get("peers"), dict) else {"peers": {}}
+    except (OSError, ValueError):
+        return {"peers": {}}
+
+
+def _write_cache(c):
+    f = _cache_path()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(c, fh)
+    os.replace(tmp, f)
+
+
+def remote(script, args):
+    """The shell line ssh hands the peer: every argument quoted, only the scripts dir's $HOME expanded there."""
+    return " ".join(["python3", f"{REMOTE_SCRIPTS}/{script}", *map(shlex.quote, args)])
+
+
+def _rows(data):
+    """A peer's `dash.py board --all --json` rows, only the fields the board uses, as one-line strings."""
+    keys = ("name", "id", "path", "repo", "branch", "project", "ref", "url", "step", "owner", "detail", "agent")
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("no rows")
+    one_line = lambda v: " ".join(str(v or "").split())  # noqa: E731 - a peer's text can't add lines to Chief's board
+    return [{k: one_line(r.get(k)) for k in keys} for r in rows if isinstance(r, dict) and one_line(r.get("name"))]
+
+
+def fetch(peer):
+    """{"at", "rows"} for one peer, or {"at", "err"}: unreachable (ssh failed), timeout, or old (its greenlight has no
+    `board --json` yet, or answered something else)."""
+    at = time.time()
+    try:
+        p = subprocess.run([*SSH, peer, remote("dash.py", ["board", "--all", "--json"])], capture_output=True, text=True,
+                           timeout=LIST_TIMEOUT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return {"at": at, "err": "timeout"}
+    except OSError:
+        return {"at": at, "err": "unreachable"}
+    if p.returncode == 255:
+        return {"at": at, "err": "unreachable"}
+    try:
+        return {"at": at, "rows": _rows(json.loads(p.stdout))}
+    except (ValueError, TypeError):
+        return {"at": at, "err": "old"}
+
+
+def boards(refresh=False):
+    """{peer: {"at", "rows"} | {"at", "err"}} for every peer, from the cache when it's under PEERS_TTL old."""
+    ps = peers()
+    cache = read_cache()["peers"]
+    now = time.time()
+    stale = [p for p in ps if refresh or not isinstance(cache.get(p), dict) or now - float(cache[p].get("at") or 0) > PEERS_TTL]
+    if stale:
+        import diag  # noqa: PLC0415 - here: dash.board imports this module on every board
+        with diag.span("peers", op="boards") as sp, concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            got = dict(zip(stale, pool.map(fetch, stale)))
+            sp.update(n=len(stale), unreachable=sum("err" in g for g in got.values()))
+        cache = {**read_cache()["peers"], **got}
+        with contextlib.suppress(OSError):  # unwritable: the listing still answers this call
+            _write_cache({"peers": {p: cache[p] for p in cache if p in ps}})
+    return {p: cache[p] for p in ps if isinstance(cache.get(p), dict)}
+
+
+def refresh_later():
+    """A stale or missing listing refreshed in the background (dash.board never waits on ssh); one at a time."""
+    ps = peers()
+    cache = read_cache()["peers"]
+    if not ps or all(isinstance(cache.get(p), dict) and time.time() - float(cache[p].get("at") or 0) <= PEERS_TTL for p in ps):
+        return
+    mark = home() / "peers-refresh.mark"
+    try:
+        if time.time() - mark.stat().st_mtime < LIST_TIMEOUT + 10:
+            return
+    except OSError:
+        pass
+    try:
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "boards", "--refresh", "--quiet"],  # noqa: S603 - our own script
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def board_lines(only=None):
+    """The board's lines for other hosts' workspaces, from the cache only (no ssh): each like a local line, ending
+    `· lives on <peer>`, then one `(<peer> unreachable: …)` line per peer that didn't answer. only: the window's scope,
+    as dash.board takes it ({"paths", "repos"} or a list of paths); None: every workspace."""
+    ps = peers()
+    if not ps:
+        return []
+    refresh_later()
+    cache = read_cache()["peers"]
+    if only is not None:
+        paths, repos = (only, []) if isinstance(only, list) else (only.get("paths") or [], only.get("repos") or [])
+    lines = []
+    for p in ps:
+        got = cache.get(p)
+        if not isinstance(got, dict):
+            lines.append(f"({p}: not listed yet; `python3 {Path(__file__).resolve()} boards` lists its workspaces)")
+            continue
+        if got.get("err"):
+            lines.append(f"({p} {'unreachable' if got['err'] != 'old' else 'runs an older greenlight'}: its workspaces aren't listed)")
+            continue
+        for r in got.get("rows") or []:
+            if only is not None and r["path"] not in paths and not (r["repo"] and r["repo"] in repos):
+                continue
+            ref = f"[{r['ref']}]({r['url']})" if r["ref"] and r["url"].startswith("https://") else r["ref"] or "no MR"
+            lines.append(f"- {r['name']} ({ref}, {r['project']}): {r['step']} · on {r['owner']} · {r['detail'][:110]}"
+                         + (" · agent working" if r["agent"] == "working" else "") + f" · lives on {p}")
+    return lines
+
+
+def locate(key):
+    """The peer whose last listing (under HINT_MAX_AGE old) has a workspace named, at or with id `key`, else None."""
+    key = str(key or "").removeprefix("id:").removeprefix("path:")
+    if not key:
+        return None
+    cache = read_cache()["peers"]
+    for p in peers():
+        got = cache.get(p)
+        if isinstance(got, dict) and time.time() - float(got.get("at") or 0) < HINT_MAX_AGE:
+            if any(key in (r.get("name"), r.get("path"), r.get("id")) for r in got.get("rows") or []):
+                return p
+    return None
+
+
+def hint(key):
+    """What a "no workspace" error adds: where it lives when a peer has it, a pointer to the peers when there are some."""
+    try:
+        if p := locate(key):
+            return (f": it lives on {p}, not here ({here()}); act on it there with "
+                    f"`python3 {Path(__file__).resolve()} run {p} -- <script> <args>`")
+        if ps := peers():
+            return f" on this host ({here()}); `python3 {Path(__file__).resolve()} boards` lists {', '.join(ps)}'s"
+    except Exception:  # noqa: BLE001 - the error it decorates matters more than the hint
+        pass
+    return ""
+
+
+def allowed(script, args):
+    """None when RUN_OK lets the peer run `script args`, else why not."""
+    if script not in RUN_OK:
+        return f"{script} isn't one peers.py runs on a peer (only {', '.join(sorted(RUN_OK))})"
+    if not any(tuple(args[:len(pre)]) == pre for pre in RUN_OK[script]):
+        firsts = sorted(" ".join(pre) for pre in RUN_OK[script])
+        return f"{script} {' '.join(args[:3])} isn't allowed on a peer (only: {'; '.join(firsts)})"
+    return None
+
+
+def run(peer, script, args):
+    """The allowlisted script on the peer, its output passed through; the exit code is ssh's (255: ssh failed)."""
+    if peer not in peers():
+        print(f"{peer} isn't a peer: config.json `peers` lists them ({', '.join(peers()) or 'none'})", file=sys.stderr)
+        return 2
+    if why := allowed(script, args):
+        print(why, file=sys.stderr)
+        return 2
+    import diag  # noqa: PLC0415
+    with diag.span("peers", op="run") as sp:
+        try:
+            rc = subprocess.run([*SSH, peer, remote(script, args)], timeout=RUN_TIMEOUT, stdin=subprocess.DEVNULL).returncode
+        except subprocess.TimeoutExpired:
+            print(f"{peer} didn't finish in {RUN_TIMEOUT} s", file=sys.stderr)
+            rc = 124
+        sp.update(rc=rc)
+    if rc == 255:
+        print(f"ssh to {peer} failed: it's unreachable, or needs a key ssh can use without asking", file=sys.stderr)
+    return rc
+
+
+def _print_boards(got):
+    for p, b in got.items():
+        if b.get("err"):
+            print(f"{p}: {b['err']}")
+            continue
+        print(f"{p} ({len(b['rows'])} unfinished):")
+        for r in b["rows"]:
+            print(f"- {r['name']} ({r['ref'] or 'no MR'}, {r['project']}): {r['step']} · on {r['owner']} · {r['path']}")
+
+
+def main(argv=None):
+    a = list(sys.argv[1:] if argv is None else argv)
+    cmd = a[0] if a else "boards"
+    if cmd == "boards" and set(a[1:]) <= {"--refresh", "--json", "--quiet"}:
+        got = boards(refresh="--refresh" in a)
+        if "--quiet" not in a:
+            print(json.dumps(got, indent=1)) if "--json" in a else _print_boards(got)
+            if not got:
+                print("no peers: add ssh host aliases to config.json `peers`", file=sys.stderr)
+        return 0
+    if cmd == "locate" and len(a) == 2:
+        p = locate(a[1])
+        print(p or f"{a[1]} isn't on any peer's last listing")
+        return 0 if p else 1
+    if cmd == "run" and len(a) >= 4 and a[2] == "--":
+        return run(a[1], a[3], a[4:])
+    print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    import diag
+    diag.install("peers")
+    sys.exit(main())

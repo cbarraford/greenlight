@@ -76,6 +76,7 @@ can queue micro-ticks too, through `webhooks.py serve`, a signed listener on 127
 
 Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch), or set `GREENLIGHT_HOST`. `scripts/sync.sh` copies a local checkout to that host.
 When a remote host is selected, Greenlight Center combines its workspaces with those on the local Mac, regardless of which host runs Chief or each repo. The Basement also lists workspaces from both machines; its other SSH hosts are shell destinations.
+Chief's board lists the workspaces on other hosts that run greenlight too: `config.json` `peers` names them (ssh host aliases, e.g. `["buildbox"]`; when Chief runs on the Mac, the app adds the selected host). `scripts/peers.py` lists their boards over ssh (cached 2 minutes; one that doesn't answer shows as unreachable) and runs an allowlisted greenlight command on one (`peers.py run <host> -- greenlight.py ade worktree rm --worktree id:<id>`), and a "no workspace" error for one names the host it lives on.
 
 > **Safety.** Agents run with safe permissions by default. Setting `bypass` for a harness (below) lets an agent run any
 > command unattended: only do that on a machine you're comfortable letting an agent drive.
@@ -208,6 +209,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/importers.py` | read-only one-shot imports of another ADE's repos and goals |
 | `scripts/external.py` | coding agents running outside Greenlight's tmux, by worktree (passive coexistence) |
 | `scripts/dash.py`, `scripts/chat.py` | the menubar app's backends |
+| `scripts/peers.py` | other hosts' workspaces (config `peers`): their boards over ssh for Chief's board, where a workspace lives, and an allowlisted command run there (#292) |
 | `scripts/chief_perms.py` | what the chat's Chief may do without asking in safe mode, what a denied call becomes (Approve & run, Always allow, blocked), and the Always-allow rules (#292) |
 | `scripts/sync.sh` | copies the checkout to a remote host |
 | `scripts/dev.py` | dev copies: the app per worktree, live on your Mac |
