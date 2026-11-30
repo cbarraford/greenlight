@@ -331,3 +331,71 @@ def test_setup_timeout_is_bounded(repo, native, monkeypatch):
 def test_dash_page_turns_native_hooks_off():
     assert dash.page_hooks(dash.ade_call("native")) == ["--hooks", "off"]
     assert dash.page_hooks(lambda *a: {}) == []
+
+
+def test_warn_never_pollutes_stdout_and_repings_on_new_digest(repo, capsys):
+    snap1 = trust.snapshot(str(repo))
+    trust.warn(snap1, "playbook")
+    trust.warn(snap1, "playbook")  # second call within FLAP triggers ping's "skipped" message
+    captured = capsys.readouterr()
+    assert captured.out == ""  # must never pollute JSON stdout of scan / create / adopt / cleanup
+    assert "skipped:" in captured.err
+    events = [json.loads(x) for x in (greenlight.STATE / "outbox.jsonl").read_text().splitlines()]
+    assert len(events) == 1 and events[0]["key"].endswith(":" + snap1["sha"][:12])
+    (repo / ".greenlight" / "lifecycle.md").write_text(PLAYBOOK + "\n- changed\n")
+    snap2 = trust.snapshot(str(repo))
+    trust.warn(snap2, "playbook")
+    assert capsys.readouterr().out == ""
+    events = [json.loads(x) for x in (greenlight.STATE / "outbox.jsonl").read_text().splitlines()]
+    assert len(events) == 2 and events[1]["key"].endswith(":" + snap2["sha"][:12])
+
+
+def test_revoke_cli_handles_deleted_checkout(gl_home, git_repo, capsys):
+    import shutil
+    gone = git_repo("ephemeral")
+    (gone / ".greenlight").mkdir()
+    (gone / ".greenlight" / "lifecycle.md").write_text(PLAYBOOK)
+    trust.allow(str(gone))
+    shutil.rmtree(gone)
+    assert trust.main(["revoke", str(gone)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"repo": str(gone), "revoked": True} and str(gone) not in trust.load()
+
+
+def test_run_hook_handles_non_utf8_output_and_timeout_labels(tmp_path):
+    err = trust.run_hook("printf '\\377\\376bad\\n' >&2; exit 2", str(tmp_path))
+    assert err is not None and err.startswith("exit 2:") and "bad" in err
+    assert trust._timeout_label(1) == "1s"
+    assert trust._timeout_label(60) == "1 minute"
+    assert trust._timeout_label(90) == "90s"
+    assert trust._timeout_label(600) == "10 minutes"
+
+
+def test_prompts_only_repo_still_flags_untrusted_on_scan(gl_home, git_repo):
+    only = git_repo("prompts-only")
+    (only / ".greenlight" / "prompts").mkdir(parents=True)
+    (only / ".greenlight" / "prompts" / "ci.md").write_text("custom ci")
+    doc = greenlight.lifecycle_doc(str(only))
+    assert doc["source"] == "default"
+    assert str(only) in greenlight.UNTRUSTED
+    trust.allow(str(only))
+    greenlight.UNTRUSTED.clear()
+    assert greenlight.lifecycle_doc(str(only))["source"] == "default"
+    assert str(only) not in greenlight.UNTRUSTED
+    assert greenlight.repo_prompt_file(str(only), "ci") == only / ".greenlight" / "prompts" / "ci.md"
+
+
+def test_seed_mains_recovers_after_miss_and_settings_prompt_uses_repo_default(repo, worktree):
+    greenlight.seed_mains({"/nonexistent/remote/widgets": ("gitlab", "acme/widgets"),
+                           str(worktree): ("gitlab", "acme/widgets")})
+    assert greenlight.repo_main("acme/widgets") == str(repo)
+    greenlight.REPO_MAIN.clear()
+    greenlight.seed_row_main({"project": "acme/widgets", "path": str(worktree), "forge": "gitlab"})
+    assert greenlight.repo_main("acme/widgets") == str(repo)
+    ade_basement.remember(str(repo))
+    greenlight.REPO_MAIN.clear()
+    bundled = (dash.PROMPTS / "ci.md").read_text().strip()
+    assert dash.settings("prompt-get", "widgets/ci", "")["default"] == bundled
+    trust.allow(str(repo))
+    assert dash.settings("prompt-get", "widgets/ci", "")["default"] == "repo ci prompt for {mr}"
+    assert greenlight.repo_prompt_file("widgets", "ci") == repo / ".greenlight" / "prompts" / "ci.md"

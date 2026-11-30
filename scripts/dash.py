@@ -195,6 +195,7 @@ def _signoff_move(r):
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
     if nxt.get("owner") != "me" or "signoff" not in (nxt.get("cmd") or []):
         return None
+    greenlight.seed_row_main(r)
     step = nxt.get("step")
     if mr.get("state") == "merged" and step not in greenlight.post_merge(r["project"]):
         return None  # a row from before the lifecycle dropped the step: the next scan says done
@@ -262,6 +263,7 @@ def moves(r, blk=None, card=None, attempts=None):
     )
     on_auto = {} if held_or_parked else autorun().get(repo, {})
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
+    greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])
     vals = dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
                              doc["rules"] or None, doc["checklist"] or None)),
@@ -2912,8 +2914,10 @@ def task_new(repo_name, payload):
         with os.fdopen(fd, "wb") as ff:
             ff.write(raw)
     quoted = request if len(request) <= REQUEST_CAP else request[:REQUEST_CAP] + f"\n[… cut here: the rest is in {d}/request.md]"
+    if str(repo.get("id") or "").startswith("/"):
+        greenlight.seed_mains({repo["id"]: (repo.get("host"), repo["path"])})
     doc, vp = greenlight.lifecycle_doc(repo["path"]), own_prompt(repo["path"].rsplit("/", 1)[-1], "verify")  # as moves() names it
-    verify_path = vp if vp.exists() else PROMPTS / "verify.md"
+    verify_path = vp if vp.exists() else (greenlight.repo_prompt_file(repo["path"], "verify") or PROMPTS / "verify.md")
     standing = (f"\n\nRepo standing rules:\n{doc['rules']}" if doc["rules"] else "") + \
         (f"\n\nDiff-triggered reliability checklist (run every item whose trigger matches your diff):\n{doc['checklist']}" if doc["checklist"] else "")
     brief = (f"Your task in {repo['path']}: {title}. My whole request is below (verbatim in {d}/request.md)."
@@ -3241,7 +3245,8 @@ def settings(op, arg, stdin):
             f.unlink(missing_ok=True)
         elif op != "prompt-get":
             return {"error": f"no op {op}"}
-        return {"kind": kind, "text": f.read_text() if f.exists() else "", "default": (PROMPTS / f"{kind}.md").read_text().strip(),
+        return {"kind": kind, "text": f.read_text() if f.exists() else "",
+                "default": greenlight.repo_prompt(repo, kind) or (PROMPTS / f"{kind}.md").read_text().strip(),
                 "own": f.exists(), "vars": COMMON + KINDS[kind]}
     if op in ("autorun-get", "autorun-set"):  # arg <repo>; set's stdin {kind: gate index}, a kind left out is off
         if not re.fullmatch(r"[\w.-]{1,100}", arg) or arg.startswith("."):

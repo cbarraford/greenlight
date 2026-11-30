@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -207,20 +208,24 @@ def revoke(main):
 
 
 def warn(snap, why):
-    """Tell the user a repo's playbook or hooks were held back: one diag event, and a ping (once per FLAP per repo)."""
+    """Tell the user a repo's playbook or hooks were held back: one diag event, and a ping (once per FLAP per digest)."""
     st = state(snap)
     diag.event("trust", op="blocked", state=st, reason=why, repo_h=diag.h(snap["repo"]))
     text = (f"{Path(snap['repo']).name}'s committed Greenlight playbook "
             f"{'changed since you approved it' if st == 'changed' else 'is not approved yet'}: its {why} "
             f"didn't run, and its .greenlight/ lifecycle, prompts, Run: commands and automerge stay off. Review "
-            f"`python3 {Path(__file__).resolve()} status {snap['repo']}`, then `allow` it to turn them on.")
-    with contextlib.suppress(Exception):  # a failed ping never breaks a create, remove or scan
+            f"`python3 {shlex.quote(str(Path(__file__).resolve()))} status {shlex.quote(snap['repo'])}`, then `allow` it to turn them on.")
+    with contextlib.suppress(Exception), contextlib.redirect_stdout(sys.stderr):  # ping's "skipped" note mustn't pollute JSON stdout
         import greenlight
-        greenlight.ping(text, key=f"@untrusted-playbook:{diag.h(snap['repo'])}", kind="trust")
+        greenlight.ping(text, key=f"@untrusted-playbook:{diag.h(snap['repo'])}:{snap['sha'][:12]}", kind="trust")
     print(f"trust: {text}", file=sys.stderr)
 
 
 # ---- running a hook
+
+def _timeout_label(timeout):
+    return f"{timeout // 60} minute{'s' * (timeout != 60)}" if timeout >= 60 and timeout % 60 == 0 else f"{timeout}s"
+
 
 def run_hook(cmd, cwd, timeout=None):
     """One setup or teardown shell command, run in cwd, its whole process group killed past timeout.
@@ -228,7 +233,7 @@ def run_hook(cmd, cwd, timeout=None):
     timeout = HOOK_TIMEOUT if timeout is None else timeout
     try:
         p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,  # noqa: S602 - the owner's approved hook
-                             stdin=subprocess.DEVNULL, text=True, start_new_session=True)
+                             stdin=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
     except OSError as e:
         return f"it couldn't start: {type(e).__name__}"
     try:
@@ -236,8 +241,16 @@ def run_hook(cmd, cwd, timeout=None):
     except subprocess.TimeoutExpired:
         with contextlib.suppress(OSError):
             os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
-        return f"it ran over {timeout // 60 if timeout >= 60 else timeout}{' minutes' if timeout >= 60 else 's'}"
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for stream in (p.stdout, p.stderr):
+                with contextlib.suppress(OSError):
+                    if stream:
+                        stream.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=2)
+        return f"it ran over {_timeout_label(timeout)}"
     return None if p.returncode == 0 else f"exit {p.returncode}: " + (err or out).strip()[-300:]
 
 
@@ -259,13 +272,18 @@ def repo_hook(kind, path, main=None, timeout=None):
 
 # ---- the CLI
 
-def _resolve(ref):
+def _resolve(ref, allow_stored=False):
     main = main_of(ref)
     if not main:
         with contextlib.suppress(Exception):
             import ade_basement
             main = ade_basement.resolve_saved(ref)
             main = main and str(Path(main).resolve())
+    if not main and allow_stored:
+        stored = load()
+        for cand in (str(ref), str(Path(ref).expanduser().resolve())):
+            if cand in stored:
+                return cand
     if not main:
         raise RuntimeError(f"not a git checkout or a registered repo: {ref}")
     return main
@@ -295,10 +313,12 @@ def main(argv=None):
             elif args.cmd == "status":
                 out = status(_resolve(args.repo))
             elif args.cmd == "allow":
-                allow(_resolve(args.repo), args.sha)
-                out = status(_resolve(args.repo))
+                target = _resolve(args.repo)
+                allow(target, args.sha)
+                out = status(target)
             else:
-                out = {"repo": _resolve(args.repo), "revoked": revoke(_resolve(args.repo))}
+                target = _resolve(args.repo, allow_stored=True)
+                out = {"repo": target, "revoked": revoke(target)}
     except RuntimeError as e:
         print(f"trust.py: {e}", file=sys.stderr)
         return 1

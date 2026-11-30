@@ -567,8 +567,8 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
     if comment:
         ade_common.set_goal(path, comment)
     out: dict = {"worktree": {"id": path, "path": path}}
-    _, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
-    if err == "untrusted":
+    ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
+    if not ran and err == "untrusted":
         out["warn"] = "the repo's setup isn't approved (trust.py status), so it didn't run"
     elif err:
         out["error"] = f"the workspace was made, but the repo's setup failed ({err}): no agent started"

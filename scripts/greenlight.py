@@ -531,10 +531,22 @@ def repo_main(project):
 
 def seed_mains(projects):
     """The scan's {repoId: (forge, project)}: each local repo's main checkout, for repo_main (git's word, not the row's)."""
+    now = time.monotonic()
     for rid, fp in projects.items():
+        if not str(rid).startswith("/"):
+            continue
         hit = REPO_MAIN.get(fp[1])
-        if str(rid).startswith("/") and (not hit or time.monotonic() - hit[0] >= REPO_MAIN_TTL):
-            REPO_MAIN[fp[1]] = (time.monotonic(), trust.main_of(rid) or "")
+        if hit and hit[1] and now - hit[0] < REPO_MAIN_TTL:
+            continue
+        main = trust.main_of(rid) or ""
+        if main or not hit or now - hit[0] >= REPO_MAIN_TTL:
+            REPO_MAIN[fp[1]] = (now, main)
+
+
+def seed_row_main(row):
+    """Seed REPO_MAIN from a scan row's local path when its project isn't in repos.json (always git's main checkout)."""
+    if (proj := row.get("project")) and str(row.get("path") or "").startswith("/"):
+        seed_mains({row["path"]: (row.get("forge"), proj)})
 
 
 def _lifecycle_names(project):
@@ -549,10 +561,12 @@ def _repo_lifecycle(project):
     that changed since) is noted in UNTRUSTED and never read: none of its Run: commands or automerge apply."""
     main = repo_main(project)
     snap, ok = trust.trusted(main) if main else (None, False)
-    if not snap or trust.LIFECYCLE not in snap["files"]:
+    if not snap or not snap["files"]:
         return None
     if not ok:
         UNTRUSTED[snap["repo"]] = snap
+        return None
+    if trust.LIFECYCLE not in snap["files"]:
         return None
     return Path(snap["repo"]) / trust.LIFECYCLE, snap["files"][trust.LIFECYCLE]
 
@@ -573,8 +587,7 @@ def lifecycle_file(project):
     return lifecycle_source(project)[0]
 
 
-def repo_prompt(project, kind):
-    """The main checkout's .greenlight/prompts/<kind>.md when you trust its playbook, else None (behind the same gate)."""
+def _repo_prompt_entry(project, kind):
     main = repo_main(project) if re.fullmatch(r"[\w-]{1,64}", str(kind or "")) else None
     snap, ok = trust.trusted(main) if main else (None, False)
     rel = f"{trust.PROMPTS}/{kind}.md"
@@ -583,7 +596,20 @@ def repo_prompt(project, kind):
     if not ok:
         UNTRUSTED[snap["repo"]] = snap
         return None
-    return snap["files"][rel].strip() or None
+    text = snap["files"][rel].strip()
+    return (Path(snap["repo"]) / rel, text) if text else None
+
+
+def repo_prompt(project, kind):
+    """The main checkout's .greenlight/prompts/<kind>.md when you trust its playbook, else None (behind the same gate)."""
+    found = _repo_prompt_entry(project, kind)
+    return found[1] if found else None
+
+
+def repo_prompt_file(project, kind):
+    """Path to the main checkout's trusted .greenlight/prompts/<kind>.md when present, else None."""
+    found = _repo_prompt_entry(project, kind)
+    return found[0] if found else None
 
 
 def warn_untrusted():

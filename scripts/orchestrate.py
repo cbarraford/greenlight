@@ -270,6 +270,7 @@ def brief(r, card, handoff=""):
         body = next((m.get("auto") or m["prompt"] for m in dash.moves(r) if m["kind"] == kind), None)
     if body is None:
         try:
+            greenlight.seed_row_main(r)
             doc = greenlight.lifecycle_doc(r["project"]) if r.get("project") else {"file": "(no MR: free-form goal)", "rules": "", "stages": []}
         except Exception:  # noqa: BLE001
             doc = {"file": "(unknown)", "rules": "", "stages": []}
