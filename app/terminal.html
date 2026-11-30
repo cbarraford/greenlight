@@ -3719,7 +3719,7 @@ window.term = {
   focusInfo: () => ({...cur?.ws ? {name: wsName(cur.ws), path: cur.ws, mr: wsInfo(cur.ws)?.mr?.ref || ""} : {}, paths: activeOnly() ? trees.filter(inView).map(w => w.path) : null,
     repos: activeOnly() ? [...new Set(trees.filter(inView).map(w => w.project).filter(Boolean))] : null}),  // for Chief: the tab you're on, the window's workspaces and their repos (one made since the trees came is in them). Not `focus`: that's below, the keyboard's
   mode(m){ mode = m; paint() },  // the app's Auto/Light/Dark: the chrome's appearance (data-appearance), never the terminals
-  only(o){ ONLY = Array.isArray(o) && o.length ? o : null; merge(); paint(); setTitle(); render(); save() },  // L1 picked: the main window shows the same projects
+  only(o){ ONLY = Array.isArray(o) && o.length ? o : null; merge(); paint(); setTitle(); render(); save() },  // the main window's Center picked: its Basement (window 0) shows the same projects
   slide: v => { slide = +v || 0 },
   rescanned: code => { scanFoot.rescanning = false;  // the footer's ↻ is done; the trees that follow carry the new scan time (or scan_error.json's why)
     scanFoot.rescanErr = code === 255 ? {msg: "host unreachable", fix: "check SSH connection, then ↻", ts: Math.floor(Date.now() / 1000 - scanFoot.skew)} : null; foot() },
