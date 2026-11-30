@@ -1803,10 +1803,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if cmd == "answerPing", let id = b["id"] as? String, let text = b["text"] as? String,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let q = greenlight.waiting.first(where: { $0.id.uuidString == id }) { b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text) }
-            pushedBell = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
+            pushedBell = ""; pushedDecisions = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
         }
         if cmd == "toggleChat", l == nil { appToggleChat() }
-        if cmd == "queue" { lastQueue = Date() }  // the page opened its own queue on ⌘⇧U: the menu's copy of the key does nothing
+        if cmd == "queue" { lastQueue = Date(); greenlight.inboxOpen = false }  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
         // The Decision Queue's Approve & run / Deny of a Chief call (the main chat's; the page arms Bash first)
         if cmd == "approve" || cmd == "deny", let id = b["id"] as? String, UUID(uuidString: id) != nil {
             greenlight.decideApproval(id, approve: cmd == "approve"); pushedDecisions = ""; tick()
@@ -3793,6 +3793,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         lastQueue = Date(); greenlight.inboxOpen = false
         let away = !upstairs || !window.isVisible || !NSApp.isActive  // brought up for it: open it, never toggle it shut
         if !upstairs { ride(up: true) } else { show() }
+        DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }  // pull focus out of the native chat composer so j/k/1-9/Esc hit the queue
         fluid.callJS("window.mc && mc.queue", [away])
     }
     var lastQueue = Date.distantPast

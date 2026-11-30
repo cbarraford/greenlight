@@ -638,11 +638,14 @@ final class Core: ObservableObject {
     var decisions: [String: Any] {
         let now = Date()
         let pings: [[String: Any]] = waiting.map { q in
-            ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": q.ws ?? [], "ping": q.ping]
+            let ws = (q.ws?.isEmpty == false ? q.ws : nil) ?? q.about.map { [$0] } ?? []
+            var row: [String: Any] = ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "ping": q.ping]
+            if let s = q.suggest { row["suggest"] = ["choice": s.choice, "prob": s.prob, "count": s.count, "agree": s.agree] }
+            return row
         }
         let open = msgs.filter { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
         let approvals: [[String: Any]] = open.map { m in
-            ["id": m.id.uuidString, "ts": (m.approvalsAt ?? now).timeIntervalSince1970, "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(2000))] }]
+            ["id": m.id.uuidString, "ts": m.approvalsAt?.timeIntervalSince1970 ?? 0, "calls": m.approvals.map { ["tool": $0.tool, "what": String($0.what.prefix(2000))] }]
         }
         return ["pings": pings, "approvals": approvals, "busy": run != nil || clearing != 0, "claude": isClaude]
     }
@@ -651,6 +654,7 @@ final class Core: ObservableObject {
     }
     /// The queue's Approve & run / Deny, by the reply's id (only one still waiting on a decision).
     func decideApproval(_ id: String, approve ok: Bool) {
+        expireStaleApprovals()
         guard let m = msgs.first(where: { $0.id.uuidString == id && $0.decided == nil && !$0.approvals.isEmpty }) else { return }
         ok ? approve(m) : deny(m)
     }

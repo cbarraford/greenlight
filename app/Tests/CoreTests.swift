@@ -1813,6 +1813,59 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               critSnap?.level == .critical && critSnap?.reasonSummary == "Critical: disk"
               && HostMetricsLevel.ok < HostMetricsLevel.warn && HostMetricsLevel.warn < HostMetricsLevel.critical)
     }
+
+    // 16. Decision Queue (⌘⇧U): Core.decisions payload, decisionsKey stability, suggest/about forwarding, and decideApproval
+    do {
+        let dc = Core(session: -9098)
+        defer {
+            try? FileManager.default.removeItem(at: dc.transcriptFile)
+            try? FileManager.default.removeItem(at: dc.questionsURL)
+        }
+        dc.model = "claude-opus-5-5"
+        var dqCalls: [String] = []
+        responder = { r, _, _ in
+            if r.contains("chat.py send") {
+                dqCalls.append(r)
+                return ([#"{"e":"done","ok":true,"text":"Done."}"#], 0)
+            }
+            return ([], 0)
+        }
+        let q1 = Question(text: "Deploy now?", options: ["Yes", "Hold"], ping: true, key: "ws-key",
+                          suggest: Suggest(choice: "Yes", prob: 0.9, count: 10, agree: 9))
+        var q2 = Question(text: "Already answered", options: ["Ok"], ping: true)
+        q2.answer = "Ok"
+        let q3 = Question(text: "Nightly summary", options: [], ping: true, ws: [])
+        dc.questions = [q1, q2, q3]
+
+        let openNilAt = Msg(.greenlight, "needs"); openNilAt.approvals = [Approval(id: "aaa111", tool: "Read", what: "README.md")]
+        let stale = Msg(.greenlight, "old"); stale.approvals = [Approval(id: "bbb222", tool: "Bash", what: "rm -rf /tmp/x")]
+        stale.approvalsAt = Date().addingTimeInterval(-(Core.approvalTTL + 10))
+        let toDeny = Msg(.greenlight, "deny-me"); toDeny.approvals = [Approval(id: "ccc333", tool: "Bash", what: "git push")]
+        toDeny.approvalsAt = Date()
+        dc.msgs = [openNilAt, stale, toDeny]
+
+        let d = dc.decisions
+        let pings = d["pings"] as? [[String: Any]] ?? []
+        let approvals = d["approvals"] as? [[String: Any]] ?? []
+        let p1 = pings.first { ($0["id"] as? String) == q1.id.uuidString }
+        let p1Suggest = p1?["suggest"] as? [String: Any]
+        let key1 = dc.decisionsKey
+        let key2 = dc.decisionsKey  // approvalsAt == nil must stay deterministic across ticks
+
+        dc.decideApproval(stale.id.uuidString, approve: false)  // TTL-expired: marks expired_ttl, never denied
+        let staleExpired = stale.decided == "expired_ttl"
+        dc.decideApproval(toDeny.id.uuidString, approve: false)
+        let deniedOk = toDeny.decided == "denied"
+        dc.decideApproval(openNilAt.id.uuidString, approve: true)
+        let approvedOk = openNilAt.decided == "approved" && dqCalls.contains { $0.contains("--approve") && $0.contains("aaa111") }
+        dc.decideApproval(UUID().uuidString, approve: true)  // unknown id is a no-op
+
+        check("core: decisions forwards waiting pings (with about/suggest), open approvals, stable decisionsKey, and decideApproval",
+              pings.count == 2 && (p1?["ws"] as? [String]) == ["ws-key"]
+              && (p1Suggest?["choice"] as? String) == "Yes" && (p1Suggest?["agree"] as? Int) == 9
+              && approvals.count == 2 && (d["claude"] as? Bool) == true
+              && !key1.isEmpty && key1 == key2 && staleExpired && deniedOk && approvedOk)
+    }
     mainC.clear()
 }
 

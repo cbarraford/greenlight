@@ -25,9 +25,10 @@ const DEC = {busy: false, pings: [
 const tests = [];
 const test = (name, fn) => tests.push({name, fn});
 async function boot(browser){
-  const page = await browser.newPage({viewport: {width: 1300, height: 900}});
+  const ctx = await browser.newContext({viewport: {width: 1300, height: 900}});
+  const page = await ctx.newPage();
+  page._ctx = ctx;
   await page.addInitScript(() => {
-    if (!sessionStorage.getItem("dq-booted")) { localStorage.clear(); sessionStorage.setItem("dq-booted", "1") }  // a reload keeps what the page stored
     window.__posts = [];
     window.webkit = {messageHandlers: {mc: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
   });
@@ -197,6 +198,135 @@ test("an older app with no mc.decisions still lists the bell's asked pings", asy
   assert.ok((await rows(page)).some(r => r.key === "q:old" && r.tier === "ask"));
 });
 
+test("workspaces without an agent still show Steward drift and ready MRs; parked ones stay out", async page => {
+  await page.evaluate(snap => {
+    window.mc.decisions({pings: [], approvals: [], busy: false});
+    const noAg = {state: "none", type: "", last: "", since: 0, task: "", tool: "", input: ""};
+    window.mc.update({ts: 2, scanned: 2, pucks: [
+      {...snap.pucks[1], name: "drift-no-agent", agent: noAg},
+      {...snap.pucks[2], name: "land-no-agent", agent: noAg},
+      {...snap.pucks[2], name: "parked-land", agent: noAg},
+    ]});
+    ui.parking["parked-land"] = true;
+    render();
+  }, SNAP);
+  assert.equal(await page.textContent(".dqbtn .badge"), "2");
+  await open(page);
+  assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [
+    ["drift", "d:drift-no-agent"], ["land", "m:land-no-agent"],
+  ]);
+  // Defensive: even a malformed puck with agent: null still yields drift/land in dqAll()
+  const keysNullAgent = await page.evaluate(() => {
+    const saved = ui.snap.pucks;
+    ui.snap = {...ui.snap, pucks: [{...saved[0], agent: null}, {...saved[1], agent: null}]};
+    const ks = dqAll().map(it => it.key);
+    ui.snap = {...ui.snap, pucks: saved};
+    return ks;
+  });
+  assert.deepEqual(keysNullAgent, ["d:drift-no-agent", "m:land-no-agent"]);
+});
+
+test("claude: false disables Approve & run with a note while keeping Deny enabled; Read approves in one press", async page => {
+  const safeId = "22222222-3333-4444-5555-666666666666";
+  await page.evaluate(id => {
+    window.mc.decisions({busy: false, claude: false, pings: [], approvals: [{id, ts: 1, calls: [{tool: "Read", what: "README.md"}]}]});
+  }, safeId);
+  await open(page);
+  assert.equal(await page.isDisabled("#dq .dqsel .dqa .btn[data-i='0']"), true, "Approve & run disabled when not Claude");
+  assert.equal(await page.isDisabled("#dq .dqsel .dqa .btn[data-i='1']"), false, "Deny remains enabled");
+  assert.match(await page.textContent("#dq .dqsel .dqn"), /Switch Chief back to Claude/);
+  await page.keyboard.press("1");
+  assert.equal((await posts(page, "approve")).length, 0, "disabled Approve does not fire");
+  // Switch back to Claude: a non-destructive Read approves in one press without arming
+  await page.evaluate(id => {
+    window.mc.decisions({busy: false, claude: true, pings: [], approvals: [{id, ts: 1, calls: [{tool: "Read", what: "README.md"}]}]});
+  }, safeId);
+  await page.keyboard.press("1");
+  assert.equal(await page.$("#dq .dqarm"), null, "Read does not need two-step arm");
+  assert.deepEqual((await posts(page, "approve")).map(m => m.id), [safeId]);
+});
+
+test("failed merge, steward, and agent answers restore their items to the queue instead of vanishing", async page => {
+  await open(page);
+  // Fail waiting agent answer
+  await page.keyboard.press("j"); await page.keyboard.press("j");
+  assert.equal((await sel(page)).key, "w:ask-ws");
+  await page.evaluate(() => window.mc.asked({name: "ask-ws", question: "Pick one", options: [{label: "Postgres"}]}));
+  await page.keyboard.press("1");
+  assert.equal(await page.$("#dq .dqrow[data-key='w:ask-ws']"), null);
+  await page.evaluate(() => window.mc.answered({name: "ask-ws", error: "pane closed"}));
+  assert.ok(await page.$("#dq .dqrow[data-key='w:ask-ws']"), "failed answer returns to the queue");
+  assert.match(await page.textContent(".toast"), /pane closed/);
+  // Fail Steward confirm
+  await page.click("#dq .dqrow[data-key='d:drift-ws']");
+  await page.keyboard.press("1");
+  assert.equal(await page.$("#dq .dqrow[data-key='d:drift-ws']"), null);
+  await page.evaluate(() => window.mc.steward({name: "drift-ws", error: "host unreachable"}));
+  assert.ok(await page.$("#dq .dqrow[data-key='d:drift-ws']"), "failed steward update returns to the queue");
+  // Fail Merge
+  await page.click("#dq .dqrow[data-key='m:land-ws']");
+  await page.keyboard.press("1"); await page.keyboard.press("Enter");
+  assert.equal(await page.$("#dq .dqrow[data-key='m:land-ws']"), null);
+  await page.evaluate(() => window.mc.merged({path: "/w/land-ws", op: "merge", error: "pipeline still running"}));
+  assert.ok(await page.$("#dq .dqrow[data-key='m:land-ws']"), "failed merge returns to the queue");
+});
+
+test("autonomy tier 2 suggest marks the suggested choice and explains why", async page => {
+  await page.evaluate(() => {
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: [
+      {id: "p-sug", text: "Rebase before merge?", options: ["Rebase", "Skip"], ts: 10, ws: ["land-ws"], ping: true,
+        suggest: {choice: "Rebase", prob: 0.9, count: 10, agree: 9}},
+    ]});
+  });
+  await open(page);
+  assert.equal(await page.getAttribute("#dq .dqsel .dqa .btn[data-i='0']", "aria-label"), "Rebase, suggested");
+  assert.ok(await page.$("#dq .dqsel .dqa .btn.sug[data-i='0']"));
+  assert.match(await page.textContent("#dq .dqsel .dqn"), /Suggested: Rebase \(9\/10 before\)/);
+});
+
+test("snooze wakes up early when an item's signature changes, and the snoozed button restores items", async page => {
+  await page.evaluate(() => {
+    window.mc.decisions({busy: false, claude: true, approvals: [], pings: []});
+    window.mc.update({ts: 2, scanned: 2, pucks: [
+      {...ui.snap.pucks[0], name: "ask-ws", agent: {...ui.snap.pucks[0].agent, state: "waiting", last: "Question 1", since: 1700000001000}},
+    ]});
+  });
+  await open(page);
+  await page.keyboard.press("z");
+  assert.match(await page.textContent("#dq .dqzero"), /1 snoozed item will return in an hour/);
+  assert.match(await page.textContent("#dq .dqft"), /1 snoozed/);
+  // Click "Show 1 snoozed" to restore
+  await page.click("#dq .dqzero button");
+  assert.ok(await page.$("#dq .dqrow[data-key='w:ask-ws']"), "Show snoozed brings it back");
+  // Snooze again, then change the agent's question (new sig) -> wakes up immediately
+  await page.keyboard.press("z");
+  assert.equal(await page.$("#dq .dqrow[data-key='w:ask-ws']"), null);
+  await page.evaluate(() => {
+    window.mc.update({ts: 3, scanned: 3, pucks: [
+      {...ui.snap.pucks[0], name: "ask-ws", agent: {...ui.snap.pucks[0].agent, state: "waiting", last: "Brand new question 2", since: 1700000002000}},
+    ]});
+  });
+  assert.ok(await page.$("#dq .dqrow[data-key='w:ask-ws']"), "a new question on the same workspace wakes up immediately");
+});
+
+test("Enter on Close/footer buttons activates them instead of picking option 1; ⌘⇧U waits behind All output", async page => {
+  await open(page);
+  await page.focus("#dq .dqhd button[aria-label='Close']");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.$("#dq"), null, "Enter on Close button closes the queue");
+  assert.equal((await posts(page, "approve")).length, 0, "did not trigger option 1");
+  await open(page);
+  await page.focus("#dq .dqft .lnk");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.$("#dq"), null, "Enter on All questions… closes the queue");
+  assert.equal((await posts(page, "inbox")).length, 1, "and opens the inbox");
+  // While All output is open, ⌘⇧U doesn't open the queue behind it
+  await page.evaluate(() => { ui.out = {name: "ask-ws"} });
+  await page.keyboard.press("Meta+Shift+U");
+  assert.equal(await page.$("#dq"), null, "queue does not open behind All output");
+  await page.evaluate(() => { ui.out = null });
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
@@ -204,7 +334,7 @@ test("an older app with no mc.decisions still lists the bell's asked pings", asy
     const page = await boot(browser);
     try { await t.fn(page); assert.deepEqual(page._errs, [], "page errors: " + page._errs.join("; ")); console.log("ok  ", t.name) }
     catch (e) { failed++; console.log("FAIL", t.name, "\n    ", e.message.split("\n").join("\n     ")) }
-    await page.close();
+    await page._ctx.close();
   }
   await browser.close();
   console.log(`${tests.length - failed}/${tests.length} passed`);
