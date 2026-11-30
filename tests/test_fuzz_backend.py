@@ -1,0 +1,246 @@
+"""Unit & contract tests for scripts/fuzz_backend.py."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import fuzz_backend
+
+REQUIRED_KEYS = frozenset({
+    "oracle",
+    "track",
+    "fixture",
+    "title",
+    "summary",
+    "details",
+    "where",
+    "reproducible",
+    "repro_cmd",
+})
+
+
+def _assert_valid_finding(f: dict[str, Any]) -> None:
+    assert set(f.keys()) == REQUIRED_KEYS
+    assert f["oracle"] in fuzz_backend.VALID_ORACLES
+    assert f["track"] == "backend_fuzz"
+    assert isinstance(f["fixture"], str) and f["fixture"]
+    assert isinstance(f["title"], str) and 0 < len(f["title"]) <= 140
+    assert isinstance(f["summary"], str) and len(f["summary"]) <= 400
+    assert isinstance(f["details"], str) and len(f["details"]) <= 4000
+    assert isinstance(f["where"], str) and len(f["where"]) <= 160
+    assert isinstance(f["reproducible"], bool)
+    assert isinstance(f["repro_cmd"], str) and "fuzz_backend.py" in f["repro_cmd"]
+    # Never leak the real user home path into repro_cmd
+    real_home = str(Path.home())
+    assert real_home not in f["repro_cmd"]
+
+
+def test_make_finding_contract_and_oracle_normalization():
+    f = fuzz_backend.make_finding(
+        oracle="unknown_oracle",
+        fixture="parsers",
+        title="t" * 200,
+        summary="s" * 500,
+        details="d" * 5000,
+        where="w" * 200,
+        reproducible=True,
+        repro_cmd="python3 scripts/fuzz_backend.py --seed 1 --suite parsers",
+    )
+    _assert_valid_finding(f)
+    assert f["oracle"] == "python_exception"
+    assert len(f["title"]) == 140
+    assert len(f["summary"]) == 400
+    assert len(f["details"]) == 4000
+    assert len(f["where"]) == 160
+
+
+def test_run_all_contract_isolation_and_no_tmux_leak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    canary_home = tmp_path / "canary-gl-home"
+    canary_home.mkdir()
+    monkeypatch.setenv("GREENLIGHT_HOME", str(canary_home))
+    orig_sock = "gl-canary-sock"
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", orig_sock)
+
+    findings = fuzz_backend.run_all(seed=17)
+    assert isinstance(findings, list)
+    for f in findings:
+        _assert_valid_finding(f)
+
+    # Environment restored and canary home completely untouched
+    assert os.environ.get("GREENLIGHT_HOME") == str(canary_home)
+    assert os.environ.get("GREENLIGHT_TMUX_SOCKET") == orig_sock
+    assert list(canary_home.iterdir()) == []
+
+    # Private fuzz tmux server must be torn down cleanly
+    fuzz_sock = f"gl-fuzz-{os.getpid()}-{17 % 100000}"
+    if shutil.which("tmux"):
+        assert fuzz_backend._list_tmux_sessions(fuzz_sock) == []
+
+
+def test_deterministic_suites_are_repeatable(gl_home: Path):
+    _ = gl_home
+    det_suites = ["parsers", "agent_state", "cli_security", "workbench"]
+    run1 = fuzz_backend.run_all(seed=99, suites=det_suites)
+    run2 = fuzz_backend.run_all(seed=99, suites=det_suites)
+    assert run1 == run2
+    for f in run1:
+        _assert_valid_finding(f)
+
+
+def test_synthetic_exception_detection_and_dedup(monkeypatch: pytest.MonkeyPatch):
+    def boom(_x: int) -> None:
+        raise RuntimeError("synthetic failure")
+
+    cases = [
+        ("fake.py:boom", boom, (1,)),
+        ("fake.py:boom", boom, (2,)),  # same where + exc type -> deduplicated
+    ]
+    hits = fuzz_backend._run_probe_cases(cases, "parsers", seed=5, suite="parsers")
+    assert len(hits) == 1
+    _assert_valid_finding(hits[0])
+    assert hits[0]["oracle"] == "python_exception"
+    assert hits[0]["reproducible"] is True
+    assert "synthetic failure" in hits[0]["summary"]
+
+    # run_all isolates crashing suites and deduplicates identical findings across suites
+    dup_finding = fuzz_backend.make_finding(
+        oracle="security",
+        fixture="dup",
+        title="Dup hit",
+        summary="same",
+        details="d",
+        where="scripts/fake.py:1",
+        reproducible=True,
+        repro_cmd="python3 scripts/fuzz_backend.py --seed 5 --suite a",
+    )
+    fake_suites = {
+        "a": lambda _seed: [dict(dup_finding)],
+        "b": lambda _seed: [dict(dup_finding)],
+        "c": lambda _seed: (_ for _ in ()).throw(ValueError("suite blew up")),
+    }
+    monkeypatch.setattr(fuzz_backend, "SUITES", fake_suites)
+    out = fuzz_backend.run_all(seed=5)
+    assert len(out) == 2
+    assert {f["oracle"] for f in out} == {"security", "python_exception"}
+    for f in out:
+        _assert_valid_finding(f)
+
+
+def test_synthetic_security_detection_dwim_and_adopt(monkeypatch: pytest.MonkeyPatch):
+    import adopt
+    import dwim
+
+    # 1. DWIM destructive action guard violation -> oracle="security"
+    monkeypatch.setattr(dwim, "plan", lambda _o: {"kind": "act", "actions": [{"op": "merge"}]})
+    dwim_hits = fuzz_backend._check_dwim_destructive_invariant(seed=11)
+    assert len(dwim_hits) == 1
+    _assert_valid_finding(dwim_hits[0])
+    assert dwim_hits[0]["oracle"] == "security"
+
+    # 2. adopt._valid_branch accepting option-injection -> oracle="security"
+    monkeypatch.setattr(adopt, "_valid_branch", lambda _b: True)
+    with fuzz_backend.isolated_env(11) as (home, _):
+        sec_hits = fuzz_backend._fuzz_branch_and_tar_security(home, seed=11)
+    assert any(h["oracle"] == "security" and "adopt._valid_branch" in h["title"] for h in sec_hits)
+
+
+def test_synthetic_process_leak_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeWriter()
+            self.stdout = None
+            self.stderr = _FakeReader()
+            self._rc = 0
+
+        def poll(self) -> int:
+            return self._rc
+
+        def wait(self, timeout: float = 5.0) -> int:
+            _ = timeout
+            return self._rc
+
+        def kill(self) -> None:
+            pass
+
+    class _FakeWriter:
+        def write(self, _b: bytes) -> int:
+            return len(_b)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _FakeReader:
+        def read(self) -> bytes:
+            return b""
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _FakeProc())
+    monkeypatch.setattr(fuzz_backend, "_read_bridge_lines", lambda _p, timeout_s=4.0: [{"e": "pong"}])
+    monkeypatch.setattr(fuzz_backend, "_list_tmux_sessions", lambda _s: ["gl-warm-12345-abcd"])
+
+    hits = fuzz_backend._fuzz_term_bridge_protocol(tmp_path, "gl-fuzz-fake", seed=3)
+    assert len(hits) == 1
+    _assert_valid_finding(hits[0])
+    assert hits[0]["oracle"] == "process_leak"
+    assert "gl-warm-12345-abcd" in hits[0]["summary"]
+
+
+def test_tmux_suite_skips_gracefully_without_tmux(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert fuzz_backend.fuzz_tmux_bridge(seed=1) == []
+
+
+def test_cli_json_output_and_exit_codes(tmp_path: Path):
+    env = {**os.environ, "GREENLIGHT_HOME": str(tmp_path / "cli-home")}
+    # agent_state suite runs cleanly (exit 0, valid JSON list)
+    p_clean = subprocess.run(
+        [sys.executable, str(fuzz_backend.SCRIPTS_DIR / "fuzz_backend.py"), "--seed", "7", "--suite", "agent_state", "--json"],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    data_clean = json.loads(p_clean.stdout)
+    assert isinstance(data_clean, list)
+    assert p_clean.returncode == (1 if data_clean else 0)
+    for item in data_clean:
+        _assert_valid_finding(item)
+
+    # parsers suite returns valid JSON array and consistent exit code
+    p_parse = subprocess.run(
+        [sys.executable, str(fuzz_backend.SCRIPTS_DIR / "fuzz_backend.py"), "--seed", "7", "--suite", "parsers", "--json"],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    data_parse = json.loads(p_parse.stdout)
+    assert isinstance(data_parse, list)
+    assert p_parse.returncode == (1 if data_parse else 0)
+    for item in data_parse:
+        _assert_valid_finding(item)
+
+
+def test_main_in_process_and_synthetic_guard_findings(gl_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    import ade_common
+    import update
+
+    _ = gl_home
+    rc = fuzz_backend.main(["--seed", "3", "--suite", "agent_state"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "fuzz_backend: seed=3" in out
+
+    # Synthetic ANSI escape leak in ade_common.plain
+    monkeypatch.setattr(ade_common, "plain", lambda ln, ghost=True: ln)
+    hits_ansi = fuzz_backend._fuzz_ade_common(fuzz_backend.random.Random(1), seed=3)
+    assert any("ANSI" in h["title"] for h in hits_ansi)
+
+    # Synthetic tar-traversal bypass in update._members_ok
+    monkeypatch.setattr(update, "_members_ok", lambda _tf, _dest: None)
+    with fuzz_backend.isolated_env(3) as (home, _):
+        hits_tar = fuzz_backend._fuzz_branch_and_tar_security(home, seed=3)
+    assert any(h["oracle"] == "security" and "update._members_ok" in h["title"] for h in hits_tar)
+
