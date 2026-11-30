@@ -1508,6 +1508,8 @@ def main(argv=None):
                 raise RuntimeError("no fully scoped branch in the latest scan; rescan before opening a draft PR")
             if row.get("mr"):
                 raise RuntimeError("this branch already has a scanned PR; rescan before opening another")
+            if unread_row(row):  # no MR in an unread row isn't "no PR yet"
+                raise RuntimeError("the latest scan couldn't read this branch's PR state; rescan before opening a draft PR")
             branch = (git(path, "symbolic-ref", "--short", "HEAD") or "").strip()
             if branch != row["branch"]:
                 raise RuntimeError("checked-out branch does not match the scanned branch")

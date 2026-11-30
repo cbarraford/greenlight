@@ -1156,6 +1156,13 @@ _out = io.StringIO()
 with mock.patch.object(audit, "refresh_stale_scan", return_value=_crashed), contextlib.redirect_stdout(_out):
     assert audit.main(["gate", "push", "--path", mwt]) == 4
 assert "couldn't evaluate this workspace's MR" in _out.getvalue(), _out.getvalue()  # not "wait for the forge"
+# gate pr: an unread row's missing MR isn't "no PR yet"
+_meta = Path(tempfile.mkdtemp()) / "pr.json"
+_meta.write_text(json.dumps({"title": "t", "body": "b"}))
+_out = io.StringIO()
+with mock.patch.object(audit, "row_for", return_value=_crashed | {"branch": "feat"}), contextlib.redirect_stdout(_out):
+    assert audit.main(["gate", "pr", str(_meta), "--path", mwt]) == 4
+assert "couldn't read this branch's PR state" in _out.getvalue(), _out.getvalue()
 _out = io.StringIO()
 with mock.patch.object(audit, "refresh_stale_scan", return_value=_gone), contextlib.redirect_stdout(_out):
     assert audit.main(["gate", "push", "--path", mwt]) == 4

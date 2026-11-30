@@ -2490,11 +2490,12 @@ def list_projects(pairs, notify=False, strict=False):
     return open_by_branch, closes, milestones, listed, failed
 
 
-def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None):
+def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=False):
     """A row whose forge read failed this scan: the last good row's MR facts, next step and stage carried forward,
     flagged `_stale_forge` (so nothing automated merges, dispatches or pings on it) and without `next.cmd`. The owner is
-    kept, so a blip doesn't close the workspace's open question (close_stale). `since`: when the failure began (the
-    previous row's `_stale_since`), kept on an error row too so its age is shown and the clock never restarts."""
+    kept, so a blip doesn't close the workspace's open question (close_stale). Without a last good row it's an owner-`me`
+    error row saying why. `since` (from _alone_since) starts the stale_forge_max_secs clock; `down`: its whole forge is
+    down this scan, which never ages a row (the outage ping speaks for it)."""
     out = dict(r)
     if isinstance(prev, dict) and isinstance(prev.get("next"), dict):
         for k in ("mr", "life", "branch_gone", "_base_next", "card", "_revisit"):
@@ -2503,19 +2504,16 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None):
         out["next"] = {k: v for k, v in prev["next"].items() if k != "cmd"}
         if isinstance(out.get("_base_next"), dict):
             out["_base_next"].pop("cmd", None)
-        out["_stale_since"] = prev.get("_stale_since") or int(time.time())  # when its facts were last read
-    else:
+    else:  # the action stays the same scan to scan: it keys the owner-me ping (the age is in _stale_since)
         out["mr"] = None
-        since = since or (prev or {}).get("_stale_since")
-        mins = int(time.time() - since) // 60 if since else 0
-        age = f" for over {mins} min" if mins else ""
-        action = f"{reason} (failing{age})" if reason and age else reason or (
-            f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}){age}; "
-            "it tries again on the next scan")
-        out["_stale_since"] = since or int(time.time())
+        action = reason or (f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}); "
+                            "it tries again on the next scan")
         out["next"] = {"step": "error", "owner": "me", "action": action}
         out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
                                     r["agent"].get("asking"))
+    out["_stale_since"] = since or int(time.time())
+    if down:
+        out["_stale_down"] = True
     out["_stale_forge"], out["_stale_class"] = True, cls
     return out
 
@@ -2922,7 +2920,7 @@ class RowScanner:
             if retryable:  # 429, 5xx, timeout or network blip: carry the last good row forward instead of blanking MR
                 prev = self.prev_rows.get(r["id"])  # bounded like a listing failure: one MR's details failing for good
                 return stale_forge_row(r, _carry_forward(prev, cls), cls, self.roster,  # turns into an error row that says so
-                                       reason=f"greenlight couldn't evaluate ({cls}): {e}", since=(prev or {}).get("_stale_since"))
+                                       reason=f"greenlight couldn't evaluate ({cls}): {e}", since=_alone_since(prev))
             r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"}
             life = lifestage.place(r)
         r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
@@ -2967,9 +2965,9 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     camps = campaigns.load()
     campaigns.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
-    stale = [stale_forge_row(r, _carry_forward(prev_rows.get(r["id"]), cls, r["forge"] in down), cls, scanner.roster,
-                             since=(prev_rows.get(r["id"]) or {}).get("_stale_since"))
-             for r in rows if (cls := failed.get((r["forge"], r["project"])))]
+    stale = [stale_forge_row(r, _carry_forward(p, cls, d), cls, scanner.roster, since=_alone_since(p, d), down=d)
+             for r in rows if (cls := failed.get((r["forge"], r["project"])))
+             for p, d in [(prev_rows.get(r["id"]), r["forge"] in down)]]
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
     scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
@@ -2980,13 +2978,24 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
 STALE_FORGE_MAX_SECS = 1800  # one repo failing alone this long (its forge fine) turns into an error row that says why
 
 
+def _alone_since(prev, forge_is_down=False):
+    """When this repo started failing on its own with a blip: the previous row's `_stale_since`, but only if that row was
+    a carried blip too. Time its forge spent down, or a different (lasting) failure before, doesn't count."""
+    p = prev or {}
+    if forge_is_down or not p.get("_stale_forge") or p.get("_stale_down") or p.get("_stale_class") not in RETRYABLE_FORGE_CLASSES:
+        return None
+    return p.get("_stale_since")
+
+
 def _carry_forward(prev, cls, forge_is_down=False):
     """The last good row to keep while a listing fails: for a blip (429, 5xx, timeout, network), or while its whole forge
     is down (an expired login too: the row's facts didn't change, the access did; the outage ping says so). One repo's
     404 or rejection won't clear by itself, so that row turns into an owner-`me` error that says why."""
+    if (prev or {}).get("next", {}).get("step") == "error":
+        return None  # an error row has no facts to keep: rebuild its diagnosis from this failure
     if forge_is_down:  # the outage ping speaks for these rows
         return prev
-    since = (prev or {}).get("_stale_since")
+    since = _alone_since(prev)
     limit = float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS))
     if cls not in RETRYABLE_FORGE_CLASSES or since and time.time() - since > limit:
         return None  # a lasting failure, or a "blip" that never cleared on its own: say so instead of showing old facts

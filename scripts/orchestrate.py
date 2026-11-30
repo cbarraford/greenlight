@@ -1360,6 +1360,13 @@ def stuck_key(r, s):
     return f"@stuck:{r['card']}:" + (uuid.uuid4().hex[:12] if s else "")
 
 
+def me_ping_skipped(r):
+    """Rows phase_me doesn't ask about: a broken card, or facts a blip left unread (a carried `_stale_forge` row, an MR
+    missing for a moment). A repo that stays unreadable (its stale row turned into an error) is asked about."""
+    lasting = r.get("_stale_forge") and (r.get("next") or {}).get("step") == "error"
+    return bool(r.get("_card_error") or (r.get("_mr_inconclusive") or r.get("_stale_forge")) and not lasting)
+
+
 def phase_me(rows, cards):
     """Notify once for each new user-owned situation during an unattended tick."""
     sent = []
@@ -1376,7 +1383,7 @@ def phase_me(rows, cards):
             (greenlight.STATE / "me-pings" / ws_state.safe(r["id"])).unlink(missing_ok=True)
             (greenlight.STATE / "me-pings" / (ws_state.safe(r["id"]) + ".generated")).unlink(missing_ok=True)
             continue
-        if r.get("_card_error") or r.get("_mr_inconclusive") or r.get("_stale_forge"):
+        if me_ping_skipped(r):
             continue
         card = cards.get(r.get("card")) or {}
         situation = f"{r['id']}:{r['project']}:{(r.get('mr') or {}).get('iid')}:{(r.get('mr') or {}).get('sha')}:{(r.get('mr') or {}).get('target_branch')}:{r['next']['step']}:{r['next']['action']}:{card.get('handoff_epoch', '')}"

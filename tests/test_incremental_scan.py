@@ -564,16 +564,26 @@ assert _failed == {("gitlab", "acme/gadgets"): "not_found", ("gitlab", "acme/wid
 # one repo failing alone with a "blip" for longer than stale_forge_max_secs stops showing old facts: an error row says so
 _prev = {"mr": {"iid": 1}, "next": {"step": "merge", "owner": "greenlight", "action": "merge"}}
 assert greenlight._carry_forward(_prev, "timeout") is _prev
-_old = _prev | {"_stale_since": int(time.time()) - greenlight.STALE_FORGE_MAX_SECS - 60}
+_old = _prev | {"_stale_forge": True, "_stale_class": "timeout",
+                "_stale_since": int(time.time()) - greenlight.STALE_FORGE_MAX_SECS - 60}  # a blip carried this long
 assert greenlight._carry_forward(_old, "timeout") is None and greenlight._carry_forward(_old, "timeout", True) is _old
 _row = {"id": "x", "forge": "gitlab", "agent": {"state": "none"}, "name": "x", "project": "acme/widgets"}
-assert greenlight.stale_forge_row(_row, _prev, "timeout")["_stale_since"] > 0
-assert greenlight.stale_forge_row(_row, _old, "timeout")["_stale_since"] == _old["_stale_since"]  # kept, not restarted
-_err = greenlight.stale_forge_row(_row, greenlight._carry_forward(_old, "timeout"), "timeout", since=_old["_stale_since"])
-assert _err["next"]["owner"] == "me" and _err["mr"] is None, _err["next"]
-assert "for over 31 min" in _err["next"]["action"] and _err["_stale_since"] == _old["_stale_since"], _err  # its age; no restart
-_again = greenlight.stale_forge_row(_row, greenlight._carry_forward(_err, "timeout"), "timeout", since=_err["_stale_since"])
-assert _again["next"]["step"] == "error" and _again["_stale_since"] == _old["_stale_since"]  # next scan: still the error
+_carried = greenlight.stale_forge_row(_row, _prev, "timeout", since=greenlight._alone_since(_prev))
+assert _carried["_stale_since"] > 0 and _carried["mr"] == {"iid": 1}
+assert greenlight._alone_since(_old) == _old["_stale_since"]  # kept across scans, not restarted
+_err = greenlight.stale_forge_row(_row, greenlight._carry_forward(_old, "timeout"), "timeout", since=greenlight._alone_since(_old))
+assert _err["next"]["owner"] == "me" and _err["mr"] is None and _err["_stale_since"] == _old["_stale_since"], _err
+# an error row is never carried (its diagnosis is rebuilt from this failure), and its action is stable (it keys the ping)
+_again = greenlight.stale_forge_row(_row, greenlight._carry_forward(_err, "transient"), "transient", since=greenlight._alone_since(_err))
+assert _again["next"]["step"] == "error" and "(transient)" in _again["next"]["action"] and _again["_stale_since"] == _old["_stale_since"]
+assert greenlight.stale_forge_row(_row, None, "transient", since=_err["_stale_since"])["next"]["action"] == _again["next"]["action"]
+# time the whole forge spent down doesn't age a repo: the first blip after an outage is still just a blip
+_down = greenlight.stale_forge_row(_row, _old, "auth", since=greenlight._alone_since(_old, True), down=True)
+assert _down["mr"] == {"iid": 1} and _down["_stale_down"] and greenlight._alone_since(_down) is None
+assert greenlight._carry_forward(_down, "rate_limit") is _down
+# ... nor does an earlier lasting failure (a 404 error row) age the next blip
+_gone = greenlight.stale_forge_row(_row, None, "not_found", since=int(time.time()) - 7200)
+assert greenlight._alone_since(_gone) is None
 # down is judged per forge: GitLab's login expired while GitHub listed fine (or 404'd) keeps GitLab's rows' facts
 _two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
 assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}
@@ -628,6 +638,11 @@ with mock.patch.object(orchestrate, "keyed", side_effect=lambda rows, migrate=Tr
 with mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), mock.patch.object(greenlight, "ping") as pinged:
     orchestrate.phase_me([stale_row | {"next": {"step": "merge", "owner": "me", "action": "merge?"}}], {})
 assert not pinged.called
+assert orchestrate.me_ping_skipped(stale_row)  # a carried blip: never asked about
+_lasting = stale_row | {"next": {"step": "error", "owner": "me", "action": "greenlight couldn't list this repo's MRs (not_found)"},
+                        "mr": None, "_mr_inconclusive": True}
+assert not orchestrate.me_ping_skipped(_lasting)  # a repo that stays unreadable: the owner hears about it
+assert orchestrate.me_ping_skipped({"_card_error": True, "next": {"step": "error"}})
 
 # precheck: a stale actionable row doesn't wake a paid tick
 with mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
@@ -1021,7 +1036,8 @@ with fake_forge():
                                                                              for r in res["rows"]})):
         res3 = greenlight.scan(save=False)
     b3 = rows_by_name(res3)["ws-b"]
-    assert b3["mr"] is None and b3["next"]["owner"] == "me" and "failing for over" in b3["next"]["action"], b3["next"]
+    assert b3["mr"] is None and b3["next"]["owner"] == "me" and "(rate_limit)" in b3["next"]["action"], b3["next"]
+    assert b3["_stale_since"] < time.time() - 3000  # the failure's start, kept
 print("per-row stale fallback ok")
 
 # ---- whole-forge outage pings (@gitlab-down): pings once on auth/outage even if GitHub is up, auto-resolves, re-pings within 24h
