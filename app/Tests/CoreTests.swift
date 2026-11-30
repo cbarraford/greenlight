@@ -1755,5 +1755,63 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               && (spec?.args.contains("ServerAliveInterval=5") ?? false)
               && (spec?.args.last ?? "").contains("term_bridge.py"))
     }
+
+    // 15. Host resource metrics merge, parsing, Core sync, and level classification (#5)
+    do {
+        let srvMetric: [String: Any] = [
+            "level": "warn", "reasons": ["ram"], "ts": 1730000001,
+            "cpu": ["pct": 42.1, "load1": 3.2, "cores": 8, "level": "ok"],
+            "mem": ["used_gb": 26.4, "total_gb": 32.0, "pct": 82.5, "level": "warn"],
+            "swap": ["used_gb": 1.2, "total_gb": 8.0, "pct": 15.0, "level": "ok"],
+            "disk": ["free_gb": 45.2, "total_gb": 500.0, "pct": 91.0, "level": "warn"],
+        ]
+        let macMetric: [String: Any] = [
+            "level": "ok", "reasons": [String](), "ts": 1730000002,
+            "cpu": ["load1": 1.5, "cores": 10, "level": "ok"],
+            "mem": ["used_gb": 12.0, "total_gb": 32.0, "pct": 37.5, "level": "ok"],
+            "disk": ["free_gb": 220.0, "total_gb": 500.0, "pct": 56.0, "level": "ok"],
+        ]
+        let mergedSnap = mergeSnapshots(
+            ["ts": 10, "scanned": 10, "pucks": [[String: Any]](), "trees": [[String: Any]](), "hostMetrics": srvMetric],
+            ["ts": 11, "scanned": 11, "pucks": [[String: Any]](), "trees": [[String: Any]](), "hostMetrics": macMetric],
+            primaryHost: "devbox", secondaryHost: "local"
+        )
+        let snapMap = parseHostMetricsMap(mergedSnap?["hostMetrics"])
+        let devSnap = hostMetricsEntry(in: snapMap, for: "devbox")
+        let macSnap = hostMetricsEntry(in: snapMap, for: "")
+        check("hostMetrics: mergeSnapshots combines primary and local metrics under host keys",
+              devSnap?.level == .warn && devSnap?.reasons == ["ram"]
+              && devSnap?.memSummary == "26.4 / 32.0 GB (83%)"
+              && devSnap?.swapSummary == "1.2 / 8.0 GB (15%)"
+              && devSnap?.diskSummary == "45.2 GB free / 500.0 GB (91%)"
+              && devSnap?.reasonSummary == "High RAM"
+              && macSnap?.level == .ok && macSnap?.cpu?.pct == nil && macSnap?.cpu?.load1 == 1.5
+              && (macSnap?.cpuBarFraction ?? 0) > 0.14 && (macSnap?.cpuBarFraction ?? 1) < 0.16)
+
+        mainC.updateHostMetrics(mergedSnap?["hostMetrics"])
+        check("hostMetrics: Core.updateHostMetrics stores typed host snapshots",
+              mainC.hostMetrics["devbox"]?.level == .warn && mainC.hostMetrics["local"]?.level == .ok)
+
+        var srvTrees: [String: Any]? = ["trees": [[String: Any]](), "listOk": true, "hostMetrics": srvMetric]
+        var locTrees: [String: Any]? = ["trees": [[String: Any]](), "listOk": true, "hostMetrics": macMetric]
+        let pubMerged = treesToPublish(server: &srvTrees, local: &locTrees, merge: true, primaryHost: "devbox")
+        let pubMap = parseHostMetricsMap(pubMerged?["hostMetrics"])
+        check("hostMetrics: treesToPublish merges hostMetrics for multi-host payloads",
+              pubMap["devbox"]?.level == .warn && pubMap["local"]?.level == .ok)
+
+        var singleTrees: [String: Any]? = ["trees": [[String: Any]](), "listOk": true, "hostMetrics": macMetric]
+        var noLocal: [String: Any]? = nil
+        let pubSingle = treesToPublish(server: &singleTrees, local: &noLocal, merge: false, primaryHost: "local")
+        check("hostMetrics: treesToPublish normalizes single-host payload under its host key",
+              parseHostMetricsMap(pubSingle?["hostMetrics"])["local"]?.level == .ok)
+
+        let critSnap = HostMetricsSnapshot(dict: [
+            "level": "warn", "reasons": ["disk"], "ts": 100,
+            "disk": ["free_gb": 1.2, "total_gb": 500.0, "pct": 99.8, "level": "critical"],
+        ])
+        check("hostMetrics: component critical elevates overall level and HostMetricsLevel orders ok < warn < critical",
+              critSnap?.level == .critical && critSnap?.reasonSummary == "Critical: disk"
+              && HostMetricsLevel.ok < HostMetricsLevel.warn && HostMetricsLevel.warn < HostMetricsLevel.critical)
+    }
     mainC.clear()
 }

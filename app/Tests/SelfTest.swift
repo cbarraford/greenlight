@@ -11,6 +11,7 @@ import UserNotifications
 func runOfflineUnitTests(check: (String, Bool) -> Void) {
     runCoreOfflineUnitTests(check: check)
     runVoiceOfflineUnitTests(check: check)
+    runPaletteOfflineUnitTests(check: check)
 }
 
 /// `Greenlight --unittest [--filter <substr>]`: fast, deterministic Swift unit test suite for local & CI.

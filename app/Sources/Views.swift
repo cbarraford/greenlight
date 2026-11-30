@@ -2238,11 +2238,10 @@ struct ChatView: View, Looked {
 
     /// Host and tok/s at the right; Phosphor adds its [state].
     @ViewBuilder var meta: some View {
-        let h = hostBadgeName(c.chatHost)
+        HostPill(c: c, tps: tps)
         if mono {
-            Text("\(h)\(tps)").foregroundColor(dim).lineLimit(1)
             Text("[\(stateWord)]").fontWeight(busy ? .bold : .regular).foregroundColor(c.connected ? (busy ? fg : dim) : crashedInk)
-        } else { tag("\(h)\(tps)").foregroundColor(dim).lineLimit(1) }
+        }
     }
 
     /// The hairline between header, list and footer (§10.1: one side draws it); Phosphor dashes it.
@@ -2564,6 +2563,105 @@ extension Core {
     /// The readout: "27%", or the tokens ("35k") while the window is unknown (a harness that doesn't say, or not yet).
     var ctxShort: String { window > 0 ? "\(Int((ctxFull * 100).rounded()))%" : kfmt(context) }
     var ctxSpoken: String { window > 0 ? "\(Int((ctxFull * 100).rounded())) percent used" : "\(kfmt(context)) tokens used" }
+}
+
+/// The chat header's host pill: quiet/neutral when healthy, colorized with status glyph when warn or critical,
+/// opening a resource metrics popover on hover or click.
+struct HostPill: View, Looked {
+    @ObservedObject var c: Core
+    let tps: String
+    var body: some View {
+        let h = hostBadgeName(c.chatHost)
+        let metrics = hostMetricsEntry(in: c.hostMetrics, for: c.chatHost)
+        let lvl = metrics?.level ?? .ok
+        let fgColor: Color = lvl == .critical ? crashedInk : (lvl == .warn ? needsInk : dim)
+        let bgColor: Color = lvl == .critical ? state(DS.Palette.statusCrashedBg) : (lvl == .warn ? state(DS.Palette.statusNeedsBg) : .clear)
+        let borderColor: Color = lvl == .critical ? state(DS.Palette.statusCrashedBorder) : (lvl == .warn ? state(DS.Palette.statusNeedsBorder) : .clear)
+        let iconName: String? = lvl == .critical ? "crashed" : (lvl == .warn ? "needs" : nil)
+        let spoken = lvl == .ok ? h : "\(h), \(lvl == .critical ? "critical" : "warning")"
+        Button { c.hostMetricsOpen.toggle() } label: {
+            HStack(spacing: DS.Space.s4) {
+                if let iconName { Image(ds: iconName, size: iconSize(DS.TypeRole.caption.size)) }
+                Text("\(h)\(tps)").font(ui(DS.TypeRole.caption, lvl == .ok ? nil : .medium).monospacedDigit()).lineLimit(1)
+            }
+            .foregroundColor(fgColor)
+            .padding(.horizontal, lvl == .ok ? DS.Space.s2 : DS.Space.s8)
+            .padding(.vertical, lvl == .ok ? 0 : DS.Space.s2)
+            .background { if lvl != .ok { Capsule().fill(bgColor) } }
+            .overlay { if lvl != .ok { Capsule().stroke(borderColor, lineWidth: 1) } }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in if inside && metrics != nil { c.hostMetricsOpen = true } }
+        .accessibilityLabel(spoken)
+        .modifier(HostMetricsPop(c: c, hostName: h, metrics: metrics))
+    }
+}
+
+/// Popover showing live CPU, RAM, Disk, and Swap resource metrics for the active Chief host.
+struct HostMetricsPop: ViewModifier, Looked {
+    @ObservedObject var c: Core
+    let hostName: String
+    let metrics: HostMetricsSnapshot?
+    private func barTint(_ lvl: HostMetricsLevel) -> Color {
+        lvl == .critical ? crashed : (lvl == .warn ? needs : dim)
+    }
+    private func valueColor(_ lvl: HostMetricsLevel) -> Color {
+        lvl == .critical ? crashedInk : (lvl == .warn ? needsInk : sub)
+    }
+    @ViewBuilder private func metricRow(_ label: String, value: String, fraction: Double, level: HostMetricsLevel) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s2) {
+            HStack(spacing: DS.Space.s8) {
+                Text(label).font(ui(DS.TypeRole.label)).foregroundColor(fg)
+                Spacer(minLength: DS.Space.s4)
+                Text(value).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(valueColor(level))
+            }
+            ProgressView(value: min(max(fraction, 0), 1)).tint(barTint(level))
+        }
+    }
+    func body(content: Content) -> some View {
+        content.popover(isPresented: $c.hostMetricsOpen, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: DS.Space.s8) {
+                HStack(spacing: DS.Space.s8) {
+                    Text(hostName).font(ui(DS.TypeRole.titleSm))
+                    Spacer(minLength: DS.Space.s4)
+                    if let m = metrics, m.level != .ok {
+                        HStack(spacing: DS.Space.s4) {
+                            Image(ds: m.level == .critical ? "crashed" : "needs", size: iconSize(DS.TypeRole.caption.size))
+                            Text(m.level == .critical ? "Critical" : "Warning").font(ui(DS.TypeRole.labelSm))
+                        }
+                        .foregroundColor(m.level == .critical ? crashedInk : needsInk)
+                        .padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s2)
+                        .background(Capsule().fill(state(m.level == .critical ? DS.Palette.statusCrashedBg : DS.Palette.statusNeedsBg)))
+                    }
+                }
+                if let m = metrics {
+                    if let cpu = m.cpu, let text = m.cpuSummary {
+                        metricRow("CPU", value: text, fraction: m.cpuBarFraction, level: cpu.level)
+                    }
+                    if let mem = m.mem, let text = m.memSummary {
+                        metricRow("RAM", value: text, fraction: mem.pct / 100.0, level: mem.level)
+                    }
+                    if let disk = m.disk, let text = m.diskSummary {
+                        metricRow("Disk", value: text, fraction: disk.pct / 100.0, level: disk.level)
+                    }
+                    if let swap = m.swap, let text = m.swapSummary {
+                        metricRow("Swap", value: text, fraction: swap.pct / 100.0, level: swap.level)
+                    }
+                    if let why = m.reasonSummary {
+                        Text(why).font(ui(DS.TypeRole.caption)).foregroundColor(valueColor(m.level))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text("No host metrics reported yet.").font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                }
+            }
+            .padding(DS.Space.s12).frame(width: 260)
+            .font(ui(DS.TypeRole.body)).foregroundColor(fg)
+            .environment(\.colorScheme, lk.dark ? .dark : .light)
+            .presentationBackground(mono ? page : Color(DS.Palette.bgRaised, dark: lk.dark))
+        }
+    }
 }
 
 

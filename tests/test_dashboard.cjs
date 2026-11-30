@@ -3139,6 +3139,31 @@ test("working rings spin across Center hexes, legends, and pills, and stop under
   assert.ok(reduced.length >= 2 && reduced.every(n => n === "none"), `expected all working rings stopped under reduced motion, got ${reduced}`);
 });
 
+test("Center command palette trigger (#pal-btn), ⌘J / ⌘⇧P forwarding, and mc.paletteAction hooks", async page => {
+  await page.evaluate(s => window.mc.update(s), SNAP);
+  const btn = await page.$("#pal-btn");
+  assert.ok(btn, "top bar renders #pal-btn trigger");
+  assert.equal(await page.$eval("#pal-btn", el => el.getAttribute("onclick")), null, "no inline onclick attribute (CSP)");
+  assert.ok(await page.$("#pal-btn svg[data-icon='search']"), "uses dsIconHTML search glyph");
+  assert.match(await page.textContent("#pal-btn"), /⌘J/);
+
+  await page.click("#pal-btn");
+  await page.keyboard.press("Meta+j");
+  await page.keyboard.press("Meta+Shift+p");
+  const palPosts = await posts(page, "palette");
+  assert.deepEqual(palPosts.map(m => m.mode), ["jump", "jump", "actions"], "Center forwards #pal-btn, ⌘J, and ⌘⇧P to Swift");
+
+  assert.equal(await page.evaluate(() => window.mc.paletteAction("view", "list")), true);
+  assert.equal(await page.evaluate(() => ui.view), "list", "paletteAction switches Center to List view");
+  assert.equal(await page.evaluate(() => window.mc.paletteAction("view", "overview")), true);
+  assert.equal(await page.evaluate(() => ui.view), "overview", "paletteAction switches Center back to Overview");
+  assert.equal(await page.evaluate(() => window.mc.paletteAction("openPage", "plan-a")), true);
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-a", "paletteAction opens workspace page");
+  assert.equal(await page.evaluate(() => window.mc.paletteAction("closePage")), true);
+  assert.equal(await page.evaluate(() => ui.page), null, "paletteAction closes workspace page");
+  assert.equal(await page.evaluate(() => window.mc.paletteAction("unknown")), false);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

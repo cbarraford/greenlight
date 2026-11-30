@@ -64,6 +64,7 @@ import audit  # noqa: E402
 import blocking  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
+import host_metrics  # noqa: E402
 import last_agent  # noqa: E402
 import harness  # noqa: E402
 import lifestage  # noqa: E402
@@ -732,7 +733,9 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
         snap = json.loads((greenlight.STATE / "last.json").read_text())
     except FileNotFoundError:
         if err := scan_error(0):
-            return {"ts": int(time.time()), "scanned": 0, "scan_started": None, "pucks": [], "trees": [], "usage": usage_now(), "scan_error": err}
+            hm = host_metrics_now()
+            return {"ts": int(time.time()), "scanned": 0, "scan_started": None, "pucks": [], "trees": [], "usage": usage_now(),
+                    **({"hostMetrics": hm} if hm else {}), "scan_error": err}
         raise
     live = live_agents()
     now = time.time() * 1000
@@ -827,8 +830,10 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
                      **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {})}
                     for w, ag in live.values() if w["path"] not in have and not w.get("isArchived")),
                    key=lambda x: (not x["main"], x["project"], x["name"]))
+    hm = host_metrics_now()
     return {"ts": int(time.time()), "scanned": snap["ts"], "scan_started": snap.get("started"), "pucks": pucks, "trees": trees,
             "usage": usage_now(since=snap.get("started") or snap.get("ts") or 0),
+            **({"hostMetrics": hm} if hm else {}),
             **({"scan_error": err} if (err := scan_error(snap["ts"], snap.get("started"))) else {})}
 
 
@@ -858,6 +863,15 @@ def usage_now(since=0):
     except Exception as e:
         oops(["usage"], e)
         return []
+
+
+def host_metrics_now():
+    """Local host resource metrics (host_metrics.py); a failure never costs the snapshot or trees."""
+    try:
+        return host_metrics.collect()
+    except Exception as e:
+        oops(["host_metrics"], e)
+        return None
 
 
 def scan_facts():
@@ -3437,11 +3451,13 @@ def main():
         bp = basement_panes()
         rh = repo_hosts(ts)
         ug = usage_now()
+        hm = host_metrics_now()
         sf = scan_facts()
         pe = pane_events()
         # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
         print(json.dumps({"trees": ts, "listOk": tmux_ok and not failed, "panes": bp, "repoHosts": rh,
                           "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
+                          **({"hostMetrics": hm} if hm else {}),
                           **({"pane_events": pe} if pe else {}), **sf}))
     elif a[:1] == ["turn"] and len(a) == 2 and SESSION_RE.match(a[1]):
         try:
