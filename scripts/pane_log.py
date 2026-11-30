@@ -33,6 +33,11 @@ except ImportError:  # pane_log.py can be copied standalone alongside diag.py
     bins = None  # type: ignore[assignment]
 import diag
 
+try:
+    import osc
+except ImportError:  # standalone/partially synced remote host: recording continues without OSC sidecar
+    osc = None  # type: ignore[assignment]
+
 SESSION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 PANE_ID_RE = re.compile(r"^%\d{1,12}$")
 SOCKET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -258,6 +263,9 @@ def prune_stale(
                     removed += 1
             with contextlib.suppress(OSError):
                 (d / f"{stem}.lock").unlink()
+    if osc is not None:
+        with contextlib.suppress(OSError):
+            osc.prune_states(keep=keep, home=d.parent, max_age_secs=max_age)
     return removed
 
 
@@ -326,6 +334,27 @@ def _read_coalesced(fd: int, first: bytes, limit: int = COALESCE_BYTES) -> bytes
     return bytes(buf)
 
 
+def _record_osc(session: str, text: str, carry: str, state_home: Path) -> str:
+    """Persist OSC 7501 status and OSC 7577 resume events observed in raw PTY chunks."""
+    if osc is None:
+        return ""
+    events, new_carry = osc.extract_osc_events(text, carry)
+    if not events:
+        return new_carry
+    update: dict[str, Any] = {}
+    for ev in events:
+        if ev["osc"] == 7501:
+            update["status"] = None if ev.get("state") == "idle" else {k: v for k, v in ev.items() if k != "osc"}
+        elif ev["osc"] == 7577:
+            update["resume"] = {k: v for k, v in ev.items() if k != "osc"}
+        elif ev["osc"] in (133, 633) and ev.get("mark") in ("A", "D"):
+            update["status"] = None
+    if update:
+        with contextlib.suppress(OSError, ValueError):
+            osc.save_session_state(session, update, home=state_home)
+    return new_carry
+
+
 def record(
     session: str = "",
     cwd: str = "",
@@ -357,6 +386,8 @@ def record(
         chunk_cap = max(512, min(COALESCE_BYTES, half // 2))
         fh, gen, size, has_data = _open_session_log(cur, prev, session, cwd, agent=agent)
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        osc_carry = ""
+        state_home = d.parent
 
         def _handle_stop(_sig: int, _frame: Any) -> None:
             raise _StopRecord()
@@ -374,6 +405,7 @@ def record(
                 text = decoder.decode(_read_coalesced(in_fd, raw, limit=chunk_cap), final=False)
                 if not text:
                     continue
+                osc_carry = _record_osc(session, text, osc_carry, state_home)
                 rec = json.dumps({"ts": ts, "d": text}, ensure_ascii=False) + "\n"
                 rec_len = len(rec.encode("utf-8"))
                 if has_data and size + rec_len > half:
@@ -388,6 +420,7 @@ def record(
             pass
         tail = decoder.decode(b"", final=True)
         if tail:
+            _record_osc(session, tail, osc_carry, state_home)
             rec = json.dumps({"ts": int(time.time() * 1000), "d": tail}, ensure_ascii=False) + "\n"
             fh.write(rec)
             fh.flush()

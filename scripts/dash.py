@@ -1365,6 +1365,14 @@ def basement_panes():
         return {}
 
 
+def pane_events():
+    """Pending Basement UI pane events (e.g. agent-initiated splits from `greenlight.py pane split`)."""
+    try:
+        return importlib.import_module("pane").drain_events(greenlight.STATE)
+    except Exception:
+        return []
+
+
 def created(path):
     """ms: a linked worktree's `.git` is a one-line file `git worktree add` writes and nothing rewrites (ignore a repo's `.git` directory)."""
     try:  # ponytail: `git worktree repair/move` rewrites it too; the branch's first reflog entry if that misleads
@@ -3426,9 +3434,15 @@ def main():
         failed: list[str] = []
         ts = trees(failed)
         tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts])
+        bp = basement_panes()
+        rh = repo_hosts(ts)
+        ug = usage_now()
+        sf = scan_facts()
+        pe = pane_events()
         # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
-        print(json.dumps({"trees": ts, "listOk": tmux_ok and not failed, "panes": basement_panes(), "repoHosts": repo_hosts(ts),
-                          "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": usage_now(), **scan_facts()}))
+        print(json.dumps({"trees": ts, "listOk": tmux_ok and not failed, "panes": bp, "repoHosts": rh,
+                          "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
+                          **({"pane_events": pe} if pe else {}), **sf}))
     elif a[:1] == ["turn"] and len(a) == 2 and SESSION_RE.match(a[1]):
         try:
             out = turn(a[1])

@@ -205,6 +205,15 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 #fq:focus{box-shadow:inset 0 0 0 1px var(--focus)}
 #fn{min-width:64px;padding:0 4px;color:var(--dim);text-align:center;font-variant-numeric:tabular-nums} #find button{width:24px;height:24px;padding:0;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:inherit}
 #find button:hover{background:var(--fill);color:var(--fg)}
+#find #fhist{width:auto;padding:0 8px;color:var(--dim);font:500 var(--fs-cap)/14px var(--font)}
+#fres{position:absolute;top:44px;right:16px;z-index:6;width:440px;max-width:calc(100% - 32px);max-height:240px;overflow-y:auto;padding:4px;border-radius:var(--r-md);background:var(--raised);color:var(--fg);box-shadow:var(--e2);font:400 var(--fs-cap)/16px var(--mono)}
+#fres[hidden]{display:none} #fres .fh{padding:4px 8px;color:var(--dim);font:500 var(--fs-cap)/14px var(--font)}
+#fres button{display:flex;gap:8px;width:100%;padding:4px 8px;border:0;border-radius:var(--r-xs);background:none;color:var(--fg);font:inherit;text-align:left;cursor:default}
+#fres button:hover{background:var(--fill)} #fres button:active{background:var(--fill-h)} #fres .fln{flex-shrink:0;color:var(--faint);font-variant-numeric:tabular-nums} #fres .ftx{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#cmode{position:absolute;right:16px;bottom:12px;z-index:6;display:flex;align-items:center;gap:8px;padding:4px 8px;border-radius:var(--r-md);background:var(--raised);color:var(--fg);box-shadow:var(--e2);font:500 var(--fs-cap)/14px var(--font)}
+#cmode[hidden]{display:none} #cmode b{color:var(--accent-fg);font-weight:600} #cmode span{color:var(--dim)}
+.cmcur{position:absolute;pointer-events:none;z-index:3;background:color-mix(in srgb,var(--focus) 38%,transparent);box-shadow:inset 0 0 0 1px var(--focus)}
+#lnkDest{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 4px;color:var(--dim);font:400 var(--fs-cap)/14px var(--mono)} #lnkDest:empty{display:none}
 .split{display:flex;flex:1 1 0;min-width:0;min-height:0} .split.col{flex-direction:column}
 .pane{position:relative;display:flex;flex-direction:column;flex:1 1 0;min-width:0;min-height:0;overflow:hidden}
 .ph{display:none;align-items:center;gap:8px;height:24px;flex-shrink:0;padding:0 4px 0 12px;background:var(--strip);box-shadow:inset 0 -1px 0 var(--hair);color:var(--faint);font:500 var(--fs-lbl)/16px var(--font);-webkit-user-select:none;user-select:none}
@@ -225,7 +234,7 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 .tab.on:focus-visible{box-shadow:var(--e1),var(--ring)}
 
 /* raised surfaces lift their element fills one step, so a secondary button still reads on them (in dark, raised is element.rest) */
-#dlg form,#card,#pal .pbox,#menu,#find,#adopt,#drop>div{--fill:var(--ds-element-hover);--fill-h:var(--ds-element-active);--fill-a:var(--ds-neutral-6)}
+#dlg form,#card,#pal .pbox,#menu,#find,#fres,#cmode,#adopt,#drop>div{--fill:var(--ds-element-hover);--fill-h:var(--ds-element-active);--fill-a:var(--ds-neutral-6)}
 /* ---- menus (§10.8): raised, radius md, 4 padding, elevation 2; dangerous items last, after a rule ---- */
 #menu{position:fixed;z-index:10;min-width:192px;max-width:320px;padding:4px;box-sizing:border-box;border-radius:var(--r-md);background:var(--raised);color:var(--fg);box-shadow:var(--e2);animation:pop var(--t-fast) var(--ease)} #menu[hidden]{display:none}
 @keyframes pop{from{opacity:0;transform:scale(.96)}}
@@ -490,9 +499,9 @@ function dsIconHTML(name, px = 16, opts = {}){ return dsIcon(name, px, opts).out
 </head><body class="noside">
 <nav id="side" aria-label="Workspaces"><div id="shead"><button type="button" class="ttl">Workspaces</button><span class="sp"></span></div>
 <button id="jump" type="button"><span>Jump to…</span><kbd>⌘J</kbd></button>
-<div id="tree" role="tree"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
+<div id="tree" role="tree"></div></nav><div id="lnk" role="toolbar" aria-label="Link" hidden><span id="lnkDest"></span><button type="button" id="lnkOpen">Open ↗</button><button type="button" id="lnkCopy">Copy</button></div><div id="sdv" role="separator" aria-orientation="vertical"></div>
 <div id="main"><div id="bar"><div id="tabs" role="tablist"></div><div class="tools" id="tools"></div></div>
-<div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div></div><aside id="preview" aria-label="App preview" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
+<div id="work"><div id="stage"><div id="drop" aria-hidden="true"></div><div id="find" role="search" hidden><input id="fq" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off"><span id="fn"></span><button type="button" id="fhist" title="Search full tmux history  ⌥↵" aria-label="Search full tmux history">History</button><button type="button" id="fprev" title="Newer  ⇧↵" aria-label="Newer match">↑</button><button type="button" id="fnext" title="Older  ↵" aria-label="Older match">↓</button><button type="button" id="fx" title="Close  esc" aria-label="Close find">✕</button></div><div id="fres" role="region" aria-label="History matches" hidden></div><div id="cmode" role="status" hidden><b>Copy</b><span>hjkl move · v/V select · y yank · / find · Esc exit</span></div></div><aside id="preview" aria-label="App preview" hidden></aside></div><div id="bfoot" role="contentinfo" aria-label="Status"></div></div>
 <div id="adopt" role="dialog" aria-label="Adopt this repo's colors" hidden></div><div id="toast" role="status" hidden><span class="tx"><b></b><small></small></span><button type="button">Undo</button></div><div id="card" role="dialog" hidden></div><div id="menu" role="menu" hidden></div><div id="dlg" hidden></div>
 <div id="pal" hidden><div class="pbox" role="dialog" aria-label="Jump"><div class="hd"><span id="pmode" class="mode" hidden>Actions</span><input id="pq" aria-label="Jump to" role="combobox" aria-controls="pres" aria-expanded="true" autocomplete="off" spellcheck="false"><div id="pscope" class="scope" role="tablist" aria-label="Scope"></div><span id="phint" class="hint" hidden>⌫ back to Jump</span></div><div class="bd"><div id="pres" role="listbox" aria-label="Results"></div><div id="pv"></div></div><div id="pft" class="ft"></div></div></div>
 <script>
@@ -639,9 +648,20 @@ function newPane(tab, cmd, session = sid()){
     t.attachCustomWheelEventHandler(e => wheel(p, e, host));
     host.addEventListener("mousemove", e => { clearTimeout(p.lnkT); p.lnkT = setTimeout(() => linkHover(p, e), 40) });  // after ghostty-web's own 16ms-throttled hover
     host.addEventListener("mouseleave", lnkHide);
-    host.addEventListener("click", e => { const l = t.currentHoveredLink;  // a plain click opens it too; ⌘-click is ghostty-web's own
-      if (l && !e.metaKey && !e.ctrlKey && !t.hasSelection()) post({cmd: "url", url: fullUrl(t, l)}) });
-    t.onData(d => { if (!p.dead) { if (p.hist) { p.hist = false; d = HIST_EXIT + d } return post({cmd: "in", id, d}) } reconnect(p); render() });
+    host.addEventListener("click", e => {
+      if (e.button !== 0 || e.ctrlKey || t.hasSelection()) return;
+      const l = t.currentHoveredLink;  // a plain click opens web URLs; ⌘-click is ghostty-web's own
+      if (l && !e.metaKey) return post({cmd: "url", url: fullUrl(t, l)});
+      if (e.metaKey && !l) {  // OSC 8 and file:line links require ⌘-click (or #lnkOpen) so plain focus clicks can't be hijacked
+        const ext = cellLinkAt(p, e);
+        if (ext) { e.preventDefault(); openResolvedLink(p, ext) }
+      }
+    });
+    t.onData(d => {
+      p.restoredResume = null; p.promptAt = null;
+      if (!p.dead) { if (p.hist) { p.hist = false; d = HIST_EXIT + d } return post({cmd: "in", id, d}) }
+      reconnect(p, true); render();
+    });
     t.onResize(({cols, rows}) => post({cmd: "size", id, cols, rows}));
     // cmd is typed, as you would, when it fits the TTY's line: typed before the shell reads it, a line waits in a buffer that on
     // macOS holds 1024 bytes and drops the rest, Enter too. Longer (an agent's brief): the pane's session runs it (paneCmd's run),
@@ -660,6 +680,7 @@ function newPane(tab, cmd, session = sid()){
 const HIST_EXIT = "\x1b[<93;1;1M", HIST_CLEAR = "\x1b[<92;1;1M";  // SGR ⌃⌥⇧-wheel down / up; outside copy-mode the exit is a no-op
 const TMUX_MARK = "\x1b]6973;greenlight-tmux\x07";  // App.tmuxMark
 const RUN_MARK = "\x1b]6973;greenlight-run\x07";  // App.runMark: paneCmd has the pane's run
+const FRESH_MARK = "\x1b]6973;greenlight-fresh\x07";  // App.freshMark: tmux created a new session (first open or post-reboot)
 const tmuxMouse = p => !!p.tmux && p.t.getMode(1006) && [1000, 1002, 1003].some(m => p.t.getMode(m));
 function wheel(p, e, host){
   const t = p.t, side = e.shiftKey && !e.deltaY;  // macOS turns ⇧ and a mouse's wheel sideways; ghostty-web reads deltaY only
@@ -696,21 +717,87 @@ function ghostKey(t, e){
   if (!base) return k;
   return "\x1b" + (!sh ? base : /[a-z]/.test(base) ? base.toUpperCase() : /\d/.test(base) ? ")!@#$%^&*("[+base] : US[c][1]);
 }
-// links: ghostty-web finds URLs (its OSC 8 lookup is a stub that returns null) and ⌘-click calls window.open, which a WKWebView ignores, so the app opens it.
-// Hovering one offers Open / Copy.
+// links: ghostty-web finds URLs (its OSC 8 lookup is a stub that returns null), so OSC 8 hyperlinks and file:line paths are tracked and resolved here too.
 window.open = u => { u = String(u); const f = $("lnk")._url; post({cmd: "url", url: f?.startsWith(u) ? f : u}); return null };  // a wrapped URL: the joined one
+const FILE_LINK_RE = /(?:file:\/\/[^\s"'`<>()[\]]+|(?:\/|\.\/|[\w.-]+\/)[\w./@+-]+\.[A-Za-z][A-Za-z0-9]{0,11}(?::\d+(?::\d+)?)?)/g;
+function logicalLine(t, absRow){
+  const buf = t.buffer.active, row = y => buf.getLine(y);
+  let y0 = absRow, y1 = absRow;
+  while (y0 > 0 && row(y0)?.isWrapped) y0--;
+  while (row(y1 + 1)?.isWrapped) y1++;
+  let text = "";
+  const starts = [];
+  for (let y = y0; y <= y1; y++) { starts.push(text.length); text += row(y)?.translateToString(y === y1) || "" }
+  return {y0, y1, text, starts};
+}
+function parseFileTarget(raw){
+  if (!raw) return null;
+  let path = raw, line = null, col = null;
+  if (/^file:\/\//i.test(path)) {
+    try {
+      const u = new URL(path);
+      if (u.hostname && u.hostname.toLowerCase() !== "localhost") return null;
+      path = decodeURIComponent(u.pathname);
+    } catch { return null }
+  }
+  const m = path.match(/^(.*?):(\d+)(?::(\d+))?$/);
+  if (m) { path = m[1]; line = +m[2]; col = m[3] ? +m[3] : null }
+  path = path.replace(/[.,;!?)\]]+$/, "");
+  if (!path || path.split("/").includes("..")) return null;
+  return {path, line, col};
+}
+function cellLinkAt(p, e){
+  const r = host0(p)?.getBoundingClientRect(); if (!r || !r.width || !r.height) return null;
+  const t = p.t, cw = t.renderer?.charWidth || r.width / t.cols, ch = t.renderer?.charHeight || r.height / t.rows;
+  const col = Math.floor((e.clientX - r.left) / cw), vy = Math.floor((e.clientY - r.top) / ch);
+  if (col < 0 || col >= t.cols || vy < 0 || vy >= t.rows) return null;
+  const absRow = Math.max(0, t.getScrollbackLength() - Math.floor(t.viewportY || 0)) + vy;
+  const ln = logicalLine(t, absRow), at = (ln.starts[absRow - ln.y0] || 0) + col;
+  const rowLinks = p.osc8Rows?.get(absRow) || (ln.y0 !== absRow ? p.osc8Rows?.get(ln.y0) : null);
+  if (rowLinks?.length) {
+    for (const {label, uri} of rowLinks) {
+      let idx = ln.text.indexOf(label);
+      while (idx >= 0) {
+        if (idx <= at && at < idx + label.length) {
+          const isWeb = /^https?:\/\//i.test(uri), isFile = /^file:\/\//i.test(uri);
+          const ft = isFile ? parseFileTarget(uri) : null;
+          if (isWeb || ft) return {kind: isWeb ? "url" : "file", url: uri, label, file: ft, x0: Math.max(0, col - (at - idx)), x1: Math.min(t.cols - 1, col + (idx + label.length - at - 1)), vy};
+        }
+        idx = ln.text.indexOf(label, idx + 1);
+      }
+    }
+  }
+  for (const m of ln.text.matchAll(FILE_LINK_RE)) {
+    const prev = m.index > 0 ? ln.text.slice(Math.max(0, m.index - 3), m.index) : "";
+    if (prev.endsWith("://") || /[\w@:-]$/.test(prev)) continue;  // avoid matching inside wrapped https://... URLs or user@host
+    if (m.index <= at && at < m.index + m[0].length) {
+      const ft = parseFileTarget(m[0]);
+      if (ft) return {kind: "file", url: m[0], label: m[0], file: ft, x0: Math.max(0, col - (at - m.index)), x1: Math.min(t.cols - 1, col + (m.index + m[0].length - at - 1)), vy};
+    }
+  }
+  return null;
+}
+function openResolvedLink(p, link){
+  if (link.kind === "url") return post({cmd: "url", url: link.url});
+  if (link.kind === "file" && link.file) return post({cmd: "openFile", ws: p.tab.ws, cwd: p.cwd || "", path: link.file.path, ...(link.file.line ? {line: link.file.line} : {}), ...(link.file.col ? {col: link.file.col} : {})});
+}
 let lnkT;
 function linkHover(p, e){
   if (!panes.has(p.id)) return;
-  const l = p.t.currentHoveredLink, b = $("lnk");
-  if (!l) return lnkHide();
+  const l = p.t.currentHoveredLink, ext = l ? null : cellLinkAt(p, e), b = $("lnk");
+  if (!l && !ext) return lnkHide();
   clearTimeout(lnkT);
-  if (!b.hidden && b._at === l.range.start.y + ":" + l.range.start.x) return;
-  b._at = l.range.start.y + ":" + l.range.start.x;
+  const key = l ? l.range.start.y + ":" + l.range.start.x : "e:" + ext.vy + ":" + ext.x0 + ":" + ext.url;
+  if (!b.hidden && b._at === key) return;
+  b._at = key; b._pane = p; b._link = ext;
   const r = host0(p).getBoundingClientRect(), h = p.t.renderer.charHeight, row = r.top + Math.floor((e.clientY - r.top) / h) * h;
-  b._url = fullUrl(p.t, l); $("lnkCopy").textContent = "Copy"; b.hidden = false;
+  b._url = l ? fullUrl(p.t, l) : ext.url;
+  $("lnkDest").textContent = ext ? b._url : "";  // show destination preview for OSC 8 / file links so hidden targets are visible
+  $("lnkOpen").textContent = ext?.kind === "file" ? `Open in ${EDITOR || "Editor"} ↗` : "Open ↗";
+  $("lnkCopy").textContent = "Copy"; b.hidden = false;
   // beside the link on its own row, so the rows around it stay hoverable; below it only when the link fills the row
-  const cw = p.t.renderer.charWidth, w = b.offsetWidth, x1 = r.left + (l.range.end.x + 1) * cw + 8, x0 = r.left + l.range.start.x * cw - w - 8;
+  const cw = p.t.renderer.charWidth, w = b.offsetWidth, sx = l ? l.range.start.x : ext.x0, ex = l ? l.range.end.x : ext.x1;
+  const x1 = r.left + (ex + 1) * cw + 8, x0 = r.left + sx * cw - w - 8;
   const side = x1 + w < r.right ? x1 : x0 > r.left ? x0 : null;
   b.style.left = (side ?? Math.max(4, Math.min(innerWidth - w - 4, e.clientX - 16))) + "px";
   b.style.top = (side != null ? row + (h - b.offsetHeight) / 2 : row + h + b.offsetHeight + 4 < innerHeight ? row + h + 2 : row - b.offsetHeight - 2) + "px";
@@ -731,11 +818,18 @@ function fullUrl(t, l){
 const host0 = p => p.box.querySelector("canvas");
 function lnkHide(){ clearTimeout(lnkT); lnkT = setTimeout(() => $("lnk").hidden = true, 400) }
 $("lnk").onmouseenter = () => clearTimeout(lnkT); $("lnk").onmouseleave = lnkHide;
-$("lnkOpen").onclick = () => { post({cmd: "url", url: $("lnk")._url}); $("lnk").hidden = true; cur?.focus.t.focus() };
+$("lnkOpen").onclick = () => { const b = $("lnk"); if (b._link && b._pane) openResolvedLink(b._pane, b._link); else post({cmd: "url", url: b._url}); b.hidden = true; cur?.focus.t.focus() };
 $("lnkCopy").onclick = () => { post({cmd: "copy", text: $("lnk")._url}); $("lnkCopy").textContent = "Copied"; cur?.focus.t.focus() };
-// a pane whose ssh dropped (exit 255): the tmux session lives on remotely, so open it again
-function reconnect(p){ p.dead = p.tmux = p.hist = false; p.t.write("\r\n");  // the new connection may have no tmux: no history mode until it prints the mark
-  post(openMsg(p)) }
+// a pane whose ssh dropped (exit 255): the tmux session lives on remotely, so auto-reconnect with backoff or on any key / network recovery
+var RECONN_BASE = 2000, RECONN_MAX_TRIES = 5;
+function reconnect(p, manual){
+  clearTimeout(p.reconnT); p.reconnT = 0;
+  clearTimeout(p.aliveT); p.aliveT = 0;
+  if (manual) p.reconnN = 0;
+  p.dead = p.tmux = p.hist = false; p.t.write("\r\n");  // the new connection may have no tmux: no history mode until it prints the mark
+  p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
+  post(openMsg(p));
+}
 function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.tab.ws, cols: p.t.cols, rows: p.t.rows, ...p.run ? {run: p.run} : {}} }
 function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // session: attach to one already running (a Basement-made agent)  // a project window's home tab: its default folder. fresh: its own set of tabs (the sidebar's +)
   if (HOMES.includes(ws)) uses[ws] = (uses[ws] || 0) + 1;
@@ -751,12 +845,27 @@ function mkTab(ws, o = {}){
 }
 const divider = down => { const dv = el("div", "dv"); dv.setAttribute("role", "separator"); dv.setAttribute("aria-orientation", down ? "horizontal" : "vertical"); dv.onmousedown = e => drag(e, dv, down); return dv };
 // a split is always two children with a divider between; dragging the divider trades size between them
-function split(p, down){
+function split(p, down, session, {focus = true} = {}){
   const wrap = el("div", "split" + (down ? " col" : "")); p.tab.r.classList.remove("zoom");
   wrap.style.flex = p.box.style.flex; p.box.style.flex = "";
   p.box.replaceWith(wrap);
-  const {p: n, mount} = newPane(p.tab), dv = divider(down);
-  wrap.append(p.box, dv, n.box); mount(); focusPane(n); refit(p.tab);
+  const {p: n, mount} = newPane(p.tab, undefined, session), dv = divider(down);
+  wrap.append(p.box, dv, n.box); mount();
+  if (focus) focusPane(n); else render();
+  if (p.tab === cur) refit(p.tab);
+  return n;
+}
+let pendingPaneEvents = [];
+function applyPaneEvents(events){
+  if (!Array.isArray(events) || !events.length) return;
+  if (!restored) { pendingPaneEvents.push(...events); return }
+  for (const ev of events) {
+    if (!ev || ev.op !== "split" || typeof ev.session !== "string" || !/^mc-[\w-]{1,64}$/.test(ev.session)) continue;
+    if ([...panes.values()].some(p => p.session === ev.session)) continue;  // already attached
+    const target = [...panes.values()].find(p => p.session === ev.target);
+    if (!target) continue;
+    split(target, ev.direction === "down", ev.session, {focus: false});
+  }
 }
 const refit = tab => setTimeout(() => paneOf(tab).forEach(p => p.fit.fit()), 80);  // ghostty-web's FitAddon ignores resizes for 50ms after one, so a split right after a fit was missed
 function drag(e, dv, down){
@@ -776,7 +885,7 @@ function drag(e, dv, down){
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !treesSeen.has(p.tab.ws)
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
-function kill(p, end){ clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); p.t.dispose && p.t.dispose() }
+function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
   const tab = p.tab, parent = p.box.parentElement;
@@ -800,13 +909,14 @@ function dropTab(tab){
 }
 function focusPane(p){
   if (!panes.has(p.id)) return;
+  if (cm.on && cm.p !== p) exitCopyMode();
   p.tab.focus = p; p.bell = false;
   if (p.tab !== cur) return show(p.tab);
   render(); p.t.focus();
 }
 let lastFocusWs = null, focusWsT = 0;
 function show(tab, fitted = false){
-  if (tab !== cur) $("find").hidden = true;
+  if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode() }
   const prevWs = curWs;
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
@@ -828,8 +938,10 @@ const paneTitle = p => { const t = (p.title || "").replace(SPIN, "").replace(/^[
 const isClaude = p => /^[✳✻✽✶✢⠀-⣿]/.test(p.title || "");
 const isCodex = p => (p.title || "")[0] === "⌬";
 const isAgy = p => (p.title || "")[0] === "◈";
-const agentOf = p => isClaude(p) ? "claude" : isCodex(p) ? "codex" : isAgy(p) ? "agy" : "";
+const KNOWN_AGENTS = new Set(["claude", "codex", "agy", "gemini", "opencode", "pi"]);
+const agentOf = p => isClaude(p) ? "claude" : isCodex(p) ? "codex" : isAgy(p) ? "agy" : (KNOWN_AGENTS.has(p.osc7501?.app) ? p.osc7501.app : "");
 const isAgent = p => !!agentOf(p);
+const hasStatus = p => isAgent(p) || !!p.osc7501;
 let defAgent = "claude";  // first of config agents (from dash.py trees), defaults to claude
 const normAgent = a => { const s = String(a || "").trim().toLowerCase(); return s === "antigravity" ? "agy" : s || "claude" };
 const agentLabel = a => ({claude: "Claude", codex: "Codex", agy: "Antigravity", gemini: "Gemini", opencode: "OpenCode", pi: "Pi"}[normAgent(a)] || a || "Claude");
@@ -846,22 +958,203 @@ const tabName = tab => tab.name || paneTitle(tab.focus);
 const shown = t => t === "~" || t === HOME ? "Session" : /^[~/]\S*\/\S/.test(t) ? t.split("/").filter(Boolean).pop() : t;  // display only: "~" reads as noise, a path by its last folder (the tooltip has it all)
 // titles (OSC 0/2) and real bells, read here: ghostty-web only checks titles on string writes and rings on any BEL, OSC terminators included
 const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+// OSC 7501 (Program Status Protocol): state=idle|working|blocked|done|error[:kind=...][:app=...][:msg=<base64>]
+const OSC7501_STATES = new Set(["idle", "working", "blocked", "done", "error", "failed"]);
+const OSC7501_WHY = {permission: "Permission", question: "Asking", auth: "Auth", input: "Input", confirm: "Confirm", review: "Review"};
+function b64Utf8(raw, maxBytes = 1024){
+  const s = String(raw || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+  if (!s || s.length > maxBytes * 2) return null;
+  try {
+    const bin = atob(s + "=".repeat((4 - s.length % 4) % 4));
+    const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+    if (bytes.length > maxBytes) return null;
+    return new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+  } catch { return null }
+}
+function parseOsc7501(payload){
+  const kv = {};
+  for (const part of String(payload || "").split(":")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim().toLowerCase();
+    if (k && !(k in kv)) kv[k] = part.slice(eq + 1).trim();
+  }
+  let state = (kv.state || "").toLowerCase();
+  if (!OSC7501_STATES.has(state)) return null;
+  if (state === "failed") state = "error";
+  const tok = s => /^[\w.-]{1,64}$/.test(s || "") ? s.toLowerCase() : "";
+  const rawMsg = kv.msg ? b64Utf8(kv.msg, 1024) : null;
+  const msg = rawMsg ? rawMsg.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 240) : "";
+  return {state, kind: tok(kv.kind), app: tok(kv.app), msg};
+}
+function applyOsc7501(p, info){
+  const was = p.st, prevKey = p.osc7501Key;
+  if (info.state === "idle") {
+    p.osc7501 = null; p.osc7501Key = ""; p.st = "idle"; p.wait = false;
+    clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
+    return;
+  }
+  p.osc7501 = {...info, at: Date.now()};
+  const who = info.app ? (KNOWN_AGENTS.has(info.app) ? agentLabel(info.app) : info.app) : agentOf(p) ? agentLabel(agentOf(p)) : paneTitle(p);
+  if (info.state === "working") {
+    p.st = "work"; p.wait = false; p.bell = false; p.osc7501Key = "working";
+    pinged.delete(p.id);
+    clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
+    if (was !== "work") p.workAt = Date.now();
+  } else if (info.state === "blocked") {
+    p.st = "idle"; p.wait = true;
+    clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
+    const key = `blocked:${info.kind}:${info.msg}`;
+    if (prevKey !== key) {
+      p.osc7501Key = key;
+      const why = OSC7501_WHY[info.kind] || "Blocked";
+      const what = info.kind === "permission" ? "needs permission" : info.kind === "auth" ? "needs auth" : "needs you";
+      ping(p, what, info.msg || paneTitle(p), why);
+    }
+  } else if (info.state === "error") {
+    p.st = "idle"; p.wait = true;
+    clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
+    const key = `error:${info.msg}`;
+    if (prevKey !== key) { p.osc7501Key = key; ping(p, "failed", info.msg || paneTitle(p), "Failed") }
+  } else if (info.state === "done") {
+    p.st = "idle"; p.wait = false; p.osc7501Key = "done";
+    clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
+    if (was === "work") { p.idleAt = Date.now(); ping(p, `${who} finished`, info.msg || paneTitle(p), "Finished") }
+  }
+}
+function trackOsc8(p, s){
+  const re = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+  let pos = 0, m;
+  const plainText = t => t.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/[\x00-\x1f\x7f]/g, "");
+  const baseRow = p.t.getScrollbackLength() + (p.t.buffer.active.cursorY || 0);
+  while ((m = re.exec(s))) {
+    if (p.osc8Uri) p.osc8Text = (p.osc8Text || "") + plainText(s.slice(pos, m.index));
+    const uri = m[1].trim();
+    if (uri) { p.osc8Uri = uri; p.osc8Text = "" }
+    else if (p.osc8Uri) {
+      const label = (p.osc8Text || "").trim();
+      const okWeb = /^https?:\/\//i.test(p.osc8Uri), okFile = /^file:\/\//i.test(p.osc8Uri) && !!parseFileTarget(p.osc8Uri);
+      if (label && label.length <= 240 && (okWeb || okFile)) {
+        const afterLines = (s.slice(m.index).match(/\n/g) || []).length;
+        const row = Math.max(0, baseRow - afterLines);
+        p.osc8Rows ||= new Map();
+        const arr = p.osc8Rows.get(row) || [];
+        const existing = arr.findIndex(x => x.label === label);
+        if (existing >= 0) arr[existing] = {label, uri: p.osc8Uri}; else arr.push({label, uri: p.osc8Uri});
+        p.osc8Rows.set(row, arr);
+        if (p.osc8Rows.size > 500) p.osc8Rows.delete(p.osc8Rows.keys().next().value);
+      }
+      p.osc8Uri = ""; p.osc8Text = "";
+    }
+    pos = re.lastIndex;
+  }
+  if (p.osc8Uri && pos < s.length) p.osc8Text = ((p.osc8Text || "") + plainText(s.slice(pos))).slice(0, 300);
+}
+// OSC 7577 (Program Resume Protocol): strict bare-binary + safe resume-only flag allowlist (matches scripts/osc.py)
+const RESUME_ALLOW = new Set(["claude", "codex", "agy", "gemini", "opencode", "pi", "nvim", "vim"]);
+const RESUME_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/, SAFE_VIM_RE = /^\/[\w./@+-]{1,400}\.vim$/;
+function validResumeArgv(argv){
+  if (!Array.isArray(argv) || !argv.length || argv.length > 4) return null;
+  for (const a of argv) if (typeof a !== "string" || !a || a.length > 512 || /[\x00-\x1f\x7f]/.test(a)) return null;
+  if (argv[0].includes("/") || argv[0].includes("\\")) return null;
+  const exe = argv[0].toLowerCase(), rest = argv.slice(1);
+  if (!RESUME_ALLOW.has(exe)) return null;
+  if (!rest.length) return [exe];
+  if (exe === "claude") {
+    if ((rest.length === 1 && ["--continue", "-c", "--resume"].includes(rest[0])) || (rest.length === 2 && ["--resume", "-r"].includes(rest[0]) && RESUME_ID_RE.test(rest[1]))) return [exe, ...rest];
+    return null;
+  }
+  if (exe === "codex") {
+    if ((rest.length === 1 && rest[0] === "resume") || (rest.length === 2 && rest[0] === "resume" && (rest[1] === "--last" || RESUME_ID_RE.test(rest[1])))) return [exe, ...rest];
+    return null;
+  }
+  if (exe === "nvim" || exe === "vim") {
+    if (rest.length === 2 && rest[0] === "-S" && SAFE_VIM_RE.test(rest[1]) && !rest[1].split("/").includes("..")) return [exe, ...rest];
+    return null;
+  }
+  if ((rest.length === 1 && ["--resume", "--continue"].includes(rest[0])) || (rest.length === 2 && rest[0] === "--resume" && RESUME_ID_RE.test(rest[1]))) return [exe, ...rest];
+  return null;
+}
+function parseOsc7577(payload){
+  const kv = {};
+  for (const part of String(payload || "").split(":")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim().toLowerCase();
+    if (k && !(k in kv)) kv[k] = part.slice(eq + 1).trim();
+  }
+  if (!/^\d+$/.test(kv.pid || "") || !/^\d+$/.test(kv.time || "") || !kv.argv) return null;
+  const rawArgs = kv.argv.split(",");
+  if (!rawArgs.length || rawArgs.length > 4) return null;
+  const argv = [];
+  for (const item of rawArgs) {
+    const arg = b64Utf8(item, 512);
+    if (arg === null) return null;
+    argv.push(arg);
+  }
+  const clean = validResumeArgv(argv);
+  if (!clean) return null;
+  return {pid: +kv.pid, time: +kv.time, argv: clean, exe: clean[0]};
+}
+function resumeCommandFor(rec){
+  if (!rec) return "";
+  if (Array.isArray(rec.argv)) { const v = validResumeArgv(rec.argv); return v ? v.map(shq).join(" ") : "" }
+  if (rec.exe === "claude") return "claude --continue";
+  if (rec.exe === "codex") return "codex resume --last";
+  if (rec.exe && RESUME_ALLOW.has(rec.exe)) return rec.exe;
+  return "";
+}
+function runPaneResume(p){
+  if (!p || !panes.has(p.id) || p.dead) return;
+  const rec = p.restoredResume || p.resume, cmd = resumeCommandFor(rec);
+  if (!cmd) return;
+  p.restoredResume = null;
+  // paste without auto-Enter so the user reviews the exact command before submitting
+  focusPane(p); p.t.scrollToBottom(); p.t.paste(cmd);
+}
 function sniff(p, s){
   if (p.oscBuf) { s = p.oscBuf + s; p.oscBuf = "" }
   const tail = s.match(/(?:\x1b\][^\x07\x1b]*\x1b?|\x1b)$/);  // carry an OSC sequence split across PTY read chunks
-  if (tail && tail[0].length <= 512) { p.oscBuf = tail[0]; s = s.slice(0, -tail[0].length) }
-  if (s.includes(TMUX_MARK)) p.tmux = true;  // paneCmd: tmux runs here, so the wheel goes to it
+  if (tail && tail[0].length <= 16384) { p.oscBuf = tail[0]; s = s.slice(0, -tail[0].length) }
+  if (s.includes(TMUX_MARK)) { p.tmux = true; p.reconnN = 0 }  // paneCmd: tmux runs here, connection succeeded
   if (s.includes(RUN_MARK)) p.run = undefined;  // paneCmd has its command: a reconnect only reattaches
-  const wasTitle = paneTitle(p), wasAgent = agentOf(p), wasBell = p.bell, wasWhy = p.why;
-  for (const [, , v] of s.matchAll(/\x1b\]([02]);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) if (v !== p.title) p.title = v;
+  if (s.includes(FRESH_MARK) && p.restoredResume && !p.resumeOffered) {
+    p.resumeOffered = true;
+    const cmd = resumeCommandFor(p.restoredResume);
+    if (cmd) toast(`${wsName(p.tab.ws)} session restarted`, {sub: `Paste resume: ${cmd}`, act: ["Paste resume", () => runPaneResume(p)]});
+  }
+  const wasTitle = paneTitle(p), wasAgent = agentOf(p), wasBell = p.bell, wasWhy = p.why, wasCwd = p.cwd;
+  const wasOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
+  if (/\x1b\[(?:2|3)J|\x1b\[\?1049l/.test(s)) p.osc8Rows?.clear();
+  if (p.osc8Uri || s.includes("\x1b]8;")) trackOsc8(p, s);
+  for (const [, , v] of s.matchAll(/\x1b\]([02]);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) if (v !== p.title) {
+    p.title = v;
+    const tAg = isClaude(p) ? "claude" : isCodex(p) ? "codex" : isAgy(p) ? "agy" : "";
+    if (tAg && p.osc7501?.app && p.osc7501.app !== tAg) { p.osc7501 = null; p.osc7501Key = "" }
+  }
   for (const [, v] of s.matchAll(/\x1b\]7;file:\/\/[^/]*([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { let d = v; try { d = decodeURIComponent(v) } catch {} if (d !== p.cwd) p.cwd = d }  // OSC 7: the shell's working directory
-  if (s.replace(OSC, "").includes("\x07") && !(p === cur?.focus && document.hasFocus())) { p.bell = true; if (isAgent(p)) ping(p, "needs you", paneTitle(p)) }
-  if (isAgent(p) && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);  // at most twice a second, and once after the last chunk
-  else if (!isAgent(p)) { p.st = ""; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
+  for (const [, v] of s.matchAll(/\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const st = parseOsc7501(v); if (st) applyOsc7501(p, st) }
+  for (const [, v] of s.matchAll(/\x1b\]7577;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const r = parseOsc7577(v); if (r) { p.resume = r; save() } }
+  for (const m of s.matchAll(/\x1b\](?:133|633);([ABCD])(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/g)) {
+    if (m[1] === "A") {
+      p.prompts ||= [];
+      const afterLines = (s.slice(m.index).match(/\n/g) || []).length;
+      const baseRow = p.t.getScrollbackLength() + (p.t.buffer.active.cursorY || 0);
+      const row = Math.max(0, baseRow - afterLines);
+      if (p.prompts[p.prompts.length - 1] !== row) { p.prompts.push(row); if (p.prompts.length > 500) p.prompts.shift() }
+      p.promptAt = null;
+      if (p.osc7501) { p.osc7501 = null; p.osc7501Key = "" }
+      if (p.resume) p.resume = null;
+    }
+  }
+  if (s.replace(OSC, "").includes("\x07") && !(p === cur?.focus && document.hasFocus())) { p.bell = true; if (hasStatus(p)) ping(p, "needs you", paneTitle(p)) }
+  if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);  // at most twice a second, and once after the last chunk
+  else if (!hasStatus(p)) { p.st = ""; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
   // ponytail: OSC 9/777 only arrive when tmux passes them through (allow-passthrough); the bell and the title always do
   for (const [, v] of s.matchAll(/\x1b\](?:9;(?!4;)|777;notify;)([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) ping(p, "says", v.replace(/;/, ": "));
   // Spinner-only OSC title frames ("⠋ Foo" → "⠙ Foo") keep the same visible title and agent; skip render() so hover/clicks stay steady.
-  const changed = paneTitle(p) !== wasTitle || agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy;
+  const nowOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
+  const changed = paneTitle(p) !== wasTitle || agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy || p.cwd !== wasCwd || nowOsc !== wasOsc;
   if (changed && !editing) render();
 }
 // Claude works while its spinner line ("✶ Skedaddling… (3s · …)") is on screen; Codex and agy show a timer or interrupt hint
@@ -898,13 +1191,17 @@ function syncPanes(map){
       p.title = pref && !info.title.startsWith(pref) ? pref + info.title : info.title;
     }
     const was = p.st, st = info.state;
+    if (info.kind || info.msg || (info.agent && !isClaude(p) && !isCodex(p) && !isAgy(p))) {
+      p.osc7501 = {state: st === "waiting" ? "blocked" : st, kind: info.kind || "", app: info.agent || "", msg: info.msg || "", at: now};
+    }
     if (st === "working") {
       if (was === "idle" && p.idleAt && now - p.idleAt < 15e3 && (p.out || 0) <= p.idleAt) continue;  // stale poll from before live PTY saw it finish
       p.st = "work"; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
       if (was !== "work") p.workAt = now;
     } else if (st === "waiting") {
       p.st = "idle"; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
-      if (!p.wait) { p.wait = true; if (!p.bell) ping(p, "needs you", paneTitle(p)) }
+      const why = info.kind ? (OSC7501_WHY[info.kind] || "Blocked") : undefined;
+      if (!p.wait) { p.wait = true; if (!p.bell) ping(p, "needs you", info.msg || paneTitle(p), why) }
     } else if (st === "done") {
       p.st = "idle"; p.wait = false;
       if (was === "work" && !p.endT && !p.askT) { p.idleAt = now; turnEnded(p) }
@@ -916,7 +1213,7 @@ function syncPanes(map){
 var TURN_QUIET = 5000;
 const TURN = {finished: ["finished", "Finished"], waiting_for_user: ["is asking", "Asking"], unsent_draft: ["has an unsent draft", "Unsent draft"],
   stuck_looping: ["looks stuck", "Stuck"], rate_limited: ["hit a usage limit", "Rate limited"], logged_out: ["is logged out", "Logged out"]};
-const doneMsg = p => `${agentLabel(agentOf(p))} finished`;
+const doneMsg = p => `${agentOf(p) ? agentLabel(agentOf(p)) : (p.osc7501?.app || paneTitle(p))} finished`;
 function turnEnded(p){
   p.endT = 0;
   if (!panes.has(p.id) || p.st !== "idle") return;
@@ -1010,7 +1307,7 @@ function patchKeyed(parent, next){
 function buildTab(x, i, prev){
   const name = shown(tabName(x)), bell = paneOf(x).some(p => p.bell), multi = paneOf(x).length > 1;
   const isEdit = editing === x && !editSide;
-  const st = paneOf(x).some(p => p.bell && isAgent(p)) ? "needs" : paneOf(x).some(p => p.st === "work") ? "working" : "";
+  const st = paneOf(x).some(p => p.bell && hasStatus(p)) ? "needs" : paneOf(x).some(p => p.st === "work") ? "working" : "";
   const cls = "tab" + (x === cur ? " on" : ""), tip = `${tabName(x)}${i < 9 ? `  ⌘${i + 1}` : ""} · double-click to rename`;
   const iconK = x.auto ? "bolt" : multi ? "multi" : agentOf(x.focus) || "shell";
   const iconH = x.auto ? I.bolt(13) : multi ? I.splitR(14) : paneIcon(x.focus, 14);
@@ -1736,7 +2033,7 @@ function renderSide(){
       l1.lastChild.before(iconBtn("ca", "Close all", `Close ${n} terminal${n > 1 ? "s" : ""} on ${wsName(h)}`, () => wsTabs(h).forEach(closeTab)));
       const lost = wsTabs(h).flatMap(paneOf).filter(p => p.dead);  // ssh lost it (exit 255): say so on the host's row, with Retry
       if (lost.length) { const c = el("div", "lost", g16(G.bad) + `<span>Can't reach ${esc(wsName(h))}</span>`), b = Object.assign(el("button", "", "Retry"), {type: "button"});
-        b.onclick = e => { e.stopPropagation(); wsTabs(h).flatMap(paneOf).filter(p => p.dead).forEach(reconnect); render() }; c.append(b); rows[at].append(c) }
+        b.onclick = e => { e.stopPropagation(); wsTabs(h).flatMap(paneOf).filter(p => p.dead).forEach(p => reconnect(p, true)); render() }; c.append(b); rows[at].append(c) }
       const card = el("div", "hc"); card.dataset.k = "hc:" + h; card.dataset.box = "1"; card.append(...rows.splice(at)); rows.push(card);
     }
     if (idle.children.length) rows.push(idle);
@@ -1759,7 +2056,7 @@ function renderSide(){
     });
     const b = el("div", `box s-${k}` + (isShut("§" + k) ? " shut" : "")); b.setAttribute("role", "group"); b.dataset.k = "box:" + k; b.dataset.box = "1"; b.append(...rows); out.push(b);
   };
-  const cl = [...panes.values()].filter(isAgent);
+  const cl = [...panes.values()].filter(hasStatus);
   alerts("need", "Needs you", cl.filter(p => p.bell), p => el("span", "badge k-o", g16(G.needs) + esc(p.why || "Asking")));
   alerts("work", "Working", cl.filter(p => p.st === "work" && !p.bell), p => el("span", "why", p.workAt ? dur(p.workAt) : ""));
   for (const [sk, label, byProj] of sideGroups()) {
@@ -1968,7 +2265,7 @@ function refreshing(on){
   if (refreshB.getAttribute("aria-busy") !== "true") return;
   refT = setTimeout(() => refreshB.removeAttribute("aria-busy"), Math.max(0, 400 - (Date.now() - refAt)));
 }
-waitB.onclick = () => { const p = [...panes.values()].find(p => p.bell && isAgent(p)); if (p) focusPane(p) };
+waitB.onclick = () => { const p = [...panes.values()].find(p => p.bell && hasStatus(p)); if (p) focusPane(p) };
 $("shead").append(waitB, iconBtn("ib acc", I.plus(16), "New workspace…", newWsDialog, "New workspace"), iconBtn("ib", I.edit(16), "Edit projects…  Settings › Projects", editProjects, "Edit projects"), iconBtn("ib", I.brush(16), "Customize this window's look…", lookDialog, "Customize look"),
   refreshB);
 const setTitle = () => { const t = $("shead").querySelector(".ttl");
@@ -2165,7 +2462,7 @@ $("sdv").onmousedown = e => {
 
 // the layout, saved through the app so restarts (and reboots) bring it back: each pane by its tmux session
 const ser = n => n.classList.contains("pane")
-  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: n._p.title} : {})}
+  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: n._p.title} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
 const snap = () => JSON.stringify({cur: tabs.indexOf(cur), side: sideW, shut: [...shut], noAskDel, uses, lights, skin, skinLight, skinHist, acct: acctCfg,
@@ -2182,6 +2479,10 @@ function build(tab, n, mounts){
     if (n.keep === true) p.keep = true;
     if (n.st === "work") { p.st = "work"; p.workAt = Date.now() }
     if (typeof n.title === "string") p.title = n.title;
+    if (n.resume && typeof n.resume === "object" && Array.isArray(n.resume.argv)) {
+      const clean = validResumeArgv(n.resume.argv);
+      if (clean) { p.resume = {...n.resume, argv: clean, exe: clean[0]}; p.restoredResume = p.resume }
+    } else if (typeof n.agent === "string" && RESUME_ALLOW.has(n.agent)) p.restoredResume = {exe: n.agent, fallback: true};
     mounts.push(mount); tab.focus ||= p; return p.box;
   }
   const wrap = el("div", "split" + (n.col ? " col" : ""));
@@ -2228,6 +2529,7 @@ function restore(st){
   show(tabs[st.cur] || tabs[0]); tabs.forEach(refit);
   lastSaved = snap();  // what was just restored is what's saved
   if (lastPanes) { syncPanes(lastPanes); render() }
+  if (pendingPaneEvents.length) { const evs = pendingPaneEvents; pendingPaneEvents = []; applyPaneEvents(evs) }
 }
 
 // ⌘J Jump: terminals, workspaces and hosts (or, after ">", the Basement's actions). The name matches fuzzily (a subsequence, scored up for runs and word starts);
@@ -2279,7 +2581,12 @@ function palActs(){
     cur && paneOf(cur).length > 1 && ["This tab", "Close pane", I.x(16), "⌘W", "Ends the focused pane's session; the others fill its space.", () => closePane(cur.focus)],
     cur && ["This tab", "Close tab", I.x(16), "⌥⌘W", "Closes its panes and ends their sessions.", () => closeTab(cur)],
     cur && paneOf(cur).length > 1 && ["This tab", "Zoom pane", ico("zoom", 16), "⌘⇧↵", "The focused pane fills the tab; again to put the others back.", () => zoomPane(cur)],
-    cur && ["This tab", "Find…", ico("search", 16), "⌘F", "Searches the focused pane's screen and scrollback.", () => find(true)],
+    cur && paneOf(cur).length > 1 && ["This tab", "Balance panes", I.splitR(16), "⌘⌃=", "Distributes space evenly across every split pane.", () => equalize(cur)],
+    cur && ["This tab", "Find…", ico("search", 16), "⌘F", "Searches the focused pane's screen, wrapped lines and tmux history.", () => find(true)],
+    cur && ["This tab", "Copy mode", ico("copy", 16), "⌃⇧Space", "Vim-style keyboard navigation and selection over the pane's scrollback.", () => enterCopyMode(cur.focus)],
+    cur && ["This tab", "Previous prompt", ico("chevron-up", 16), "⌘⇧↑", "Jumps to the previous OSC 133 shell prompt mark.", () => jumpPrompt(cur.focus, -1)],
+    cur && ["This tab", "Next prompt", ico("chevron-down", 16), "⌘⇧↓", "Jumps to the next OSC 133 shell prompt mark.", () => jumpPrompt(cur.focus, 1)],
+    cur && (cur.focus.restoredResume || cur.focus.resume) && ["This tab", `Resume ${(cur.focus.restoredResume || cur.focus.resume).exe}`, ico("play", 16), "", "Runs the saved OSC 7577 resume command in this pane.", () => runPaneResume(cur.focus)],
     cur && ["This tab", "Clear", ico("clear", 16), "⌘K", "Clears the screen and scrollback; the shell draws its prompt again.", () => clearPane(cur.focus)],
     wsInfo(curWs)?.ade && ["This tab", "Diff…", ico("diff", 16), "", `What ${wsName(curWs)} changes; click a line to leave Claude a note.`, () => diffOpen(curWs)],
     wsInfo(curWs)?.ade && ["This tab", `Open in ${EDITOR}`, I.edit(16), "", "Zed, Cursor or VS Code, whichever you have; over ssh for a remote host.", () => post({cmd: "edit", ws: curWs})],
@@ -2408,7 +2715,10 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 addEventListener("keydown", e => {
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && (!$("menu").hidden || !$("card").hidden)) { e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT); $($("menu").hidden ? "card" : "menu").hidden = true; cur && cur.focus.t.focus(); return }
+  if (e.key === "Escape" && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
+  if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey) { if (copyModeKey(e)) return }
+  if (free && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.code === "Space" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); cm.on ? exitCopyMode() : enterCopyMode(cur.focus); return }
   if (free && e.key === "Tab" && e.ctrlKey && !e.metaKey && !e.altKey) { const ws = setTabs(cur); show(ws[(ws.indexOf(cur) + (e.shiftKey ? -1 : 1) + ws.length) % ws.length]); e.preventDefault(); e.stopPropagation(); return }
   if (!e.metaKey || !free) return;
   const k = e.key.toLowerCase(), ws = setTabs(cur), i = ws.indexOf(cur), mine = paneOf(cur), j = mine.indexOf(cur.focus);
@@ -2416,6 +2726,7 @@ addEventListener("keydown", e => {
   if (k === "j" && !e.shiftKey) palette(true);
   else if (k === "b" && !e.shiftKey) toggleSide();
   else if (k === "i" && e.shiftKey) togglePreview();
+  else if (e.shiftKey && !e.altKey && !e.ctrlKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) jumpPrompt(cur.focus, e.key === "ArrowUp" ? -1 : 1);
   else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) { if (wss.length) openWs(wss[(wss.indexOf(curWs) + (e.key === "ArrowDown" ? 1 : -1) + wss.length) % wss.length]) }
   else if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) paneToward(e.key === "ArrowLeft" ? -1 : 1);
   else if (e.ctrlKey && e.key.startsWith("Arrow")) nudge(cur.focus, e.key);
@@ -2466,20 +2777,153 @@ function nudge(p, key){  // ⌘⌃arrows: the nearest divider that way moves 40p
   const [a, , b] = s.children, ra = a.getBoundingClientRect()[dim], rb = b.getBoundingClientRect()[dim], na = Math.max(60, Math.min(ra + rb - 60, ra + d));
   a.style.flex = `${na} 1 0`; b.style.flex = `${ra + rb - na} 1 0`; refit(p.tab); save();
 }
-// ponytail: halves every split, so three panes in a row come out 50/25/25; weigh splits by their pane count if that matters
-function equalize(tab){ tab.r.querySelectorAll(".pane,.split").forEach(x => x.style.flex = ""); refit(tab); save() }
+// weighted split balancing: counts same-axis leaf panes per branch so 3+ panes in a row/column balance to 1:1:1 instead of 50/25/25
+function paneWeight(node, col){
+  if (!node || node.classList.contains("pane")) return 1;
+  if (node.classList.contains("col") !== col) return 1;
+  return paneWeight(node.children[0], col) + paneWeight(node.children[2], col);
+}
+function equalize(tab){
+  tab.r.querySelectorAll(".pane,.split").forEach(x => x.style.flex = "");
+  tab.r.querySelectorAll(".split").forEach(s => {
+    const a = s.children[0], b = s.children[2], col = s.classList.contains("col");
+    if (!a || !b) return;
+    const wa = paneWeight(a, col), wb = paneWeight(b, col);
+    if (wa !== wb) { a.style.flex = `${wa} 1 0`; b.style.flex = `${wb} 1 0` }
+  });
+  refit(tab); save();
+}
 function zoomPane(tab){ tab.r.classList.toggle("zoom", !tab.r.classList.contains("zoom") && paneOf(tab).length > 1); refit(tab) }
 // ⌘K: the screen and scrollback go, tmux's history too (App.tmuxOpts' ⌃⌥⇧-wheel up), and ^L has the shell (or the app in it) draw itself again
-function clearPane(p){ p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { p.hist = false; post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
+function clearPane(p){ p.prompts = []; p.promptAt = null; p.osc8Rows?.clear(); p.t.scrollToBottom(); p.t.write("\x1b[H\x1b[2J\x1b[3J"); if (tmuxMouse(p)) { p.hist = false; post({cmd: "in", id: p.id, d: HIST_EXIT + HIST_CLEAR}) } p.t.input("\x0c", true) }
 // ghostty-web's own selectAll takes just a screenful from the top of the history; Ghostty's takes it all
-function selectAll(t){ const sm = t.selectionManager; sm.selectionStart = {col: 0, absoluteRow: 0}; sm.selectionEnd = {col: t.cols - 1, absoluteRow: t.buffer.active.length - 1}; sm.requestRender() }
+function selectAll(t){ const sm = t.selectionManager; sm.markCurrentSelectionDirty?.(); sm.selectionStart = {col: 0, absoluteRow: 0}; sm.selectionEnd = {col: t.cols - 1, absoluteRow: t.buffer.active.length - 1}; sm.requestRender() }
 
-// ⌘F: finds in the focused pane's screen and scrollback, newest first; ↵ / ⌘G older, ⇧↵ / ⌘⇧G newer, esc closes. Lowercase matches any case.
-// ponytail: one row at a time (a match that wraps is missed), and a column per character (a wide character before a match shifts its highlight)
+// OSC 133 semantic prompt navigation (⌘⇧↑ / ⌘⇧↓)
+function jumpPrompt(p, dir){
+  if (!p) return;
+  const t = p.t, b = t.buffer.active, sb = t.getScrollbackLength();
+  const marks = (p.prompts || []).filter(r => r >= 0 && r < b.length);
+  if (!marks.length) return toast("No OSC 133 prompt marks in this pane yet");
+  const curRow = p.promptAt != null ? p.promptAt : b.length - 1;
+  const target = dir < 0 ? [...marks].reverse().find(r => r < curRow) ?? marks[0] : marks.find(r => r > curRow) ?? marks[marks.length - 1];
+  p.promptAt = target;
+  t.scrollToLine(Math.max(0, Math.min(sb, sb - target + (t.rows >> 2))));
+  const sm = t.selectionManager;
+  sm.markCurrentSelectionDirty?.();
+  sm.selectionStart = {col: 0, absoluteRow: target}; sm.selectionEnd = {col: t.cols - 1, absoluteRow: target}; sm.requestRender();
+}
+
+// Keyboard Copy Mode (⌃⇧Space): vim-style navigation and visual selection over the focused pane's scrollback
+const cm = {on: false, p: null, row: 0, col: 0, visual: null, anchor: null, curEl: null};
+function cmHideCursor(){ if (cm.curEl) { cm.curEl.remove(); cm.curEl = null } }
+function cmPlaceCursor(p, row, col){
+  const t = p.t, sb = t.getScrollbackLength(), top = Math.max(0, sb - Math.floor(t.viewportY || 0));
+  const vy = row - top, cw = t.renderer?.charWidth || 0, ch = t.renderer?.charHeight || 0;
+  if (vy < 0 || vy >= t.rows || !cw || !ch) return cmHideCursor();
+  const host = p.box.querySelector(".t"); if (!host) return;
+  if (!cm.curEl || cm.curEl.parentElement !== host) { cmHideCursor(); cm.curEl = el("div", "cmcur"); host.append(cm.curEl) }
+  Object.assign(cm.curEl.style, {left: (col * cw) + "px", top: (vy * ch) + "px", width: cw + "px", height: ch + "px"});
+}
+function cmRender(){
+  if (!cm.on || !cm.p) return;
+  const t = cm.p.t, b = t.buffer.active, sb = t.getScrollbackLength(), sm = t.selectionManager;
+  cm.row = Math.max(0, Math.min(b.length - 1, cm.row));
+  cm.col = Math.max(0, Math.min(t.cols - 1, cm.col));
+  const top = Math.max(0, sb - Math.floor(t.viewportY || 0));
+  if (cm.row < top || cm.row >= top + t.rows) t.scrollToLine(Math.max(0, Math.min(sb, sb - cm.row + (t.rows >> 1))));
+  sm.markCurrentSelectionDirty?.();
+  if (cm.visual === "line") {
+    cmHideCursor();
+    const r0 = Math.min(cm.anchor.row, cm.row), r1 = Math.max(cm.anchor.row, cm.row);
+    sm.selectionStart = {col: 0, absoluteRow: r0}; sm.selectionEnd = {col: t.cols - 1, absoluteRow: r1};
+  } else if (cm.visual === "char") {
+    sm.selectionStart = {col: cm.anchor.col, absoluteRow: cm.anchor.row}; sm.selectionEnd = {col: cm.col, absoluteRow: cm.row};
+    if (cm.anchor.col === cm.col && cm.anchor.row === cm.row) cmPlaceCursor(cm.p, cm.row, cm.col); else cmHideCursor();
+  } else {
+    sm.selectionStart = sm.selectionEnd = null;
+    cmPlaceCursor(cm.p, cm.row, cm.col);
+  }
+  sm.requestRender();
+  $("cmode").querySelector("b").textContent = cm.visual === "line" ? "Copy · Line" : cm.visual === "char" ? "Copy · Visual" : "Copy";
+}
+function enterCopyMode(p){
+  if (!p) return;
+  const t = p.t, b = t.buffer.active;
+  let r = Math.max(0, Math.min(b.length - 1, t.getScrollbackLength() + (b.cursorY || 0)));
+  while (r > 0 && !(b.getLine(r)?.translateToString(true) || "").trim()) r--;
+  Object.assign(cm, {on: true, p, row: r, col: 0, visual: null, anchor: null});
+  $("cmode").hidden = false; cmRender();
+}
+function exitCopyMode(){
+  const p = cm.p;
+  cmHideCursor();
+  Object.assign(cm, {on: false, p: null, visual: null, anchor: null});
+  $("cmode").hidden = true;
+  if (p?.t) {
+    const sm = p.t.selectionManager;
+    sm.markCurrentSelectionDirty?.(); sm.selectionStart = sm.selectionEnd = null; sm.requestRender();
+    p.t.focus();
+  }
+}
+function copyModeKey(e){
+  const p = cm.p; if (!p || !panes.has(p.id)) { exitCopyMode(); return false }
+  const t = p.t, b = t.buffer.active, k = e.key;
+  const lineStr = r => b.getLine(r)?.translateToString(true) || "";
+  if (k === "Escape" || k === "q" || (e.ctrlKey && !e.altKey && k.toLowerCase() === "c")) {
+    e.preventDefault(); e.stopPropagation();
+    if (k === "Escape" && cm.visual) { cm.visual = null; cm.anchor = null; cmRender() } else exitCopyMode();
+    return true;
+  }
+  if (e.ctrlKey && e.shiftKey && !e.altKey && (e.code === "Space" || k === " ")) {
+    e.preventDefault(); e.stopPropagation(); exitCopyMode(); return true;
+  }
+  if (e.ctrlKey && !e.altKey && (k === "u" || k === "d")) {
+    e.preventDefault(); e.stopPropagation();
+    cm.row += (k === "d" ? 1 : -1) * Math.max(1, t.rows >> 1); cmRender(); return true;
+  }
+  const move = !e.ctrlKey && !e.altKey && {h: () => cm.col--, ArrowLeft: () => cm.col--, l: () => cm.col++, ArrowRight: () => cm.col++,
+    k: () => cm.row--, ArrowUp: () => cm.row--, j: () => cm.row++, ArrowDown: () => cm.row++,
+    "0": () => cm.col = 0, "$": () => cm.col = Math.max(0, lineStr(cm.row).length - 1),
+    "^": () => { const m = lineStr(cm.row).match(/\S/); cm.col = m ? m.index : 0 },
+    g: () => { cm.row = 0; cm.col = 0 }, G: () => { cm.row = Math.max(0, b.length - 1); cm.col = 0 },
+    w: () => { const s = lineStr(cm.row), m = [...s.matchAll(/\b\w/g)].find(x => x.index > cm.col); cm.col = m ? m.index : Math.max(0, s.length - 1) },
+    b: () => { const s = lineStr(cm.row).slice(0, cm.col), m = [...s.matchAll(/\b\w/g)].pop(); cm.col = m ? m.index : 0 }}[k];
+  if (move) { e.preventDefault(); e.stopPropagation(); move(); cmRender(); return true }
+  if (!e.ctrlKey && !e.altKey && (k === "v" || k === "V")) {
+    e.preventDefault(); e.stopPropagation();
+    const want = k === "V" ? "line" : "char";
+    if (cm.visual === want) { cm.visual = null; cm.anchor = null } else { cm.visual = want; cm.anchor = {row: cm.row, col: cm.col} }
+    cmRender(); return true;
+  }
+  if (!e.ctrlKey && !e.altKey && (k === "y" || k === "Enter")) {
+    e.preventDefault(); e.stopPropagation();
+    const text = cm.visual ? (t.getSelection() || lineStr(cm.row)) : lineStr(cm.row);
+    if (text) { post({cmd: "copy", text}); toast("Copied from copy mode") }
+    exitCopyMode(); return true;
+  }
+  if (!e.ctrlKey && !e.altKey && k === "/") { e.preventDefault(); e.stopPropagation(); find(true); return true }
+  if (!e.ctrlKey && !e.altKey && (k === "n" || k === "N")) {
+    e.preventDefault(); e.stopPropagation();
+    if (fnd.hits.length) { findGo(k === "n" ? 1 : -1); const h = fnd.hits[fnd.i]; if (h) { cm.row = h.y; cm.col = h.x; cmRender() } }
+    return true;
+  }
+  // Swallow all other non-Meta keys while in Copy Mode so nothing leaks to the running shell/agent
+  if (!["Shift", "Control", "Alt", "Meta"].includes(k)) { e.preventDefault(); e.stopPropagation() }
+  return true;
+}
+
+// ⌘F: finds in the focused pane's screen and scrollback (joining wrapped rows), newest first; ↵ / ⌘G older, ⇧↵ / ⌘⇧G newer, ⌥↵ searches full tmux history, esc closes. Lowercase matches any case.
 const fnd = {hits: []};
 function find(open, pre){
   $("find").hidden = !open;
-  if (!open) { cur?.focus.t.clearSelection(); return cur?.focus.t.focus() }
+  if (!open) {
+    $("fres").hidden = true;
+    if (cm.on && fnd.hits.length && fnd.hits[fnd.i]) { cm.row = fnd.hits[fnd.i].y; cm.col = fnd.hits[fnd.i].x; cmRender(); return }
+    const sm = cur?.focus.t.selectionManager;
+    if (sm) { sm.markCurrentSelectionDirty?.(); sm.selectionStart = sm.selectionEnd = null; sm.requestRender() }
+    return cur?.focus.t.focus();
+  }
   if (pre) $("fq").value = pre;
   $("fq").focus(); $("fq").select(); findScan();
 }
@@ -2488,10 +2932,20 @@ function findScan(){
   if (!cur) return;
   const t = cur.focus.t, b = t.buffer.active, q = $("fq").value, lc = q === q.toLowerCase();
   fnd.hits = []; fnd.i = -1; fnd.t = t; fnd.n = q.length;
-  for (let y = b.length - 1; q && y >= 0; y--) {
-    const row = b.getLine(y)?.translateToString(false) || "", h = lc ? row.toLowerCase() : row, xs = [];
+  $("fres").hidden = true;
+  for (let y = b.length - 1; q && y >= 0; ) {
+    const ln = logicalLine(t, y), h = lc ? ln.text.toLowerCase() : ln.text, xs = [];
     for (let x = h.indexOf(q); x >= 0; x = h.indexOf(q, x + 1)) xs.push(x);
-    xs.reverse().forEach(x => fnd.hits.push({y, x}));
+    const toPos = off => {
+      let idx = ln.starts.length - 1;
+      while (idx > 0 && ln.starts[idx] > off) idx--;
+      return {y: ln.y0 + idx, x: off - ln.starts[idx]};
+    };
+    xs.reverse().forEach(off => {
+      const s = toPos(off), e = toPos(off + q.length - 1);
+      fnd.hits.push({y: s.y, x: s.x, ey: e.y, ex: e.x});
+    });
+    y = ln.y0 - 1;
   }
   findGo(1);
 }
@@ -2499,20 +2953,52 @@ function findGo(d){
   if (!cur) return;
   if (fndT) { clearTimeout(fndT); fndT = 0; return findScan() }
   if (fnd.t !== cur.focus.t) return findScan();  // another pane since: find there
-  const n = fnd.hits.length, t = fnd.t;
+  const n = fnd.hits.length, t = fnd.t, sm = t.selectionManager;
   $("fn").textContent = !$("fq").value ? "" : n ? `${(fnd.i = (fnd.i + d + n) % n) + 1} of ${n}` : "No matches";
-  if (!n) return t.clearSelection();
-  const {y, x} = fnd.hits[fnd.i], sb = t.getScrollbackLength(), sm = t.selectionManager;
+  sm.markCurrentSelectionDirty?.();
+  if (!n) { sm.selectionStart = sm.selectionEnd = null; sm.requestRender(); return }
+  const {y, x, ey, ex} = fnd.hits[fnd.i], sb = t.getScrollbackLength();
   t.scrollToLine(Math.max(0, Math.min(sb, sb - y + (t.rows >> 1))));  // scrollToLine takes lines up from the bottom
-  sm.selectionStart = {col: x, absoluteRow: y}; sm.selectionEnd = {col: x + fnd.n - 1, absoluteRow: y}; sm.requestRender();
+  const endY = ey ?? y, endX = ex ?? (x + fnd.n - 1);
+  // ghostty-web's hasSelection() returns false when start===end (1-char matches); expand to endX+1 capped at cols-1 if single-cell
+  sm.selectionStart = {col: x, absoluteRow: y}; sm.selectionEnd = {col: (y === endY && x === endX) ? Math.min(t.cols - 1, endX + 1) : endX, absoluteRow: endY};
+  sm.requestRender();
+}
+function findHistory(){
+  const q = $("fq").value;
+  if (!cur || !q) return;
+  const p = cur.focus;
+  $("fres").hidden = false;
+  $("fres").replaceChildren(Object.assign(el("div", "fh"), {textContent: "Searching full tmux history…"}));
+  post({cmd: "history", id: p.id, session: p.session, ws: p.tab.ws, q});
+}
+function showHistory(id, text){
+  if ($("find").hidden || cur?.focus.id !== id) return;
+  const q = $("fq").value; if (!q) { $("fres").hidden = true; return }
+  const lc = q === q.toLowerCase(), needle = lc ? q.toLowerCase() : q, lines = String(text || "").split("\n");
+  const hits = [];
+  for (let i = lines.length - 1; i >= 0 && hits.length < 100; i--) {
+    const l = lines[i]; if ((lc ? l.toLowerCase() : l).includes(needle)) hits.push([i + 1, l]);
+  }
+  const box = $("fres"); box.hidden = false;
+  if (!hits.length) { box.replaceChildren(Object.assign(el("div", "fh"), {textContent: `No tmux history matches for “${q}”`})); return }
+  box.replaceChildren(Object.assign(el("div", "fh"), {textContent: `${hits.length}${hits.length === 100 ? "+" : ""} tmux history match${hits.length === 1 ? "" : "es"} (click to copy)`}),
+    ...hits.map(([ln, tx]) => {
+      const b = el("button"); b.type = "button";
+      b.append(Object.assign(el("span", "fln"), {textContent: String(ln)}), Object.assign(el("span", "ftx"), {textContent: tx.trim()}));
+      b.onclick = () => { post({cmd: "copy", text: tx}); toast("Copied history line") };
+      return b;
+    }));
 }
 $("fq").oninput = () => { clearTimeout(fndT); fndT = 0; if (!cur || cur.focus.t.buffer.active.length <= 500) findScan(); else fndT = setTimeout(() => { fndT = 0; findScan() }, 100) };
 $("fq").onkeydown = e => {
-  if (e.key === "Enter") findGo(e.shiftKey ? -1 : 1);
+  if (e.key === "Enter" && e.altKey) findHistory();
+  else if (e.key === "Enter") findGo(e.shiftKey ? -1 : 1);
   else if (e.key === "Escape") find(false);
   else return;
   e.preventDefault(); e.stopPropagation();
 };
+$("fhist").onclick = findHistory;
 $("fprev").onclick = () => findGo(-1); $("fnext").onclick = () => findGo(1); $("fx").onclick = () => find(false);
 
 function looked(out){  // claude -p's answer to a restyle: a JSON object of colors, maybe wrapped in prose or a fence
@@ -2697,7 +3183,7 @@ function ping(p, what, text, why){
   if (document.hasFocus()) return toast(done ? `${ws} finished` : what === "says" ? `${ws} says` : why && why !== "Asking" ? `${ws} ${what}` : `${ws} is asking a question`, {sub: String(text).slice(0, 120), act: ["Show", () => focusPane(p)]});
   post({cmd: "notify", title: `${ws}: ${what}`, body: String(text).slice(0, 300)});
 }
-function badgeSync(){ const n = [...panes.values()].filter(p => p.bell && isAgent(p)).length, w = $("shead")?.querySelector(".wait");
+function badgeSync(){ const n = [...panes.values()].filter(p => p.bell && hasStatus(p)).length, w = $("shead")?.querySelector(".wait");
   if (w) { w.hidden = !n; w.innerHTML = g16("bell") + n; w.title = `${n} waiting on you: go to the first`; w.ariaLabel = w.title }  // ponytail: bell + count; the header has no room for "N waiting" beside the title
   if (n !== badgeSync.n) post({cmd: "badge", n: badgeSync.n = n}) }  // the Dock: agents waiting on you (hoisted: render runs during load)
 // a file dropped on a pane (or a pasted screenshot): the app writes it where that pane's shell runs and its path is pasted in
@@ -2767,8 +3253,27 @@ window.term = {
   exited: (id, code) => {
     const p = panes.get(id); if (!p) return;
     // ssh couldn't connect, or lost it (sleep, wifi): the session lives on remotely, so the pane (and the saved layout) stays
-    if (code === 255) { p.dead = true; render(); return p.t.write(`\r\n\x1b[2m[lost the connection to ${hostOf(p.tab.ws)}: press any key to reconnect]\x1b[0m`) }
+    if (code === 255) {
+      p.dead = true; clearTimeout(p.reconnT); p.reconnT = 0; clearTimeout(p.aliveT); p.aliveT = 0;
+      const h = hostOf(p.tab.ws), n = (p.reconnN || 0) + 1;
+      if (RECONN_BASE > 0 && n <= RECONN_MAX_TRIES) {
+        p.reconnN = n;
+        const delay = Math.min(30e3, RECONN_BASE * (1 << (n - 1)));
+        p.reconnT = setTimeout(() => { if (panes.has(p.id) && p.dead) reconnect(p) }, delay);
+        render();
+        return p.t.write(`\r\n\x1b[2m[lost the connection to ${h}: reconnecting in ${Math.round(delay / 1000)}s… or press any key]\x1b[0m`);
+      }
+      render(); return p.t.write(`\r\n\x1b[2m[lost the connection to ${h}: press any key to reconnect]\x1b[0m`);
+    }
     closePane(p);  // exit closes its pane; the last one hides the window, and T starts fresh
+  },
+  networkUp: () => {
+    const dead = [...panes.values()].filter(p => p.dead);
+    dead.forEach((p, idx) => {
+      if (idx === 0) reconnect(p, true);
+      else { clearTimeout(p.reconnT); p.reconnT = setTimeout(() => { if (panes.has(p.id) && p.dead) reconnect(p, true) }, idx * 150) }
+    });
+    if (dead.length) render();
   },
   closeTab: () => cur && (paneOf(cur).length > 1 ? closePane(cur.focus) : closeTab()),  // ⌘W: the focused pane first
   named: (key, name) => {
@@ -2783,6 +3288,7 @@ window.term = {
   restore,
   tree: o => { treeDone(o) },
   turn: o => turnRead(o),
+  history: (id, text) => showHistory(id, text),
   filed: (id, path) => { const p = panes.get(id); if (!p) return; if (!path) return toast("Couldn't copy the file over"); p.t.paste(shq(path) + " ");
     const tag = path.match(/-pasted-(\w+)\.\w+$/)?.[1];
     toast(`${tag && pasteTags.delete(tag) ? "Screenshot" : "File"} sent to ${hostOf(p.tab.ws) === "local" ? "this Mac" : hostOf(p.tab.ws)}`, {sub: path, act: ["Copy path", () => post({cmd: "copy", text: path})]}) },
@@ -2794,13 +3300,14 @@ window.term = {
     merge(); setTitle(); render(); if (!$("pal").hidden) palRender() },
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
   closeAll: () => { restored = false; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
-    panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null;
+    panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; lastScrollTab = lastScrollWs = null; return out },
   workspaces: o => { basementFoot(o?.usage); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false);
     Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {}); const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);
+    applyPaneEvents(o?.pane_events);
     setTitle(); render(); if (!$("pal").hidden) palRender(); autoRun() },
   palette: open => restored && palette(open),
 };

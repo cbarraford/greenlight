@@ -333,7 +333,9 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     }
     var panes = (primary?["panes"] as? [String: Any]) ?? [:]
     for (k, v) in (secondary?["panes"] as? [String: Any]) ?? [:] { panes[k] = v }
+    let pEvents = (primary?["pane_events"] as? [[String: Any]] ?? []) + (secondary?["pane_events"] as? [[String: Any]] ?? [])
     var out: [String: Any] = ["trees": merged, "panes": panes, "repoHosts": hosts]
+    if !pEvents.isEmpty { out["pane_events"] = pEvents }
     out["usage"] = usageOf(primary, secondary)
     let scan = primary?["scanned"] != nil ? primary : secondary  // the Basement footer's scan facts, all from one host: greenlight's, else the Mac's
     for k in ["ts", "scanned", "scan_error"] { out[k] = scan?[k] }
@@ -353,6 +355,7 @@ func treesToPublish(server: inout [String: Any]?, local: inout [String: Any]?, m
     // a host's first trees still coming: its sessions are unknown (terminal.html waits, and keeps an attached agent's tab)
     if merge && (server == nil && serverPending || local == nil && localPending) { obj?["hostsPending"] = true }
     server?["panes"] = nil; local?["panes"] = nil
+    server?["pane_events"] = nil; local?["pane_events"] = nil
     return obj
 }
 /// Pane states for a terminal page that just loads (`ready` replays the newest trees payload): every host's states from the current
@@ -369,6 +372,7 @@ struct PaneReplay {
     func replay(_ obj: [String: Any]?, now: Date = Date()) -> [String: Any]? {
         guard var o = obj else { return nil }
         o["panes"] = !panes.isEmpty && now.timeIntervalSince(at) <= 5 ? panes : nil
+        o["pane_events"] = nil  // never resurrect already-delivered/closed splits on window reload
         return o
     }
 }

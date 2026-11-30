@@ -1141,6 +1141,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         rescan()
         ensureLocalDashIfNeeded()
         if !uitest { hotKey() }
+        if !uitest && !selftest { startNetworkReconnect() }
         mainMenu()
         detached.forEach(detach)  // views the user gave their own windows last time
         reopenTermWindows()
@@ -2860,16 +2861,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let runMark = "\\033]6973;greenlight-run\\007"
     /// Fast PATH prefix so `/bin/sh -c` finds `tmux` and `python3` without spawning an outer login shell (`$SHELL -lc`).
     static let fastPathPrefix = #"PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/nix/var/nix/profiles/default/bin:$HOME/.nix-profile/bin:$PATH"; export PATH; "#
+    /// Printed just before tmux when the session didn't already exist (first open or post-reboot): lets Basement offer OSC 7577 resume.
+    static let freshMark = "\\033]6973;greenlight-fresh\\007"
     func paneCmd(session: String, cwd: String, on host: String, run: String = "", hooksHost: String? = nil) -> String {
+        let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"
         let go = { (arg: String) in "exec $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
+        let goNoTmux = { (arg: String) in "exec env \(envArgs) $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
         let inner = App.fastPathPrefix + (cwd.isEmpty ? "cd; " : "cd \(shellQuote(cwd)) 2>/dev/null || cd; ")
-            + (run.isEmpty ? "command -v tmux >/dev/null || exec $SHELL -l; "
+            + (run.isEmpty ? "command -v tmux >/dev/null || exec env \(envArgs) $SHELL -l; "
                 : "r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
                 + "elif \(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null; then f=/dev/null/live; "
                 + "elif f=$(mktemp \"${TMPDIR:-/tmp}/greenlight-run.XXXXXX\") && printf %s \"$r\" >| \"$f\"; then :; else [ -z \"$f\" ] || rm -f \"$f\"; f=; fi; "
-                + "printf '\(App.runMark)'; [ -n \"$f\" ] || \(go("$1"))\"$r\"; ")
-            + "unset TMUX; printf '\(App.tmuxMark)'; exec \(App.tmux) start-server \\; "  // unset TMUX: a launch from inside tmux would refuse to nest; -A attaches a live session read-write
-            + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ") + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\""
+                + "printf '\(App.runMark)'; [ -n \"$f\" ] || \(goNoTmux("$1"))\"$r\"; ")
+            + "unset TMUX; printf '\(App.tmuxMark)'; "  // unset TMUX: a launch from inside tmux would refuse to nest; -A attaches a live session read-write
+            + "\(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null || printf '\(App.freshMark)'; "
+            + "exec \(App.tmux) start-server \\; "
+            + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
+            + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
             + (run.isEmpty ? "" : " " + shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$f\"" + shellQuote("'"))  // -A onto a live session: tmux ignores it
         if host.isEmpty || host == "local" { return inner }
         return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote("exec sh -c " + shellQuote(inner)))"
@@ -3005,6 +3013,35 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             for chunk in queued { p.write(chunk) }
         }
         if muxSlot == nil { ptyPendingIn[id] = nil }
+    }
+    var netMonitor: NWPathMonitor?, wakeObs: NSObjectProtocol?, wakeWork: DispatchWorkItem?, wasNetDown = false, lastNetIfaces: [String]?
+    var historyProcs = [String: Process]()
+    /// Reconnect dropped remote Basement panes automatically after Mac wake, network recovery, or interface handoff.
+    func startNetworkReconnect() {
+        guard netMonitor == nil else { return }
+        wakeObs = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.scheduleNetworkReconnect()
+        }
+        let mon = NWPathMonitor()
+        mon.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let satisfied = path.status == .satisfied
+            if !satisfied { self.wasNetDown = true; return }
+            let ifaces = path.availableInterfaces.map(\.name)
+            let changed = self.lastNetIfaces != nil && self.lastNetIfaces != ifaces
+            self.lastNetIfaces = ifaces
+            if self.wasNetDown || changed { self.wasNetDown = false; self.scheduleNetworkReconnect() }
+        }
+        mon.start(queue: .main)  // serial main queue: strict FIFO ordering and no cross-thread hops
+        netMonitor = mon
+    }
+    func scheduleNetworkReconnect() {
+        wakeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.termWebs.forEach { $0.callJS("window.term && term.networkUp", []) }
+        }
+        wakeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
     var termLoaded = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
     /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (the page names its buttons after it).
@@ -3155,6 +3192,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 let o = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? ["session": session, "error": "exit \(code)"]
                 web?.callJS("window.term && term.turn", [o])
             })
+        case "history":  // ⌘F History: capture newest 2 MB of unwrapped tmux scrollback for unified search
+            guard let session, let at = paneTarget(b["ws"] as? String ?? "") else { return }
+            historyProcs.removeValue(forKey: id)?.terminate()
+            var out = ""
+            historyProcs[id] = ssh("\(App.tmux) capture-pane -p -J -S -10000 -t \(shellQuote("=" + session + ":")) 2>/dev/null | tail -c 2000000", on: at.host,
+                onLine: { if out.utf8.count < 2_100_000 { out += String($0.suffix(500_000)) + "\n" } },
+                onExit: { [weak self, weak web] _ in
+                    self?.historyProcs.removeValue(forKey: id)
+                    web?.callJS("window.term && term.history", [tid, out])
+                })
         case "suggest":  // the sidebar card's next-step button: dash.py suggest (cached per state), answered with term.suggest
             if let name = b["name"] as? String, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil { suggest(name) }
         case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff <path>, answered with term.tree(json)
@@ -3186,6 +3233,32 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case "dwimUndo": greenlight.undoToast((b["id"] as? String).flatMap(UUID.init(uuidString:)))
         case "url":  // a link in a terminal: web links only, the output isn't ours to trust
             if let u = URL(string: b["url"] as? String ?? ""), ["http", "https"].contains(u.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(u) }
+        case "openFile":  // OSC 8 file:// hyperlink or file:line reference: open in Zed/Cursor/VS Code on that host
+            guard let at = paneTarget(b["ws"] as? String ?? "") else { return }
+            guard let (bid, app, _) = editorApp() else { return toastTerm(web, "No Zed, Cursor or VS Code installed") }
+            var rawPath = (b["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawPath.lowercased().hasPrefix("file://") {
+                guard let u = URL(string: rawPath) ?? rawPath.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
+                      u.scheme?.lowercased() == "file", (u.host ?? "").isEmpty || u.host?.lowercased() == "localhost" else {
+                    return toastTerm(web, "Couldn't open \(rawPath.prefix(200))")
+                }
+                rawPath = u.path
+            }
+            let liveCwd = (b["cwd"] as? String).flatMap { normalizePosixPath($0) } ?? ""
+            let baseCwd = !liveCwd.isEmpty ? liveCwd : at.cwd
+            let localHome = isLocalHost(at.host) ? NSHomeDirectory() : nil
+            let intOpt: (Any?) -> Int? = { ($0 as? Int) ?? ($0 as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : Int(exactly: $0) } }
+            guard let norm = normalizePosixPath(rawPath, cwd: baseCwd, localHome: localHome),
+                  let target = editorOpenFile(bid: bid, host: at.host, path: norm, line: intOpt(b["line"]), col: intOpt(b["col"])) else {
+                return toastTerm(web, "Couldn't open \(rawPath.prefix(200))")
+            }
+            switch target {
+            case .folder(let dir): NSWorkspace.shared.open([URL(fileURLWithPath: dir)], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            case .zedCLI(let arg):
+                let p = Process(); p.executableURL = app.appendingPathComponent("Contents/MacOS/cli"); p.arguments = ["--", arg]
+                p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; try? p.run()
+            case .url(let u): NSWorkspace.shared.open(u)
+            }
         case "settings":  // the hover card's "Edit <repo>'s prompt…"
             if let r = b["repo"] as? String, r.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil, !r.hasPrefix(".") {
                 let k = b["kind"] as? String ?? "", kind = RulesStore.kinds.contains { $0.0 == k } ? "/" + k : ""
@@ -3750,6 +3823,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         tunnels.values.forEach { $0.terminate() }
         termBridge.stopAll()
         sshMux.stopAll()
+        historyProcs.values.forEach { $0.terminate() }; historyProcs.removeAll()
+        wakeWork?.cancel(); wakeWork = nil
+        netMonitor?.cancel(); netMonitor = nil
+        if let o = wakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObs = nil }
         dashProc?.terminate(); dashProc = nil
         localDashProc?.terminate(); localDashProc = nil
         greenlight.outboxProc?.terminate(); greenlight.outboxProc = nil

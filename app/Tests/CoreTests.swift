@@ -686,6 +686,30 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           editorOpen(bid: zed, host: "devbox", cwd: "/srv/u/w/a") == .zedCLI("ssh://devbox/srv/u/w/a")
           && editorOpen(bid: vs, host: "devbox", cwd: "/srv/u/w/a") == URL(string: "vscode://vscode-remote/ssh-remote+devbox/srv/u/w/a").map(EditorOpen.url)
           && editorOpen(bid: cursor, host: "devbox", cwd: "/srv/u/my w") == URL(string: "cursor://vscode-remote/ssh-remote+devbox/srv/u/my%20w").map(EditorOpen.url))
+    check("Open file in editor: supports line/col locally and over SSH, percent-encodes Zed ssh://, preserves remote /tmp, rejects traversal or relative paths",
+          normalizePosixPath("/tmp/a/./b.py") == "/tmp/a/b.py"
+          && normalizePosixPath("src/app.py", cwd: "/srv/repo") == "/srv/repo/src/app.py"
+          && normalizePosixPath("~/notes.md", localHome: "/opt/test-home") == "/opt/test-home/notes.md"
+          && normalizePosixPath("~/notes.md", localHome: nil) == nil
+          && normalizePosixPath("../etc/passwd", cwd: "/srv/repo") == nil
+          && editorOpenFile(bid: zed, host: "local", path: "/w/a/foo.py", line: 42, col: 5) == .zedCLI("/w/a/foo.py:42:5")
+          && editorOpenFile(bid: zed, host: "devbox", path: "/srv/my dir/a.py", line: 3) == .zedCLI("ssh://devbox/srv/my%20dir/a.py:3")
+          && editorOpenFile(bid: vs, host: "local", path: "/w/a/foo.py", line: 10) == URL(string: "vscode://file/w/a/foo.py:10").map(EditorOpen.url)
+          && editorOpenFile(bid: vs, host: "local", path: "/w/a/foo.py", line: nil, col: 9) == URL(string: "vscode://file/w/a/foo.py").map(EditorOpen.url)
+          && editorOpenFile(bid: cursor, host: "devbox", path: "/srv/a.swift", line: 7) == URL(string: "cursor://vscode-remote/ssh-remote+devbox/srv/a.swift:7").map(EditorOpen.url)
+          && editorOpenFile(bid: zed, host: "local", path: "rel/foo.py") == nil
+          && editorOpenFile(bid: zed, host: "local", path: "/w/../etc/passwd") == nil)
+    do {
+        var peSrv: [String: Any]? = ["trees": [], "panes": [:], "pane_events": [["op": "split", "session": "mc-s1"]]]
+        var peMac: [String: Any]? = ["trees": [], "panes": [:], "pane_events": [["op": "split", "session": "mc-m1"]]]
+        let pub = treesToPublish(server: &peSrv, local: &peMac, merge: true, primaryHost: "devbox")
+        let pr = PaneReplay()
+        let rep = pr.replay(pub)
+        check("config: treesToPublish merges pane_events once and PaneReplay strips them on reload",
+              (pub?["pane_events"] as? [[String: Any]])?.count == 2
+              && peSrv?["pane_events"] == nil && peMac?["pane_events"] == nil
+              && rep?["pane_events"] == nil)
+    }
     check("a dropped file's name: tagged, plain characters, 80 at most, never hidden or empty",
           droppedFileName("pasted.png", tag: "ab12cd34") == "ab12cd34-pasted.png"
           && droppedFileName("my file;$(rm -rf).txt", tag: "t") == "t-my_file___rm_-rf_.txt"
