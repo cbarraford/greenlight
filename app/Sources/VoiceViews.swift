@@ -1051,15 +1051,85 @@ func idleBoard(_ pucks: [[String: Any]], now: Date = Date()) -> [String: Any]? {
 /// What the stage does with a navigation (#208): the page itself loads; a click you made in the stage's own frame on a web link
 /// opens it in the browser; a click on an option button (greenlight-option:N, the index only) sends that option; anything
 /// else, a click inside Chief's sandboxed page included, is cancelled and does nothing.
-enum StageNavDecision: Equatable { case allow, cancel, open(URL), option(Int) }
+/// Feature #14: a workspace link (greenlight-ws:N) opens that workspace in Center, greenlight-basement:N in the Basement, and
+/// greenlight-attach:N puts it in Chief's context dock. N is only an index into the list the app sent the page (`StageTargets`),
+/// so a link never carries a name, a path or a command; the index is checked again against that list when it's used.
+enum StageWsAction: String, CaseIterable { case open = "greenlight-ws", basement = "greenlight-basement", attach = "greenlight-attach" }
+enum StageNavDecision: Equatable { case allow, cancel, open(URL), option(Int), ws(StageWsAction, Int) }
 let stageOptionScheme = "greenlight-option"
+/// The most workspaces the stage links to; the page drops any index at or past it too.
+let stageTargetCap = 256
+/// `scheme:N` with N one to three plain digits under `cap`, else nil: no sign, no space, no `//`, no query.
+func stageIndex(_ u: URL, _ scheme: String, cap: Int) -> Int? {
+    guard u.scheme == scheme else { return nil }
+    let rest = u.absoluteString.dropFirst(scheme.count + 1)
+    guard (1...3).contains(rest.count), rest.allSatisfy({ $0.isASCII && $0.isNumber }), let i = Int(rest), i < cap else { return nil }
+    return i
+}
 func stageNavDecision(_ u: URL?, stagePath: String?, clicked: Bool, mainFrame: Bool) -> StageNavDecision {
     guard let u else { return .cancel }
     if u.scheme == "about" || (u.scheme == "file" && u.path == stagePath) { return .allow }
     guard clicked, mainFrame else { return .cancel }
     if ["http", "https"].contains(u.scheme?.lowercased() ?? ""), u.host?.isEmpty == false { return .open(u) }
-    if u.scheme == stageOptionScheme, let i = Int(u.absoluteString.dropFirst(stageOptionScheme.count + 1)), (0..<6).contains(i) { return .option(i) }
+    if let i = stageIndex(u, stageOptionScheme, cap: 6) { return .option(i) }
+    for a in StageWsAction.allCases { if let i = stageIndex(u, a.rawValue, cap: stageTargetCap) { return .ws(a, i) } }
     return .cancel
+}
+/// The workspaces the stage may link to (#14), held by the app. `names` only grows while a page lives (a new workspace takes the
+/// next index, one that's gone keeps its own), so a link on a card drawn earlier still goes where it said. `keys` is what the
+/// page gets: each workspace's full name, its short name and its MR ref, when only one workspace has it.
+struct StageTargets: Equatable {
+    private(set) var names = [String]()
+    func name(_ i: Int) -> String? { names.indices.contains(i) ? names[i] : nil }
+    /// The snapshot's workspaces added (in its order, up to the cap) and the page's map for them.
+    mutating func update(_ pucks: [[String: Any]]) -> [String: Int] {
+        for p in pucks { if let n = p["name"] as? String, !n.isEmpty, !names.contains(n), names.count < stageTargetCap { names.append(n) } }
+        var keys = [String: Int](), torn = Set<String>()
+        func add(_ k: String, _ i: Int) { guard !k.isEmpty else { return }; if let was = keys[k], was != i { torn.insert(k) } else { keys[k] = i } }
+        for p in pucks {
+            guard let n = p["name"] as? String, let i = names.firstIndex(of: n) else { continue }
+            add(n, i)
+            if let short = n.split(separator: "/").last.map(String.init), short != n { add(short, i) }
+            if let ref = (p["mr"] as? [String: Any])?["ref"] as? String { add(ref, i) }
+        }
+        torn.forEach { keys[$0] = nil }  // two workspaces answer to it: no link, not a guess
+        return keys
+    }
+}
+/// A card as Markdown, for the canvas's Copy Markdown (#14): Chief's screen text as written, a table as a pipe table, the
+/// other templates as lists. Text only, as the page draws it.
+func stageMarkdown(_ f: String, _ arg: Any) -> String {
+    let o = arg as? [String: Any] ?? [:], s = { (k: String) in (o[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    let cell = { (v: Any) in "\(v)".replacingOccurrences(of: "|", with: "\\|").replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ") }
+    switch f {
+    case "stage.text": return [s("lead"), s("md")].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    case "stage.html": return (arg as? String) ?? ""
+    case "stage.spec", "stage.chart": break
+    default: return ""
+    }
+    var out = [String]()
+    let eye = !s("eyebrow").isEmpty ? s("eyebrow") : s("sub")
+    if !eye.isEmpty { out.append("_\(eye)_") }
+    if !s("title").isEmpty { out.append("## \(s("title"))") }
+    if !s("stat").isEmpty { out.append("**\(s("stat"))**") }
+    if let cols = o["columns"] as? [Any], !cols.isEmpty, let rows = o["rows"] as? [[Any]] {
+        out.append((["| " + cols.map(cell).joined(separator: " | ") + " |", "|" + cols.map { _ in "---|" }.joined()]
+                    + rows.map { r in "| " + (0..<cols.count).map { $0 < r.count ? cell(r[$0]) : "" }.joined(separator: " | ") + " |" }).joined(separator: "\n"))
+    }
+    let line = { (d: [String: Any], k: String, rest: [String]) -> String in
+        "- **\(d[k] as? String ?? "")**" + rest.compactMap { (d[$0] as? String).flatMap { $0.isEmpty ? nil : " · " + $0 } }.joined() }
+    for (key, k, rest) in [("items", "label", ["detail"]), ("stages", "label", ["state", "detail"]), ("files", "path", [])] {
+        guard let xs = o[key] as? [[String: Any]], !xs.isEmpty else { continue }
+        out.append(xs.map { key == "files" ? "- `\($0["path"] as? String ?? "")` +\($0["add"] ?? 0) −\($0["del"] ?? 0)" : line($0, k, rest) }.joined(separator: "\n"))
+    }
+    for sec in o["sections"] as? [[String: Any]] ?? [] {
+        out.append("### \(sec["label"] as? String ?? "")\n" + (sec["rows"] as? [[String: Any]] ?? []).map { line($0, "ref", ["title", "age", "why"]) }.joined(separator: "\n"))
+    }
+    if let labels = o["labels"] as? [Any], let series = o["series"] as? [[String: Any]] {
+        out.append(series.map { sr in "- **\(sr["name"] as? String ?? "")**: " + zip(labels, sr["values"] as? [Any] ?? []).map { "\($0) \($1)" }.joined(separator: ", ") }.joined(separator: "\n"))
+    }
+    if !s("note").isEmpty { out.append("_\(s("note"))_") }
+    return out.joined(separator: "\n\n")
 }
 /// Each MR the snapshot knows, by its ref (!12, #34), as the stage's status chip (#208): a tone the page has a glyph for and a
 /// short label. The tone reads as dwim.py's tables do: failed CI, conflicts or a crash are bad, CI on its way is now, merged or
@@ -1419,6 +1489,8 @@ func voiceTalkLabel(_ t: Talk, micMuted: Bool = false) -> String {
 func micMenuTitle(muted: Bool) -> String { muted ? "Unmute Microphone" : "Mute Microphone" }
 /// Every look's hint line while the mic is muted, whoever has the floor.
 let mutedHint = "mic muted · ⇧⌘M unmutes"
+/// Push to talk's hint while the mic waits for you (#14).
+func pttHint(_ key: Int = Voice.pttKey) -> String { "hold \(key == kVK_Space ? "Space" : "the talk key") or the talk button to talk" }
 /// Whether talking over the voice cuts it off: only with echo cancellation (else the mic hears the voice itself), and GPT-Live
 /// takes turns on its own whatever "Interrupt by talking" says.
 func voiceInterruptible(live: Bool, vp: Bool, bargeIn: Bool) -> Bool { vp && (live || bargeIn) }
@@ -1427,7 +1499,7 @@ struct Live {
     let v: Voice, c: Core
     var talk: Talk { voiceTalk(speaking: v.speaking > 0, thinking: c.run != nil, micMuted: v.micMuted) }
     var label: String { voiceTalkLabel(talk, micMuted: v.micMuted) }
-    var hint: String { v.micMuted ? mutedHint : talk == .speaking ? (!v.fallback.isEmpty && !v.isLive ? "Apple's voice: \(v.fallback)" : voiceInterruptible(live: v.isLive, vp: v.vp, bargeIn: v.bargeIn) ? "talk to interrupt" : "speaking") : talk == .thinking ? "say “stop” to cancel" : "say “goodbye” to end voice mode" }
+    var hint: String { v.micMuted ? (v.pttOn ? pttHint() : mutedHint) : talk == .speaking ? (!v.fallback.isEmpty && !v.isLive ? "Apple's voice: \(v.fallback)" : voiceInterruptible(live: v.isLive, vp: v.vp, bargeIn: v.bargeIn) ? "talk to interrupt" : "speaking") : talk == .thinking ? "say “stop” to cancel" : "say “goodbye” to end voice mode" }
     var heard: String { v.captions ? v.heard : "" }
     var frac: Double { c.ctxFull }
     var pct: Int { Int((frac * 100).rounded()) }
@@ -1471,13 +1543,76 @@ struct StageView: View {
             if l.id == "phosphor" { PhosphorLook(s: s, l: l) } else { DefaultLook(s: s, l: l) }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) { DwimToastBar(c: c, l: l).padding(.horizontal, DS.Space.s12).padding(.bottom, DS.Space.s8); StageFiles(c: c, l: l) }
+            VStack(spacing: 0) { DwimToastBar(c: c, l: l).padding(.horizontal, DS.Space.s12).padding(.bottom, DS.Space.s8); StageFiles(c: c, l: l); StageQuickBar(v: v, c: c, l: l) }
                 .animation(.easeOut(duration: DS.Duration.fast), value: c.toast)
         }
         .background(hx(l.page))
         .overlay { DropArea(c: c) }  // files dragged anywhere on the stage go with what you say next, as on the chat
         .overlay { if c.dropping { StageDropHint(l: l) } }
         .environment(\.colorScheme, l.dark ? .dark : .light)
+    }
+}
+
+/// The stage's foot (#14): type or paste a branch name, an MR number or a stack trace into the voice session without leaving it
+/// (Return sends, ⌥Return a new line), the mic's mode (open mic or push to talk) and, in push to talk, the button you hold to talk.
+struct StageQuickBar: View {
+    @ObservedObject var v: Voice
+    @ObservedObject var c: Core
+    let l: Look
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    var mono: Bool { l.id == "phosphor" }
+    var r: CGFloat { mono ? 0 : DS.Radius.sm }
+    var body: some View {
+        HStack(spacing: DS.Space.s8) {
+            modeButton
+            TextField("Type or paste for \(c.name)", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain).font(ds(DS.TypeRole.body, mono: mono)).foregroundColor(hx(l.text)).lineLimit(1...5)
+                .focused($focused).onSubmit(send)
+                .padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4).frame(minHeight: DS.Layout.controlHeightMd)
+                .background(RoundedRectangle(cornerRadius: r).fill(hx(l.page)))
+                .overlay(RoundedRectangle(cornerRadius: r).stroke(focused ? hx(l.accent) : hx(l.line), style: StrokeStyle(lineWidth: 1, dash: mono ? [4, 3] : [])))
+                .accessibilityLabel("Type or paste for \(c.name)").accessibilityHint("Return sends it as your next turn")
+            if v.pttOn { holdButton }
+            Button(action: send) {
+                Image(ds: "arrow-up", size: iconSize(DS.TypeRole.body.size)).frame(width: DS.Layout.controlHeightMd, height: DS.Layout.controlHeightMd).contentShape(Rectangle())
+            }.buttonStyle(.plain).foregroundColor(blank ? hx(l.dim).opacity(0.5) : hx(l.text)).disabled(blank)
+                .help("Send to \(c.name) (Return)").accessibilityLabel("Send")
+        }.padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8)
+            .background(hx(l.stage)).overlay(alignment: .top) { Rectangle().fill(hx(l.line)).frame(height: 1) }
+    }
+    var blank: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    func send() {
+        guard !blank else { return }
+        v.typed(draft); draft = ""
+        if v.pttOn { focused = false }  // hand the keys back so Space works as push to talk right away
+    }
+    /// Open mic or push to talk, as a quiet button that switches between them (GPT-Live: open mic only).
+    var modeButton: some View {
+        Button { v.ptt.toggle() } label: {
+            HStack(spacing: DS.Space.s4) {
+                Text(v.pttOn ? "Push to talk" : "Open mic").font(ds(DS.TypeRole.label, mono: mono)).lineLimit(1).fixedSize()
+                Image(ds: "chevron-up-down", size: iconSize(DS.TypeRole.label.size))
+            }.padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightMd).contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundColor(hx(l.dim)).disabled(v.isLive && v.on)
+            .help(v.isLive && v.on ? "GPT-Live takes turns on its own: open mic only" : v.pttOn ? "Switch to open mic: it hears you whenever you talk" : "Switch to push to talk: it hears you only while you hold to talk")
+            .accessibilityLabel("Mic mode: \(v.pttOn ? "push to talk" : "open mic")").accessibilityHint("Switches the mic mode")
+    }
+    /// Held: the mic listens; let go: what it heard goes. Space (with no text field focused) does the same.
+    var holdButton: some View {
+        HStack(spacing: DS.Space.s4) {
+            Image(ds: v.holding ? "waveform" : "mic", size: iconSize(DS.TypeRole.label.size))
+            Text(v.holding ? "Listening" : "Hold to talk").font(ds(DS.TypeRole.label, mono: mono)).lineLimit(1).fixedSize()
+        }.padding(.horizontal, DS.Space.s12).frame(height: DS.Layout.controlHeightMd)
+            .foregroundColor(v.holding ? hx(l.text) : hx(l.dim))
+            .background(RoundedRectangle(cornerRadius: r).fill(v.holding ? hx(l.accent).opacity(mono ? 0.25 : 0.18) : hx(l.card)))
+            .overlay(RoundedRectangle(cornerRadius: r).stroke(v.holding ? hx(l.accent) : .clear))
+            .scaleEffect(v.holding ? 0.97 : 1)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { _ in v.pttDown() }.onEnded { _ in v.pttUp() })
+            .help("Hold to talk; let go to send. Or hold \(Voice.pttKey == kVK_Space ? "Space" : "the talk key").")
+            .accessibilityElement(children: .ignore).accessibilityLabel(v.holding ? "Listening, release to send" : "Hold to talk")
+            .accessibilityAddTraits(.isButton).accessibilityAction { v.holding ? v.pttUp() : v.pttDown() }
     }
 }
 

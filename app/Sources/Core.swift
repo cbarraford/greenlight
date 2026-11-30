@@ -457,6 +457,21 @@ final class Core: ObservableObject {
     @Published var chatOut = ud.bool(forKey: "chatOut") { didSet { ud.set(chatOut, forKey: "chatOut") } }  // in its own window, not the right pane
     var popChat: (Bool) -> Void = { _ in }  // true: its own window; false: back in the right pane
     var openPage: (String) -> Void = { _ in }  // show a workspace's page in the dashboard (the inbox's Open workspace)
+    var openBasement: (String) -> Void = { _ in }  // a worktree's path: the Basement on it (the dashboard's Basement button)
+    var dockWorkspace: (String) -> Void = { _ in }  // a workspace's name: into this window's context dock, as a ⌘-click on its hex
+    /// A workspace link on the stage or the canvas (#14), by the name the app's own list has at the index you clicked: its page
+    /// in Center, the Basement on it, or into Chief's context. A name the snapshot no longer has does nothing.
+    func stageAct(_ a: StageWsAction, _ name: String?) {
+        guard let name, let p = pucks.first(where: { $0["name"] as? String == name }) else { return }
+        switch a {
+        case .open: openPage(name)
+        case .basement:
+            guard let path = p["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") else { return }
+            openBasement(path)
+        case .attach: dockWorkspace(name)
+        }
+        Diag.event("action", ["cmd": "stage_" + String(a.rawValue.dropFirst("greenlight-".count))])  // which link, never which workspace
+    }
     @Published var missed = 0  // replies and pings that landed while the chat was hidden: the dashboard toggle's badge
     @Published var greenlightEveryLoading = false  // the schedule is being read; greenlightEveryNote says why the last read or save failed
     @Published var ctxOpen = false  // the chat footer's Context popover

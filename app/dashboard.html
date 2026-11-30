@@ -3885,6 +3885,7 @@ window.mc = {
   },
   openPage(name){ openPage(name) },
   undock(key){ ui.dock = ui.dock.filter(d => d.key !== key); renderDock(); if (ui.snap) renderMain() },  // × on the chat's chip
+  dock(name){ const p = puckOf(name); if (!p || inDock(p)) return; ui.dock = [...ui.dock, {key: p.name, item: ui.dk[p.name] || p}]; dockSync() },  // the stage's attach link (#14)
   builds(b){ ui.builds = b; footer() },
   suggest(r){ ui.sug[r.name] = r.error ? {error: r.error, sig: (puckOf(r.name) || {}).sig} : r;
     if (ui.autorun.delete(r.name)) { if (r.prompt) runFor(r.name, r.prompt); else acted(r.name, r.error || "greenlight found no next step") }  // the hover card's Next step was waiting on it

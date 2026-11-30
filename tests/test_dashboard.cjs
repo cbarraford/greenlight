@@ -1095,6 +1095,15 @@ test("dock: clicking a docked workspace opens it, its × takes it out of the cha
   assert.equal(await page.evaluate(() => ui.dock.length), 0);
 });
 
+test("dock: the voice stage's attach link (mc.dock) docks a workspace once, by name, and tells the chat; an unknown name does nothing", async page => {
+  await page.evaluate(() => { ui.dock = []; renderDock(); mc.dock("plan-b"); mc.dock("plan-b"); mc.dock("nope"); mc.dock("<img src=x onerror=alert(1)>") });
+  assert.deepEqual(await page.evaluate(() => ui.dock.map(d => d.key)), ["plan-b"]);
+  const ctx = (await posts(page, "context")).pop();
+  assert.deepEqual(ctx.items.map(i => i.key), ["plan-b"]);
+  assert.match(ctx.items[0].text, /workspace plan-b/);
+  assert.equal(await page.locator("#dock .dslot.full").count(), 1);
+});
+
 test("list: Enter or Space on a row opens it; Enter on its Answer button doesn't also open the row", async page => {
   await page.evaluate(() => { ui.view = "list"; render() });
   await page.focus('.lrow[data-name="plan-b"]'); await page.keyboard.press(" ");

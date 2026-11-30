@@ -1091,6 +1091,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.web(showing: "hex").callJS("window.mc && mc.openPage", [name])
             if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
         }
+        greenlight.openBasement = { [weak self] path in self?.toWorkspace(path) }
+        greenlight.dockWorkspace = { [weak self] name in  // the stage's attach link (#14): the dashboard docks it, and tells the chat
+            guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            self.web(showing: "hex").callJS("window.mc && mc.dock", [name])
+        }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
         greenlight.unattach = { [weak self] key in
             let k = (try? JSONSerialization.data(withJSONObject: [key])).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
@@ -1107,6 +1112,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let self, self.capture == nil, let tv = e.window?.firstResponder as? NSTextView,
                   let c = tv.isDescendant(of: self.chat) ? self.greenlight : self.l1s.values.first(where: { tv.isDescendant(of: $0.chat) })?.c else { return e }
             if paste, !c.editingName && !c.inboxOpen && !c.settingsOpen && c.replyingTo == nil, c.pasteFiles() { return nil }  // in the composer only  // ⌘V of files or an image attaches them
+            if c.voice.on && !c.voice.transcript { return e }  // the stage's quick-type bar (#14): no composer history or vim keys there
             if c.historyKey(e, tv) {  // ↑↓ / ⌃R history and readline keys, ahead of vim (whose ⌃R would be redo)
                 guard c.toEnd else { return nil }
                 c.toEnd = false
@@ -1124,6 +1130,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if !esc && passthrough.contains(Int(e.keyCode)) { return e }  // Enter still sends
             let k = esc ? "\u{1b}" : m == .control ? "^" + (e.charactersIgnoringModifiers ?? "") : e.characters ?? ""
             return c.vimKeys.key(k, tv) ? nil : e
+        }
+        pttMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] e in  // push to talk's hold key on the stage (#14)
+            guard let self, Int(e.keyCode) == Voice.pttKey else { return e }
+            let held = ([self.greenlight] + self.l1s.values.map(\.c)).filter { $0.voice.holding }
+            if e.type == .keyUp, !held.isEmpty { held.forEach { $0.voice.pttUp() }; return nil }  // let go wherever the keys went meanwhile
+            guard self.capture == nil, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  let w = e.window, let c = self.stageUnder(w), c.voice.pttOn else { return e }  // stageUnder: never while a text field has the keys
+            if e.type == .keyDown { if !e.isARepeat { c.voice.pttDown() } } else { c.voice.pttUp() }
+            return nil
         }
         floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (B2 → B1 → L1 → B2), ⌘↓ down, round the loop
             if let self, let panel = self.palettePanel, panel.isVisible, e.window === panel {
@@ -1631,7 +1646,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if case let a = agentsOf(pucks), a != greenlight.agents { greenlight.agents = a }
         greenlight.watched(pucks)
         greenlight.fed(pucks)
-        for l in l1s.values { l.c.pucks = pucks; l.c.agents = greenlight.agents; l.c.fed(pucks) }  // the watch is the main chat's
+        for l in l1s.values { l.c.pucks = pucks; l.c.voice.refs(pucks); l.c.agents = greenlight.agents; l.c.fed(pucks) }  // the watch is the main chat's
         for p in pucks where building.count < greenlight.designParallel {
             guard let name = p["name"] as? String, let sig = p["sig"] as? String, p["built"] as? Bool == false,
                   p["state"] as? String != "done", !building.contains(name), tried[name] != sig,
@@ -2621,6 +2636,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             l.picked = names.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
             l.pickOpen = open
             self.pushPicks(l.web)
+        }
+        c.openPage = { [weak l] name in
+            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            l?.web.callJS("window.mc && mc.openPage", [name])
+        }
+        c.openBasement = { [weak self] path in self?.toWorkspace(path) }
+        c.dockWorkspace = { [weak l] name in
+            guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            l?.web.callJS("window.mc && mc.dock", [name])
         }
         c.unattach = { [weak l] key in
             let k = (try? JSONSerialization.data(withJSONObject: [key])).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
@@ -4002,7 +4026,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// The next key press with a modifier, while the window is open, becomes the voice shortcut. Esc cancels.
     var capture: Any?
-    var vimMonitor: Any?, orbMonitor: Any?, floorMonitor: Any?
+    var vimMonitor: Any?, orbMonitor: Any?, floorMonitor: Any?, pttMonitor: Any?
     @objc func setShortcut() {
         show()
         recordShortcut()

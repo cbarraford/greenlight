@@ -112,22 +112,26 @@ final class Voice: NSObject, ObservableObject {
 
     final class StageNav: NSObject, WKNavigationDelegate, WKUIDelegate {  // the chat's canvas (#208) uses it too
         let stageURL: URL?
-        var ready = false, queued: String?
+        var ready = false, queued: String?, flushedQueue = false
         init(_ u: URL?) { stageURL = u }
         var loaded: (() -> Void)?  // a fresh page (the first, or one WebKit reloaded) has none of what was sent to the last
         func webView(_ w: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { ready = false }
         func webView(_ w: WKWebView, didFinish navigation: WKNavigation!) {
             ready = true
+            flushedQueue = queued != nil
             if let q = queued { queued = nil; w.evaluateJavaScript(q) }  // safety-ok: queued only by Voice.js() with JSONSerialization args
             loaded?()
+            flushedQueue = false
         }
         var option: ((Int) -> Void)?  // an option button you clicked (#208)
+        var ws: ((StageWsAction, Int) -> Void)?  // a workspace link you clicked (#14): its index only
         func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             switch stageNavDecision(a.request.url, stagePath: stageURL?.path, clicked: a.navigationType == .linkActivated, mainFrame: a.sourceFrame.isMainFrame) {
             case .allow: decisionHandler(.allow)
             case .cancel: decisionHandler(.cancel)
             case .open(let u): decisionHandler(.cancel); NSWorkspace.shared.open(u)  // in the browser, never in the stage
             case .option(let i): decisionHandler(.cancel); option?(i)
+            case .ws(let a, let i): decisionHandler(.cancel); ws?(a, i)
             }
         }
         func webView(_ w: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
@@ -146,7 +150,8 @@ final class Voice: NSObject, ObservableObject {
         let u = page("stage")
         let nav = StageNav(u); stageNav = nav
         nav.option = { [weak self] i in self?.pickOption(i) }
-        nav.loaded = { [weak self] in guard let self else { return }; self.refsSent = nil; if let c = self.core { self.refs(c.pucks) }; if self.on { self.pushVoiceFX(force: true) } }  // the chips and reactive state again (#208)
+        nav.ws = { [weak self] a, i in guard let self, self.on else { return }; self.core?.stageAct(a, self.targets.name(i)) }
+        nav.loaded = { [weak self] in guard let self else { return }; if self.stageNav?.flushedQueue != true { self.targets = StageTargets() }; self.targetsSent = nil; self.refsSent = nil; if let c = self.core { self.refs(c.pucks) }; if self.on { self.pushVoiceFX(force: true) } }  // the chips and reactive state again (#208)
         let v = WKWebView(frame: .zero, configuration: cfg)
         v.navigationDelegate = nav; v.uiDelegate = nav
         v.setValue(false, forKey: "drawsBackground")
@@ -186,8 +191,12 @@ final class Voice: NSObject, ObservableObject {
         let o = stageOptions[i]; stageOptions = []; js("stage.options", [[String]()])
         if let m = c.msgs.last(where: { !$0.options.isEmpty }), m.options.contains(o) { c.choose(m, o) } else { c.send(o) }  // as if you'd said it
     }
+    /// The workspaces the stage links to (#14): the app's list, and the page's map of it as last sent.
+    var targets = StageTargets(), targetsSent: [String: Int]?
     func refs(_ pucks: [[String: Any]]) {
-        guard on else { refsSent = nil; return }  // the stage gets the whole map again when voice mode next starts
+        guard on else { refsSent = nil; targetsSent = nil; return }  // the stage gets the whole map again when voice mode next starts
+        let keys = targets.update(pucks)
+        if keys != targetsSent || refsSent == nil { js("stage.targets", [keys]); targetsSent = keys }  // before the chips: they link as they come
         let now = refStatus(pucks)
         if let was = refsSent {
             let d = refPatch(was, now)
@@ -232,9 +241,12 @@ final class Voice: NSObject, ObservableObject {
         drawSeq += 1; shown = true; instantUp = true; idleStage = false; boardUp = false; put("stage.spec", [spec], by: "app", mark: (turnNo, nil))  // you picked it: never a turn's answer, so never timed
     }
 
-    private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?
+    private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?
     override init() {
         super.init()
+        resignObs = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.pttUp()  // the app lost the keys mid-hold: its key-up won't come, so let go now
+        }
         // Another Greenlight (Greenlight.app beside a dev copy, which shares its shortcut) started voice mode: one listens and speaks,
         // or each hears you, asks Chief on its own and says its own answer over the other's (one in Apple's voice when its Keychain says no)
         claimObs = DistributedNotificationCenter.default().addObserver(forName: voiceClaim, object: nil, queue: .main) { [weak self] n in
@@ -251,6 +263,7 @@ final class Voice: NSObject, ObservableObject {
     deinit {
         if let claimObs { DistributedNotificationCenter.default().removeObserver(claimObs) }
         if let audioObs { NotificationCenter.default.removeObserver(audioObs) }
+        if let resignObs { NotificationCenter.default.removeObserver(resignObs) }
     }
     /// The engine stopped itself (a headset in or out): start it again. If it won't, voice mode stops and says so, and the next start
     /// gets a new engine.
@@ -315,6 +328,7 @@ final class Voice: NSObject, ObservableObject {
                                                                          userInfo: ["at": self.claimedAt, "pid": Int(getpid())], deliverImmediately: true)
             Speech.shared.warm()  // a fresh try at a voice that failed last time
             if live { return self.openLive() }
+            if self.ptt { self.setMicMuted(true) }  // push to talk: nothing's heard until you hold to talk
             self.listen()
             self.listening()
         }}
@@ -404,6 +418,7 @@ final class Voice: NSObject, ObservableObject {
         }
         heard = t
         endTurn?.cancel()
+        if pttOn && holding { return }  // push to talk: release ends your turn, not a mid-sentence pause
         let w = DispatchWorkItem { [weak self] in self?.turn() }
         endTurn = w
         DispatchQueue.main.asyncAfter(deadline: .now() + pause, execute: w)  // ponytail: silence ends your turn; a turn-taking model if it cuts you off
@@ -412,7 +427,7 @@ final class Voice: NSObject, ObservableObject {
     func turn() {
         endTurn?.cancel()
         let t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-        listen()
+        if pttOn && !holding { heard = "" } else { listen() }  // push to talk on release: setMicMuted(true) follows, don't start a doomed recognizer
         guard !t.isEmpty, let c = core else { return }
         if let cmd = voiceCommand(t) { return run(cmd) }
         lastHeard = t
@@ -764,10 +779,51 @@ final class Voice: NSObject, ObservableObject {
     }
 
     func toggleMic() { setMicMuted(!micMuted) }
+
+    /// Push to talk (#14), kept in `ud`: the mic stays muted until you hold the stage's talk button or the hold key (Space, or
+    /// `pttKey`'s key code) with no text field focused; letting go sends what it heard. Apple's speech only: GPT-Live takes turns
+    /// on its own, and what it transcribes after a mute is dropped, so there it stays open mic.
+    @Published var ptt = ud.bool(forKey: "voicePTT") {
+        didSet { guard ptt != oldValue else { return }; ud.set(ptt, forKey: "voicePTT"); holding = false; pttGen += 1; if on && !isLive { setMicMuted(ptt) }; Diag.event("voice", ["ptt": ptt]) }
+    }
+    @Published private(set) var holding = false
+    var pttOn: Bool { ptt && !isLive }
+    static var pttKey: Int { (ud.object(forKey: "pttKey") as? Int).flatMap { (0..<128).contains($0) ? $0 : nil } ?? kVK_Space }
+    /// How long the mic keeps listening after you let go, so the last word's recognition lands before the turn goes.
+    static let pttTail = 0.35
+    private var pttGen = 0
+    func pttDown() {
+        guard on, pttOn, !holding else { return }
+        holding = true; pttGen += 1
+        if speaking > 0 { hush() }  // holding to talk cuts Chief off, as talking over it would
+        setMicMuted(false)
+    }
+    func pttUp() {
+        guard holding else { return }
+        holding = false
+        let g = pttGen
+        DispatchQueue.main.asyncAfter(deadline: .now() + Voice.pttTail) { [weak self] in
+            guard let self, g == self.pttGen, !self.holding, self.on, self.pttOn else { return }  // held again meanwhile: that hold owns it
+            if !self.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { self.turn() }
+            self.setMicMuted(true)
+        }
+    }
+    /// The stage's quick-type bar (#14): a branch name, an MR number or a pasted stack trace goes to Chief as your next turn,
+    /// as if said, without leaving voice mode. Commands ("stop", "go back") work typed too.
+    func typed(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard on, !t.isEmpty, let c = core else { return }
+        if let cmd = voiceCommand(t) { return run(cmd) }
+        if speaking > 0 { hush() }  // a new typed turn cuts Chief off, as talking or holding to talk does
+        lastHeard = t; caption = ""
+        c.spoken(t)
+        Diag.event("voice", ["typed": true])
+    }
     /// Mutes or unmutes the mic, only while voice mode is on (unmuting always works). Muting cuts the tap off first, then drops the
     /// recognition request and the half-heard turn with it, so nothing said while muted is transcribed or sent.
     func setMicMuted(_ m: Bool) {
         guard m != micMuted, on || !m else { return }
+        if m && holding { holding = false; pttGen += 1 }
         lock.lock(); micOff = m; if m { request = nil }; lock.unlock()
         micMuted = m
         live.mute(m)
@@ -786,6 +842,7 @@ final class Voice: NSObject, ObservableObject {
     var idle: Bool { !on && !starting && !ending && !vp && !engine.isRunning }
     func stopAll() {
         startGen += 1; starting = false  // and any start still retrying
+        holding = false; pttGen += 1
         hush(); clearStatus(); endStream(); instantUp = false  // a send still on its way doesn't land on the next voice mode's stage
         voiceFxState = ""; voiceFxEnergy = -1
         if stageWebLoaded && stageNav?.ready == true { stageWeb.callJS("stage.voice", ["off", 0]) }
@@ -1537,8 +1594,20 @@ final class Canvas: ObservableObject {
         }
     }
     @Published var fresh = false  // drawn while collapsed: its header says so
-    @Published var height: CGFloat = Canvas.tallest  // the panel's body: its content's height, up to `tallest`
-    static let tallest: CGFloat = 280, shortest: CGFloat = 96
+    @Published var height: CGFloat = Canvas.preferredHeight ?? Canvas.tallest  // the panel's body: the height you dragged it to, else its content's, up to `tallest`
+    static let tallest: CGFloat = 280, shortest: CGFloat = 96, tallestDragged: CGFloat = 720
+    /// The height you dragged the panel to (#14), kept; nil: it fits its content.
+    static var preferredHeight: CGFloat? { let h = ud.double(forKey: "canvasHeight"); return h > 0 ? canvasHeight(CGFloat(h)) : nil }
+    /// Drags the panel to `h` (clamped); nil goes back to fitting its content.
+    func prefer(_ h: CGFloat?) {
+        ud.set(h.map { Double(canvasHeight($0)) } ?? 0, forKey: "canvasHeight")
+        if let h { height = canvasHeight(h); core?.canvasTick += 1 } else { fit() }
+    }
+    /// The latest card drawn (#14): Copy Markdown copies it, Pop out shows it in its own window.
+    private(set) var last: (f: String, arg: Any)?
+    var markdown: String { last.map { stageMarkdown($0.f, $0.arg) } ?? "" }
+    private var targets = StageTargets()
+    private var pop: CanvasPopout?
     weak var core: Core?
     private var nav: Voice.StageNav?, pending = [(String, [Any])]()
     var queued: Int { pending.count }  // calls waiting for the page (tests)
@@ -1551,6 +1620,7 @@ final class Canvas: ObservableObject {
         cfg.websiteDataStore = .nonPersistent()
         UITestServer.installErrorCollector(cfg)
         let u = page("stage"), n = Voice.StageNav(u); nav = n
+        n.ws = { [weak self] a, i in guard let self else { return }; self.core?.stageAct(a, self.targets.name(i)) }
         let v = WKWebView(frame: .zero, configuration: cfg)  // no message handlers: nothing on the canvas can reach the app
         v.navigationDelegate = n; v.uiDelegate = n
         v.setValue(false, forKey: "drawsBackground")
@@ -1559,7 +1629,7 @@ final class Canvas: ObservableObject {
         return v
     }()
     func draw(_ f: String, _ arg: Any) {
-        has = true; pending.append((f, [arg])); if collapsed { fresh = true }
+        has = true; last = (f, arg); pending.append((f, [arg])); if collapsed { fresh = true }
         if nav?.ready == true { flush() } else { _ = web }
         core?.canvasTick += 1  // the transcript keeps its newest reply in view as the panel changes
     }
@@ -1569,14 +1639,17 @@ final class Canvas: ObservableObject {
         guard let c = core, nav?.ready == true else { return }
         web.appearance = c.voice.stageAppearance
         web.evaluateJavaScript("(s => { \(delegate.themeVars()) \(c.voice.look.vars) \(c.voice.motionVars) document.body.dataset.surface = 'canvas'; })(document.documentElement.style)")  // safety-ok: the app's own theme statements, as Voice.js() sends them
+        pop?.retheme(core: c)
     }
     /// A new conversation: nothing of the last one stays, its cards (the page's history) included, nor a draw still waiting.
     func reset() {
-        has = false; fresh = false; pending = []; height = Canvas.tallest
+        has = false; fresh = false; pending = []; height = Canvas.preferredHeight ?? Canvas.tallest; last = nil
+        targets = StageTargets()  // the new page knows none of the old indexes
         if nav?.ready == true, let u = page("stage") { nav?.ready = false; web.loadFileURL(u, allowingReadAccessTo: u) }  // a draw meanwhile waits for the new page
     }
     private func fit() {
         guard nav?.ready == true, has, !collapsed else { return }
+        if let h = Canvas.preferredHeight { height = h; return }  // you sized it: it stays that size
         let js = "(() => { const s = document.getElementById('s'); if (!s) return 0; if (s.classList.contains('frame')) return 280; const t = s.getBoundingClientRect().top, p = parseFloat(getComputedStyle(s).paddingBottom) || 24; return [...s.children].reduce((a, e) => Math.max(a, e.getBoundingClientRect().bottom - t), 0) + p; })()"
         web.evaluateJavaScript(js) { [weak self] h, _ in  // safety-ok: a constant expression, no data in it
             guard let self, let h = h as? Double, h > 0 else { return }
@@ -1587,8 +1660,79 @@ final class Canvas: ObservableObject {
         guard let c = core, nav?.ready == true else { return }
         retheme()
         guard has, !pending.isEmpty else { return }
+        web.callJS("stage.targets", [targets.update(c.pucks)])  // the workspaces its rows and chips link to (#14)
         web.callJS("stage.refs", [refStatus(c.pucks)])  // the snapshot's MRs as chips: a table's refs say their status
         pending.forEach { web.callJS($0.0, $0.1) }; pending = []
         fit()
+    }
+    /// Copy Markdown (#14): the latest card as Markdown on the clipboard. False when there's nothing to copy.
+    @discardableResult func copyMarkdown() -> Bool {
+        let md = markdown
+        guard !md.isEmpty else { return false }
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(md, forType: .string)
+        Diag.event("action", ["cmd": "canvas_copy"])
+        return true
+    }
+    /// Pop out (#14): the latest card in a floating window of its own, the same page and look; one window, brought up to date.
+    func popOut() {
+        guard let c = core, let last else { return }
+        let p = pop ?? CanvasPopout(onClose: { [weak self] in self?.pop = nil })
+        pop = p
+        p.show(last.f, last.arg, core: c, targets: targets)
+        Diag.event("action", ["cmd": "canvas_popout"])
+    }
+}
+/// Drags the canvas between its shortest and the tallest it can be dragged to, on whole points.
+func canvasHeight(_ h: CGFloat) -> CGFloat { min(Canvas.tallestDragged, max(Canvas.shortest, h.rounded())) }
+
+/// The canvas's card in its own floating window (#14): a fresh stage page with no message handlers, like the canvas's own,
+/// drawn once with the card and the workspaces its links go to (its own copy of the list, so its indexes stay its own).
+final class CanvasPopout: NSObject, NSWindowDelegate {
+    private var window: NSPanel?, web: WKWebView?, nav: Voice.StageNav?, targets = StageTargets()
+    private let onClose: () -> Void
+    init(onClose: @escaping () -> Void) { self.onClose = onClose }
+    func show(_ f: String, _ arg: Any, core c: Core, targets t: StageTargets) {
+        targets = t
+        let w = window ?? makeWindow(core: c)
+        let keys = targets.update(c.pucks), theme = "(s => { \(delegate.themeVars()) \(c.voice.look.vars) \(c.voice.motionVars) document.body.dataset.surface = 'canvas'; })(document.documentElement.style)"
+        let draw = { [weak self, weak c] in
+            guard let self, let c, let web = self.web else { return }
+            web.appearance = c.voice.stageAppearance
+            web.evaluateJavaScript(theme)  // safety-ok: the app's own theme statements, as Canvas.retheme sends them
+            web.callJS("stage.targets", [keys]); web.callJS("stage.refs", [refStatus(c.pucks)]); web.callJS(f, [arg])
+        }
+        if nav?.ready == true, let u = page("stage") { nav?.loaded = draw; nav?.ready = false; web?.loadFileURL(u, allowingReadAccessTo: u) }  // a clean page: only this card
+        else { nav?.loaded = draw }
+        w.makeKeyAndOrderFront(nil)
+    }
+    private func makeWindow(core c: Core) -> NSPanel {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        UITestServer.installErrorCollector(cfg)
+        let u = page("stage"), n = Voice.StageNav(u)
+        n.ws = { [weak self, weak c] a, i in guard let self else { return }; c?.stageAct(a, self.targets.name(i)) }
+        let v = WKWebView(frame: .zero, configuration: cfg)  // no message handlers: nothing on it can reach the app
+        v.navigationDelegate = n; v.uiDelegate = n
+        v.setValue(false, forKey: "drawsBackground")
+        let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 460), styleMask: [.titled, .closable, .resizable, .miniaturizable, .utilityWindow],
+                        backing: .buffered, defer: false)
+        w.title = "Canvas"; w.isFloatingPanel = true; w.hidesOnDeactivate = false; w.isReleasedWhenClosed = false
+        w.backgroundColor = dsDynamic(DS.Palette.bgSurface); w.minSize = NSSize(width: 320, height: 200)
+        w.contentView = v; w.delegate = self
+        if !w.setFrameUsingName("canvas-popout") { w.center() }
+        w.setFrameAutosaveName("canvas-popout")
+        window = w; web = v; nav = n
+        if let u { v.loadFileURL(u, allowingReadAccessTo: u) }
+        return w
+    }
+    func retheme(core c: Core) {
+        guard nav?.ready == true, let web else { return }
+        web.appearance = c.voice.stageAppearance
+        web.evaluateJavaScript("(s => { \(delegate.themeVars()) \(c.voice.look.vars) \(c.voice.motionVars) document.body.dataset.surface = 'canvas'; })(document.documentElement.style)")  // safety-ok: the app's own theme statements, as Canvas.retheme sends them
+    }
+    func windowWillClose(_ notification: Notification) {
+        web?.navigationDelegate = nil; web?.uiDelegate = nil
+        window = nil; web = nil; nav = nil
+        onClose()
     }
 }
