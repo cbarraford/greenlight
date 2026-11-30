@@ -28,7 +28,7 @@ audit.merge_verdict = lambda ws, mr: {"ok": True, "failed": [], "target_oid": "b
 
 
 def reset_state():
-    for name in ("last.json", "mr_cache.json", "scan.done", "scan_id", "scan_error.json"):
+    for name in ("last.json", "mr_cache.json", "scan.done", "scan_id", "scan_error.json", "pinged.json", "outbox.jsonl"):
         (STATE / name).unlink(missing_ok=True)
     greenlight._backoff["spent"] = 0.0
 
@@ -526,4 +526,224 @@ with mock.patch.object(greenlight, "run", side_effect=AssertionError("not a forg
         mock.patch.object(orchestrate.subprocess, "run", return_value=proc(0, "fine", "")):
     assert orchestrate.run_cmd([sys.executable, "audit.py", "checked-merge"]) == (True, "fine")
 print("routed forge calls ok")
+
+# ---- cross-process forge concurrency cap (forge_slot): caps parallel forge calls and releases before retry sleep
+reset_state()
+active = {"cur": 0, "peak": 0}
+active_lock = threading.Lock()
+
+
+def slow_forge(*a, **kw):
+    with active_lock:
+        active["cur"] += 1
+        active["peak"] = max(active["peak"], active["cur"])
+    time.sleep(0.08)
+    with active_lock:
+        active["cur"] -= 1
+    return proc(0, out="ok")
+
+
+with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 2}), \
+        mock.patch.object(greenlight.subprocess, "run", side_effect=slow_forge):
+    threads = [threading.Thread(target=greenlight.run, args=(["glab", "api", "projects"],)) for _ in range(5)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+assert active["peak"] <= 2, f"forge concurrency exceeded cap: {active['peak']}"
+
+# retry sleep must NOT hold a concurrency slot: with cap=1, another call completes while the first is sleeping on 429
+sleeping = threading.Event()
+wake_sleep = threading.Event()
+second_done = threading.Event()
+call_n = {"n": 0}
+
+
+def retry_then_ok(cmd, **kw):
+    if cmd[-1] == "first":
+        call_n["n"] += 1
+        return proc(1, err="HTTP 429 Too Many Requests") if call_n["n"] == 1 else proc(0, out="first-ok")
+    return proc(0, out="second-ok")
+
+
+def controlled_sleep(_secs):
+    sleeping.set()
+    wake_sleep.wait(5)
+
+
+with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}), \
+        mock.patch.object(greenlight.subprocess, "run", side_effect=retry_then_ok), \
+        mock.patch.object(greenlight.time, "sleep", side_effect=controlled_sleep):
+    res1 = []
+    t1 = threading.Thread(target=lambda: res1.append(greenlight.run(["glab", "api", "first"])))
+    t1.start()
+    assert sleeping.wait(5), "first call never entered retry sleep"
+    assert greenlight.run(["glab", "api", "second"]) == "second-ok"
+    second_done.set()
+    wake_sleep.set()
+    t1.join(5)
+assert res1 == ["first-ok"] and second_done.is_set()
+print("forge concurrency ok")
+
+# ---- http_status, "no such host" classification, doctor() cmd tracing, and scan_ws op
+assert greenlight.diag.classify("dial tcp: lookup gitlab.com: no such host") == "network"
+assert greenlight._http_status("glab: HTTP 429 Too Many Requests") == 429
+assert greenlight._http_status("503 Service Unavailable") == 503
+assert greenlight._http_status("plain error") is None
+
+diag_file = greenlight.diag.path()
+diag_file.unlink(missing_ok=True)
+with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="HTTP 503 Service Unavailable")), \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "projects"], tries=1)
+with mock.patch.object(greenlight.diag.subprocess, "run", return_value=proc(0, out="Logged in")), \
+        mock.patch.object(greenlight.diag.bins, "find", side_effect=lambda t, **kw: f"/usr/bin/{t}" if t == "glab" else None):
+    doc = greenlight.diag.doctor()
+assert any(c["check"] == "glab_auth" and c["ok"] is True for c in doc["checks"])
+with mock.patch.object(greenlight, "scan", return_value={"rows": []}):
+    greenlight.scan_cli("scan", workspace="ws-a")
+evs = [json.loads(line) for line in diag_file.read_text().splitlines() if line.strip()]
+assert any(e.get("kind") == "cmd" and e.get("tool") == "glab" and e.get("http_status") == 503 for e in evs), evs
+assert any(e.get("kind") == "cmd" and e.get("tool") == "glab" and e.get("sub") == "auth" and e.get("ok") is True for e in evs), evs
+assert any(e.get("kind") == "scan" and e.get("op") == "scan_ws" and e.get("one") is True for e in evs), evs
+print("diag tracing ok")
+
+# ---- MrCache: richer fingerprint, --fresh bypass, --workspace fresh fetch + non-clobbering locked merge
+reset_state()
+base_listed = {"updated_at": "t1", "sha": "s1", "detailed_merge_status": "mergeable", "has_conflicts": False,
+               "draft": False, "blocking_discussions_resolved": True, "target_branch": "main", "title": "T",
+               "milestone": {"title": "R1"}, "labels": ["a"], "assignees": [{"username": "u1"}], "reviewers": []}
+fp0 = greenlight.mr_fingerprint(base_listed)
+for field, val in [("blocking_discussions_resolved", False), ("target_branch", "release"), ("title", "T2"),
+                   ("milestone", {"title": "R2"}), ("labels", ["a", "b"]), ("assignees", []),
+                   ("reviewers", [{"username": "r1"}])]:
+    assert greenlight.mr_fingerprint(base_listed | {field: val}) != fp0, f"fingerprint missed {field}"
+
+with fake_forge():
+    greenlight.scan(save=True)
+    details_calls.clear()
+    # --fresh (reuse=False) bypasses MrCache and refetches every MR
+    greenlight.scan(save=False, reuse=False)
+    assert sorted(details_calls) == [("acme/gadgets", 3), ("acme/widgets", 1), ("acme/widgets", 2)]
+    # --workspace always fetches that workspace's MR fresh even when updated_at didn't move, and preserves other cache entries
+    details_calls.clear()
+    one_cache = greenlight.MrCache(full_scan=False, force_refresh=True)
+    # Simulate another process updating mr_cache.json with an extra MR before one_cache.save(prune=False)
+    disk_data = json.loads((STATE / "mr_cache.json").read_text())
+    disk_data["mrs"]["gitlab:other/repo#99"] = {"fp": ["gitlab", "t"], "at": time.time(), "mr": {"iid": 99}}
+    (STATE / "mr_cache.json").write_text(json.dumps(disk_data))
+    one_cache.put("gitlab", "acme/widgets", 1, ["gitlab", "t2"], FORGE["acme/widgets"][1])
+    one_cache.save(prune=False)
+    after_disk = json.loads((STATE / "mr_cache.json").read_text())
+    assert "gitlab:other/repo#99" in after_disk["mrs"] and "gitlab:acme/widgets#1" in after_disk["mrs"]
+    details_calls.clear()
+    greenlight.scan(workspace="ws-a", save=False)
+    assert details_calls == [("acme/widgets", 1)], "scan --workspace refetches fresh even when updated_at is unchanged"
+print("mr cache hardening ok")
+
+# ---- keep_rows stale-patch rejection & _replay_row_patches preserving newly created workspace + dashboard_merges interaction
+reset_state()
+with fake_forge():
+    full = greenlight.scan(save=True)
+    saved = json.loads((STATE / "last.json").read_text())
+    # A slow --workspace scan that started BEFORE last.json's full scan must NOT overwrite newer facts
+    older_row = rows_by_name(saved)["ws-b"] | {"mr": rows_by_name(saved)["ws-b"]["mr"] | {"sha": "stale-old"}}
+    assert greenlight.keep_rows([older_row], saved["scan_started_ns"] - 10, saved["scan_clock_id"])
+    assert rows_by_name(json.loads((STATE / "last.json").read_text()))["ws-b"]["mr"]["sha"] == "sha2b"
+    # A brand-new workspace created and scanned with --workspace AFTER a full scan started survives keep(full)
+    brand_new = rows_by_name(saved)["ws-a"] | {"id": "id-ws-new", "name": "ws-new", "path": "/tmp/ws-new"}
+    patch_ns = saved["scan_started_ns"] + 50
+    assert greenlight.keep_rows([brand_new], patch_ns, saved["scan_clock_id"])
+    older_full = {**full, "scan_started_ns": patch_ns - 5, "scan_clock_id": saved["scan_clock_id"]}
+    # Make last.json's own scan_started_ns older than older_full so keep() accepts older_full and replays patches
+    cur = json.loads((STATE / "last.json").read_text())
+    cur["scan_started_ns"] = older_full["scan_started_ns"] - 5
+    (STATE / "last.json").write_text(json.dumps(cur))
+    assert greenlight.keep(older_full)
+    kept = json.loads((STATE / "last.json").read_text())
+    assert "ws-new" in rows_by_name(kept), "brand-new --workspace row must survive an older full scan"
+    # Replay uses accepted_scan_started_ns when dashboard_merges bumped scan_started_ns
+    replayed = greenlight._replay_row_patches(
+        {"scan_started_ns": patch_ns + 1000, "accepted_scan_started_ns": patch_ns - 5,
+         "scan_clock_id": saved["scan_clock_id"], "rows": full["rows"]},
+        kept,
+    )
+    assert "ws-new" in rows_by_name(replayed)
+print("row patches hardening ok")
+
+# ---- per-row retryable forge failure preserves previous row (not blanked); non-retryable still errors
+reset_state()
+with fake_forge():
+    good = greenlight.scan(save=True)
+    prev_b = rows_by_name(good)["ws-b"]
+    FORGE["acme/widgets"][2]["updated_at"] = "2026-11-30T05:00:00Z"  # force cache miss on ws-b
+
+    def flaky_details(project, iid, forge="gitlab"):
+        if (project, iid) == ("acme/widgets", 2):
+            raise greenlight._cmd_error("glab api ...: HTTP 429 Too Many Requests", tool="glab", msg_class="rate_limit", rc=1, err="429")
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=flaky_details):
+        res = greenlight.scan(save=True)
+    by = rows_by_name(res)
+    assert by["ws-b"]["_stale_forge"] is True and by["ws-b"]["_stale_class"] == "rate_limit"
+    assert by["ws-b"]["mr"] == prev_b["mr"] and "cmd" not in by["ws-b"]["next"]
+    assert not by["ws-a"].get("_stale_forge")
+
+    def not_found_details(project, iid, forge="gitlab"):
+        if (project, iid) == ("acme/widgets", 2):
+            raise greenlight._cmd_error("glab api ...: 404 Not Found", tool="glab", msg_class="not_found", rc=1, err="404")
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=not_found_details):
+        res2 = greenlight.scan(save=False)
+    assert rows_by_name(res2)["ws-b"]["mr"] is None and rows_by_name(res2)["ws-b"]["next"]["step"] == "error"
+    assert not rows_by_name(res2)["ws-b"].get("_stale_forge")
+print("per-row stale fallback ok")
+
+# ---- whole-forge outage pings (@gitlab-down): pings once on auth/outage even if GitHub is up, auto-resolves, re-pings within 24h
+reset_state()
+pairs_mixed = {("gitlab", "acme/widgets"), ("gitlab", "acme/gadgets"), ("github", "acme/web")}
+with mock.patch.object(greenlight, "gl_all", side_effect=greenlight._cmd_error("glab: invalid_grant", tool="glab", msg_class="auth", rc=1, err="invalid_grant")), \
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]), \
+        mock.patch.object(greenlight, "release_milestone", return_value=None):
+    _, _, _, _, failed = greenlight.list_projects(pairs_mixed, notify=True)
+assert ("gitlab", "acme/widgets") in failed and ("gitlab", "acme/gadgets") in failed
+assert "@gitlab-down" in greenlight.pinged()
+outbox_1 = [e for e in greenlight.outbox_events() if e.get("key") == "@gitlab-down" and "text" in e]
+assert len(outbox_1) == 1 and "glab auth login" in outbox_1[0]["text"], outbox_1
+# Second failing scan during the same outage does NOT duplicate the ping
+with mock.patch.object(greenlight, "gl_all", side_effect=greenlight._cmd_error("glab: invalid_grant", tool="glab", msg_class="auth", rc=1, err="invalid_grant")), \
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]), \
+        mock.patch.object(greenlight, "release_milestone", return_value=None):
+    greenlight.list_projects(pairs_mixed, notify=True)
+assert len([e for e in greenlight.outbox_events() if e.get("key") == "@gitlab-down" and "text" in e]) == 1
+# Recovery resolves @gitlab-down
+with mock.patch.object(greenlight, "gl_all", return_value=[]), \
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]), \
+        mock.patch.object(greenlight, "release_milestone", return_value=None):
+    greenlight.list_projects(pairs_mixed, notify=True)
+assert "@gitlab-down" not in greenlight.pinged()
+assert any(e.get("resolve") == "@gitlab-down" for e in greenlight.outbox_events())
+# A second outage within 24h still pings (not muted by FLAP)
+with mock.patch.object(greenlight, "gl_all", side_effect=greenlight._cmd_error("glab: 503", tool="glab", msg_class="transient", rc=1, err="503")), \
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]), \
+        mock.patch.object(greenlight, "release_milestone", return_value=None):
+    greenlight.list_projects(pairs_mixed, notify=True)
+assert "@gitlab-down" in greenlight.pinged()
+assert len([e for e in greenlight.outbox_events() if e.get("key") == "@gitlab-down" and "text" in e]) == 2
+print("outage pings ok")
+
+# ---- dash.moves() belt-and-braces: suppresses merge and ready even if a stale row still carried cmd
+stale_merge_row = {"project": "acme/widgets", "forge": "gitlab", "name": "w", "path": "/x", "goal": "Merge !1: x",
+                   "mr": {"iid": 1, "state": "opened", "role": "author", "conflicts": False, "sha": "s", "ref": "!1",
+                          "target_branch": "main", "source_branch": "b", "web_url": "u"},
+                   "next": {"step": "merge", "owner": "greenlight", "action": "merge", "cmd": ["glab", "mr", "merge", "1"]}}
+assert [m["kind"] for m in dash.moves(stale_merge_row)] == ["merge"]
+assert dash.moves(stale_merge_row | {"_stale_forge": True}) == []
+stale_ready_row = stale_merge_row | {"next": {"step": "ready", "owner": "me", "action": "mark ready", "cmd": ["glab", "mr", "update", "1", "--ready"]}}
+assert [m["kind"] for m in dash.moves(stale_ready_row)] == ["ready"]
+assert dash.moves(stale_ready_row | {"_stale_forge": True}) == []
+print("dash stale moves ok")
+
 print("test_incremental_scan ok")

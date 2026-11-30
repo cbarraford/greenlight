@@ -90,6 +90,7 @@ DEFAULTS = {
     "scan_fresh_secs": 0,             # also reuse a full scan that finished this recently without queuing behind it (0 = only a queued caller reuses)
     "mr_cache_ttl": 600,              # seconds an unchanged MR's cached details (discussions, approvals, jobs) are reused; 0 = off
     "mr_cache_full_every": 6,         # every Nth full scan refetches every MR anyway (approvals/CI that don't bump updated_at)
+    "forge_concurrency": 8,           # max concurrent glab/gh calls across all processes on this host; 0 = unlimited
 }
 
 
@@ -132,6 +133,11 @@ TRANSIENT_RE = re.compile(r"\b50[0234]\b|bad gateway|service unavailable|gateway
 # A forge said "slow down": the request wasn't processed, so even a write is safe to send again after a wait.
 RATE_LIMIT_RE = re.compile(r"\b429\b|too many requests|rate.?limit", re.I)
 RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
+HTTP_STATUS_RE = re.compile(
+    r"\bHTTP(?:/[\d.]+)?\s+([45]\d\d)\b|\bstatus(?:\s+code)?[:\s]+([45]\d\d)\b|"
+    r"\b([45]\d\d)\s+(?:Too Many Requests|Bad Gateway|Service Unavailable|Gateway Time-?out|"
+    r"Unauthori[sz]ed|Forbidden|Not Found|Conflict|Internal Server Error)\b", re.I,
+)
 FORGE_TOOLS = frozenset({"glab", "gh"})
 RATE_LIMIT_TRIES = 6  # tries for a rate-limited forge call, whatever the caller asked for
 RATE_LIMIT_MAX_WAIT = 30.0  # one wait's cap, Retry-After included
@@ -178,16 +184,74 @@ def _spend_backoff(secs):
         return True
 
 
+def _http_status(err):
+    """Extract a 4xx/5xx HTTP status integer from tool stderr for diag spans, or None."""
+    m = HTTP_STATUS_RE.search(err or "")
+    return int(next(g for g in m.groups() if g)) if m else None
+
+
+def _try_slot(slot_dir, cap):
+    """Acquire one of `cap` flock'd slot files without blocking; -> locked fd or None."""
+    start = random.randrange(cap)
+    for off in range(cap):
+        fd = os.open(slot_dir / f"slot-{(start + off) % cap}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            os.close(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+    return None
+
+
+@contextlib.contextmanager
+def forge_slot(tool, wait=60.0):
+    """Cross-process concurrency cap for glab/gh: at most `forge_concurrency` live forge calls at once across all
+    processes. Released before any retry sleep so backoff never occupies a slot."""
+    cap = int(CONFIG.get("forge_concurrency", 8) or 0) if tool in FORGE_TOOLS else 0
+    if cap <= 0:
+        yield
+        return
+    try:
+        _ensure_state_dir()
+        slot_dir = STATE / "forge_slots"
+        slot_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        yield
+        return
+    t0, fd = time.monotonic(), None
+    while fd is None:
+        try:
+            fd = _try_slot(slot_dir, cap)
+        except OSError:
+            break
+        if fd is not None or time.monotonic() - t0 > wait:
+            break
+        time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
     tool = Path(cmd[0]).name
     i, limit = 0, max(1, tries)
+    slot_wait = min(float(timeout or 60), 60.0)
     while True:
         d["tries"] = i + 1
-        d.pop("rc", None), d.pop("msg_class", None)  # an earlier try's failure isn't this one's
+        d.pop("rc", None), d.pop("msg_class", None), d.pop("http_status", None)  # an earlier try's failure isn't this one's
         err, rate = "", False
         try:
-            p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=timeout, cwd=cwd, pass_fds=tuple(pass_fds or ()))
+            with forge_slot(tool, wait=slot_wait):
+                p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=timeout, cwd=cwd, pass_fds=tuple(pass_fds or ()))
         except subprocess.TimeoutExpired as e:
             if i >= limit - 1:
                 e._gl_tool = tool  # type: ignore[attr-defined]
@@ -202,6 +266,8 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
             err = (p.stderr or p.stdout).strip()
             cls = diag.classify(err)
             d.update(rc=p.returncode, msg_class=cls)  # the class of stderr, not the message (it has argv)
+            if (code := _http_status(err)) is not None:
+                d["http_status"] = code
             rate = tool in FORGE_TOOLS and bool(RATE_LIMIT_RE.search(err))
             if rate:
                 d["rate_limited_tries"] = d.get("rate_limited_tries", 0) + 1
@@ -1189,11 +1255,19 @@ def mr_fingerprint(listed):
     if not isinstance(listed, dict):
         return None
     if listed.get("updatedAt"):  # gh_open_prs
-        return ["github", listed["updatedAt"], listed.get("headRefOid"), listed.get("isDraft")]
+        return ["github", listed["updatedAt"], listed.get("headRefOid"), bool(listed.get("isDraft"))]
     if not listed.get("updated_at"):
         return None
-    return ["gitlab", listed["updated_at"], listed.get("sha"), listed.get("detailed_merge_status"),
-            bool(listed.get("has_conflicts")), bool(listed.get("draft"))]
+    ms = listed.get("milestone")
+    return [
+        "gitlab", listed["updated_at"], listed.get("sha"), listed.get("detailed_merge_status"),
+        bool(listed.get("has_conflicts")), bool(listed.get("draft")),
+        listed.get("blocking_discussions_resolved"), listed.get("target_branch"), listed.get("title"),
+        ms.get("title") if isinstance(ms, dict) else None,
+        sorted(str(x) for x in listed.get("labels") or []),
+        sorted(str(u.get("username") or "") for u in listed.get("assignees") or [] if isinstance(u, dict)),
+        sorted(str(u.get("username") or "") for u in listed.get("reviewers") or [] if isinstance(u, dict)),
+    ]
 
 
 def mr_reusable(mr):
@@ -1208,9 +1282,10 @@ class MrCache:
     An entry lives `mr_cache_ttl` seconds, and every `mr_cache_full_every`th full scan refetches everything, so approvals
     and CI that some GitLab versions change without bumping updated_at are never missed for long."""
 
-    def __init__(self, full_scan=True, ttl=None, every=None):
+    def __init__(self, full_scan=True, ttl=None, every=None, force_refresh=False):
         self.ttl = float(CONFIG.get("mr_cache_ttl", 600) if ttl is None else ttl)
         every = int(CONFIG.get("mr_cache_full_every", 6) if every is None else every)
+        self.full_scan = bool(full_scan)
         self.lock = threading.Lock()
         self.hits = self.misses = 0
         self.file = STATE / MR_CACHE
@@ -1222,8 +1297,10 @@ class MrCache:
         mrs = data.get("mrs")
         self.entries: dict = mrs if isinstance(mrs, dict) else {}
         self.scans = int(data.get("scans") or 0) + (1 if full_scan else 0)
-        self.refresh = self.ttl <= 0 or bool(full_scan and every > 0 and self.scans % every == 0)
+        self.refresh = bool(force_refresh) or self.ttl <= 0 or bool(full_scan and every > 0 and self.scans % every == 0)
         self.seen = set()
+        self.written: dict = {}
+        self.deleted: set = set()
 
     @staticmethod
     def key(forge, project, iid):
@@ -1246,22 +1323,49 @@ class MrCache:
         with self.lock:
             self.seen.add(k)
             if fp and mr_reusable(mr):
-                self.entries[k] = {"fp": fp, "at": time.time(), "mr": json.loads(json.dumps(mr))}
+                entry = {"fp": fp, "at": time.time(), "mr": json.loads(json.dumps(mr))}
+                self.entries[k] = entry
+                self.written[k] = entry
+                self.deleted.discard(k)
             else:
                 self.entries.pop(k, None)
+                self.written.pop(k, None)
+                self.deleted.add(k)
 
     def save(self, prune=True):
-        """Write the cache; prune=True (a full scan) drops MRs no longer listed open."""
+        """Write the cache under mr_cache.lock; prune=True (a full scan) drops MRs no longer listed open, while
+        prune=False merges only this scan's updates into the current file so concurrent scans don't clobber each other."""
         with self.lock:
-            keep = {k: e for k, e in self.entries.items() if not prune or k in self.seen}
-            out = {"scans": self.scans, "mrs": keep}
+            snap_entries = dict(self.entries)
+            snap_seen = set(self.seen)
+            snap_written = dict(self.written)
+            snap_deleted = set(self.deleted)
+            scans = self.scans
         with contextlib.suppress(OSError):
             _ensure_state_dir()
-            tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(json.dumps(out))
-            os.replace(tmp, self.file)
+            with (STATE / "mr_cache.lock").open("a+") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                if prune:
+                    keep = {k: e for k, e in snap_entries.items() if k in snap_seen}
+                    out = {"scans": scans, "mrs": keep}
+                else:
+                    try:
+                        disk = json.loads(self.file.read_text())
+                    except (OSError, ValueError):
+                        disk = {}
+                    disk = disk if isinstance(disk, dict) else {}
+                    disk_mrs = disk.get("mrs")
+                    merged = dict(disk_mrs) if isinstance(disk_mrs, dict) else {}
+                    for k in snap_deleted:
+                        merged.pop(k, None)
+                    merged.update(snap_written)
+                    disk_scans = int(disk.get("scans") or 0)
+                    out = {"scans": max(disk_scans, scans) if self.full_scan else disk_scans, "mrs": merged}
+                tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(json.dumps(out))
+                os.replace(tmp, self.file)
 
 
 def cached_mr_details(project, iid, forge, listed, cache):
@@ -2055,7 +2159,51 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
-def list_projects(pairs):
+RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network"})
+FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
+
+
+def _retryable_forge_error(e):
+    """(True, msg_class) when `e` is a retryable forge failure (429, 5xx, timeout, network) from glab/gh."""
+    if isinstance(e, subprocess.TimeoutExpired):
+        cmd0 = getattr(e, "_gl_tool", None) or (e.cmd[0] if isinstance(e.cmd, (list, tuple)) and e.cmd else "")
+        if Path(str(cmd0)).name in FORGE_TOOLS:
+            return True, "timeout"
+        return False, None
+    tool = getattr(e, "_gl_tool", None)
+    cls = getattr(e, "_gl_class", None)
+    if tool in FORGE_TOOLS and cls in RETRYABLE_FORGE_CLASSES:
+        return True, cls
+    return False, None
+
+
+def _sync_forge_outage_pings(pairs, failed):
+    """Send one keyed ping (@gitlab-down / @github-down) when every project on a forge fails to list in a full scan,
+    and resolve it on the first full scan where that forge responds again. Uses ask=True + pinged() check so a second
+    outage within 24h after recovery is never muted by FLAP."""
+    by_forge: dict = {}
+    for forge, proj in pairs:
+        by_forge.setdefault(forge, []).append((forge, proj))
+    open_pings = pinged()
+    for forge, fpairs in sorted(by_forge.items()):
+        tool = FORGE_TOOL_OF.get(forge, "")
+        label = SCAN_TOOLS.get(tool, forge.capitalize())
+        key = f"@{forge}-down"
+        classes = [failed[p] for p in fpairs if p in failed]
+        if len(classes) == len(fpairs):
+            if key not in open_pings:
+                cls = "auth" if "auth" in classes else classes[0]
+                why = SCAN_WHY.get(cls, "unreachable")
+                fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else SCAN_FIX_CLASS.get(cls, "check your connection, then ↻")
+                text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
+                with contextlib.suppress(Exception):
+                    ping(text, key=key, kind="forge-outage", ask=True)
+        elif key in open_pings:
+            with contextlib.suppress(Exception):
+                resolve(key, f"{label} is responding again")
+
+
+def list_projects(pairs, notify=False):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
     good state, flagged `_stale_forge`. When every listing fails the forge is down for this scan, and that still raises."""
@@ -2086,13 +2234,15 @@ def list_projects(pairs):
             milestones[proj] = release_milestone(proj, forge) if "milestone" in lifecycle(proj)[1] else None
         except Exception:
             milestones[proj] = None
+    if notify and pairs:
+        _sync_forge_outage_pings(pairs, failed)
     if first is not None and len(failed) == len(pairs):
         raise first
     return open_by_branch, closes, milestones, listed, failed
 
 
-def stale_forge_row(r, prev, cls, roster=None):
-    """A row whose project's listing failed this scan: the last good row's MR facts, next step and stage carried forward,
+def stale_forge_row(r, prev, cls, roster=None, reason=None):
+    """A row whose forge read failed this scan: the last good row's MR facts, next step and stage carried forward,
     flagged `_stale_forge` (so nothing automated merges, dispatches or pings on it) and without `next.cmd`. The owner is
     kept, so a blip doesn't close the workspace's open question (close_stale)."""
     out = dict(r)
@@ -2105,9 +2255,9 @@ def stale_forge_row(r, prev, cls, roster=None):
             out["_base_next"].pop("cmd", None)
     else:
         out["mr"] = None
-        out["next"] = {"step": "error", "owner": "me",
-                       "action": f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}); "
-                                 "it tries again on the next scan"}
+        action = reason or (f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}); "
+                            "it tries again on the next scan")
+        out["next"] = {"step": "error", "owner": "me", "action": action}
         out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
                                     r["agent"].get("asking"))
     out["_stale_forge"], out["_stale_class"] = True, cls
@@ -2154,6 +2304,27 @@ def _write_last(result):
         marker.unlink(missing_ok=True)
 
 
+def _row_sort_key(r):
+    owner = (r.get("next") or {}).get("owner")
+    return (OWNERS.index(owner) if owner in OWNERS else len(OWNERS), r.get("project") or "", r.get("name") or "")
+
+
+def _newer_patch_rows(new_rows, prev, started_ns, clock_id):
+    """Subset of `new_rows` newer than `prev`'s full scan and any existing same-clock row_patch for the same id."""
+    same_clock = clock_id == prev.get("scan_clock_id") and clock_id != "unknown"
+    prev_started = prev.get("accepted_scan_started_ns", prev.get("scan_started_ns", 0))
+    if same_clock and isinstance(prev_started, int) and started_ns < prev_started:
+        return []
+    by_id = {pt["id"]: pt for pt in prev.get("row_patches") or [] if isinstance(pt, dict) and "id" in pt}
+    kept = []
+    for r in new_rows:
+        pt = by_id.get(r["id"])
+        if pt and pt.get("clock") == clock_id and clock_id != "unknown" and isinstance(pt.get("started_ns"), int) and started_ns < pt["started_ns"]:
+            continue
+        kept.append(r)
+    return kept
+
+
 def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BACKFILL_REVISION):
     """Merge a `scan --workspace` result into last.json: replace (or add) those rows, keep every other row, and keep the
     file's scan_id, ts and scan_started_ns (a one-row refresh is not a full scan: adopt trusts `ts`, and ws_state's card
@@ -2170,12 +2341,14 @@ def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BAC
             return False
         if not isinstance(prev, dict) or not isinstance(prev.get("rows"), list) or not prev.get("scan_id"):
             return False
-        ids = {r["id"] for r in new_rows}
+        newer = _newer_patch_rows(new_rows, prev, started_ns, clock_id)
+        if not newer:
+            return True
+        ids = {r["id"] for r in newer}
         scan_id = prev["scan_id"]
-        fresh = [r | {"_scan_id": scan_id} for r in new_rows]
+        fresh = [r | {"_scan_id": scan_id} for r in newer]
         rows = [r for r in prev["rows"] if not (isinstance(r, dict) and r.get("id") in ids)] + fresh
-        rows.sort(key=lambda r: (OWNERS.index(r["next"]["owner"]) if r.get("next", {}).get("owner") in OWNERS else len(OWNERS),
-                                 r.get("project") or "", r.get("name") or ""))
+        rows.sort(key=_row_sort_key)
         patches = [pt for pt in prev.get("row_patches") or [] if isinstance(pt, dict) and pt.get("id") not in ids]
         patches += [{"id": r["id"], "path": r.get("path"), "started_ns": started_ns, "clock": clock_id, "row": r} for r in fresh]
         _write_last(prev | {"rows": rows, "row_patches": patches})
@@ -2184,15 +2357,30 @@ def keep_rows(new_rows, started_ns, clock_id, expected_backfill_revision=ANY_BAC
 
 
 def _replay_row_patches(result, previous):
-    """keep(): a `scan --workspace` row newer than this full scan wins over the full scan's (older) row for it."""
-    started, clock = result.get("scan_started_ns", 0), result.get("scan_clock_id")
+    """keep(): a `scan --workspace` row newer than this full scan wins over the full scan's (older) row for it, and
+    a workspace created and scanned after the full scan started is carried forward instead of dropped."""
+    started = result.get("accepted_scan_started_ns", result.get("scan_started_ns", 0))
+    clock = result.get("scan_clock_id")
     live = [pt for pt in previous.get("row_patches") or [] if isinstance(pt, dict) and pt.get("clock") == clock and
             clock != "unknown" and isinstance(pt.get("started_ns"), int) and pt["started_ns"] > started]
     if not live:
         return result | {"row_patches": []}
     by_id = {pt["id"]: pt for pt in live}
-    rows = [json.loads(json.dumps(by_id[r["id"]]["row"])) if r.get("id") in by_id else r for r in result["rows"]]
-    return result | {"rows": rows, "row_patches": [pt for pt in live if pt["id"] in {r.get("id") for r in rows}]}
+    seen = set()
+    rows = []
+    for r in result["rows"]:
+        rid = r.get("id")
+        if rid in by_id:
+            rows.append(json.loads(json.dumps(by_id[rid]["row"])))
+            seen.add(rid)
+        else:
+            rows.append(r)
+    for pt in live:  # workspaces added and scanned with --workspace after the full scan began
+        if pt["id"] not in seen and isinstance(pt.get("row"), dict):
+            rows.append(json.loads(json.dumps(pt["row"])))
+            seen.add(pt["id"])
+    rows.sort(key=_row_sort_key)
+    return result | {"rows": rows, "row_patches": [pt for pt in live if pt["id"] in seen]}
 
 
 # ---- single-flight: one full scan at a time across processes; callers queued behind it reuse its result
@@ -2203,7 +2391,7 @@ def _scan_done_file():
     return STATE / "scan.done"
 
 
-def _reusable_scan(asked, waited):
+def _reusable_scan(asked, waited, asked_ns=None, clock=None):
     """last.json, when a full saved scan finished while we queued for the lock or within scan_fresh_secs; else None."""
     try:
         done = json.loads(_scan_done_file().read_text())
@@ -2214,15 +2402,19 @@ def _reusable_scan(asked, waited):
         return None
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
-    if (waited and finished >= asked) or (fresh > 0 and time.time() - finished <= fresh):
+    same_clock = bool(clock and clock != "unknown" and done.get("clock") == clock and
+                      isinstance(done.get("finished_ns"), int) and asked_ns is not None)
+    finished_after_ask = (done["finished_ns"] >= asked_ns) if same_clock else (finished >= asked)
+    if (waited and finished_after_ask) or (fresh > 0 and time.time() - finished <= fresh):
         return last
     return None
 
 
 def _mark_scan_done(res):
     with contextlib.suppress(OSError, KeyError, TypeError):
-        tmp = _scan_done_file().with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time()}))
+        tmp = _scan_done_file().with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(),
+                                   "finished_ns": time.monotonic_ns(), "clock": scan_clock_id()}))
         os.replace(tmp, _scan_done_file())
 
 
@@ -2253,19 +2445,20 @@ def scan_flight(wait=600.0):
 
 def scan(save=True, workspace=None, reuse=True, _backfill_retries=0):
     """Facts + next step per workspace. Full scans are single-flight (scan_flight): one queued behind another reuses the
-    result it just saved (reuse=False never does). workspace=<path|id|name> scans only that row and merges it into last.json."""
+    result it just saved (reuse=False never does, and also bypasses MrCache). workspace=<path|id|name> scans only that
+    row (fresh) and merges it into last.json."""
     if workspace is not None:
-        return _scan(save=save, only=workspace, _backfill_retries=_backfill_retries)
+        return _scan(save=save, only=workspace, fresh=True, _backfill_retries=_backfill_retries)
     if getattr(_flight, "held", False):  # already inside a scan in this thread
-        return _scan(save=save, _backfill_retries=_backfill_retries)
-    asked = time.time()
+        return _scan(save=save, fresh=not reuse, _backfill_retries=_backfill_retries)
+    asked, asked_ns, clock = time.time(), time.monotonic_ns(), scan_clock_id()
     with scan_flight() as waited:
-        if reuse and (hit := _reusable_scan(asked, waited)) is not None:
+        if reuse and (hit := _reusable_scan(asked, waited, asked_ns=asked_ns, clock=clock)) is not None:
             diag.event("scan_reused", waited=waited)
             return hit
         _flight.held = True
         try:
-            res = _scan(save=save, _backfill_retries=_backfill_retries)
+            res = _scan(save=save, fresh=not reuse, _backfill_retries=_backfill_retries)
         finally:
             _flight.held = False
         if save and res.get("scan_id"):
@@ -2385,9 +2578,10 @@ def mr_summary(r, mr):
 class RowScanner:
     """Finds each row's MR (listing first, then per-branch lookups) and evaluates its next step. Thread-safe per row."""
 
-    def __init__(self, listing, cache, backfills, terminals, roster, save):
+    def __init__(self, listing, cache, backfills, terminals, roster, save, prev_rows=None):
         self.open_by_branch, self.closes, self.milestones, self.listed = listing
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
+        self.prev_rows = prev_rows or {}
         self.prune_candidates = []
 
     def closing(self, r, issue):
@@ -2449,6 +2643,10 @@ class RowScanner:
             life = lifestage.place(r)  # before the overlay: who the step itself is waiting on
             agent_overlay(r, self.terminals)
         except Exception as e:
+            retryable, cls = _retryable_forge_error(e)
+            if retryable:  # 429, 5xx, timeout or network blip: carry the last good row forward instead of blanking MR
+                return stale_forge_row(r, self.prev_rows.get(r["id"]), cls, self.roster,
+                                       reason=f"greenlight couldn't evaluate ({cls}): {e}")
             r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"}
             life = lifestage.place(r)
         r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
@@ -2515,7 +2713,7 @@ def _save_scan(result, only, backfill_read, prune_candidates):
     return saved
 
 
-def _scan(save=True, only=None, _backfill_retries=0):
+def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scan_started_ns = time.monotonic_ns()
     started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
     clock_id = scan_clock_id()
@@ -2526,7 +2724,7 @@ def _scan(save=True, only=None, _backfill_retries=0):
     if backfill_before != backfill_read:
         if _backfill_retries >= 2:
             raise OSError("goal backfill changed repeatedly during scan")
-        return _scan(save=save, only=only, _backfill_retries=_backfill_retries + 1)
+        return _scan(save=save, only=only, fresh=fresh, _backfill_retries=_backfill_retries + 1)
     rows, skipped, superseded_backfills = _scan_rows(wts, projects, backfills)
     if only is not None:  # scan --workspace: just this row (the other rows' facts stay as last.json has them)
         rows = pick_workspace(rows, only)
@@ -2535,11 +2733,12 @@ def _scan(save=True, only=None, _backfill_retries=0):
         backfill_read = _prune_superseded(superseded_backfills, projects, backfill_read)
 
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
-    open_by_branch, closes, milestones, listed, failed = list_projects({(r["forge"], r["project"]) for r in rows})
-    mr_cache = MrCache(full_scan=only is None)
-    scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
-                         lifestage.blocks(), save)  # blocks(): blocking.py's last scan, the MRs someone is waiting on me for
+    open_by_branch, closes, milestones, listed, failed = list_projects({(r["forge"], r["project"]) for r in rows},
+                                                                       notify=only is None)
+    mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     prev, prev_rows = _previous_scan()
+    scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
+                         lifestage.blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
     rows = _evaluate_rows(rows, prev_rows, failed, scanner)
     mr_cache.save(prune=only is None and not failed)
     if diag_d := getattr(_flight, "span", None):
@@ -2558,7 +2757,7 @@ def _scan(save=True, only=None, _backfill_retries=0):
     if saved is None:
         if _backfill_retries >= 2:
             raise OSError("goal backfill changed repeatedly during scan")
-        return _scan(save=save, only=only, _backfill_retries=_backfill_retries + 1)
+        return _scan(save=save, only=only, fresh=fresh, _backfill_retries=_backfill_retries + 1)
     if saved == "full":  # no full scan to merge into yet: this first one has to be full
         return scan(save=save)
     return saved
@@ -3058,7 +3257,7 @@ def scan_cli(cmd, workspace=None, reuse=True):
     its cause on stdout: 1 is "nothing to do", and auto.py records a 2 as a failed run, not a skipped one."""
     info = None
     try:
-        with diag.span("scan", op=cmd, one=workspace is not None) as d:
+        with diag.span("scan", op="scan_ws" if workspace is not None else cmd, one=workspace is not None) as d:
             scan_start_ns = time.time_ns()
             _flight.span = d
             try:
@@ -3094,8 +3293,8 @@ def precheck_cli(res):
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
     except Exception as e:
         print(f"adopt plan failed: {e}", file=sys.stderr)
-    if not n:  # no run follows its scan, so this is the freshest snapshot the dashboard will get
-        keep(res)
+    if not n and keep(res):  # no run follows its scan, so this is the freshest snapshot the dashboard will get
+        _mark_scan_done(res)
     print(f"{n} actionable workspace(s) or adoption(s)")
     if not n:
         try:  # finished workspaces: the run's cleanup.py apply deletes them
