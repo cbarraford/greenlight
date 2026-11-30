@@ -1361,10 +1361,10 @@ def stuck_key(r, s):
 
 
 def me_ping_skipped(r):
-    """Rows phase_me doesn't ask about: a broken card, or facts a blip left unread (a carried `_stale_forge` row, an MR
-    missing for a moment). A repo that stays unreadable (its stale row turned into an error) is asked about."""
-    lasting = r.get("_stale_forge") and (r.get("next") or {}).get("step") == "error"
-    return bool(r.get("_card_error") or (r.get("_mr_inconclusive") or r.get("_stale_forge")) and not lasting)
+    """Rows phase_me doesn't ask about: a broken card, or facts a blip left unread (a `_stale_forge` row, an MR missing
+    for a moment, a row of a forge that's down: its outage ping speaks for it). A repo that stays unreadable on its own
+    (`_stale_lasting`: a 404, or a blip past stale_forge_max_secs) is asked about."""
+    return bool(r.get("_card_error") or (r.get("_mr_inconclusive") or r.get("_stale_forge")) and not r.get("_stale_lasting"))
 
 
 def phase_me(rows, cards):

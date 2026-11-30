@@ -2504,16 +2504,21 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         out["next"] = {k: v for k, v in prev["next"].items() if k != "cmd"}
         if isinstance(out.get("_base_next"), dict):
             out["_base_next"].pop("cmd", None)
-    else:  # the action stays the same scan to scan: it keys the owner-me ping (the age is in _stale_since)
-        out["mr"] = None
-        action = reason or (f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}); "
-                            "it tries again on the next scan")
+    else:  # the action stays the same scan to scan: it keys the owner-me ping (the age is in _stale_since, the class in
+        out["mr"] = None  # _stale_class: a blip's class flips between 429, 5xx and timeouts, so it isn't in the text)
+        what = "PRs" if r.get("forge") == "github" else "MRs"
+        action = reason or f"greenlight couldn't list this repo's {what}" + (
+            f" ({cls})" if cls not in RETRYABLE_FORGE_CLASSES else "") + "; it tries again on the next scan"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
                                     r["agent"].get("asking"))
     out["_stale_since"] = since or int(time.time())
     if down:
         out["_stale_down"] = True
+    limit = float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS))
+    if out["next"].get("step") == "error" and not down and (
+            cls not in RETRYABLE_FORGE_CLASSES or time.time() - out["_stale_since"] > limit):
+        out["_stale_lasting"] = True  # won't clear by itself: phase_me asks the owner (a blip, or a down forge, doesn't)
     out["_stale_forge"], out["_stale_class"] = True, cls
     return out
 
@@ -2920,7 +2925,8 @@ class RowScanner:
             if retryable:  # 429, 5xx, timeout or network blip: carry the last good row forward instead of blanking MR
                 prev = self.prev_rows.get(r["id"])  # bounded like a listing failure: one MR's details failing for good
                 return stale_forge_row(r, _carry_forward(prev, cls), cls, self.roster,  # turns into an error row that says so
-                                       reason=f"greenlight couldn't evaluate ({cls}): {e}", since=_alone_since(prev))
+                                       reason="greenlight couldn't evaluate this MR; it tries again on the next scan",
+                                       since=_alone_since(prev))
             r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"}
             life = lifestage.place(r)
         r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),

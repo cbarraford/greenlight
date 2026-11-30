@@ -575,7 +575,9 @@ _err = greenlight.stale_forge_row(_row, greenlight._carry_forward(_old, "timeout
 assert _err["next"]["owner"] == "me" and _err["mr"] is None and _err["_stale_since"] == _old["_stale_since"], _err
 # an error row is never carried (its diagnosis is rebuilt from this failure), and its action is stable (it keys the ping)
 _again = greenlight.stale_forge_row(_row, greenlight._carry_forward(_err, "transient"), "transient", since=greenlight._alone_since(_err))
-assert _again["next"]["step"] == "error" and "(transient)" in _again["next"]["action"] and _again["_stale_since"] == _old["_stale_since"]
+assert _again["next"]["step"] == "error" and _again["_stale_class"] == "transient" and _again["_stale_since"] == _old["_stale_since"]
+assert _again["_stale_lasting"]  # failing alone past the bound: the owner is asked
+assert _again["next"]["action"] == _err["next"]["action"]  # the class flipped (timeout -> transient): same ping key
 assert greenlight.stale_forge_row(_row, None, "transient", since=_err["_stale_since"])["next"]["action"] == _again["next"]["action"]
 # time the whole forge spent down doesn't age a repo: the first blip after an outage is still just a blip
 _down = greenlight.stale_forge_row(_row, _old, "auth", since=greenlight._alone_since(_old, True), down=True)
@@ -583,7 +585,12 @@ assert _down["mr"] == {"iid": 1} and _down["_stale_down"] and greenlight._alone_
 assert greenlight._carry_forward(_down, "rate_limit") is _down
 # ... nor does an earlier lasting failure (a 404 error row) age the next blip
 _gone = greenlight.stale_forge_row(_row, None, "not_found", since=int(time.time()) - 7200)
-assert greenlight._alone_since(_gone) is None
+assert greenlight._alone_since(_gone) is None and _gone["_stale_lasting"]  # a 404 won't clear by itself: asked at once
+# a first blip with nothing to carry (a new workspace) is an error row, but nobody is asked until it lasts
+_first = greenlight.stale_forge_row(_row, None, "rate_limit")
+assert _first["next"]["step"] == "error" and not _first.get("_stale_lasting")
+# nor while its whole forge is down (the outage ping speaks for it), however long
+assert not greenlight.stale_forge_row(_row, None, "network", since=int(time.time()) - 7200, down=True).get("_stale_lasting")
 # down is judged per forge: GitLab's login expired while GitHub listed fine (or 404'd) keeps GitLab's rows' facts
 _two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
 assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}
@@ -640,8 +647,10 @@ with mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), mock
 assert not pinged.called
 assert orchestrate.me_ping_skipped(stale_row)  # a carried blip: never asked about
 _lasting = stale_row | {"next": {"step": "error", "owner": "me", "action": "greenlight couldn't list this repo's MRs (not_found)"},
-                        "mr": None, "_mr_inconclusive": True}
+                        "mr": None, "_mr_inconclusive": True, "_stale_lasting": True}
 assert not orchestrate.me_ping_skipped(_lasting)  # a repo that stays unreadable: the owner hears about it
+_blip = {k: v for k, v in _lasting.items() if k != "_stale_lasting"}
+assert orchestrate.me_ping_skipped(_blip)  # a fresh 429 error row (nothing to carry) or a down forge's row: quiet
 assert orchestrate.me_ping_skipped({"_card_error": True, "next": {"step": "error"}})
 
 # precheck: a stale actionable row doesn't wake a paid tick
@@ -1036,7 +1045,7 @@ with fake_forge():
                                                                              for r in res["rows"]})):
         res3 = greenlight.scan(save=False)
     b3 = rows_by_name(res3)["ws-b"]
-    assert b3["mr"] is None and b3["next"]["owner"] == "me" and "(rate_limit)" in b3["next"]["action"], b3["next"]
+    assert b3["mr"] is None and b3["next"]["owner"] == "me" and b3["_stale_class"] == "rate_limit" and b3["_stale_lasting"], b3
     assert b3["_stale_since"] < time.time() - 3000  # the failure's start, kept
 print("per-row stale fallback ok")
 
