@@ -303,7 +303,7 @@ def brief(r, card, handoff=""):
     return body + (f"\n\n{handoff}" if handoff else "") + "\n\n" + ws_state.brief(card)
 
 
-def local_gate_failure(r, sha=None, phase="verify"):
+def local_gate_failure(r, sha=None, phase="verify", target=None):
     """The lifecycle's local gates on this workspace's worktree (local_gates.py): the result when one failed, else None.
     Only while the worktree holds the commit being judged; a gate that can't run at all never stops the step it guards."""
     path, mr = r.get("path"), r.get("mr") or {}
@@ -314,7 +314,7 @@ def local_gate_failure(r, sha=None, phase="verify"):
         import local_gates  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return None
-        res = local_gates.run(path, r.get("project"), phase, mr.get("target_branch"))
+        res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD")
     except Exception:  # noqa: BLE001 - the verifier or the audit still runs: they check everything a gate would
         return None
     return None if res["ok"] else res
@@ -695,7 +695,7 @@ def _act_rereview(r, name, a, peers=()):
             ws_state.save(c)
     if not r.get("path"):
         verdict = {"ok": False, "failed": [], "error": "no local worktree path to run diff re-review"}
-    elif gate := local_gate_failure(r, sha):  # deterministic checks before the model re-review: a failure goes straight back
+    elif gate := local_gate_failure(r, sha, target=target):  # deterministic checks before the model re-review: a failure goes straight back
         import local_gates  # noqa: PLC0415
         log({"ws": name, "mr": ref, "did": "local gate failed before re-review", "ok": False})
         return _rereview_dispatch_fix(r, name, sha, target, local_gates.failure_text(gate, 400), peers)
@@ -1476,15 +1476,6 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 done.append(f"asked about {name}: {a['why']}")
                 set_fork(key, a["sig"], v | {"done": True, "ping_key": ping_key, "awaiting_nonagent": nonagent}, expected)
                 return done
-        gate = None
-        if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix" and \
-                (gate := local_gate_failure(r)):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
-            r = as_builder_fix(r, gate)
-            log({"ws": name, "mr": ref, "did": "local gate failed before verifier", "ok": False})
-            ws_state.record_activity(key, f"Local gate {gate['failed']['name']} failed; builder fixes before the verifier",
-                                     kind="local_gate", step="verified", sha=(r.get("mr") or {}).get("sha") or "",
-                                     target=(r.get("mr") or {}).get("target_branch") or "",
-                                     detail=(gate["failed"].get("tail") or "")[-160:], ok=False)
         card = ws_state.load(key)  # the judge or another agent may have written a decision since phase_cards
         first = None
         handoff = ""
@@ -1559,6 +1550,10 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                         continue
                 if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
                     return [f"left {name}: a newly linked workspace has an active agent for this MR"]
+        gate = None
+        if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix" and \
+                (gate := local_gate_failure(r)):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
+            r = as_builder_fix(r, gate)
         try:
             latest = live_worktree(r)
         except Exception as e:
@@ -1579,6 +1574,12 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
                     done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
                     return done
+                if gate:
+                    log({"ws": name, "mr": ref, "did": "local gate failed before verifier", "ok": False})
+                    ws_state.record_activity(key, f"Local gate {gate['failed']['name']} failed; builder fixes before the verifier",
+                                             kind="local_gate", step="verified", sha=(r.get("mr") or {}).get("sha") or "",
+                                             target=(r.get("mr") or {}).get("target_branch") or "",
+                                             detail=(gate["failed"].get("tail") or "")[-160:], ok=False)
                 for peer_key in supersede_peers if (r.get("mr") or {}).get("iid") else []:
                     with ws_state.lock():
                         current_peer = ws_state.load(peer_key)

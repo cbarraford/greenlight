@@ -32,6 +32,7 @@ answers in milliseconds and any edit runs the gate again. Passes and failures ar
 Diag gets one `local_gate` span per gate with `result` (pass/fail/timeout/skipped), `rc` and `cached`: never the
 command, its output or the gate's name (hashed as `name_h`).
 """
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -42,6 +43,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -68,23 +70,27 @@ def parse(text):
         if not line.strip() or not re.match(r"^\s*[-*]\s", line):
             continue
         m = ITEM_RE.match(line)
-        if not m or not NAME_RE.fullmatch(m[1]) or m[1] in seen or not m[2].strip():
+        if not m or not NAME_RE.fullmatch(m[1]) or m[1] in seen or not m[2].strip() or ATTR_RE.sub("", m[3]).strip():
             bad.append(line.strip()[:200])
             continue
         attrs: dict[str, list[str]] = {}
         for key, vals in ATTR_RE.findall(m[3]):
             attrs.setdefault(key, []).extend(v.strip() for v in re.findall(r"`([^`]*)`", vals) if v.strip())
+        if any(not attrs[k] for k in attrs) or ("Timeout" in attrs and len(attrs["Timeout"]) != 1):
+            bad.append(line.strip()[:200])
+            continue
         try:
-            timeout = int(attrs["Timeout"][0]) if attrs.get("Timeout") else DEFAULT_TIMEOUT
+            timeout = int(attrs["Timeout"][0]) if "Timeout" in attrs else DEFAULT_TIMEOUT
         except ValueError:
             bad.append(line.strip()[:200])
             continue
-        on = [p.strip() for v in attrs.get("On") or [] for p in v.split(",") if p.strip()] or list(PHASES)
-        if timeout <= 0 or any(p not in PHASES for p in on):
+        globs = [p.strip() for v in attrs.get("Glob") or [] for p in v.split(",") if p.strip()]
+        on = list(dict.fromkeys(p.strip() for v in attrs.get("On") or [] for p in v.split(",") if p.strip())) or list(PHASES)
+        if timeout <= 0 or any(p not in PHASES for p in on) or ("Glob" in attrs and not globs):
             bad.append(line.strip()[:200])
             continue
         seen.add(m[1])
-        gates.append({"name": m[1], "cmd": m[2].strip(), "globs": attrs.get("Glob") or [],
+        gates.append({"name": m[1], "cmd": m[2].strip(), "globs": globs,
                       "timeout": min(timeout, MAX_TIMEOUT), "on": on})
     return gates, bad
 
@@ -128,7 +134,7 @@ def base_ref(path, target=None):
 def touched(path, target=None, sha="HEAD"):
     """Files the branch changes against its target (merge-base diff) plus uncommitted and untracked ones, or None if git can't say."""
     base = base_ref(path, target)
-    committed = _git(path, "diff", "--name-only", "-z", f"{base}...{sha}") if base else None
+    committed = _git(path, "diff", "--name-only", "--no-renames", "-z", f"{base}...{sha}") if base else None
     status = _git(path, "status", "--porcelain", "-z", "--untracked-files=all")
     if committed is None or status is None:
         return None
@@ -137,6 +143,8 @@ def touched(path, target=None, sha="HEAD"):
     while i < len(parts) and parts[i]:
         if len(parts[i]) > 3:
             files.append(parts[i][3:])
+        if "R" in parts[i][:2] and i + 1 < len(parts) and parts[i + 1]:
+            files.append(parts[i + 1])  # moving a file out of a globbed dir still triggers that glob
         i += 2 if any(c in parts[i][:2] for c in "RC") else 1  # -z puts a rename's source after its destination
     return list(dict.fromkeys(files))
 
@@ -180,16 +188,23 @@ def cached(path, gate, tree):
 def store(path, gate, tree, rec):
     if not tree or rec["result"] not in ("pass", "fail"):
         return
-    CACHE.mkdir(parents=True, exist_ok=True)
-    f = _cache_file(path, gate, tree)
-    tmp = f.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(rec | {"ts": int(time.time())}))
-    tmp.replace(f)
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        f = _cache_file(path, gate, tree)
+        tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(rec | {"ts": int(time.time())}))
+            tmp.replace(f)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def sanitize(text):
     """Output an agent may read: no escape codes or control characters, the home directory as ~, credential shapes redacted."""
-    text = CTRL_RE.sub("", ANSI_RE.sub("", (text or "").replace("\r\n", "\n").replace("\r", "\n")))
+    text = CTRL_RE.sub("", ANSI_RE.sub("", (text or "")[-200_000:].replace("\r\n", "\n").replace("\r", "\n")))
     home = str(Path.home())
     if len(home) > 1:
         text = text.replace(home, "~")
@@ -229,18 +244,23 @@ def execute(gate, path):
     try:
         out, _ = p.communicate(timeout=gate["timeout"])
         result = "pass" if p.returncode == 0 else "fail"
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         _kill(p)
         try:
             out, _ = p.communicate(timeout=5)
         except subprocess.TimeoutExpired:  # a grandchild outside the group still holds the pipe
-            out = ""
+            prev = e.output
+            out = prev.decode("utf-8", "replace") if isinstance(prev, bytes) else (prev or "")
+            if p.stdout:
+                with contextlib.suppress(OSError):
+                    p.stdout.close()
         out = (out or "") + f"\n(timed out after {gate['timeout']}s; process group killed)"
         result = "timeout"
     finally:
         if p.poll() is None:
             _kill(p)
-            p.wait()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=5)
     return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)}
 
 

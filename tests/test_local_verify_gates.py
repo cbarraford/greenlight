@@ -63,21 +63,26 @@ def _gate(name="g", cmd=None, globs=(), timeout=30, on=("push", "verify")):
 def test_parse_items_attributes_and_invalid_lines():
     text = """
 - `lint` — `make lint` Glob: `scripts/*.py` `tests/*.py` Timeout: `300` On: `push,verify`
-- `unit`: `make test-py` Glob: `scripts/*.py`
-* `slow` - `make slow` Timeout: `99999` On: `verify`
+- `unit`: `make test-py` Glob: `scripts/*.py, tests/*.py` On: `push,push`
+* `slow` - `make slow` Glob: `scripts/*` Glob: `app/*` Timeout: `99999` On: `verify`
 - `bad name!` — `x`
 - `lint` — `make again`
 - `t` — `x` Timeout: `soon`
 - `p` — `x` On: `deploy`
+- `nobt` — `x` Glob: scripts/*.py
+- `typo` — `x` Timout: `30`
+- `dupt` — `x` Timeout: `10` `20`
+- `emptyg` — `x` Glob: ``
 - no backticks here
 prose that isn't a bullet is ignored
 """
     gates, bad = local_gates.parse(text)
     assert [g["name"] for g in gates] == ["lint", "unit", "slow"]
     assert gates[0] == {"name": "lint", "cmd": "make lint", "globs": ["scripts/*.py", "tests/*.py"], "timeout": 300, "on": ["push", "verify"]}
-    assert gates[1]["globs"] == ["scripts/*.py"] and gates[1]["timeout"] == local_gates.DEFAULT_TIMEOUT and gates[1]["on"] == ["push", "verify"]
-    assert gates[2]["timeout"] == local_gates.MAX_TIMEOUT and gates[2]["on"] == ["verify"]  # capped; one phase only
-    assert len(bad) == 5 and any("bad name" in b for b in bad) and any("make again" in b for b in bad)  # a duplicate name is invalid too
+    assert gates[1]["globs"] == ["scripts/*.py", "tests/*.py"] and gates[1]["timeout"] == local_gates.DEFAULT_TIMEOUT and gates[1]["on"] == ["push"]
+    assert gates[2]["globs"] == ["scripts/*", "app/*"] and gates[2]["timeout"] == local_gates.MAX_TIMEOUT and gates[2]["on"] == ["verify"]
+    assert len(bad) == 9 and any("bad name" in b for b in bad) and any("make again" in b for b in bad)
+    assert any("nobt" in b for b in bad) and any("typo" in b for b in bad) and any("dupt" in b for b in bad) and any("emptyg" in b for b in bad)
 
 
 def test_lifecycle_doc_round_trips_local_checks(gl_home):
@@ -381,3 +386,52 @@ def test_untrusted_note_in_gate_push(branch, gl_home):
     with mock.patch.object(greenlight, "lifecycle_source", return_value=(lf, lf.read_text(), "bundled")):
         code, out = _push(branch, row, lambda *a, **k: {"ok": True, "failed": []})
     assert code == 0 and "local gates not run" in out and not (branch / "pwned").exists(), out
+
+
+def test_touched_includes_rename_source_committed_and_staged(branch):
+    (branch / "docs").mkdir()
+    _git(branch, "mv", "scripts/tool.py", "docs/tool.txt")
+    files_staged = local_gates.touched(branch, "main")
+    assert "scripts/tool.py" in files_staged and "docs/tool.txt" in files_staged
+    _git(branch, "commit", "-q", "-m", "move tool")
+    _git(branch, "mv", "README.md", "docs/README.md")
+    files_staged_2 = local_gates.touched(branch, "main")
+    assert "README.md" in files_staged_2 and "docs/README.md" in files_staged_2
+    _git(branch, "commit", "-q", "-m", "move readme")
+    files_committed = local_gates.touched(branch, "main")
+    assert "README.md" in files_committed and "docs/README.md" in files_committed
+
+
+def test_dash_lifecycle_set_preserves_local_checks_for_older_editors(gl_home):
+    import dash
+    _lifecycle(gl_home, "- `lint` — `make lint` Glob: `scripts/*.py`")
+    doc = greenlight.lifecycle_doc("octo/app")
+    payload = {"stages": doc["stages"], "options": doc["options"], "rules": "- updated", "intro": doc["intro"]}
+    out = dash.settings("lifecycle-set", "octo/app", json.dumps(payload))
+    assert out["local_checks"] == "- `lint` — `make lint` Glob: `scripts/*.py`" and out["rules"] == "- updated"
+
+
+def test_verified_peer_blocked_skips_local_gates_and_activity(branch, gl_home, monkeypatch):
+    _lifecycle(gl_home, "- `unit` — `false`")
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    peer = {**r, "id": "id-peer", "name": "peer", "card": "peer"}
+    ws_state.observe(r)
+    live = {"worktreeId": r["id"], "branch": "feat", "linkedPR": 1, "comment": "", "agents": []}
+    peer_live = {"worktreeId": "id-peer", "branch": "feat", "linkedPR": 1, "comment": "", "agents": [{"state": "working"}]}
+    with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda row, *a, **k: peer_live if row["id"] == "id-peer" else live), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(orchestrate, "local_gate_failure", side_effect=AssertionError("must not run gates when peer is active")):
+        out = orchestrate.act_one(r, r["name"], {"do": "dispatch", "sig": orchestrate.sig(r)}, {}, peers=[r, peer])
+    assert out == ["left v: another workspace has an active agent for this MR"]
+    assert not any(e.get("kind") == "local_gate" for e in ws_state.load("v").get("activity") or [])
+
+
+def test_rereview_passes_action_target_to_local_gate_failure(branch, gl_home):
+    _lifecycle(gl_home, "- `lint` — `false` Glob: `scripts/*.py`")
+    r = _row(branch, step="threads", target_branch="")
+    sha = r["mr"]["sha"]
+    with mock.patch("audit.merge_audit", side_effect=AssertionError("the LLM re-review must not run")), \
+            mock.patch.object(orchestrate, "_rereview_dispatch_fix", return_value=["dispatched fix"]) as fix:
+        out = orchestrate._act_rereview(r, r["name"], {"sha": sha, "target": "main"})
+    assert out == ["dispatched fix"] and fix.called
