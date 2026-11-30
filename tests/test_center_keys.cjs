@@ -147,6 +147,12 @@ test("shortcuts stay out of inputs, textareas, contenteditable and open dialogs"
   await page.keyboard.press("?");
   await page.keyboard.press("n"); assert.equal(await taskOpen(page), null, "n opened New task over the shortcuts sheet");
   await page.keyboard.press("Escape");
+  await page.click("#stats-btn"); assert.ok(await page.$("#stats .sheet"), "the Stats sheet didn't open");  // #285's sheet is a dialog too
+  for (const k of ["?", "n", "j"]) {
+    await page.keyboard.press(k);
+    assert.deepEqual([await taskOpen(page), await page.$(".kdlg"), (await active(page)).name], [null, null, null], `${k} acted over Stats`);
+  }
+  await page.keyboard.press("Escape"); assert.equal(await page.$("#stats"), null, "Esc didn't close Stats");
   await page.evaluate(() => mc.pickProjects([{id: "p1", name: "Acme", repos: ["widgets"], color: "#3b82f6"}], null, true));
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("?"); assert.equal(await page.$(".kdlg"), null, "? opened over Open projects");
