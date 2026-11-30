@@ -1,0 +1,560 @@
+"""Per-step model routing, the fleet concurrency cap, quota-headroom throttling and the stall watchdog (guardrails.py)."""
+import time
+from unittest import mock
+
+import pytest
+
+import ade
+import ade_basement
+import ade_common
+import greenlight
+import guardrails
+import harness
+import orchestrate
+import ws_state
+
+ROUTING = {"steps": {"mr_open": ["claude:opus"], "ci_green": ["codex"], "no_conflicts": ["claude:sonnet", "codex"],
+                     "threads": ["claude:opus"]},
+           "repos": {"my-repo": {"ci_green": ["claude:sonnet"]}}}
+
+
+def row(name, step="ci_green", project="octo/app", agent=None, mr=False, **kw):
+    r = {"id": f"id-{name}", "name": name, "path": kw.pop("path", "/nonexistent"), "branch": name, "project": project,
+         "forge": "github", "goal": f"Merge #1: {name}", "comment": "", "linked_mr": None,
+         "agent": agent or {"state": "none", "type": None, "last": ""},
+         "next": {"step": step, "owner": kw.pop("owner", "agent"), "action": kw.pop("action", "Fix CI"), **kw.pop("nxt", {})},
+         "life": {"at": "2.1"}}
+    if mr:
+        r["mr"] = {"iid": 1, "ref": "#1", "web_url": "https://example.test/pr/1", "title": name, "state": "opened",
+                   "sha": "abc", "source_branch": name, "target_branch": "main"}
+    return r | kw
+
+
+@pytest.fixture()
+def cfg(gl_home, monkeypatch):
+    greenlight.CONFIG["agents"] = ["claude", "codex"]
+    monkeypatch.setitem(orchestrate.OPTS, "max_dispatch", 5)
+    monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", None)
+    monkeypatch.setitem(orchestrate.OPTS, "quota_throttle_pct", None)
+    events = []
+    monkeypatch.setattr(guardrails.diag, "event", lambda kind, **f: events.append({"kind": kind, **f}))
+    monkeypatch.setattr(orchestrate.diag, "event", lambda kind, **f: events.append({"kind": kind, **f}))
+    return events
+
+
+# ---- routing resolution ------------------------------------------------------------------------------------------------
+
+def test_parse_specs():
+    assert guardrails.parse("codex") == ("codex", None)
+    assert guardrails.parse("Claude") == ("claude", None)
+    assert guardrails.parse("claude:opus") == ("claude", "opus")
+    assert guardrails.parse("Claude:opus") == ("claude", "opus")
+    assert guardrails.parse("antigravity:gemini-4-neon-high") == ("agy", "gemini-4-neon-high")
+    assert guardrails.parse("opencode:anthropic/claude-sonnet-4") == ("opencode", "anthropic/claude-sonnet-4")
+    assert guardrails.parse("claude-sonnet-5-5") == ("claude", "claude-sonnet-5-5")
+    assert guardrails.parse("codex:gpt-5.5-codex") == ("codex", "gpt-5.5-codex")
+    for bad in ("opus", "", "  ", "-rf", "--model=x", "nosuch:model", None, 3, "claude:opus; rm -rf",
+                "claude:--dangerous", "claude:-x", "claude:", "agy:--evil"):
+        assert guardrails.parse(bad) is None, bad
+
+
+def test_route_resolution_order(cfg):
+    greenlight.CONFIG["routing"] = ROUTING
+    assert guardrails.candidates(row("a", "ci_green", project="grp/my-repo")) == ([("claude", "sonnet")], "repo")
+    assert guardrails.candidates(row("b", "ci_green", project="my-repo")) == ([("claude", "sonnet")], "repo")
+    assert guardrails.candidates(row("c", "ci_green")) == ([("codex", None)], "step")  # another repo: the step's list
+    assert guardrails.candidates(row("d", "no_conflicts", project="grp/my-repo")) == ([("claude", "sonnet"), ("codex", None)], "step")
+    assert guardrails.candidates(row("e", "merge")) == ([("claude", None), ("codex", None)], "agents")  # unrouted step
+    greenlight.CONFIG["routing"] = {"steps": {"ci_green": ["nonsense", "-x"]}}
+    assert guardrails.candidates(row("f", "ci_green"))[1] == "agents"  # nothing valid: the fallback, never an empty list
+    greenlight.CONFIG["routing"] = "junk"
+    assert guardrails.candidates(row("g", "ci_green"))[1] == "agents"
+
+
+def test_route_order_lead_and_verifier(cfg):
+    greenlight.CONFIG["routing"] = ROUTING
+    card = ws_state.load("x")
+    assert orchestrate.route_order(row("a", "no_conflicts"), card) == [("claude", "sonnet"), ("codex", None)]
+    handed = row("b", "no_conflicts", nxt={"agent": "codex"})  # out of tokens: the named agent leads, the rest follow
+    assert orchestrate.route_order(handed, card) == [("codex", None), ("claude", "sonnet")]
+    assert orchestrate.route_order(row("c", "threads", nxt={"agent": "codex"}), card) == [("codex", None), ("claude", "opus")]
+    assert orchestrate.route_order(row("d", "no_conflicts"), card, exhausted={"claude"}) == [("codex", None)]
+    greenlight.CONFIG.pop("routing")
+    assert orchestrate.route_order(row("e"), card) == [("claude", None), ("codex", None)]  # unrouted: as before
+
+
+def _dispatch_env(monkeypatch, launched, fail=()):
+    def fake_launch(agent, wid, prompt, model=None):
+        launched.append((agent, model))
+        if agent in fail:
+            raise RuntimeError("orca agent launch: You've hit your usage limit")
+    monkeypatch.setattr(orchestrate, "launch", fake_launch)
+    monkeypatch.setattr(orchestrate, "brief", lambda r, card, handoff="": "brief")
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snapshot=None: {"comment": "", "agents": []})
+    monkeypatch.setattr(orchestrate, "branch_changed", lambda r, live: False)
+    monkeypatch.setattr(orchestrate, "link_changed", lambda r, live: False)
+    monkeypatch.setattr(orchestrate, "active_agent_blocks", lambda live, r, rl=False: False)
+    monkeypatch.setattr(orchestrate, "branch_has_open_mr", lambda r: False)
+
+
+def test_dispatch_passes_routed_model_and_fails_over_on_rate_limit(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    launched = []
+    _dispatch_env(monkeypatch, launched, fail={"claude"})
+    r = row("ws", "no_conflicts")
+    r["card"] = "ws"
+    agent, err = orchestrate.dispatch(r, ws_state.load("ws"))
+    assert (agent, err) == ("codex", "")
+    assert launched == [("claude", "sonnet"), ("codex", None)]
+    assert "handed to codex" in " ".join(ws_state.load("ws")["decisions_made"])
+    assert any(e.get("guard") == "routing" for e in cfg) is False  # codex had no routed model: no routing event
+
+
+def test_dispatch_single_candidate_rate_limited_returns_error(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    launched = []
+    _dispatch_env(monkeypatch, launched, fail={"claude"})
+    r = row("ws", "threads")
+    r["card"] = "ws"
+    agent, err = orchestrate.dispatch(r, ws_state.load("ws"))
+    assert agent is None and greenlight.LIMIT_RE.search(err.removeprefix("orca agent launch: "))
+    assert launched == [("claude", "opus")]  # routing.steps.threads names only opus: no unrouted fallback
+
+
+def test_dispatch_routed_launch_records_event(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    r = row("ws", "mr_open")
+    r["card"] = "ws"
+    assert orchestrate.dispatch(r, ws_state.load("ws")) == ("claude", "")
+    assert launched == [("claude", "opus")]
+    assert {"kind": "guard", "guard": "routing", "did": "launch", "harness": "claude", "step": "mr_open", "model": "opus"} in cfg
+
+
+def test_orca_launch_argv_carries_model(cfg, monkeypatch):
+    calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: calls.append(a))
+    orchestrate.launch("claude", "w1", "go", model="opus")
+    orchestrate.launch("codex", "w1", "go")
+    assert calls[0][-2:] == ("--model", "opus") and "--model" not in calls[1]
+
+
+# ---- harness.interactive / ade_basement.launch ---------------------------------------------------------------------
+
+def test_interactive_model(gl_home):
+    assert harness.interactive("claude", "go", model="opus")[-4:] == ["--model", "opus", "--", "go"]
+    cmd = harness.interactive("codex", "go", model="gpt-5.5-codex")
+    assert cmd[cmd.index("-m") + 1] == "gpt-5.5-codex" and cmd.count("-m") == 1
+    greenlight.CONFIG.setdefault("harnesses", {})["claude"] = {"model": "claude-haiku-5-5"}
+    cmd = harness.interactive("claude", "go", model="opus")
+    assert cmd[cmd.index("--model") + 1] == "opus" and cmd.count("--model") == 1  # the routed model wins over config
+    cmd = harness.interactive("claude", "go")
+    assert cmd[cmd.index("--model") + 1] == "claude-haiku-5-5"
+    for bad in ("--dangerous", "-x", "a b", "", 5):
+        with pytest.raises(ValueError):
+            harness.interactive("claude", "go", model=bad)
+
+
+def test_basement_launch_and_ade_dispatch_pass_model(gl_home, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(ade_basement, "outside", lambda path, paths=None, idle_ok=False: None)
+    real = harness.interactive
+    monkeypatch.setattr(ade_basement.harness, "interactive", lambda *a, **k: seen.setdefault("argv", real(*a, **k)))
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "%1")
+    ade_basement.launch("/w/ws", "claude", "go", model="sonnet")
+    assert seen["argv"][seen["argv"].index("--model") + 1] == "sonnet"
+    calls = []
+    b = mock.Mock(launch=lambda *a, **k: calls.append((a, k)) or {})
+    ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "claude", "--prompt", "go", "--model", "opus")
+    ade.dispatch(b, "agent", "launch", "--worktree", "id:/w", "--agent", "codex", "--prompt", "go")
+    assert calls == [(("/w", "claude", "go"), {"model": "opus"}), (("/w", "codex", "go"), {})]
+
+
+# ---- quota headroom -----------------------------------------------------------------------------------------------------
+
+def _usage(monkeypatch, table):
+    now = time.time()
+
+    def fake(agent):
+        return "", [{"label": lb, "pct": p, "resets": now + 3600} for lb, p in table.get(agent, [])]
+    monkeypatch.setattr(guardrails, "windows", fake)
+
+
+def test_thresholds_shapes():
+    assert guardrails.thresholds("claude", None) == {} and guardrails.thresholds("claude", False) == {}
+    assert guardrails.thresholds("claude", 80) == {"*": 80.0}
+    assert guardrails.thresholds("claude", {"5h": 80, "Weekly": 90}) == {"5h": 80.0, "week": 90.0}
+    per = {"claude": {"5h": 70}, "default": 95}
+    assert guardrails.thresholds("claude", per) == {"5h": 70.0}
+    assert guardrails.thresholds("codex", per) == {"*": 95.0}
+    assert guardrails.thresholds("codex", {"claude": 50}) == {}
+
+
+def test_throttled_windows(gl_home, monkeypatch):
+    _usage(monkeypatch, {"claude": [("5h", 85), ("Week", 40)], "codex": [("5h", 10), ("Week", 95)]})
+    cfg = {"5h": 80, "week": 90}
+    assert guardrails.throttled("claude", None, cfg) == "5h"
+    assert guardrails.throttled("codex", None, cfg) == "week"
+    assert guardrails.throttled("claude", None, {"5h": 90, "week": 90}) is None
+    assert guardrails.throttled("claude", None, None) is None
+    _usage(monkeypatch, {"claude": [("Opus", 95), ("5h", 10)]})
+    assert guardrails.throttled("claude", "opus", {"week": 90}) == "opus"  # a model pool reads as a weekly window
+    assert guardrails.throttled("claude", "sonnet", {"week": 90}) is None  # opus's pool doesn't cap sonnet
+    now = time.time()
+    monkeypatch.setattr(guardrails, "windows", lambda a: ("", [{"label": "5h", "pct": 99, "resets": now - 5}]))
+    assert guardrails.throttled("claude", None, 80) is None  # reset since the reading
+
+
+def test_windows_reads_usage_cache_and_no_ops(gl_home, monkeypatch):
+    import usage
+    monkeypatch.setattr(usage, "current", lambda agents=None, refresh_ok=True, **k: (
+        [] if refresh_ok else [{"id": agents[0], "windows": [{"label": "5h", "pct": 50, "resets": None}], "at": time.time()}]))
+    assert guardrails.windows("claude")[1] == [{"label": "5h", "pct": 50, "resets": None}]
+    monkeypatch.setattr(usage, "current", lambda *a, **k: [{"id": "claude", "windows": [{"label": "5h", "pct": 99}], "at": 1}])
+    assert guardrails.windows("claude") == ("", [])  # a day-old reading says nothing about now
+    monkeypatch.setattr(usage, "current", mock.Mock(side_effect=OSError("boom")))
+    assert guardrails.windows("claude") == ("", [])
+
+
+def test_dispatch_fails_over_past_throttled_candidate(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    monkeypatch.setitem(orchestrate.OPTS, "quota_throttle_pct", {"5h": 80, "week": 90})
+    _usage(monkeypatch, {"claude": [("5h", 85)]})
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    r = row("ws", "no_conflicts")
+    r["card"] = "ws"
+    assert orchestrate.dispatch(r, ws_state.load("ws")) == ("codex", "")
+    assert launched == [("codex", None)]  # claude never launched: its headroom is the user's
+    assert any(e.get("guard") == "quota" and e.get("did") == "skip" and e.get("harness") == "claude" and e.get("reason") == "5h" for e in cfg)
+
+
+def test_all_candidates_throttled_defers(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    monkeypatch.setitem(orchestrate.OPTS, "quota_throttle_pct", 80)
+    _usage(monkeypatch, {"claude": [("5h", 85)]})
+    r = row("ws", "threads")
+    r["card"] = "ws"
+    why = orchestrate.throttle_hold(r, ws_state.load("ws"))
+    assert why and "claude:opus over its 5h threshold" in why
+    assert any(e.get("did") == "defer" for e in cfg)
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    agent, err = orchestrate.dispatch(r, ws_state.load("ws"))
+    assert agent is None and err.startswith("rejected: quota throttle") and launched == []
+    monkeypatch.setattr(orchestrate, "act_one", mock.Mock(side_effect=AssertionError("a deferred launch never runs")))
+    done = orchestrate.act([r], {}, [{"ws": "ws", "id": r["id"], "do": "dispatch", "sig": "threads@x"}])
+    assert done == [f"left ws: {why}"]
+    monkeypatch.setitem(orchestrate.OPTS, "quota_throttle_pct", None)
+    assert orchestrate.throttle_hold(r, ws_state.load("ws")) is None
+
+
+# ---- fleet concurrency cap ---------------------------------------------------------------------------------------------
+
+def _fleet(working, idle):
+    rows = [row(f"busy{i}", agent={"state": "working", "type": "claude", "last": ""}, owner="working") for i in range(working)]
+    rows += [row(f"idle{i}") for i in range(idle)]
+    return rows
+
+
+def _plan(rows):
+    with mock.patch.object(orchestrate, "backfill_goal", return_value=None):
+        return orchestrate.plan(rows, {}, judge=False)
+
+
+def test_concurrency_cap_counts_live_fleet(cfg, monkeypatch):
+    monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", 3)
+    acts = _plan(_fleet(2, 3))
+    assert [a["do"] for a in acts if a["ws"].startswith("idle")] == ["dispatch", "skip", "skip"]
+    assert all(a["why"].startswith("dispatch cap: 2 live agent(s), max_concurrent_agents 3") for a in acts if a["do"] == "skip")
+    assert any(e.get("guard") == "concurrency" and e.get("cap") == 3 and e.get("held") == 2 for e in cfg)
+    monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", None)
+    assert [a["do"] for a in _plan(_fleet(2, 3))] == ["dispatch"] * 3  # unset: only max_dispatch caps
+
+
+def test_concurrency_cap_across_ticks(cfg, monkeypatch):
+    monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", 2)
+    rows = _fleet(1, 2)
+    acts = _plan(rows)
+    assert [a["do"] for a in acts if a["ws"].startswith("idle")] == ["dispatch", "skip"]
+    # the next tick: idle0's launch is still settling (no working state yet), so it counts as live
+    c = ws_state.load(rows[1]["card"])
+    c["dispatches"] = [{"ts": int(time.time()) - 10, "agent": "codex", "step": "ci_green", "sig": "other@abc"}]
+    ws_state.save(c)
+    rows2 = _fleet(1, 2)
+    assert guardrails.live_agents(orchestrate.keyed(rows2, migrate=False), {}) == 2
+    assert all(a["do"] == "skip" and a["why"].startswith("dispatch cap: 2 live") for a in _plan(rows2) if a["ws"] == "idle1")
+    # a long-settled dispatch is no longer live
+    c["dispatches"][0]["ts"] = int(time.time()) - 600
+    ws_state.save(c)
+    assert guardrails.live_agents(orchestrate.keyed(_fleet(1, 2), migrate=False), {}) == 1
+
+
+def test_act_respects_fleet_cap(cfg, monkeypatch):
+    monkeypatch.setitem(orchestrate.OPTS, "max_concurrent_agents", 1)
+    rows = _fleet(1, 1)
+    monkeypatch.setattr(orchestrate, "act_one", mock.Mock(side_effect=AssertionError("over the fleet cap")))
+    done = orchestrate.act(rows, {}, [{"ws": "idle0", "id": "id-idle0", "do": "dispatch", "sig": "s"}])
+    assert done == ["left idle0: dispatch cap: 1 live agent(s), max_concurrent_agents 1"]
+    assert guardrails.room(rows, {}, "junk") == (None, 1) and guardrails.room(rows, {}, 0) == (0, 1)
+
+
+# ---- stall watchdog -----------------------------------------------------------------------------------------------------
+
+class Pane:
+    def __init__(self):
+        self.tail = ["✶ Thinking… (3m 12s · 4.1k tokens)", "❯ "]
+        self.reads = 0
+
+    def orca(self, *args, **_):
+        if args[:2] == ("terminal", "list"):
+            return {"terminals": [{"handle": "%7", "tabId": "basement", "leafId": "%7", "session": "mc-0123abcd"}]}
+        if args[:2] == ("terminal", "read"):
+            self.reads += 1
+            return {"terminal": {"tail": list(self.tail)}}
+        raise AssertionError(args)
+
+
+@pytest.fixture()
+def watch(gl_home, monkeypatch):
+    pane, pings, resolved, git = Pane(), [], [], {"HEAD": "a" * 40, "diff": ""}
+    monkeypatch.setattr(greenlight, "orca", pane.orca)
+    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **k: pings.append((text, key, kind)) or {})
+    monkeypatch.setattr(greenlight, "resolve", lambda key, why: resolved.append(key))
+    monkeypatch.setattr(greenlight, "note", lambda *a, **k: None)
+    monkeypatch.setattr(greenlight, "pinged", lambda: {key for _, key, _ in pings} - set(resolved))
+    monkeypatch.setattr(guardrails.diag, "event", lambda *a, **k: None)
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: git["HEAD"] if a[0] == "rev-parse" else git["diff"] if a[0] == "diff" else "")
+    return pane, pings, resolved, git
+
+
+def _working(name="ws"):
+    r = row(name, owner="working", path="/w/ws", agent={"state": "working", "type": "claude", "pane_key": "basement:%7", "last": ""})
+    r["card"] = name
+    return r
+
+
+OPTS_W = {"watchdog_minutes": 30}
+
+
+def test_watchdog_on_by_default_at_90_minutes(watch):
+    assert orchestrate.OPTS["watchdog_minutes"] == 90 and orchestrate.OPTS["watchdog_action"] == "escalate"
+    for off in ({}, {"watchdog_minutes": 0}, {"watchdog_minutes": None}):
+        assert guardrails.watchdog([_working()], {}, off) == []
+    assert watch[0].reads == 0
+
+
+def test_watchdog_escalates_a_stall_once(watch):
+    pane, pings, resolved, _ = watch
+    t0 = time.time()
+    r = _working()
+    assert guardrails.watchdog([r], {}, OPTS_W, now=t0) == []
+    assert r["next"]["owner"] == "working"
+    pane.tail = ["✶ Thinking… (41m 3s · 9.8k tokens)", "❯ "]  # only the timer moved: no progress
+    r = _working()
+    assert guardrails.watchdog([r], {}, OPTS_W, now=t0 + 31 * 60) == ["escalated stalled agent on ws"]
+    assert r["next"]["owner"] == "me" and "stalled" in r["next"]["action"] and r["_watchdog"]
+    assert pings == [(f"ws: {r['next']['action']}", "@watchdog:ws", "agent-stalled")]
+    r = _working()
+    assert guardrails.watchdog([r], {}, OPTS_W, now=t0 + 40 * 60) == []  # still stalled: no second ping
+    assert r["next"]["owner"] == "me" and len(pings) == 1
+    pane.tail = ["Edited scripts/x.py", "❯ "]  # progress: the question resolves, the clock restarts
+    r = _working()
+    assert guardrails.watchdog([r], {}, OPTS_W, now=t0 + 41 * 60) == []
+    assert resolved == ["@watchdog:ws"] and r["next"]["owner"] == "working"
+
+
+def test_watchdog_no_false_positive_on_progress(watch):
+    pane, pings, _, git = watch
+    t0 = time.time()
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0)
+    git["diff"] = "diff --git a/x b/x"  # the agent is editing: the diff changed
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60) == []
+    git["HEAD"] = "b" * 40  # then it committed
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 62 * 60) == []
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 80 * 60) == []  # only 18 min quiet since
+    assert pings == []
+
+
+def test_watchdog_needs_a_long_dispatch_and_readable_evidence(watch):
+    pane, pings, _, git = watch
+    t0 = time.time()
+    ws_state.save(ws_state.load("ws") | {"dispatches": [{"ts": int(t0), "agent": "claude", "step": "ci_green", "sig": "s"}]})
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 5)
+    git["HEAD"] = ""  # git can't be read: no evidence, no escalation
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 60 * 60) == []
+    assert pings == []
+    other = _working()
+    other["agent"]["pane_key"] = "basement:%9"  # a pane we can't find
+    git["HEAD"] = "a" * 40
+    assert guardrails.watchdog([other], {}, OPTS_W, now=t0 + 90 * 60) == []
+    idle = row("idle")  # not working: never watched, its old record dropped
+    assert guardrails.watchdog([idle], {}, OPTS_W, now=t0 + 91 * 60) == []
+    assert guardrails._load_watch() == {}
+
+
+def test_watchdog_kill_is_opt_in(watch, monkeypatch):
+    pane, pings, resolved, _ = watch
+    killed = []
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: killed.append(a) or "")
+    t0 = time.time()
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0)
+    guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60)
+    assert killed == [] and len(pings) == 1  # the default escalates only
+    guardrails._save_watch({})
+    pings.clear()
+    opts = OPTS_W | {"watchdog_action": "kill"}
+    guardrails.watchdog([_working()], {}, opts, now=t0)
+    r = _working()
+    assert guardrails.watchdog([r], {}, opts, now=t0 + 31 * 60) == ["killed stalled agent on ws"]
+    assert killed == [("kill-session", "-t", "=mc-0123abcd")] and "ended its session" in r["next"]["action"]
+    after = row("ws", owner="agent")  # the session is gone: the agent reads as done, but nothing re-dispatches yet
+    assert guardrails.watchdog([after], {}, opts, now=t0 + 32 * 60) == []
+    assert after["next"]["owner"] == "me" and after["_watchdog"] and "ended a stalled agent" in after["next"]["action"]
+    assert "@watchdog:ws" not in resolved  # a kill's question stays open until the user looks
+    resolved.append("@watchdog:ws")  # the user answered it
+    after = row("ws", owner="agent")
+    assert guardrails.watchdog([after], {}, opts, now=t0 + 33 * 60) == []
+    assert after["next"]["owner"] == "agent" and guardrails._load_watch() == {}
+
+
+def test_phase_me_skips_watchdog_rows(gl_home, monkeypatch):
+    r = _working()
+    r["next"] = {**r["next"], "owner": "me", "action": "agent stalled"}
+    r["_watchdog"] = True
+    monkeypatch.setattr(greenlight, "pinged", lambda: set())
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": []})
+    monkeypatch.setattr(greenlight, "ping", mock.Mock(side_effect=AssertionError("watchdog asked already")))
+    assert orchestrate.phase_me([r], {}) == []
+
+
+def test_watchdog_keys_close_with_their_workspace():
+    import inspect
+    assert '"@watchdog:"' in inspect.getsource(greenlight.close_stale)
+
+
+def test_dispatch_fails_over_on_auth_error(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    launched = []
+
+    def fake_launch(agent, wid, prompt, model=None):
+        launched.append((agent, model, prompt))
+        if agent == "claude":
+            raise RuntimeError("orca agent launch: OAuth access token has been revoked. Please run /login")
+
+    monkeypatch.setattr(orchestrate, "launch", fake_launch)
+    monkeypatch.setattr(orchestrate, "brief", lambda r, card, handoff="": handoff)
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snapshot=None: {"comment": "", "agents": []})
+    monkeypatch.setattr(orchestrate, "branch_changed", lambda r, live: False)
+    monkeypatch.setattr(orchestrate, "link_changed", lambda r, live: False)
+    monkeypatch.setattr(orchestrate, "active_agent_blocks", lambda live, r, rl=False: False)
+    monkeypatch.setattr(orchestrate, "branch_has_open_mr", lambda r: False)
+    r = row("ws", "no_conflicts")
+    r["card"] = "ws"
+    agent, err = orchestrate.dispatch(r, ws_state.load("ws"))
+    assert (agent, err) == ("codex", "")
+    assert [(a, m) for a, m, _ in launched] == [("claude", "sonnet"), ("codex", None)]
+    assert "failed authentication" in launched[1][2]
+    assert "hit an auth error; handed to codex" in " ".join(ws_state.load("ws")["decisions_made"])
+
+
+def test_throttle_hold_no_spurious_defer_and_respects_exhausted(cfg, monkeypatch):
+    greenlight.CONFIG["routing"] = ROUTING
+    monkeypatch.setitem(orchestrate.OPTS, "quota_throttle_pct", {"5h": 80, "week": 90})
+    _usage(monkeypatch, {"claude": [("5h", 85)]})
+    r = row("ws", "no_conflicts")
+    r["card"] = "ws"
+    assert orchestrate.throttle_hold(r, ws_state.load("ws")) is None
+    assert cfg == []  # codex is ready: never emit a false defer event
+    _usage(monkeypatch, {"codex": [("Claude 5h", 85)]})
+    assert guardrails.throttled("codex", None, {"5h": 80, "week": 90}) == "claude 5h"
+    assert guardrails.thresholds("Claude", {"claude": float("nan")}) == {}
+    # rate-limit handoff: claude is exhausted, codex is throttled -> act() defers cleanly instead of failing
+    handed = row("ws2", "no_conflicts", action="claude out of tokens", nxt={"agent": "codex"},
+                 agent={"state": "done", "type": "claude", "last": "usage limit"})
+    handed["card"] = "ws2"
+    monkeypatch.setattr(orchestrate, "act_one", mock.Mock(side_effect=AssertionError("should defer")))
+    done = orchestrate.act([handed], {}, [{"ws": "ws2", "id": handed["id"], "do": "dispatch", "sig": "no_conflicts@x"}])
+    assert done and "quota throttle: codex over its claude 5h threshold" in done[0]
+
+
+def test_diag_events_zero_dropped_fields(gl_home, monkeypatch):
+    import diag
+    cleaned = []
+    monkeypatch.setattr(guardrails.diag, "event", lambda kind, **f: cleaned.append(diag.clean({"kind": kind, **f})))
+    monkeypatch.setattr(orchestrate.diag, "event", lambda kind, **f: cleaned.append(diag.clean({"kind": kind, **f})))
+    _usage(monkeypatch, {"opencode": [("Claude 5h", 95)]})
+    guardrails.split_throttled([("opencode", "anthropic/claude-sonnet-4")], {"5h": 80}, step="e2e_tests")
+    assert cleaned and "dropped" not in cleaned[0]
+    assert cleaned[0]["step"] == "custom" and cleaned[0]["step_h"] and cleaned[0]["model"] == "anthropic:claude-sonnet-4"
+    assert cleaned[0]["reason"] == "claude_5h"
+
+
+def test_concurrency_ignores_stale_interrupted_pending(cfg):
+    rows = _fleet(0, 1)
+    rows = orchestrate.keyed(rows, migrate=False)
+    c = ws_state.load(rows[0]["card"])
+    now = time.time()
+    c["dispatches"] = [{"ts": int(now) - 600, "agent": "launch pending", "step": "ci_green", "sig": "s", "pending": True}]
+    ws_state.save(c)
+    assert guardrails.live_agents(rows, {}, now=now) == 0  # interrupted launch (>120s) doesn't permanently eat a slot
+    c["dispatches"][0]["ts"] = int(now) - 30
+    ws_state.save(c)
+    assert guardrails.live_agents(rows, {}, now=now) == 1
+
+
+def test_watchdog_edge_cases(watch, monkeypatch):
+    pane, pings, resolved, git = watch
+    ask_flags = []
+    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **k: (
+        pings.append((text, key, kind)), ask_flags.append(k.get("ask")), {"asked": "1"})[-1])
+    t0 = time.time()
+    # survives ade_common.git raising TimeoutError on one workspace without crashing
+    monkeypatch.setattr(ade_common, "git", mock.Mock(side_effect=TimeoutError("git hung")))
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0) == []
+    # restore git, trigger kill, then verify transient terminal list error still holds killed workspace
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: git["HEAD"] if a[0] == "rev-parse" else git["diff"] if a[0] == "diff" else "")
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "")
+    opts = OPTS_W | {"watchdog_action": "kill"}
+    guardrails.watchdog([_working()], {}, opts, now=t0)
+    assert guardrails.watchdog([_working()], {}, opts, now=t0 + 31 * 60) == ["killed stalled agent on ws"]
+    assert ask_flags == [True]  # never suppressed by 24h flap window or auto-answered
+    monkeypatch.setattr(greenlight, "orca", mock.Mock(side_effect=RuntimeError("tmux hiccup")))
+    after, other_busy = row("ws", owner="agent"), _working("other")
+    guardrails.watchdog([other_busy, after], {}, opts, now=t0 + 32 * 60)
+    assert after["next"]["owner"] == "me" and after["_watchdog"]
+
+
+def test_fork_next_agent_rotates_within_routed_list(cfg, monkeypatch):
+    greenlight.CONFIG["agents"] = ["claude", "codex"]
+    greenlight.CONFIG["routing"] = {"steps": {"ci_green": ["codex", "agy:gemini-4-neon-high"]}}
+    launched = []
+    _dispatch_env(monkeypatch, launched)
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+    monkeypatch.setattr(orchestrate, "set_fork", lambda *a, **k: True)
+    monkeypatch.setattr(orchestrate, "record_dispatch", lambda *a, **k: "tok")
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": []})
+    monkeypatch.setattr(greenlight, "note", lambda *a, **k: None)
+    monkeypatch.setattr(orchestrate, "log", lambda *a, **k: None)
+    r = row("ws", "ci_green")
+    r["card"] = "ws"
+    ws_state.save(ws_state.load("ws") | {"dispatches": [{"ts": 1, "agent": "codex", "step": "ci_green", "sig": "ci_green@", "judged": True}]})
+    verdict = {"choice": orchestrate.FORK[1], "provider": "haiku", "confidence": 0.9}
+    done = orchestrate.act_one(r, "ws", {"do": "fork", "sig": "ci_green@", "why": "stuck", "verdict": verdict}, {}, peers=[r])
+    assert launched == [("agy", "gemini-4-neon-high")] and done[0].startswith("dispatched agy")
+
+
+def test_guardrails_cli_and_show_watchdog(cfg, monkeypatch, capsys):
+    import json as _json
+    greenlight.CONFIG["routing"] = ROUTING
+    greenlight.CONFIG["orchestrator"] = {"quota_throttle_pct": {"5h": 80}}
+    _usage(monkeypatch, {"claude": [("5h", 85)]})
+    assert guardrails.main(["route", "ci_green", "grp/my-repo"]) == 0
+    assert _json.loads(capsys.readouterr().out) == {"source": "repo", "candidates": ["claude:sonnet"]}
+    assert guardrails.main(["headroom"]) == 0
+    assert _json.loads(capsys.readouterr().out) == {"claude": "5h", "codex": None}
+    assert guardrails.main([]) == 2
+    capsys.readouterr()
+    orchestrate.show({"owners": {"me": 1}, "phases": {"watchdog": {"ok": True, "done": ["escalated stalled agent on ws"]}}})
+    assert "escalated stalled agent on ws" in capsys.readouterr().out

@@ -172,6 +172,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/decisions.py` | the decision record: every question Greenlight asked you, the situation, and your answer (`~/.greenlight/decisions.jsonl`) |
 | `scripts/auto.py` | Greenlight's own cron-style automations (`--orchestrator`: the deterministic tick instead of an agent) |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
+| `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |
 | `scripts/ws_state.py` | per-workspace state cards (`~/.greenlight/state/<ws>.json`) carried into every dispatch and failover, and the top-K retrieval the chat uses instead of the whole board |
 | `scripts/blocking.py` | opt-in: what you're blocking under a team's GitLab review rules |
 | `scripts/harness.py` | the agent CLIs |

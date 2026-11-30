@@ -57,7 +57,7 @@ def git_info(path):
 
 VALUE_FLAGS = frozenset({
     "worktree", "repo", "name", "base-branch", "base", "comment", "terminal",
-    "text", "agent", "prompt", "limit", "pr", "gitlab-mr", "setup", "status", "display-name",
+    "text", "agent", "model", "prompt", "limit", "pr", "gitlab-mr", "setup", "status", "display-name",
 })
 
 

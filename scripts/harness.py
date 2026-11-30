@@ -58,6 +58,7 @@ HAIKU = "claude-haiku-5-5"  # the cheap default for background calls when Claude
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")  # agy bakes effort into its model ids
 ALIASES = {"antigravity": "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"}  # ADE-specific agent identifiers -> greenlight's harness name
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")  # fullmatch: ASCII-only safe session/conversation ID token (matches Swift & JS)
+MODEL_RE = re.compile(r"[A-Za-z0-9][\w.:/-]{0,79}")  # fullmatch: a model id passed as --model/-m's value (never a flag)
 
 
 def canonical(name):
@@ -181,15 +182,18 @@ def trust(name, cwd):
     return []
 
 
-def interactive(name, prompt, cwd=None):
+def interactive(name, prompt, cwd=None, model=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
     gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt).
-    It carries the same permission args as a headless run, and trust(name, cwd)."""
+    It carries the same permission args as a headless run, and trust(name, cwd). model (a routed one, e.g. config
+    `routing`) wins over harnesses.<name>.model; it must look like a model id, never a flag."""
     name = canonical(name)
     if name not in H:
         raise ValueError(f"unknown harness {name!r}: one of {', '.join(H)}")
+    if model is not None and (not isinstance(model, str) or not MODEL_RE.fullmatch(model)):
+        raise ValueError(f"invalid model {model!r}")
     b = binary(name)
-    model = conf(name).get("model")
+    model = model or conf(name).get("model")
     mflag = {"codex": "-m", "opencode": "-m", "gemini": "-m"}.get(name, "--model")
     perms = permissions(name) or []  # pi has no gate: it runs as it always has, with you watching its terminal
     base = [b, *perms, *trust(name, cwd), *([mflag, model] if model else [])]
