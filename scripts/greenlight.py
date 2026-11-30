@@ -817,49 +817,94 @@ def verify_status(project, iid, head_sha):
 
 
 def verify_html(project, iid, rec):
-    """A standalone HTML evidence page for one verification run (its verdict, summary, defects and what it couldn't prove); its path."""
-    e = html.escape
-    out = STATE / "verify" / f"{re.sub(r'[^\w.-]+', '_', f'{project}-{iid}')}.html"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    v = rec.get("verdict") or "unknown"
-    col = {"pass": "#16a34a", "fail": "#dc2626", "uncertain": "#ea580c"}.get(v, "#64748b")
-    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rec.get("ts") or time.time()))
-    lst = lambda title, xs: f"<section><h2>{title}</h2><ul>{''.join(f'<li>{e(x)}</li>' for x in xs)}</ul></section>" if xs else ""
-    shots = [
-        s for s in (rec.get("screenshots") or [])
-        if isinstance(s, str) and s.strip() and "://" not in s and not s.lstrip().startswith(("//", "data:"))
-        and Path(s.strip()).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
-    ]
-    shot_html = ""
+    """A standalone HTML evidence dossier for one verification run; returns its path."""
+    import verify_grade
+    slug = re.sub(r"[^\w.-]+", "_", f"{project}-{iid}")
+    out = STATE / "verify" / f"{slug}.html"
+    return verify_grade.render_dossier_html(project, iid, rec, out, max_rounds=VERIFY_MAX_ROUNDS)
+
+
+def _emit_verify_diag(project, iid, rec):
+    """Emit a privacy-safe verification metric event (only enum tokens, hashes, and numbers)."""
+    grade = rec.get("grade") if isinstance(rec.get("grade"), dict) else {}
+    gates = rec.get("gates") or grade.get("gates") or []
+    fields = {
+        "mr_h": diag.h(f"{project}#{iid}"),
+        "verdict": rec.get("verdict") or "unknown",
+        "round": int(rec.get("round") or 0),
+        "defects": len(rec.get("defects") or []),
+        "unproven": len(rec.get("unproven") or []),
+        "gates_ok": sum(1 for g in gates if isinstance(g, dict) and g.get("ok")),
+        "gates_failed": sum(1 for g in gates if isinstance(g, dict) and not g.get("ok")),
+    }
+    if isinstance(grade.get("average"), (int, float)):
+        fields["score"] = float(grade["average"])
+    if isinstance(grade.get("min_score"), (int, float)):
+        fields["min_score"] = float(grade["min_score"])
+    if rec.get("tier"):
+        fields["tier"] = str(rec["tier"])
+    if rec.get("runner"):
+        fields["runner"] = str(rec["runner"])
+    if grade.get("provider"):
+        fields["provider"] = str(grade["provider"])
+    diag.event("verify", **fields)
+
+
+def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
+                      scores, gates, tier, runner, scenarios, telemetry, comparisons, provider):
+    """Build a normalized verification receipt, enforcing rubric thresholds when scores/gates are supplied."""
+    import verify_grade
+    defs = [d.strip() for d in defects if d and d.strip()]
+    unp = [u.strip() for u in unproven if u and u.strip()]
+    shots = [s.strip() for s in screenshots if s and s.strip()]
+    graded = bool(scores or gates or verdict == "auto")
+    grade = None
+    final_verdict = verdict
+    if graded:
+        grade = verify_grade.evaluate_grade(
+            scores=scores, gates=gates, unproven=unp, defects=defs, tier=tier,
+            requested_verdict=verdict, config=CONFIG, strict_unproven=True,
+        )
+        if provider:
+            grade["provider"] = str(provider)
+        final_verdict = grade["verdict"]
+    last = int(prev.get("round") or 0) if prev.get("verdict") in ("fail", "uncertain") else 0
+    rnd = 0 if final_verdict == "pass" else last if last and prev.get("sha") == (sha or "") else last + 1
+    sum_text = summary.strip() or (grade["reason"] if grade else "")
+    rec = {"sha": sha or "", "verdict": final_verdict, "round": rnd, "ts": int(time.time()), "summary": sum_text,
+           "evidence": evidence.strip(), "defects": defs, "unproven": unp}
     if shots:
-        figs = []
-        for s in shots:
-            rel = os.path.relpath(s, out.parent) if os.path.isabs(s) else s
-            figs.append(f"<figure style='margin:0'><img src='{e(rel)}' alt='{e(Path(s).name)}' style='max-width:100%;border-radius:6px;border:1px solid var(--line)'><figcaption style='font-size:12px;color:var(--mut);margin-top:4px'>{e(Path(s).name)}</figcaption></figure>")
-        shot_html = f"<section><h2>Screenshots</h2><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px'>{''.join(figs)}</div></section>"
-    out.write_text(f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Verification: {e(project)} #{e(str(iid))}</title><style>
-:root{{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--line:#e7e5e4;--card:#fff}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#0c0a09;--fg:#f5f5f4;--mut:#a8a29e;--line:#292524;--card:#1c1917}}}}
-body{{margin:0;padding:24px 16px;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}}
-main{{max-width:820px;margin:auto}}h1{{margin:0 0 6px;font-size:20px}}.meta{{color:var(--mut);margin-bottom:16px}}
-.badge{{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;color:#fff;background:{col};margin-right:8px}}
-section{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin-bottom:12px}}
-h2{{font-size:15px;margin:0 0 8px}}code{{font-size:12px}}ul{{margin:0;padding-left:18px}}
-</style></head><body><main>
-<h1><span class=badge>{e(v.upper())}</span>{e(project)} #{e(str(iid))}</h1>
-<div class=meta>{when} · sha <code>{e((rec.get('sha') or 'none')[:12])}</code> · round {int(rec.get('round') or 0)}/{VERIFY_MAX_ROUNDS}</div>
-<section><h2>Summary</h2><p>{e(rec.get('summary') or '(no summary)')}</p></section>
-{shot_html}{lst("Defects", rec.get("defects"))}{lst("Could not prove", rec.get("unproven"))}
-</main></body></html>""")
-    return str(out)
+        rec["screenshots"] = shots
+    if grade:
+        rec["grade"] = {k: grade[k] for k in ("average", "min_score", "lowest_dim", "computed_verdict",
+                                              "failed_gates", "below_floor", "missing_dims", "thresholds", "reason")
+                        if k in grade}
+        if grade.get("provider"):
+            rec["grade"]["provider"] = grade["provider"]
+        if grade.get("scores"):
+            rec["scores"] = grade["scores"]
+        if grade.get("gates"):
+            rec["gates"] = grade["gates"]
+    if tier:
+        rec["tier"] = str(tier)
+    if runner:
+        rec["runner"] = str(runner)
+    if scenarios:
+        rec["scenarios"] = list(scenarios)
+    if telemetry:
+        rec["telemetry"] = dict(telemetry)
+    if comparisons:
+        rec["comparisons"] = list(comparisons)
+    return rec
 
 
-def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=()):
-    """Record a verifier's verdict on project#iid at sha (reset: forget it). A fail or uncertain after one counts a round; a pass
-    starts over; a verdict on the commit the last one checked replaces it in the same round. Without --evidence, an HTML page is written for it. Returns the stored record (None on reset)."""
-    if verdict not in ("pass", "fail", "uncertain", "reset"):
-        raise ValueError(f"bad verdict {verdict!r}: expected pass, fail, uncertain or reset")
+def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
+                  scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider=""):
+    """Record a verifier's verdict on project#iid at sha (reset: forget it; auto: compute from rubric grade).
+    A fail or uncertain after one counts a round; a pass starts over; a verdict on the commit the last one checked
+    replaces it in the same round. Without --evidence, an HTML dossier is written for it. Returns the stored record (None on reset)."""
+    if verdict not in ("pass", "fail", "uncertain", "auto", "reset"):
+        raise ValueError(f"bad verdict {verdict!r}: expected pass, fail, uncertain, auto or reset")
     key, f = f"{project}#{iid}", STATE / "verify.json"
     _ensure_state_dir()
     with (STATE / "verify.lock").open("a+") as lock:
@@ -869,40 +914,64 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
             raise ValueError(f"{f} is unreadable: fix or move it, then record again")
         prev, rec = vs.pop(key, None) or {}, None
         if verdict != "reset":
-            last = int(prev.get("round") or 0) if prev.get("verdict") in ("fail", "uncertain") else 0
-            rnd = 0 if verdict == "pass" else last if last and prev.get("sha") == (sha or "") else last + 1  # the same commit again: the same round
-            rec = {"sha": sha or "", "verdict": verdict, "round": rnd, "ts": int(time.time()), "summary": summary.strip(),
-                   "evidence": evidence.strip(), "defects": [d.strip() for d in defects if d and d.strip()],
-                   "unproven": [u.strip() for u in unproven if u and u.strip()]}
-            shots = [s.strip() for s in screenshots if s and s.strip()]
-            if shots:
-                rec["screenshots"] = shots
+            rec = _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
+                                    scores, gates, tier, runner, scenarios, telemetry, comparisons, provider)
             rec["evidence"] = rec["evidence"] or verify_html(project, iid, rec)
             vs[key] = rec
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(vs, indent=1))
         os.replace(tmp, f)
+    if rec:
+        _emit_verify_diag(project, iid, rec)
     return rec
 
 
+def _load_grade_file(path_str):
+    if not path_str:
+        return {}
+    data = json.loads(Path(path_str).read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"grade file must contain a JSON object: {path_str}")
+    return data
+
+
 def verify_cli(args):
-    """greenlight.py verify <project> <iid> <pass|fail|uncertain|reset> [--sha S] [--summary T] [--evidence P] [--defect D]... [--unproven U]... [--screenshot P]..."""
+    """greenlight.py verify <project> <iid> <pass|fail|uncertain|auto|reset> [--sha S] [--summary T] [--score dim=val] [--grade-file F] ..."""
     import argparse
     ap = argparse.ArgumentParser(prog="greenlight.py verify", description="Record a verifier's verdict on an MR's head commit.")
     ap.add_argument("project")
     ap.add_argument("iid")
-    ap.add_argument("verdict", choices=("pass", "fail", "uncertain", "reset"))
+    ap.add_argument("verdict", choices=("pass", "fail", "uncertain", "auto", "reset"))
     ap.add_argument("--sha", default="", help="the commit it verified (the MR's head)")
     ap.add_argument("--summary", default="", help="the verdict in one line")
-    ap.add_argument("--evidence", default="", help="a report of the run (path or URL); default: an HTML page written for it")
+    ap.add_argument("--evidence", default="", help="a report of the run (path or URL); default: an HTML dossier written for it")
     ap.add_argument("--defect", action="append", default=[], help="a defect found (repeatable)")
     ap.add_argument("--unproven", action="append", default=[], help="something it could not prove (repeatable)")
-    ap.add_argument("--screenshot", action="append", default=[], help="a screenshot image path to embed in the HTML evidence page (repeatable)")
+    ap.add_argument("--screenshot", action="append", default=[], help="a screenshot image path to embed in the HTML dossier (repeatable)")
+    ap.add_argument("--score", action="append", default=[], help="rubric score <dim>=<1..5>[:<note>] (repeatable)")
+    ap.add_argument("--grade-file", default="", help="JSON grade/evidence report from verify_grade.py or tryout.py")
+    ap.add_argument("--tier", default="", help="verification tier (python|web|swift|macos|full|docs)")
+    ap.add_argument("--runner", default="", help="where the try-out ran (local|mini|...)")
     a = ap.parse_args(args)
     if a.verdict != "reset" and not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
-    rec = verify_record(a.project, a.iid, a.verdict, sha=a.sha, summary=a.summary, evidence=a.evidence,
-                        defects=a.defect, unproven=a.unproven, screenshots=a.screenshot)
+    gf = _load_grade_file(a.grade_file)
+    scores = a.score if a.score else gf.get("scores")
+    rec = verify_record(
+        a.project, a.iid, a.verdict, sha=a.sha,
+        summary=a.summary or str(gf.get("summary") or ""),
+        evidence=a.evidence,
+        defects=[*(gf.get("defects") or ()), *a.defect],
+        unproven=[*(gf.get("unproven") or ()), *a.unproven],
+        screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
+        scores=scores, gates=gf.get("gates"),
+        tier=a.tier or str(gf.get("tier") or ""),
+        runner=a.runner or str(gf.get("runner") or ""),
+        scenarios=gf.get("scenarios") or (),
+        telemetry=gf.get("telemetry"),
+        comparisons=gf.get("comparisons") or (),
+        provider=str(gf.get("provider") or ""),
+    )
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))
 
 
@@ -1329,13 +1398,15 @@ def _check_verify(proj, mr):
         return "agent", "Verify changes end to end (fresh verifier)", None
     if v["phase"] == "pass":
         return None
-    why = v.get("summary") or (v.get("defects") or ["see the verification evidence"])[0]
+    grade = v.get("grade") if isinstance(v.get("grade"), dict) else {}
+    gtag = f" [grade {grade['average']:.2f}/5]" if isinstance(grade.get("average"), (int, float)) else ""
+    why = v.get("summary") or grade.get("reason") or (v.get("defects") or ["see the verification evidence"])[0]
     if v["phase"] == "escalated":
         if v["verdict"] == "uncertain":
-            return "me", f"verifier uncertain: {why}", None
-        return "me", f"verification failed {v['round']}/{VERIFY_MAX_ROUNDS} rounds: {why}", None
+            return "me", f"verifier uncertain{gtag}: {why}", None
+        return "me", f"verification failed {v['round']}/{VERIFY_MAX_ROUNDS} rounds{gtag}: {why}", None
     if v["phase"] == "fix":
-        return "agent", f"Fix verification defects (round {v['round']}/{VERIFY_MAX_ROUNDS}): {why}", None
+        return "agent", f"Fix verification defects (round {v['round']}/{VERIFY_MAX_ROUNDS}){gtag}: {why}", None
     if v["verdict"] == "pass":
         return "agent", f"Re-verify changes (new commits since verified {(v.get('sha') or '')[:7]})", None
     return "agent", f"Re-verify after fixes (round {v['round'] + 1}/{VERIFY_MAX_ROUNDS})", None
@@ -1412,7 +1483,7 @@ def check(step, mr, ws, milestone):
                 return "dependency", f"targets {base}: waiting on {ref(ws.get('forge'), mr['_base_mr'])} to merge first", None
             return "me", f"mergeable into {base}, not {default}: merge it by hand?", None
         keys = [s["key"] for s in lifecycle_doc(proj)["stages"]]
-        checks = [k for k in (keys[:keys.index("merge")] if "merge" in keys else keys) if k not in BUILTIN]
+        checks = [k for k in (keys[:keys.index("merge")] if "merge" in keys else keys) if k not in BUILTIN or k == "verified"]
         auto_approval = "automerge" in opts and bool(checks)
         bot = repo_bot(proj)
         if st == "mergeable" and repo_human_approval(opts) and not set(mr.get("_approved_by", [])) - {ME, bot}:
@@ -2289,6 +2360,9 @@ def report(res):
         if not v:
             return ""
         st = "stale" if v.get("stale") and v.get("verdict") == "pass" else v.get("verdict") or ""
+        avg = (v.get("grade") or {}).get("average") if isinstance(v.get("grade"), dict) else None
+        if isinstance(avg, (int, float)):
+            st = f"{st} ({avg:.2f}/5)"
         ev = str(v.get("evidence") or "")  # a web page or a file on this host links; anything else (javascript:, a relative path) is named
         href = ev if re.match(r"https?://", ev) else "file://" + ev if ev.startswith("/") else ""
         ev = f' · <a href="{e(href)}">evidence</a>' if href else f" · evidence {e(ev)}" if ev else ""
@@ -2558,6 +2632,9 @@ def main():
     if cmd == "macos":  # greenlight.py macos <doctor|inspect|build|test|run|stop|snap|audit-entitlements|verify-release|vm-test|cleanup> ...
         import macos_app
         sys.exit(macos_app.main(sys.argv[2:]))
+    if cmd == "tryout":  # greenlight.py tryout <doctor|plan|run|status|gc> ...
+        import tryout
+        sys.exit(tryout.main(sys.argv[2:]))
     if cmd == "history":  # greenlight.py history <workspace>
         f = history_file(sys.argv[2])
         print(f.read_text() if f.exists() else "(no history)")

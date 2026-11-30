@@ -1,18 +1,20 @@
 # greenlight PR lifecycle
 
 This repo on GitHub. Same steps as `default.md`, run on the PR with `gh`. The maintainer is the only
-reviewer, and GitHub won't let them approve their own PR, so the agent's three independent reviews and its try-out
-stand in for an approval: once they pass, greenlight merges by itself (`automerge`). There's no deploy step: a merged PR is
-done, and cleanup removes its workspace. Updating the host's skill checkout to `main` (and `app/build.sh`
-when `app/` changed) is the maintainer's, outside the lifecycle.
+reviewer, and GitHub won't let them approve their own PR, so a graded end-to-end try-out (`verified`) and
+three independent reviews (`reviewed`) stand in for an approval: once they pass, greenlight merges by itself
+(`automerge`). Running `verified` before `reviewed` catches runtime, UI, and macOS regressions before paying
+for three full code reviews; any commit pushed during review invalidates `verified`'s SHA pin automatically.
+There's no deploy step: a merged PR is done, and cleanup removes its workspace. Updating the host's skill
+checkout to `main` (and `app/build.sh` when `app/` changed) is the maintainer's, outside the lifecycle.
 
 Options: `automerge`
 
-1. `mr_open` — A PR exists for the branch (Orca's linked PR, else the head branch, else the open PR that closes the goal's issue). Owner: agent. Implement the goal, run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree to audit and push the exact commit (add `--target <base branch>` when the PR will target a nondefault branch). Put the draft PR's exact title and body, including `Closes #N`, in a JSON file outside the worktree as `{ "title": "...", "body": "...", "target": "<base branch>" }`, then run `python3 ~/.claude/skills/greenlight/scripts/audit.py gate pr <metadata.json> --execute` to audit and create it. Use the push gate again for every later agent push. A change under `app/` isn't done until `python3 scripts/dev.py log --wait`, in the worktree, prints `ok` (the Mac built it; a Linux host can't compile the Swift), and the PR says it did; if it prints "No answer", say that instead.
+1. `mr_open` — A PR exists for the branch (Orca's linked PR, else the head branch, else the open PR that closes the goal's issue). Owner: agent. Implement the goal, optionally pin 3–5 acceptance scenarios with `python3 ~/.claude/skills/greenlight/scripts/lifestage.py scenarios --set "..."`, run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree to audit and push the exact commit (add `--target <base branch>` when the PR will target a nondefault branch). Put the draft PR's exact title and body, including `Closes #N`, in a JSON file outside the worktree as `{ "title": "...", "body": "...", "target": "<base branch>" }`, then run `python3 ~/.claude/skills/greenlight/scripts/audit.py gate pr <metadata.json> --execute` to audit and create it. Use the push gate again for every later agent push.
 2. `ci_green` — Every check on the head commit passed (or there are none). Owner: CI while running; agent when one failed.
 3. `no_conflicts` — GitHub reports no conflicts. Owner: agent (rebase).
-4. `reviewed` — Three independent reviews of the PR's whole diff found nothing left to fix. Owner: agent. Run the three in parallel, each in a fresh context given only the goal and the diff: one per agent where installed (a Claude subagent, `codex exec`, `opencode run`), else three Claude subagents (correctness; edge cases and lost data; simplicity). Verify each finding with a subagent told to refute it, fix the real ones (with a test when it's logic), push, and list in the PR what each reviewer found and what changed. Commits pushed after the label (a fix from the try-out or a thread) get the same three reviews on their own diff before the PR merges. Done: `label=reviewed`
-5. `tried` — The change was tried out for real and works. Owner: agent. Use it the way the user would: a script against a scratch `GREENLIGHT_HOME`, the dashboard in a headless browser against `scripts/dash.py`, the app through its dev copy (`python3 scripts/dev.py log --wait`). Fix what breaks and try again. Say in the PR what was tried and what it showed; when part of it can't be tried here (the Mac's UI, voice, the user's accounts), say which part and add the label anyway. Done: `label=tried`
+4. `verified` — A fresh verifier tried the change out end to end at the real user surface and graded it on the 5-dimension quality rubric (`goal_fit`, `surface_realism`, `ux_craft` when UI changed, `ergonomics`, `proof_completeness`; ship bar ≥ 4.0/5 average, every dimension ≥ 3.0, all hard gates green, zero unproven touched surfaces). Owner: agent (fresh context, preferring a different model family from the builder). Run `python3 ~/.claude/skills/greenlight/scripts/tryout.py run --base origin/main` (automatically offloads Swift/WebKit/UI/`--uitest` checks and screenshots to `mini` via `config.json`'s `tryout.host` or `--host mini`), exercise real user flows and edge cases, and record the SHA-pinned verdict with `python3 ~/.claude/skills/greenlight/scripts/greenlight.py verify <project> <iid> auto --sha <sha> --score ... --grade-file ...`. Never wave through unproven macOS/UI changes: if `mini` is unreachable when `app/` changed, record `--unproven` so it escalates to the maintainer instead of automerging.
+5. `reviewed` — Three independent reviews of the PR's whole diff found nothing left to fix. Owner: agent. Run the three in parallel, each in a fresh context given only the goal and the diff: one per agent where installed (a Claude subagent, `codex exec`, `opencode run`), else three Claude subagents (correctness; edge cases and lost data; simplicity). Verify each finding with a subagent told to refute it, fix the real ones (with a test when it's logic), push, and list in the PR what each reviewer found and what changed. Commits pushed after the label get the same three reviews on their own diff (and re-trigger `verified`'s SHA pin) before the PR merges. Done: `label=reviewed`
 6. `ready` — Not a draft. Owner: greenlight (`gh pr ready`), unless the goal says to keep it as a draft. Then ask the user.
 7. `threads` — No unresolved review threads. Owner: agent (verify, then fix or reply, and resolve).
 8. `merge` — GitHub reports it mergeable. A PR into `main` is merged by greenlight (`gh pr merge --merge`) once every step above passes; a goal that says "hold" still comes to the user. A PR stacked on another branch waits on that branch's PR to merge first; greenlight never merges it into the side branch.
@@ -21,14 +23,15 @@ Options: `automerge`
 
 - Keep `scripts/` stdlib-only Python (no third-party runtime dependencies).
 - Every behavioral change needs a test exercising the real code path, not mocks that hide the logic.
-- Verify UI changes through real user interactions (clicks, keyboard shortcuts, file inputs, drag), never by declaring victory from `page.evaluate()` shortcuts alone; list anything that could not be proven in the PR description.
+- Verify UI changes through real user interactions (clicks, keyboard shortcuts, file inputs, drag), never by declaring victory from `page.evaluate()` shortcuts alone; list anything that could not be proven in the PR description and `--unproven`.
 - When fixing a bug that slipped past earlier verification, add a matching trigger to `## Checklist` so that class of bug is caught upstream from then on.
 
 ## Checklist
 
 - `scripts/*.py`: Run `make lint` and `make test-py`.
 - `scripts/greenlight.py` (scan, lifecycle, or `last.json` schema): Check backward compatibility with an existing `~/.greenlight/last.json`, and that `lifecycle_doc` / `lifecycle_md` round-trip.
-- `app/dashboard.html`: Run `node tests/test_dashboard.cjs`; drive changed dialogs, sheets and cards through real user actions and confirm zero `pageerror`s.
-- `app/terminal.html`: Run `node tests/test_terminal.cjs`; check the keyboard shortcuts (`⌘B`, `⌘T`, `⌘W`, `⌘J`), sidebar collapse and restore, and zero `pageerror`s.
-- `app/Sources/*.swift`: Run `make typecheck` and `python3 scripts/dev.py log --wait` (or record it as unproven on Linux), and confirm every `dash.py` JSON key the change reads matches the Swift side (`RulesStore` and the message handlers).
+- `scripts/tryout.py`, `scripts/verify_grade.py`: Run `tests/test_tryout.py`, verify diff-tier classification, rubric threshold enforcement, and `tryout.py doctor --host mini` when `mini` is reachable.
+- `app/dashboard.html`: Run `node tests/test_dashboard.cjs` and `tryout.py run --host mini --screenshots`; drive changed dialogs, sheets and cards through real user actions and confirm zero `pageerror`s.
+- `app/terminal.html`: Run `node tests/test_terminal.cjs` and `tryout.py run --host mini --screenshots`; check the keyboard shortcuts (`⌘B`, `⌘T`, `⌘W`, `⌘J`), sidebar collapse and restore, and zero `pageerror`s.
+- `app/Sources/*.swift`: Run `tryout.py run --host mini --screenshots --fuzz` (`typecheck`, `test-swift`, `test-ui`, `test-webkit`, short `bughunt` fuzz), and confirm every `dash.py` JSON key the change reads matches the Swift side (`RulesStore` and the message handlers).
 - `prompts/*.md`, `lifecycles/*.md` or `SKILL.md`: Check that template placeholders match `COMMON` / `KINDS` in `scripts/dash.py` and that no standing rule contradicts `scripts/greenlight.py`.

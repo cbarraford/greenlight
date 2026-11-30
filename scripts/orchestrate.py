@@ -270,6 +270,16 @@ def brief(r, card, handoff=""):
         extra = "".join(f"\nFailed job: {j.get('name')} ({j.get('stage')}): {j.get('url')}" for j in (mr.get("failed_jobs") or [])[:10])
         extra += "".join(f"\nThread: {t}" for t in (mr.get("todo_threads") or [])[:10])
         if (v := mr.get("verify") or {}).get("phase") == "fix":  # the verified step's defects, back to the builder: fix and push, don't record a verdict
+            raw_g = v.get("grade")
+            g = raw_g if isinstance(raw_g, dict) else {}
+            if isinstance(g.get("average"), (int, float)):
+                extra += f"\nVerification grade: {g['average']:.2f}/5 ({g.get('reason') or 'below bar'})"
+            for fg in (g.get("failed_gates") or [])[:10]:
+                extra += f"\nFailed hard gate: {fg}"
+            for bf in (g.get("below_floor") or [])[:5]:
+                if isinstance(bf, dict) and bf.get("dim"):
+                    note = ((v.get("scores") or {}).get(bf["dim"]) or {}).get("note") or ""
+                    extra += f"\nRubric dimension below floor: {bf['dim']}={bf.get('score')}/5" + (f" ({note})" if note else "")
             extra += "".join(f"\nVerification defect: {d}" for d in (v.get("defects") or [])[:10])
             extra += "".join(f"\nCould not prove: {u}" for u in (v.get("unproven") or [])[:10])
             extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
@@ -285,11 +295,25 @@ def launch(agent, wid, prompt):
     greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt)
 
 
+def _cross_model_verifier(r, card, agents):
+    """For a fresh `verified` run (not a builder fix), prefer a different agent from the last builder."""
+    if len(agents) < 2 or r.get("next", {}).get("step") != "verified":
+        return None
+    if ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+        return None
+    last_builder = next((d.get("agent") for d in reversed(card.get("dispatches") or [])
+                         if d.get("agent") in agents and d.get("step") != "verified"), None)
+    last_builder = last_builder or ((r.get("agent") or {}).get("type") if (r.get("agent") or {}).get("type") in agents else None)
+    if not last_builder:
+        return None
+    return next((a for a in agents if a != last_builder), None)
+
+
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
     """Launch an agent; on a usage limit the next of config agents takes the task, with the card and a handoff note.
     Returns (agent or None, error)."""
     agents = greenlight.CONFIG.get("agents") or []
-    lead = first or r["next"].get("agent") or (agents[0] if agents else None)
+    lead = first or r["next"].get("agent") or _cross_model_verifier(r, card, agents) or (agents[0] if agents else None)
     order = [a for a in dict.fromkeys([*([lead] if lead else []), *agents]) if a not in exhausted]
     if not order:
         return None, "rejected: all configured agents are exhausted"
