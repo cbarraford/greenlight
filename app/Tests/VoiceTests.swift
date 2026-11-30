@@ -1082,6 +1082,56 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
               && ["javascript:alert(1)", "file:///etc/passwd", "mailto:a@b.c", "https://"].allSatisfy {
                   stageNavDecision(URL(string: $0), stagePath: sp, clicked: true, mainFrame: true) == .cancel }
               && stageNavDecision(nil, stagePath: sp, clicked: true, mainFrame: true) == .cancel)
+        // feature #14: workspace links carry a bounded index only, checked again against the app's own list
+        let nd = { (u: String, clicked: Bool, main: Bool) in stageNavDecision(URL(string: u), stagePath: sp, clicked: clicked, mainFrame: main) }
+        check("voice: the stage's workspace links are greenlight-ws/basement/attach:N with N a bounded index, clicked in its own frame (#14)",
+              nd("greenlight-ws:3", true, true) == .ws(.open, 3) && nd("greenlight-basement:0", true, true) == .ws(.basement, 0)
+              && nd("greenlight-attach:255", true, true) == .ws(.attach, 255)
+              && nd("greenlight-ws:3", false, true) == .cancel && nd("greenlight-ws:3", true, false) == .cancel  // a script or Chief's page: nothing
+              && ["greenlight-ws:256", "greenlight-ws:-1", "greenlight-ws:+1", "greenlight-ws:1a", "greenlight-ws://1", "greenlight-ws:1?x=2",
+                  "greenlight-ws:0001", "greenlight-ws:", "Greenlight-WS:1", "greenlight-ws:%31", "greenlight-ws:１", "greenlight-wsx:1",
+                  "greenlight-ws:/srv/w/repo", "greenlight-option:+2"].allSatisfy { nd($0, true, true) == .cancel })
+        var tg = StageTargets()
+        let tp: [[String: Any]] = [["name": "proj/auth", "mr": ["ref": "!12"]], ["name": "other/auth", "mr": ["ref": "!12"]], ["name": "proj/billing"], ["name": ""]]
+        let k1 = tg.update(tp)
+        check("voice: the stage's targets are the snapshot's workspaces by name, short name and MR ref, none that two share (#14)",
+              tg.names == ["proj/auth", "other/auth", "proj/billing"] && k1["proj/auth"] == 0 && k1["other/auth"] == 1 && k1["billing"] == 2
+              && k1["proj/billing"] == 2 && k1["auth"] == nil && k1["!12"] == nil && k1.count == 4)
+        let k2 = tg.update([["name": "proj/billing", "mr": ["ref": "!7"]], ["name": "new/one"]])
+        var full = StageTargets(); _ = full.update((0..<300).map { ["name": "w\($0)"] })
+        check("voice: a workspace keeps its index while the page lives, a new one takes the next, and the list stops at the cap (#14)",
+              tg.names == ["proj/auth", "other/auth", "proj/billing", "new/one"] && k2 == ["proj/billing": 2, "billing": 2, "!7": 2, "new/one": 3, "one": 3]
+              && tg.name(1) == "other/auth" && tg.name(4) == nil && tg.name(-1) == nil && full.names.count == stageTargetCap)
+        var acted = [String](); let was = (c.openPage, c.openBasement, c.dockWorkspace), oldPucks = c.pucks
+        c.openPage = { acted.append("open " + $0) }; c.openBasement = { acted.append("basement " + $0) }; c.dockWorkspace = { acted.append("attach " + $0) }
+        c.pucks = [["name": "proj/auth", "path": "/srv/w/auth"], ["name": "proj/odd", "path": "/srv/w/../etc"], ["name": "proj/none"]]
+        c.stageAct(.open, "proj/auth"); c.stageAct(.basement, "proj/auth"); c.stageAct(.attach, "proj/auth")
+        c.stageAct(.basement, "proj/odd"); c.stageAct(.basement, "proj/none"); c.stageAct(.open, "gone/ws"); c.stageAct(.open, nil)
+        check("voice: a workspace link opens it in Center, the Basement or Chief's dock; a gone workspace or an odd path does nothing (#14)",
+              acted == ["open proj/auth", "basement /srv/w/auth", "attach proj/auth"])
+        (c.openPage, c.openBasement, c.dockWorkspace) = was; c.pucks = oldPucks
+        check("voice: the canvas's Copy Markdown has the card's words: screen text, a pipe table (pipes escaped), a board, a diff, a chart, a stat (#14)",
+              stageMarkdown("stage.text", ["lead": "Two red", "md": "- !12 failed"]) == "Two red\n\n- !12 failed"
+              && stageMarkdown("stage.spec", ["kind": "table", "title": "2 workspaces", "columns": ["Workspace", "Next"], "rows": [["auth", "a|b"], ["x\ny", "z"], ["solo"]]])
+                == "## 2 workspaces\n\n| Workspace | Next |\n|---|---|\n| auth | a\\|b |\n| x y | z |\n| solo |  |"
+              && stageMarkdown("stage.spec", ["kind": "table", "title": "Empty", "columns": [Any](), "rows": [["a"]]]) == "## Empty"
+              && stageMarkdown("stage.spec", ["kind": "board", "sections": [["label": "Needs you", "rows": [["ref": "!5", "title": "fix", "age": "3h", "why": ""]]]]])
+                == "### Needs you\n- **!5** · fix · 3h"
+              && stageMarkdown("stage.spec", ["kind": "diff", "eyebrow": "auth", "files": [["path": "a.py", "add": 3, "del": 1]]]) == "_auth_\n\n- `a.py` +3 −1"
+              && stageMarkdown("stage.spec", ["kind": "stat", "title": "Open", "stat": "4"]) == "## Open\n\n**4**"
+              && stageMarkdown("stage.chart", ["sub": "Week", "title": "Runs", "labels": ["Mon"], "series": [["name": "OK", "values": [3]]], "note": "total 3"])
+                == "_Week_\n\n## Runs\n\n- **OK**: Mon 3\n\n_total 3_"
+              && stageMarkdown("stage.html", "<b>x</b>") == "<b>x</b>" && stageMarkdown("stage.bogus", [:]).isEmpty)
+        check("voice: the canvas drags between its shortest and its tallest, on whole points (#14)",
+              canvasHeight(CGFloat(10)) == Canvas.shortest && canvasHeight(CGFloat(5000)) == Canvas.tallestDragged && canvasHeight(CGFloat(200.4)) == 200)
+        let pttWas = v.ptt, onWas = v.on; v.on = false
+        v.ptt = true; let pttApple = v.pttOn; v.isLive = true; let pttLive = v.pttOn; v.isLive = false
+        v.on = true; v.endTurn = nil; v.pttDown(); v.partial("hold still")
+        let pttHolds = v.holding && v.heard == "hold still" && v.endTurn == nil
+        v.stopAll(); let pttCleared = !v.holding && !v.on
+        v.ptt = pttWas; v.on = onWas
+        check("voice: push to talk is kept, works with Apple's speech, holds without VAD auto-submit, clears on stop, and stays open mic with GPT-Live (#14)",
+              pttApple && !pttLive && pttHolds && pttCleared && pttHint(49) == "hold Space or the talk button to talk" && !v.holding)
         let om = Msg(.greenlight, "Merge now?"); om.options = ["Merge it", "Wait"]; c.msgs.append(om)
         v.on = true; v.stageOptions = ["Merge it", "Wait"]; let sentBefore = c.queue.count + (c.run == nil ? 0 : 1)
         v.pickOption(5); let badIndex = v.stageOptions.count == 2

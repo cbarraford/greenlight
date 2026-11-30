@@ -1,7 +1,7 @@
 // Headless checks for stage.html, voice mode's card: each kind renders as text only, and Chief's own HTML can't run script.
 //   NODE_PATH=…/node_modules node tests/test_stage.cjs
 const assert = require("assert");
-const { launchBrowser } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE } = require("./js_harness.cjs");
 (async () => {
   const b = await launchBrowser(); const p = await b.newPage();
   await p.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
@@ -791,5 +791,73 @@ const { launchBrowser } = require("./js_harness.cjs");
   assert.equal(await q4.$eval("#status svg.tone", e => getComputedStyle(e).animationName), "none");
   await q4.emulateMedia({ reducedMotion: "no-preference" });
   await q4.close();
+  // Workspace links (feature #14): MR chips, board rows, table rows and a diff's files link to greenlight-ws:<index>, an index
+  // into the app's own list looked up from what the card shows (never an index a spec names), with quiet Basement and attach
+  // actions on board rows; no inline handlers anywhere, the CSP untouched, and anything malformed dropped.
+  const w = await b.newPage();
+  await w.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+  const csp = await w.getAttribute('meta[http-equiv="Content-Security-Policy"]', "content");
+  assert.match(csp, /default-src 'none'/); assert.match(csp, /form-action 'none'/);
+  await w.evaluate(() => { stage.refs({ "!12": { tone: "bad", label: "CI failed" }, "!13": { tone: "ok", label: "Approved" } });
+    stage.targets({ "!12": 3, "proj/auth-login": 3, "billing": 7, "!13": 7, "x": -1, "y": 1.5, "z": "4", "big": 9999, "__proto__": 2 }); });
+  assert.deepEqual(await w.evaluate(() => Object.keys(WS).sort()), ["!12", "!13", "billing", "proj/auth-login"]);  // only small whole numbers
+  // chips: the MR's workspace
+  await w.evaluate(() => stage.text({ md: "Look at !12 and !13, and !99 too." }));
+  assert.deepEqual(await w.$$eval("#s a.chip", as => as.map(a => [a.getAttribute("href"), a.getAttribute("aria-label")])),
+    [["greenlight-ws:3", "Open !12: CI failed"], ["greenlight-ws:7", "Open !13: Approved"]]);
+  await w.evaluate(() => stage.targets({ "!13": 7 }));  // the map changes: chips relink in place
+  assert.deepEqual(await w.$$eval("#s .chip", cs => cs.map(c => [c.tagName, c.getAttribute("href")])), [["SPAN", null], ["A", "greenlight-ws:7"]]);
+  await w.evaluate(() => stage.targets({ "!12": 3, "proj/auth-login": 3, "billing": 7, "!13": 7 }));
+  // the idle board: the ref is the link, the whole row its target, with the row's actions
+  await w.evaluate(() => { stage.wait("Listening", ""); stage.spec({ kind: "board", title: "", sections: [{ label: "Needs you", tone: "needs",
+    rows: [{ ref: "!12", title: "auth fix", age: "3h", why: "CI failed", ws: 5 }, { ref: "!88", title: "unknown", age: "1d", why: "" }] }] }); });
+  assert.deepEqual(await w.$$eval("ul.board li", ls => ls.map(l => [...l.querySelectorAll("a")].map(a => a.getAttribute("href")))),
+    [["greenlight-ws:3", "greenlight-ws:3", "greenlight-basement:3", "greenlight-attach:3"], []]);  // the spec's own `ws` is ignored
+  assert.equal(await w.getAttribute("ul.board li a.ws", "aria-label"), "Open !12: auth fix");
+  assert.deepEqual(await w.$$eval("ul.board .wsa", as => as.map(a => a.getAttribute("aria-label"))), ["Open in the Basement: !12", "Attach to the chat: !12"]);
+  assert.equal(await w.locator("ul.board .wsa svg[data-icon=terminal]").count(), 1);  // the shared icon set
+  assert.equal(await w.$eval("ul.board li .wsact", e => getComputedStyle(e).opacity), "0");  // quiet until hover or focus
+  { const r = await w.$eval("ul.board li .bwhy", e => { const b = e.getBoundingClientRect(); return [b.left + 4, b.top + b.height / 2]; });
+    await w.mouse.move(r[0], r[1]); }  // anywhere on the row (the stretched link covers it)
+  assert.equal(await w.$eval("ul.board li .wsact", e => getComputedStyle(e).opacity), "1");
+  assert.equal(await w.evaluate(() => { const r = document.querySelector("ul.board li .bwhy").getBoundingClientRect();
+    return document.elementFromPoint(r.left + 4, r.top + r.height / 2).closest("a")?.getAttribute("href"); }), "greenlight-ws:3");  // the row is the target
+  await w.mouse.move(0, 0); await w.focus("ul.board .wsa");
+  assert.equal(await w.$eval("ul.board li .wsact", e => getComputedStyle(e).opacity), "1");  // and keyboard focus shows them
+  assert.notEqual(await w.$eval("ul.board .wsa", e => getComputedStyle(e).boxShadow), "none");  // with the ring
+  // dwim's table: the cell naming a workspace is the link; a markdown table too
+  await w.evaluate(() => stage.spec({ kind: "table", title: "2 workspaces", columns: ["Workspace", "MR", "Next"],
+    rows: [["proj/auth-login", "!12", "fix CI"], ["nobody", "—", "x"], ["other", "billing", "y"]] }));
+  assert.deepEqual(await w.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a.ws")?.getAttribute("href") ?? null)), ["greenlight-ws:3", null, "greenlight-ws:7"]);
+  assert.equal(await w.locator("table.grid tbody tr:first-child td:first-child a.ws").textContent(), "proj/auth-login");
+  assert.equal(await w.getAttribute("table.grid tbody tr:first-child a.chip", "href"), "greenlight-ws:3");  // its MR's chip too
+  assert.equal(await w.evaluate(() => { const r = document.querySelector("table.grid tbody tr td:nth-child(3)").getBoundingClientRect();
+    return document.elementFromPoint(r.left + 2, r.top + r.height / 2).closest("a")?.getAttribute("href"); }), "greenlight-ws:3");
+  await w.evaluate(() => stage.text({ md: "| Name | Status |\n|---|---|\n| `billing` | [PR](https://x/pr) |\n| [billing](https://x/y) | linked |\n| plain | — |" }));
+  assert.deepEqual(await w.$$eval("table.grid tbody tr", rs => rs.map(r => r.querySelector("a")?.getAttribute("href") ?? null)),
+    ["greenlight-ws:7", "https://x/y", null]);  // a web link stays a web link, never nested
+  assert.equal(await w.locator("table.grid tbody tr:first-child a.ws code").textContent(), "billing");
+  assert.equal(await w.evaluate(() => { const r = document.querySelector('table.grid tbody tr:first-child a[href="https://x/pr"]').getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2).closest("a")?.getAttribute("href"); }), "https://x/pr");  // another cell's web link stays above the stretched row link
+  // a diff's files: its workspace, by the name it's under
+  await w.evaluate(() => stage.spec({ kind: "diff", eyebrow: "proj/auth-login", title: "2 files", files: [{ path: "a.py", add: 3, del: 1 }, { path: "b.js", add: 0, del: 2 }] }));
+  assert.deepEqual(await w.$$eval(".diff a.ws", as => as.map(a => [a.getAttribute("href"), a.textContent, a.getAttribute("aria-label")])),
+    [["greenlight-ws:3", "a.py", "Open proj/auth-login: a.py"], ["greenlight-ws:3", "b.js", "Open proj/auth-login: b.js"]]);
+  await w.evaluate(() => stage.spec({ kind: "diff", eyebrow: "someone else", title: "1 file", files: [{ path: "c.py", add: 1, del: 0 }] }));
+  assert.equal(await w.locator(".diff a").count(), 0);
+  // a hostile spec can't make one: names it shows aren't in the map, and markup stays text
+  await w.evaluate(() => stage.spec({ kind: "table", title: "t", columns: ["A"], rows: [['<a href="greenlight-ws:1" onclick="x()">x</a>'], ["greenlight-ws:2"]] }));
+  assert.equal(await w.locator("#s a").count(), 0);
+  // every link the stage draws is one of the four schemes with a bounded index, or http(s); no element carries an inline handler
+  await w.evaluate(() => { stage.wait("Listening", ""); stage.spec({ kind: "board", title: "", sections: [{ label: "Working", tone: "now", rows: [{ ref: "billing", title: "t", age: "", why: "" }] }] }); stage.options(["Merge it"]); });
+  assert.ok(await w.evaluate(() => [...document.querySelectorAll("a")].every(a => /^(greenlight-(ws|basement|attach|option):\d{1,3}|https?:\/\/.+)$/.test(a.getAttribute("href")))));
+  assert.equal(await w.evaluate(() => [...document.querySelectorAll("*")].filter(e => [...e.attributes].some(x => /^on/i.test(x.name))).length), 0);
+  assert.equal(await w.evaluate(() => typeof window.webkit), "undefined");  // no message handlers: nothing on the stage can reach the app
+  // keyboard: Tab reaches the board's link and actions in order (WebKit, as Safari, tabs to links with ⌥Tab)
+  await w.evaluate(() => document.activeElement?.blur());
+  const order = [], tab = ENGINE === "webkit" ? "Alt+Tab" : "Tab";
+  for (let i = 0; i < 4; i++) { await w.keyboard.press(tab); order.push(await w.evaluate(() => document.activeElement?.getAttribute("href"))); }
+  assert.deepEqual(order, ["greenlight-ws:7", "greenlight-basement:7", "greenlight-attach:7", "greenlight-option:0"]);
+  await w.close();
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

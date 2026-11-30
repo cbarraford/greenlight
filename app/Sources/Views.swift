@@ -2670,23 +2670,57 @@ struct HostMetricsPop: ViewModifier, Looked {
 /// quiet header collapses it, and collapsing is remembered (Settings-free: the last choice stands).
 struct CanvasPanel: View, Looked {
     @ObservedObject var cv: Canvas
+    @State private var copied = false
+    @State private var dragFrom: CGFloat?
+    @State private var hoveringGrip = false
     var body: some View {
         if cv.has {
             VStack(spacing: 0) {
-                Button { cv.collapsed.toggle() } label: {
-                    HStack(spacing: DS.Space.s8) {
-                        Image(ds: "panel", size: iconSize(DS.TypeRole.label.size))
-                        Text("Canvas").font(ui(DS.TypeRole.label))
-                        if cv.collapsed && cv.fresh { Text("Updated").font(ui(DS.TypeRole.caption)).foregroundColor(dim) }  // folded away, but a reply drew on it
-                        Spacer(minLength: DS.Space.s8)
-                        Image(ds: cv.collapsed ? "chevron-down" : "chevron-up", size: iconSize(DS.TypeRole.label.size))
+                HStack(spacing: DS.Space.s4) {
+                    Button { cv.collapsed.toggle() } label: {
+                        HStack(spacing: DS.Space.s8) {
+                            Image(ds: "panel", size: iconSize(DS.TypeRole.label.size))
+                            Text("Canvas").font(ui(DS.TypeRole.label))
+                            if cv.collapsed && cv.fresh { Text("Updated").font(ui(DS.TypeRole.caption)).foregroundColor(dim) }  // folded away, but a reply drew on it
+                            Spacer(minLength: DS.Space.s8)
+                        }.frame(maxHeight: .infinity).contentShape(Rectangle())
                     }
-                    .foregroundColor(dim).padding(.horizontal, DS.Space.s16).frame(height: DS.Layout.controlHeightLg).contentShape(Rectangle())
+                    .buttonStyle(.plain).accessibilityLabel(cv.collapsed ? "Show the canvas" : "Hide the canvas")
+                    if !cv.collapsed {
+                        tool(copied ? "check" : "copy", copied ? "Copied" : "Copy the latest card as Markdown", label: copied ? "Copied" : "Copy Markdown") {
+                            if cv.copyMarkdown() { copied = true; DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false } }
+                        }.disabled(cv.markdown.isEmpty)
+                        tool("window", "Open the latest card in its own window", label: "Pop out") { cv.popOut() }
+                    }
+                    tool(cv.collapsed ? "chevron-down" : "chevron-up", cv.collapsed ? "Show the canvas" : "Hide the canvas", label: nil) { cv.collapsed.toggle() }
+                        .accessibilityHidden(true)  // the row's own button says it
                 }
-                .buttonStyle(.plain).accessibilityLabel(cv.collapsed ? "Show the canvas" : "Hide the canvas")
-                if !cv.collapsed { StageWeb(web: cv.web).frame(height: cv.height) }
+                .foregroundColor(dim).padding(.leading, DS.Space.s16).padding(.trailing, DS.Space.s8).frame(height: DS.Layout.controlHeightLg)
+                if !cv.collapsed { StageWeb(web: cv.web).frame(height: cv.height); grip }
                 if mono { HLine().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1) } else { Rectangle().fill(line).frame(height: 1) }
             }
         }
+    }
+    /// A quiet icon button in the header (§10.2): 24 square, the 16 glyph in fg.muted.
+    func tool(_ icon: String, _ help: String, label: String?, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) {
+            Image(ds: icon, size: iconSize(DS.TypeRole.label.size)).frame(width: DS.Layout.controlHeightSm, height: DS.Layout.controlHeightSm).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(help).accessibilityLabel(label ?? help)
+    }
+    /// The resize grip under the canvas (#14): drag it to the height you want, kept for next time; double-click fits the content again.
+    var grip: some View {
+        ZStack {
+            Color.clear
+            Capsule().fill(dragFrom == nil ? line : dim).frame(width: DS.Space.s32, height: DS.Space.s4)
+        }.frame(height: DS.Space.s12).contentShape(Rectangle())
+            .onHover { inside in guard inside != hoveringGrip else { return }; hoveringGrip = inside; inside ? NSCursor.resizeUpDown.push() : NSCursor.pop() }
+            .onDisappear { if hoveringGrip { hoveringGrip = false; NSCursor.pop() } }
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { g in let from = dragFrom ?? cv.height; dragFrom = from; cv.prefer(from + g.translation.height) }
+                .onEnded { _ in dragFrom = nil })
+            .onTapGesture(count: 2) { cv.prefer(nil) }
+            .help("Drag to resize the canvas; double-click to fit it to its card")
+            .accessibilityElement().accessibilityLabel("Canvas height").accessibilityValue("\(Int(cv.height)) points")
+            .accessibilityAdjustableAction { d in cv.prefer(cv.height + (d == .increment ? DS.Space.s24 : -DS.Space.s24)) }
     }
 }

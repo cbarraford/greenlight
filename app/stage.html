@@ -155,8 +155,27 @@ table.grid td .chip svg.tone{flex:none;margin-top:1px}
 .chip.bad{color:var(--bad)} .chip.now{color:var(--now)} .chip.ok{color:var(--ok)} .chip.needs{color:var(--needs)}
 /* Links and the reply's options (issue 208). A link opens in the browser; an option is a secondary button whose click
    carries only its index to the app, which knows the text. No pointer cursor on a button (§10.2); links keep theirs. */
-#s a:not(.option){color:var(--accent-fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:2px}
-#s a:not(.option):hover{text-decoration-color:currentColor}
+#s a:not(.option,.ws,.chip,.wsa){color:var(--accent-fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:2px}
+#s a:not(.option,.ws,.chip,.wsa):hover{text-decoration-color:currentColor}
+/* Workspace links (#14): a board row, a table row, a diff's files or an MR chip the snapshot knows opens that workspace. The
+   link carries only an index into the app's own list (greenlight-ws:N), never a name or a path; the app checks it again.
+   The ref (or name) is the link and the whole row its target; a row's quiet actions open it in the Basement or attach it. */
+#s a.ws{color:inherit;text-decoration:none;border-radius:var(--ds-radius-xs)}
+#s a.ws:hover,#s :is(ul.board li,table.grid tr):hover a.ws{text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:2px}
+#s a.chip{text-decoration:none;position:relative;z-index:1;border-radius:var(--ds-radius-xs)}
+#s a.chip:hover span{text-decoration:underline;text-underline-offset:2px}
+#s :is(a.ws,a.chip,a.wsa):focus-visible{outline:none;box-shadow:var(--ds-ring)}
+:is(ul.board li,table.grid tr):has(a.ws){position:relative}
+:is(ul.board,table.grid) a.ws::after{content:"";position:absolute;inset:0}
+table.grid tr:has(a.ws) a:not(.ws){position:relative;z-index:1}
+.wsact{display:inline-flex;gap:var(--ds-space-2);opacity:0;position:absolute;z-index:1;right:0;top:var(--ds-space-4);padding-left:var(--ds-space-8);background:var(--bg)}  /* over the age while shown: no gap when hidden */
+ul.board li:is(:hover,:focus-within) .wsact{opacity:1}
+#s a.wsa{display:inline-flex;align-items:center;justify-content:center;width:var(--ds-layout-control-height-sm);height:var(--ds-layout-control-height-sm);
+  border-radius:var(--ds-radius-sm);color:var(--dim);cursor:default}
+#s a.wsa:hover{background:var(--ds-element-rest);color:var(--text)}
+#s a.wsa:active{background:var(--ds-element-hover)}
+[data-look=phosphor] #s a.wsa:hover{background:var(--well)}
+body.past .wsact{display:none}
 .options{display:flex;flex-wrap:wrap;gap:var(--ds-space-8);margin-top:var(--ds-space-16)}
 #s.frame > .options{flex:none;margin-top:0;padding:var(--ds-space-12) var(--ds-space-24) var(--ds-space-24)}
 .options a.option{display:inline-flex;align-items:center;min-height:var(--ds-layout-control-height-md);padding:var(--ds-space-4) var(--ds-space-12);border-radius:var(--ds-radius-sm);
@@ -380,6 +399,18 @@ function histUI(){
   h.querySelector(".hh").hidden = atCard < CARDS.length - 1;  // the hint, on the latest card only
   fx.reclear();
 }
+// The workspaces the app lets the stage link to (#14): a name, a short name or an MR ref → an index into the app's own list.
+// Only what the card shows is looked up, so a link always goes where its words say; a spec can't name an index itself.
+let WS = {};
+const WS_MAX = 256, wsIdx = k => { const v = WS[str(k).trim()]; return Object.hasOwn(WS, str(k).trim()) && Number.isInteger(v) && v >= 0 && v < WS_MAX ? v : null; };
+function wsLink(i, kids, label){ const a = $("a", "ws"); a.href = "greenlight-ws:" + i; a.append(...kids); if (label) a.setAttribute("aria-label", label); return a; }
+// A row's quiet actions: open it in the Basement, or attach it to Chief's context. Shown on hover and on focus.
+function wsActs(i, name){
+  const g = $("span", "wsact"); g.setAttribute("role", "group"); g.setAttribute("aria-label", "Actions for " + name);
+  for (const [s, ic, t] of [["basement", "terminal", "Open in the Basement"], ["attach", "attach", "Attach to the chat"]]) {
+    const a = $("a", "wsa"); a.href = `greenlight-${s}:${i}`; a.setAttribute("aria-label", `${t}: ${name}`); a.append(dsIcon(ic, 16)); g.append(a) }
+  return g;
+}
 const head = o => (o.eyebrow ? [$("div", "eyebrow", String(o.eyebrow))] : []).concat([$("h1", null, String(o.title ?? ""))]);
 const str = v => v == null ? "" : String(v), int = v => Math.max(0, Math.round(+v) || 0), arr = v => Array.isArray(v) ? v : [];
 // The native templates: a spec with one of these kinds draws from facts (dwim.py stage fills them from the snapshot, ~150 ms),
@@ -393,7 +424,8 @@ const TEMPLATES = {
     if (cols.length) { const th = $("thead"); th.append(hr); t.append(th) }
     const tb = $("tbody");
     rows.forEach((r, i) => { const tr = $("tr", ["bad", "now", "ok"].includes(arr(o.tones)[i]) ? o.tones[i] : null);
-      r.slice(0, cols.length || 5).forEach(c => tr.append($("td", null, str(c))));
+      const cells = r.slice(0, cols.length || 5).map(str), k = cells.findIndex(c => wsIdx(c) != null);  // the row's workspace, by a cell that names it
+      cells.forEach((c, j) => { const td = $("td", null, j === k ? null : c); if (j === k) td.append(wsLink(wsIdx(c), [c], "Open " + c.trim())); tr.append(td) });
       if (tr.className && tr.firstChild) tr.firstChild.prepend(toneGlyph(tr.className)); tb.append(tr) });
     t.append(tb); return t;
   },
@@ -410,10 +442,11 @@ const TEMPLATES = {
     const fs = arr(o.files).slice(0, 10).map(Object), out = [], max = Math.max(1, ...fs.map(f => int(f.add) + int(f.del)));
     const add = o.add ?? fs.reduce((a, f) => a + int(f.add), 0), del = o.del ?? fs.reduce((a, f) => a + int(f.del), 0);
     const sum = $("div", "diff-sum"); sum.append($("span", "a", "+" + int(add)), " ", $("span", "d", "−" + int(del))); out.push(sum);
+    const wi = wsIdx(o.eyebrow);  // the workspace the diff is of, by the name it's under
     if (fs.length) { const g = $("div", "diff");
       fs.forEach(f => { const r = $("div", "f"), m = $("div", "m"), a = $("i", "a"), d = $("i", "d");
         a.style.width = int(f.add) / max * 100 + "%"; d.style.width = int(f.del) / max * 100 + "%"; m.append(a, d);
-        const p = $("span", "p"); p.append($("bdi", null, str(f.path))); r.append(p, $("span", "a", "+" + int(f.add)), $("span", "d", "−" + int(f.del)), m); g.append(r) });
+        const p = $("span", "p"), bd = $("bdi", null, str(f.path)); p.append(wi == null ? bd : wsLink(wi, [bd], `Open ${str(o.eyebrow).trim()}: ${str(f.path)}`)); r.append(p, $("span", "a", "+" + int(f.add)), $("span", "d", "−" + int(f.del)), m); g.append(r) });
       out.push(g) }
     if (arr(o.lines).length) { const pre = $("pre", "hunk");
       arr(o.lines).slice(0, 40).map(Object).forEach(l => { const t = str(l.t)[0] || " "; pre.append($("span", t === "+" ? "a" : t === "-" ? "d" : "c", (t === "@" ? "" : t) + str(l.s) + "\n")) });
@@ -428,8 +461,10 @@ const TEMPLATES = {
       const tone = Object.hasOwn(TONE, sec.tone) ? sec.tone : null, h = $("h2", "bhead" + (tone ? " " + tone : ""));
       if (tone) h.append(toneGlyph(tone)); h.append(str(sec.label));
       const ul = $("ul", "board");
-      for (const r of rows) { const li = $("li"), top = $("div", "brow");
-        top.append($("b", null, str(r.ref)), $("span", "bt", str(r.title)), $("time", null, str(r.age)));
+      for (const r of rows) { const li = $("li"), top = $("div", "brow"), i = wsIdx(r.ref), b = $("b");
+        b.append(i == null ? str(r.ref) : wsLink(i, [str(r.ref)], `Open ${str(r.ref)}: ${str(r.title)}`));
+        top.append(b, $("span", "bt", str(r.title)), $("time", null, str(r.age)));
+        if (i != null) top.append(wsActs(i, str(r.ref)));
         li.append(top); if (r.why) li.append($("div", "bwhy", str(r.why))); ul.append(li); }
       const sc = $("section", "bsec"); sc.append(h, ul); out.push(sc);
     }
@@ -477,7 +512,9 @@ function pipeTable(rows){
   const t = $("table", "grid"), head = $("thead"), hr = $("tr"), tb = $("tbody");
   (cells[0] || []).forEach(c => { const th = $("th"); th.append(...inline(c)); hr.append(th); });
   head.append(hr); t.append(head);
-  cells.slice(1).forEach(r => { const tr = $("tr"); r.forEach(c => { const td = $("td"); td.append(...inline(c)); tr.append(td); }); tb.append(tr); });
+  const bare = c => c.trim().replace(/^[`*_]+|[`*_]+$/g, ""), k = r => r.findIndex(c => !/\]\(/.test(c) && wsIdx(bare(c)) != null);  // the row's workspace (#14), not a cell with a link in it
+  cells.slice(1).forEach(r => { const tr = $("tr"), w = k(r);
+    r.forEach((c, j) => { const td = $("td"); td.append(...(j === w ? [wsLink(wsIdx(bare(c)), inline(c), "Open " + bare(c))] : inline(c))); tr.append(td); }); tb.append(tr); });
   t.append(tb); return t;
 }
 // Markdown's blocks: headings, bullet and numbered lists, pipe tables, fenced code, and paragraphs (lines run together).
@@ -928,7 +965,8 @@ const fx = (() => {
 let REFS = {};
 const REF_RE = /(^|[^\w!#\/-])([!#]\d+)(?![\w\/-])/g;
 function chipFor(ref, v){
-  const c = $("span", "chip" + (Object.hasOwn(TONE, v.tone) ? " " + v.tone : "")); c.dataset.ref = ref;
+  const i = wsIdx(ref), c = $(i == null ? "span" : "a", "chip" + (Object.hasOwn(TONE, v.tone) ? " " + v.tone : "")); c.dataset.ref = ref;
+  if (i != null) { c.href = "greenlight-ws:" + i; c.setAttribute("aria-label", `Open ${ref}: ${str(v.label)}`); }  // the chip opens its MR's workspace
   if (Object.hasOwn(TONE, v.tone)) c.append(toneGlyph(v.tone));
   c.append($("span", null, str(v.label))); return c;
 }
@@ -1128,6 +1166,13 @@ window.stage = {
   refs(map){
     REFS = map && typeof map === "object" ? map : {};
     const s = document.getElementById("s"); freeze(s); s.querySelectorAll(".chip").forEach(c => c.remove()); s.normalize(); chipify([...s.children]);
+  },
+  // The workspaces the stage may link to (#14): {name or ref: index}, the whole map each time. Chips relink at once; a card
+  // drawn later links its rows. Anything not a small whole number is dropped.
+  targets(map){
+    WS = {};
+    if (map && typeof map === "object") for (const [k, v] of Object.entries(map)) if (Number.isInteger(v) && v >= 0 && v < WS_MAX) WS[k] = v;
+    stage.refs(REFS);
   },
   patch(changed){
     if (!changed || typeof changed !== "object") return;
