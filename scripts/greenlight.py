@@ -139,8 +139,9 @@ TRANSIENT_RE = re.compile(r"\b50[0234]\b|bad gateway|service unavailable|gateway
 # Specific phrases only (plus a parsed 429 status, see is_rate_limited): glab/gh echo the URL, so a bare "429" or
 # "rate.?limit" would match MR !429 or a repo named rate-limiter and resend a write.
 RATE_LIMIT_RE = re.compile(r"too many requests|rate limit (?:exceeded|reached)|exceeded (?:a|the|your) (?:secondary )?rate limit|"
-                           r"secondary rate limit|API rate limit", re.I)
-URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.I)
+                           r"secondary rate limit|API rate limit|requested too many times|(?:^|\s):\s*429\b", re.I)
+# A URL up to (not including) the ": " go-gitlab puts before the status: `POST https://…/merge: 429 {message: …}`
+URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
 RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
 HTTP_STATUS_RE = re.compile(
     r"\bHTTP(?:/[\d.]+)?\s+([45]\d\d)\b|\bstatus(?:\s+code)?[:\s]+([45]\d\d)\b|"
@@ -261,67 +262,69 @@ def forge_slot(tool, wait=60.0):
                 os.close(fd)
 
 
+SLOT_BUSY_TRIES = 2  # a call that found every forge slot busy this many times fails (class timeout): local contention, not a 429
+
+
 def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
     """One command with retries. `tries` bounds timeouts and transient failures (a write passes 1: never resent once it
-    may have landed); a forge's 429, or no free forge slot, means nothing was processed, so those get their own
-    RATE_LIMIT_TRIES and never widen the caller's limit."""
+    may have landed). A forge's 429 means nothing was processed, so it gets its own RATE_LIMIT_TRIES and never widens
+    the caller's limit; every forge slot busy (nothing sent either) gets SLOT_BUSY_TRIES, with no extra sleep."""
     tool = Path(cmd[0]).name
-    i, fails, limited, limit = 0, 0, 0, max(1, tries)
+    fails = limited = busy = 0
     slot_wait = min(float(timeout or 60), 60.0)
     while True:
-        d["tries"] = i + 1
+        d["tries"] = fails + limited + busy + 1
         d.pop("rc", None), d.pop("msg_class", None), d.pop("http_status", None)  # an earlier try's failure isn't this one's
-        err, rate, p = "", False, None
         try:
             with forge_slot(tool, wait=slot_wait):
                 p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    timeout=timeout, cwd=cwd, pass_fds=tuple(pass_fds or ()))
         except SlotBusy as e:
-            err, rate = str(e), True
-            d["slot_busy"] = d.get("slot_busy", 0) + 1
+            busy += 1
+            d["slot_busy"] = busy
+            if busy >= SLOT_BUSY_TRIES:
+                raise _cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="timeout") from None
+            continue  # it already waited slot_wait
         except subprocess.TimeoutExpired as e:
             fails += 1
-            if fails >= limit:
+            if fails >= max(1, tries):
                 e._gl_tool = tool  # type: ignore[attr-defined]
                 raise
+            time.sleep(retry_wait(fails - 1))
+            continue
         except OSError as e:
             cls = diag.classify(e)
             d.update(msg_class=cls)
             raise _cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=tool, msg_class=cls) from None
-        else:
-            if p.returncode == 0:
-                return p.stdout
-            err, rate = _failed_try(cmd, tool, p, d, limit, fails := fails + 1, limited)
-        if rate:
+        if p.returncode == 0:
+            return p.stdout
+        err, cls = _failed_try(p, d)
+        failure = _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class=cls,  # orca's JSON error puts its cause last
+                             rc=p.returncode, err=err[:2000])
+        if tool in FORGE_TOOLS and is_rate_limited(err):
             limited += 1
-            if limited >= RATE_LIMIT_TRIES:
-                raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class="rate_limit",
-                                 rc=p.returncode if p else None, err=err[:2000])
-            fails -= p is not None  # a 429 isn't one of the caller's tries
-        wait = retry_wait(i, err, rate)
-        if rate and not _spend_backoff(wait):
-            d["backoff_spent"] = True
-            raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class="rate_limit",
-                             rc=p.returncode if p else None, err=err[:2000])
+            d["rate_limited_tries"] = limited
+            wait = retry_wait(limited - 1, err, True)
+            if limited >= RATE_LIMIT_TRIES or not _spend_backoff(wait):
+                d["backoff_spent"] = limited < RATE_LIMIT_TRIES or None
+                failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
+                raise failure
+        else:
+            fails += 1
+            if fails >= max(1, tries) or not TRANSIENT_RE.search(err):
+                raise failure
+            wait = retry_wait(fails - 1)
         time.sleep(wait)
-        i += 1
 
 
-def _failed_try(cmd, tool, p, d, limit, fails, limited):
-    """Classify a nonzero exit: -> (err, rate_limited), or raise when it isn't worth another try."""
+def _failed_try(p, d):
+    """A nonzero exit's stderr and its class (judged without URLs), noted on the span. -> (err, class)"""
     err = (p.stderr or p.stdout).strip()
-    cls = diag.classify(err)
+    cls = diag.classify(URL_RE.sub(" ", err))  # a repo named login-service or MR !429 in the URL isn't auth or a rate limit
     d.update(rc=p.returncode, msg_class=cls)  # the class of stderr, not the message (it has argv)
     if (code := _http_status(err)) is not None:
         d["http_status"] = code
-    rate = tool in FORGE_TOOLS and is_rate_limited(err)
-    if rate:
-        d["rate_limited_tries"] = limited + 1
-        return err, True
-    if fails >= limit or not TRANSIENT_RE.search(err):
-        raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class=cls,  # orca's JSON error puts its cause last
-                         rc=p.returncode, err=err[:2000])
-    return err, False
+    return err, cls
 
 
 def _ensure_state_dir():
@@ -2318,6 +2321,7 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
 
 
 RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network"})
+FORGE_OUTAGE_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth"}  # a whole forge failing this way is down, not one repo gone
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -2348,7 +2352,7 @@ def _sync_forge_outage_pings(pairs, failed):
         label = SCAN_TOOLS.get(tool, forge.capitalize())
         key = f"@{forge}-down"
         classes = [failed[p] for p in fpairs if p in failed]
-        if len(classes) == len(fpairs):
+        if len(classes) == len(fpairs) and any(c in FORGE_OUTAGE_CLASSES for c in classes):
             if key not in open_pings:
                 cls = "auth" if "auth" in classes else classes[0]
                 why = SCAN_WHY.get(cls, "unreachable")
@@ -2394,8 +2398,8 @@ def list_projects(pairs, notify=False):
             milestones[proj] = None
     if notify and pairs:
         _sync_forge_outage_pings(pairs, failed)
-    if first is not None and len(failed) == len(pairs):
-        raise first
+    if first is not None and len(failed) == len(pairs) and any(c in FORGE_OUTAGE_CLASSES for c in failed.values()):
+        raise first  # the forge is down (or the login is): a 404 on every repo is per-row errors instead
     return open_by_branch, closes, milestones, listed, failed
 
 
@@ -2550,8 +2554,9 @@ def _scan_done_file():
 
 
 def _reusable_scan(asked, waited, asked_ns=None, clock=None):
-    """last.json, when a full saved scan that STARTED after we asked finished while we queued for the lock (one that
-    began earlier may predate whatever made us ask), or one finished within scan_fresh_secs; else None."""
+    """last.json, when a full saved scan finished while we queued for the lock or within scan_fresh_secs; else None.
+    That scan began before we asked (we queued behind it), so its facts can be one scan older than our trigger: the
+    price of single-flight. A caller that must see its own change first passes reuse=False (--fresh)."""
     try:
         done = json.loads(_scan_done_file().read_text())
         last = json.loads((STATE / "last.json").read_text())
@@ -2562,9 +2567,9 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
     finished = float(done.get("finished") or 0)
     fresh = float(CONFIG.get("scan_fresh_secs", 0) or 0)
     same_clock = bool(clock and clock != "unknown" and done.get("clock") == clock and
-                      isinstance(done.get("started_ns"), int) and asked_ns is not None)
-    started_after_ask = (done["started_ns"] >= asked_ns) if same_clock else (float(done.get("started") or 0) >= asked)
-    if (waited and started_after_ask) or (fresh > 0 and time.time() - finished <= fresh):
+                      isinstance(done.get("finished_ns"), int) and asked_ns is not None)
+    finished_after_ask = (done["finished_ns"] >= asked_ns) if same_clock else (finished >= asked)
+    if (waited and finished_after_ask) or (fresh > 0 and time.time() - finished <= fresh):
         return last
     return None
 
@@ -2572,11 +2577,8 @@ def _reusable_scan(asked, waited, asked_ns=None, clock=None):
 def _mark_scan_done(res):
     with contextlib.suppress(OSError, KeyError, TypeError):
         tmp = _scan_done_file().with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        started_ns = res.get("scan_started_ns")  # _scan's own start (keep() never rewrites it in place); none: never reused
-        started = res.get("started") or 0
-        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(), "started": started,
-                                   "finished_ns": time.monotonic_ns(), "started_ns": started_ns,
-                                   "clock": res.get("scan_clock_id") or scan_clock_id()}))
+        tmp.write_text(json.dumps({"scan_id": res["scan_id"], "finished": time.time(),
+                                   "finished_ns": time.monotonic_ns(), "clock": scan_clock_id()}))
         os.replace(tmp, _scan_done_file())
 
 

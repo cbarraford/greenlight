@@ -115,7 +115,10 @@ for err in ("GET https://gitlab.example/api/v4/projects/1/merge_requests/429: 40
             "HTTP 404: Not Found (https://api.github.com/repos/acme/rate-limiter/pulls/429)"):
     assert not greenlight.is_rate_limited(err), err
 for err in ("HTTP 429: Too Many Requests", "API rate limit exceeded for user ID 1.",
-            "You have exceeded a secondary rate limit. Please wait a few minutes", "glab: 429 Too Many Requests"):
+            "You have exceeded a secondary rate limit. Please wait a few minutes", "glab: 429 Too Many Requests",
+            # go-gitlab (glab mr merge/view/update/note): "METHOD url: status message"
+            "POST https://gitlab.com/api/v4/projects/1/merge_requests/3/merge: 429 failed to parse unknown error format: Retry later",
+            "PUT https://gitlab.com/api/v4/projects/1/merge_requests/3: 429 {message: This endpoint has been requested too many times}"):
     assert greenlight.is_rate_limited(err), err
 greenlight._backoff["spent"] = 0.0
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="POST https://gitlab.example/api/v4/projects/"
@@ -123,6 +126,16 @@ with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="P
         mock.patch.object(greenlight.time, "sleep") as slept, contextlib.suppress(RuntimeError):
     greenlight.run(["glab", "api", "-X", "POST", "projects/1/merge_requests/429/notes"], tries=1)
 assert ran.call_count == 1 and not slept.called and greenlight._backoff["spent"] == 0.0
+# ... nor does the URL pick the failure's class (it decides carry-forward vs an error row for a listing)
+for err, want in (("GET https://gitlab.example/api/v4/projects/acme%2Flogin-service/merge_requests?state=opened: "
+                   "503 Service Unavailable", "transient"),
+                  ("GET https://gitlab.example/api/v4/projects/1/merge_requests/429: 404 Not Found", "not_found")):
+    with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err=err)), mock.patch.object(greenlight.time, "sleep"):
+        try:
+            greenlight.run(["glab", "mr", "view", "1"])
+            raise AssertionError("must fail")
+        except RuntimeError as e:
+            assert e._gl_class == want, (err, e._gl_class)
 print("429 backoff ok")
 
 
@@ -427,6 +440,13 @@ with fake_forge():
     assert c["_stale_forge"] and c["mr"] is None and c["next"]["owner"] == "me" and "(not_found)" in c["next"]["action"], c["next"]
     mrs = json.loads((STATE / "mr_cache.json").read_text())["mrs"]
     assert "gitlab:acme/gadgets#3" in mrs and "gitlab:acme/widgets#99" not in mrs, sorted(mrs)
+    # every repo 404s: not an outage (no "@gitlab-down: check your connection" ping, no failed scan), each row says why
+    DOWN.update({"acme/widgets", "acme/gadgets"})
+    DOWN_CLASS.update({"acme/widgets": "not_found", "acme/gadgets": "not_found"})
+    with mock.patch.object(greenlight, "ping") as pinged:
+        rows = greenlight.scan(save=True)["rows"]
+    assert not pinged.called, pinged.call_args
+    assert all(r["next"]["owner"] == "me" and "(not_found)" in r["next"]["action"] for r in rows), [r["next"] for r in rows]
     DOWN.clear(), DOWN_CLASS.clear()
 
 # orchestrate: a stale row is skipped in plan(), refused in act(), and never pinged about
@@ -475,16 +495,14 @@ held = threading.Event()
 release = threading.Event()
 
 
-def leader(finish_scan=True, started_ns=None):
-    """Holds scan.lock until released; its scan "starts" once released (after the waiter asked) unless started_ns is given."""
+def leader(finish_scan=True):
     with (STATE / "scan.lock").open("a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         held.set()
         release.wait(5)
         if finish_scan:
             (STATE / "last.json").write_text(json.dumps({"scan_id": "lead", "rows": [{"id": "r"}]}))
-            greenlight._mark_scan_done({"scan_id": "lead", "scan_clock_id": greenlight.scan_clock_id(),
-                                        "scan_started_ns": time.monotonic_ns() if started_ns is None else started_ns})
+            greenlight._mark_scan_done({"scan_id": "lead"})
         fcntl.flock(fh, fcntl.LOCK_UN)
 
 
@@ -496,16 +514,6 @@ with mock.patch.object(greenlight, "_scan", side_effect=AssertionError("must reu
     got = greenlight.scan(save=True)
 t.join()
 assert got == {"scan_id": "lead", "rows": [{"id": "r"}]}
-# a scan that STARTED before we asked may predate whatever made us ask (adopt's new workspaces, a re-login): scan again
-held.clear(), release.clear()
-t = threading.Thread(target=leader, kwargs={"started_ns": time.monotonic_ns()})
-t.start()
-held.wait(5)
-threading.Timer(0.3, release.set).start()
-with mock.patch.object(greenlight, "_scan", return_value={"scan_id": "after", "rows": []}) as scanned:
-    assert greenlight.scan(save=True)["scan_id"] == "after", "reused a scan that began before the caller asked"
-t.join()
-assert scanned.call_count == 1
 
 # not queued (no one else scanning): it scans, and doesn't reuse an old finished scan
 with mock.patch.object(greenlight, "_scan", return_value={"scan_id": "mine", "rows": []}) as scanned:
@@ -692,18 +700,23 @@ with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}), \
     wake_sleep.set()
     t1.join(5)
 assert res1 == ["first-ok"] and second_done.is_set()
-# every slot held past the wait: the call never runs unthrottled; it backs off like a 429 and fails rate_limit
+# every slot held past the wait: the call never runs unthrottled; it tries SLOT_BUSY_TRIES times (no extra sleep, no
+# 429 budget spent) and fails as a timeout, so one starved call stays far inside auto.py's 300 s precheck kill
 held = []
+greenlight._backoff["spent"] = 0.0
 with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}):
     held.append(greenlight._try_slot(STATE / "forge_slots", 1))
     assert held[0] is not None
     try:
+        t0 = time.monotonic()
         with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out="ran")) as ran, \
-                mock.patch.object(greenlight, "retry_wait", return_value=0.0):
+                mock.patch.object(greenlight.time, "sleep", wraps=time.sleep) as slept:
             greenlight.run(["glab", "api", "projects"], timeout=0.1)
         raise AssertionError("must not run without a slot")
     except RuntimeError as e:
-        assert e._gl_class == "rate_limit" and not ran.called, "ran without a forge slot"
+        assert e._gl_class == "timeout" and not ran.called, "ran without a forge slot"
+        assert all(c.args[0] <= 0.05 for c in slept.call_args_list), "no backoff sleep after a slot wait"
+        assert time.monotonic() - t0 < 0.1 * greenlight.SLOT_BUSY_TRIES + 1 and greenlight._backoff["spent"] == 0.0
     finally:
         os.close(held[0])
 greenlight._backoff["spent"] = 0.0
