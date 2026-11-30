@@ -1119,6 +1119,21 @@ with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.ap
         mock.patch.object(greenlight, "pinged", return_value={}):
     assert orchestrate.phase_me([gone_a, gone_b], {}) == ["gone-a"]
 assert len(sent_pings) == 1 and "(cause: auth)" in sent_pings[0][0], sent_pings
+# the repo stays claimed by the row already asked, even when a sibling that sorts before it turns lasting later
+gone_0 = row("gone-0", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "gone-0"}
+with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.append(a), {"asked": "test"})[1]), \
+        mock.patch.object(greenlight, "pinged", return_value={}):
+    assert orchestrate.phase_me([gone_0, gone_a, gone_b], {}) == []
+# ... and a row that fails the live check doesn't silence its siblings for the tick
+sent_pings.clear()
+gone_c = row("gone-c", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "gone-c", "project": "o/other"}
+gone_d = row("gone-d", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "gone-d", "project": "o/other"}
+with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.append(a), {"asked": "test"})[1]), \
+        mock.patch.object(greenlight, "pinged", return_value={}), \
+        mock.patch.object(orchestrate, "live_worktree", side_effect=lambda r, snapshot=None: None if r["id"] == gone_c["id"] else
+                          {"comment": r.get("comment"), "branch": r.get("branch"), "linkedPR": r.get("linked_mr"),
+                           "linkedGitLabMR": r.get("linked_mr")}):
+    assert real_phase_me([gone_c, gone_d], {}) == ["gone-d"], sent_pings
 with mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve") as resolve_user:
     assert orchestrate.phase_me([needs_user | {"_mr_inconclusive": True}], {}) == []
     ping_user.assert_not_called(); resolve_user.assert_not_called()

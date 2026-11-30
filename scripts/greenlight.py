@@ -147,7 +147,7 @@ FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
 # gh offline, and Go's dropped connection on the RAW stderr (`Get "https://…": EOF`, `Post https://…: read tcp …: EOF`):
 # a method and a URL before the EOF, so "could not prompt: EOF" or a config parser's EOF stay local failures
 REPO_PATH_RE = re.compile(r"[\w.-]+(?:/[\w.-]+)+")  # owner/repo (and group/sub/repo) paths
-OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|"
+OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|GOAWAY|stream error: stream ID|"
                         r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\"?https?://\S+?\"?:\s.*\bEOF\s*$", re.I | re.M)
 STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
                 504: "transient"}
@@ -2381,7 +2381,7 @@ RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "netw
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
 # Failures a repo's row rides out (carried, quiet) for stale_forge_max_secs when its forge isn't down: the blips, and an
 # auth failure on some repos only (a token renewed partway through a scan). The rest (404, rejected) are lasting at once.
-STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth"}
+STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "other"}  # other: a forge reply nothing recognises (a proxy page)
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -2928,6 +2928,9 @@ class RowScanner:
             agent_overlay(r, self.terminals)
         except Exception as e:
             retryable, cls = _retryable_forge_error(e)
+            if not retryable and getattr(e, "_gl_tool", None) in FORGE_TOOLS and \
+                    (getattr(e, "_gl_class", None) or "other") in STALE_CLOCK_CLASSES:  # a token renewed mid-scan, a
+                retryable, cls = True, getattr(e, "_gl_class", None) or "other"  # proxy page: ride the stale clock
             if retryable:  # 429, 5xx, timeout or network blip: carry the last good row forward instead of blanking MR
                 prev = self.prev_rows.get(r["id"])  # bounded like a listing failure: one MR's details failing for good
                 return stale_forge_row(r, _carry_forward(prev, cls), cls, self.roster,  # turns into an error row that says so

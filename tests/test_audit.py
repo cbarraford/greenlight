@@ -1145,7 +1145,7 @@ with mock.patch.object(audit, "row_for", return_value=fresh), \
 assert audit.push_scan_stale(mwt, {**fresh, "goal": ""})  # no goal in the scan: refresh
 assert not audit.push_scan_stale(mwt, {"path": mwt, "goal": "g"})  # no MR: nothing to compare, the gate decides
 # a row whose forge read failed (a 404'd repo: mr None) is stale, and the gate refuses it rather than skip the MR checks
-_gone = {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None, "_stale_forge": True,
+_gone = {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None, "_stale_forge": True, "_stale_repo": True,
          "_stale_class": "not_found", "next": {"step": "error", "owner": "me", "action": "couldn't list"}}
 assert audit.push_scan_stale(mwt, _gone)
 # ... and so is a row whose listing worked but whose MR couldn't be evaluated (an error row with no MR facts)

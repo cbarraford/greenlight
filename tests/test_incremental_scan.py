@@ -151,6 +151,8 @@ for err, want in (("GraphQL: Could not resolve to a Repository with the name 'ac
                   ("ERROR: project acme/rate-limiter not found", "not_found"),
                   ("could not find merge request 429 in acme/api", "other"),
                   ("ERROR: project acme/token-svc not found", "not_found"),
+                  ("http2: server sent GOAWAY and closed the connection; LastStreamID=1", "network"),
+                  ("stream error: stream ID 3; INTERNAL_ERROR; received from peer", "network"),
                   ('no pull requests found for branch "fix-429"', "other"),
                   ("HTTP 404: Not Found (https://api.github.com/repos/acme/token-svc/pulls)", "not_found"),
                   ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth"),
@@ -1052,6 +1054,24 @@ with fake_forge():
     b3 = rows_by_name(res3)["ws-b"]
     assert b3["mr"] is None and b3["next"]["owner"] == "me" and b3["_stale_class"] == "rate_limit" and b3["_stale_lasting"], b3
     assert b3["_stale_since"] < time.time() - 3000  # the failure's start, kept
+    # an auth failure on one MR's details (a token renewed mid-scan) rides the stale clock: carried, not asked at once
+    def auth_details(project, iid, forge="gitlab"):
+        if (project, iid) == ("acme/widgets", 2):
+            raise greenlight._cmd_error("glab api ...: 401 Unauthorized", tool="glab", msg_class="auth", rc=1, err="401")
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=auth_details):
+        b4 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b4["_stale_forge"] and b4["_stale_class"] == "auth" and not b4.get("_stale_lasting"), b4
+
+    def odd_details(project, iid, forge="gitlab"):  # a reply nothing recognises (a proxy's error page)
+        if (project, iid) == ("acme/widgets", 2):
+            raise greenlight._cmd_error("glab api ...: <html>bad</html>", tool="glab", msg_class="other", rc=1, err="<html>")
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=odd_details):
+        b5 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b5["_stale_forge"] and b5["_stale_class"] == "other" and not b5.get("_stale_lasting"), b5
 print("per-row stale fallback ok")
 
 # ---- whole-forge outage pings (@gitlab-down): pings once on auth/outage even if GitHub is up, auto-resolves, re-pings within 24h

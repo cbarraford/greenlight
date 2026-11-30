@@ -1571,7 +1571,7 @@ def main(argv=None):
                 raise RuntimeError(f"no principal goal for {path} in the latest scan")
             if unread_row(row):  # without its MR facts the gate would skip the head/target/fork checks
                 raise RuntimeError(f"the latest scan couldn't read this workspace's repo ({row['_stale_class']}); fix access or "
-                                   "wait for the forge, then rescan before the push audit" if row.get("_stale_class") else
+                                   "wait for the forge, then rescan before the push audit" if row.get("_stale_repo") else
                                    "the latest scan couldn't evaluate this workspace's MR; fix what its row says, then rescan "
                                    "before the push audit")
             dirty = git(path, "status", "--porcelain=v1", "--untracked-files=all")

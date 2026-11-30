@@ -1360,6 +1360,16 @@ def stuck_key(r, s):
     return f"@stuck:{r['card']}:" + (uuid.uuid4().hex[:12] if s else "")
 
 
+def _me_marker(r, cards):
+    """(marker, marker file, already sent) for a row's owner-me question in its current situation."""
+    card = cards.get(r.get("card")) or {}
+    mr = r.get("mr") or {}
+    situation = f"{r['id']}:{r['project']}:{mr.get('iid')}:{mr.get('sha')}:{mr.get('target_branch')}:{r['next']['step']}:{r['next']['action']}:{card.get('handoff_epoch', '')}"
+    marker = f"me-ping:{ws_state.digest(situation)}"
+    marker_file = greenlight.STATE / "me-pings" / ws_state.safe(r["id"])
+    return marker, marker_file, marker_file.exists() and marker_file.read_text().splitlines()[-1:] == [marker]
+
+
 def me_ping_skipped(r):
     """Rows phase_me doesn't ask about: a broken card, or facts a blip left unread (a `_stale_forge` row, an MR missing
     for a moment, a row of a forge that's down: its outage ping speaks for it). A repo that stays unreadable on its own
@@ -1376,7 +1386,10 @@ def phase_me(rows, cards):
     except Exception:
         return sent  # no live evidence: do not resolve or publish a question from an old scan
     all_decisions = None
-    asked_repos: set = set()  # one question per repo whose listing keeps failing, not one per workspace on it
+    # One question per repo whose listing keeps failing, not one per workspace on it: a repo is claimed by a row whose
+    # question is open already (seeded first, whatever the sort order) or by the row this tick actually asks.
+    asked_repos = {(r.get("forge"), r.get("project")) for r in rows if r.get("_stale_repo") and r["next"]["owner"] == "me" and
+                   not me_ping_skipped(r) and _me_marker(r, cards)[2]}
     for r in rows:
         if r.get("_watchdog"):
             continue  # the watchdog asked its own keyed question about this stall
@@ -1386,17 +1399,12 @@ def phase_me(rows, cards):
             continue
         if me_ping_skipped(r):
             continue
-        if r.get("_stale_repo"):
-            if (r.get("forge"), r.get("project")) in asked_repos:
-                continue
-            asked_repos.add((r.get("forge"), r.get("project")))
-        card = cards.get(r.get("card")) or {}
-        situation = f"{r['id']}:{r['project']}:{(r.get('mr') or {}).get('iid')}:{(r.get('mr') or {}).get('sha')}:{(r.get('mr') or {}).get('target_branch')}:{r['next']['step']}:{r['next']['action']}:{card.get('handoff_epoch', '')}"
-        marker = f"me-ping:{ws_state.digest(situation)}"
-        marker_file = greenlight.STATE / "me-pings" / ws_state.safe(r["id"])
+        marker, marker_file, already_sent = _me_marker(r, cards)
         generated_file = marker_file.with_name(marker_file.name + ".generated")
-        already_sent = marker_file.exists() and marker_file.read_text().splitlines()[-1:] == [marker]
         if already_sent:
+            continue
+        repo = (r.get("forge"), r.get("project")) if r.get("_stale_repo") else None
+        if repo in asked_repos:
             continue
         try:
             live = live_worktree(r, live_snapshot)
@@ -1443,6 +1451,8 @@ def phase_me(rows, cards):
         generated_file.write_text(question_text.strip())
         greenlight.note(r["name"], f"{marker} {step}/me pinged by orchestrator")
         sent.append(r["name"])
+        if repo:
+            asked_repos.add(repo)
     return sent
 
 
