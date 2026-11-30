@@ -1,0 +1,418 @@
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+if __name__ != "__main__":
+    import pytest
+    pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
+import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
+import contextlib, io, json, pathlib, time
+from unittest import mock
+import ci_intel, ws_state
+
+HOME = pathlib.Path(os.environ["GREENLIGHT_HOME"])
+assert ci_intel.STATE == HOME and ws_state.STATE == HOME
+
+
+def reset():
+    ci_intel.LEDGER.unlink(missing_ok=True)
+    for f in ci_intel.LOGS.glob("*.log") if ci_intel.LOGS.exists() else []:
+        f.unlink()
+    (HOME / "config.json").unlink(missing_ok=True)
+    (HOME / "decisions.jsonl").unlink(missing_ok=True)
+
+
+# ---- normalization & signature stability
+
+a = """2026-11-30T10:01:02.123Z Running tests on runner-abc1234
+ERROR at /tmp/pytest-of-ci/pytest-7/test_x0/conf.py:41: connection to localhost:51234 failed, object at 0x7ffd1234abcd
+  sha 3f9c2e1a7b and request 9b2c3d4e-1111-2222-3333-444455556666 took 1532ms
+FAILED tests/test_api.py::test_fetch[case1] - AssertionError: assert 1 == 2
+Cleaning up project directory"""
+b = """2026-12-01T22:59:59Z Running tests on runner-ffe9876
+ERROR at /tmp/pytest-of-ci/pytest-99/test_x3/conf.py:58: connection to localhost:40001 failed, object at 0x55aa0000beef
+  sha 77aa88bb99 and request 00000000-aaaa-bbbb-cccc-ddddeeeeffff took 12ms
+FAILED tests/test_api.py::test_fetch[case1] - AssertionError: assert 1 == 2
+Cleaning up project directory"""
+assert ci_intel.normalize("12:01:02 at 0xdeadbeef /tmp/abc/x.py:12 localhost:8080 3f9c2e1a7b took 15ms") == \
+    ci_intel.normalize("23:59:00 at 0x1 /tmp/zzz/x.py:999 localhost:1234 abcdef1234 took 2s")
+assert ci_intel.normalize("line 12 of x.go:44:7") == "line <n> of x.go:<n>"
+ca, cb = ci_intel.classify("unit 1/4", a), ci_intel.classify("unit 3/4", b)
+assert ca["sig"] == cb["sig"], (ca, cb)  # the same failure on another run, runner, shard and commit
+assert ca["kind"] == "test" and ca["tests"] == ["tests/test_api.py::test_fetch[case1]"] and ca["infra"] is None
+assert "tests/test_api.py" in ca["paths"]
+other = ci_intel.classify("unit 1/4", a.replace("test_fetch[case1]", "test_store"))
+assert other["sig"] != ca["sig"]
+assert ci_intel.classify("lint", a)["sig"] != ca["sig"]  # the job is part of the signature
+assert ci_intel.classify("unit", a) == ci_intel.classify("unit", a)  # deterministic
+assert ci_intel.job_key("test 2/4") == ci_intel.job_key("test 3/4") == "test"
+
+# infra vs test classes
+for log, cls in (("make test\nKilled\nERROR: Job failed: exit code 137", "oom"),
+                 ("ERROR: Job failed: execution took longer than 1h0m0s seconds", "runner"),
+                 ("ERROR: Job failed (system failure): runner system failure", "runner"),
+                 ("fatal: unable to access 'https://x/': The requested URL returned error: 502 Bad Gateway", "network"),
+                 ("error: RPC failed; curl 56 unexpected EOF", "network"),
+                 ("ERROR: Job failed: failed to pull image \"registry/x:1\": toomanyrequests", "registry")):
+    c = ci_intel.classify("build", log)
+    assert c["kind"] == "infra" and c["infra"] == cls, (log, c)
+go = ci_intel.classify("go-test", "=== RUN TestPool\n--- FAIL: TestPool/sub_case (0.31s)\n    pool_test.go:88: want 3 got 2\nFAIL\tgitlab.com/o/r/x/pool\t0.4s")
+assert go["kind"] == "test" and "TestPool/sub_case" in go["tests"] and "gitlab.com/o/r/x/pool" in go["tests"], go
+assert "x/pool" in go["paths"] and "pool_test.go" in go["paths"], go["paths"]
+# GitHub Actions `<job>\t<step>\t<ISO-Z> ` and timestamped GitLab prefixes still extract failing tests cleanly
+gh_log = ("unit\tRun pytest\t2026-11-30T10:01:02.1234567Z FAILED tests/test_api.py::test_fetch[case1] - AssertionError\n"
+          "unit\tRun pytest\t2026-11-30T10:01:03.0000000Z 1 failed, 99 passed")
+gh_c = ci_intel.classify("unit", gh_log)
+assert gh_c["kind"] == "test" and gh_c["tests"] == ["tests/test_api.py::test_fetch[case1]"] and gh_c["sig"] == ca["sig"], gh_c
+gh_go = ci_intel.classify("go-test", "go-test\tTest\t2026-11-30T10:01:02Z --- FAIL: TestPool/sub_case (0.31s)\n"
+                                     "go-test\tTest\t2026-11-30T10:01:02Z FAIL\tgitlab.com/o/r/x/pool\t0.4s")
+assert gh_go["sig"] == go["sig"], (gh_go, go)
+oom_in_tests = ci_intel.classify("t", "FAILED tests/test_mem.py::test_big\nexit code 137")
+assert oom_in_tests["kind"] == "test" and oom_in_tests["infra"] is None  # a named failing test is never "infra"
+unk = ci_intel.classify("t", "$ make\nsection_start:1:build\nerror: something odd at 12:00:01\nmore")
+assert unk["kind"] == "unknown" and unk["line"] == "error: something odd at <ts>", unk
+
+
+# ---- rows
+
+def row(name, branch=None, sha="a1b2c3d4e5f6a7", jobs=None, forge="gitlab", step="ci_green", pipeline="failed", project="octo/app"):
+    return {"id": f"id-{name}", "name": name, "card": name, "project": project, "forge": forge, "branch": branch or name,
+            "next": {"step": step, "owner": "agent", "action": "Fix CI (pipeline failed: u)"},
+            "mr": {"iid": 1, "sha": sha, "pipeline": pipeline, "source_branch": branch or name, "target_branch": "main",
+                   "failed_jobs": jobs if jobs is not None else [{"name": "unit", "stage": "test", "url": "u", "id": 101}]}}
+
+
+class FakeRun:
+    def __init__(self, logs, fail=None):
+        self.logs, self.calls, self.fail = logs, [], fail
+
+    def __call__(self, cmd, timeout=None, tries=1):
+        self.calls.append(cmd)
+        if self.fail:
+            raise self.fail
+        jid = cmd[3] if cmd[0] == "gh" else cmd[2].split("/jobs/")[1].split("/")[0]
+        return self.logs[jid]
+
+
+OOM = "Running on runner-1\nKilled\nERROR: Job failed: exit code 137"
+FLAKY = "FAILED tests/test_net.py::test_retry - TimeoutError\n1 failed, 99 passed"
+
+# ---- cross-worktree outage detection + one grouped ping
+
+reset()
+r1 = row("alpha", jobs=[{"name": "unit", "stage": "test", "url": "u1", "id": 1}])
+r2 = row("beta", sha="ffff0000aaaa11", jobs=[{"name": "unit", "stage": "test", "url": "u2", "id": 2}])
+run = FakeRun({"1": OOM, "2": OOM})
+res = ci_intel.phase([r1, r2], run=run)
+assert len(run.calls) == 2 and run.calls[0] == ["glab", "api", "projects/octo%2Fapp/jobs/1/trace"], run.calls
+assert res["red"] == 2 and res["fetched"] == 2 and len(res["outages"]) == 1, res
+g1, g2 = ci_intel.gate(r1, ws_state.load("alpha")), ci_intel.gate(r2, ws_state.load("beta"))
+assert g1["do"] == g2["do"] == "ci_hold" and g1["group"] == g2["group"] and g1["class"] == "infra_outage", (g1, g2)
+groups = ci_intel.outage_groups([r1, r2])
+assert list(groups) == [g1["group"]] and groups[g1["group"]]["ws"] == ["id-alpha", "id-beta"]
+assert "2 workspace(s)" in ci_intel.ping_text(groups[g1["group"]]) and "\nOptions: Keep holding | Dispatch agents anyway" in ci_intel.ping_text(groups[g1["group"]])
+assert ws_state.load("alpha")["ci_intel"][0].startswith("unit: infra (oom) [sig ") and "infra_outage across 2 branches" in ws_state.load("alpha")["ci_intel"][0]
+assert "CI intel" in ws_state.brief(ws_state.load("alpha"))
+# one ping for N held rows, through orchestrate's act phase
+import greenlight, orchestrate  # noqa: E402
+pinged, sent = {}, []
+def fake_ping(text, key=None, ws=(), kind=None, **kw):
+    sent.append((key, list(ws), kind))
+    pinged[key] = 1
+    return {"asked": "r1"}
+with mock.patch.object(greenlight, "pinged", side_effect=lambda: dict(pinged)), mock.patch.object(greenlight, "ping", side_effect=fake_ping), \
+        mock.patch.object(orchestrate, "log"):
+    out = orchestrate._act_ci_hold(r1, "alpha", g1, [r1, r2]) + orchestrate._act_ci_hold(r2, "beta", g2, [r1, r2])
+assert len(sent) == 1 and sent[0] == (g1["group"], ["id-alpha", "id-beta"], "ci-outage"), sent
+assert out[0].startswith("held alpha") and "pinged once for 2" in out[0] and out[1].startswith("held beta"), out
+# the plan holds both instead of dispatching two agents
+for r in (r1, r2):
+    r["linked_mr"] = 1
+    r["agent"] = {"state": "none"}
+    r["goal"] = "Merge !1"
+    r["comment"] = ""
+with mock.patch.object(orchestrate, "backfill_goal", return_value=None), mock.patch.object(orchestrate, "_steward_plan_guard", return_value=None), \
+        mock.patch.object(orchestrate, "keyed", side_effect=lambda rows, migrate=True: rows):
+    acts = orchestrate.plan([r1, r2], {"alpha": ws_state.load("alpha"), "beta": ws_state.load("beta")}, judge=False)
+assert [a["do"] for a in acts] == ["ci_hold", "ci_hold"], acts
+# a stale outage ping is resolved once nothing is held behind it
+resolved = []
+with mock.patch.object(greenlight, "pinged", return_value={g1["group"]: 1, "@other": 1}), \
+        mock.patch.object(greenlight, "resolve", side_effect=lambda k, why: resolved.append(k)), \
+        mock.patch.object(ci_intel, "phase", return_value={"red": 0, "fetched": 0, "verified": 0, "outages": [], "rate_limited": False}):
+    assert orchestrate.phase_ci([], {}, full=False)["ok"]
+    assert resolved == []  # a micro-tick sees one workspace: it never closes other groups' pings
+    assert orchestrate.phase_ci([], {})["ok"]
+assert resolved == [g1["group"]], resolved
+# the user can override the hold
+with open(HOME / "decisions.jsonl", "w") as fh:
+    fh.write(json.dumps({"key": g1["group"], "answered": int(time.time()), "choice": 1}) + "\n")
+g = ci_intel.gate(r1, ws_state.load("alpha"))
+assert g is None or g["do"] == "ci_retry", g  # no hold: the infra failure is retried (or dispatched)
+(HOME / "decisions.jsonl").unlink()
+# a broken phase never stops the tick: red rows dispatch as before
+with mock.patch.object(ci_intel, "phase", side_effect=RuntimeError("boom")):
+    r1["_ci"] = {"jobs": []}
+    assert orchestrate.phase_ci([r1], {})["ok"] is False and "_ci" not in r1
+
+# a lone failure on one branch is not an outage; the same signature on the base branch is
+reset()
+lone = row("lone", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 7}])
+ci_intel.phase([lone], run=FakeRun({"7": "FAILED tests/test_a.py::test_a"}))
+assert ci_intel.gate(lone, ws_state.load("lone")) is None and not lone["_ci"]["jobs"][0]["outage"]
+basebr = row("base", branch="main", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 8}])
+basebr["_base_branch"] = "main"
+ci_intel.phase([basebr], run=FakeRun({"8": "FAILED tests/test_a.py::test_a"}))
+assert basebr["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
+# a branch targeted by another open MR (e.g. develop -> main while features target develop) also counts as base
+reset()
+rel = row("rel", branch="develop", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 15}])
+feat = row("feat", branch="feat-x", pipeline="running", step="ci_green")
+feat["mr"]["target_branch"] = "develop"
+ci_intel.phase([rel, feat], run=FakeRun({"15": "FAILED tests/test_a.py::test_a"}))
+assert rel["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
+# an ongoing outage past window_hours stays held as long as branches are still failing
+reset()
+t0 = 1_700_000_000.0
+o1 = row("oa", sha="11111111111111", jobs=[{"name": "unit", "stage": "test", "url": "u1", "id": 16}])
+o2 = row("ob", sha="22222222222222", jobs=[{"name": "unit", "stage": "test", "url": "u2", "id": 17}])
+ci_intel.phase([o1, o2], run=FakeRun({"16": OOM, "17": OOM}), now=t0)
+assert o1["_ci"]["jobs"][0]["outage"] and o2["_ci"]["jobs"][0]["outage"]
+res_late = ci_intel.phase([o1, o2], run=FakeRun({}), now=t0 + 7 * 3600)
+assert len(res_late["outages"]) == 1 and ci_intel.gate(o1, ws_state.load("oa"), now=t0 + 7 * 3600)["do"] == "ci_hold"
+# other repos don't count toward an outage
+reset()
+x1, x2 = row("x1", jobs=[{"name": "b", "stage": "build", "url": "u", "id": 11}]), row("x2", project="octo/other", jobs=[{"name": "b", "stage": "build", "url": "u", "id": 12}])
+ci_intel.phase([x1, x2], run=FakeRun({"11": OOM, "12": OOM}))
+assert not x1["_ci"]["jobs"][0]["outage"] and not x2["_ci"]["jobs"][0]["outage"]
+
+# a stale-forge row (its repo's listing failed this scan) gets no log fetch, no _ci and no outage group
+reset()
+st1, st2 = row("st1", jobs=[{"name": "b", "stage": "build", "url": "u", "id": 13}]), row("st2", sha="eeee0000aaaa11", jobs=[{"name": "b", "stage": "build", "url": "u", "id": 14}])
+st1["_stale_forge"] = st2["_stale_forge"] = True
+srun = FakeRun({"13": OOM, "14": OOM})
+sres = ci_intel.phase([st1, st2], run=srun)
+assert srun.calls == [] and sres["red"] == 0 and sres["outages"] == [] and "_ci" not in st1 and "_ci" not in st2, sres
+
+# ---- retry cap per (sha, job)
+
+reset()
+infra = row("gamma", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 21}])
+ci_intel.phase([infra], run=FakeRun({"21": OOM}))
+g = ci_intel.gate(infra, ws_state.load("gamma"))
+assert g["do"] == "ci_retry" and g["why"] == "infra (oom)" and g["jobs"][0]["id"] == 21, g
+assert ci_intel.retry_cmd("gitlab", "octo/app", g["jobs"][0]) == ["glab", "ci", "retry", "21", "-R", "octo/app"]
+calls = []
+with mock.patch.object(greenlight, "run", side_effect=lambda cmd, timeout=None: calls.append(cmd) or ""), mock.patch.object(orchestrate, "log"):
+    first = orchestrate._act_ci_retry(infra, "gamma", g)
+    second = orchestrate._act_ci_retry(infra, "gamma", g)
+assert first == ["ci-retried gamma: unit (infra (oom))"] and len(calls) == 1, (first, calls)
+assert "cap (1) reached" in second[0], second
+assert ws_state.load("gamma")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
+assert ci_intel.gate(infra, ws_state.load("gamma")) is None  # retried once at this commit: an agent takes it now
+infra["mr"]["sha"] = infra["_ci"]["sha"] = "bbbbbbbbbbbbbb"
+assert ci_intel.gate(infra, ws_state.load("gamma"))["do"] == "ci_retry"  # a new commit gets its own retry
+# the cap is configurable 1-2 and never more
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 9}}))
+assert ci_intel.opts()["retry_cap"] == 2
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 0, "min_branches": 1}}))
+assert ci_intel.opts()["retry_cap"] == 1 and ci_intel.opts()["min_branches"] == 2
+(HOME / "config.json").unlink()
+# the card counter trims to the newest
+for i in range(ws_state.CI_RETRY_CAP + 5):
+    ws_state.record_ci_retry("trim", [f"s{i}:j"])
+assert len(ws_state.load("trim")["ci_retries"]) == ws_state.CI_RETRY_CAP and "s0:j" not in ws_state.load("trim")["ci_retries"]
+# a failed retry call is still counted (no loop) and reported
+infra["mr"]["sha"] = infra["_ci"]["sha"] = "cccccccccccccc"
+g = ci_intel.gate(infra, ws_state.load("gamma"))
+with mock.patch.object(greenlight, "run", side_effect=RuntimeError("glab: 500")), mock.patch.object(orchestrate, "log"):
+    out = orchestrate._act_ci_retry(infra, "gamma", g)
+assert out[0].startswith("FAILED CI retry of unit on gamma") and ws_state.load("gamma")["ci_retries"]["cccccccccccc:unit"] == 1
+# parallel shards retried in one tick share one job_key and count once toward retry_cap
+reset()
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 2}}))
+sharded = row("shards", sha="dddddddddddddd", jobs=[
+    {"name": "unit 1/4", "stage": "test", "url": "u1", "id": 25},
+    {"name": "unit 2/4", "stage": "test", "url": "u2", "id": 26},
+])
+ci_intel.phase([sharded], run=FakeRun({"25": OOM, "26": OOM}))
+gs = ci_intel.gate(sharded, ws_state.load("shards"))
+assert gs["do"] == "ci_retry" and len(gs["jobs"]) == 2
+with mock.patch.object(greenlight, "run", return_value=""), mock.patch.object(orchestrate, "log"):
+    orchestrate._act_ci_retry(sharded, "shards", gs)
+assert ws_state.load("shards")["ci_retries"]["dddddddddddd:unit"] == 1  # not 2: still 1 retry left under cap=2
+(HOME / "config.json").unlink()
+# unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
+no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
+no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}
+assert ci_intel.gate(no_id, ws_state.load("noid")) is None
+
+# ---- verified flakes, and never retrying a test the branch touched
+
+reset()
+f1 = row("delta", sha="d" * 14, jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 31}])
+ci_intel.phase([f1], run=FakeRun({"31": FLAKY}))
+assert ci_intel.gate(f1, ws_state.load("delta")) is None  # an unverified test failure: an agent's
+sig = f1["_ci"]["jobs"][0]["sig"]
+passed = row("delta", sha="d" * 14, pipeline="success", step="review")
+assert ci_intel.phase([passed])["verified"] == 1 and ci_intel.load()["sigs"][sig]["verified"]
+assert [f["sig"] for f in ci_intel._flakes(ci_intel.load())] == [sig]
+f2 = row("eps", sha="e" * 14, jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 32}])
+ci_intel.phase([f2], run=FakeRun({"32": FLAKY}))
+assert f2["_ci"]["jobs"][0]["verified"] and not f2["_ci"]["jobs"][0]["outage"]
+ws_state.update("eps")
+card = ws_state.load("eps") | {"touched_files": ["scripts/other.py"]}
+g = ci_intel.gate(f2, card)
+assert g["do"] == "ci_retry" and g["why"] == "verified flake", g
+card = ws_state.load("eps") | {"touched_files": ["tests/test_net.py", "scripts/other.py"]}
+assert ci_intel.gate(f2, card) is None  # the failing test is in the diff: never auto-retried
+assert ci_intel.gate(f2, ws_state.load("eps") | {"touched_files": []}) is None  # unknown diff: fail safe
+assert ci_intel.touches(["x/pool"], ["x/pool/pool.go"]) and ci_intel.touches(["tests/a.py"], ["tests/a.py"])
+assert not ci_intel.touches(["tests/a.py"], ["tests/b.py"])
+# a flaky test hitting two branches is a flake, not a broken base
+f3 = row("zeta", sha="f" * 14, jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 33}])
+ci_intel.phase([f3], run=FakeRun({"33": FLAKY}))
+assert not f3["_ci"]["jobs"][0]["outage"]
+
+# ---- verified and audit stages are never retried or held
+
+reset()
+for stage, name in (("verified", "unit"), ("audit", "unit"), ("test", "audit-gate")):
+    p = row(f"prot-{stage}", jobs=[{"name": name, "stage": stage, "url": "u", "id": 41}])
+    ci_intel.phase([p], run=FakeRun({"41": OOM}))
+    assert ci_intel.gate(p, ws_state.load(p["card"])) is None, stage
+    assert ci_intel.retryable(p["_ci"]["jobs"][0], ["a"]) is None
+# even across >=2 branches, a protected job name (audit-gate) is never held or emitted as an outage group
+reset()
+pa = row("prot-a", jobs=[{"name": "audit-gate", "stage": "test", "url": "u1", "id": 42}])
+pb = row("prot-b", sha="eeee1111222233", jobs=[{"name": "audit-gate", "stage": "test", "url": "u2", "id": 43}])
+pres = ci_intel.phase([pa, pb], run=FakeRun({"42": OOM, "43": OOM}))
+assert pres["outages"] == [] and ci_intel.outage_groups([pa, pb]) == {}
+assert ci_intel.gate(pa, ws_state.load("prot-a")) is None and ci_intel.gate(pb, ws_state.load("prot-b")) is None
+# a row with an already-working agent is not counted in outage_groups
+pa["next"]["owner"] = "working"
+assert ci_intel.outage_groups([pa]) == {}
+not_ci = row("notci", step="verified")
+not_ci["_ci"] = {"jobs": [{"name": "unit", "sig": "x", "kind": "infra", "infra": "oom", "outage": None}], "sha": "a"}
+assert ci_intel.gate(not_ci, ws_state.load("notci")) is None
+# empty paths/touched do not false-match
+assert not ci_intel.touches(["", "/"], ["a.py"]) and not ci_intel.touches(["a.py"], [""])
+
+# ---- rate-limit-bounded log fetching
+
+reset()
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"max_fetch": 2}}))
+many = [row(f"m{i}", sha=f"{i:014d}", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 100 + i}]) for i in range(5)]
+run = FakeRun({str(100 + i): OOM for i in range(5)})
+res = ci_intel.phase(many, run=run)
+assert len(run.calls) == 2 and res["fetched"] == 2, run.calls
+deferred = [r for r in many if "sig" not in r["_ci"]["jobs"][0]]
+assert len(deferred) == 3 and all(r["_ci"]["deferred_since"] for r in deferred)
+assert ci_intel.gate(deferred[0], ws_state.load(deferred[0]["card"]))["do"] == "skip"  # waits for its log, a few ticks at most
+assert ci_intel.gate(deferred[0], ws_state.load(deferred[0]["card"]), now=time.time() + 3600) is None  # then dispatched as before
+res = ci_intel.phase(many, run=run)  # cached: only the 3 deferred ones, 2 of them this tick
+assert len(run.calls) == 4 and res["fetched"] == 2
+ci_intel.phase(many, run=run)
+assert len(run.calls) == 5 and all("sig" in r["_ci"]["jobs"][0] for r in many)
+ci_intel.phase(many, run=run)
+assert len(run.calls) == 5  # every log cached by (project, job id): no more forge calls
+assert len(list(ci_intel.LOGS.glob("*.log"))) == 5
+# a rate-limited fetch spends the rest of the tick's budget
+reset()
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"max_fetch": 6}}))
+err = RuntimeError("glab: 429 Too Many Requests")
+err._gl_class = "rate_limit"
+run = FakeRun({}, fail=err)
+res = ci_intel.phase([row(f"rl{i}", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 200 + i}]) for i in range(4)], run=run)
+assert len(run.calls) == 1 and res["rate_limited"], run.calls
+# a failure that isn't a rate limit doesn't stop the others, and leaves the job unclassified
+run = FakeRun({}, fail=RuntimeError("glab: 404 Not Found"))
+ci_intel.phase([row(f"nf{i}", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 300 + i}]) for i in range(3)], run=run)
+assert len(run.calls) == 3
+(HOME / "config.json").unlink()
+# per-row job cap
+lots = row("lots", jobs=[{"name": f"j{i}", "stage": "test", "url": "u", "id": 400 + i} for i in range(30)])
+ci_intel.phase([lots], run=FakeRun({str(400 + i): OOM for i in range(30)}))
+assert len(lots["_ci"]["jobs"]) == ci_intel.JOBS_PER_ROW
+# GitHub: a job id from the Actions URL
+gh_job = {"name": "build", "stage": "CI", "url": "https://github.com/o/r/actions/runs/555/job/777"}
+assert ci_intel.fetch_cmd("github", "o/r", gh_job) == ["gh", "run", "view", "--job", "777", "--log-failed", "-R", "o/r"]
+assert ci_intel.retry_cmd("github", "o/r", gh_job) == ["gh", "run", "rerun", "--job", "777", "-R", "o/r"]
+assert ci_intel.fetch_cmd("github", "o/r", {"name": "x", "url": "https://example.test/checks"}) is None
+
+# ---- ledger: bounded, atomic, private
+
+reset()
+led = ci_intel.blank()
+now = time.time()
+for i in range(ci_intel.MAX_SIGS + 50):
+    ci_intel.record_failure(led, "octo/app", f"b{i}", f"{i:012d}", ci_intel.classify("j", f"FAILED tests/t.py::t{i}"), now=now + i)
+ci_intel.record_failure(led, "octo/app", "old", "0", ci_intel.classify("j", "FAILED tests/t.py::old"), now=now - ci_intel.TTL - 10)
+ci_intel.save(led)
+led = ci_intel.load()
+assert len(led["sigs"]) == ci_intel.MAX_SIGS and len(led["pending"]) <= ci_intel.MAX_PENDING
+assert oct(ci_intel.LEDGER.stat().st_mode)[-3:] == "600"
+assert not list(HOME.glob("ci_intel.*.tmp"))
+raw = ci_intel.LEDGER.read_text()
+assert "b12" not in json.loads(raw)["sigs"][next(iter(led["sigs"]))]["seen"][0]["b"]  # branches are hashed
+ci_intel.LEDGER.write_text("{not json")
+assert ci_intel.load() == ci_intel.blank()
+ci_intel.LEDGER.write_text("[]")
+assert ci_intel.load() == ci_intel.blank()
+
+# ---- notes for the Fix CI prompt outside a tick (dashboard button) & card sync/clear
+
+reset()
+nr = row("notes", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 501}, {"name": "lint", "stage": "test", "url": "u", "id": 502}])
+nr2 = row("notes2", sha="99998888777766", jobs=[{"name": "unit", "stage": "test", "url": "u2", "id": 503}])
+cards_map = {"notes": ws_state.load("notes"), "notes2": ws_state.load("notes2")}
+ci_intel.phase([nr, nr2], cards=cards_map, run=FakeRun({"501": OOM, "502": FLAKY, "503": OOM}))
+assert cards_map["notes"]["ci_intel"] and "infra_outage across 2 branches" in cards_map["notes"]["ci_intel"][0]
+plain = {k: v for k, v in nr.items() if k != "_ci"}
+lines = ci_intel.notes_for(plain)
+assert len(lines) == 2 and lines[0].startswith("unit: infra (oom)") and "infra_outage across 2 branches" in lines[0] and "test failure: tests/test_net.py::test_retry" in lines[1], lines
+assert ci_intel.notes_for(row("nothing", jobs=[{"name": "unit", "stage": "test", "url": "u", "id": 999}])) == []
+assert "{ci_notes}" in (pathlib.Path(__file__).resolve().parent.parent / "prompts" / "ci.md").read_text()
+# once the pipeline passes, card["ci_intel"] is cleared on disk and in the in-memory cards dict
+nr_ok = row("notes", sha=nr["mr"]["sha"], pipeline="success", step="review")
+ci_intel.phase([nr_ok], cards=cards_map)
+assert cards_map["notes"]["ci_intel"] == [] and ws_state.load("notes")["ci_intel"] == []
+# empty sha never verifies a flake
+led_e = ci_intel.blank()
+ci_intel.record_failure(led_e, "octo/app", "b", "", ci_intel.classify("j", FLAKY))
+assert led_e["pending"] == {} and ci_intel.record_pass(led_e, "octo/app", "") == []
+
+# ---- CLI
+
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert ci_intel.main(["summary"]) == 0
+s = json.loads(buf.getvalue())
+assert s["signatures"] == 2 and s["by_kind"] == {"infra": 1, "test": 1} and s["verified_flakes"] == 2, s
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert ci_intel.main(["flakes"]) == 0
+assert "test_net.py::test_retry" in buf.getvalue()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert ci_intel.main(["flakes", "--json"]) == 0
+assert len(json.loads(buf.getvalue())) == 2
+reset()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert ci_intel.main(["flakes"]) == 0
+assert "no verified flakes" in buf.getvalue()
+logf = HOME / "job.log"
+logf.write_text(OOM)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert ci_intel.main(["classify", str(logf), "--job", "unit"]) == 0
+assert json.loads(buf.getvalue())["infra"] == "oom"
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf), mock.patch("sys.stdin", io.StringIO(FLAKY)):
+    assert ci_intel.main(["classify"]) == 0
+assert json.loads(buf.getvalue())["kind"] == "test"
+
+# privacy: the diag trail carries no names, paths or log text
+ev = (HOME / "diag" / "events.jsonl").read_text() if (HOME / "diag" / "events.jsonl").exists() else ""
+assert "octo/app" not in ev and "test_net" not in ev and "alpha" not in ev
+assert '"kind":"ci_fetch"' in ev and '"kind":"ci_intel"' in ev
+assert all("dropped" not in json.loads(line) for line in ev.splitlines() if '"ci_' in line), ev[-500:]
+print("test_ci_intel ok")

@@ -161,7 +161,7 @@ def blank(name):
             "noted_risks": [], "noted_decisions": [], "transitions": [], "dispatches": [], "forks": {}, "updated": 0,
             "steward": False, "steward_head": "", "steward_target": "", "steward_reviewed_sha": "",
             "steward_pending_rereview_sha": "", "steward_expecting_from_sha": "", "steward_last_agent_state": "",
-            "steward_drift": None, "steward_confirmed_prev": {}, "activity": []}
+            "steward_drift": None, "steward_confirmed_prev": {}, "activity": [], "ci_intel": [], "ci_retries": {}}
 
 
 def load(name):
@@ -243,6 +243,33 @@ def update(name, **kw):
         c["open_risks"] = merge(c.get("derived_risks", []), c["noted_risks"])
         save(c)
         return c
+
+
+CI_RETRY_CAP = 30  # (sha, job) retry counters kept on a card
+
+
+def set_ci_intel(name, lines):
+    """ci_intel.py's classification of the red pipeline's failed jobs (the card's `ci_intel`), saved only on a change."""
+    lines = [" ".join(str(x).split())[:300] for x in lines or []][:10]
+    with lock():
+        c = load(name)
+        if c.get("ci_intel") == lines:
+            return c
+        c["ci_intel"] = lines
+        save(c)
+        return c
+
+
+def record_ci_retry(name, keys):
+    """Count one auto-retry for each "<sha>:<job>" key (ci_intel.retry_key). -> the counts after."""
+    with lock():
+        c = load(name)
+        tried = dict(c.get("ci_retries") or {})
+        for k in keys:
+            tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
+        c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
+        save(c)
+        return {k: c["ci_retries"][k] for k in keys}
 
 
 def merge(*lists):
@@ -820,6 +847,10 @@ def brief(c):
             f"Current hypothesis: {clip(c['current_hypothesis'] or '(none)', 350)}\n"
             f"Decisions made:{lines(c['decisions_made'][:8], 450)}\n"
             f"Failed approaches (don't repeat them):{lines(c['failed_approaches'][:6], 450)}")
+    if c.get("ci_intel"):
+        text += f"\nCI intel (greenlight's read of the failed jobs):{lines(c['ci_intel'][:6], 500)}"
+    if c.get("ci_retries"):
+        text += f"\nCI auto-retries (sha:job = times): {clip(', '.join(f'{k}={v}' for k, v in list(c['ci_retries'].items())[-5:]), 240)}"
     return text if len(text) <= BRIEF_CAP else text[:BRIEF_CAP - 1] + "…"
 
 

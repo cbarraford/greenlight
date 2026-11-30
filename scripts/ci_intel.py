@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""CI failure & flake intelligence: fingerprint failed jobs, spot shared outages, and retry proven flakes once.
+
+    ci_intel.py summary [--json]          the ledger: signatures by kind, verified flakes, active outages
+    ci_intel.py flakes [--json]           verified flakes (failed, then passed on a retry at the same commit)
+    ci_intel.py classify [FILE] [--job N] classify one job log (FILE, or stdin): its signature, kind and failing tests
+
+What orchestrate.py does with it, each tick (phase `ci`, between the cards and the plan):
+  1. A row whose pipeline passed at a commit that failed before marks that failure's signatures verified flakes.
+  2. A red `ci_green` row's failed jobs are classified: the job log is fetched through greenlight.run() (at most
+     `max_fetch` logs a tick; a rate-limited fetch stops the rest) and cached by (project, job id), so a log is fetched
+     once. Each log becomes a signature: the job name and its first real error with timestamps, addresses, line
+     numbers, ports, temp paths and SHAs stripped, plus the failing tests' names. Infra patterns (OOM / 137, a lost
+     runner or job timeout, a 502/503/EOF, a registry pull) are classified as `infra`; failing tests as `test`.
+  3. gate(): when the same signature fails on >= `min_branches` branches of one repo within `window_hours` (or on its
+     base branch), it's an outage (`infra_outage` or `base_broken`): every affected row is held and ONE grouped
+     `@ci-outage:` ping goes out instead of N agents. Otherwise a job whose signature is high-confidence infra, or a
+     verified flake whose failing tests don't touch the branch's changed files, is retried at most `retry_cap` (1-2)
+     times per (sha, job), counted on the workspace card (ws_state `ci_retries`). Anything else is dispatched as before,
+     with the classification in the card and the Fix CI prompt's {ci_notes}.
+Never on a `verified` or `audit` stage: their failures are always an agent's (or the user's).
+
+The ledger is $GREENLIGHT_HOME/ci_intel.json (bounded, written atomically under a lock); cached logs are under
+$GREENLIGHT_HOME/ci_intel/logs (newest `MAX_LOGS` kept). Branches are stored as salted hashes (diag.h).
+
+config.json "ci_intel": {"window_hours": 6, "min_branches": 2, "max_fetch": 6, "retry_cap": 1, "defer_mins": 20}
+Stdlib only.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
+
+STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+LEDGER = STATE / "ci_intel.json"
+LOGS = STATE / "ci_intel" / "logs"
+DEFAULTS = {"window_hours": 6, "min_branches": 2, "max_fetch": 6, "retry_cap": 1, "defer_mins": 20}
+MAX_SIGS, MAX_SEEN, MAX_PASSED, MAX_PENDING, MAX_JOBS, MAX_LOGS = 400, 40, 10, 400, 800, 60
+TTL = 30 * 86400
+LOG_TAIL = 200_000  # bytes of a log kept: the first real error is near the end of a long job
+JOBS_PER_ROW = 10
+OUTAGE_PREFIX = "@ci-outage:"
+OUTAGE_OPTIONS = ["Keep holding", "Dispatch agents anyway"]
+PROTECTED = re.compile(r"verif|audit", re.I)  # stages whose failures are never retried or held
+
+INFRA = (  # (class, pattern): high-confidence infrastructure failures, first match wins
+    ("oom", r"out of memory|OOMKilled|\bexit (?:code|status) 137\b|signal: killed|\bSIGKILL\b|"
+            r"Cannot allocate memory|JavaScript heap out of memory"),
+    ("runner", r"runner system failure|job failed \(system failure\)|job's log exceeded limit|"
+               r"execution took longer than|job timed out|lost communication with the server|"
+               r"the runner has received a shutdown signal|no space left on device|"
+               r"The hosted runner encountered an error|The operation was canceled"),
+    ("registry", r"failed to pull image|ErrImagePull|ImagePullBackOff|error pulling image|toomanyrequests|"
+                 r"manifest unknown|pull rate limit|error response from daemon: Get"),
+    ("network", r"\b50[234]\b (?:bad gateway|service unavailable|gateway time-?out)|bad gateway|service unavailable|"
+                r"unexpected EOF|connection reset by peer|i/o timeout|TLS handshake timeout|"
+                r"Could not resolve host|Temporary failure in name resolution|RPC failed; curl"),
+)
+INFRA_RES = [(c, re.compile(p, re.I)) for c, p in INFRA]
+TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest
+    re.compile(r"^FAILED ([\w./-]+\.py(?:::[\w\[\]./-]+)+)"),
+    re.compile(r"^\s*--- FAIL: ([\w/.-]+)"),
+    re.compile(r"^FAIL\s+([\w.-]+/[\w./-]+)\s"),
+    re.compile(r"^\s*(?:FAIL|✕)\s+([\w./-]+\.(?:test|spec)\.[jt]sx?)"),
+    re.compile(r"^test ([\w:]+) \.\.\. FAILED"),
+    re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)"),
+)
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# GitHub Actions (`<job>\t<step>\t<ISO-Z> `) and timestamped GitLab lines (`<ISO> `)
+PREFIX_RE = re.compile(r"^(?:[^\t\n]+\t){1,2}\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+|"
+                       r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\s+")
+ERROR_RE = re.compile(r"\b(?:error|fail(?:ed|ure)?|fatal|panic|exception|traceback|assert(?:ion)?|killed)\b", re.I)
+NOISE_RE = re.compile(r"^(?:section_(?:start|end)|\$ |Running with gitlab-runner|Preparing|Getting source|Executing|"
+                      r"Cleaning up|Uploading artifacts|WARNING: )|0 failed|no errors?\b|--fail", re.I)
+TESTFILE_RE = re.compile(r"[\w-]*(?:_test\.go|test_[\w-]*\.py|[\w-]*_test\.py|\.(?:test|spec)\.[jt]sx?)\b")
+PATH_RE = re.compile(r"(?<![\w/])((?:[\w.-]+/)*[\w.-]+\.(?:py|go|js|jsx|ts|tsx|rs|swift|rb|java|kt|c|cc|cpp|h|sh))\b")
+NORMALIZE = (  # order matters: the longest / most specific first
+    (ANSI_RE, ""),
+    (re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"), "<ts>"),
+    (re.compile(r"\b\d\d:\d\d:\d\d(?:[.,]\d+)?\b"), "<ts>"),
+    (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<uuid>"),
+    (re.compile(r"\b0x[0-9a-f]+\b", re.I), "<addr>"),
+    (re.compile(r"\b[0-9a-f]{7,40}\b"), "<sha>"),
+    (re.compile(r"(?:/private)?/(?:tmp|var/folders|var/tmp)/[^\s:'\"]*(?::\d+)*"), "<tmp>"),
+    (re.compile(r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):\d+"), "<host:port>"),
+    (re.compile(r"(\.\w{1,6}):\d+(?::\d+)?"), r"\1:<n>"),
+    (re.compile(r"\bline \d+"), "line <n>"),
+    (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|seconds|m|min)\b"), "<dur>"),
+    (re.compile(r"\b\d{3,}\b"), "<n>"),
+    (re.compile(r"\s+"), " "),
+)
+
+
+# ---- normalization & signatures
+
+
+def normalize(line):
+    """One log line as a stable string: the same failure on another run, runner or commit reads the same."""
+    s = str(line)
+    for rx, sub in NORMALIZE:
+        s = rx.sub(sub, s)
+    return s.strip()[:240]
+
+
+def job_key(name):
+    """A job name without its parallel index or matrix numbers ("test 2/4" == "test 3/4")."""
+    return normalize(re.sub(r"\s*\d+/\d+\s*$|\s*\[\d+\]$", "", str(name or ""))).lower()
+
+
+def failing_tests(lines):
+    """[test id] in log order, deduped, at most 20."""
+    out = []
+    for line in lines:
+        for rx in TEST_RES:
+            if m := rx.search(line):
+                out.append("::".join(g for g in m.groups() if g) if len(m.groups()) > 1 else m[1])
+                break
+    return list(dict.fromkeys(out))[:20]
+
+
+def test_paths(tests, lines=()):
+    """The source paths a failure points at: a pytest id's file, a go package dir, or paths in the error lines."""
+    out = []
+    for t in tests:
+        head = t.split("::", 1)[0]
+        if "/" in head or head.endswith((".py", ".js", ".ts", ".tsx", ".jsx")):
+            out.append(head.split("/", 3)[-1] if head.startswith(("github.com/", "gitlab.com/")) else head)
+    for line in lines:
+        out += [p for p in PATH_RE.findall(line) if not p.startswith(("/", "<"))]
+    return list(dict.fromkeys(out))[:20]
+
+
+def first_error(lines):
+    """The first line that reads as the failure, not the runner's chatter after it."""
+    return next((ln for ln in lines if ERROR_RE.search(ln) and not NOISE_RE.search(ln.strip())), "")
+
+
+def classify(job_name, log):
+    """{sig, kind: infra|test|unknown, infra, tests, paths, line}: deterministic for the same failure."""
+    raw = ANSI_RE.sub("", str(log or "")).splitlines()
+    lines = [PREFIX_RE.sub("", ln) for ln in raw if ln.strip()]
+    lines = [ln for ln in lines if ln.strip()]
+    tests = failing_tests(lines)
+    infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in lines)), None)
+    err = first_error(lines)
+    kind = "test" if tests else "infra" if infra else "unknown"
+    basis = ",".join(sorted(tests)) if tests else infra or normalize(err)
+    sig = hashlib.sha1(f"{job_key(job_name)}|{kind}|{basis}".encode()).hexdigest()[:12]
+    error_lines = [ln for ln in lines if ERROR_RE.search(ln) or TESTFILE_RE.search(ln)][:40]
+    return {"sig": sig, "kind": kind, "infra": infra, "tests": tests, "paths": test_paths(tests, error_lines),
+            "line": normalize(err), "job": job_key(job_name)}
+
+
+# ---- the ledger
+
+
+def opts():
+    try:
+        conf = json.loads((STATE / "config.json").read_text()).get("ci_intel") or {}
+    except (OSError, ValueError, AttributeError):
+        conf = {}
+    o = DEFAULTS | {k: v for k, v in conf.items() if k in DEFAULTS and isinstance(v, (int, float))}
+    o["retry_cap"] = max(1, min(2, int(o["retry_cap"])))  # never unbounded, never zero (0 turns retries off: use max_fetch 0)
+    o["min_branches"] = max(2, int(o["min_branches"]))
+    return o
+
+
+def blank():
+    return {"v": 1, "sigs": {}, "pending": {}, "jobs": {}, "deferred": {}}
+
+
+def load():
+    try:
+        d = json.loads(LEDGER.read_text())
+        return blank() | d if isinstance(d, dict) else blank()
+    except (OSError, ValueError):
+        return blank()
+
+
+@contextlib.contextmanager
+def locked():
+    """The ledger for a read-modify-write: saved atomically on a clean exit."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / ".ci_intel.lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        led = load()
+        yield led
+        save(led)
+
+
+def _newest(d, n, ts=lambda v: v.get("ts", 0) if isinstance(v, dict) else 0):
+    return dict(sorted(d.items(), key=lambda kv: ts(kv[1]), reverse=True)[:n])
+
+
+def prune(led, now=None):
+    now = now or time.time()
+    cut = now - TTL
+    for s in led["sigs"].values():
+        s["seen"] = [x for x in s.get("seen", []) if x.get("ts", 0) >= cut][-MAX_SEEN:]
+        s["passed"] = [x for x in s.get("passed", []) if x.get("ts", 0) >= cut][-MAX_PASSED:]
+    led["sigs"] = _newest({k: s for k, s in led["sigs"].items() if s.get("last", 0) >= cut}, MAX_SIGS,
+                          lambda s: s.get("last", 0))
+    led["pending"] = _newest({k: p for k, p in led["pending"].items() if p.get("ts", 0) >= cut}, MAX_PENDING)
+    led["jobs"] = _newest({k: j for k, j in led["jobs"].items() if j.get("ts", 0) >= cut}, MAX_JOBS)
+    led["deferred"] = _newest({k: d for k, d in led["deferred"].items() if d.get("ts", 0) >= cut}, MAX_PENDING)
+    return led
+
+
+def save(led):
+    prune(led)
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = LEDGER.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(led, separators=(",", ":")))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, LEDGER)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def branch_h(branch):
+    return diag.h(branch) or hashlib.sha1(str(branch).encode()).hexdigest()[:10]
+
+
+def record_failure(led, project, branch, sha, info, base=False, now=None):
+    """A sighting of `info`'s signature on (project, branch, sha); the failure stays pending until that sha passes."""
+    now = now or time.time()
+    s = led["sigs"].setdefault(info["sig"], {"first": now, "seen": [], "passed": [], "verified": False})
+    s.update({k: info[k] for k in ("kind", "infra", "tests", "paths", "line", "job")}, last=now)
+    b, sha = branch_h(branch), (sha or "")[:12]
+    hit = next((x for x in s["seen"] if x["p"] == project and x["b"] == b and x["sha"] == sha), None)
+    if hit is None:
+        s["seen"].append({"p": project, "b": b, "sha": sha, "ts": now, "base": bool(base)})
+    else:
+        hit["ts"] = now
+        hit["base"] = bool(hit.get("base") or base)
+    if sha:
+        pend = led["pending"].setdefault(f"{project}|{sha}", {"sigs": [], "ts": now})
+        pend["ts"] = now
+        if info["sig"] not in pend["sigs"]:
+            pend["sigs"].append(info["sig"])
+
+
+def record_pass(led, project, sha, now=None):
+    """The pipeline passed at `sha`: every signature that failed at that same commit is a verified flake. -> [sig]"""
+    sha = (sha or "")[:12]
+    if not sha:
+        return []
+    now = now or time.time()
+    pend = led["pending"].pop(f"{project}|{sha}", None)
+    out = []
+    for sig in (pend or {}).get("sigs", []):
+        if s := led["sigs"].get(sig):
+            s["passed"].append({"p": project, "sha": sha, "ts": now})
+            s["verified"] = True
+            out.append(sig)
+    return out
+
+
+def outage(led, project, sig, o=None, now=None):
+    """{class, branches, sig} when `sig` broke >= min_branches branches of `project` (or its base) in the window."""
+    o, now = o or opts(), now or time.time()
+    s = led["sigs"].get(sig)
+    if not s or s.get("verified") and s.get("kind") != "infra":
+        return None  # a flaky test that hit several branches is a flake (retried), not a broken base
+    cut = now - o["window_hours"] * 3600
+    seen = [x for x in s.get("seen", []) if x["p"] == project and x.get("ts", 0) >= cut]
+    branches = {x["b"] for x in seen}
+    if len(branches) < o["min_branches"] and not any(x.get("base") for x in seen):
+        return None
+    return {"class": "infra_outage" if s.get("kind") == "infra" else "base_broken", "branches": len(branches), "sig": sig}
+
+
+def outage_key(project, sig):
+    return f"{OUTAGE_PREFIX}{hashlib.sha1(project.encode()).hexdigest()[:8]}:{sig}"
+
+
+# ---- the forge: bounded log fetches and retries (through greenlight.run)
+
+
+def job_ref(job):
+    """(run id, job id) of a failed job: GitLab's id, or a GitHub Actions URL's .../runs/R/job/J."""
+    if job.get("id"):
+        return None, str(job["id"])
+    m = re.search(r"/actions/runs/(\d+)/job/(\d+)", job.get("url") or "")
+    return (m[1], m[2]) if m else (None, None)
+
+
+def fetch_cmd(forge, project, job):
+    run_id, jid = job_ref(job)
+    if not jid:
+        return None
+    if forge == "github":
+        return ["gh", "run", "view", "--job", jid, "--log-failed", "-R", project]
+    return ["glab", "api", f"projects/{urllib.parse.quote(project, safe='')}/jobs/{jid}/trace"]
+
+
+def retry_cmd(forge, project, job):
+    _, jid = job_ref(job)
+    if not jid:
+        return None
+    if forge == "github":
+        return ["gh", "run", "rerun", "--job", jid, "-R", project]
+    return ["glab", "ci", "retry", jid, "-R", project]
+
+
+def _log_file(project, jid):
+    return LOGS / (hashlib.sha1(f"{project}|{jid}".encode()).hexdigest()[:16] + ".log")
+
+
+def _cache_log(project, jid, text):
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    f = _log_file(project, jid)
+    tmp = f.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, f)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    logs = sorted(LOGS.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in logs[MAX_LOGS:]:
+        old.unlink(missing_ok=True)
+
+
+class Budget:
+    """Log fetches left this tick. A rate-limited (or auth) failure spends the rest: never an API burst."""
+
+    def __init__(self, n):
+        self.left, self.used, self.stopped = int(n), 0, False
+
+    def take(self):
+        if self.stopped or self.left <= 0:
+            return False
+        self.left -= 1
+        self.used += 1
+        return True
+
+    def stop(self):
+        self.stopped, self.left = True, 0
+
+
+def fetch_log(forge, project, job, budget, run=None):
+    """The job's log tail: cached by (project, job id), else fetched within the budget. None: not now."""
+    _, jid = job_ref(job)
+    cmd = fetch_cmd(forge, project, job)
+    if not cmd or not jid:
+        return None
+    f = _log_file(project, jid)
+    if f.exists():
+        return f.read_text(errors="replace")
+    if not budget.take():
+        return None
+    if run is None:
+        import greenlight  # noqa: PLC0415 - its import reads config; only a live tick needs it
+        run = greenlight.run
+    with diag.span("ci_fetch", forge=forge) as d:
+        try:
+            text = run(cmd, timeout=60, tries=2)[-LOG_TAIL:]
+        except Exception as e:  # noqa: BLE001 - a failed fetch leaves the job unclassified (dispatched as before)
+            cls = getattr(e, "_gl_class", None) or diag.classify(e)
+            d.update(msg_class=cls, outcome="failed")
+            if cls in ("rate_limit", "auth"):
+                budget.stop()
+            return None
+        d.update(outcome="fetched")
+    _cache_log(project, jid, text)
+    return text
+
+
+# ---- the tick phase
+
+
+def _job_info(led, forge, project, job, budget, run, now):
+    """The cached or fresh classification of one failed job, or None when it can't be had this tick."""
+    _, jid = job_ref(job)
+    key = f"{project}|{jid}" if jid else None
+    if key and (hit := led["jobs"].get(key)) and (s := led["sigs"].get(hit["sig"])):
+        return {"sig": hit["sig"], **{k: s.get(k) for k in ("kind", "infra", "tests", "paths", "line", "job")}}
+    log = fetch_log(forge, project, job, budget, run)
+    if log is None:
+        return None
+    info = classify(job.get("name"), log)
+    if key:
+        led["jobs"][key] = {"sig": info["sig"], "ts": now}
+    return info
+
+
+def _base_branches(rows):
+    """{project: {base/target branch names}} from row metadata and open MRs targeting another branch."""
+    out: dict[str, set[str]] = {}
+    for r in rows:
+        proj = r.get("project") or ""
+        if not proj:
+            continue
+        s = out.setdefault(proj, set())
+        if b := r.get("_base_branch"):
+            s.add(b)
+        mr = r.get("mr") or {}
+        tgt, src = mr.get("target_branch"), mr.get("source_branch") or r.get("branch")
+        if tgt and tgt != src:
+            s.add(tgt)
+    return out
+
+
+def _observe_row(led, r, budget, o, run, now, base_names=()):
+    """Classify a red row's failed jobs into r["_ci"]."""
+    mr, project, forge = r.get("mr") or {}, r.get("project") or "", r.get("forge") or "gitlab"
+    sha, jobs = mr.get("sha") or "", []
+    src = mr.get("source_branch") or r.get("branch")
+    base = bool(src) and (src == r.get("_base_branch") or src in base_names)
+    for job in (mr.get("failed_jobs") or [])[:JOBS_PER_ROW]:
+        info = _job_info(led, forge, project, job, budget, run, now)
+        entry = {"name": job.get("name"), "stage": job.get("stage") or "", "url": job.get("url"), "id": job.get("id")}
+        if info:
+            record_failure(led, project, src, sha, info, base=base, now=now)
+            s = led["sigs"][info["sig"]]
+            entry |= {k: info[k] for k in ("sig", "kind", "infra", "tests", "paths", "line")} | {
+                "verified": bool(s.get("verified")), "outage": None}  # set once every row's sighting is in
+        jobs.append(entry)
+    unclassified = any("sig" not in j for j in jobs)
+    dkey = f"{project}|{sha[:12]}"
+    if unclassified and budget.left <= 0:
+        since = led["deferred"].setdefault(dkey, {"ts": now})["ts"]
+    else:
+        led["deferred"].pop(dkey, None)
+        since = None
+    r["_ci"] = {"jobs": jobs, "sha": sha, "deferred_since": since}
+
+
+def phase(rows, cards=None, run=None, now=None):
+    """orchestrate.py's `ci` phase: ledger updates and r["_ci"] on red ci_green rows. -> summary dict."""
+    o, now = opts(), now or time.time()
+    budget, flakes, red = Budget(o["max_fetch"]), 0, 0
+    bases = _base_branches(rows)
+    with diag.span("ci_intel") as d, locked() as led:
+        for r in rows:
+            mr = r.get("mr") or {}
+            if mr.get("pipeline") == "success" and mr.get("sha") and r.get("project"):
+                flakes += len(record_pass(led, r["project"], mr["sha"], now))
+        for r in rows:
+            mr, nxt = r.get("mr") or {}, r.get("next") or {}
+            if r.get("_stale_forge"):  # its repo's listing failed this scan: no log fetches, no outage pings on it
+                continue
+            if nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and mr.get("pipeline") == "failed":
+                red += 1
+                _observe_row(led, r, budget, o, run, now, bases.get(r.get("project") or "", ()))
+        for r in rows:
+            for j in (r.get("_ci") or {}).get("jobs") or []:
+                if "sig" in j:
+                    j["outage"] = outage(led, r.get("project") or "", j["sig"], o, now)
+        groups = outage_groups(rows, o, now)
+        d.update(n=red, fetched=budget.used, flakes=flakes, outages=len(groups))
+    for r in rows:
+        _sync_card(r, cards)
+    return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped}
+
+
+def _sync_card(r, cards=None):
+    key = r.get("card")
+    if not key:
+        return
+    if r.get("_ci"):
+        lines = notes(r)
+    elif (r.get("mr") or {}).get("pipeline") != "failed" and (cards is None or (cards.get(key) or {}).get("ci_intel")):
+        lines = []
+    else:
+        return
+    with contextlib.suppress(Exception):
+        import ws_state  # noqa: PLC0415 - lazy: stdlib-only, but keeps classify/CLI imports light
+        c = ws_state.set_ci_intel(key, lines)
+        if cards is not None:
+            cards[key] = c
+
+
+def notes(r):
+    """Lines for the card and the Fix CI prompt's {ci_notes}: what greenlight learned about each failed job."""
+    out = []
+    for j in (r.get("_ci") or {}).get("jobs") or []:
+        if "sig" not in j:
+            out.append(f"{j['name']}: not classified yet (log not fetched)")
+            continue
+        what = (f"infra ({j['infra']})" if j["kind"] == "infra" else
+                f"test failure: {', '.join(j['tests'][:3])}" if j["kind"] == "test" else f"error: {j['line'][:120]}")
+        tags = [t for t in (j.get("verified") and "a verified flake: it passed on a retry at the same commit before",
+                            j.get("outage") and f"{j['outage']['class']} across {j['outage']['branches']} branches") if t]
+        out.append(f"{j['name']}: {what} [sig {j['sig']}]" + (f"; {'; '.join(tags)}" if tags else ""))
+    return out[:JOBS_PER_ROW]
+
+
+def notes_for(r, now=None):
+    """{ci_notes} for a row outside a tick (the dashboard's button): from the ledger's cached classifications."""
+    if r.get("_ci"):
+        return notes(r)
+    led, mr, o = load(), r.get("mr") or {}, opts()
+    project, now = r.get("project") or "", now or time.time()
+    jobs = []
+    for job in mr.get("failed_jobs") or []:
+        _, jid = job_ref(job)
+        hit = led["jobs"].get(f"{project}|{jid}") if jid else None
+        sig = hit["sig"] if hit else ""
+        s = led["sigs"].get(sig)
+        jobs.append({"name": job.get("name")} | ({"sig": sig, **{k: s.get(k) for k in ("kind", "infra", "tests", "line")},
+                                                 "verified": s.get("verified"),
+                                                 "outage": outage(led, project, sig, o, now)} if s else {}))
+    return [n for n in notes({"_ci": {"jobs": jobs}}) if "not classified" not in n]
+
+
+# ---- the gate
+
+
+def _protected(job):
+    """Verified and audit stages/jobs are never auto-retried or held behind an outage."""
+    return bool(PROTECTED.search(job.get("stage") or "") or PROTECTED.search(job.get("name") or ""))
+
+
+def touches(paths, touched):
+    """Does a failing test's path intersect the branch's changed files?"""
+    for p in paths:
+        p = str(p).strip("/")
+        if not p:
+            continue
+        for f in touched or ():
+            f = str(f).strip("/")
+            if f and (p == f or f.startswith(p + "/") or p.endswith("/" + f) or f.endswith("/" + p)):
+                return True
+    return False
+
+
+def retryable(job, touched):
+    """Why this job may be retried mechanically, or None."""
+    if _protected(job):
+        return None
+    if job.get("kind") == "infra" and job.get("infra"):
+        return f"infra ({job['infra']})"
+    if job.get("verified") and job.get("kind") == "test" and job.get("paths") and touched and not touches(job["paths"], touched):
+        return "verified flake"
+    return None
+
+
+def retry_key(sha, job):
+    return f"{(sha or '')[:12]}:{job_key(job.get('name'))}"
+
+
+def _held(r, ci, o, now):
+    """The outage hold for a row whose every failed job is in one active outage."""
+    jobs = ci["jobs"]
+    if not jobs or any(not j.get("outage") or _protected(j) for j in jobs):
+        return None
+    first = min(jobs, key=lambda j: j["sig"])
+    key = outage_key(r.get("project") or "", first["sig"])
+    if overridden(key, now):
+        return None
+    cls = first["outage"]["class"]
+    return {"do": "ci_hold", "group": key, "class": cls, "sig": first["sig"],
+            "why": f"CI {cls.replace('_', ' ')}: {first['outage']['branches']} branches fail with signature {first['sig']}"}
+
+
+def gate(r, card, o=None, now=None):
+    """Before dispatching a red ci_green row: an action instead of an agent (ci_hold / ci_retry / skip), or None."""
+    nxt, ci = r.get("next") or {}, r.get("_ci")
+    if nxt.get("step") != "ci_green" or nxt.get("owner") != "agent" or not ci:
+        return None
+    o, now = o or opts(), now or time.time()
+    jobs = ci["jobs"]
+    if any(_protected(j) for j in jobs):
+        return None  # a verified/audit stage is never bypassed: the agent (or the user) owns it
+    if any("sig" not in j for j in jobs):
+        since = ci.get("deferred_since")
+        if since and now - since < o["defer_mins"] * 60:
+            return {"do": "skip", "why": "CI logs not classified yet (fetch budget spent this tick)"}
+        return None
+    if held := _held(r, ci, o, now):
+        return held
+    tried = (card or {}).get("ci_retries") or {}
+    reasons = [retryable(j, card.get("touched_files") if card else []) for j in jobs]
+    if not jobs or not all(reasons):
+        return None
+    forge, project = r.get("forge") or "gitlab", r.get("project") or ""
+    if not all(retry_cmd(forge, project, j) for j in jobs):
+        return None  # cannot retry mechanically: let an agent look at it
+    if any(tried.get(retry_key(ci["sha"], j), 0) >= o["retry_cap"] for j in jobs):
+        return None  # retried already at this commit: an agent looks at it now
+    return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)),
+            "jobs": [{k: j.get(k) for k in ("name", "id", "url", "stage", "sig")} for j in jobs]}
+
+
+def overridden(key, now=None):
+    """The user answered the outage ping with "Dispatch agents anyway" (in the last day)."""
+    f = STATE / "decisions.jsonl"
+    cut = (now or time.time()) - 86400
+    try:
+        lines = f.read_text().splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        with contextlib.suppress(ValueError):
+            d = json.loads(line)
+            if d.get("key") == key and (d.get("answered") or 0) >= cut:
+                return d.get("choice") == 1
+    return False
+
+
+def outage_groups(rows, o=None, now=None):
+    """{ping key: {class, sig, project, ws: [row ids], names}} for this tick's held rows."""
+    groups: dict[str, dict] = {}
+    o, now = o or opts(), now or time.time()
+    for r in rows:
+        nxt = r.get("next") or {}
+        if nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and (ci := r.get("_ci")) and (h := _held(r, ci, o, now)):
+            g = groups.setdefault(h["group"], {"class": h["class"], "sig": h["sig"], "project": r.get("project"), "ws": [], "names": []})
+            g["ws"].append(r["id"])
+            g["names"].append(r["name"])
+    return groups
+
+
+def ping_text(g):
+    what = "an infrastructure outage" if g["class"] == "infra_outage" else f"a broken base branch in {g['project']}"
+    return (f"CI in {g['project']} looks like {what}: {len(g['ws'])} workspace(s) fail with the same signature "
+            f"({g['sig']}): {', '.join(g['names'][:8])}. Greenlight is holding their Fix CI agents instead of sending "
+            f"one to each.\nOptions: {' | '.join(OUTAGE_OPTIONS)}")
+
+
+# ---- CLI
+
+
+def _summary(led, now=None):
+    now = now or time.time()
+    kinds: dict[str, int] = {}
+    for s in led["sigs"].values():
+        kinds[s.get("kind") or "unknown"] = kinds.get(s.get("kind") or "unknown", 0) + 1
+    o = opts()
+    active = [out | {"project": p, "line": s.get("line"), "tests": s.get("tests")}
+              for sig, s in led["sigs"].items() for p in sorted({x["p"] for x in s.get("seen", [])})
+              if (out := outage(led, p, sig, o, now))]
+    return {"signatures": len(led["sigs"]), "by_kind": kinds, "verified_flakes": sum(bool(s.get("verified")) for s in led["sigs"].values()),
+            "pending": len(led["pending"]), "cached_jobs": len(led["jobs"]), "outages": active, "opts": o}
+
+
+def _flakes(led):
+    return [{"sig": k, "job": s.get("job"), "tests": s.get("tests"), "paths": s.get("paths"), "line": s.get("line"),
+             "seen": len(s.get("seen", [])), "passed": len(s.get("passed", []))}
+            for k, s in sorted(led["sigs"].items(), key=lambda kv: -kv[1].get("last", 0)) if s.get("verified")]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ci_intel.py", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("summary", "flakes"):
+        sub.add_parser(name).add_argument("--json", action="store_true")
+    c = sub.add_parser("classify")
+    c.add_argument("file", nargs="?")
+    c.add_argument("--job", default="job")
+    a = ap.parse_args(argv)
+    if a.cmd == "classify":
+        if a.file:
+            with open(a.file, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        else:
+            text = sys.stdin.read()
+        print(json.dumps(classify(a.job, text), indent=1))
+        return 0
+    led = load()
+    out = _summary(led) if a.cmd == "summary" else _flakes(led)
+    if getattr(a, "json", False) or a.cmd == "summary":
+        print(json.dumps(out, indent=1))
+    else:
+        for f in out:
+            print(f"{f['sig']}  {f['job']}  {', '.join(f['tests'] or []) or f['line']}  (seen {f['seen']}, passed {f['passed']})")
+        if not out:
+            print("no verified flakes")
+    return 0
+
+
+if __name__ == "__main__":
+    diag.install("ci_intel")
+    sys.exit(main())

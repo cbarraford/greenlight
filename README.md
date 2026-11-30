@@ -185,6 +185,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/webhooks.py` | opt-in GitHub/GitLab webhook listener (HMAC / token verified, loopback by default) that queues micro-ticks |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
 | `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |
+| `scripts/ci_intel.py` | CI failure & flake intelligence for the tick: fingerprints failed job logs (bounded, cached fetches), holds N Fix CI agents behind one `@ci-outage` ping when a repo's base or its CI is broken, retries an infra failure or verified flake once per (sha, job); `summary` / `flakes` / `classify` |
 | `scripts/ws_state.py` | per-workspace state cards (`~/.greenlight/state/<ws>.json`) carried into every dispatch and failover, and the top-K retrieval the chat uses instead of the whole board |
 | `scripts/blocking.py` | opt-in: what you're blocking under a team's GitLab review rules |
 | `scripts/harness.py` | the agent CLIs |

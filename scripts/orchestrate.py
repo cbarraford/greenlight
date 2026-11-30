@@ -12,6 +12,9 @@ Each phase is the same step SKILL.md describes, done the same way:
              `intake.py sync` (the ticket hears its MR opened / merged, once each) after it
   scan       `greenlight.py report` (last.json + report.html; it closes stale pings)
   cards      ws_state.observe() on every row: the handoff card, updated at each transition
+  ci         ci_intel.phase(): classify red ci_green rows' failed jobs (bounded log fetches), record verified flakes;
+             in the plan, ci_intel.gate() holds rows behind one grouped `@ci-outage:` ping or retries an infra failure /
+             verified flake once per (sha, job) instead of dispatching an agent (never on a verified or audit stage)
   next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold, or
              while a campaign member it depends on hasn't merged). A stacked MR whose parent merged is retargeted here
              (auto_stack), and its cascade rebase is the next scan's `no_conflicts` agent step (stacks.py)
@@ -52,6 +55,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
+import ci_intel  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
 import guardrails  # noqa: E402
@@ -844,6 +848,9 @@ def plan(rows, cards, judge=True):
                     "ts": prior_question.get("ts") or int(time.time()), "why": why,
                     **({"ping_key": prior_question["ping_key"]} if prior_question.get("ping_key") else {})})
                 continue
+            if ci_act := ci_intel.gate(r, card):
+                act(**ci_act)
+                continue
             latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
             if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
                     "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
@@ -1384,7 +1391,7 @@ def act(rows, cards, acts):
         if r.get("_stale_forge") and a["do"] != "skip":  # belt and braces: plan() already skips stale rows
             done.append(f"left {name}: its forge facts are stale this scan; not acting ({a['do']})")
             continue
-        if a["do"] == "cmd":
+        if a["do"] in ("cmd", "ci_retry"):
             if forge_actions >= OPTS["max_forge_actions"]:
                 done.append(f"left {name}: forge action cap ({OPTS['max_forge_actions']}) reached this tick")
                 continue
@@ -1412,7 +1419,7 @@ def act(rows, cards, acts):
         try:
             result = act_one(r, name, a, cards, live_snapshot, rows)
             done += result
-            if a["do"] == "cmd" and any(x.startswith(("ran ", "FAILED ")) for x in result):
+            if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
                 cards[r["card"]] = ws_state.load(r["card"])
@@ -1425,7 +1432,7 @@ def act(rows, cards, acts):
                 if not pending:
                     claimed.discard(request)
         except Exception as e:  # noqa: BLE001 - one workspace's failure never stops the tick
-            if a["do"] == "cmd":
+            if a["do"] in ("cmd", "ci_retry"):
                 forge_actions += 1  # outcome unknown: do not exceed the action cap
             done.append(f"{a['do']} failed on {name}: {type(e).__name__}: {str(e)[:150]}")
     return done
@@ -1440,6 +1447,10 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         return _act_drift(r, name, a)
     if a["do"] == "rereview":
         return _act_rereview(r, name, a, peers)
+    if a["do"] == "ci_retry":
+        return _act_ci_retry(r, name, a)
+    if a["do"] == "ci_hold":
+        return _act_ci_hold(r, name, a, peers)
     if a["do"] == "goal":
         try:
             live = live_worktree(r, snapshot)
@@ -1663,6 +1674,59 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     return done
 
 
+def phase_ci(rows, cards, full=True):
+    """ci_intel's tick phase; a failure leaves every red row to the plain Fix CI dispatch. full=False (a micro-tick sees
+    one workspace): other groups' outage pings stay open."""
+    try:
+        res = ci_intel.phase(rows, cards)
+    except Exception as e:  # noqa: BLE001 - CI intelligence never stops a tick
+        for r in rows:
+            r.pop("_ci", None)
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:150]}"}
+    with contextlib.suppress(Exception):
+        for k in [k for k in (greenlight.pinged() if full else ()) if k.startswith(ci_intel.OUTAGE_PREFIX) and k not in res["outages"]]:
+            greenlight.resolve(k, "CI outage cleared: no workspace is held behind it")
+    return {"ok": True} | res
+
+
+def _act_ci_retry(r, name, a):
+    """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
+    o, key = ci_intel.opts(), r["card"]
+    tried = ws_state.load(key).get("ci_retries") or {}
+    keys = list(dict.fromkeys(ci_intel.retry_key(a["sha"], j) for j in a["jobs"]))
+    if any(tried.get(k, 0) >= o["retry_cap"] for k in keys):
+        return [f"left {name}: CI auto-retry cap ({o['retry_cap']}) reached at {a['sha'][:8]}"]
+    cmds = [ci_intel.retry_cmd(r.get("forge") or "gitlab", r["project"], j) for j in a["jobs"]]
+    if not all(cmds):
+        return [f"left {name}: a failed job has no retryable id"]
+    ws_state.record_ci_retry(key, keys)
+    done = []
+    for j, cmd in zip(a["jobs"], cmds):
+        try:
+            greenlight.run(cmd, timeout=60)
+        except Exception as e:  # noqa: BLE001 - counted already: the next tick dispatches an agent
+            done.append(f"FAILED CI retry of {j['name']} on {name}: {str(e)[:120]}")
+            continue
+        done.append(f"ci-retried {name}: {j['name']} ({a['why']})")
+    log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [j["name"] for j in a["jobs"]],
+         "sigs": [j.get("sig") for j in a["jobs"]], "why": a["why"], "sha": a["sha"]})
+    with contextlib.suppress(Exception):
+        ws_state.record_activity(key, f"auto-retried {', '.join(j['name'] for j in a['jobs'])} ({a['why']})",
+                                 kind="ci", step="ci_green", sha=a["sha"])
+    return done
+
+
+def _act_ci_hold(r, name, a, peers=()):
+    """Hold this row's Fix CI agent behind the outage; the group's first held row sends its one grouped ping."""
+    group = ci_intel.outage_groups(peers or [r]).get(a["group"])
+    if group and a["group"] not in greenlight.pinged():
+        sent = greenlight.ping(ci_intel.ping_text(group), key=a["group"], ws=group["ws"], kind="ci-outage")
+        if sent is not None:
+            log({"ws": name, "did": "ci-outage-ping", "step": "ci_green", "key": a["group"], "n": len(group["ws"]), "class": a["class"]})
+            return [f"held {name}: {a['why']} (pinged once for {len(group['ws'])} workspace(s))"]
+    return [f"held {name}: {a['why']}"]
+
+
 def same_path(a, b):
     """Two workspace paths name the same directory (symlinks, trailing slashes and `~` folded)."""
     if not a or not b:
@@ -1725,6 +1789,7 @@ def tick(workspace=None):
         out["phases"]["me"] = {"ok": True, "pinged": phase_me(rows, cards)}
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
+    out["phases"]["ci"] = phase_ci(rows, cards, full=not workspace)
     acts = plan(rows, cards)
     done = act(peers, cards, acts)
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]

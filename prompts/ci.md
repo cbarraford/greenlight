@@ -3,6 +3,9 @@ Fix the failed pipeline on {mr} ({url}), {branch} at {sha}: {pipeline_url}. Foll
 Failed jobs:
 {failed_jobs}
 
+What greenlight already knows about these failures (signature, infra vs test, verified flakes, outages across branches; "none" when it hasn't classified them):
+{ci_notes}
+
 1. git fetch; make sure {branch} is checked out with a clean tree and its HEAD contains {sha} (`git merge-base --is-ancestor {sha} HEAD`). Commits on top of {sha} are earlier unpushed work: keep them, and carry them through the steps below. Stop and tell me only if the tree isn't clean or HEAD doesn't contain {sha}.
 
 2. Read each failed job's log (glab ci trace, or gh run view --log-failed). Find the first real error, not the last line.

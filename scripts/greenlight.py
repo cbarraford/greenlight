@@ -1252,7 +1252,7 @@ def mr_details(project, iid, forge="gitlab"):
         mr["_reviewed_sha"] = max(mine, key=lambda n: n["created_at"])["position"]["head_sha"] if mine else None
         pl = mr.get("head_pipeline") or {}
         if pl.get("status") == "failed":  # the Fix CI prompt's {failed_jobs}
-            mr["_failed_jobs"] = [{"name": j["name"], "stage": j["stage"], "url": j["web_url"]}
+            mr["_failed_jobs"] = [{"name": j["name"], "stage": j["stage"], "url": j["web_url"], "id": j.get("id")}
                                   for j in gl_all(f"projects/{pid(project)}/pipelines/{pl['id']}/jobs?scope[]=failed") if not j.get("allow_failure")]
         if pl.get("id") and any(s["done"].startswith("check=") for s in lifecycle_doc(project)["stages"]):
             mr["_checks"] = [{"name": j["name"], "stage": j.get("stage") or "", "status": j["status"]}
@@ -2630,6 +2630,7 @@ def _scan_rows(wts, projects, backfills):
         row, superseded = workspace_row(w, branch, forge, project, backfills)
         if superseded:
             superseded_backfills[w["worktreeId"]] = backfills[w["worktreeId"]]
+        row["_base_branch"] = bases.get(w["repoId"]) or ""  # ci_intel: a red base branch is "base_broken", not this MR's fault
         rows.append(row)
     return rows, skipped, superseded_backfills
 
@@ -2758,6 +2759,8 @@ class RowScanner:
     def one(self, r):
         try:
             mr = self.find_mr(r)
+            if not r.get("_base_branch") and (mr or {}).get("_default_branch"):
+                r["_base_branch"] = mr["_default_branch"]
             remembered = self.backfills.get(r["id"])
             if remembered and "resolved_mr" in remembered and remembered["resolved_mr"] != (mr or {}).get("iid"):
                 r["goal"] = "" if STATUS_LINE_RE.search(r["comment"]) else r["comment"]
