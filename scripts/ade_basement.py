@@ -453,6 +453,9 @@ def launch(path, agent, prompt, model=None):
     """A detached tmux session in the worktree running the agent; the page attaches a tab to it (mc-… is the page's own naming).
     Never beside an agent another ADE or terminal runs there (a second agent would fight it). model: a routed model id
     (orchestrate's config `routing`) for the harness's --model/-m; None keeps harnesses.<agent>.model."""
+    import peers  # noqa: PLC0415 - here: it reads only its cache
+    if not os.path.isdir(path) and peers.locate(path):  # another host's workspace: tmux would fail on it less clearly
+        raise RuntimeError(f"worktree not found: no native workspace at {path}{peers.hint(path)}")
     if out := outside(path):
         raise RuntimeError(f"{out} runs in {path} outside Greenlight: no second agent beside it")
     if prompt and ("\n" in prompt or len(prompt.encode()) > 800):  # as herdr: a long brief goes by file
@@ -529,7 +532,8 @@ def remove(worktree_id, force=False, hooks=True):
     trees = worktrees()
     ws = next((w for w in trees if w["id"] == worktree_id), None)
     if ws is None:
-        raise RuntimeError(f"no native workspace {worktree_id}")
+        import peers  # noqa: PLC0415 - here: it reads only its cache
+        raise RuntimeError(f"no native workspace {worktree_id}{peers.hint(worktree_id)}")
     if ws["isMainWorktree"]:
         raise RuntimeError(f"{worktree_id} is a repo's main checkout: it is never removed")
     if out := outside(ws["path"], [w["path"] for w in trees], idle_ok=True):

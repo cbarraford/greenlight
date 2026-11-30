@@ -38,7 +38,7 @@ FORGE_READS = (("gh", "pr", ("view", "list", "diff", "checks", "status")), ("gh"
 GIT_READS = ("log", "status", "diff", "show", "branch", "rev-parse")
 SCRIPT_READS = ("dash.py board", "dash.py forge", "ws_state.py show", "ws_state.py brief", "ws_state.py top",
                 "diag.py summary", "diag.py errors", "diag.py tail", "diag.py doctor", "diag.py bench", "diag.py version",
-                "placement.py list", "greenlight.py scan")
+                "placement.py list", "greenlight.py scan", "peers.py boards", "peers.py locate")
 FILTERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "sort", "uniq", "jq", "cut", "tr", "column", "cat"})
 READ_ONLY_ONE = frozenset({"ls", "pwd", "date", "whoami", "uname", "df", "du", "stat", "file", "which", "realpath", "basename", "dirname"})
 WRAPPERS = frozenset({"bash", "sh", "zsh", "fish", "dash", "env", "xargs", "sudo", "doas", "eval", "exec", "time", "nohup", "nice",

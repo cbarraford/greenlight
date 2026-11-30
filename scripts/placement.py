@@ -126,7 +126,8 @@ def plan(worktrees, ms, name, expect, sts=None):
     w = next((x for x in worktrees if name in (x.get("displayName"), x.get("path"), x.get("worktreeId"))
               and not x.get("isMainWorktree") and not x.get("isArchived")), None)
     if not w:
-        return {"error": f"no workspace named {name}"}
+        import peers  # noqa: PLC0415
+        return {"error": f"no workspace named {name}{peers.hint(name)}"}
     src = host_of(w, ms)
     if greenlight.same_host(src, expect):
         return {"error": f"{name} is already on {expect}"}

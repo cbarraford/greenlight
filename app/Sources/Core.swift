@@ -1022,7 +1022,8 @@ final class Core: ObservableObject {
     var chatSend: String {
         let only = scope().map { " --only \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(activeChatFallbacks, explicit: modelFallbacks != nil)
-        return "\(chief) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
+        let peers = isLocalHost(chatHost) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
+        return "\(peers)\(chief) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
     }
     var pucks: [[String: Any]] = [], picks = 0  // the latest snapshot's workspaces; picks: the newest highlight asked for
     @Published var agents: [Agent] = []  // the agents in your workspaces: the activity feed is live while one works

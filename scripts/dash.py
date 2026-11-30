@@ -458,23 +458,7 @@ def board(only=None, with_ids=False):
         only = json.loads(os.environ["GREENLIGHT_ONLY"])
         if not isinstance(only, (list, dict)):
             raise ValueError("GREENLIGHT_ONLY must be a JSON list or object")
-    rows, blk = json.loads((greenlight.STATE / "last.json").read_text())["rows"], blocking.cached()
-    try:
-        live = live_agents()
-    except Exception:  # noqa: BLE001 - the ADE isn't answering: the scan alone
-        live = None
-    if live is not None:
-        rows = live_rows(rows, live)
-        for r in rows:
-            w, ag = live[r["id"]]
-            if ag:  # the live agent, not the scan's: one started since shows as working
-                r["agent"] = {**r["agent"], "state": ag.get("state", r["agent"]["state"])}
-            elif isinstance(w.get("agents"), list):
-                r["agent"] = {**r["agent"], "state": "none"}
-            live_asking(r["agent"], ag)
-    if any(not r.get("card") for r in rows):
-        import ws_state
-        rows = ws_state.keyed(rows, migrate=False)  # a pre-upgrade scan still needs stable question targets
+    rows, blk = _board_rows()
     identity_counts = {}
     for r in rows:
         ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
@@ -515,8 +499,53 @@ def board(only=None, with_ids=False):
                       + (f" · do: {ad}" if ad else "") + (" · agent working" if (r.get("agent") or {}).get("state") == "working" else "")
                       + (f" · overlap: {ov}" if (ov := conflict_radar.short(r.get("overlaps"))) else "")))
     lines.sort(key=lambda x: x[0])
-    result = "\n".join(l for _, l in lines) + f"\n({done} more finished)" * bool(done)
+    import peers  # noqa: PLC0415
+    far = peers.board_lines(only)  # other hosts' workspaces, from their last listing (#292)
+    result = "\n".join([*(l for _, l in lines), *far]) + f"\n({done} more finished)" * bool(done)
     return (result, allowed) if with_ids else result
+
+
+def _board_rows():
+    """The latest scan's rows joined with a live `worktree ps` (a workspace created since the scan is there at once),
+    and the blocking cache."""
+    rows, blk = json.loads((greenlight.STATE / "last.json").read_text())["rows"], blocking.cached()
+    try:
+        live = live_agents()
+    except Exception:  # noqa: BLE001 - the ADE isn't answering: the scan alone
+        live = None
+    if live is not None:
+        rows = live_rows(rows, live)
+        for r in rows:
+            w, ag = live[r["id"]]
+            if ag:  # the live agent, not the scan's: one started since shows as working
+                r["agent"] = {**r["agent"], "state": ag.get("state", r["agent"]["state"])}
+            elif isinstance(w.get("agents"), list):
+                r["agent"] = {**r["agent"], "state": "none"}
+            live_asking(r["agent"], ag)
+    if any(not r.get("card") for r in rows):
+        import ws_state
+        rows = ws_state.keyed(rows, migrate=False)  # a pre-upgrade scan still needs stable question targets
+    return rows, blk
+
+
+def board_json():
+    """`dash.py board --all --json`: this host's unfinished workspaces as rows, for another host's peers.py (#292).
+    No peers' rows: each host lists only its own."""
+    rows, blk = _board_rows()
+    out, done = [], 0
+    for r in rows:
+        st, why = state_of(r, blk)
+        if st == "done":
+            done += 1
+            continue
+        _, steps, i = progress(r)
+        mr, nxt = r.get("mr") or {}, r["next"]
+        out.append({"name": r["name"], "id": r.get("id"), "path": r.get("path"), "repo": r.get("repo") or r.get("repo_id"),
+                    "branch": r.get("branch"), "project": r.get("project"), "ref": mr.get("ref"), "url": mr.get("web_url"),
+                    "step": f"step {i + 1}/{len(steps)} {nxt['step']}" if steps and i is not None else nxt["step"],
+                    "owner": nxt["owner"], "state": st, "agent": (r.get("agent") or {}).get("state"),
+                    "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why)})
+    return {"host": greenlight.here(), "rows": out, "done": done}
 
 
 GH_WORK = """query($q: String!) { search(type: ISSUE, first: 50, query: $q) { nodes {
@@ -1445,7 +1474,8 @@ def tree(path, every=False):
         rows = [w for w in ws if w.get("path") == path and not w.get("isArchived")]
         if rows:
             return (call, rows[0], rows) if every else (call, rows[0])
-    raise LookupError(f"no workspace at {path}")
+    import peers  # noqa: PLC0415
+    raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
 def turn(session):
@@ -2155,7 +2185,8 @@ def split_label(text):
 def park(name, on):
     w = next((w for w, _ in live_agents().values() if w["displayName"] == name), None)
     if not w:
-        return {"error": f"no workspace {name}"}
+        import peers  # noqa: PLC0415
+        return {"error": f"no workspace {name}{peers.hint(name)}"}
     goal = " ".join(greenlight.PARKED_RE.sub("", w.get("comment") or "").split())
     goal = f"{goal} (parked)".strip() if on else goal
     greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)
@@ -2192,7 +2223,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center"):
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
         next(((w, ag) for w, ag in live_agents().values() if w["displayName"] == name), (None, None))
     if not w:
-        return {"error": f"no workspace {name}"}
+        import peers  # noqa: PLC0415
+        return {"error": f"no workspace {name}{peers.hint(worktree_id or name)}"}
     if ag.get("state") == "working":
         return {"error": "its agent is still working; wait for it to finish"}
     if ag.get("state") == "waiting":
@@ -3584,6 +3616,8 @@ def main():
             oops(a, e)
             out = {"error": str(e)[:200]}
         print(json.dumps({"name": a[1], **({"req": req} if req is not None else {}), **out}))
+    elif a[:1] == ["board"] and a[1:] in (["--all", "--json"], ["--json", "--all"]):
+        print(json.dumps(board_json()))  # another host's peers.py (#292)
     elif a[:1] == ["board"] and a[1:] in ([], ["--all"]):
         print(board(only=False if a[1:] == ["--all"] else None))  # --all: every workspace, past the window's scope
     elif a[:1] == ["forge"] and (len(a) == 1 or len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1])):
