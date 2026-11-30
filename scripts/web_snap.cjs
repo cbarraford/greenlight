@@ -19,13 +19,32 @@ function safeName(s) {
   return String(s).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "") || "root";
 }
 
-async function snapOne(browser, plan, route, scheme, vpName, vp, out) {
+function uniqueFile(outDir, base, used) {
+  let name = `${base}.png`;
+  for (let n = 2; used.has(name); n++) name = `${base}-${n}.png`;
+  used.add(name);
+  return path.join(outDir, name);
+}
+
+async function snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, usedFiles, out) {
+  const where = { route, scheme, viewport: vpName };
+  let resolved;
+  try {
+    resolved = new URL(route, plan.base_url);
+  } catch (e) {
+    out.shots.push({ ...where, url: String(route), status: 0, path: "", error: `invalid route: ${e.message}` });
+    return;
+  }
+  if (resolved.origin !== baseOrigin) {
+    out.shots.push({ ...where, url: resolved.toString(), status: 0, path: "", error: "route must stay on base_url origin" });
+    return;
+  }
+  const url = resolved.toString();
   const ctx = await browser.newContext({
     viewport: { width: vp.width, height: vp.height }, colorScheme: scheme,
     isMobile: !!vp.mobile, hasTouch: !!vp.mobile, deviceScaleFactor: 1,
   });
   const page = await ctx.newPage();
-  const where = { route, scheme, viewport: vpName };
   page.on("console", m => { if (m.type() === "error") out.console_errors.push({ ...where, text: m.text().slice(0, 500) }); });
   page.on("pageerror", e => out.page_errors.push({ ...where, text: String(e && e.message || e).slice(0, 500) }));
   page.on("response", r => {
@@ -34,13 +53,13 @@ async function snapOne(browser, plan, route, scheme, vpName, vp, out) {
   page.on("requestfailed", r => out.failed_requests.push({
     ...where, url: r.url().slice(0, 300), status: 0, method: r.method(), error: String((r.failure() || {}).errorText || "failed").slice(0, 120),
   }));
-  const url = new URL(route, plan.base_url).toString();
-  const file = path.join(plan.out_dir, `${safeName(route)}-${scheme}-${vpName}.png`);
+  const file = uniqueFile(plan.out_dir, `${safeName(route)}-${scheme}-${vpName}`, usedFiles);
   let status = 0, error = "";
   try {
     const resp = await page.goto(url, { waitUntil: "load", timeout: plan.timeout_ms || 30000 });
     status = resp ? resp.status() : 0;
-    await page.waitForTimeout(plan.settle_ms || 500);
+    const settle = Number.isFinite(plan.settle_ms) ? Math.max(0, plan.settle_ms) : 500;
+    if (settle > 0) await page.waitForTimeout(settle);
     await page.screenshot({ path: file, fullPage: true });
   } catch (e) {
     error = String(e && e.message || e).split("\n")[0].slice(0, 300);
@@ -51,6 +70,7 @@ async function snapOne(browser, plan, route, scheme, vpName, vp, out) {
 
 async function main() {
   const plan = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  const baseOrigin = new URL(plan.base_url).origin;
   const pw = loadPlaywright();
   if (!pw) { process.stdout.write(JSON.stringify({ ok: false, missing: "playwright" })); return; }
   let browser;
@@ -62,10 +82,11 @@ async function main() {
   }
   fs.mkdirSync(plan.out_dir, { recursive: true });
   const out = { ok: true, shots: [], console_errors: [], page_errors: [], failed_requests: [] };
+  const usedFiles = new Set();
   try {
     for (const [vpName, vp] of Object.entries(plan.viewports)) {
       for (const scheme of plan.schemes) {
-        for (const route of plan.routes) await snapOne(browser, plan, route, scheme, vpName, vp, out);
+        for (const route of plan.routes) await snapOne(browser, plan, baseOrigin, route, scheme, vpName, vp, usedFiles, out);
       }
     }
   } finally {

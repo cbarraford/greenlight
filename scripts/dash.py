@@ -1539,7 +1539,7 @@ def _verify_thumbs(ws_path, verify_rec=None, limit=4):
         candidates.extend(Path(s.strip()) for s in (verify_rec.get("screenshots") or []) if isinstance(s, str) and s.strip())
     if ws_path:
         slug = ios.workspace_slug(ios.canonical_ws_path(ws_path))
-        for plat in ("ios", "macos"):
+        for plat in ("ios", "macos", "web"):
             d = verify_root / plat / slug
             with contextlib.suppress(OSError):
                 if d.is_dir():

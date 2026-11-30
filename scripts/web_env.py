@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Web & full-stack per-worktree workbench for Greenlight: isolated ports/Compose, dev servers, visual evidence.
 
+    web_env.py doctor [PATH] [--json]             check node, Playwright, Chromium, tmux, Docker, and stale records
     web_env.py inspect [PATH] [--json]            detect package.json / Compose / Vite / Next / Nuxt / Astro / `.greenlight.json` "web"
     web_env.py env [PATH] [--write] [--json]      this worktree's isolated ports + COMPOSE_PROJECT_NAME (--write: .env.greenlight)
     web_env.py start [PATH] [--timeout S]         run the dev server / Compose stack in a Basement pane, wait for its healthcheck
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -201,6 +203,8 @@ def _default_start(root: Path, pkg: dict[str, Any], frameworks: list[str], compo
         return [pm, "run", "dev", *sep, *extra], "package.json:dev"
     if "start" in scripts:
         return [pm, "run", "start"], "package.json:start"
+    if "serve" in scripts:
+        return [pm, "run", "serve"], "package.json:serve"
     if compose:
         return ["docker", "compose", "-f", compose, "up", "--remove-orphans"], "compose"
     return None, ""
@@ -215,17 +219,30 @@ def _start_argv(cfg: dict[str, Any], default: list[str] | None) -> tuple[list[st
     return default, ""
 
 
+def _repo_has_web_config(root: Path) -> bool:
+    if isinstance(ios._read_greenlight_json(root).get("web"), dict):
+        return True
+    main = ios._git_main_checkout(root)
+    return bool(main and main.resolve() != root.resolve() and isinstance(ios._read_greenlight_json(main).get("web"), dict))
+
+
 def is_web_project(ws_path: str | Path) -> bool:
     root = Path(ws_path)
     if not root.is_dir():
         return False
-    if isinstance(ios._read_greenlight_json(root).get("web"), dict) or _compose_file(root):
+    if _repo_has_web_config(root) or _compose_file(root):
         return True
     pkg = _read_package_json(root)
     if _frameworks(root, pkg):
         return True
     scripts = _scripts(pkg)
     return any(k in scripts for k in ("dev", "start", "serve"))
+
+
+def _valid_routes(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return list(DEFAULT_ROUTES)
+    return [r for r in raw if isinstance(r, str) and r.startswith("/") and not r.startswith("//")] or list(DEFAULT_ROUTES)
 
 
 def compose_project(ws_path: str | Path) -> str:
@@ -245,7 +262,7 @@ def inspect_project(ws_path: str | Path = ".") -> dict[str, Any]:
     start, src = _start_argv(cfg, default)
     kinds = [k for k, on in (("config", isinstance(cfg, dict) and bool(cfg)), ("node", bool(pkg)), ("compose", bool(compose))) if on]
     rec = load_envs().get(str(root)) or {}
-    routes = [r for r in (cfg.get("routes") or DEFAULT_ROUTES) if isinstance(r, str) and r.startswith("/")] or list(DEFAULT_ROUTES)
+    routes = _valid_routes(cfg.get("routes"))
     try:
         ready_timeout = max(1, min(900, int(cfg.get("ready_timeout") or DEFAULT_TIMEOUT)))
     except (TypeError, ValueError):
@@ -266,7 +283,7 @@ def inspect_project(ws_path: str | Path = ".") -> dict[str, Any]:
         "port_names": port_names(cfg),
         "compose_project": compose_project(root),
         "ports": rec.get("ports") or {},
-        "running": bool(rec.get("session")),
+        "running": _server_alive(str(rec.get("pane_id") or ""), rec.get("rc_file")),
         "config": cfg,
     }
 
@@ -275,13 +292,23 @@ def inspect_project(ws_path: str | Path = ".") -> dict[str, Any]:
 
 
 def _port_free(port: int) -> bool:
-    """True when nothing listens on 127.0.0.1:port (a bind check, as the dev server would do)."""
+    """True when nothing listens on 127.0.0.1:port (or [::1]:port when IPv6 is enabled)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", port))
         except OSError:
             return False
+    if socket.has_ipv6:
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+                s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                with contextlib.suppress(OSError, AttributeError):
+                    s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s6.bind(("::1", port))
+        except OSError as e:
+            if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                return False
     return True
 
 
@@ -313,19 +340,26 @@ def allocate(ws_path: str | Path, names: list[str] | None = None, verify_free: b
     want = names or list(DEFAULT_PORTS)
     if "web" not in want:
         want = ["web", *want]
+    compose = _compose_file(Path(key)) if Path(key).is_dir() else ""
     with _state_lock():
         data = load_envs()
         rec = dict(data.get(key) or {})
         ports: dict[str, Any] = rec["ports"] if isinstance(rec.get("ports"), dict) else {}
         block = rec.get("block")
+        held: list[Any] = []
         if isinstance(block, int) and set(want) <= set(ports):
             held = [p for p in ports.values() if not _port_free(int(p))] if verify_free else []
             if not held:
+                if compose and rec.get("compose_file") != compose:
+                    rec["compose_file"] = compose
+                    data[key] = rec
+                    ios._save_json_atomic(state_file(), data)
                 return rec
-        skip = {block} if isinstance(block, int) and ports else set()
+        skip = {block} if isinstance(block, int) and held else set()
         block = _pick_block(key, want, data, skip)
         rec.update({"path": key, "slug": ios.workspace_slug(key), "block": block, "ports": _block_ports(block, want),
-                    "compose_project": compose_project(key), "moved": block != home_block(key), "updated_at": int(time.time())})
+                    "compose_project": compose_project(key), "compose_file": compose or rec.get("compose_file") or "",
+                    "moved": block != home_block(key), "updated_at": int(time.time())})
         data[key] = rec
         ios._save_json_atomic(state_file(), data)
         return rec
@@ -392,6 +426,26 @@ def _exclude_env_file(root: Path) -> bool:
     return False
 
 
+def _config_env(cfg: dict[str, Any], rec: dict[str, Any]) -> dict[str, str]:
+    raw = cfg.get("env")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if _ENV_KEY_RE.fullmatch(str(k)) and isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            out[str(k)] = render(str(v), rec)
+    return out
+
+
+def _server_env(cfg: dict[str, Any], rec: dict[str, Any], extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = isolation_env(rec, str(cfg.get("health_url") or ""))
+    env["PORT"] = str(rec["ports"]["web"])
+    for k, v in _config_env(cfg, rec).items():
+        env[k] = v
+    env.update(extra or {})
+    return env
+
+
 def write_env_file(ws_path: str | Path, extra: dict[str, str] | None = None) -> dict[str, Any]:
     """Write <worktree>/.env.greenlight: the isolation vars plus the config's `env` (templated). Never touches `.env`;
     never overwrites a .env.greenlight the user wrote (no marker line)."""
@@ -401,12 +455,7 @@ def write_env_file(ws_path: str | Path, extra: dict[str, str] | None = None) -> 
     target = root / ENV_FILE
     if target.is_symlink() or (target.exists() and not _is_generated(target)):
         return {"ok": False, "written": False, "path": str(target), "error": f"{ENV_FILE} exists and isn't Greenlight's: left alone"}
-    env = isolation_env(rec, str(cfg.get("health_url") or ""))
-    env["PORT"] = str(rec["ports"]["web"])
-    for k, v in ((cfg.get("env") or {}) if isinstance(cfg.get("env"), dict) else {}).items():
-        if _ENV_KEY_RE.fullmatch(str(k)) and isinstance(v, (str, int, float)):
-            env[str(k)] = render(str(v), rec)
-    env.update(extra or {})
+    env = _server_env(cfg, rec, extra)
     body = ENV_MARKER + "\n" + "".join(f"{k}={_env_quote(v)}\n" for k, v in sorted(env.items()))
     tmp = target.with_name(f".{ENV_FILE}.{os.getpid()}.tmp")
     tmp.write_text(body)
@@ -465,6 +514,25 @@ def wait_healthy(url: str, timeout: float, interval: float = 0.5, alive: Callabl
 # ---- Dev-server lifecycle (Basement panes via pane.py)
 
 
+def _rc_file(ws_path: str | Path) -> Path:
+    return ios.gl_home() / "web_rc" / f"{ios.workspace_slug(ws_path)}.rc"
+
+
+def _read_rc(rc_file: str | Path | None) -> int | None:
+    if not rc_file:
+        return None
+    try:
+        fd = os.open(str(rc_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read(64).strip()
+        return int(raw) if raw.lstrip("-").isdigit() else None
+    except OSError:
+        return None
+
+
 def _pane_alive(pane_id: str) -> bool:
     if not pane_id:
         return False
@@ -474,6 +542,22 @@ def _pane_alive(pane_id: str) -> bool:
         return pane._pane_alive(pane_id)
     except Exception:  # noqa: BLE001 - no tmux server: nothing alive
         return False
+
+
+def _server_alive(pane_id: str, rc_file: str | Path | None = None) -> bool:
+    """True while the Basement pane exists AND the dev-server command has not written its exit code."""
+    return bool(pane_id) and _pane_alive(pane_id) and _read_rc(rc_file) is None
+
+
+def _kill_session(session: str) -> bool:
+    if not session:
+        return False
+    with contextlib.suppress(Exception):
+        import ade_basement
+
+        ade_basement.tmux("kill-session", "-t", f"={session}")
+        return True
+    return False
 
 
 def _health_url(info: dict[str, Any], rec: dict[str, Any]) -> str:
@@ -489,27 +573,40 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
         root = info["path"]
         if not info["start"]:
             return {"ok": False, "error": "no start command: add a package.json dev/start script, a compose file, or .greenlight.json web.start"}
+        wait_secs = float(info["ready_timeout"]) if timeout is None else float(timeout)
         old = load_envs().get(root) or {}
-        if _pane_alive(str(old.get("pane_id") or "")):
+        old_pane, old_rc = str(old.get("pane_id") or ""), old.get("rc_file")
+        if _server_alive(old_pane, old_rc):
             rec = allocate(root, info["port_names"])
             url = _health_url(info, rec)
             sp["already"] = True
-            return {"ok": True, "already_running": True, "url": url, "ports": rec["ports"], "session": old.get("session"),
-                    "health": wait_healthy(url, timeout or info["ready_timeout"]) if wait else None}
+            health = wait_healthy(url, wait_secs, alive=lambda: _server_alive(old_pane, old_rc)) if wait else None
+            return {"ok": bool(health["ok"]) if health is not None else True, "already_running": True, "url": url,
+                    "ports": rec["ports"], "session": old.get("session"), "pane_id": old_pane,
+                    "compose_project": rec.get("compose_project"), "health": health}
+        if old.get("session") and _pane_alive(old_pane):
+            _kill_session(str(old["session"]))
         rec = allocate(root, info["port_names"], verify_free=True)
         envf = write_env_file(root)
         env = isolation_env(rec, str(info["config"].get("health_url") or ""))
         env["PORT"] = str(rec["ports"]["web"])
-        env.update({k: v for k, v in (envf.get("env") or {}).items() if k not in env})
+        env.update({k: v for k, v in _config_env(info["config"], rec).items() if k not in env})
+        rc_path = _rc_file(root)
+        with contextlib.suppress(OSError):
+            rc_path.unlink()
         argv = [render(a, rec) for a in info["start"]]
-        res = pane.split_pane(cwd=root, cmd=["env", *[f"{k}={v}" for k, v in sorted(env.items())], *argv], wait=False)
-        rec = save_record(root, {"session": res["session"], "pane_id": res["pane_id"], "started_at": int(time.time()),
-                                 "start_source": info["start_source"]})
+        res = pane.split_pane(cwd=root, cmd=["env", *[f"{k}={v}" for k, v in sorted(env.items())], *argv], wait=False, rc_file=rc_path)
+        rec = save_record(root, {"session": res["session"], "pane_id": res["pane_id"], "rc_file": str(rc_path),
+                                 "started_at": int(time.time()), "start_source": info["start_source"],
+                                 "compose_file": info["compose_file"] or rec.get("compose_file") or ""})
         url = _health_url(info, rec)
         out: dict[str, Any] = {"ok": True, "url": url, "ports": rec["ports"], "session": res["session"], "pane_id": res["pane_id"],
                                "compose_project": rec.get("compose_project"), "env_file": envf.get("path") if envf.get("written") else None}
         if wait:
-            health = wait_healthy(url, timeout or info["ready_timeout"], alive=lambda: _pane_alive(res["pane_id"]))
+            health = wait_healthy(url, wait_secs, alive=lambda: _server_alive(res["pane_id"], rc_path))
+            rc_val = _read_rc(rc_path)
+            if not health["ok"] and rc_val is not None:
+                health["exit_code"] = rc_val
             out["health"], out["ok"] = health, bool(health["ok"])
             sp["healthy"] = bool(health["ok"])
             if not health["ok"]:
@@ -524,8 +621,23 @@ def status(ws_path: str | Path = ".") -> dict[str, Any]:
     if not rec.get("ports"):
         return {"ok": True, "running": False, "allocated": False, "is_web": info["is_web"]}
     url = _health_url(info, rec)
-    return {"ok": True, "allocated": True, "running": _pane_alive(str(rec.get("pane_id") or "")), "url": url,
-            "ports": rec["ports"], "session": rec.get("session") or "", "health": probe(url)}
+    return {"ok": True, "allocated": True, "running": _server_alive(str(rec.get("pane_id") or ""), rec.get("rc_file")),
+            "url": url, "ports": rec["ports"], "session": rec.get("session") or "", "health": probe(url)}
+
+
+def _compose_down(root: str, rec: dict[str, Any]) -> bool | None:
+    proj = str(rec.get("compose_project") or "")
+    if not proj or not shutil.which("docker"):
+        return None
+    root_p = Path(root)
+    compose = _compose_file(root_p) if root_p.is_dir() else ""
+    if compose:
+        p = ios._run(["docker", "compose", "-f", compose, "-p", proj, "down", "--remove-orphans"], cwd=root, timeout=180)
+        return p.returncode == 0
+    if rec.get("compose_file") or rec.get("start_source") == "compose":
+        p = ios._run(["docker", "compose", "-p", proj, "down", "--remove-orphans"], timeout=180)
+        return p.returncode == 0
+    return None
 
 
 def stop(ws_path: str | Path = ".") -> dict[str, Any]:
@@ -533,21 +645,14 @@ def stop(ws_path: str | Path = ".") -> dict[str, Any]:
     with diag.span("web", op="stop") as sp:
         root = ios.canonical_ws_path(ws_path)
         rec = load_envs().get(root) or {}
-        killed = False
-        if rec.get("session"):
-            with contextlib.suppress(Exception):
-                import ade_basement
-
-                ade_basement.tmux("kill-session", "-t", f"={rec['session']}")
-                killed = True
-        compose_down = None
-        compose = _compose_file(Path(root)) if Path(root).is_dir() else ""
-        if compose and rec.get("compose_project") and shutil.which("docker"):
-            p = ios._run(["docker", "compose", "-f", compose, "-p", str(rec["compose_project"]), "down", "--remove-orphans"],
-                         cwd=root, timeout=180)
-            compose_down = p.returncode == 0
+        killed = _kill_session(str(rec.get("session") or ""))
+        for rcf in {str(rec.get("rc_file") or ""), str(_rc_file(root))}:
+            if rcf:
+                with contextlib.suppress(OSError):
+                    Path(rcf).unlink()
+        compose_down = _compose_down(root, rec)
         if rec:
-            save_record(root, {"session": "", "pane_id": "", "started_at": 0})
+            save_record(root, {"session": "", "pane_id": "", "rc_file": "", "started_at": 0})
         sp["killed"] = killed
         return {"ok": True, "killed": killed, "compose_down": compose_down, "had_record": bool(rec)}
 
@@ -593,15 +698,24 @@ def run_driver(plan: dict[str, Any], root: Path, timeout: int) -> dict[str, Any]
     return out if isinstance(out, dict) and out else {"ok": False, "error": (p.stderr or "driver gave no output").strip()[:300]}
 
 
-def _ignored(text: str, patterns: list[str]) -> bool:
-    return any(re.search(rx, text) for rx in patterns)
+def _compile_patterns(patterns: list[str]) -> list[re.Pattern[str]]:
+    compiled: list[re.Pattern[str]] = []
+    for rx in patterns:
+        with contextlib.suppress(re.error):
+            compiled.append(re.compile(rx))
+    return compiled
+
+
+def _ignored(text: str, patterns: list[re.Pattern[str]]) -> bool:
+    return any(rx.search(text) for rx in patterns)
 
 
 def _filter_noise(drv: dict[str, Any], patterns: list[str]) -> dict[str, Any]:
+    compiled = _compile_patterns(patterns)
     out = dict(drv)
-    out["console_errors"] = [e for e in drv.get("console_errors") or [] if not _ignored(str(e.get("text") or ""), patterns)]
-    out["page_errors"] = [e for e in drv.get("page_errors") or [] if not _ignored(str(e.get("text") or ""), patterns)]
-    out["failed_requests"] = [e for e in drv.get("failed_requests") or [] if not _ignored(str(e.get("url") or ""), patterns)]
+    out["console_errors"] = [e for e in drv.get("console_errors") or [] if not _ignored(str(e.get("text") or ""), compiled)]
+    out["page_errors"] = [e for e in drv.get("page_errors") or [] if not _ignored(str(e.get("text") or ""), compiled)]
+    out["failed_requests"] = [e for e in drv.get("failed_requests") or [] if not _ignored(str(e.get("url") or ""), compiled)]
     return out
 
 
@@ -670,6 +784,16 @@ def write_evidence(bundle: dict[str, Any], dest: Path, title: str) -> dict[str, 
     return {"json": str(jf), "html": str(page)}
 
 
+def _settle_ms(cfg: dict[str, Any]) -> int:
+    raw = cfg.get("settle_ms")
+    if raw is None or isinstance(raw, bool):
+        return 500
+    try:
+        return max(0, min(30000, int(raw)))
+    except (TypeError, ValueError):
+        return 500
+
+
 def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: list[str] | None = None,
          viewports: list[str] | None = None, out_dir: str | Path | None = None, base_url: str = "") -> dict[str, Any]:
     """Screenshot the running dev server (light/dark × desktop/mobile × routes), record console/page/network errors,
@@ -681,14 +805,14 @@ def snap(ws_path: str | Path = ".", routes: list[str] | None = None, schemes: li
         url = base_url or _health_url(info, rec)
         health = probe(url)
         cfg = info["config"]
-        chosen_routes = [r for r in (routes or info["routes"]) if r.startswith("/")] or list(DEFAULT_ROUTES)
+        chosen_routes = _valid_routes(routes if routes is not None else info["routes"])
         info["routes"] = chosen_routes
         dest = Path(out_dir).expanduser().resolve() if out_dir else verify_web_dir(info["path"])
         if health["ok"]:
             plan: dict[str, Any] = {"base_url": url, "routes": chosen_routes, "out_dir": str(dest),
                     "schemes": [s for s in (schemes or SCHEMES) if s in SCHEMES] or list(SCHEMES),
                     "viewports": {v: VIEWPORTS[v] for v in (viewports or VIEWPORTS) if v in VIEWPORTS} or dict(VIEWPORTS),
-                    "settle_ms": int(cfg.get("settle_ms") or 500), "timeout_ms": 30000, "executable": _browser_path()}
+                    "settle_ms": _settle_ms(cfg), "timeout_ms": 30000, "executable": _browser_path()}
             n = len(plan["routes"]) * len(plan["schemes"]) * len(plan["viewports"])
             drv = run_driver(plan, Path(info["path"]), timeout=60 + 40 * n)
         else:
@@ -716,14 +840,50 @@ def verify(ws_path: str | Path = ".", keep: bool = False, **snap_kw: Any) -> dic
             with contextlib.suppress(Exception):
                 stop(ws_path)
             return {**res, "ok": False, "start": started}
-    res = snap(ws_path, **snap_kw)
-    if started and not keep:
-        res["stopped"] = stop(ws_path).get("killed")
+    stopped_res: dict[str, Any] | None = None
+    try:
+        res = snap(ws_path, **snap_kw)
+    finally:
+        if started and not keep:
+            with contextlib.suppress(Exception):
+                stopped_res = stop(ws_path)
+    if stopped_res is not None:
+        res["stopped"] = stopped_res.get("killed")
     res["started"] = bool(started)
     return res
 
 
-# ---- Cleanup
+# ---- Doctor & cleanup
+
+
+def _playwright_available(root: Path) -> bool:
+    if not shutil.which("node"):
+        return False
+    probe_js = "try{require.resolve('playwright-core');process.exit(0)}catch{try{require.resolve('playwright');process.exit(0)}catch{process.exit(1)}}"
+    p = ios._run(["node", "-e", probe_js], timeout=10, env={**os.environ, "NODE_PATH": _node_path(root)})
+    return p.returncode == 0
+
+
+def doctor(ws_path: str | Path = ".") -> dict[str, Any]:
+    """Check node, Playwright, Chromium, tmux, Docker (when Compose is present), and stale port records."""
+    info = inspect_project(ws_path)
+    root = Path(info["path"])
+    node = shutil.which("node") or ""
+    pw = _playwright_available(root) if node else False
+    browser = _browser_path()
+    tmux = shutil.which("tmux") or ""
+    docker = shutil.which("docker") or ""
+    orphans = [k for k in load_envs() if not Path(k).is_dir()]
+    checks: list[dict[str, Any]] = [
+        {"name": "node", "ok": bool(node), "detail": node or "missing"},
+        {"name": "playwright", "ok": pw, "detail": "resolved" if pw else "install playwright-core or playwright"},
+        {"name": "browser", "ok": bool(browser), "detail": browser or "no Chromium in ~/.cache/ms-playwright or $CHROME"},
+        {"name": "tmux", "ok": bool(tmux), "detail": tmux or "missing (needed to run dev servers in Basement panes)"},
+        {"name": "docker", "ok": bool(docker) if info["compose_file"] else True,
+         "detail": docker or ("missing (compose file detected)" if info["compose_file"] else "not installed (optional)")},
+        {"name": "orphans", "ok": not orphans, "detail": f"{len(orphans)} stale record(s)" if orphans else "clean"},
+    ]
+    return {"ok": all(c["ok"] for c in checks), "path": str(root), "is_web": info["is_web"], "checks": checks}
 
 
 def cleanup_workspace(ws_path: str | Path) -> dict[str, Any]:
@@ -744,15 +904,20 @@ def cleanup_workspace(ws_path: str | Path) -> dict[str, Any]:
 
 
 def prune_orphans() -> dict[str, Any]:
-    """Drop port records of worktrees that no longer exist."""
+    """Stop any lingering server/Compose project and drop port records of worktrees that no longer exist."""
+    snapshot = load_envs()
+    gone = [k for k in snapshot if not Path(k).is_dir()]
+    for k in gone:
+        rec = snapshot.get(k) or {}
+        if rec.get("session") or rec.get("compose_file") or rec.get("start_source") == "compose":
+            with contextlib.suppress(Exception):
+                stop(k)
     with _state_lock():
         data = load_envs()
-        gone = [k for k in data if not Path(k).is_dir()]
-        for k in gone:
-            data.pop(k, None)
-        if gone:
+        removed = [k for k in gone if data.pop(k, None) is not None]
+        if removed:
             ios._save_json_atomic(state_file(), data)
-    return {"ok": True, "removed_records": gone}
+    return {"ok": True, "removed_records": removed}
 
 
 # ---- CLI
@@ -761,7 +926,7 @@ def prune_orphans() -> dict[str, Any]:
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="web_env.py", description="Greenlight web & full-stack per-worktree workbench")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("inspect", "env", "start", "status", "stop", "snap", "verify", "cleanup"):
+    for name in ("doctor", "inspect", "env", "start", "status", "stop", "snap", "verify", "cleanup"):
         p = sub.add_parser(name)
         p.add_argument("path", nargs="?", default=".")
         p.add_argument("--json", action="store_true")
@@ -775,6 +940,7 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument("--schemes", default="")
             p.add_argument("--viewports", default="")
             p.add_argument("--out", default=None)
+            p.add_argument("--url", default="")
         if name == "verify":
             p.add_argument("--keep", action="store_true", help="leave a server it started running")
         if name == "cleanup":
@@ -798,10 +964,12 @@ def _env_cmd(path: str, write: bool) -> dict[str, Any]:
 
 
 def _dispatch(a: argparse.Namespace) -> dict[str, Any]:
-    kw = {}
+    kw: dict[str, Any] = {}
     if a.cmd in ("snap", "verify"):
-        kw = {"routes": _csv(a.routes), "schemes": _csv(a.schemes), "viewports": _csv(a.viewports), "out_dir": a.out}
+        kw = {"routes": _csv(a.routes), "schemes": _csv(a.schemes), "viewports": _csv(a.viewports),
+              "out_dir": a.out, "base_url": a.url}
     handlers: dict[str, Callable[[], dict[str, Any]]] = {
+        "doctor": lambda: doctor(a.path),
         "inspect": lambda: inspect_project(a.path),
         "env": lambda: _env_cmd(a.path, a.write),
         "start": lambda: start(a.path, timeout=a.timeout, wait=not a.no_wait),

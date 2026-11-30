@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import ade_basement
+import dash
 import greenlight
 import ios
 import pane
@@ -149,8 +150,9 @@ def test_hash_collision_and_busy_port_fall_back_to_next_block(gl_home, tmp_path,
     moved = web_env.allocate(a, verify_free=True)
     assert moved["block"] == 11 and moved["ports"]["web"] == web_env.PORT_BASE + 110
 
-    # a new port name extends the record in place of reusing a too-small one
-    assert set(web_env.allocate(b, ["web", "api", "db", "cache"])["ports"]) == {"web", "api", "db", "cache"}
+    # a new port name extends the record in place without jumping blocks when ports are free
+    ext = web_env.allocate(b, ["web", "api", "db", "cache"])
+    assert ext["block"] == 8 and set(ext["ports"]) == {"web", "api", "db", "cache"}
 
 
 def test_port_free_real_bind_and_block_exhaustion(gl_home, tmp_path, monkeypatch):
@@ -479,3 +481,168 @@ def test_cli_env_inspect_and_errors(gl_home, tmp_path, monkeypatch, capsys):
     assert web_env.main(["env", str(_mk(tmp_path, "full", {})), "--json"]) == 1
     assert "no free port block" in json.loads(capsys.readouterr().out)["error"]
     assert web_env.main(["cleanup", "--prune", "--json"]) == 0
+
+
+def test_lifecycle_web_md_and_dash_thumbs(gl_home, tmp_path):
+    doc = greenlight.lifecycle_doc("acme/web")
+    assert doc["source"] == "bundled"
+    assert any(s["key"] == "verified" for s in doc["stages"])
+    assert "web_env.py" in doc["rules"] and "web_env.py verify" in doc["checklist"]
+    md = greenlight.lifecycle_md("web", doc)
+    assert "## Rules" in md and "## Checklist" in md
+
+    ws = _mk(tmp_path, "thumbws", {"package.json": _pkg({"dev": "vite"})})
+    shot = web_env.verify_web_dir(ws) / "root-dark-desktop.png"
+    shot.parent.mkdir(parents=True, exist_ok=True)
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    thumbs = dash._verify_thumbs(str(ws))
+    assert any(t["label"] == "root-dark-desktop" for t in thumbs)
+
+
+def test_serve_script_main_checkout_config_and_route_ssrf_guard(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
+    srv = _mk(tmp_path, "vue-legacy", {"package.json": _pkg({"serve": "vue-cli-service serve"})})
+    si = web_env.inspect_project(srv)
+    assert si["is_web"] and si["start"] == ["npm", "run", "serve"] and si["start_source"] == "package.json:serve"
+
+    main = _mk(tmp_path, "main-repo", {".greenlight.json": json.dumps({"web": {"start": "python3 app.py"}})})
+    wt = _mk(tmp_path, "wt-repo", {})
+    monkeypatch.setattr(ios, "_git_main_checkout", lambda p: main if Path(p).resolve() == wt.resolve() else None)
+    assert web_env.is_web_project(wt) is True
+    assert "GREENLIGHT_PORT" in web_env.workspace_env(wt)
+
+    ssrf = _mk(tmp_path, "ssrf", {".greenlight.json": json.dumps({"web": {
+        "routes": ["//evil.com/phish", "/ok", "https://evil.com"], "settle_ms": "nope",
+        "ignore": ["[unclosed", r"benign-noise"], "env": {"KEEP": "yes", "FLAG": True}}})})
+    info = web_env.inspect_project(ssrf)
+    assert info["routes"] == ["/ok"]
+    assert web_env._settle_ms(info["config"]) == 500
+    rec = web_env.allocate(ssrf)
+    assert web_env._config_env(info["config"], rec) == {"KEEP": "yes"}
+    filtered = web_env._filter_noise({"console_errors": [{"text": "benign-noise"}, {"text": "real"}]}, info["config"]["ignore"])
+    assert [e["text"] for e in filtered["console_errors"]] == ["real"]
+
+
+def test_start_rc_file_exit_detection_and_user_owned_env_file(gl_home, tmp_path, monkeypatch, server):
+    monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
+    d = _mk(tmp_path, "crasher", {
+        ".env.greenlight": "USER_OWNED=1\n",
+        ".greenlight.json": json.dumps({"web": {
+            "start": ["node", "srv.js"], "health_url": "http://127.0.0.1:1/",
+            "env": {"CUSTOM_API": "http://127.0.0.1:{api_port}"}}}),
+    })
+    seen_cmd: list[list[str]] = []
+    seen_rc: list[Path] = []
+    killed: list[tuple] = []
+
+    def fake_split(**kw):
+        seen_cmd.append(kw["cmd"])
+        rc = Path(kw["rc_file"])
+        seen_rc.append(rc)
+        rc.parent.mkdir(parents=True, exist_ok=True)
+        rc.write_text("1\n")  # server exited while pane stays open in fallback shell
+        return {"session": "mc-c1", "pane_id": "%7", "cwd": kw["cwd"]}
+
+    monkeypatch.setattr(pane, "split_pane", fake_split)
+    monkeypatch.setattr(pane, "capture_pane", lambda *_a, **_kw: {"text": "Fatal: bad port"})
+    monkeypatch.setattr(web_env, "_pane_alive", lambda _pid: True)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: killed.append(a) or "")
+
+    res = web_env.start(d, timeout=30)
+    assert res["ok"] is False and res["health"]["error"] == "server exited" and res["health"]["exit_code"] == 1
+    assert "Fatal: bad port" in res["log_tail"]
+    # User's .env.greenlight was untouched, yet web.env was still passed to the server!
+    assert (d / ".env.greenlight").read_text() == "USER_OWNED=1\n"
+    assert any(x.startswith("CUSTOM_API=http://127.0.0.1:") for x in seen_cmd[0])
+    # status() sees running=False because rc_file exists even though the shell pane is still alive
+    assert web_env.status(d)["running"] is False
+
+    # A second start() kills the leftover shell session and launches fresh
+    def healthy_split(**kw):
+        return {"session": "mc-c2", "pane_id": "%8", "cwd": kw["cwd"]}
+
+    (d / ".greenlight.json").write_text(json.dumps({"web": {"start": ["node", "srv.js"], "health_url": server + "/"}}))
+    monkeypatch.setattr(pane, "split_pane", healthy_split)
+    ok_res = web_env.start(d, timeout=5)
+    assert ok_res["ok"] is True and ok_res["session"] == "mc-c2"
+    assert ("kill-session", "-t", "=mc-c1") in killed
+
+    # already_running with unhealthy endpoint reports ok=False
+    (d / ".greenlight.json").write_text(json.dumps({"web": {"start": ["node", "srv.js"], "health_url": server + "/boom"}}))
+    unhealthy = web_env.start(d, timeout=0)
+    assert unhealthy["already_running"] is True and unhealthy["ok"] is False
+
+
+def test_compose_down_after_worktree_deleted_and_prune_stops_orphans(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(web_env, "_port_free", lambda _p: True)
+    d = _mk(tmp_path, "gone-stack", {"compose.yaml": "services: {}\n"})
+    rec = web_env.allocate(d)
+    proj = rec["compose_project"]
+    web_env.save_record(d, {"session": "mc-9", "pane_id": "%9", "start_source": "compose"})
+    shutil.rmtree(d)  # simulate worktrunk.remove / orca worktree rm deleting dir BEFORE cleanup_workspace
+
+    runs: list[list[str]] = []
+    killed: list[tuple] = []
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: killed.append(a) or "")
+    monkeypatch.setattr(web_env.shutil, "which", lambda t: "/usr/bin/docker" if t == "docker" else None)
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: runs.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
+
+    cln = web_env.cleanup_workspace(d)
+    assert cln["stopped"] is True and ("kill-session", "-t", "=mc-9") in killed
+    assert runs[-1] == ["docker", "compose", "-p", proj, "down", "--remove-orphans"]
+
+    # prune_orphans also tears down lingering compose projects for vanished worktrees
+    d2 = _mk(tmp_path, "vanished-stack", {"compose.yaml": "services: {}\n"})
+    proj2 = web_env.allocate(d2)["compose_project"]
+    shutil.rmtree(d2)
+    pruned = web_env.prune_orphans()
+    assert ios.canonical_ws_path(d2) in pruned["removed_records"]
+    assert ["docker", "compose", "-p", proj2, "down", "--remove-orphans"] in runs
+
+
+def test_verify_stops_started_server_even_when_snap_raises(gl_home, tmp_path, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(web_env, "status", lambda _p: {"health": {"ok": False}})
+    monkeypatch.setattr(web_env, "start", lambda _p: calls.append("start") or {"ok": True})
+    monkeypatch.setattr(web_env, "snap", lambda _p, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(web_env, "stop", lambda _p: calls.append("stop") or {"killed": True})
+    with pytest.raises(RuntimeError, match="boom"):
+        web_env.verify(tmp_path)
+    assert calls == ["start", "stop"]
+
+
+def test_doctor_and_pane_rc_file_wrapper(gl_home, tmp_path, monkeypatch, capsys):
+    d = _mk(tmp_path, "doc", {"compose.yaml": "services: {}\n"})
+    monkeypatch.setattr(web_env.shutil, "which", lambda t: "/usr/bin/" + t if t in ("node", "tmux") else None)
+    monkeypatch.setattr(web_env, "_playwright_available", lambda _r: True)
+    monkeypatch.setattr(web_env, "_browser_path", lambda: "/opt/chrome")
+    res = web_env.doctor(d)
+    by_name = {c["name"]: c for c in res["checks"]}
+    assert by_name["node"]["ok"] and by_name["playwright"]["ok"] and by_name["browser"]["ok"] and by_name["tmux"]["ok"]
+    assert by_name["docker"]["ok"] is False and res["ok"] is False  # compose file needs docker
+    assert web_env.main(["doctor", str(d), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # pane.split_pane(..., rc_file=...) wraps the command with atomic rc write
+    tmux_cmds: list[tuple] = []
+    monkeypatch.setattr(ade_basement, "tmux", lambda *args: tmux_cmds.append(args) or "%4")
+    rc_out = tmp_path / "run.rc"
+    pane.split_pane(cwd=str(d), cmd=["echo", "hi"], wait=False, rc_file=rc_out)
+    new_sess = next(c for c in tmux_cmds if c and c[0] == "new-session")
+    assert any(str(rc_out) in arg and "rc=$?" in arg for arg in new_sess)
+
+
+@pytest.mark.skipif(not _playwright_ready(), reason="needs node + playwright-core + a Chromium")
+def test_real_driver_dedupes_colliding_route_names_and_blocks_cross_origin(gl_home, tmp_path, server):
+    plan = {
+        "base_url": server + "/", "routes": ["/a/b", "/a-b", "//evil.invalid/phish"],
+        "out_dir": str(tmp_path / "shots"), "schemes": ["light"],
+        "viewports": {"desktop": web_env.VIEWPORTS["desktop"]},
+        "settle_ms": 0, "timeout_ms": 15000, "executable": web_env._browser_path(),
+    }
+    drv = web_env.run_driver(plan, tmp_path, timeout=60)
+    assert drv["ok"] is True
+    paths = [s["path"] for s in drv["shots"] if s.get("path")]
+    assert len(paths) == 2 and len(set(paths)) == 2  # /a/b and /a-b didn't overwrite each other
+    evil = next(s for s in drv["shots"] if s["route"] == "//evil.invalid/phish")
+    assert evil["path"] == "" and "origin" in evil["error"]
