@@ -6,6 +6,7 @@ import json
 import pathlib
 import plistlib
 import subprocess
+import tempfile
 from unittest import mock
 
 import pytest
@@ -241,7 +242,6 @@ def test_fetch_tool_validates_sha_and_syntax(gl_dev_home):
 
 
 def test_install_status_and_uninstall(gl_dev_home, monkeypatch, capsys):
-    home, agents = gl_dev_home["home"], gl_dev_home["agents"]
     monkeypatch.setattr(dev.sys, "platform", "darwin")
     monkeypatch.setattr(dev.time, "sleep", lambda _s: None)
 
@@ -256,27 +256,39 @@ def test_install_status_and_uninstall(gl_dev_home, monkeypatch, capsys):
             return subprocess.CompletedProcess(cmd, 0, stdout="state = running\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    with (
-        mock.patch.object(dev.Path, "exists", return_value=True),
-        mock.patch.object(dev.subprocess, "run", side_effect=fake_run),
-    ):
-        dev.install("devbox", "~/repo")
-        assert (home / "conf.json").is_file()
-        plist_data = plistlib.loads((agents / f"{dev.TUNNEL}.plist").read_bytes())
-        assert "localhost:2222" in " ".join(plist_data["ProgramArguments"])
+    # Use a short tempdir so HOME/ssh/devbox.sock stays under the 100-char Unix socket path check on macOS TMPDIR.
+    short_base = "/tmp" if pathlib.Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="gl-dev-", dir=short_base) as td:
+        root = pathlib.Path(td)
+        home, agents = root / "h", root / "a"
+        home.mkdir()
+        agents.mkdir()
+        monkeypatch.setenv("GREENLIGHT_DEV_HOME", str(home))
+        monkeypatch.setattr(dev, "HOME", home)
+        monkeypatch.setattr(dev, "ME", home / "dev.py")
+        monkeypatch.setattr(dev, "AGENTS", agents)
 
-        ws_dir = home / "ws" / "feat-1"
-        ws_dir.mkdir(parents=True)
-        dev.status()
-        out = capsys.readouterr().out
-        assert "host devbox" in out and "tunnel: up" in out and "greenlight-feat-1: no build yet" in out
+        with (
+            mock.patch.object(dev.Path, "exists", return_value=True),
+            mock.patch.object(dev.subprocess, "run", side_effect=fake_run),
+        ):
+            dev.install("devbox", "~/repo")
+            assert (home / "conf.json").is_file()
+            plist_data = plistlib.loads((agents / f"{dev.TUNNEL}.plist").read_bytes())
+            assert "localhost:2222" in " ".join(plist_data["ProgramArguments"])
 
-        dev.uninstall()
-        assert "Dev copies off" in capsys.readouterr().out
-    assert not home.exists()
+            ws_dir = home / "ws" / "feat-1"
+            ws_dir.mkdir(parents=True)
+            dev.status()
+            out = capsys.readouterr().out
+            assert "host devbox" in out and "tunnel: up" in out and "greenlight-feat-1: no build yet" in out
 
-    with mock.patch.object(dev.Path, "exists", return_value=True), pytest.raises(SystemExit):
-        dev.install("-bad", "/repo")
+            dev.uninstall()
+            assert "Dev copies off" in capsys.readouterr().out
+        assert not home.exists()
+
+        with mock.patch.object(dev.Path, "exists", return_value=True), pytest.raises(SystemExit):
+            dev.install("-bad", "/repo")
 
 
 def test_copy_process_helpers_run_loop_and_main_cli(gl_dev_home):

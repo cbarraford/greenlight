@@ -481,15 +481,19 @@ def test_cli_and_greenlight_integrations(gl_home, tmp_path, monkeypatch, capsys)
     assert rec["screenshots"] == [str(shot)]
     assert "screen-dark.png" in Path(rec["evidence"]).read_text()
 
-    # diag.doctor() includes optional ios check cleanly on macOS & Linux
+    # diag.doctor() includes optional ios check cleanly on macOS & Linux (skipped in quick mode)
     monkeypatch.setattr(diag, "app_path", lambda: gl_home / "no-app.jsonl")
     monkeypatch.setattr(diag, "crash_dir", lambda: gl_home / "crashes")
     with (
         mock.patch.object(diag.sys, "platform", "darwin"),
-        mock.patch.object(diag.subprocess, "run", return_value=_cp(["xcode-select"], 0, "/Applications/Xcode.app/Contents/Developer\n")),
+        mock.patch.object(diag.bins, "find", return_value=None),
+        mock.patch.object(diag.shutil, "which", side_effect=lambda c: "/usr/bin/xcode-select" if c == "xcode-select" else None),
+        mock.patch.object(diag.subprocess, "run", return_value=_cp(["/usr/bin/xcode-select", "-p"], 0, "/Applications/Xcode.app/Contents/Developer\n")),
     ):
-        d = diag.doctor(quick=True)
+        d = diag.doctor(quick=False)
         assert any(c.get("check") == "ios_xcode" and c["ok"] is True for c in d["checks"])
+        dq = diag.doctor(quick=True)
+        assert not any(c.get("check") == "ios_xcode" for c in dq["checks"])
 
     # ade_basement.launch passes GREENLIGHT_SIM_UDID / GREENLIGHT_DERIVED_DATA via tmux -e
     ios.save_workspace_record(dest, {"sim_udid": "UDID-99", "derived_data": "/tmp/dd"})
@@ -508,14 +512,22 @@ def test_cli_and_greenlight_integrations(gl_home, tmp_path, monkeypatch, capsys)
     assert "FAIL: build App" in capsys.readouterr().out
     ios._print_human("test", {"ok": True, "scheme": "App", "secs": 2.0, "tests": {"passed": 4, "failed": 1, "failures": [{"test": "t1", "message": "bad"}]}})
     assert "ok: test App" in capsys.readouterr().out
-    assert ios.main(["doctor", "--cwd", str(dest), "--json"]) in (0, 1)
-    assert "checks" in json.loads(capsys.readouterr().out)
-    assert ios.main(["crashes", "--cwd", str(dest), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["ok"] is True
-    assert ios.main(["cleanup", str(dest), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["ok"] is True
-    assert ios.main(["sim", "env", "--cwd", str(dest)]) == 0
-    capsys.readouterr()
+    def fake_cli_run(argv, **_kw):
+        if argv[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return _cp(argv, 0, _sim_list_json([{"udid": "BASE-1", "name": "iPhone 16", "state": "Shutdown", "isAvailable": True}]))
+        if argv[:3] == ["xcrun", "simctl", "clone"]:
+            return _cp(argv, 0, "CLONED-1\n")
+        return _cp(argv, 0, "")
+
+    with mock.patch.object(ios, "_run", side_effect=fake_cli_run):
+        assert ios.main(["doctor", "--cwd", str(dest), "--json"]) in (0, 1)
+        assert "checks" in json.loads(capsys.readouterr().out)
+        assert ios.main(["crashes", "--cwd", str(dest), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+        assert ios.main(["cleanup", str(dest), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+        assert ios.main(["sim", "env", "--cwd", str(dest)]) == 0
+        capsys.readouterr()
 
 
 def test_ios_error_branches_and_remote_delegation(gl_home, tmp_path, monkeypatch):
