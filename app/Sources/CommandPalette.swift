@@ -470,10 +470,7 @@ enum PaletteBuilder {
         addField("Agent", agentType)
         addField("Host", hostShown)
         addField("Path", path)
-        if let mrRef, !mrRef.isEmpty {
-            let digits = mrRef.trimmingCharacters(in: CharacterSet.decimalDigits.inverted)
-            addField("MR", digits.isEmpty ? mrRef : "\(mrRef) \(digits)")
-        }
+        addField("MR", mrRef)
         addField("MR", mrTitle)
         addField("Target", mrTarget)
         addField("Milestone", mrMilestone)

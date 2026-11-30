@@ -217,10 +217,11 @@ final class PaletteModel: ObservableObject {
             }
 
             if fuzzyScore == nil && fieldScore == nil { continue }
-            if let fs = fuzzyScore, fieldScore.map({ fs >= $0 }) ?? true {
+            if let fs = fuzzyScore, titleMatch != nil || fieldScore == nil {
                 scored.append(PaletteRankedItem(item: item, score: fs, hitIndices: titleMatch?.hits ?? [], viaField: nil, isTopHit: false))
             } else if let hs = fieldScore {
-                scored.append(PaletteRankedItem(item: item, score: hs, hitIndices: [], viaField: via, isTopHit: false))
+                let bestScore = fuzzyScore.map { max($0, hs) } ?? hs
+                scored.append(PaletteRankedItem(item: item, score: bestScore, hitIndices: [], viaField: via, isTopHit: false))
             }
         }
 
