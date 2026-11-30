@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import plistlib
 import subprocess
+import types
 from pathlib import Path
 
 import pytest
@@ -53,6 +54,11 @@ def test_inspect_isolation_env_and_lifecycle(gl_home, tmp_path):
 def test_doctor_macos_and_linux(gl_home, tmp_path, monkeypatch):
     monkeypatch.setattr(macos_app.sys, "platform", "darwin")
     monkeypatch.setattr(macos_app.shutil, "which", lambda t: "/opt/homebrew/bin/tart" if t == "tart" else None)
+    monkeypatch.setattr(
+        macos_app.shutil,
+        "disk_usage",
+        lambda _p: types.SimpleNamespace(total=500 * 10**9, used=100 * 10**9, free=400 * 10**9),
+    )
 
     def fake_run(argv, **_kw):
         if argv[:2] == ["xcode-select", "-p"]:

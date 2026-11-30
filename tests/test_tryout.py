@@ -521,8 +521,9 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     with mock.patch("subprocess.run", side_effect=OSError("no exec")):
         assert tryout._run_gate_cmd(repo, "os", ["x"])["rc"] == 127
 
-    # _capture_uitest_shots on Linux & mocked Darwin
-    assert tryout._capture_uitest_shots(repo, tmp_path / "shots")[2]
+    # _capture_uitest_shots on mocked Linux & mocked Darwin
+    with mock.patch.object(tryout.sys, "platform", "linux"):
+        assert tryout._capture_uitest_shots(repo, tmp_path / "shots")[2]
     (repo / "scripts").mkdir(exist_ok=True)
     (repo / "scripts" / "uitest.py").write_text("# stub\n")
     shot_out = tmp_path / "mac-shots"

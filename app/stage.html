@@ -1146,7 +1146,7 @@ window.stage = {
     const os = arr(list).slice(0, 6).map((t, i) => [str(t).trim(), i]).filter(([t]) => t);  // each keeps its index in the app's list
     if (!os.length) return;
     const row = $("div", "options"); row.setAttribute("role", "group"); row.setAttribute("aria-label", "Options");
-    os.forEach(([t, i]) => { const a = $("a", "option", t); a.href = "greenlight-option:" + i; row.append(a); });
+    os.forEach(([t, i]) => { const a = $("a", "option", t); a.href = "greenlight-option:" + i; a.tabIndex = 0; row.append(a); });
     host.append(row);
     if (host === s) { if (fx.thinking()) fx.reclear(); else fx.ambient(s); }
   },

@@ -532,9 +532,15 @@ def doctor(quick=False):
 
 def _doctor_ios(add, quick=False):
     """Optional iOS toolchain / Mac bridge readiness checks for diag.py doctor."""
+    if quick:
+        return
     if sys.platform == "darwin":
+        exe = shutil.which("xcode-select")
+        if not exe:
+            add("ios_xcode", None, state="missing")
+            return
         try:
-            p = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, timeout=10)
+            p = subprocess.run([exe, "-p"], capture_output=True, text=True, timeout=10)
             dev_dir = p.stdout.strip()
             has_xcode = p.returncode == 0 and ".app/Contents/Developer" in dev_dir
             add("ios_xcode", True if has_xcode else None, state="xcode" if has_xcode else "clt_only" if p.returncode == 0 else "missing")
@@ -546,7 +552,7 @@ def _doctor_ios(add, quick=False):
         mac_host = (cfg.get("ios") or {}).get("mac_host") if isinstance(cfg, dict) else None
     except (OSError, ValueError, AttributeError):
         mac_host = None
-    if mac_host and not quick:
+    if mac_host:
         try:
             import ios_bridge
 
