@@ -144,7 +144,8 @@ RATE_LIMIT_RE = re.compile(r"too many requests|rate limit (?:exceeded|reached)|e
 URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
 # Quoted repo/branch names ('acme/x', "fix-429": no spaces, so contractions and quoted messages stay) and !N / #N refs
 FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
-OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|\bEOF\b", re.I)  # gh / Go's bare network errors
+# gh offline, and Go's dropped connection (`Get "…": EOF`), but not "could not prompt: EOF" or a config parser's EOF
+OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|(?<!prompt):\s*EOF\s*$|^\s*EOF\s*$", re.I | re.M)
 STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
                 504: "transient"}
 RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
@@ -217,6 +218,8 @@ def forge_class(err):
     bare = scrub(err)
     if (code := _http_status(bare)) in STATUS_CLASS:
         return STATUS_CLASS[code]
+    if code and 400 <= code < 500 and code != 403:  # 400, 405, 410, 422...: the forge answered and said no (403: auth or rate)
+        return "rejected"
     if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
         return "not_found"
     if OFFLINE_RE.search(bare):  # gh offline prints only "error connecting to api.github.com"
@@ -286,6 +289,7 @@ def forge_slot(tool, wait=60.0):
 
 
 SLOT_BUSY_TRIES = 2  # a call that found every forge slot busy this many times fails (class busy): local contention, not a 429
+_slots = {"starved": False}  # once a call in this process starved, later ones try once, briefly: waits mustn't stack per project
 
 
 def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
@@ -294,7 +298,8 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
     the caller's limit; every forge slot busy (nothing sent either) gets SLOT_BUSY_TRIES, with no extra sleep."""
     tool = Path(cmd[0]).name
     fails = limited = busy = 0
-    slot_wait = min(float(timeout or 60), 60.0)
+    starved = _slots["starved"]
+    slot_wait = min(float(timeout or 60), 5.0 if starved else 60.0)
     while True:
         d["tries"] = fails + limited + busy + 1
         d.pop("rc", None), d.pop("msg_class", None), d.pop("http_status", None)  # an earlier try's failure isn't this one's
@@ -305,7 +310,8 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
         except SlotBusy as e:
             busy += 1
             d["slot_busy"] = busy
-            if busy >= SLOT_BUSY_TRIES:
+            if busy >= (1 if starved else SLOT_BUSY_TRIES):
+                _slots["starved"] = True
                 d["msg_class"] = "busy"
                 raise _cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="busy") from None
             continue  # it already waited slot_wait
@@ -316,8 +322,8 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
                 raise
             time.sleep(retry_wait(fails - 1))
             continue
-        except OSError as e:
-            cls = diag.classify(e)
+        except OSError as e:  # glab/gh not on PATH is "missing", never the forge's "not_found" (a gone repo)
+            cls = "missing" if tool in FORGE_TOOLS and isinstance(e, FileNotFoundError) else diag.classify(e)
             d.update(msg_class=cls)
             raise _cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=tool, msg_class=cls) from None
         if p.returncode == 0:
@@ -2344,8 +2350,9 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
-FORGE_ANSWERED = frozenset({"not_found", "conflict"})  # failures only a reachable forge returns
-RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy"})
+FORGE_ANSWERED = frozenset({"not_found", "conflict", "rejected"})  # failures only a reachable forge returns
+# Carried forward as a blip; "missing" (glab/gh not on PATH) too: the repo's facts didn't change, this machine did.
+RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy", "missing"})
 # A whole forge failing this way is down, not one repo gone; "busy" (every local forge slot taken) is this machine's queue.
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
@@ -2378,7 +2385,11 @@ def _sync_forge_outage_pings(pairs, failed):
         label = SCAN_TOOLS.get(tool, forge.capitalize())
         key = f"@{forge}-down"
         classes = [failed[p] for p in fpairs if p in failed]
-        if len(classes) == len(fpairs) and any(c in FORGE_OUTAGE_CLASSES for c in classes):
+        answered = len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)  # a listing or a 4xx got through
+        # down: nothing listed, and either the login failed (GitLab 404s private repos to a bad token, so a 404 beside
+        # an auth failure doesn't clear it) or an outage class with no answer at all from the forge
+        if len(classes) == len(fpairs) and ("auth" in classes or
+                                            not answered and any(c in FORGE_OUTAGE_CLASSES for c in classes)):
             if key not in open_pings:
                 cls = _outage_class(classes)
                 why = SCAN_WHY.get(cls, "unreachable")
@@ -2386,8 +2397,7 @@ def _sync_forge_outage_pings(pairs, failed):
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True)
-        elif key in open_pings and (len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)):
-            # the forge answered (a listing, a 404, a conflict): busy slots or a local crash alone prove nothing
+        elif key in open_pings and answered:  # busy slots, a missing glab or a local crash alone prove nothing
             with contextlib.suppress(Exception):
                 resolve(key, f"{label} is responding again")
 
@@ -2400,7 +2410,9 @@ def _outage_class(classes):
 def list_projects(pairs, notify=False, strict=False):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
-    good state, flagged `_stale_forge`. When every listing fails the forge is down for this scan, and that still raises."""
+    good state, flagged `_stale_forge` (or, for a lasting failure, an error row). When every listing fails it raises if the
+    forge looks down (an outage class: auth, network, 429, 5xx, timeout, missing tool) or when `strict` (a one-workspace
+    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead."""
     open_by_branch: dict = {}
     closes: dict = {}
     milestones: dict = {}
@@ -3433,10 +3445,11 @@ def note(name, text):
 SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca", "orca-ide": "Orca",
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
 SCAN_WHY = {"auth": "login expired", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
-            "busy": "calls queued too long on this machine",
+            "busy": "calls queued too long on this machine", "missing": "isn't installed (or not on PATH)",
             "transient": "server error", "permission": "permission denied"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
 SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
+                  "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻"}
 
 

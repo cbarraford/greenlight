@@ -147,7 +147,11 @@ for err, want in (("GraphQL: Could not resolve to a Repository with the name 'ac
                   ('Get "https://gitlab.com/api/v4/projects/1/merge_requests": EOF', "network"),
                   # only space-free quoted names go: a contraction or a quoted message keeps its words
                   ("couldn't connect: connection refused; you're offline", "network"),
-                  ('error: "rate limit exceeded"', "rate_limit")):
+                  ('error: "rate limit exceeded"', "rate_limit"),
+                  # a prompt or a config parser's EOF isn't the network; a 4xx is the forge answering "no"
+                  ("could not prompt: EOF", "other"), ("error: EOF while parsing config.yml", "other"),
+                  ("HTTP 410: Gone (https://api.github.com/repos/o/r/pulls)", "rejected"),
+                  ("HTTP 400: Bad Request", "rejected")):
     assert greenlight.forge_class(err) == want, (err, greenlight.forge_class(err))
 # a 404 whose URL holds "/502/" isn't a transient failure to retry
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="GET https://gitlab.example/api/v4/projects/502/"
@@ -508,11 +512,27 @@ with fake_forge():
 # an open @gitlab-down resolves only once GitLab answered (a listing, or a 404): busy local slots prove nothing
 _pairs = [("gitlab", "acme/widgets"), ("gitlab", "acme/gadgets")]
 for failed, resolves in (({p: "busy" for p in _pairs}, False), ({_pairs[0]: "busy"}, True),
-                         ({p: "not_found" for p in _pairs}, True), ({p: "other" for p in _pairs}, False)):
+                         ({p: "not_found" for p in _pairs}, True), ({p: "other" for p in _pairs}, False),
+                         ({p: "missing" for p in _pairs}, False), ({p: "rejected" for p in _pairs}, True),
+                         ({_pairs[0]: "not_found", _pairs[1]: "network"}, True)):
     with mock.patch.object(greenlight, "pinged", return_value={"@gitlab-down": {}}), \
             mock.patch.object(greenlight, "resolve") as resolved, mock.patch.object(greenlight, "ping"):
         greenlight._sync_forge_outage_pings(_pairs, failed)
     assert resolved.called == resolves, (failed, resolved.call_args)
+# ... and no fresh outage ping when one repo answered 404 while another's connection failed; auth still pings
+for failed, pings in (({_pairs[0]: "not_found", _pairs[1]: "network"}, False), ({p: "network" for p in _pairs}, True),
+                      ({_pairs[0]: "not_found", _pairs[1]: "auth"}, True), ({p: "missing" for p in _pairs}, True)):
+    with mock.patch.object(greenlight, "pinged", return_value={}), mock.patch.object(greenlight, "ping") as pinged:
+        greenlight._sync_forge_outage_pings(_pairs, failed)
+    assert pinged.called == pings, (failed, pinged.call_args)
+# glab off PATH is "missing" (this machine), never "not_found" (a gone repo): rows ride it out, the scan says so
+with mock.patch.object(greenlight.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory")):
+    try:
+        greenlight.run(["glab", "api", "projects"])
+        raise AssertionError("must fail")
+    except RuntimeError as e:
+        assert e._gl_class == "missing", e._gl_class
+assert "missing" in greenlight.RETRYABLE_FORGE_CLASSES and "missing" in greenlight.FORGE_OUTAGE_CLASSES
 # a one-workspace scan that can't read its repo fails, but leaves the dashboard footer (scan_error.json) alone
 (STATE / "scan_error.json").unlink(missing_ok=True)
 with mock.patch.object(greenlight, "scan", side_effect=greenlight._cmd_error("glab: 404", tool="glab", msg_class="not_found")):
@@ -797,6 +817,14 @@ with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}):
         assert "busy" in greenlight.RETRYABLE_FORGE_CLASSES and "busy" not in greenlight.FORGE_OUTAGE_CLASSES
         assert all(c.args[0] <= 0.05 for c in slept.call_args_list), "no backoff sleep after a slot wait"
         assert time.monotonic() - t0 < 0.1 * greenlight.SLOT_BUSY_TRIES + 1 and greenlight._backoff["spent"] == 0.0
+        assert greenlight._slots["starved"]
+        # once starved, the next call in this process tries once with a short wait: waits don't stack per project
+        with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out="ran")), \
+                mock.patch.object(greenlight, "forge_slot", wraps=greenlight.forge_slot) as slots2, \
+                mock.patch.object(greenlight, "_try_slot", return_value=None), contextlib.suppress(RuntimeError):
+            greenlight.run(["glab", "api", "projects"], timeout=45)
+        assert slots2.call_count == 1 and slots2.call_args.kwargs["wait"] == 5.0, slots2.call_args
+        greenlight._slots["starved"] = False
     finally:
         os.close(held[0])
 greenlight._backoff["spent"] = 0.0
