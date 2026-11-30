@@ -1355,6 +1355,7 @@ final class RulesStore: ObservableObject {
     @Published var source = ""
     @Published var builtins = [String: String]()
     @Published var instructions = ""
+    @Published var chatAllow = [String]()  // the rules Chief's Always allow kept (chat-allow.json, chief_perms)
     @Published var notes = [(name: String, text: String)]()
     @Published var note = ""
     @Published var noteText = ""
@@ -1557,6 +1558,7 @@ final class RulesStore: ObservableObject {
             })
         }
         call("instructions-get", "-") { self.instructions = $0["text"] as? String ?? "" }
+        call("chat-allow-list", "-") { self.chatAllow = $0["rules"] as? [String] ?? [] }
         call("memory-list", "-") { self.gotNotes($0) }
     }
     func pick(_ r: String) {
@@ -1691,6 +1693,7 @@ final class RulesStore: ObservableObject {
             if self.repo == r { self.status = "Back to the \(self.source) lifecycle." }
         }
     }
+    func removeChatAllow(_ rule: String) { call("chat-allow-rm", rule) { self.chatAllow = $0["rules"] as? [String] ?? [] } }
     func saveInstructions() { call("instructions-set", "-", instructions) { self.instructions = $0["text"] as? String ?? ""; self.status = "Saved." } }
     func gotNotes(_ j: [String: Any]) {
         notes = ((j["notes"] as? [[String: String]]) ?? []).map { (name: $0["name"] ?? "", text: $0["text"] ?? "") }

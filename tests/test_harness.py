@@ -767,3 +767,13 @@ def test_window_applies_agy_gemini_and_parse_fallback_spec():
     assert harness.parse_fallback_spec(["agy:m", None]) == ("agy:m", None)
     assert harness.parse_fallback_spec(["only-one"]) is None
     assert harness.parse_fallback_spec(123) is None
+
+
+def test_argv_claude_settings_before_allowed_tools(harness_env):
+    prof = {"permissions": {"allow": ["Bash(gh pr view:*)"], "additionalDirectories": ["/w"]}}
+    cmd, _ = harness.argv("claude", "hi", allow=("WebSearch",), settings=prof)
+    i = cmd.index("--settings")
+    assert json.loads(cmd[i + 1]) == prof and i < cmd.index("--allowedTools") and cmd[-2:] == ["--allowedTools", "WebSearch"]
+    assert "--settings" not in harness.argv("claude", "hi", settings=prof, tools=False)[0]  # toolless: no permissions at all
+    assert "--settings" not in harness.argv("codex", "hi", settings=prof)[0]
+    assert "--settings" not in harness.argv("claude", "hi")[0]

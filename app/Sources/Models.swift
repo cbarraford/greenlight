@@ -75,12 +75,17 @@ final class Msg: ObservableObject, Identifiable {
     }
 }
 
-/// A tool call Chief's harness denied for permission (chat.py's `approval` event): approving it runs the next turn with
-/// exactly that call allowed (chat.py send --approve <id>), once.
+/// A tool call Chief's harness denied for permission (chat.py's `approval` event, #292). kind: "exec" (approving it,
+/// Greenlight runs the exact command and hands Chief the output), "rule" (Chief's next Claude turn may make the call),
+/// "blocked" (shown, never approvable). Approved with chat.py send --approve <id> [--always], once.
 struct Approval: Codable, Hashable, Identifiable {
     let id: String
     let tool: String
     let what: String  // the command, or the call's input
+    var kind: String? = nil  // nil: a transcript from before #292 (a rule)
+    var always: [String]? = nil  // the Bash prefix rules Always allow keeps (chief_perms.always_rules)
+    var runnable: Bool { kind != "blocked" }
+    var needsClaude: Bool { kind != "exec" && kind != "blocked" }  // a rule rides on claude's --allowedTools
 }
 
 /// Something greenlight asked that waits in the bell inbox: every ping, and chat replies that end with an Options line.

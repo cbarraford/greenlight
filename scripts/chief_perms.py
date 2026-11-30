@@ -1,0 +1,293 @@
+"""What Chief (the menubar chat's `claude -p`) may do without asking, and what a denied call becomes (#292).
+
+In safe mode (`--permission-mode acceptEdits`, no `harnesses.claude.bypass`) claude auto-allows read-only commands only in
+its working dirs and checks every part of a compound command on its own. A rule for a whole `cd x && y | z` never
+matches. So:
+  profile()       the `--settings` Chief's turns run with: its read dirs (`additionalDirectories`), edits denied there,
+                  read-only forge/git/Greenlight commands, and the user's Always-allow rules.
+  denial_item()   a `permission_denials` entry → the approval card's item: `exec` (Greenlight runs the exact command once
+                  the user approves), `rule` (a scoped --allowedTools rule for the next turn) or `blocked` (no way to allow it).
+  always_rules()  the prefix rules "Always allow" adds for a command, or None when it can't be scoped safely.
+  load_always() / add_always() / remove_always()   the Always-allow store, shared by every window.
+"""
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shlex
+import time
+import urllib.parse
+import uuid
+
+import greenlight
+
+SCRIPTS = os.path.dirname(os.path.realpath(__file__))
+SKILL = os.path.dirname(SCRIPTS)
+EXEC_MAX = 4000  # a longer command can't be shown whole on a card: it's blocked, never run unseen
+CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u0085‎‏  ‪-‮⁦-⁩]")
+# Inside Bash(...) claude splits on parens, globs `*` and fails on a trailing `\`; a `:*` suffix is its prefix form
+RULE_BODY_UNSAFE = re.compile(r"[()*]|\\\Z|" + CTRL_BIDI_RE.pattern)
+PATH_UNSAFE = re.compile(r"[()*,\\\s]|" + CTRL_BIDI_RE.pattern)
+HOST_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z", re.ASCII)
+MCP_TOOL_RE = re.compile(r"mcp__[A-Za-z0-9_-]{1,64}__[A-Za-z0-9_.-]{1,64}\Z", re.ASCII)
+
+FORGE_READS = (("gh", "pr", ("view", "list", "diff", "checks", "status")), ("gh", "issue", ("view", "list", "status")),
+               ("gh", "run", ("view", "list")), ("gh", "repo", ("view",)),
+               ("glab", "mr", ("view", "list", "diff")), ("glab", "issue", ("view", "list")), ("glab", "ci", ("view", "list", "status")))
+GIT_READS = ("log", "status", "diff", "show", "branch", "rev-parse")
+SCRIPT_READS = ("dash.py board", "dash.py forge", "ws_state.py show", "ws_state.py brief", "ws_state.py top",
+                "diag.py summary", "diag.py errors", "diag.py tail", "diag.py doctor", "diag.py bench", "diag.py version",
+                "placement.py list", "greenlight.py scan")
+FILTERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "sort", "uniq", "jq", "cut", "tr", "column", "cat"})
+READ_ONLY_ONE = frozenset({"ls", "pwd", "date", "whoami", "uname", "df", "du", "stat", "file", "which", "realpath", "basename", "dirname"})
+WRAPPERS = frozenset({"bash", "sh", "zsh", "fish", "dash", "env", "xargs", "sudo", "doas", "eval", "exec", "time", "nohup", "nice",
+                      "timeout", "command", "builtin", "source", ".", "ssh", "watch", "parallel", "find", "awk", "sed", "perl", "ruby"})
+INTERPRETERS = frozenset({"python", "python3", "node", "uv", "deno", "bun"})
+SPLIT_OPS = frozenset({"&&", "||", ";", "|"})
+
+
+def home():
+    return str(greenlight.STATE)
+
+
+def _safe_dir(p):
+    return isinstance(p, str) and os.path.isabs(p) and not PATH_UNSAFE.search(p)
+
+
+def worktrees():
+    """Every workspace path on this host's last scan (the BOARD's rows)."""
+    try:
+        with open(os.path.join(home(), "last.json")) as fh:
+            rows = json.load(fh).get("rows") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [r["path"] for r in rows if isinstance(r, dict) and _safe_dir(r.get("path")) and os.path.isdir(r["path"])]
+
+
+def valid_rule(rule):
+    """A rule greenlight may hand claude: Bash with a plain or `:*` prefix body, a WebFetch domain, a Read path, WebSearch, an MCP tool."""
+    if not isinstance(rule, str) or not rule:
+        return False
+    if rule.startswith("Bash(") and rule.endswith(")"):
+        body = rule[5:-1]
+        body = body[:-2] if body.endswith(":*") else body
+        return bool(body.strip()) and not RULE_BODY_UNSAFE.search(body)
+    if rule.startswith("WebFetch(domain:") and rule.endswith(")"):
+        return bool(HOST_RE.fullmatch(rule[16:-1]))
+    if rule.startswith("Read(/") and rule.endswith(")"):
+        p = rule[5:-1]
+        p = p[:-3] if p.endswith("/**") else p
+        return p.startswith("//") and _safe_dir(p[1:])
+    return rule == "WebSearch" or bool(MCP_TOOL_RE.fullmatch(rule))
+
+
+def _read_rules(wts):
+    allow = [f"Bash({cli} {grp} {verb}:*)" for cli, grp, verbs in FORGE_READS for verb in verbs]
+    allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in GIT_READS]
+    allow += [f"Bash(python3 {SCRIPTS}/{s}:*)" for s in SCRIPT_READS] if _safe_dir(SCRIPTS) else []
+    return allow
+
+
+def _deny_rules(wts, extra):
+    """Edits stay with agents and scripts: acceptEdits would otherwise accept them anywhere Chief may read."""
+    globs = [f"{d}/**" for d in (*wts, *extra)]
+    if _safe_dir(SKILL):  # its memory/ notes stay Chief's to write (SKILL.md)
+        globs += [f"{SKILL}/*"] + [f"{SKILL}/{d}/**" for d in ("scripts", "app", "lifecycles", "brand", "tests", "prompts")]
+    if _safe_dir(home()):  # goals.json and the other state files change only through greenlight.py
+        globs += [f"{home()}/*", f"{home()}/auto/**", f"{home()}/diag/**", f"{home()}/history/**"]
+    return [f"{tool}(/{g})" for g in globs for tool in ("Edit", "Write", "NotebookEdit")]
+
+
+def profile(wts=None):
+    """claude's `--settings` for a Chief turn in safe mode (see the module docstring)."""
+    wts = [w for w in (worktrees() if wts is None else wts) if _safe_dir(w)]
+    logs = [os.path.expanduser("~/.claude/projects"), os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")]
+    logs = [d for d in logs if _safe_dir(d) and os.path.isdir(d)]
+    dirs = list(dict.fromkeys(d for d in (SKILL, home(), *wts, *logs) if _safe_dir(d) and os.path.isdir(d)))
+    allow = [r for r in (*_read_rules(wts), *load_always()) if valid_rule(r)]
+    return {"permissions": {"allow": list(dict.fromkeys(allow)), "deny": _deny_rules(wts, logs), "additionalDirectories": dirs}}
+
+
+def _segments(cmd):
+    """The command's simple commands, split on && || ; | (each with whether a pipe feeds it), or None: a redirect,
+    subshell, substitution, background job or anything else shlex can't read plainly."""
+    if "$(" in cmd or "`" in cmd or "\n" in cmd or "<<" in cmd:
+        return None
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        toks = list(lex)
+    except ValueError:
+        return None
+    segs: list[tuple[list[str], bool]] = []
+    cur: list[str] = []
+    piped = False
+    for t in toks:
+        if t in SPLIT_OPS:
+            if not cur:
+                return None
+            segs.append((cur, piped))
+            cur, piped = [], t == "|"
+        elif t and set(t) <= set("();<>&|"):
+            return None
+        else:
+            cur.append(t)
+    if not cur:
+        return None
+    return segs + [(cur, piped)]
+
+
+def _prefix(argv):
+    """`gh pr view 288 --json x` → `gh pr view`; `git -C <wt> log` → `git -C <wt> log`; `python3 s.py sub` → `python3 s.py sub`."""
+    head = argv[0]
+    if "=" in head or head in WRAPPERS:
+        return None
+    if head == "git" and len(argv) >= 4 and argv[1] == "-C" and _safe_dir(argv[2]):
+        return f"git -C {argv[2]} {argv[3]}" if not argv[3].startswith("-") else None
+    if head in INTERPRETERS:
+        if len(argv) < 2 or argv[1].startswith("-") or not _safe_dir(argv[1]):
+            return None
+        sub = len(argv) > 2 and re.fullmatch(r"[a-z][\w-]*", argv[2])
+        return " ".join(argv[:3]) if sub else f"{head} {argv[1]}"
+    words = [head]
+    for a in argv[1:3]:
+        if a.startswith("-") or "/" in a or not re.fullmatch(r"[A-Za-z][\w.:-]*", a):
+            break
+        words.append(a)
+    return " ".join(words) if len(words) > 1 or head in READ_ONLY_ONE else None
+
+
+def always_rules(cmd, dirs=()):
+    """The `Bash(<prefix>:*)` rules that let this command through from now on, [] when it needs none, None when one
+    part can't be scoped (Run once still works)."""
+    segs = _segments(cmd) if isinstance(cmd, str) and len(cmd) <= EXEC_MAX else None
+    if segs is None:
+        return None
+    if any(a[0] == "cd" for a, _ in segs) and any(a[0] == "git" for a, _ in segs):  # claude refuses cd-then-git whatever the rules
+        return None
+    rules = []
+    for argv, piped in segs:
+        if argv[0] == "cd" and len(argv) == 2 and any(os.path.normpath(argv[1]).startswith(d.rstrip("/") + "/") or argv[1] == d for d in dirs):
+            continue
+        if piped and argv[0] in FILTERS:
+            continue
+        p = _prefix(argv)
+        if p is None or RULE_BODY_UNSAFE.search(p):
+            return None
+        rules.append(f"Bash({p}:*)")
+    return list(dict.fromkeys(rules))
+
+
+def _webfetch_item(inp):
+    url = inp.get("url")
+    if not isinstance(url, str) or "\\" in url or CTRL_BIDI_RE.search(url):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname if parsed.scheme in ("http", "https") else None
+        clean = parsed.username is None and parsed.password is None and "@" not in parsed.netloc
+    except ValueError:
+        return None
+    if host and clean and HOST_RE.fullmatch(host):
+        return {"kind": "rule", "rule": f"WebFetch(domain:{host})", "prefix": f"Any WebFetch to {host}", "what": url[:240]}
+    return None
+
+
+def _read_item(tool, inp):
+    p = inp.get("file_path") if tool == "Read" else inp.get("path")
+    if not isinstance(p, str) or not _safe_dir(p):
+        return None
+    p = os.path.normpath(p)
+    rule = f"Read(/{p})" if tool == "Read" else f"Read(/{p}/**)"
+    return {"kind": "rule", "rule": rule, "prefix": "", "what": p if tool == "Read" else f"{p}/** ({tool} {short_json(inp, 120)})"}
+
+
+def short_json(inp, n):
+    return json.dumps(inp)[:n]
+
+
+def denial_item(tool, inp, dirs=()):
+    """One denied call → {"kind", "what", ...}: exec (command, always), rule (rule, prefix) or blocked."""
+    inp = inp if isinstance(inp, dict) else {}
+    item = None
+    if tool == "Bash":
+        cmd = inp.get("command")
+        # approve-what-you-see: a BiDi override or control char could make the card show something other than what runs
+        if isinstance(cmd, str) and cmd.strip() and len(cmd) <= EXEC_MAX and not CTRL_BIDI_RE.search(cmd.replace("\n", "").replace("\t", "")):
+            return {"kind": "exec", "command": cmd, "what": cmd, "always": always_rules(cmd, dirs) or []}
+    elif tool == "WebFetch":
+        item = _webfetch_item(inp)
+    elif tool in ("Read", "Grep", "Glob"):
+        item = _read_item(tool, inp)
+    elif tool == "WebSearch" or (isinstance(tool, str) and MCP_TOOL_RE.fullmatch(tool)):
+        item = {"kind": "rule", "rule": tool, "prefix": f"Allow any {tool} call this turn", "what": short_json(inp, 300)}
+    if item and valid_rule(item["rule"]):
+        return item
+    what = inp.get("command") if tool == "Bash" and isinstance(inp.get("command"), str) else short_json(inp, 300)
+    return {"kind": "blocked", "what": str(what)[:600]}
+
+
+def _store_path():
+    return os.path.join(home(), "chat-allow.json")
+
+
+@contextlib.contextmanager
+def _store_lock():
+    os.makedirs(home(), mode=0o700, exist_ok=True)
+    with open(_store_path() + ".lock", "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _read_store():
+    try:
+        with open(_store_path()) as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    rules = raw.get("rules") if isinstance(raw, dict) else None
+    return [r for r in rules if isinstance(r, dict) and valid_rule(r.get("rule")) and str(r["rule"]).startswith("Bash(")] if isinstance(rules, list) else []
+
+
+def _write_store(rules):
+    path = _store_path()
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o600), "w") as fh:
+            json.dump({"rules": rules}, fh, indent=1)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+def load_always():
+    """The user's Always-allow rules, oldest first."""
+    return [r["rule"] for r in _read_store()]
+
+
+def add_always(rules):
+    """Add Always-allow rules (only valid Bash prefix rules); returns the ones that were new."""
+    new = [r for r in dict.fromkeys(rules or ()) if valid_rule(r) and r.startswith("Bash(")]
+    with _store_lock():
+        cur = _read_store()
+        have = {r["rule"] for r in cur}
+        added = [r for r in new if r not in have]
+        if added:
+            _write_store(cur + [{"rule": r, "at": int(time.time())} for r in added])
+    return added
+
+
+def remove_always(rule):
+    with _store_lock():
+        cur = _read_store()
+        keep = [r for r in cur if r["rule"] != rule]
+        if len(keep) != len(cur):
+            _write_store(keep)
+            return True
+    return False

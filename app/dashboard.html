@@ -4470,7 +4470,7 @@ const DQ_TIERS = [["ask", "Questions and approvals"], ["agent", "Agents waiting"
 const DQ_SNOOZE = 3600e3, DQ_ARM = 5000;
 const DQ_DESTRUCTIVE = /\b(rm|rmdir|dd|mkfs|shred|truncate|kill|pkill|killall|drop|delete|destroy|reset\s+--hard|clean\s+-\w*f|push|merge|rebase|--force)\b/i;
 ui.dq = {open: false, sel: null, idx: 0, skip: [], armed: null, reply: false, done: {}, drafts: {}, t: 0};
-ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what}]}], busy}; null: an older app (the bell's asked only)
+ui.decisions = null;  // mc.decisions: {pings: [{id, text, options, ts, ws, ping}], approvals: [{id, ts, calls: [{tool, what, kind, always}]}], busy}; null: an older app (the bell's asked only)
 function dqSnoozed(){ let m; try { m = JSON.parse(localGet("dqSnooze") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
 function dqSnoozeSigs(){ let m; try { m = JSON.parse(localGet("dqSnoozeSig") || "{}") } catch { m = null } return m && typeof m === "object" ? m : {} }
 function dqSnooze(key, sig){
@@ -4504,13 +4504,16 @@ function dqPingItem(q){
     reply: send};
 }
 function dqApprovalItem(a){
-  const calls = arr(a.calls), risky = calls.some(dqRisky), busy = !!(ui.decisions && ui.decisions.busy), noClaude = !!(ui.decisions && ui.decisions.claude === false);
-  const what = calls.map(c => `${c.tool}: ${c.what}`).join("\n");
+  // kind: exec (Greenlight runs the exact command), rule (allowed on Chief's next Claude turn) or blocked (shown, never approvable)
+  const calls = arr(a.calls), live = calls.filter(c => c.kind !== "blocked"), risky = live.some(dqRisky), busy = !!(ui.decisions && ui.decisions.busy);
+  const noClaude = !!(ui.decisions && ui.decisions.claude === false) && live.some(c => c.kind !== "exec");
+  const always = live.flatMap(c => arr(c.always)), what = calls.map(c => `${c.kind === "blocked" ? "Blocked" : c.tool}: ${c.what}`).join("\n");
   return {key: "a:" + a.id, sig: a.id, tier: "ask", glyph: "needs-fill", tone: "--orange", title: `Chief asks to run ${short(calls.map(c => c.what || c.tool).join(", "), 120)}`,
-    text: what, code: true, meta: "Chief", ts: num(a.ts),
-    note: busy ? "Chief is busy: this unlocks when its turn ends" : noClaude ? "Switch Chief back to Claude to approve & run" : null,
-    actions: [{label: "Approve & run", danger: risky, disabled: busy || noClaude, run: () => post({cmd: "approve", id: a.id})},
-      {label: "Deny", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
+    text: what + (always.length ? `\n\nAlways allow adds: ${always.join(", ")}` : ""), code: true, meta: "Chief", ts: num(a.ts),
+    note: busy ? "Chief is busy: this unlocks when its turn ends" : noClaude ? "Switch Chief back to Claude to approve & run" : !live.length ? "Greenlight can't allow this call" : null,
+    actions: [...(live.length ? [{label: "Approve & run", danger: risky, disabled: busy || noClaude, run: () => post({cmd: "approve", id: a.id})}] : []),
+      ...(always.length ? [{label: "Always allow", danger: risky, disabled: busy || noClaude, run: () => post({cmd: "approve", id: a.id, always: true})}] : []),
+      {label: live.length ? "Deny" : "Dismiss", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
 }
 function dqAgentItem(p){
   const a = p.agent, st = ui.dq.open && dqSel() === "w:" + p.name ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";

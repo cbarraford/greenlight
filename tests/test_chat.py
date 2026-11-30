@@ -2481,95 +2481,123 @@ def test_claude_streamed_text_is_still_spoken_as_it_comes():
     assert spoken_live(n.claude(delta)) == "Three MRs. "
 
 
-def test_denied_calls_become_one_use_approvals(tmp_path, monkeypatch):
+def _isolate_approvals(tmp_path, monkeypatch):
     monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat.chief_perms, "home", lambda: str(tmp_path / "home"))
+    os.makedirs(tmp_path / "home", exist_ok=True)
     monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+
+
+def test_denied_calls_become_one_use_approvals(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    long_cmd = "echo " + "x" * chat.chief_perms.EXEC_MAX
     denials = [
         {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "ORCA_ENVIRONMENT=local orca host list"}},
         {"tool_name": "Bash", "tool_input": {"command": "ORCA_ENVIRONMENT=local orca host list"}},  # duplicate: one item
-        {"tool_name": "Bash", "tool_input": {"command": "echo ) Bash #"}},  # paren breakout refused
-        {"tool_name": "Bash", "tool_input": {"command": "echo (foo"}},  # unbalanced open paren refused
-        {"tool_name": "Bash", "tool_input": {"command": "echo x,Bash,y"}},  # comma refused
-        {"tool_name": "Bash", "tool_input": {"command": "ls *.py"}},  # wildcard refused
-        {"tool_name": "Bash", "tool_input": {"command": "echo hi\nrm -rf /"}},  # multiline refused
-        {"tool_name": "Bash", "tool_input": {"command": "echo hi\\"}},  # trailing backslash refused
-        {"tool_name": "Bash", "tool_input": {"command": "ls \u202e# safe"}},  # BiDi override refused
-        {"tool_name": "Bash", "tool_input": {"command": "ls \x00foo"}},  # NUL byte refused
-        {"tool_name": "Bash", "tool_input": {"command": "ls \x1b[31mfoo"}},  # control char refused
+        {"tool_name": "Bash", "tool_input": {"command": "gh pr view 1 --json title,state | head -3"}},  # comma + pipe: runnable now
+        {"tool_name": "Bash", "tool_input": {"command": "cd /tmp && ls *.py"}},  # compound + glob: Greenlight runs it verbatim
+        {"tool_name": "Bash", "tool_input": {"command": "echo ) Bash #"}},  # no rule is built from it, so no breakout
+        {"tool_name": "Bash", "tool_input": {"command": "echo (foo"}},  # unbalanced paren: runs verbatim, no rule
+        {"tool_name": "Bash", "tool_input": {"command": "echo x,Bash,y"}},  # comma: runs verbatim, no rule
+        {"tool_name": "Bash", "tool_input": {"command": "echo hi\nrm -rf /"}},  # multiline: the card shows every line, no rule
+        {"tool_name": "Bash", "tool_input": {"command": "echo hi\\"}},  # trailing backslash: runs verbatim, no rule
+        {"tool_name": "Bash", "tool_input": {"command": "ls \u202e# safe"}},  # BiDi override: the card could lie, blocked
+        {"tool_name": "Bash", "tool_input": {"command": "ls \x1b[31mfoo"}},  # control char: blocked
+        {"tool_name": "Bash", "tool_input": {"command": "ls \x00foo"}},  # NUL byte: blocked
+        {"tool_name": "Bash", "tool_input": {"command": long_cmd}},  # too long to show whole: blocked
+        {"tool_name": "Bash", "tool_input": {"command": "  "}},  # empty: blocked
         {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com/a"}},
         {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com/b"}},  # same domain: merged into one item
         {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com/a"}},  # exact duplicate suppressed
-        {"tool_name": "WebFetch", "tool_input": {"url": "https://attacker.com\\@trusted.com/secret"}},  # backslash differential refused
-        {"tool_name": "WebFetch", "tool_input": {"url": "file://example.com/etc/passwd"}},  # non-http scheme refused
-        {"tool_name": "WebFetch", "tool_input": {"url": "https://.example.com/x"}},  # leading dot refused
-        {"tool_name": "WebFetch", "tool_input": {"url": "https://../x"}},  # degenerate host refused
-        {"tool_name": "WebFetch", "tool_input": {"url": "https://user:pass@example.com/x"}},  # userinfo refused
-        {"tool_name": "WebFetch", "tool_input": {"url": "https://evil.com/a\r\nFake"}},  # CRLF refused
-        {"tool_name": "WebFetch", "tool_input": {"url": "http://[bad"}},  # malformed IPv6 URL skipped without raising
-        {"tool_name": "Write", "tool_input": {"file_path": "/etc/passwd"}},  # never widen filesystem Write
+        {"tool_name": "WebFetch", "tool_input": {"url": "https://attacker.com\\@trusted.com/secret"}},  # backslash: blocked
+        {"tool_name": "WebFetch", "tool_input": {"url": "file://example.com/etc/passwd"}},  # non-http scheme: blocked
+        {"tool_name": "WebFetch", "tool_input": {"url": "https://someone@example.com/x"}},  # userinfo: blocked
+        {"tool_name": "WebFetch", "tool_input": {"url": "https://.example.com/x"}},  # leading dot: blocked
+        {"tool_name": "WebFetch", "tool_input": {"url": "https://../x"}},  # degenerate host: blocked
+        {"tool_name": "WebFetch", "tool_input": {"url": "https://evil.com/a\r\nFake"}},  # CRLF: blocked
+        {"tool_name": "WebFetch", "tool_input": {"url": "http://[bad"}},  # malformed IPv6 URL: blocked without raising
+        {"tool_name": "Write", "tool_input": {"file_path": "/etc/passwd"}},  # never widen Write: blocked
+        {"tool_name": "Read", "tool_input": {"file_path": "/var/log/x.log"}},  # one exact file
+        {"tool_name": "Read", "tool_input": {"file_path": "relative.txt"}},  # not absolute: blocked
         {"tool_name": "WebSearch", "tool_input": {"query": "greenlight"}},
         {"tool_name": "mcp__demo__ping", "tool_input": {"x": 1}},
-        {"tool_name": "mcp__github", "tool_input": {}},  # bare server wildcard refused
-        {"tool_name": "mcp__", "tool_input": {}},  # empty MCP name refused
-        {"tool_name": "mcp__é__ping", "tool_input": {}},  # non-ASCII MCP name refused
-        {"tool_name": "Bash", "tool_input": {"command": "  "}}, {"tool_name": "bad name()"}, "junk",
+        {"tool_name": "mcp__github", "tool_input": {}},  # bare server wildcard: blocked
+        {"tool_name": "mcp__", "tool_input": {}},  # empty MCP name: blocked
+        {"tool_name": "mcp__é__ping", "tool_input": {}},  # non-ASCII MCP name: blocked
+        {"tool_name": "bad name()"}, "junk",
     ]
     result = {"type": "result", "result": "Denied.", "is_error": False, "permission_denials": denials}
     n = Norm()
     assert [e["e"] for e in n.claude(result)] == ["done"]  # Norm stays pure: automations never write approvals
     assert not os.path.exists(chat.approvals_path())
     items = chat.save_denials(n.denials)
-    assert [i["tool"] for i in items] == ["Bash", "WebFetch", "WebSearch", "mcp__demo__ping"], items
-    assert items[0]["what"] == "ORCA_ENVIRONMENT=local orca host list"
-    assert items[1]["what"] == "Any WebFetch to example.com (https://example.com/a; https://example.com/b)"
-    assert "this turn" in items[2]["what"] and "WebSearch" in items[2]["what"]
-    assert "this turn" in items[3]["what"] and "mcp__demo__ping" in items[3]["what"]
+    execs = [i for i in items if i["kind"] == "exec"]
+    rules = [i for i in items if i["kind"] == "rule"]
+    blocked = [i for i in items if i["kind"] == "blocked"]
+    assert [i["what"] for i in execs] == ["ORCA_ENVIRONMENT=local orca host list", "gh pr view 1 --json title,state | head -3",
+                                          "cd /tmp && ls *.py", "echo ) Bash #", "echo (foo", "echo x,Bash,y", "echo hi\nrm -rf /",
+                                          "echo hi\\"], items
+    assert [i["always"] for i in execs] == [[], ["Bash(gh pr view:*)"]] + [[]] * 6  # only a safely scoped prefix is offered
+    assert [i["what"] for i in rules[:2]] == ["Any WebFetch to example.com (https://example.com/a; https://example.com/b)", "/var/log/x.log"]
+    assert "WebSearch" in rules[2]["what"] and "mcp__demo__ping" in rules[3]["what"]
+    assert len(blocked) == 18 and all("id" in b and "always" not in b for b in blocked)
+    assert {b["tool"] for b in blocked} == {"Bash", "WebFetch", "Write", "Read", "mcp__github", "mcp__", "mcp__é__ping", "bad name()"}
+    assert all(any(c in b["what"] for b in blocked) for c in ("\x00", "\u202e", "\x1b")) and any(b["tool"] == "Write" for b in blocked)
+    assert all(len(b["what"]) <= 600 for b in blocked)
+    with open(chat.approvals_path()) as fh:
+        store = json.load(fh)
+    assert not any(b["id"] in store for b in blocked)  # shown, never approvable
+    assert sorted(r["kind"] for r in store.values()) == ["exec"] * 8 + ["rule"] * 4
+    assert not any(r.get("rule", "").startswith(("Bash(", "Write", "Edit")) for r in store.values())  # a Bash call is never widened into a rule
     assert stat.S_IMODE(os.stat(chat.approvals_path()).st_mode) == 0o600
-    # Empty request returns []
     assert chat.take_approvals(["", "  "]) == []
     # Partial batch failure (one bad id) refuses everything without burning the valid id
-    assert chat.take_approvals([items[0]["id"], "nope"]) == []
-    # Duplicate id deduplicates and consumes once; multi-id consumes atomically with exact persisted rules
-    assert chat.take_approvals([items[0]["id"], items[0]["id"]]) == ["Bash(ORCA_ENVIRONMENT=local orca host list)"]
-    assert chat.take_approvals([items[0]["id"]]) == []  # once only
-    assert chat.take_approvals([items[1]["id"], items[2]["id"], items[3]["id"]]) == [
-        "WebFetch(domain:example.com)", "WebSearch", "mcp__demo__ping"]
-    assert chat.take_approvals([items[1]["id"]]) == []
-    # Expired, NaN, Infinity, far-future, corrupt timestamps, and invalid persisted rules are all rejected
+    assert chat.take_approvals([execs[0]["id"], "nope"]) == []
+    assert chat.take_approvals([execs[0]["id"], blocked[0]["id"]]) == []
+    recs = chat.take_approvals([execs[0]["id"], execs[0]["id"]])
+    assert [(r["kind"], r["command"], r["always"]) for r in recs] == [("exec", "ORCA_ENVIRONMENT=local orca host list", [])]
+    assert chat.take_approvals([execs[0]["id"]]) == []  # once only
+    # A turn that isn't Claude's can't take a rule approval, and that burns nothing
+    assert chat.take_approvals([rules[0]["id"], execs[1]["id"]], rules_ok=False) == []
+    assert [r["kind"] for r in chat.take_approvals([execs[1]["id"]], rules_ok=False)] == ["exec"]
+    assert [r["rule"] for r in chat.take_approvals([i["id"] for i in rules])] == [
+        "WebFetch(domain:example.com)", "Read(//var/log/x.log)", "WebSearch", "mcp__demo__ping"]
+    # Expired, NaN, Infinity, far-future, corrupt timestamps, and tampered records are all rejected
     items2 = chat.save_denials([
         {"tool_name": "Bash", "tool_input": {"command": "echo one"}},
         {"tool_name": "Bash", "tool_input": {"command": "echo two"}},
         {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com/x"}},
         {"tool_name": "WebSearch", "tool_input": {"query": "q"}},
         {"tool_name": "mcp__demo__ping", "tool_input": {}},
+        {"tool_name": "Bash", "tool_input": {"command": "echo three"}},
+        {"tool_name": "Bash", "tool_input": {"command": "echo four"}},
     ])
     with open(chat.approvals_path()) as fh:
         store = json.load(fh)
     store[items2[1]["id"]]["at"] -= chat.APPROVAL_TTL + 1
     store[items2[2]["id"]]["at"] = "corrupt"
     store[items2[3]["id"]]["at"] = float("nan")
-    store[items2[4]["id"]]["rule"] = "Write"  # legacy/tampered unscoped rule refused on read
+    store[items2[4]["id"]]["rule"] = "Write"  # tampered unscoped rule refused on read
+    store[items2[5]["id"]]["always"] = ["Bash(rm:*)", "Write"]  # tampered Always-allow list refused
+    store[items2[6]["id"]]["command"] = "x" * (chat.chief_perms.EXEC_MAX + 1)  # tampered unseen command refused
     store["inf-id"] = {"rule": "WebSearch", "at": float("inf")}
     store["future-id"] = {"rule": "WebSearch", "at": time.time() + 10_000}
+    store["legacy-id"] = {"rule": "Bash(echo legacy)", "at": time.time()}  # #232's records still read as rule approvals
     with open(chat.approvals_path(), "w") as fh:
         json.dump(store, fh)
-    # Partial batch with one expired id refuses without burning the fresh id
     assert chat.take_approvals([items2[0]["id"], items2[1]["id"]]) == []
-    assert chat.take_approvals([items2[1]["id"]]) == []  # expired
-    assert chat.take_approvals([items2[2]["id"]]) == []  # malformed timestamp handled safely
-    assert chat.take_approvals([items2[3]["id"]]) == []  # NaN timestamp rejected
-    assert chat.take_approvals([items2[4]["id"]]) == []  # tampered/legacy rule rejected
-    assert chat.take_approvals(["inf-id"]) == []  # Infinity timestamp rejected
-    assert chat.take_approvals(["future-id"]) == []  # far-future timestamp rejected
-    assert chat.take_approvals([items2[0]["id"]]) == ["Bash(echo one)"]  # fresh id still intact
-    # Missing/corrupt/non-dict approvals.json fails closed
+    for bad in (items2[1], items2[2], items2[3], items2[4], items2[5], items2[6]):
+        assert chat.take_approvals([bad["id"]]) == [], bad
+    assert chat.take_approvals(["inf-id"]) == [] and chat.take_approvals(["future-id"]) == []
+    assert [r["rule"] for r in chat.take_approvals(["legacy-id"])] == ["Bash(echo legacy)"]
+    assert [r["command"] for r in chat.take_approvals([items2[0]["id"]])] == ["echo one"]  # fresh id still intact
     with open(chat.approvals_path(), "w") as fh:
         fh.write("[]")
     assert chat.take_approvals(["abc"]) == []
     with open(chat.approvals_path(), "w") as fh:
         fh.write("{bad")
     assert chat.take_approvals(["abc"]) == []
-    # Merged calls past 600 chars include an explicit omitted-count marker
     many = [{"tool_name": "WebFetch", "tool_input": {"url": f"https://example.com/{i}/" + "a" * 180}} for i in range(6)]
     merged = chat.save_denials(many)
     assert len(merged) == 1 and "… (+" in merged[0]["what"] and "more)" in merged[0]["what"]
@@ -2579,17 +2607,14 @@ def test_denied_calls_become_one_use_approvals(tmp_path, monkeypatch):
 
 
 def test_approval_write_errors_do_not_emit_or_replay(tmp_path, monkeypatch):
-    monkeypatch.setattr(chat, "DIR", str(tmp_path))
-    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    _isolate_approvals(tmp_path, monkeypatch)
     items = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}])
     assert len(items) == 1
     with monkeypatch.context() as mp:
         mp.setattr(chat, "_write_approvals", lambda s: (_ for _ in ()).throw(OSError("disk full")))
         assert chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}]) == []
-    # Even after disk recovers, the superseded approval was removed (fail closed) and cannot replay
-    assert not os.path.exists(chat.approvals_path())
+    assert not os.path.exists(chat.approvals_path())  # the superseded approval was removed (fail closed)
     assert chat.take_approvals([items[0]["id"]]) == []
-    # _write_approvals cleans up its temp file on failure
     with monkeypatch.context() as mp:
         mp.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError("ENOSPC")))
         try:
@@ -2601,18 +2626,18 @@ def test_approval_write_errors_do_not_emit_or_replay(tmp_path, monkeypatch):
 
 
 def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(chat, "DIR", str(tmp_path))
-    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
-    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
-    aid = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}])[0]["id"]
-    # 1. send_turn forwards approve_ids to turn() without burning them early
+    _isolate_approvals(tmp_path, monkeypatch)
+    aid = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q"}}])[0]["id"]
+    # 1. send_turn forwards approve_ids (and --always) to turn() without burning them early
     with monkeypatch.context() as mp:
         seen = {}
-        mp.setattr(chat, "turn", lambda text, *a, **k: seen.update(text=text, approve_ids=k.get("approve_ids")))
+        mp.setattr(chat, "turn", lambda text, *a, **k: seen.update(text=text, approve_ids=k.get("approve_ids"), always=k.get("always")))
         mp.setattr(sys, "stdin", io.StringIO("Approved"))
         chat.send_turn(["send", "--approve", aid], lambda k: aid if k == "--approve" else None)
-        assert seen == {"text": "Approved", "approve_ids": (aid,)}
-        # Empty --approve fails without calling turn()
+        assert seen == {"text": "Approved", "approve_ids": (aid,), "always": False}
+        mp.setattr(sys, "stdin", io.StringIO("Approved"))
+        chat.send_turn(["send", "--approve", aid, "--always"], lambda k: aid if k == "--approve" else None)
+        assert seen["always"] is True
         seen.clear()
         mp.setattr(sys, "stdin", io.StringIO("Approved"))
         chat.send_turn(["send", "--approve", " , "], lambda k: " , " if k == "--approve" else None)
@@ -2621,23 +2646,19 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     events = []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     monkeypatch.setattr(chat, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("run should not be called")))
-    # Busy chat (RESETTING present) must not consume aid
     (tmp_path / chat.RESETTING).write_text("resetting")
     chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "Clear" in events[-1]["text"]
     (tmp_path / chat.RESETTING).unlink()
-    # Busy chat (live ACTIVE_TURN) must not consume aid
     my_birth = chat.auto.process_start(os.getpid())
     (tmp_path / chat.ACTIVE_TURN).write_text(json.dumps({"id": "other", "pid": os.getpid(), "birth": my_birth}))
     chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "Another message" in events[-1]["text"]
     (tmp_path / chat.ACTIVE_TURN).unlink()
-    # Orphaned PIDFILE must not consume aid
     (tmp_path / "pid").write_text(json.dumps({"pid": os.getpid(), "birth": my_birth}))
     chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "Another message" in events[-1]["text"]
     (tmp_path / "pid").unlink()
-    # Delivery cleanup OSError must not consume aid
     delivery = tmp_path / (chat.QUESTION_DELIVERY + chat.scope_suffix())
     delivery.write_text("pending")
     with monkeypatch.context() as mp:
@@ -2645,64 +2666,122 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
         chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "interrupted question" in events[-1]["text"]
     delivery.unlink()
-    # Non-Claude harness must not consume aid
-    chat.turn("Approved", "codex", None, approve_ids=(aid,))
+    chat.turn("Approved", "codex", None, approve_ids=(aid,))  # a rule approval needs Claude
     assert events[-1]["ok"] is False and "Claude" in events[-1]["text"]
-    # Approval is still intact and usable once
-    assert chat.take_approvals([aid]) == ["Bash(orca host list)"]
+    assert [r["rule"] for r in chat.take_approvals([aid])] == ["WebSearch"]
     assert chat.take_approvals([aid]) == []
 
 
-# A fake `claude -p` that is denied its first call and, run with that call allowed, makes it: the approval round trip.
+# A fake `claude -p`: denied a compound command, and fine once Greenlight hands it the approved run's output.
 FAKE_DENIED = """#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 prompt = sys.stdin.read()
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "argv.log"), "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
 if "(Greenlight's watch" in prompt:
     print(json.dumps({"type": "result", "session_id": "s1", "result": "(nothing)", "is_error": False, "duration_ms": 1}))
     sys.exit(0)
-cmd = "ORCA_ENVIRONMENT=local orca host list"
-allowed = sys.argv[sys.argv.index("--allowedTools") + 1:] if "--allowedTools" in sys.argv else []
-ok = "Bash(" + cmd + ")" in allowed
-reply = "Ran it." if ok else "Denied: approve it in the app."
+cmd = "echo greenlight-ok | head -1"
+ok = "APPROVED RUN" in prompt and "(exit 0)\\ngreenlight-ok" in prompt
+reply = "Ran it." if ok else "blocked: " + cmd
 print(json.dumps({"type": "result", "session_id": "s1", "result": reply, "is_error": False, "duration_ms": 1,
                   "permission_denials": [] if ok else [{"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": cmd}}]}))
 """
 
 
-def test_a_denied_call_runs_once_approved(tmp_path, monkeypatch):
-    fake = tmp_path / "claude"
+def _fake_claude(tmp_path, monkeypatch):
+    fake = tmp_path / "bin" / "claude"
+    fake.parent.mkdir()
     fake.write_text(FAKE_DENIED)
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
-    events = []
     monkeypatch.setattr(chat.harness, "binary", lambda n: str(fake))
-    monkeypatch.setattr(chat, "DIR", str(tmp_path))
-    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
-    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat.harness, "conf", lambda n: {})  # safe mode: Chief runs with its permission profile
     monkeypatch.setenv("GREENLIGHT_REQUEST", "")
-    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
-    chat.turn("Create the workspace on this machine", "claude-haiku-5-5", None)
+    return tmp_path / "bin" / "argv.log"
+
+
+def test_a_denied_compound_command_runs_once_approved(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    argv_log = _fake_claude(tmp_path, monkeypatch)
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("Is it ok?", "claude-haiku-5-5", None)
     approval = [e for e in events if e["e"] == "approval"]
-    assert len(approval) == 1 and approval[0]["items"][0]["what"] == "ORCA_ENVIRONMENT=local orca host list", events
+    item = approval[0]["items"][0]
+    assert len(approval) == 1 and item["kind"] == "exec" and item["what"] == "echo greenlight-ok | head -1", events
+    assert item["always"] == ["Bash(echo greenlight-ok:*)"]
+    first = json.loads(argv_log.read_text().splitlines()[0])
+    prof = json.loads(first[first.index("--settings") + 1])["permissions"]
+    assert "Bash(gh pr view:*)" in prof["allow"] and str(tmp_path / "home") in prof["additionalDirectories"]
     # A silent watch turn returning (nothing) must NOT wipe the pending approval on disk
     events.clear()
     chat.turn("(Greenlight's watch, not typed by the user: these workspaces just started needing the user.)", "claude-haiku-5-5", None)
     assert [e["text"] for e in events if e["e"] == "done"] == ["(nothing)"]
     events.clear()
     monkeypatch.setattr(sys, "stdin", io.StringIO("Approved"))
-    aid = approval[0]["items"][0]["id"]
-    chat.send_turn(["send", "--approve", aid], lambda k: aid if k == "--approve" else None)
+    chat.send_turn(["send", "--approve", item["id"], "--always"], lambda k: item["id"] if k == "--approve" else None)
+    steps = [e for e in events if e["e"] in ("step", "step_done") and str(e.get("id", "")).startswith("approved-")]
+    assert [e["e"] for e in steps] == ["step", "step_done"] and steps[1]["ok"] and "greenlight-ok" in steps[1]["out"], events
     assert [e["text"] for e in events if e["e"] == "done"] == ["Ran it."], events
     assert not [e for e in events if e["e"] == "approval"]
-    # Re-using the same approval id fails cleanly
+    assert chat.chief_perms.load_always() == ["Bash(echo greenlight-ok:*)"]  # --always kept the rule...
+    last = json.loads(argv_log.read_text().splitlines()[-1])
+    assert "Bash(echo greenlight-ok:*)" in json.loads(last[last.index("--settings") + 1])["permissions"]["allow"]  # ...and Chief gets it
+    assert "--allowedTools" not in last
     events.clear()
     monkeypatch.setattr(sys, "stdin", io.StringIO("Approved"))
-    chat.send_turn(["send", "--approve", aid], lambda k: aid if k == "--approve" else None)
+    chat.send_turn(["send", "--approve", item["id"]], lambda k: item["id"] if k == "--approve" else None)
     assert events[-1]["ok"] is False and "expired or was already used" in events[-1]["text"]
 
 
+def test_exec_approval_runs_on_any_harness_and_bypass_skips_profile(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    aid = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "echo from-codex"}}])[0]["id"]
+    events, seen = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setenv("GREENLIGHT_REQUEST", "")
+
+    def fake_run(cmd, engine, text, norm, **k):
+        seen.append((engine, text))
+        norm.reply = "ok"
+        norm.pending_done = {"e": "done", "ok": True, "text": "ok", "context": 0, "window": None, "ms": 1}
+        return "s1", None
+    monkeypatch.setattr(chat, "run", fake_run)
+    chat.turn("Approved", "codex", None, approve_ids=(aid,))
+    assert seen and seen[0][0] == "codex" and "(exit 0)\nfrom-codex" in seen[0][1], events
+    monkeypatch.setattr(chat.harness, "conf", lambda n: {"bypass": True})
+    assert chat._chief_settings() is None
+    monkeypatch.setattr(chat.harness, "conf", lambda n: {})
+    assert chat._chief_settings()["permissions"]["additionalDirectories"]
+
+
+def test_run_approved_caps_times_out_and_stops(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    rc, out = chat.run_approved("echo out; echo err >&2; exit 3")
+    assert rc == 3 and out == "out\n\nerr\n" and events[-1]["ok"] is False
+    assert not os.path.exists(chat.PIDFILE)  # unregistered once done
+    assert chat._cap_output("a" * 10) == "a" * 10
+    capped = chat._cap_output("h" * chat.RUN_OUT_MAX + "t" * chat.RUN_OUT_MAX)
+    assert len(capped) < chat.RUN_OUT_MAX + 100 and capped.startswith("h") and capped.endswith("t") and "chars cut" in capped
+    monkeypatch.setattr(chat, "RUN_TIMEOUT", 1)
+    t0 = time.monotonic()
+    rc, out = chat.run_approved("sleep 30")
+    assert "timed out after 1s" in out and time.monotonic() - t0 < 15
+    # Stop during an approved run: the command dies and the turn ends Stopped without reaching Chief
+    monkeypatch.setattr(chat, "RUN_TIMEOUT", 60)
+    monkeypatch.setattr(chat, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("Chief must not run")))
+    aid = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "sleep 30"}}])[0]["id"]
+    import threading
+    threading.Timer(1.0, chat.stop_chat).start()
+    t0 = time.monotonic()
+    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert time.monotonic() - t0 < 15 and events[-1]["e"] == "done" and events[-1]["text"] == "Stopped", events[-3:]
+
+
 def test_stopped_turn_does_not_emit_or_save_approvals(tmp_path, monkeypatch):
-    monkeypatch.setattr(chat, "DIR", str(tmp_path))
-    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    _isolate_approvals(tmp_path, monkeypatch)
     events = []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     denials = [{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}]
@@ -2713,7 +2792,6 @@ def test_stopped_turn_does_not_emit_or_save_approvals(tmp_path, monkeypatch):
             owned=False, had_stale=False, reserved_gen=gen, delivery=str(tmp_path / "del"), token="t1",
             pending_denials=denials,
         )
-        # Generation mismatch (mid-turn Clear) also refuses to save or emit approvals even when owned=True
         chat._finalize_turn_unlocked(
             {"e": "done", "ok": True, "text": "ok", "context": 0, "window": None, "ms": 1},
             owned=True, had_stale=False, reserved_gen="stale-gen", delivery=str(tmp_path / "del"), token="t2",
@@ -2725,15 +2803,13 @@ def test_stopped_turn_does_not_emit_or_save_approvals(tmp_path, monkeypatch):
 
 
 def test_approved_turn_never_replays_allow_on_retry_or_session_loss(tmp_path, monkeypatch):
-    monkeypatch.setattr(chat, "DIR", str(tmp_path))
-    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    _isolate_approvals(tmp_path, monkeypatch)
     monkeypatch.setenv("GREENLIGHT_REQUEST", "")
-    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
     events = []
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
-    # 1. On IGNORED retry: allow is only passed on attempt 1, never replayed on attempt 2, and attempt 1 denials are cleared
     seen_cmds = []
-    aid = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}])[0]["id"]
+    aid = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q"}}])[0]["id"]
+
     def fake_run_retry(cmd, engine, text, norm, **k):
         seen_cmds.append(list(cmd))
         if len(seen_cmds) == 1:
@@ -2748,11 +2824,11 @@ def test_approved_turn_never_replays_allow_on_retry_or_session_loss(tmp_path, mo
     assert len(seen_cmds) == 2
     assert "--allowedTools" in seen_cmds[0] and "--allowedTools" not in seen_cmds[1]
     assert not [e for e in events if e["e"] == "approval"]  # attempt 1 stale denials were cleared
-    # 2. On session-lost error with approve_ids: fails closed instead of spawning a contextless sid=None session
     seen_cmds.clear()
     events.clear()
     (tmp_path / "session-claude").write_text("s-existing")
-    aid2 = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}])[0]["id"]
+    aid2 = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q"}}])[0]["id"]
+
     def fake_run_fail(cmd, engine, text, norm, **k):
         seen_cmds.append(list(cmd))
         return "s-existing", "exit 1"
@@ -2761,8 +2837,8 @@ def test_approved_turn_never_replays_allow_on_retry_or_session_loss(tmp_path, mo
         chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid2,))
     assert len(seen_cmds) == 1  # no second sid=None invocation
     assert events[-1]["ok"] is False
-    # 3. /compact and failed non-watch Claude turns clear superseded approvals on disk
     aid3 = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}])[0]["id"]
+
     def fake_run_compact(cmd, engine, text, norm, **k):
         norm.reply = "Compacted."
         norm.pending_done = {"e": "done", "ok": True, "text": "Compacted.", "context": 0, "window": None, "ms": 1}
@@ -2772,6 +2848,7 @@ def test_approved_turn_never_replays_allow_on_retry_or_session_loss(tmp_path, mo
         chat.turn("", "claude-haiku-5-5", None, compact=True)
     assert chat.take_approvals([aid3]) == []
     aid4 = chat.save_denials([{"tool_name": "Bash", "tool_input": {"command": "orca host list"}}])[0]["id"]
+
     def fake_run_model_err(cmd, engine, text, norm, **k):
         norm.pending_done = {"e": "done", "ok": False, "text": "rate limited", "context": 0, "window": None, "ms": 1}
         return "s1", "model failed"
@@ -2779,6 +2856,17 @@ def test_approved_turn_never_replays_allow_on_retry_or_session_loss(tmp_path, mo
         mp.setattr(chat, "run", fake_run_model_err)
         chat.turn("Next question", "claude-haiku-5-5", None)
     assert chat.take_approvals([aid4]) == []
+
+
+def test_allow_cmd_lists_and_removes(tmp_path, monkeypatch, capsys):
+    _isolate_approvals(tmp_path, monkeypatch)
+    chat.chief_perms.add_always(["Bash(gh pr view:*)"])
+    chat.dispatch(["allow", "list"])
+    assert json.loads(capsys.readouterr().out) == {"rules": ["Bash(gh pr view:*)"]}
+    chat.dispatch(["allow", "rm", "Bash(gh pr view:*)"])
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    chat.dispatch(["allow"])
+    assert json.loads(capsys.readouterr().out) == {"rules": []}
 
 
 def test_live_question_status_gitlab_none_and_atomic_session_permissions(gl_home, monkeypatch):

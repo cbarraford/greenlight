@@ -1809,7 +1809,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if cmd == "queue" { lastQueue = Date(); greenlight.inboxOpen = false }  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
         // The Decision Queue's Approve & run / Deny of a Chief call (the main chat's; the page arms Bash first)
         if cmd == "approve" || cmd == "deny", let id = b["id"] as? String, UUID(uuidString: id) != nil {
-            greenlight.decideApproval(id, approve: cmd == "approve"); pushedDecisions = ""; tick()
+            greenlight.decideApproval(id, approve: cmd == "approve", always: b["always"] as? Bool == true); pushedDecisions = ""; tick()
         }
         if cmd == "context", let items = b["items"] as? [[String: Any]] {
             let c = l?.c ?? greenlight

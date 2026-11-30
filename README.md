@@ -208,6 +208,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/importers.py` | read-only one-shot imports of another ADE's repos and goals |
 | `scripts/external.py` | coding agents running outside Greenlight's tmux, by worktree (passive coexistence) |
 | `scripts/dash.py`, `scripts/chat.py` | the menubar app's backends |
+| `scripts/chief_perms.py` | what the chat's Chief may do without asking in safe mode, what a denied call becomes (Approve & run, Always allow, blocked), and the Always-allow rules (#292) |
 | `scripts/sync.sh` | copies the checkout to a remote host |
 | `scripts/dev.py` | dev copies: the app per worktree, live on your Mac |
 | `scripts/ios.py` | native Swift iOS workbench: per-worktree cloned Simulators, isolated `DerivedData`, compact `xcodebuild`/`xcresult` output, UI driving, visual evidence packs, multiplatform scaffolding, and `devicectl` device deploys (`greenlight.py ios …`) |

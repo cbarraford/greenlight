@@ -363,10 +363,13 @@ struct MsgView: View, Looked {
             }
         }.padding(open ? DS.Space.s12 : DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading).background(box(open))
     }
-    /// The calls the run was denied (chat.py's approval event). Open: a needs banner with each exact call and Approve & run
-    /// (primary) / Deny. Answered: a hairline box saying which.
+    /// The calls the run was denied (chat.py's approval event, #292). Open: a needs banner with each exact call, then
+    /// Approve & run (primary: Greenlight runs a command exactly as shown), Always allow (when chat.py offered prefix rules,
+    /// listed) and Deny. A blocked call shows why, with no button. Answered: a hairline box saying which.
     var approvals: some View {
-        let open = m.decided == nil, d = m.decided ?? "", mark = d == "approved" ? "done" : "close"
+        let open = m.decided == nil, d = m.decided ?? "", mark = d == "approved" || d == "always" ? "done" : "close"
+        let live = m.approvals.filter(\.runnable), keep = live.flatMap { $0.always ?? [] }
+        let off = busy || (!isClaude && live.contains(where: \.needsClaude))
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             if open {
                 if mono { Text("-- needs your approval --").font(chatFace(size: DS.TypeRole.body.size, weight: .bold)).foregroundColor(fg) }
@@ -380,23 +383,44 @@ struct MsgView: View, Looked {
             }
             ForEach(m.approvals) { a in
                 VStack(alignment: .leading, spacing: DS.Space.s4) {
-                    Text(a.tool == "Bash" ? "Run this command" : "Use \(a.tool)").font(ui(DS.TypeRole.caption)).foregroundColor(dim)
-                    Text(a.what).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(open ? fg : dim).textSelection(.enabled)
+                    Text(approvalCaption(a)).font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                    Text(a.what).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(open && a.runnable ? fg : dim).textSelection(.enabled)
                         .lineLimit(open ? nil : 2).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if open && !keep.isEmpty {
+                Text("Always allow keeps: " + keep.map(ruleLabel).joined(separator: ", ")).font(ui(DS.TypeRole.caption)).foregroundColor(dim)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
             if open {
                 HStack(spacing: DS.Space.s8) {
-                    Button { c.approve(m) } label: { chip("Approve & run", true, primary: true, disabled: busy || !isClaude) }.buttonStyle(.plain).disabled(busy || !isClaude).accessibilityLabel("Approve and run")
-                    Button { c.deny(m) } label: { chip("Deny", true, primary: false, disabled: busy) }.buttonStyle(.plain).disabled(busy).accessibilityLabel("Deny")
+                    if !live.isEmpty {
+                        Button { c.approve(m) } label: { chip("Approve & run", true, primary: true, disabled: off) }.buttonStyle(.plain).disabled(off).accessibilityLabel("Approve and run")
+                    }
+                    if !keep.isEmpty {
+                        Button { c.approve(m, always: true) } label: { chip("Always allow", true, primary: false, disabled: off) }.buttonStyle(.plain).disabled(off).accessibilityLabel("Always allow")
+                    }
+                    Button { c.deny(m) } label: { chip(live.isEmpty ? "Dismiss" : "Deny", true, primary: false, disabled: busy) }.buttonStyle(.plain).disabled(busy).accessibilityLabel(live.isEmpty ? "Dismiss" : "Deny")
                 }
             }
         }.padding(open ? DS.Space.s12 : DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading).background(box(open))
     }
+    private func approvalCaption(_ a: Approval) -> String {
+        if !a.runnable { return "Blocked, Greenlight can't allow it: " + (a.tool == "Bash" ? "this command" : a.tool) }
+        return a.tool == "Bash" ? "Run this command" : "Use \(a.tool)"
+    }
+    /// `Bash(gh pr view:*)` → `gh pr view …`: the prefix the user is allowing.
+    private func ruleLabel(_ r: String) -> String {
+        guard r.hasPrefix("Bash("), r.hasSuffix(")") else { return r }
+        let body = String(r.dropFirst(5).dropLast())
+        return body.hasSuffix(":*") ? String(body.dropLast(2)) + " …" : body
+    }
     private func approvalStatus(_ d: String) -> String {
         switch d {
         case "approved": return "You approved"
+        case "always": return "You approved and always allow it"
         case "denied": return "You denied"
+        case "blocked": return "Chief can't do this here"
         case "expired_replaced": return "No longer pending (a newer reply replaced it)"
         case "expired_harness": return "No longer pending (switched away from Claude)"
         case "expired_ttl": return "No longer pending (expired after an hour)"
@@ -2028,6 +2052,16 @@ struct SettingsView: View {
         heading("Instructions", "Standing instructions Greenlight reads in the chat and on every run: how to talk to you, what to never do, what to always check. A repo's own rules live in Repositories › Rules.")
         editor($rs.instructions, "Instructions for Greenlight", height: 380, placeholder: "Reply in short sentences.\nNever push to main without asking.")
         saveRow("Save instructions", rs.saveInstructions) { note("Instructions.md on \(hostLabel)") }
+        box("Always allowed in the chat", aside: "On \(hostLabel)") {
+            if rs.chatAllow.isEmpty {
+                note("None yet. When the chat asks to run a command, Always allow keeps it here, so it runs without asking again.").padding(DS.Space.s12)
+            }
+            ForEach(rs.chatAllow, id: \.self) { r in
+                row(r.hasPrefix("Bash(") && r.hasSuffix(":*)") ? String(r.dropFirst(5).dropLast(3)) + " …" : r, "Runs without asking") {
+                    Button("Remove", role: .destructive) { rs.removeChatAllow(r) }.disabled(rs.busy).accessibilityLabel("Remove \(r)")
+                }
+            }
+        }
     }
 
     /// Settings → Import (#195): another ADE's repos and goals into Greenlight's own engine. Read-only on the other side,

@@ -3,6 +3,7 @@
   argv(name, text, model=, effort=, sid=, system=, stream=, images=) -> (cmd, stdin text)
   images: files codex gets as images (--image); the others read them from the paths the message names
   allow: permission rules the user approved for this one turn (claude's --allowedTools, e.g. "Bash(orca host list)")
+  settings: a JSON settings object for claude (--settings), e.g. the chat's permission profile (chief_perms.profile)
   route(model, default) -> (harness, model or None): which harness runs a model id
 
 Safe by default: claude only accepts edits, codex runs in its workspace-write sandbox, opencode
@@ -118,7 +119,7 @@ def permissions(name):
     return h["bypass"] if conf(name).get("bypass") is True else h["safe"]
 
 
-def argv(name, text, model=None, effort=None, sid=None, system=None, stream=False, images=(), tools=True, allow=()):
+def argv(name, text, model=None, effort=None, sid=None, system=None, stream=False, images=(), tools=True, allow=(), settings=None):
     if name not in H:
         raise ValueError(f"unknown harness {name!r}: one of {', '.join(H)}")
     h = H[name]
@@ -148,6 +149,7 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
     if name == "claude":
         cmd = [b, "-p", *perms, *(["--output-format", "stream-json", "--verbose", "--include-partial-messages"] if stream else []),
                *opt("--append-system-prompt", system), *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
+               *(["--settings", json.dumps(settings)] if settings and tools else []),
                *(["--allowedTools", *allow] if allow and tools else [])]  # last: it takes every argument after it
     elif name == "codex":
         eff = codex_effort(model, effort)

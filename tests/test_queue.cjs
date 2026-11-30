@@ -246,6 +246,25 @@ test("claude: false disables Approve & run with a note while keeping Deny enable
   assert.deepEqual((await posts(page, "approve")).map(m => m.id), [safeId]);
 });
 
+test("#292: an exec call runs on any harness; Always allow posts always; a blocked-only call is dismissed, never approved", async page => {
+  const id = "33333333-4444-5555-6666-777777777777", bid = "44444444-5555-6666-7777-888888888888";
+  await page.evaluate(([id, bid]) => window.mc.decisions({busy: false, claude: false, pings: [], approvals: [
+    {id, ts: 1, calls: [{tool: "Bash", kind: "exec", what: "gh pr view 1 --json a,b | head", always: ["Bash(gh pr view:*)"]}]},
+    {id: bid, ts: 2, calls: [{tool: "Write", kind: "blocked", what: "/etc/x"}]}]}), [id, bid]);
+  await open(page);
+  assert.equal((await sel(page)).key, "a:" + id);
+  assert.equal(await page.isDisabled("#dq .dqsel .dqa .btn[data-i='0']"), false, "exec isn't gated on Claude");
+  assert.match(await page.textContent("#dq .dqsel .dqa .btn[data-i='1']"), /Always allow/);
+  assert.match(await page.textContent("#dq .dqsel"), /Always allow adds: Bash\(gh pr view:\*\)/);
+  await page.keyboard.press("2"); await page.keyboard.press("2");  // a Bash call arms first
+  assert.deepEqual((await posts(page, "approve")).map(m => [m.id, m.always]), [[id, true]]);
+  assert.equal((await sel(page)).key, "a:" + bid, "on to the next");
+  assert.match(await page.textContent("#dq .dqsel .dqa"), /^1Dismiss$/, "one button: no Approve");
+  assert.match(await page.textContent("#dq .dqsel .dqn"), /can't allow/);
+  await page.keyboard.press("1");
+  assert.deepEqual((await posts(page, "deny")).map(m => m.id), [bid]);
+});
+
 test("failed merge, steward, and agent answers restore their items to the queue instead of vanishing", async page => {
   await open(page);
   // Fail waiting agent answer
