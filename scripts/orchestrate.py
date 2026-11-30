@@ -367,12 +367,13 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
             return None
         _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
+        before = local_gates.untracked(path) or set()  # files already there: the gates can't have written them
         res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD", budget=budget)
     except Exception:  # noqa: BLE001 - the verifier or the audit still runs: they check everything a gate would
         return None
     if res["ok"]:
         return None
-    extra = sorted(local_gates.untracked(path) or ())
+    extra = sorted(before & (local_gates.untracked(path) or set()))
     if extra:  # not in the commit, but the gate saw them: a scratch file can be what failed
         res["failed"] = {**res["failed"], "untracked": extra[:10] + (["…"] if len(extra) > 10 else [])}
     return res

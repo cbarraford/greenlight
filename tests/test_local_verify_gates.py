@@ -606,7 +606,7 @@ def test_local_gate_failure_skips_a_dirty_worktree(branch, gl_home):
     _lifecycle(gl_home, "- `unit` — `false`")
     res = orchestrate.local_gate_failure(r)
     assert res["failed"]["untracked"] == ["scripts/wip.py"]
-    assert "may be what failed: scripts/wip.py; delete or commit one" in local_gates.failure_text(res)
+    assert "may be what failed: scripts/wip.py; delete one if so" in local_gates.failure_text(res)
     (branch / "scripts" / "wip.py").unlink()
     assert orchestrate.local_gate_failure(r)["failed"]["name"] == "unit"
 
@@ -718,3 +718,16 @@ def test_a_gate_that_git_rms_a_tracked_file_is_an_edit(branch):
     g = _gate("gitrm", cmd="git rm -q README.md")
     res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
     assert not res["ok"] and res["failed"]["edited"]
+
+
+def test_failure_text_keeps_the_untracked_note_for_an_edited_gate():
+    f = {"name": "fmt", "result": "fail", "rc": 0, "edited": True, "untracked": ["scratch.py"], "tail": "x"}
+    text = local_gates.failure_text({"failed": f})
+    assert "changed files in the worktree" in text and "scratch.py" in text
+
+
+def test_a_failing_gates_own_output_isnt_blamed_as_a_scratch_file(branch, gl_home):
+    _lifecycle(gl_home, f"- `unit` — `{PY} -c \"open('report.xml', 'w').write('x'); raise SystemExit(1)\"`")
+    res = orchestrate.local_gate_failure(_row(branch))
+    assert res["failed"]["name"] == "unit" and "untracked" not in res["failed"]
+    assert "report.xml" not in local_gates.failure_text(res)

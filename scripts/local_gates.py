@@ -466,13 +466,13 @@ def failure_text(res, n=1200):
     if not f:
         return ""
     head = f"local gate `{f['name']}` {'timed out' if f['result'] == 'timeout' else 'failed with exit ' + str(f['rc'])}"
-    if f.get("untracked"):
-        head += (" (untracked files in the worktree, not in the commit, may be what failed: "
-                 f"{', '.join(f['untracked'])}; delete or commit one if so)")
     if f.get("edited"):
         head = (f"local gate `{f['name']}` changed files in the worktree (a check must not edit files): look at `git status`, "
                 "commit the changes if they're right (a formatter's output) or revert them; if the check always edits, "
                 "its lifecycle command needs a check-only mode")
+    if f.get("untracked"):
+        head += (" (untracked files in the worktree, not in the commit, may be what failed: "
+                 f"{', '.join(f['untracked'])}; delete one if so, or gitignore it if a tool writes it)")
     return head + (f":\n{f['tail'][-n:]}" if f.get("tail") else "")
 
 
