@@ -16,8 +16,9 @@ The contract (what core code may ask of a backend; rows are in Orca's worktree/t
     send(handle, text, enter)           type text into a terminal; enter submits it as one message
     launch(worktree_id, agent, prompt)  {"terminal": {handle, …}}: a new agent session in that worktree
     set_goal(worktree_id, goal)         the workspace's goal ("" clears it)
-    remove(worktree_id, force=False)    delete the workspace's worktree (never its branch)
-    create(repo, name, base=None, comment="", agent=None, prompt="")  {"worktree": {id, path}}
+    remove(worktree_id, force=False[, hooks=True])    delete the workspace's worktree (never its branch)
+    create(repo, name, base=None, comment="", agent=None, prompt=""[, hooks=True])  {"worktree": {id, path}}
+                                        hooks: the repo's trusted .greenlight.json setup/teardown (trust.py); `--hooks off` skips
     repos()                             {"repos": [repo row]}
 
 Stdlib only; no greenlight import at module level (greenlight imports this; ade_orca imports greenlight lazily).
@@ -154,13 +155,14 @@ def dispatch(b, *args):
         if "comment" in f:
             b.set_goal(wid, f["comment"] if isinstance(f["comment"], str) else "")
         return {}
+    off = {"hooks": False} if f.get("hooks") == "off" else {}  # --hooks off: the caller ran (or skipped) the repo's hook itself
     if noun == "worktree" and verb == "rm":
-        b.remove(wid, force="force" in f)
+        b.remove(wid, force="force" in f, **off)
         return {"removed": wid}
     if noun == "worktree" and verb == "create":
         comment = f.get("comment")
         return b.create(str(f["repo"]).removeprefix("id:"), f["name"], f.get("base-branch") or f.get("base"),
-                        comment if isinstance(comment, str) else "", f.get("agent") or None, f.get("prompt") or "")
+                        comment if isinstance(comment, str) else "", f.get("agent") or None, f.get("prompt") or "", **off)
     if noun == "repo" and verb == "list":
         return b.repos()
     raise RuntimeError(f"orca {noun} {verb} has no {getattr(b, 'NAME', 'backend')} equivalent")

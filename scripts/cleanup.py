@@ -3,7 +3,8 @@
 
     cleanup.py scan [--json]      # list candidates + kept/skipped workspaces, change nothing
     cleanup.py precheck           # Orca precheck: exit 0 = candidates exist (start the agent), 1 = skip
-    cleanup.py apply [--json]     # remove every candidate via `orca worktree rm`
+    cleanup.py apply [--json]     # remove every candidate via `orca worktree rm` (the repo's approved
+                                  # .greenlight.json teardown runs first: trust.py; a failed one only warns)
 
 A workspace is a candidate when its MR/PR is merged or closed, or is someone else's MR that I've
 approved (or, for a review checkout, one GitLab won't let me approve), or (no MR/PR at all) when the branch tip is already contained in origin/<default branch>.

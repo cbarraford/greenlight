@@ -59,6 +59,7 @@ import decide  # noqa: E402
 import autonomy  # noqa: E402
 import decisions  # noqa: E402
 import lifestage  # noqa: E402
+import trust  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent  # the skill dir: lifecycles/, prompts/, examples/, memory/
@@ -503,12 +504,119 @@ def ref(forge, n):
     return f"#{n}" if forge == "github" else f"!{n}"
 
 
-def lifecycle_file(project):
-    """~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md, else bundled, else default.md."""
+REPO_MAIN: dict[str, tuple[float, str]] = {}  # project -> (when, its main checkout here): scan seeds it, repos.json fills misses
+REPO_MAIN_TTL = 300
+UNTRUSTED: dict[str, dict] = {}  # main checkout -> trust.snapshot of an in-repo playbook held back this run (scan pings them)
+
+
+def repo_main(project):
+    """The main checkout on this machine of `project` (org/repo, a registered repo's name, or a path in a checkout), else
+    None. Always the main checkout (git's common dir), never a worktree: a PR branch can't bring its own playbook."""
+    p = str(project or "").strip()
+    if not p:
+        return None
+    if p.startswith(("/", "~")):
+        return trust.main_of(p)
+    hit = REPO_MAIN.get(p)
+    if hit and time.monotonic() - hit[0] < REPO_MAIN_TTL:
+        return hit[1] or None
+    main = None
+    with contextlib.suppress(Exception):  # an ambiguous or unreadable registry: no in-repo playbook, fail closed
+        import ade_basement
+        main = ade_basement.resolve_saved(p, forge_path=p if "/" in p else None)
+    main = trust.main_of(main) if main else None
+    REPO_MAIN[p] = (time.monotonic(), main or "")
+    return main
+
+
+def seed_mains(projects):
+    """The scan's {repoId: (forge, project)}: each local repo's main checkout, for repo_main (git's word, not the row's)."""
+    now = time.monotonic()
+    for rid, fp in projects.items():
+        if not str(rid).startswith("/"):
+            continue
+        hit = REPO_MAIN.get(fp[1])
+        if hit and hit[1] and now - hit[0] < REPO_MAIN_TTL:
+            continue
+        main = trust.main_of(rid) or ""
+        if main or not hit or now - hit[0] >= REPO_MAIN_TTL:
+            REPO_MAIN[fp[1]] = (now, main)
+
+
+def seed_row_main(row):
+    """Seed REPO_MAIN from a scan row's local path when its project isn't in repos.json (always git's main checkout)."""
+    if (proj := row.get("project")) and str(row.get("path") or "").startswith("/"):
+        seed_mains({row["path"]: (row.get("forge"), proj)})
+
+
+def _lifecycle_names(project):
     parts = [p for p in str(project or "").strip("/").split("/") if p]
-    names = ([f"{'__'.join(parts)}.md"] if len(parts) > 1 else []) + ([f"{parts[-1]}.md"] if parts else [])
-    candidates = [d / n for d in (STATE / "lifecycles", ROOT / "lifecycles") for n in names]
-    return next((f for f in candidates if f.exists()), ROOT / "lifecycles" / "default.md")
+    if str(project or "").startswith(("/", "~")):
+        parts = parts[-1:]  # a checkout's path: its folder is the repo's name
+    return ([f"{'__'.join(parts)}.md"] if len(parts) > 1 else []) + ([f"{parts[-1]}.md"] if parts else [])
+
+
+def _repo_lifecycle(project):
+    """(path, text) of the main checkout's .greenlight/lifecycle.md when you trust it, else None. One you don't (or
+    that changed since) is noted in UNTRUSTED and never read: none of its Run: commands or automerge apply."""
+    main = repo_main(project)
+    snap, ok = trust.trusted(main) if main else (None, False)
+    if not snap or not snap["files"]:
+        return None
+    if not ok:
+        UNTRUSTED[snap["repo"]] = snap
+        return None
+    if trust.LIFECYCLE not in snap["files"]:
+        return None
+    return Path(snap["repo"]) / trust.LIFECYCLE, snap["files"][trust.LIFECYCLE]
+
+
+def lifecycle_source(project):
+    """(file, text, source): ~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md (yours, always trusted), else the
+    repo main checkout's .greenlight/lifecycle.md (only once trust.py allows it), else bundled, else default.md."""
+    names = _lifecycle_names(project)
+    if own := next((f for f in (STATE / "lifecycles" / n for n in names) if f.exists()), None):
+        return own, own.read_text(), "yours"
+    if found := _repo_lifecycle(project):
+        return found[0], found[1], "repo"
+    f = next((f for f in (ROOT / "lifecycles" / n for n in names) if f.exists()), ROOT / "lifecycles" / "default.md")
+    return f, f.read_text(), "default" if f.name == "default.md" else "bundled"
+
+
+def lifecycle_file(project):
+    return lifecycle_source(project)[0]
+
+
+def _repo_prompt_entry(project, kind):
+    main = repo_main(project) if re.fullmatch(r"[\w-]{1,64}", str(kind or "")) else None
+    snap, ok = trust.trusted(main) if main else (None, False)
+    rel = f"{trust.PROMPTS}/{kind}.md"
+    if not snap or rel not in snap["files"]:
+        return None
+    if not ok:
+        UNTRUSTED[snap["repo"]] = snap
+        return None
+    text = snap["files"][rel].strip()
+    return (Path(snap["repo"]) / rel, text) if text else None
+
+
+def repo_prompt(project, kind):
+    """The main checkout's .greenlight/prompts/<kind>.md when you trust its playbook, else None (behind the same gate)."""
+    found = _repo_prompt_entry(project, kind)
+    return found[1] if found else None
+
+
+def repo_prompt_file(project, kind):
+    """Path to the main checkout's trusted .greenlight/prompts/<kind>.md when present, else None."""
+    found = _repo_prompt_entry(project, kind)
+    return found[0] if found else None
+
+
+def warn_untrusted():
+    """Ping once per repo whose committed playbook was held back this run (trust.warn dedups across runs)."""
+    for snap in list(UNTRUSTED.values()):
+        trust.warn(snap, "playbook")
+    UNTRUSTED.clear()
 
 
 BUILTIN = {"mr_open": "An MR exists for the branch.", "ci_green": "The head pipeline succeeded (or there's no CI).",
@@ -528,8 +636,8 @@ SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist)\b[^\n]*$", re.M)
 def lifecycle_doc(project):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, intro, file, source}.
     A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` / `Phase:`."""
-    f = lifecycle_file(project)
-    parts = SECTION_RE.split(f.read_text())
+    f, text, source = lifecycle_source(project)
+    parts = SECTION_RE.split(text)
     head, sections = parts[0], dict[str, str]()
     for i in range(1, len(parts) - 1, 2):  # a section given twice keeps both
         k = parts[i].lower()
@@ -550,7 +658,7 @@ def lifecycle_doc(project):
         re.sub(r"^Options:.*$|\A#.*$", "", head[:first.start()] if first else head, flags=re.M).strip()
     return {"stages": stages, "options": dict(re.findall(r"`(\w+)=?([^`]*)`", m[1])) if m else {},
             "rules": sections.get("rules", ""), "checklist": sections.get("checklist", ""), "intro": intro, "file": str(f),
-            "source": "yours" if f.parent == STATE / "lifecycles" else "default" if f.name == "default.md" else "bundled"}
+            "source": source}
 
 
 def _format_stage(i, s):
@@ -1808,6 +1916,7 @@ def scan(save=True, _backfill_retries=0):
         terminals.setdefault(t["worktreeId"], []).append(t)
 
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
+    seed_mains(projects)
     backfill_before = backfill_revision()
     backfills = backfills_load()
     backfill_read = backfill_revision()
@@ -2024,6 +2133,7 @@ def scan(save=True, _backfill_retries=0):
         for r in rows:
             if r.get("_goal_backfill") and (r.get("mr") or {}).get("ref"):
                 decisions.backfilled_goal(r["id"], r["mr"]["ref"], r["goal"], r.get("project"), r.get("forge"))
+        warn_untrusted()  # a committed playbook held back for want of your approval: ask once
     return result
 
 

@@ -69,6 +69,7 @@ import last_agent  # noqa: E402
 import harness  # noqa: E402
 import lifestage  # noqa: E402
 import placement  # noqa: E402
+import trust  # noqa: E402
 import usage  # noqa: E402
 import ws_state  # noqa: E402
 
@@ -126,9 +127,11 @@ def own_prompt(repo, kind):
     return greenlight.STATE / "prompts" / repo / f"{kind}.md"  # yours, private to this host
 
 
-def prompt_of(repo, kind):
-    """(template, yours): ~/.greenlight/prompts/<repo>/<kind>.md, else the bundled prompts/<kind>.md. {default} in yours pulls that in."""
-    d, f = (PROMPTS / f"{kind}.md").read_text().strip(), own_prompt(repo, kind)
+def prompt_of(repo, kind, project=None):
+    """(template, yours): ~/.greenlight/prompts/<repo>/<kind>.md, else the repo main checkout's .greenlight/prompts/<kind>.md
+    (only once trust.py allows its playbook), else the bundled prompts/<kind>.md. {default} in yours pulls in the one below it."""
+    d = greenlight.repo_prompt(project or repo, kind) or (PROMPTS / f"{kind}.md").read_text().strip()
+    f = own_prompt(repo, kind)
     return (f.read_text().strip().replace("{default}", d), True) if f.exists() else (d, False)
 
 
@@ -192,6 +195,7 @@ def _signoff_move(r):
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
     if nxt.get("owner") != "me" or "signoff" not in (nxt.get("cmd") or []):
         return None
+    greenlight.seed_row_main(r)
     step = nxt.get("step")
     if mr.get("state") == "merged" and step not in greenlight.post_merge(r["project"]):
         return None  # a row from before the lifecycle dropped the step: the next scan says done
@@ -259,6 +263,7 @@ def moves(r, blk=None, card=None, attempts=None):
     )
     on_auto = {} if held_or_parked else autorun().get(repo, {})
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
+    greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])
     vals = dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
                              doc["rules"] or None, doc["checklist"] or None)),
@@ -268,7 +273,7 @@ def moves(r, blk=None, card=None, attempts=None):
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
-            text, own = prompt_of(repo, kind)
+            text, own = prompt_of(repo, kind, r["project"])
             ok = set(COMMON + KINDS[kind])
             text = re.sub(r"\{(\w+)\}", lambda m, ok=ok: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
             text = _strip_ctrl(text)
@@ -1498,8 +1503,13 @@ def tree_rm(path, force=False, teardown=""):
         elif err := hook(teardown, path):
             warn = f"Teardown failed ({err}); deleted anyway"
     # ponytail: only Orca and the Basement honour --force; the other git-backed ADEs still refuse a dirty tree, and that error reaches the page
-    call("worktree", "rm", "--worktree", f"id:{w.get('worktreeId') or w['id']}", *(["--force"] if force else []))
+    call("worktree", "rm", "--worktree", f"id:{w.get('worktreeId') or w['id']}", *(["--force"] if force else []), *page_hooks(call))
     return {"ok": True, **({"warn": warn} if warn else {})}
+
+
+def page_hooks(call):
+    """The native backend's own (trusted) setup/teardown off: the page showed this one and the user chose, above."""
+    return ["--hooks", "off"] if call is ade_call("native") else []
 
 
 def tree_goal(path, goal):
@@ -1671,12 +1681,9 @@ def main_of(path):
 
 
 def hook(cmd, path):
-    """.greenlight.json's setup or teardown: one shell command, run in the worktree. None when it passed, else why not."""
-    try:
-        p = subprocess.run(cmd, shell=True, cwd=path, capture_output=True, text=True, timeout=600)  # noqa: S602
-    except subprocess.TimeoutExpired:
-        return "it ran over 10 minutes"
-    return None if p.returncode == 0 else f"exit {p.returncode}: " + (p.stderr or p.stdout).strip()[-300:]
+    """.greenlight.json's setup or teardown, as the page showed it: one shell command, run in the worktree (trust.run_hook,
+    the headless hooks' runner too). None when it passed, else why not."""
+    return trust.run_hook(cmd, path)
 
 
 def local_twin(w, twins):
@@ -1732,7 +1739,7 @@ def tree_new(path, o):
     if call is greenlight.orca_cli and len(twins) > 1:  # the page sends a path, not a host, and shows its first row (w):
         w = local_twin(w, twins)  # of several, this machine's checkout of that same project
     args = ["worktree", "create", "--repo", f"id:{w['repoId']}", "--name", name,
-            *(["--base-branch", base] if base else []), *(["--comment", goal] if goal else [])]
+            *(["--base-branch", base] if base else []), *(["--comment", goal] if goal else []), *page_hooks(call)]
     if call is greenlight.orca_cli:  # Orca's own CLI skips greenlight.orca: placed the same way; the row is the user's
         # pick when it's the only one there, or this machine's; else it's checked like any create
         args, why = greenlight.place_here(args, picked=len(twins) == 1 or greenlight.is_local(w))
@@ -2907,8 +2914,10 @@ def task_new(repo_name, payload):
         with os.fdopen(fd, "wb") as ff:
             ff.write(raw)
     quoted = request if len(request) <= REQUEST_CAP else request[:REQUEST_CAP] + f"\n[… cut here: the rest is in {d}/request.md]"
+    if str(repo.get("id") or "").startswith("/"):
+        greenlight.seed_mains({repo["id"]: (repo.get("host"), repo["path"])})
     doc, vp = greenlight.lifecycle_doc(repo["path"]), own_prompt(repo["path"].rsplit("/", 1)[-1], "verify")  # as moves() names it
-    verify_path = vp if vp.exists() else PROMPTS / "verify.md"
+    verify_path = vp if vp.exists() else (greenlight.repo_prompt_file(repo["path"], "verify") or PROMPTS / "verify.md")
     standing = (f"\n\nRepo standing rules:\n{doc['rules']}" if doc["rules"] else "") + \
         (f"\n\nDiff-triggered reliability checklist (run every item whose trigger matches your diff):\n{doc['checklist']}" if doc["checklist"] else "")
     brief = (f"Your task in {repo['path']}: {title}. My whole request is below (verbatim in {d}/request.md)."
@@ -3236,7 +3245,8 @@ def settings(op, arg, stdin):
             f.unlink(missing_ok=True)
         elif op != "prompt-get":
             return {"error": f"no op {op}"}
-        return {"kind": kind, "text": f.read_text() if f.exists() else "", "default": (PROMPTS / f"{kind}.md").read_text().strip(),
+        return {"kind": kind, "text": f.read_text() if f.exists() else "",
+                "default": greenlight.repo_prompt(repo, kind) or (PROMPTS / f"{kind}.md").read_text().strip(),
                 "own": f.exists(), "vars": COMMON + KINDS[kind]}
     if op in ("autorun-get", "autorun-set"):  # arg <repo>; set's stdin {kind: gate index}, a kind left out is off
         if not re.fullmatch(r"[\w.-]{1,100}", arg) or arg.startswith("."):
