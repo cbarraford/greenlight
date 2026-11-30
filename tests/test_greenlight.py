@@ -492,6 +492,10 @@ assert p["_approved_by"] == ["alice"] and {"username": "alice"} in p["reviewers"
 # lifecycle on GitHub: gh commands, solo repo asks me to merge, stacked PRs never auto-merge into their base
 gws = lambda goal="Merge MR for #20", project="octo/greenlight": {"project": project, "forge": "github", "goal": goal, "branch": "b"}
 ev = lambda m, w=None: greenlight.evaluate(w or gws(), m, None)
+# greenlight.md puts verified before reviewed: without a SHA-pinned verify pass, it stops at verified first
+e_unv = ev(gh_pr(labels={"nodes": [{"name": "reviewed"}]}))
+assert (e_unv["step"], e_unv["owner"], e_unv["lifecycle"]) == ("verified", "agent", "greenlight.md")
+greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", summary="verified end to end")
 e = ev(gh_pr(isDraft=True))
 assert (e["step"], e["owner"], e["cmd"]) == ("ready", "greenlight", ["gh", "pr", "ready", "23", "-R", "octo/greenlight"])
 assert e["lifecycle"] == "greenlight.md"
@@ -522,13 +526,18 @@ assert (e["owner"], e["cmd"][:3], e["cmd"][-2:]) == ("me", ["gh", "pr", "merge"]
     and "GenuineFix (tests_not_weakened, p=0.93)" in e["action"], e
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": False, "failed": [], "error": "RuntimeError: no diff"}):
     assert ev(gh_pr())["owner"] == "me"  # an audit that couldn't run holds it too
-e = ev(gh_pr(labels={"nodes": [{"name": "tried"}]}))
-assert (e["step"], e["owner"]) == ("reviewed", "agent") and "`reviewed`" in e["action"]  # no merge before the three reviews
-assert ev(gh_pr(labels={"nodes": [{"name": "reviewed"}]}))["step"] == "tried"
+e = ev(gh_pr(labels={"nodes": []}))
+assert (e["step"], e["owner"]) == ("reviewed", "agent") and "`reviewed`" in e["action"]  # verified passed, now needs the three reviews
+# a new head commit invalidates the SHA-pinned verification even if `reviewed` was already labeled
+assert ev(gh_pr(headRefOid="def9999", labels={"nodes": [{"name": "reviewed"}]}))["step"] == "verified"
+greenlight.verify_record("octo/greenlight", 23, "reset")
 with mock.patch.object(greenlight, "lifecycle_opts", return_value={"solo"}):
+    greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc")
     assert ev(gh_pr())["owner"] == "me"  # solo without automerge: the user reviews, then merges
+    greenlight.verify_record("octo/greenlight", 23, "reset")
 with mock.patch.object(greenlight, "lifecycle_opts", return_value={"automerge"}):
     assert ev(gh_pr(), gws(project="someone/tool"))["owner"] == "me"  # automerge with no checking steps (default.md) merges nothing by itself
+greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc")
 assert ev(gh_pr(), gws("Merge MR for #20 (hold)"))["action"].endswith("merge now?")
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": True, "failed": [], "target_oid": "base1"}):
     e = ev(gh_pr(latestOpinionatedReviews={"nodes": [{"state": "APPROVED", "author": {"login": "alice"}}]}), gws(project="someone/tool"))
@@ -571,6 +580,7 @@ assert ev(gh_pr(state="CLOSED"))["owner"] == "done"
 assert ev(gh_pr(author={"login": "alice"}))["action"] == "review it"  # someone else's PR is a review
 assert ev(gh_pr(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN"))["owner"] == "ci"
 assert ev(gh_pr(mergeStateStatus="BLOCKED"))["owner"] == "me"
+greenlight.verify_record("octo/greenlight", 23, "reset")
 # GitLab rows keep glab commands
 assert greenlight.evaluate(ws(), mr(draft=True), None)["cmd"][:3] == ["glab", "mr", "update"]
 
@@ -607,6 +617,7 @@ def fake_pr(project, n, forge="gitlab"):
 def fake_gh(*a):
     return [{"number": 9}] if "ws-old" in a else []
 (greenlight.STATE / "last.json").unlink(missing_ok=True)  # the precheck test above leaves a non-JSON snapshot
+greenlight.verify_record("octo/greenlight", 22, "pass", sha="abc")
 with mock.patch.object(greenlight, "orca", side_effect=fake_orca), mock.patch.object(greenlight, "gh_open_prs", return_value=OPEN), \
         mock.patch.object(greenlight, "mr_details", side_effect=fake_pr), mock.patch.object(greenlight, "gh", side_effect=fake_gh), \
         mock.patch.object(greenlight, "gl", side_effect=AssertionError("GitHub rows must not call GitLab")):
@@ -635,6 +646,7 @@ assert by["ws-issue"]["mr"]["updated_at"] == "2026-11-04T21:09:04Z"  # idle boar
 assert by["ws-issue"]["project"] == "octo/greenlight" and by["ws-issue"]["forge"] == "github"
 page = greenlight.report(res)
 assert ">#23</a>" in page and "Waiting on another MR/PR" in page and "!23" not in page
+greenlight.verify_record("octo/greenlight", 22, "reset")
 
 # cleanup: a merged or closed GitHub PR finishes the workspace like a merged/closed MR; an open one keeps it
 import cleanup

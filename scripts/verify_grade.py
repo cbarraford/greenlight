@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Graded verification rubric, diff-driven tier classifier, PNG diff, and HTML dossier renderer.
+
+    verify_grade.py classify [--base origin/main] [--files F...] [--json]
+    verify_grade.py grade <bundle.json> [--out report.json] [--json]
+    verify_grade.py diff-png <base.png> <head.png> [--json]
+
+Stdlib only, Python 3.10+. No greenlight.py import at module level so greenlight.py can import this cleanly.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import importlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+from typing import Any
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
+
+DEFAULT_PASS_AVG = 4.0
+DEFAULT_FLOOR = 3.0
+SCORE_MIN, SCORE_MAX = 1.0, 5.0
+
+DIMENSIONS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "goal_fit",
+        "title": "Goal & User-Value Fit",
+        "always": True,
+        "rubric": (
+            "Rate how well the tried-out change fulfills the real user goal (not just literal compliance). "
+            "1: broken or misses goal; 2: partial or misleading; 3: works for basic case but rough; "
+            "4: cleanly solves the goal and feels solid; 5: thorough, crisp, and directly improves the workflow."
+        ),
+    },
+    {
+        "key": "surface_realism",
+        "title": "Real-Surface & Edge Resilience",
+        "always": True,
+        "rubric": (
+            "Rate whether the change was proven at the real user surface across edge/error paths (empty, cancel, "
+            "reload, invalid input, dense data) rather than happy-path or mocks alone. "
+            "1: untested or mocked; 2: happy path only; 3: basic surface check with 1 edge; "
+            "4: real surface + multiple edges verified; 5: adversarial/stress/reload edges proven clean."
+        ),
+    },
+    {
+        "key": "ux_craft",
+        "title": "UX & Visual Craft",
+        "always": False,
+        "rubric": (
+            "Rate UI/visual polish against Greenlight's design spec (neutral chrome, hierarchy/squint test, "
+            "light+dark parity, contrast, responsive widths, native feel, zero banned copy/slop). "
+            "1: broken layout or severe regression; 2: noticeable visual/contrast defects; 3: acceptable with minor rough spots; "
+            "4: clean, native-feeling, on-token across themes; 5: crisp, restrained, and cohesive."
+        ),
+    },
+    {
+        "key": "ergonomics",
+        "title": "Ergonomics & Side Effects",
+        "always": True,
+        "rubric": (
+            "Rate responsiveness, keyboard/focus flow, clean state persistence/teardown, and absence of console, "
+            "page, crash, or diagnostic side-effect defects. "
+            "1: crashes or corrupts state; 2: noticeable lag/errors/stale state; 3: works with minor friction; "
+            "4: clean teardown, zero runtime errors, smooth flow; 5: fast, zero side effects, ergonomic."
+        ),
+    },
+    {
+        "key": "proof_completeness",
+        "title": "Proof Completeness",
+        "always": True,
+        "rubric": (
+            "Rate how completely the touched surfaces were actually exercised vs. left unproven. "
+            "1: major touched surfaces skipped; 2: significant unproven gaps; 3: core tested with minor gaps; "
+            "4: all touched surfaces exercised with clear evidence; 5: full diff-matched matrix proven with artifacts."
+        ),
+    },
+)
+
+DIM_MAP = {d["key"]: d for d in DIMENSIONS}
+DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
+UI_TIERS = frozenset({"web", "swift", "macos", "full"})
+_SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
+
+
+def thresholds(config: dict[str, Any] | None = None) -> dict[str, float]:
+    """Active grading thresholds from config['verify'] (clamped to 1.0..5.0)."""
+    v = (config or {}).get("verify") if isinstance(config, dict) else None
+    v = v if isinstance(v, dict) else {}
+    raw_avg = v.get("pass_avg", DEFAULT_PASS_AVG)
+    raw_floor = v.get("floor", DEFAULT_FLOOR)
+    try:
+        pass_avg = max(SCORE_MIN, min(SCORE_MAX, float(raw_avg)))
+    except (TypeError, ValueError):
+        pass_avg = DEFAULT_PASS_AVG
+    try:
+        floor = max(SCORE_MIN, min(pass_avg, float(raw_floor)))
+    except (TypeError, ValueError):
+        floor = min(DEFAULT_FLOOR, pass_avg)
+    return {"pass_avg": round(pass_avg, 2), "floor": round(floor, 2)}
+
+
+def _file_categories(rel: str) -> set[str]:
+    p = rel.replace("\\", "/").lstrip("./")
+    if p.startswith(("app/Sources/", "app/Tests/", "app/Tools/")) or p in ("app/build.sh", "app/bundle.sh", "app/release.sh"):
+        return {"swift"}
+    if (p.startswith(("app/", "brand/")) and p.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and p.endswith(".cjs")):
+        return {"web"}
+    if p.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
+        return {"macos"}
+    if (p.startswith(("scripts/", "tests/")) and p.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or p.endswith(".sh"):
+        return {"python"}
+    if p.endswith((".md", ".txt", ".json", ".toml", ".yml", ".yaml")):
+        return {"docs"}
+    return {"python"}
+
+
+def _pick_tier(cats: set[str]) -> str:
+    if "swift" in cats:
+        return "full" if ("web" in cats or "python" in cats) else "swift"
+    for name in ("macos", "web", "python"):
+        if name in cats:
+            return name
+    return "docs"
+
+
+def classify_diff(files: list[str]) -> dict[str, Any]:
+    """Classify changed file paths into a verification tier, required gates, and required rubric dimensions."""
+    cats: set[str] = set()
+    for f in files or ():
+        if isinstance(f, str) and f.strip():
+            cats.update(_file_categories(f.strip()))
+    cats = cats or {"docs"}
+    tier = _pick_tier(cats)
+    has_swift, has_web, has_py, has_macos = "swift" in cats, "web" in cats, "python" in cats, "macos" in cats
+    gates: list[str] = ["lint"]
+    if has_py or tier == "full":
+        gates.append("test-py")
+    if has_web or has_swift or tier == "full":
+        gates.extend(["test-js", "test-webkit"])
+    if has_swift or tier == "full":
+        gates.extend(["typecheck", "test-swift", "test-ui"])
+    if has_macos:
+        gates.extend(["macos-test", "macos-snap"])
+    dedup_gates = list(dict.fromkeys(gates))
+    ux_required = tier in UI_TIERS
+    req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (ux_required and d["key"] == "ux_craft")]
+    return {
+        "tier": tier,
+        "tiers": sorted(cats),
+        "needs_mac": has_swift or has_web or has_macos,
+        "ux_required": ux_required,
+        "required_gates": dedup_gates,
+        "required_dimensions": req_dims,
+        "file_count": len([f for f in (files or ()) if isinstance(f, str) and f.strip()]),
+    }
+
+
+def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str]:
+    """List changed files relative to `base` plus uncommitted worktree changes."""
+    root = str(cwd)
+    out: set[str] = set()
+    for argv in (
+        ["git", "-C", root, "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "-C", root, "diff", "--name-only"],
+        ["git", "-C", root, "diff", "--cached", "--name-only"],
+        ["git", "-C", root, "ls-files", "--others", "--exclude-standard"],
+    ):
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        if p.returncode == 0:
+            out.update(line.strip() for line in p.stdout.splitlines() if line.strip())
+    return sorted(out)
+
+
+def parse_score_arg(item: str) -> tuple[str, dict[str, Any]]:
+    """Parse CLI `--score dim=4.5[:optional note]` into `(dim, {'score': 4.5, 'note': ...})`."""
+    m = _SCORE_RE.match((item or "").strip())
+    if not m:
+        raise ValueError(f"bad --score {item!r}: expected <dimension>=<1..5>[:<note>]")
+    key, raw_val, note = m.group(1), m.group(2), (m.group(3) or "").strip()
+    if key not in DIM_MAP:
+        raise ValueError(f"unknown rubric dimension {key!r}: choose from {', '.join(DIM_KEYS)}")
+    val = float(raw_val)
+    if not (SCORE_MIN <= val <= SCORE_MAX):
+        raise ValueError(f"score for {key} out of range ({val}): must be between {SCORE_MIN} and {SCORE_MAX}")
+    entry: dict[str, Any] = {"score": round(val, 2)}
+    if note:
+        entry["note"] = note[:240]
+    return key, entry
+
+
+def normalize_scores(raw: Any) -> dict[str, dict[str, Any]]:
+    """Normalize dict or CLI string list into `{dim: {'score': float, 'note'?: str}}`."""
+    if not raw:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            k, v = parse_score_arg(str(item))
+            out[k] = v
+        return out
+    if not isinstance(raw, dict):
+        raise ValueError("scores must be a dict or list of dim=score strings")
+    for k, v in raw.items():
+        if k not in DIM_MAP:
+            raise ValueError(f"unknown rubric dimension {k!r}: choose from {', '.join(DIM_KEYS)}")
+        if isinstance(v, dict):
+            if "score" not in v:
+                raise ValueError(f"missing 'score' for dimension {k}")
+            val = float(v["score"])
+            note = str(v.get("note") or "").strip()[:240]
+        else:
+            val, note = float(v), ""
+        if not (SCORE_MIN <= val <= SCORE_MAX):
+            raise ValueError(f"score for {k} out of range ({val}): must be between {SCORE_MIN} and {SCORE_MAX}")
+        out[k] = {"score": round(val, 2), **({"note": note} if note else {})}
+    return out
+
+
+def normalize_gates(raw: Any) -> list[dict[str, Any]]:
+    """Normalize hard-gate results into `[{name, ok, secs?, detail?}]`."""
+    if not raw:
+        return []
+    out: list[dict[str, Any]] = []
+    for g in raw:
+        if not isinstance(g, dict) or not str(g.get("name") or "").strip():
+            continue
+        item: dict[str, Any] = {"name": str(g["name"]).strip()[:64], "ok": bool(g.get("ok"))}
+        if g.get("secs") is not None:
+            item["secs"] = round(float(g["secs"]), 2)
+        if g.get("detail"):
+            item["detail"] = str(g["detail"]).strip()[:240]
+        out.append(item)
+    return out
+
+
+def evaluate_grade(
+    scores: Any = None,
+    gates: Any = None,
+    unproven: Any = (),
+    defects: Any = (),
+    tier: str = "",
+    requested_verdict: str = "auto",
+    config: dict[str, Any] | None = None,
+    strict_unproven: bool = True,
+) -> dict[str, Any]:
+    """Evaluate hard gates + rubric scores + unproven gaps into an enforced verdict and scorecard."""
+    th = thresholds(config)
+    norm_scores = normalize_scores(scores)
+    norm_gates = normalize_gates(gates)
+    unp = [str(u).strip() for u in (unproven or ()) if str(u).strip()]
+    defs = [str(d).strip() for d in (defects or ()) if str(d).strip()]
+    failed_gates = [g["name"] for g in norm_gates if not g["ok"]]
+    vals = [(k, v["score"]) for k, v in norm_scores.items()]
+    avg = round(sum(s for _, s in vals) / len(vals), 2) if vals else None
+    min_dim, min_score = min(vals, key=lambda x: x[1]) if vals else (None, None)
+    below_floor = [(k, s) for k, s in vals if s < th["floor"]]
+    req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (tier in UI_TIERS and d["key"] == "ux_craft")]
+    missing_dims = [k for k in req_dims if k not in norm_scores] if norm_scores else []
+
+    if failed_gates:
+        computed, reason = "fail", f"hard gate failed: {', '.join(failed_gates[:4])}"
+    elif below_floor:
+        bad = ", ".join(f"{k}={s:g}" for k, s in below_floor)
+        computed, reason = "fail", f"below floor ({th['floor']:g}): {bad}"
+    elif unp and strict_unproven:
+        computed, reason = "uncertain", f"unproven gap blocks automerge ({len(unp)} item{'s' if len(unp) != 1 else ''})"
+    elif avg is not None and avg < th["pass_avg"]:
+        computed, reason = "uncertain", f"borderline grade {avg:.2f}/5 (< {th['pass_avg']:g} ship bar)"
+    elif missing_dims:
+        computed, reason = "uncertain", f"incomplete rubric: missing {', '.join(missing_dims)}"
+    elif avg is not None or norm_gates:
+        computed = "pass"
+        reason = f"grade {avg:.2f}/5 (all gates green)" if avg is not None else "all hard gates green"
+    else:
+        computed = requested_verdict if requested_verdict in ("pass", "fail", "uncertain") else "uncertain"
+        reason = "ungraded verdict"
+
+    req = (requested_verdict or "auto").strip().lower()
+    if req == "auto":
+        verdict = computed
+    elif req == "fail":
+        verdict = "fail"
+    elif req == "uncertain":
+        verdict = "fail" if computed == "fail" else "uncertain"
+    elif req == "pass":
+        # Never allow an agent to rubber-stamp a failed hard gate, sub-floor score, borderline average, or strict unproven gap.
+        verdict = computed if (norm_scores or failed_gates or (unp and strict_unproven and bool(tier))) else "pass"
+    else:
+        raise ValueError(f"bad requested verdict {requested_verdict!r}")
+
+    return {
+        "verdict": verdict,
+        "computed_verdict": computed,
+        "average": avg,
+        "min_score": min_score,
+        "lowest_dim": min_dim,
+        "scores": norm_scores,
+        "gates": norm_gates,
+        "failed_gates": failed_gates,
+        "below_floor": [{"dim": k, "score": s} for k, s in below_floor],
+        "missing_dims": missing_dims,
+        "unproven_count": len(unp),
+        "defect_count": len(defs),
+        "thresholds": th,
+        "reason": reason,
+    }
+
+
+def _evidence_context(bundle: dict[str, Any]) -> str:
+    """Compact JSON state fed to decide.batch() for calibrated rubric scoring."""
+    summary = {
+        "goal": str(bundle.get("goal") or "")[:600],
+        "tier": bundle.get("tier") or "",
+        "diff_files": (bundle.get("diff_files") or [])[:40],
+        "gates": normalize_gates(bundle.get("gates")),
+        "scenarios": (bundle.get("scenarios") or [])[:15],
+        "observations": str(bundle.get("observations") or "")[:3000],
+        "defects": (bundle.get("defects") or [])[:20],
+        "unproven": (bundle.get("unproven") or [])[:20],
+        "telemetry": bundle.get("telemetry") or {},
+        "screenshots_count": len(bundle.get("screenshots") or []),
+    }
+    return json.dumps(summary, indent=1)
+
+
+def grade_bundle(
+    bundle: dict[str, Any],
+    decide_mod: Any = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Grade an evidence bundle using explicit scores and/or System One (`decide.batch`) calibrated rubrics."""
+    diff_files = bundle.get("diff_files") or []
+    info = classify_diff(diff_files) if diff_files else {"tier": str(bundle.get("tier") or ""), "required_dimensions": list(DIM_KEYS)}
+    tier = str(bundle.get("tier") or info["tier"])
+    req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (tier in UI_TIERS and d["key"] == "ux_craft")]
+    scores = normalize_scores(bundle.get("scores"))
+    provider = str(bundle.get("grader_provider") or ("manual" if scores else ""))
+    uncalibrated = False
+
+    missing = [k for k in req_dims if k not in scores]
+    if missing:
+        try:
+            dec = decide_mod or importlib.import_module("decide")
+            qs = {k: {"type": "score", "rubric": DIM_MAP[k]["rubric"]} for k in missing}
+            ans = dec.batch(_evidence_context(bundle), qs)
+            for k in missing:
+                item = ans.get(k) if isinstance(ans, dict) else None
+                if not isinstance(item, dict) or item.get("provider") == "local":
+                    uncalibrated = True
+                    continue
+                raw_s = max(0.0, min(1.0, float(item.get("score", 0.5))))
+                scores[k] = {"score": round(1.0 + 4.0 * raw_s, 2), "note": f"calibrated ({item.get('provider')})"}
+                provider = str(item.get("provider") or provider)
+        except Exception:  # noqa: BLE001 - grading degrades to uncalibrated rather than crashing
+            uncalibrated = True
+
+    ev = evaluate_grade(
+        scores=scores,
+        gates=bundle.get("gates"),
+        unproven=bundle.get("unproven"),
+        defects=bundle.get("defects"),
+        tier=tier,
+        requested_verdict="auto",
+        config=config,
+        strict_unproven=True,
+    )
+    if uncalibrated and ev["verdict"] == "pass":
+        ev["verdict"] = "uncertain"
+        ev["reason"] = "grader uncalibrated (no System One model configured; supply explicit --score or configure decide.py)"
+    return {
+        **ev,
+        "tier": tier,
+        "runner": str(bundle.get("runner") or "local"),
+        "provider": provider or ("local" if uncalibrated else "manual"),
+        "uncalibrated": uncalibrated,
+        "scenarios": bundle.get("scenarios") or [],
+        "telemetry": bundle.get("telemetry") or {},
+        "screenshots": bundle.get("screenshots") or [],
+        "comparisons": bundle.get("comparisons") or [],
+        "defects": bundle.get("defects") or [],
+        "unproven": bundle.get("unproven") or [],
+        "summary": str(bundle.get("summary") or ev["reason"]),
+    }
+
+
+# ---- Pure-stdlib PNG pixel-diff helper (8-bit RGB / RGBA) ----
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+
+
+def _unfilter_scanline(ftype: int, raw: bytes, prev: bytearray, bpp: int) -> bytearray:
+    n = len(raw)
+    out = bytearray(n)
+    if ftype == 0:
+        out[:] = raw
+    elif ftype == 1:
+        for i in range(n):
+            out[i] = (raw[i] + (out[i - bpp] if i >= bpp else 0)) & 0xFF
+    elif ftype == 2:
+        for i in range(n):
+            out[i] = (raw[i] + prev[i]) & 0xFF
+    elif ftype == 3:
+        for i in range(n):
+            a = out[i - bpp] if i >= bpp else 0
+            out[i] = (raw[i] + ((a + prev[i]) >> 1)) & 0xFF
+    elif ftype == 4:
+        for i in range(n):
+            a = out[i - bpp] if i >= bpp else 0
+            c = prev[i - bpp] if i >= bpp else 0
+            out[i] = (raw[i] + _paeth(a, prev[i], c)) & 0xFF
+    else:
+        raise ValueError(f"unsupported PNG filter {ftype}")
+    return out
+
+
+def _decode_png_rgb(path: str | Path) -> tuple[int, int, int, bytes] | None:
+    """Decode an 8-bit non-interlaced RGB(2) or RGBA(6) PNG into `(w, h, bpp, pixels)`, or None."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, ihdr, idat = 8, None, bytearray()
+    while pos + 12 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(chunk) == 13:
+            ihdr = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if not ihdr:
+        return None
+    w, h, depth, ctype_id, comp, filt, interlace = ihdr
+    if depth != 8 or ctype_id not in (2, 6) or comp != 0 or filt != 0 or interlace != 0:
+        return None
+    bpp = 3 if ctype_id == 2 else 4
+    stride = w * bpp
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
+        return None
+    if len(raw) < h * (stride + 1):
+        return None
+    prev = bytearray(stride)
+    pixels = bytearray(h * stride)
+    for y in range(h):
+        row_off = y * (stride + 1)
+        cur = _unfilter_scanline(raw[row_off], raw[row_off + 1 : row_off + 1 + stride], prev, bpp)
+        pixels[y * stride : (y + 1) * stride] = cur
+        prev = cur
+    return w, h, bpp, bytes(pixels)
+
+
+def png_diff_pct(path_a: str | Path, path_b: str | Path, tol: int = 4) -> float | None:
+    """Percent of pixels differing by more than `tol` per channel between two same-size 8-bit RGB/RGBA PNGs."""
+    a, b = _decode_png_rgb(path_a), _decode_png_rgb(path_b)
+    if not a or not b or a[:3] != b[:3]:
+        return None
+    w, h, bpp, pa = a
+    pb = b[3]
+    total = w * h
+    if total == 0:
+        return 0.0
+    if pa == pb:
+        return 0.0
+    diff = 0
+    for off in range(0, len(pa), bpp):
+        if any(abs(pa[off + c] - pb[off + c]) > tol for c in range(bpp)):
+            diff += 1
+    return round(100.0 * diff / total, 2)
+
+
+# ---- Standalone HTML Try-Out Dossier Renderer ----
+
+def _safe_img(path_str: Any) -> str | None:
+    if not isinstance(path_str, str):
+        return None
+    s = path_str.strip()
+    if not s or "://" in s or s.lstrip().startswith(("//", "data:")):
+        return None
+    return s if Path(s).suffix.lower() in _SAFE_IMG_EXTS else None
+
+
+def _rel_img(path_str: str, base_dir: Path) -> str:
+    return os.path.relpath(path_str, base_dir) if os.path.isabs(path_str) else path_str
+
+
+def _render_gates_html(gates: list[dict[str, Any]]) -> str:
+    if not gates:
+        return ""
+    e = html.escape
+    rows = []
+    for g in gates:
+        pill = "<span class='pill ok'>PASS</span>" if g.get("ok") else "<span class='pill bad'>FAIL</span>"
+        secs = f"{g['secs']:.1f}s" if isinstance(g.get("secs"), (int, float)) else "—"
+        detail = e(str(g.get("detail") or ""))
+        rows.append(f"<tr><td>{pill}</td><td><code>{e(str(g['name']))}</code></td><td class=num>{secs}</td><td class=mut>{detail}</td></tr>")
+    return f"<section><h2>Hard Gates</h2><table><thead><tr><th>Status</th><th>Gate</th><th class=num>Time</th><th>Detail</th></tr></thead><tbody>{''.join(rows)}</tbody></table></section>"
+
+
+def _render_rubric_html(scores: dict[str, dict[str, Any]], grade_meta: dict[str, Any]) -> str:
+    if not scores:
+        return ""
+    e = html.escape
+    floor = float((grade_meta.get("thresholds") or {}).get("floor", DEFAULT_FLOOR))
+    rows = []
+    for dim in DIMENSIONS:
+        k = dim["key"]
+        if k not in scores:
+            continue
+        sc = float(scores[k]["score"])
+        note = e(str(scores[k].get("note") or ""))
+        pct = max(0.0, min(100.0, (sc / SCORE_MAX) * 100.0))
+        bar_col = "#dc2626" if sc < floor else "#ea580c" if sc < DEFAULT_PASS_AVG else "#16a34a"
+        rows.append(
+            f"<div class=rrow><div class=rhead><span>{e(dim['title'])}</span><strong>{sc:.1f}/5</strong></div>"
+            f"<div class=track><div class=fill style='width:{pct:.0f}%;background:{bar_col}'></div></div>"
+            + (f"<div class=rnote>{note}</div>" if note else "")
+            + "</div>"
+        )
+    avg = grade_meta.get("average")
+    hdr = f"Rubric Scorecard — {avg:.2f}/5" if isinstance(avg, (int, float)) else "Rubric Scorecard"
+    return f"<section><h2>{e(hdr)}</h2>{''.join(rows)}</section>"
+
+
+def _render_scenarios_html(scenarios: list[Any]) -> str:
+    if not scenarios:
+        return ""
+    e = html.escape
+    rows = []
+    for item in scenarios:
+        if isinstance(item, dict):
+            ok = item.get("ok")
+            pill = "<span class='pill ok'>PASS</span>" if ok is True else "<span class='pill bad'>FAIL</span>" if ok is False else "<span class='pill mid'>INFO</span>"
+            rows.append(f"<tr><td>{pill}</td><td>{e(str(item.get('name') or item.get('scenario') or ''))}</td><td class=mut>{e(str(item.get('note') or item.get('observed') or ''))}</td></tr>")
+        else:
+            rows.append(f"<tr><td><span class='pill mid'>CHECK</span></td><td colspan=2>{e(str(item))}</td></tr>")
+    return f"<section><h2>Acceptance Scenarios</h2><table><tbody>{''.join(rows)}</tbody></table></section>"
+
+
+def _render_telemetry_html(telemetry: dict[str, Any]) -> str:
+    if not isinstance(telemetry, dict) or not telemetry:
+        return ""
+    e = html.escape
+    tiles = "".join(
+        f"<div class=tile><div class=tval>{e(str(v))}</div><div class=tlbl>{e(str(k).replace('_', ' '))}</div></div>"
+        for k, v in telemetry.items()
+    )
+    return f"<section><h2>Runtime Telemetry</h2><div class=tiles>{tiles}</div></section>"
+
+
+def _render_shots_html(rec: dict[str, Any], out_dir: Path) -> str:
+    e = html.escape
+    parts: list[str] = []
+    comps = [c for c in (rec.get("comparisons") or []) if isinstance(c, dict)]
+    comp_cards = []
+    for c in comps:
+        base_s, head_s = _safe_img(c.get("base")), _safe_img(c.get("head"))
+        if not (base_s and head_s):
+            continue
+        label = e(str(c.get("label") or Path(head_s).name))
+        pct = c.get("diff_pct")
+        badge = f" · diff {pct:.2f}%" if isinstance(pct, (int, float)) else ""
+        comp_cards.append(
+            f"<div class=comp><div class=chead><strong>{label}</strong><span class=mut>{badge}</span></div>"
+            f"<div class=cgrid>"
+            f"<figure><img src='{e(_rel_img(base_s, out_dir))}' alt='base {label}'><figcaption>Base</figcaption></figure>"
+            f"<figure><img src='{e(_rel_img(head_s, out_dir))}' alt='head {label}'><figcaption>Head</figcaption></figure>"
+            f"</div></div>"
+        )
+    if comp_cards:
+        parts.append(f"<section><h2>Before vs. After Screenshots</h2>{''.join(comp_cards)}</section>")
+    shots = [s for raw in (rec.get("screenshots") or []) if (s := _safe_img(raw))]
+    if shots:
+        figs = "".join(
+            f"<figure><img src='{e(_rel_img(s, out_dir))}' alt='{e(Path(s).name)}'><figcaption>{e(Path(s).name)}</figcaption></figure>"
+            for s in shots
+        )
+        parts.append(f"<section><h2>Screenshots</h2><div class=sgrid>{figs}</div></section>")
+    return "".join(parts)
+
+
+def render_dossier_html(project: str, iid: Any, rec: dict[str, Any], out_path: Path, max_rounds: int = 3) -> str:
+    """Write a standalone HTML try-out & verification dossier and return its path string."""
+    e = html.escape
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    v = str(rec.get("verdict") or "unknown")
+    col = {"pass": "#16a34a", "fail": "#dc2626", "uncertain": "#ea580c"}.get(v, "#64748b")
+    raw_gm = rec.get("grade")
+    grade_meta: dict[str, Any] = raw_gm if isinstance(raw_gm, dict) else {}
+    avg = grade_meta.get("average")
+    badge_txt = f"{v.upper()} · {avg:.2f}/5" if isinstance(avg, (int, float)) else v.upper()
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rec.get("ts") or time.time()))
+    meta_bits = [when, f"sha <code>{e((rec.get('sha') or 'none')[:12])}</code>", f"round {int(rec.get('round') or 0)}/{max_rounds}"]
+    if rec.get("tier"):
+        meta_bits.append(f"tier <code>{e(str(rec['tier']))}</code>")
+    if rec.get("runner"):
+        meta_bits.append(f"runner <code>{e(str(rec['runner']))}</code>")
+    if grade_meta.get("provider"):
+        meta_bits.append(f"grader <code>{e(str(grade_meta['provider']))}</code>")
+    lst = lambda title, xs: f"<section><h2>{title}</h2><ul>{''.join(f'<li>{e(str(x))}</li>' for x in xs)}</ul></section>" if xs else ""
+    body = "".join([
+        f"<section><h2>Summary</h2><p>{e(rec.get('summary') or '(no summary)')}</p></section>",
+        _render_rubric_html(rec.get("scores") or grade_meta.get("scores") or {}, grade_meta),
+        _render_gates_html(rec.get("gates") or grade_meta.get("gates") or []),
+        _render_scenarios_html(rec.get("scenarios") or []),
+        _render_telemetry_html(rec.get("telemetry") or {}),
+        _render_shots_html(rec, out_path.parent),
+        lst("Defects", rec.get("defects")),
+        lst("Could not prove", rec.get("unproven")),
+    ])
+    out_path.write_text(f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Verification: {e(project)} #{e(str(iid))}</title><style>
+:root{{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--line:#e7e5e4;--card:#fff;--trk:#e7e5e4}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#0c0a09;--fg:#f5f5f4;--mut:#a8a29e;--line:#292524;--card:#1c1917;--trk:#292524}}}}
+body{{margin:0;padding:24px 16px;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}}
+main{{max-width:920px;margin:auto}}h1{{margin:0 0 6px;font-size:20px}}.meta{{color:var(--mut);margin-bottom:16px}}
+.badge{{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;color:#fff;background:{col};margin-right:8px}}
+section{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}}
+h2{{font-size:15px;margin:0 0 10px}}code{{font-size:12px}}ul{{margin:0;padding-left:18px}}.mut{{color:var(--mut)}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}}
+.num{{text-align:right;font-variant-numeric:tabular-nums}}.pill{{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600}}
+.pill.ok{{background:#dcfce7;color:#166534}}.pill.bad{{background:#fee2e2;color:#991b1b}}.pill.mid{{background:#ffedd5;color:#9a3412}}
+.rrow{{margin-bottom:10px}}.rhead{{display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px}}
+.track{{height:7px;background:var(--trk);border-radius:999px;overflow:hidden}}.fill{{height:100%;border-radius:999px}}
+.rnote{{font-size:12px;color:var(--mut);margin-top:3px}}.tiles{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}}
+.tile{{border:1px solid var(--line);border-radius:8px;padding:8px 10px}}.tval{{font-size:18px;font-weight:600;font-variant-numeric:tabular-nums}}.tlbl{{font-size:12px;color:var(--mut)}}
+.sgrid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}}.cgrid{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
+.comp{{margin-bottom:12px}}.chead{{font-size:13px;margin-bottom:6px}}
+figure{{margin:0}}figure img{{max-width:100%;border-radius:6px;border:1px solid var(--line)}}figcaption{{font-size:12px;color:var(--mut);margin-top:4px}}
+</style></head><body><main>
+<h1><span class=badge>{e(badge_txt)}</span>{e(project)} #{e(str(iid))}</h1>
+<div class=meta>{' · '.join(meta_bits)}</div>
+{body}
+</main></body></html>""")
+    return str(out_path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="verify_grade.py", description="Graded verification rubric and diff classifier")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_cl = sub.add_parser("classify")
+    p_cl.add_argument("--base", default="origin/main")
+    p_cl.add_argument("--cwd", default=".")
+    p_cl.add_argument("--files", nargs="*")
+    p_cl.add_argument("--json", action="store_true")
+
+    p_gr = sub.add_parser("grade")
+    p_gr.add_argument("bundle", help="Path to evidence bundle JSON")
+    p_gr.add_argument("--out", default="", help="Optional path to write grade report JSON")
+    p_gr.add_argument("--json", action="store_true")
+
+    p_dp = sub.add_parser("diff-png")
+    p_dp.add_argument("base_png")
+    p_dp.add_argument("head_png")
+    p_dp.add_argument("--tol", type=int, default=4)
+    p_dp.add_argument("--json", action="store_true")
+
+    a = ap.parse_args(argv)
+    if a.cmd == "classify":
+        files = a.files if a.files is not None else diff_files_git(a.cwd, a.base)
+        res = classify_diff(files)
+        print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "grade":
+        with diag.span("verify_grade", op="grade"):
+            bundle = json.loads(Path(a.bundle).read_text())
+            res = grade_bundle(bundle)
+            if a.out:
+                Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+                Path(a.out).write_text(json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("verdict") == "pass" else 1
+    pct = png_diff_pct(a.base_png, a.head_png, tol=a.tol)
+    res = {"ok": pct is not None, "diff_pct": pct}
+    print(json.dumps(res, indent=2))
+    return 0 if pct is not None else 1
+
+
+if __name__ == "__main__":
+    diag.install("verify_grade")
+    sys.exit(main())

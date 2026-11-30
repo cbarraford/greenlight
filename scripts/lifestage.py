@@ -214,11 +214,31 @@ def self_test(r):
     return {k: rec.get(k) for k in ("sha", "cmd", "exit", "ts")} | {"ok": rec.get("exit") == 0, "fresh": fresh}
 
 
+def scenarios_save(where, items, goal=""):
+    """Pin acceptance scenarios for a workspace before verification so the verifier must exercise them."""
+    clean = [str(x).strip()[:240] for x in (items or ()) if str(x).strip()]
+    data = {"goal": " ".join(str(goal or "").split()), "items": clean[:12]}
+    save("scenarios", where, data)
+    return data
+
+
+def scenarios_for(r):
+    """Pinned acceptance scenarios for workspace row `r`, or None."""
+    rec = record("scenarios", r)
+    if not rec or not isinstance(rec.get("items"), list):
+        return None
+    return rec
+
+
 def checks(r):
     """Evidence for the sub-stages the forge can't show: 1.3's preflight verdict (while the goal is the one judged), 2.3's self-test."""
     pf = record("preflight", r)
     same = pf and pf.get("goal") == " ".join(str(r.get("goal") or "").split())
-    return {"done_condition": pf if same else None, "self_test": self_test(r)}
+    out = {"done_condition": pf if same else None, "self_test": self_test(r)}
+    sc = scenarios_for(r)
+    if sc and sc.get("items"):
+        out["scenarios"] = sc["items"]
+    return out
 
 
 def selftest(cmd, cwd="."):
@@ -478,10 +498,41 @@ def of(r):
     return now(life, ag.get("state"), "logged out" in (r.get("next") or {}).get("action", ""), block_of(r, blocks()), ag.get("asking"))
 
 
+def _scenarios_cli(argv):
+    """lifestage.py scenarios [--set <scenario>...] [--clear] [--json]: pin or list acceptance scenarios for this worktree."""
+    root = _git(".", "rev-parse", "--show-toplevel")
+    if "--clear" in argv:
+        f = _file("scenarios", root)
+        f.unlink(missing_ok=True)
+        print(json.dumps({"cleared": True}))
+        return 0
+    items = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--set" and i + 1 < len(argv):
+            items.append(argv[i + 1])
+            i += 2
+        else:
+            i += 1
+    if items:
+        rec = scenarios_save(root, items)
+        print(json.dumps(rec, indent=1))
+        return 0
+    rec = scenarios_for({"path": root}) or {"items": []}
+    if "--json" in argv:
+        print(json.dumps(rec, indent=1))
+    else:
+        for idx, s in enumerate(rec.get("items") or [], 1):
+            print(f"{idx}. {s}")
+    return 0
+
+
 def main():
     if sys.argv[1:2] == ["selftest"]:
         cmd = sys.argv[2:][sys.argv[2:3] == ["--"]:]
         sys.exit(selftest(cmd) if cmd else "usage: lifestage.py selftest [--] <test command...>")
+    if sys.argv[1:2] == ["scenarios"]:
+        sys.exit(_scenarios_cli(sys.argv[2:]))
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     found = [(r, of(r)) for r in rows() if not args or r["name"] in args or r["id"] in args]
     if "--json" in sys.argv:
