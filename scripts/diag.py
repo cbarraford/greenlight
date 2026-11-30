@@ -9,6 +9,7 @@
     diag.py doctor                                          setup checks: forge auth, agent CLIs, disk, the automations timer
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, schema, compat, protocol}: the app checks it matches
+    diag.py bench [--since 30d] [--json]                    the outcome scorecard per harness, model, step and repo (bench.py)
 
 Events go to $GREENLIGHT_HOME/diag/events.jsonl, and the app's own events go to ~/Library/Logs/Greenlight/app.jsonl.
 Both files rotate at 5 MB and keep three old copies. Nothing is uploaded.
@@ -170,6 +171,49 @@ def h(value):
         return next((d[i:i + 10] for i in range(len(d) - 9) if not d[i:i + 10].isdigit()), d[:10])
     except OSError:
         return None
+
+
+def step_token(step):
+    """(step, step_h) for an event: a built-in step verbatim, any other name as "custom" plus its hash."""
+    if not step:
+        return None, None
+    return (step, None) if step in STEPS else ("custom", h(step))
+
+
+REMOTE_RE = re.compile(r"(?:@|://)[^/:]+[:/](.+?)(?:\.git)?/?$")
+
+
+def repo_of(path):
+    """The forge project ("owner/repo") of the checkout at `path`, from its origin remote: what scan rows call `project`,
+    so a repo_h from here matches one from a row. None when it isn't a git checkout or has no origin."""
+    if not path:
+        return None
+    try:
+        p = subprocess.run(["git", "-C", str(path), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = REMOTE_RE.search(p.stdout.strip()) if p.returncode == 0 else None
+    return m[1] if m else None
+
+
+def toplevel(path="."):
+    """The checkout's root, resolved: the worktree a wt_h names (orchestrate.py hashes a row's path the same way)."""
+    try:
+        p = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return os.path.realpath(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
+
+
+# what each agent CLI sets in its tools' environment; the rest (agy, pi) are attributed through the worktree's dispatch instead
+HARNESS_ENV = (("CLAUDECODE", "claude"), ("CODEX_THREAD_ID", "codex"), ("CODEX_SANDBOX", "codex"),
+               ("GEMINI_CLI", "gemini"), ("OPENCODE", "opencode"))
+
+
+def harness_env(env=None):
+    """The agent CLI this process runs under, from the variable each one sets for its tools; None when it's none of them."""
+    env = os.environ if env is None else env
+    return next((name for var, name in HARNESS_ENV if env.get(var)), None)
 
 
 def classify(text):
@@ -768,6 +812,9 @@ def main(argv=None):
     b.add_argument("--out", help="a file, or - for stdout (default: a new file in $GREENLIGHT_HOME/diag)")
     sub.add_parser("doctor").add_argument("--quick", action="store_true", help="no network checks")
     sub.add_parser("version")
+    bn = sub.add_parser("bench")
+    bn.add_argument("--since", default="30d")
+    bn.add_argument("--json", action="store_true", help="one JSON object (default: the same, indented)")
     r = sub.add_parser("report")
     r.add_argument("--title", default="")
     r.add_argument("--body-file", help="the description: a file, or - for stdin")
@@ -783,6 +830,11 @@ def main(argv=None):
     elif a.cmd == "version":
         import update  # lazy: update imports diag
         print(json.dumps(update.version_info()))
+    elif a.cmd == "bench":
+        import bench  # lazy: diag.py runs alone too (update.py's smoke test)
+        with span("bench"):
+            out = bench.compute(since(a.since))
+        print(json.dumps(out) if a.json else json.dumps(out, indent=1))
     elif a.cmd == "doctor":
         d = doctor(a.quick)
         print(json.dumps(d, indent=1))

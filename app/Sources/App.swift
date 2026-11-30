@@ -1869,6 +1869,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 from.evaluateJavaScript("window.mc && \(cb)(\(js))")  // safety-ok: safeJSON is a JSON literal
             })
         }
+        // The Stats sheet: diag.py bench over 7 or 30 days on the window's host, repo names resolved there (dash.py stats).
+        if cmd == "stats" {
+            let window = (b["window"] as? String) == "30d" ? "30d" : "7d"  // an allowlist: nothing the page sends reaches the shell
+            var out = ""
+            ssh("\(pyCmd(on: winHost))/dash.py stats --since \(window)", on: winHost, onLine: { out += $0 }, onExit: { code in
+                let js = safeJSON(out, fallback: ["window": window, "error": "\(hostDisplayName(winHost)) didn't answer (exit \(code))"])
+                from.evaluateJavaScript("window.mc && mc.stats(\(js))")  // safety-ok: safeJSON is a JSON literal
+            })
+        }
         // Share log…'s Copy and Save as file…: text the page already redacted (logshare).
         if cmd == "copyText", let text = b["text"] as? String {
             NSPasteboard.general.clearContents(); NSPasteboard.general.setString(String(text.prefix(4 << 20)), forType: .string)

@@ -13,6 +13,7 @@ python3 scripts/diag.py summary              # version, env, config shape, error
 python3 scripts/diag.py errors --since 24h   # failures grouped by component, kind, exception type, class and code location
 python3 scripts/diag.py tail -n 50 [--kind cmd] [--since 1h] [--run ID]   # raw events, oldest first
 python3 scripts/diag.py doctor               # setup checks: glab/gh auth, agent CLIs, disk, automations timer, dead pid files
+python3 scripts/diag.py bench --since 30d    # scorecard per harness/model/step/repo_h: first-pass audit, verify grade, rounds, retries, dwell, spend
 ```
 
 Use `uv run --no-project python` in place of `python3` when uv is there. On a remote host (the app's `GREENLIGHT_HOST`), run these on
@@ -34,6 +35,10 @@ the host: the checkout is `~/.claude/skills/greenlight`.
   `automation` events (and `auto/runs.jsonl`) carry `in_tokens`, `out_tokens` and `cost_cents`; only Claude reports a cost.
   `in_tokens` counts cache reads and sums every request of the turn, so it runs far above `context` (one request's size).
   A resumed Codex turn is its thread's total minus the one in its rollout before the turn; none if that's unreadable.
+- `bench` (scripts/bench.py; the Center's Stats sheet is `dash.py stats`, the same with repo names resolved locally) joins
+  `orch` dispatches (`harness`, `step`, `repo_h`, `wt_h`, `mrid_h`), `audit` spans (`harness` from the agent CLI's env, `wt_h`),
+  `verify` (`score`), `step_move` (a workspace leaving a step: `step`, `to`, `secs` spent there), `auto/runs.jsonl` and
+  `decisions.jsonl` (step and time only). Every rate sits beside its `n`; cost is only Claude's own `cost_cents`, never an estimate.
 
 **How to read it**
 - Every event has `ts`, `v` (git short SHA), `comp` (the script, or `app`), `run`, `pid` and `kind`.

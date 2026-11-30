@@ -120,7 +120,21 @@ def decide_choice(state, question, options, context=""):
 KNOWN_STEPS = frozenset(greenlight.BUILTIN) | {"plan", "parked", "done", "automation", "goal", "freeform", "review", "error"}
 
 
-def log(entry):
+AGENT_TOKENS = frozenset({"claude", "codex", "opencode", "pi", "gemini", "agy"})
+
+
+def _dispatch_diag(entry, row):
+    """A dispatch's attribution for diag.py bench: the agent it went to (from `did`), and the row's repo and worktree, hashed."""
+    words = str(entry.get("did") or "").split(" ")
+    agent = words[1] if len(words) > 1 and words[0] == "dispatched" and words[1] in AGENT_TOKENS else None
+    if not row:
+        return {"harness": agent}
+    path, iid = row.get("path"), (row.get("mr") or {}).get("iid")
+    return {"harness": agent, "repo_h": diag.h(row.get("project")), "wt_h": diag.h(os.path.realpath(path)) if path else None,
+            "mrid_h": diag.h(f"{row.get('project')}#{iid}") if iid else None}  # as greenlight.py's verify event hashes its MR
+
+
+def log(entry, row=None):
     LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
         os.chmod(LOG.parent, 0o700)
@@ -133,7 +147,7 @@ def log(entry):
     else:
         step_tok, step_h = "custom", diag.h(raw_step)
     diag.event("orch", did=str(entry.get("did") or "").split(" ")[0], ws_h=diag.h(entry.get("ws")), mr_h=diag.h(entry.get("mr")),
-               ok=entry.get("ok"), step=step_tok, step_h=step_h)
+               ok=entry.get("ok"), step=step_tok, step_h=step_h, **_dispatch_diag(entry, row))
 
 
 def ref_of(r):
@@ -652,7 +666,7 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
                                      step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
             ws_state.save(c)
         _resolve_rereview_ping(key, f"dispatched {agent} to fix contracts")
-        log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True})
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True, "step": "review"}, row=r)
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
     if harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: ")) or re.search(
             r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
@@ -1578,7 +1592,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                             ws_state.save(current_peer)
                             if latest_verdict.get("ping_key"):
                                 greenlight.resolve(latest_verdict["ping_key"], "superseded by retry answer on linked workspace")
-                log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"]})
+                log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"]}, row=r)
                 ws_state.record_activity(key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
                                          step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
                                          target=(r.get("mr") or {}).get("target_branch") or "",

@@ -350,7 +350,10 @@ def execute(name):
                     elif engine == provider(a) and a.get("model"):
                         rec["model"] = a["model"]
             rec["secs"] = int(time.time() - start)
+            if a.get("cwd") and (repo_h := diag.h(diag.repo_of(os.path.expanduser(a["cwd"])))):
+                rec["repo_h"] = repo_h  # its repo, hashed: diag.py bench's spend by repo
             diag.event("automation", name_h=diag.h(name), status=rec["status"], engine=rec.get("engine"), model=rec.get("model"),
+                       repo_h=rec.get("repo_h"),
                        in_tokens=rec.get("in_tokens"), out_tokens=rec.get("out_tokens"), cost_cents=rec.get("cost_cents"), secs=time.time() - start,
                        msg_class=diag.classify(rec.get("summary", "")) if rec["status"] == "failed" else None)
             with (DIR / "runs.jsonl").open("a") as fh:
