@@ -707,7 +707,7 @@ def push_scan_stale(path, row, execute=False):
     forge MR head or target that moved since it, or (fetchable) origin refs behind the forge. Only ever a reason to refresh;
     the gate's own checks still decide."""
     mr = row.get("mr") or {}
-    if not str(row.get("goal") or "").strip():
+    if not str(row.get("goal") or "").strip() or row.get("_stale_forge"):  # a forge read failed: its MR facts can't be trusted
         return True
     if not (row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch")):
         return False
@@ -1561,6 +1561,9 @@ def main(argv=None):
         try:
             if not str(row.get("goal") or "").strip():
                 raise RuntimeError(f"no principal goal for {path} in the latest scan")
+            if row.get("_stale_forge"):  # without its MR facts the gate would skip the head/target/fork checks
+                raise RuntimeError(f"the latest scan couldn't read this workspace's repo ({row.get('_stale_class') or 'error'}); "
+                                   "fix access or wait for the forge, then rescan before the push audit")
             dirty = git(path, "status", "--porcelain=v1", "--untracked-files=all")
             if dirty is None or dirty.strip():
                 raise RuntimeError(f"worktree is not clean in {path}; commit changes before the push audit")

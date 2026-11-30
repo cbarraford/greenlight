@@ -142,6 +142,9 @@ RATE_LIMIT_RE = re.compile(r"too many requests|rate limit (?:exceeded|reached)|e
                            r"secondary rate limit|API rate limit|requested too many times|(?:^|\s):\s*429\b", re.I)
 # A URL up to (not including) the ": " go-gitlab puts before the status: `POST https://…/merge: 429 {message: …}`
 URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
+FORGE_NAME_RE = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[!#]\d+\b")  # quoted repo/branch names and !N / #N refs
+STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
+                504: "transient"}
 RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
 HTTP_STATUS_RE = re.compile(
     r"\bHTTP(?:/[\d.]+)?\s+([45]\d\d)\b|\bstatus(?:\s+code)?[:\s]+([45]\d\d)\b|"
@@ -195,10 +198,26 @@ def _spend_backoff(secs):
         return True
 
 
+def scrub(err):
+    """stderr without the names a forge CLI echoes (URLs, quoted repos and branches, !N / #N): a repo called
+    login-service or MR !429 mustn't decide a failure's class or whether it's retried."""
+    return FORGE_NAME_RE.sub(" ", URL_RE.sub(" ", err or ""))
+
+
 def is_rate_limited(err):
-    """A forge's own "slow down" (HTTP 429 or its rate-limit wording), judged with every URL removed from stderr."""
-    bare = URL_RE.sub(" ", err or "")
+    """A forge's own "slow down" (HTTP 429 or its rate-limit wording), judged on scrub(stderr)."""
+    bare = scrub(err)
     return _http_status(bare) == 429 or bool(RATE_LIMIT_RE.search(bare))
+
+
+def forge_class(err):
+    """A failure's class from scrub(stderr): its HTTP status when it prints one, else diag.classify."""
+    bare = scrub(err)
+    if (code := _http_status(bare)) in STATUS_CLASS:
+        return STATUS_CLASS[code]
+    if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
+        return "not_found"
+    return diag.classify(bare)
 
 
 def _http_status(err):
@@ -262,7 +281,7 @@ def forge_slot(tool, wait=60.0):
                 os.close(fd)
 
 
-SLOT_BUSY_TRIES = 2  # a call that found every forge slot busy this many times fails (class timeout): local contention, not a 429
+SLOT_BUSY_TRIES = 2  # a call that found every forge slot busy this many times fails (class busy): local contention, not a 429
 
 
 def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
@@ -283,7 +302,8 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
             busy += 1
             d["slot_busy"] = busy
             if busy >= SLOT_BUSY_TRIES:
-                raise _cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="timeout") from None
+                d["msg_class"] = "busy"
+                raise _cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="busy") from None
             continue  # it already waited slot_wait
         except subprocess.TimeoutExpired as e:
             fails += 1
@@ -307,11 +327,11 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
             wait = retry_wait(limited - 1, err, True)
             if limited >= RATE_LIMIT_TRIES or not _spend_backoff(wait):
                 d["backoff_spent"] = limited < RATE_LIMIT_TRIES or None
-                failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
+                d["msg_class"] = failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
                 raise failure
         else:
             fails += 1
-            if fails >= max(1, tries) or not TRANSIENT_RE.search(err):
+            if fails >= max(1, tries) or not TRANSIENT_RE.search(scrub(err)):
                 raise failure
             wait = retry_wait(fails - 1)
         time.sleep(wait)
@@ -320,7 +340,7 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
 def _failed_try(p, d):
     """A nonzero exit's stderr and its class (judged without URLs), noted on the span. -> (err, class)"""
     err = (p.stderr or p.stdout).strip()
-    cls = diag.classify(URL_RE.sub(" ", err))  # a repo named login-service or MR !429 in the URL isn't auth or a rate limit
+    cls = forge_class(err)  # a repo named login-service or MR !429 isn't auth or a rate limit
     d.update(rc=p.returncode, msg_class=cls)  # the class of stderr, not the message (it has argv)
     if (code := _http_status(err)) is not None:
         d["http_status"] = code
@@ -2320,8 +2340,9 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
-RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network"})
-FORGE_OUTAGE_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth"}  # a whole forge failing this way is down, not one repo gone
+RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy"})
+# A whole forge failing this way is down, not one repo gone; "busy" (every local forge slot taken) is this machine's queue.
+FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -2354,7 +2375,7 @@ def _sync_forge_outage_pings(pairs, failed):
         classes = [failed[p] for p in fpairs if p in failed]
         if len(classes) == len(fpairs) and any(c in FORGE_OUTAGE_CLASSES for c in classes):
             if key not in open_pings:
-                cls = "auth" if "auth" in classes else classes[0]
+                cls = _outage_class(classes)
                 why = SCAN_WHY.get(cls, "unreachable")
                 fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else SCAN_FIX_CLASS.get(cls, "check your connection, then ↻")
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
@@ -2363,6 +2384,11 @@ def _sync_forge_outage_pings(pairs, failed):
         elif key in open_pings:
             with contextlib.suppress(Exception):
                 resolve(key, f"{label} is responding again")
+
+
+def _outage_class(classes):
+    """The class a down forge is reported under: auth first (it has a fix), else the first outage class."""
+    return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
 
 
 def list_projects(pairs, notify=False):
@@ -2374,7 +2400,7 @@ def list_projects(pairs, notify=False):
     milestones: dict = {}
     listed: dict = {}
     failed: dict = {}
-    first = None
+    errors: dict = {}
     for forge, proj in sorted(pairs):
         try:
             if forge == "github":
@@ -2389,7 +2415,7 @@ def list_projects(pairs, notify=False):
                     listed[(proj, m["iid"])] = m
         except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
             failed[(forge, proj)] = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else "other")
-            first = first or e
+            errors[(forge, proj)] = e
             diag.event("forge_listing", forge=forge, ok=False, msg_class=failed[(forge, proj)])
             continue
         try:
@@ -2398,8 +2424,11 @@ def list_projects(pairs, notify=False):
             milestones[proj] = None
     if notify and pairs:
         _sync_forge_outage_pings(pairs, failed)
-    if first is not None and len(failed) == len(pairs) and any(c in FORGE_OUTAGE_CLASSES for c in failed.values()):
-        raise first  # the forge is down (or the login is): a 404 on every repo is per-row errors instead
+    if failed and len(failed) == len(pairs) and (not notify or any(c in FORGE_OUTAGE_CLASSES for c in failed.values())):
+        # the forge is down (or the login is), or a one-workspace scan (the push gate) couldn't read its repo: fail
+        # loudly; a full scan where every repo 404s shows per-row errors instead
+        cls = _outage_class(list(failed.values())) if any(c in FORGE_OUTAGE_CLASSES for c in failed.values()) else None
+        raise next(e for k, e in errors.items() if cls is None or failed[k] == cls)
     return open_by_branch, closes, milestones, listed, failed
 
 
@@ -3397,9 +3426,10 @@ def note(name, text):
 SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca", "orca-ide": "Orca",
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
 SCAN_WHY = {"auth": "login expired", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
+            "busy": "calls queued too long on this machine",
             "transient": "server error", "permission": "permission denied"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
-SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again",
+SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "transient": "try ↻ again", "network": "check your connection, then ↻"}
 
 

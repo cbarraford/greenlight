@@ -136,6 +136,37 @@ for err, want in (("GET https://gitlab.example/api/v4/projects/acme%2Flogin-serv
             raise AssertionError("must fail")
         except RuntimeError as e:
             assert e._gl_class == want, (err, e._gl_class)
+# names a forge CLI prints outside URLs don't pick the class either; an HTTP status does
+for err, want in (("GraphQL: Could not resolve to a Repository with the name 'acme/login-service'. (repository)", "not_found"),
+                  ("failed to merge merge request !429: 405 Method Not Allowed", "other"),
+                  ('no pull requests found for branch "fix-429"', "other"),
+                  ("HTTP 404: Not Found (https://api.github.com/repos/acme/token-svc/pulls)", "not_found"),
+                  ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth")):
+    assert greenlight.forge_class(err) == want, (err, greenlight.forge_class(err))
+# a 404 whose URL holds "/502/" isn't a transient failure to retry
+with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="GET https://gitlab.example/api/v4/projects/502/"
+                                                                       "merge_requests: 404 Not Found")) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "projects/502/merge_requests"], tries=3)
+assert ran.call_count == 1
+# the cmd span carries the final class: rate_limit when the 429s run out (not stderr's "other" wording)
+spans = []
+
+
+@contextlib.contextmanager
+def capture_span(*a, **kw):
+    spans.append(dict(kw))
+    yield spans[-1]
+
+
+greenlight._backoff["spent"] = 0.0
+with mock.patch.object(greenlight.diag, "span", capture_span), mock.patch.object(greenlight.time, "sleep"), \
+        mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="PUT https://gitlab.example/x: 429 {message: "
+                                                                          "This endpoint has been requested too many times}")), \
+        contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "mr", "merge", "3"])
+assert spans[-1]["msg_class"] == "rate_limit", spans[-1]
+greenlight._backoff["spent"] = 0.0
 print("429 backoff ok")
 
 
@@ -447,6 +478,26 @@ with fake_forge():
         rows = greenlight.scan(save=True)["rows"]
     assert not pinged.called, pinged.call_args
     assert all(r["next"]["owner"] == "me" and "(not_found)" in r["next"]["action"] for r in rows), [r["next"] for r in rows]
+    # ... but the push gate's one-workspace rescan still fails loudly (it must not treat a gone repo as "no MR")
+    try:
+        greenlight.scan(workspace="ws-a", save=False)
+        raise AssertionError("a --workspace scan of a repo it can't list must raise")
+    except RuntimeError as e:
+        assert e._gl_class == "not_found"
+    # every local forge slot busy: this machine's queue, not "@gitlab-down"; the rows ride it out stale
+    DOWN_CLASS.update({"acme/widgets": "busy", "acme/gadgets": "busy"})
+    with mock.patch.object(greenlight, "ping") as pinged:
+        rows = greenlight.scan(save=False)["rows"]
+    assert not pinged.called and all(r["_stale_forge"] and r["_stale_class"] == "busy" for r in rows)
+    # mixed: one repo 404s and the login is gone for the other: the scan fails (and pings) as auth, not as the 404
+    DOWN_CLASS.update({"acme/gadgets": "not_found", "acme/widgets": "auth"})
+    with mock.patch.object(greenlight, "ping") as pinged:
+        try:
+            greenlight.scan(save=False)
+            raise AssertionError("must raise")
+        except RuntimeError as e:
+            assert e._gl_class == "auth", e._gl_class
+    assert "login expired" in pinged.call_args.args[0], pinged.call_args
     DOWN.clear(), DOWN_CLASS.clear()
 
 # orchestrate: a stale row is skipped in plan(), refused in act(), and never pinged about
@@ -701,7 +752,7 @@ with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}), \
     t1.join(5)
 assert res1 == ["first-ok"] and second_done.is_set()
 # every slot held past the wait: the call never runs unthrottled; it tries SLOT_BUSY_TRIES times (no extra sleep, no
-# 429 budget spent) and fails as a timeout, so one starved call stays far inside auto.py's 300 s precheck kill
+# 429 budget spent) and fails as "busy" (this machine's queue, never a forge outage), far inside auto.py's 300 s kill
 held = []
 greenlight._backoff["spent"] = 0.0
 with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}):
@@ -710,11 +761,14 @@ with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}):
     try:
         t0 = time.monotonic()
         with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out="ran")) as ran, \
-                mock.patch.object(greenlight.time, "sleep", wraps=time.sleep) as slept:
+                mock.patch.object(greenlight.time, "sleep", wraps=time.sleep) as slept, \
+                mock.patch.object(greenlight, "forge_slot", wraps=greenlight.forge_slot) as slots:
             greenlight.run(["glab", "api", "projects"], timeout=0.1)
         raise AssertionError("must not run without a slot")
     except RuntimeError as e:
-        assert e._gl_class == "timeout" and not ran.called, "ran without a forge slot"
+        assert e._gl_class == "busy" and not ran.called, "ran without a forge slot"
+        assert slots.call_count == greenlight.SLOT_BUSY_TRIES, slots.call_count
+        assert "busy" in greenlight.RETRYABLE_FORGE_CLASSES and "busy" not in greenlight.FORGE_OUTAGE_CLASSES
         assert all(c.args[0] <= 0.05 for c in slept.call_args_list), "no backoff sleep after a slot wait"
         assert time.monotonic() - t0 < 0.1 * greenlight.SLOT_BUSY_TRIES + 1 and greenlight._backoff["spent"] == 0.0
     finally:
