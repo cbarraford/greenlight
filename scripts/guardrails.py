@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""The orchestrator's Agent-Ops guardrails: which agent (and model) a step goes to, how many agents may run at once, when
+a harness is too close to its plan limit for background work, and when a running agent has stalled.
+
+    guardrails.py route <step> [<project>]    the candidate list a dispatch for that step would try, in order (JSON)
+    guardrails.py headroom                    each configured harness's throttle verdict from the cached usage.json (JSON)
+
+config.json:
+  "routing": {"steps": {"threads": ["claude:opus"], "ci_green": ["codex"]},
+              "repos": {"my-repo": {"ci_green": ["claude:sonnet"]}}}
+      routing.repos[project or its last path part][step] → routing.steps[step] → config `agents`. An entry is a harness
+      (`codex`), harness:model (`claude:opus`) or a model id that names its harness (`claude-sonnet-5-5`).
+  "orchestrator": {
+      "max_concurrent_agents": 4,            live working agents across the fleet (with launches still settling) before
+                                             a tick dispatches no more; unset: no fleet cap (max_dispatch still caps a tick)
+      "quota_throttle_pct": {"5h": 80, "week": 90},   a harness at or over a window's threshold takes no background
+                                             dispatch (the next candidate does, else it waits): a number applies to every
+                                             window; {"claude": {...}, "default": {...}} sets it per harness
+      "watchdog_minutes": 90,                a working tmux agent with no new commit, no diff change and an unchanged
+                                             screen for this long (and dispatched at least this long ago) is escalated;
+                                             on by default at 90, 0 or null turns it off
+      "watchdog_action": "escalate"}         "kill" also ends its tmux session (opt-in; escalate is the default)
+
+Nothing here is free text in the diagnostic trail: `guard` events carry tokens (guard, did, reason, harness, model,
+step) and counts only.
+"""
+import json
+import math
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_common  # noqa: E402
+import diag  # noqa: E402
+import greenlight  # noqa: E402
+import harness  # noqa: E402
+import ws_state  # noqa: E402
+
+SETTLE = 120  # a launch this recent may not show as working yet: it counts against the fleet cap
+USAGE_STALE = 6 * 3600  # a usage reading older than this says nothing about headroom now
+WATCH = "watchdog.json"
+WATCH_PREFIX = "@watchdog:"
+POOLS = {"opus", "sonnet", "fable", "haiku"}  # model pools: weekly windows
+_DIGITS = re.compile(r"\d+")
+_SPIN = re.compile(r"^[^\w\s❯>›]\s*")  # a spinner glyph that redraws every frame
+
+
+# diag helpers -----------------------------------------------------------------------------------------------------------
+
+def step_fields(step):
+    """Built-in step token or hashed custom step, matching diag.clean() with zero dropped fields."""
+    if not step:
+        return {}
+    return {"step": step} if step in diag.STEPS else {"step": "custom", "step_h": diag.h(step)}
+
+
+def model_token(model):
+    """A diag-safe model token, or 'custom' when a valid model id can't fit diag.TOKEN."""
+    if not model:
+        return None
+    tok = model.replace("/", ":")
+    return tok if diag.token(tok) else "custom"
+
+
+def _reason_token(reason):
+    tok = str(reason or "").strip().replace(" ", "_")
+    return tok if tok and diag.token(tok) else "other"
+
+
+# routing ----------------------------------------------------------------------------------------------------------------
+
+def parse(spec):
+    """'codex' | 'claude:opus' | 'claude-sonnet-5-5' → (harness, model or None); None for anything else."""
+    if not isinstance(spec, str) or not (s := spec.strip()):
+        return None
+    if (c := harness.canonical(s)) in harness.H:
+        return c, None
+    head, sep, rest = s.partition(":")
+    if sep:
+        h = harness.canonical(head)
+        if h not in harness.H or not rest or not harness.MODEL_RE.fullmatch(rest):
+            return None
+        return h, rest
+    if not harness.MODEL_RE.fullmatch(s) or harness.harness_of(s) is None:
+        return None
+    h, model = harness.route(s)
+    if h not in harness.H or (model is not None and not harness.MODEL_RE.fullmatch(model)):
+        return None
+    return h, model
+
+
+def _specs(raw):
+    items = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    return list(dict.fromkeys(p for item in items if (p := parse(item))))
+
+
+def _repo_keys(r):
+    project = str(r.get("project") or "")
+    return [k for k in dict.fromkeys([project, project.rsplit("/", 1)[-1]]) if k]
+
+
+def routed(r, cfg=None):
+    """([(harness, model)], source): routing.repos[repo][step], else routing.steps[step], else ([], None)."""
+    rt = greenlight.CONFIG.get("routing") if cfg is None else cfg
+    if not isinstance(rt, dict):
+        return [], None
+    repos, steps = rt.get("repos"), rt.get("steps")
+    repos = repos if isinstance(repos, dict) else {}
+    steps = steps if isinstance(steps, dict) else {}
+    step = (r.get("next") or {}).get("step")
+    for key in _repo_keys(r):
+        per = repos.get(key)
+        if isinstance(per, dict) and (found := _specs(per.get(step))):
+            return found, "repo"
+    found = _specs(steps.get(step))
+    return (found, "step") if found else ([], None)
+
+
+def candidates(r, cfg=None):
+    """The routed list, else config `agents` (each with its own configured model)."""
+    found, source = routed(r, cfg)
+    if found:
+        return found, source
+    return [(a, None) for a in greenlight.CONFIG.get("agents") or []], "agents"
+
+
+# quota headroom ---------------------------------------------------------------------------------------------------------
+
+def _norm(label):
+    low = str(label or "").strip().lower()
+    return {"weekly": "week", "7d": "week", "daily": "day"}.get(low, low)
+
+
+def _per_harness(cfg):
+    return any(k == "default" or harness.canonical(k) in harness.H for k in cfg)
+
+
+def thresholds(agent, cfg):
+    """{window: pct} for agent from quota_throttle_pct ("*" applies to any window); {} when off."""
+    agent = harness.canonical(agent)
+    if isinstance(cfg, dict) and _per_harness(cfg):
+        cfg = next((v for k, v in cfg.items() if harness.canonical(k) == agent), cfg.get("default"))
+        if isinstance(cfg, dict) and _per_harness(cfg):
+            return {}
+    if isinstance(cfg, bool) or cfg is None:
+        return {}
+    if isinstance(cfg, (int, float)):
+        return {"*": float(cfg)} if math.isfinite(cfg) else {}
+    if not isinstance(cfg, dict):
+        return {}
+    return {_norm(k): float(v) for k, v in cfg.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+
+
+def windows(agent):
+    """(note, [window]) from usage.py's cache (no network); ("", []) when it isn't readable."""
+    try:
+        import usage  # noqa: PLC0415 - its imports are the dashboard's; only a throttling tick needs them
+        entry = next(iter(usage.current([agent], refresh_ok=False)), None)
+    except Exception:  # noqa: BLE001 - no reading is no throttle, never a blocked dispatch
+        return "", []
+    if not isinstance(entry, dict) or not isinstance(entry.get("windows"), list):
+        return "", []
+    at = entry.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > USAGE_STALE:
+        return "", []
+    return str(entry.get("note") or ""), [w for w in entry["windows"] if isinstance(w, dict)]
+
+
+def _limit_for(th, key):
+    if key in th:
+        return th[key]
+    if " " in key and (tail := _norm(key.rsplit(None, 1)[-1])) in th:
+        return th[tail]
+    if key in POOLS and "week" in th:
+        return th["week"]
+    return th.get("*")
+
+
+def throttled(agent, model, cfg, now=None):
+    """The window ('5h', 'week', …) that puts agent over its background threshold, else None."""
+    th = thresholds(agent, cfg)
+    if not th:
+        return None
+    t = time.time() if now is None else now
+    note, wins = windows(agent)
+    for w in wins:
+        pct, resets, label = w.get("pct"), w.get("resets"), str(w.get("label") or "")
+        if not isinstance(pct, (int, float)) or isinstance(pct, bool):
+            continue
+        if isinstance(resets, (int, float)) and not isinstance(resets, bool) and resets <= t:
+            continue  # the window has reset since the reading
+        if not harness._window_applies(agent, label, note, model):  # noqa: SLF001 - the same rule harness.is_capped uses
+            continue
+        limit = _limit_for(th, _norm(label))
+        if limit is not None and pct >= limit:
+            return _norm(label)
+    return None
+
+
+def emit_quota(held, step=None, did="skip"):
+    """Emit one `guard` diag event per throttled candidate in `held`."""
+    if not did:
+        return
+    sf = step_fields(step)
+    for agent, model, why in held:
+        diag.event("guard", guard="quota", did=did, harness=agent, reason=_reason_token(why),
+                   model=model_token(model), **sf)
+
+
+def split_throttled(order, cfg, step=None, did="skip"):
+    """(ready, held): the (agent, model) candidates under their thresholds, in order, and those over them (each held
+    one a `guard` event with `did`; None: no event)."""
+    ready, held = [], []
+    for agent, model in order:
+        if (why := throttled(agent, model, cfg)):
+            held.append((agent, model, why))
+        else:
+            ready.append((agent, model))
+    emit_quota(held, step, did)
+    return ready, held
+
+
+# fleet concurrency ------------------------------------------------------------------------------------------------------
+
+def live_agents(rows, cards, now=None):
+    """Greenlight's working agents across the fleet, with each workspace whose launch is still settling counted once."""
+    t = time.time() if now is None else now
+    n = 0
+    for r in rows:
+        ag = r.get("agent") or {}
+        if ag.get("state") == "working" and not ag.get("external"):
+            n += 1
+            continue
+        key = r.get("card")
+        card = cards.get(key) or (ws_state.load(key) if key else {})
+        latest = next(iter(card.get("dispatches") or []), None)
+        ts = (latest or {}).get("ts")
+        if latest and ((latest.get("pending") and (not ts or t - ts < SETTLE)) or (ts and t - ts < SETTLE)):
+            n += 1
+    return n
+
+
+def room(rows, cards, cap):
+    """(slots left, live count) under max_concurrent_agents; (None, live) when it's unset."""
+    live = live_agents(rows, cards)
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
+        return None, live
+    return max(0, cap - live), live
+
+
+# stall watchdog ---------------------------------------------------------------------------------------------------------
+
+def _load_watch():
+    try:
+        d = json.loads((greenlight.STATE / WATCH).read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _save_watch(d):
+    f = greenlight.STATE / WATCH
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(d))
+        tmp.replace(f)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _screen_digest(tail):
+    """The screen without what changes on its own (spinner glyphs, timers, token counts)."""
+    lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail or []]
+    plain = [_DIGITS.sub("#", _SPIN.sub("", ade_common.plain(x).strip())) for x in lines]
+    return ws_state.digest("\n".join(x for x in plain if x))
+
+
+def _terminal_for(r, terms):
+    pane = (r.get("agent") or {}).get("pane_key")
+    return next((t for t in terms if f"{t.get('tabId')}:{t.get('leafId')}" == pane or t.get("handle") == pane), None)
+
+
+def fingerprint(r, term):
+    """{head, diff, screen} digests of the workspace and its agent's pane, or None when any of it can't be read."""
+    path = r.get("path")
+    if not path or not term:
+        return None
+    try:
+        head = ade_common.git(path, "rev-parse", "HEAD")
+        if not head:
+            return None
+        diff = ade_common.git(path, "status", "--porcelain") + "\n" + ade_common.git(path, "diff", "HEAD")
+        tail = greenlight.orca("terminal", "read", "--terminal", term["handle"], "--limit", "60")["terminal"].get("tail", "")
+    except Exception:  # noqa: BLE001 - an unreadable git tree or pane is no evidence of a stall
+        return None
+    return {"head": head[:12], "diff": ws_state.digest(diff), "screen": _screen_digest(tail)}
+
+
+def _started(card, now):
+    latest = next(iter(card.get("dispatches") or []), None)
+    ts = (latest or {}).get("ts")
+    return ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts <= now else now
+
+
+def _observe(rec, r, card, fp, now):
+    """The watch record after this observation (a new pane or new progress restarts the stall clock)."""
+    pane = (r.get("agent") or {}).get("pane_key")
+    if not rec or rec.get("pane") != pane:
+        return {"since": _started(card, now), "changed": now, "fp": fp, "pane": pane}
+    if rec.get("fp") != fp:
+        if rec.get("pinged"):
+            greenlight.resolve(rec["pinged"], "the agent made progress again")
+            diag.event("guard", guard="watchdog", did="recovered", **step_fields((r.get("next") or {}).get("step")))
+        return {"since": rec.get("since", now), "changed": now, "fp": fp, "pane": pane}
+    return rec
+
+
+def _kill(term):
+    session = str(term.get("session") or "")
+    if not re.fullmatch(r"mc-[0-9a-f]{8}", session):
+        return False  # only a session Greenlight's own launch named
+    import ade_basement  # noqa: PLC0415 - the native backend owns the tmux server
+    try:
+        ade_basement.tmux("kill-session", "-t", f"={session}")
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _escalate(r, rec, term, opts, mins):
+    """Hand a stalled workspace to the user: owner me for this tick, one keyed ping per stall; kill only on opt-in."""
+    killed = opts.get("watchdog_action") == "kill" and not rec.get("pinged") and _kill(term)
+    action = (f"agent stalled in {term.get('handle')}: no commit, diff or screen change for {mins}+ min"
+              + (": greenlight ended its session, look at it before re-dispatching" if killed else ": look at it, then stop or redirect it"))
+    r["next"] = {**r["next"], "owner": "me", "action": action}
+    r["_watchdog"] = True
+    if rec.get("pinged"):
+        return []
+    key = f"{WATCH_PREFIX}{r.get('card') or r['id']}"
+    sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True)
+    if sent is not None or key in greenlight.pinged():
+        rec["pinged"] = key
+    rec["killed"] = killed
+    diag.event("guard", guard="watchdog", did="kill" if killed else "escalate",
+               harness=harness.canonical((r.get("agent") or {}).get("type")) or None, mins=mins,
+               **step_fields((r.get("next") or {}).get("step")))
+    greenlight.note(r["name"], f"watchdog: {action} (orchestrator)")
+    return [f"{'killed' if killed else 'escalated'} stalled agent on {r['name']}"]
+
+
+def _minutes(opts):
+    m = opts.get("watchdog_minutes")
+    return m if isinstance(m, (int, float)) and not isinstance(m, bool) and math.isfinite(m) and m > 0 else None
+
+
+def _watched(r):
+    ag = r.get("agent") or {}
+    return ag.get("state") == "working" and not ag.get("external") and ag.get("pane_key") and r.get("path")
+
+
+def watchdog(rows, cards, opts, now=None):
+    """Watch each working tmux agent; a stall over watchdog_minutes escalates (see _escalate). Returns what it did."""
+    mins = _minutes(opts)
+    if mins is None:
+        return []
+    t = time.time() if now is None else now
+    state, terms = _load_watch(), None
+    seen: set[str] = set()
+    out: list[str] = []
+    for r in rows:
+        if not _watched(r):
+            continue
+        if terms is None:
+            try:
+                terms = greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+            except Exception:  # noqa: BLE001 - no terminals, no evidence: keep killed holds, drop no watch records
+                _hold_killed(rows, state, seen)
+                return out
+        seen.add(r["id"])
+        term = _terminal_for(r, terms)
+        fp = fingerprint(r, term)
+        if fp is None:
+            continue
+        key = r.get("card")
+        card = cards.get(key) or (ws_state.load(key) if key else {})
+        rec = _observe(state.get(r["id"]), r, card, fp, t)
+        if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
+            out += _escalate(r, rec, term, opts, mins)
+        state[r["id"]] = rec
+    _hold_killed(rows, state, seen)
+    for wid in [w for w in state if w not in seen]:
+        if (key := state[wid].get("pinged")) and not state[wid].get("killed"):
+            greenlight.resolve(key, "the agent is no longer working")
+        del state[wid]
+    _save_watch(state)
+    return out
+
+
+def _hold_killed(rows, state, seen):
+    """A workspace whose agent the watchdog killed stays the user's while its question is open: nothing re-dispatches."""
+    killed = {r["id"]: r for r in rows if r["id"] not in seen and (state.get(r["id"]) or {}).get("killed")}
+    open_keys = greenlight.pinged() if killed else set()
+    for wid, r in killed.items():
+        if state[wid].get("pinged") in open_keys:
+            r["next"] = {**r["next"], "owner": "me", "action": "greenlight ended a stalled agent's session here: "
+                                                               "look at it, then answer to let greenlight re-dispatch"}
+            r["_watchdog"] = True
+            seen.add(wid)
+
+
+def main(argv):
+    opts = greenlight.CONFIG.get("orchestrator") or {}
+    if argv[:1] == ["route"] and len(argv) >= 2:
+        found, source = candidates({"project": argv[2] if len(argv) > 2 else "", "next": {"step": argv[1]}})
+        print(json.dumps({"source": source, "candidates": [f"{a}:{m}" if m else a for a, m in found]}, indent=1))
+        return 0
+    if argv[:1] == ["headroom"]:
+        agents = [a for a in greenlight.CONFIG.get("agents") or [] if isinstance(a, str)]
+        print(json.dumps({a: throttled(a, None, opts.get("quota_throttle_pct")) for a in agents}, indent=1))
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    diag.install("guardrails")
+    with diag.span("guardrails", op=(sys.argv[1:2] or ["help"])[0]):
+        rc = main(sys.argv[1:])
+    sys.exit(rc)

@@ -28,7 +28,9 @@ worked on. decide.choice picks redispatch / next agent / ask the user; below con
 once per situation (cached in the card). `me`, parked, working, ci, reviewers, author and dependency rows are left alone,
 as in SKILL.md. Every mutation is logged to log.jsonl and the workspace's history.
 
-config.json "orchestrator": {"max_dispatch": 5, "min_confidence": 0.75}
+config.json "orchestrator": {"max_dispatch": 5, "min_confidence": 0.75}, plus guardrails.py's max_concurrent_agents (a fleet-wide
+cap on live agents), quota_throttle_pct (background headroom per harness) and watchdog_minutes / watchdog_action (stalled
+agents); config.json "routing" picks the agent and model per step and repo (guardrails.py's docstring has the shapes).
 """
 import fcntl
 import contextlib
@@ -48,10 +50,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
+import guardrails  # noqa: E402
+import harness  # noqa: E402
 import ws_state  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-OPTS = {"max_dispatch": 5, "max_forge_actions": 5, "min_confidence": 0.75} | (greenlight.CONFIG.get("orchestrator") or {})
+OPTS = {"max_dispatch": 5, "max_forge_actions": 5, "min_confidence": 0.75, "max_concurrent_agents": None, "quota_throttle_pct": None,
+        "watchdog_minutes": 90, "watchdog_action": "escalate"} | (greenlight.CONFIG.get("orchestrator") or {})
 LOG = greenlight.STATE / "log.jsonl"
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
 FIX_KIND = {"ci_green": "ci", "no_conflicts": "conflicts", "threads": "threads", "verified": "verify"}  # step → prompts/<kind>.md
@@ -297,8 +302,8 @@ def brief(r, card, handoff=""):
     return body + (f"\n\n{handoff}" if handoff else "") + "\n\n" + ws_state.brief(card)
 
 
-def launch(agent, wid, prompt):
-    greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt)
+def launch(agent, wid, prompt, model=None):
+    greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt, *(["--model", model] if model else []))
 
 
 def _cross_model_verifier(r, card, agents):
@@ -315,16 +320,31 @@ def _cross_model_verifier(r, card, agents):
     return next((a for a in agents if a != last_builder), None)
 
 
+def route_order(r, card, first=None, exhausted=()):
+    """[(agent, model)] a dispatch tries in order: an explicit or handed-off agent first, then the routed candidates
+    (config routing: repo, then step), else config agents. A lead outside the list keeps its harness's own model."""
+    routes, _ = guardrails.candidates(r)
+    names = list(dict.fromkeys(a for a, _ in routes))
+    lead = first or r["next"].get("agent") or _cross_model_verifier(r, card, names) or (names[0] if names else None)
+    lead_pairs = [p for p in routes if p[0] == lead] or ([(lead, None)] if lead else [])
+    return [p for p in dict.fromkeys([*lead_pairs, *routes]) if p[0] not in exhausted]
+
+
+def _label(pair):
+    return f"{pair[0]}:{pair[1]}" if pair[1] else pair[0]
+
+
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
-    """Launch an agent; on a usage limit the next of config agents takes the task, with the card and a handoff note.
-    Returns (agent or None, error)."""
-    agents = greenlight.CONFIG.get("agents") or []
-    lead = first or r["next"].get("agent") or _cross_model_verifier(r, card, agents) or (agents[0] if agents else None)
-    order = [a for a in dict.fromkeys([*([lead] if lead else []), *agents]) if a not in exhausted]
+    """Launch an agent; on a usage limit the next routed candidate takes the task, with the card and a handoff note. A
+    candidate over its quota_throttle_pct headroom is skipped. Returns (agent or None, error)."""
+    order = route_order(r, card, first, exhausted)
     if not order:
         return None, "rejected: all configured agents are exhausted"
+    order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
+    if not order:
+        return None, "rejected: quota throttle: " + ", ".join(f"{a} over its {w} threshold" for a, _, w in held_back)
     handoff, err = why_handoff, ""
-    for i, a in enumerate(order):
+    for i, (a, model) in enumerate(order):
         if i:
             try:
                 live = live_worktree(r)
@@ -371,19 +391,24 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             except Exception as e:
                 return None, f"rejected: could not recheck workspace before quota fallback: {str(e)[:100]}"
         try:
-            launch(a, r["id"], brief(r, card, handoff))
+            launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}))
         except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
             err = str(e)[:300] or type(e).__name__
-            quota = greenlight.LIMIT_RE.search(err) or greenlight.LIMIT_RE.search(err.removeprefix("orca agent launch: "))
-            if i == len(order) - 1 or not quota:
+            why_fail = harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: "))
+            if i == len(order) - 1 or why_fail not in ("rate_limit", "auth"):
                 return None, err
+            note = "hit an auth error" if why_fail == "auth" else "hit its usage limit"
             try:
                 card = ws_state.update(r["card"], if_situation=assignment,
-                                       decision=f"greenlight: {a} hit its usage limit; handed to {order[i + 1]}")
+                                       decision=f"greenlight: {a} {note}; handed to {_label(order[i + 1])}")
             except SystemExit:
                 return None, "card assignment changed during quota failover"
-            handoff = (f"You take over from {a}, which hit its usage limit before starting. The card below is what's known.")
+            why_text = "failed authentication" if why_fail == "auth" else "hit its usage limit"
+            handoff = f"You take over from {a}, which {why_text} before starting. The card below is what's known."
             continue
+        if model:
+            diag.event("guard", guard="routing", did="launch", harness=a, model=guardrails.model_token(model),
+                       **guardrails.step_fields(r["next"].get("step")))
         return a, ""
     return None, err
 
@@ -615,7 +640,8 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
         _resolve_rereview_ping(key, f"dispatched {agent} to fix contracts")
         log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True})
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
-    if greenlight.LIMIT_RE.search(err) or re.search(r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
+    if harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: ")) or re.search(
+            r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
         clear_pending(r, fix_sig, assignment)
         return _rereview_fail_closed(r, name, sha, target, f"{summary}; dispatch failed: {err[:120]}", "Re-review fix dispatch failed")
     with ws_state.lock():
@@ -666,10 +692,45 @@ def _act_rereview(r, name, a, peers=()):
     return _rereview_fail_closed(r, name, sha, target, summary, "Diff re-review error")
 
 
+def dispatch_cap(rows, cards):
+    """(launches this tick may make, the skip reason once they're made): max_dispatch, lowered to the free slots under
+    max_concurrent_agents when that's set (live agents across the fleet, launches still settling included)."""
+    tick = OPTS["max_dispatch"]
+    free, live = guardrails.room(rows, cards, OPTS.get("max_concurrent_agents"))
+    if free is not None and free < tick:
+        return free, f"dispatch cap: {live} live agent(s), max_concurrent_agents {OPTS['max_concurrent_agents']}"
+    return tick, f"dispatch cap ({tick}) reached this tick"
+
+
+def throttle_hold(r, card, exhausted=()):
+    """Why every candidate for this launch is over its quota_throttle_pct headroom (it waits), else None."""
+    cfg = OPTS.get("quota_throttle_pct")
+    order = route_order(r, card, exhausted=exhausted) if cfg else []
+    ready, held_back = guardrails.split_throttled(order, cfg, r["next"].get("step"), did=None)
+    if not order or ready:
+        return None
+    guardrails.emit_quota(held_back, r["next"].get("step"), did="defer")
+    return "quota throttle: " + ", ".join(f"{_label((a, m))} over its {w} threshold" for a, m, w in held_back) + \
+        ": background dispatch waits, leaving the headroom to you"
+
+
+_REPLAN_CAP: list[tuple[int, str]] = []  # act's re-plan of one row: the (launches left, why) it already counted across the whole fleet
+
+
+def _note_fleet_cap(acts, why, rows, cards):
+    """One `guard` event for a plan whose dispatches max_concurrent_agents held back."""
+    held = sum(a.get("why") == why for a in acts)
+    if held and why.startswith("dispatch cap:") and not _REPLAN_CAP:
+        diag.event("guard", guard="concurrency", did="skip", n=guardrails.live_agents(rows, cards),
+                   cap=OPTS.get("max_concurrent_agents"), held=held)
+
+
 def plan(rows, cards, judge=True):
     """[{ws, do, ...}]: what this tick does, in order. judge=False: forks are reported, not sent to decide.py."""
     acts, n, records = [], 0, None
-    for r in keyed(rows, migrate=False):
+    rows = keyed(rows, migrate=False)
+    limit, limit_why = _REPLAN_CAP[-1] if _REPLAN_CAP else dispatch_cap(rows, cards)
+    for r in rows:
         nxt, card = r["next"], cards.get(r["card"]) or ws_state.load(r["card"])
         act = lambda r=r, **a: acts.append({"ws": r["name"], "id": r["id"]} | a)
         if r.get("_mr_inconclusive") or r.get("_card_error"):
@@ -734,8 +795,8 @@ def plan(rows, cards, judge=True):
                 act(do="skip", why="recent dispatch still settling")
                 continue
             if latest and "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s} and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1]):
-                if n >= OPTS["max_dispatch"]:
-                    act(do="skip", why=f"dispatch cap ({OPTS['max_dispatch']}) reached this tick")
+                if n >= limit:
+                    act(do="skip", why=limit_why)
                 else:
                     act(do="dispatch", sig=s)
                     n += 1
@@ -743,8 +804,8 @@ def plan(rows, cards, judge=True):
             if not why and card["forks"].get(s):
                 why = "an earlier verdict for this situation is still in effect"
             if not why:
-                if n >= OPTS["max_dispatch"]:
-                    act(do="skip", why=f"dispatch cap ({OPTS['max_dispatch']}) reached this tick")
+                if n >= limit:
+                    act(do="skip", why=limit_why)
                 else:
                     act(do="dispatch", sig=s)
                     n += 1
@@ -778,6 +839,7 @@ def plan(rows, cards, judge=True):
             act(do="fork", sig=s, why=why, verdict=cached)
             if cached["choice"] != FORK[-1] and not cached.get("done"):
                 n += 1
+    _note_fleet_cap(acts, limit_why, rows, cards)
     return acts
 
 
@@ -1171,6 +1233,8 @@ def phase_me(rows, cards):
         return sent  # no live evidence: do not resolve or publish a question from an old scan
     all_decisions = None
     for r in rows:
+        if r.get("_watchdog"):
+            continue  # the watchdog asked its own keyed question about this stall
         if r["next"]["owner"] != "me":
             (greenlight.STATE / "me-pings" / ws_state.safe(r["id"])).unlink(missing_ok=True)
             (greenlight.STATE / "me-pings" / (ws_state.safe(r["id"]) + ".generated")).unlink(missing_ok=True)
@@ -1234,6 +1298,7 @@ def phase_me(rows, cards):
 def act(rows, cards, acts):
     by = {r["id"]: r for r in keyed(rows)}
     done, launches, forge_actions, claimed = [], 0, 0, set()
+    cap, cap_why = dispatch_cap(list(by.values()), cards)
     try:
         live_snapshot = {w["worktreeId"]: w for w in greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]}
     except Exception:
@@ -1244,16 +1309,24 @@ def act(rows, cards, acts):
             if forge_actions >= OPTS["max_forge_actions"]:
                 done.append(f"left {name}: forge action cap ({OPTS['max_forge_actions']}) reached this tick")
                 continue
-        if a["do"] == "skip" and str(a.get("why", "")).startswith("dispatch cap") and launches < OPTS["max_dispatch"]:
-            a = plan([r], cards)[-1]  # an earlier launch failed; give this row the unused slot
+        if a["do"] == "skip" and str(a.get("why", "")).startswith("dispatch cap") and launches < cap:
+            _REPLAN_CAP.append((cap - launches, cap_why))
+            try:
+                a = plan([r], cards)[-1]  # an earlier launch failed; give this row the unused slot
+            finally:
+                _REPLAN_CAP.pop()
         launch_action = a["do"] in ("dispatch", "rereview") or a["do"] == "fork" and not (a.get("verdict") or {}).get("done") and \
             (a.get("verdict") or {}).get("choice") != FORK[-1]
         request = (r.get("forge"), r.get("project"), (r.get("mr") or {}).get("iid")) if (r.get("mr") or {}).get("iid") else None
         if launch_action and request in claimed:
             done.append(f"left {name}: another workspace is acting on this MR this tick")
             continue
-        if launch_action and launches >= OPTS["max_dispatch"]:
-            done.append(f"left {name}: dispatch cap ({OPTS['max_dispatch']}) reached this tick")
+        if launch_action and launches >= cap:
+            done.append(f"left {name}: {cap_why}")
+            continue
+        exhausted = {(r.get("agent") or {}).get("type")} if r["next"].get("agent") and "out of tokens" in r["next"]["action"] else ()
+        if launch_action and (hold := throttle_hold(r, cards.get(r["card"]) or ws_state.load(r["card"]), exhausted=exhausted)):
+            done.append(f"left {name}: {hold}")
             continue
         if launch_action and request:
             claimed.add(request)
@@ -1376,7 +1449,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         first = None
         handoff = ""
         if v and v["choice"] == FORK[1]:
-            order = greenlight.CONFIG.get("agents") or []
+            routed_names = list(dict.fromkeys(ag for ag, _ in guardrails.candidates(r)[0]))
+            order = routed_names if len(routed_names) >= 2 else (greenlight.CONFIG.get("agents") or routed_names)
             prev = (card["dispatches"][0]["agent"] if card["dispatches"] else (r.get("agent") or {}).get("type")) or (order[0] if order else None)
             first = (order[(order.index(prev) + 1) % len(order)] if prev in order else order[0]) if order else None
             handoff = f"You take over from {prev}, whose attempt didn't move the step. Its card below says what was tried."
@@ -1483,7 +1557,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
             except Exception as e:  # launch already happened; it still consumes this tick's dispatch slot
                 done.append(f"dispatch recording failed on {name}: {type(e).__name__}: {str(e)[:100]}")
         else:
-            if greenlight.LIMIT_RE.search(err) or re.search(r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
+            if harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: ")) or re.search(
+                    r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
                 clear_pending(r, a["sig"], assignment)  # a definite rejection can be tried again; an uncertain launch needs judgment
             try:
                 ws_state.update(key, if_situation=assignment, failed=f"launch failed: {err[:200]}")
@@ -1541,6 +1616,10 @@ def tick(workspace=None):
     cards, moved = phase_cards(rows)
     card_failures = [r for r in rows if r.get("_card_error")]
     out["phases"]["cards"] = {"ok": not card_failures, "moved": moved}
+    try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick
+        out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(rows, cards, OPTS)}
+    except Exception as e:  # noqa: BLE001 - a watchdog failure never stops the tick
+        out["phases"]["watchdog"] = {"ok": False, "error": str(e)[:200]}
     try:
         out["phases"]["me"] = {"ok": True, "pinged": phase_me(rows, cards)}
     except Exception as e:
@@ -1580,6 +1659,7 @@ def show(out):
             lines.append(f"{k} failed: {ph[k]['out'][-200:]}")
     created = [l for l in (ph.get("adopt", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
     lines += [f"adopted {l[4:]}" for l in created]
+    lines += ph.get("watchdog", {}).get("done", [])
     lines += ph.get("act", {}).get("done", [])
     lines += [f"deleted {l[4:]}" for l in (ph.get("cleanup", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
     moved = ph.get("cards", {}).get("moved", [])

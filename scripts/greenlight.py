@@ -2301,7 +2301,7 @@ def close_stale(rows):
     if not open_pings:
         return
     by_key = {r["name"]: r for r in rows} | {r["id"]: r for r in rows}
-    ws_prefixes = ("@stuck:", "@drift:", "@rereview:")
+    ws_prefixes = ("@stuck:", "@drift:", "@rereview:", "@watchdog:")
     undo_ws, stuck_ws, stuck_ids, group_ws, asked = {}, {}, {}, {}, {}
     if any(k.startswith("@") for k in open_pings):
         for e in outbox_events():

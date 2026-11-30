@@ -448,9 +448,10 @@ def outside(path, paths=None, idle_ok=False):
                                  quiet=cleanup.ACTIVE_MINUTES * 60 if idle_ok else None)
 
 
-def launch(path, agent, prompt):
+def launch(path, agent, prompt, model=None):
     """A detached tmux session in the worktree running the agent; the page attaches a tab to it (mc-… is the page's own naming).
-    Never beside an agent another ADE or terminal runs there (a second agent would fight it)."""
+    Never beside an agent another ADE or terminal runs there (a second agent would fight it). model: a routed model id
+    (orchestrate's config `routing`) for the harness's --model/-m; None keeps harnesses.<agent>.model."""
     if out := outside(path):
         raise RuntimeError(f"{out} runs in {path} outside Greenlight: no second agent beside it")
     if prompt and ("\n" in prompt or len(prompt.encode()) > 800):  # as herdr: a long brief goes by file
@@ -462,7 +463,7 @@ def launch(path, agent, prompt):
         prompt = f"Your brief is in {brief}. Read it and follow it."
     s = f"mc-{secrets.token_hex(4)}"
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
-    shell_cmd = "$SHELL -lic " + shlex.quote(shlex.join(harness.interactive(agent, prompt, cwd=path))) + "; exec $SHELL -l"
+    shell_cmd = "$SHELL -lic " + shlex.quote(shlex.join(harness.interactive(agent, prompt, cwd=path, model=model))) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET}
     with contextlib.suppress(Exception):
