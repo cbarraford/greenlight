@@ -380,7 +380,9 @@ def tree_merge(path, automatic=False):
         patch = {"request": True, "forge": mr_identity[1], "project": mr_identity[2], "iid": mr_identity[3],
                  "sha": mr_identity[4], "row": {"next": r["next"]}}
         snap["dashboard_merges"] = (snap.get("dashboard_merges") or []) + [patch]
-        for peer in snap["rows"]:
+        # A `scan --workspace` row patch for this MR would otherwise replay its open row over the merge (keep()).
+        patched = [pt["row"] for pt in snap.get("row_patches") or [] if isinstance(pt, dict) and isinstance(pt.get("row"), dict)]
+        for peer in snap["rows"] + patched:
             pmr = peer.get("mr") or {}
             if (peer.get("forge"), peer.get("project"), pmr.get("iid")) != mr_identity[1:4] or \
                     pmr.get("state") == "merged":

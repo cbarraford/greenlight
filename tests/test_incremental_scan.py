@@ -74,7 +74,7 @@ assert ran.call_count == greenlight.RATE_LIMIT_TRIES
 
 # the process-wide budget: once spent, a 429 fails at once instead of sleeping out a tick
 greenlight._backoff["spent"] = greenlight.RATE_LIMIT_BUDGET
-with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="429")) as ran, \
+with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="HTTP 429")) as ran, \
         mock.patch.object(greenlight.time, "sleep") as slept, contextlib.suppress(RuntimeError):
     greenlight.run(["glab", "api", "x"], tries=3)
 assert ran.call_count == 1 and not slept.called
@@ -89,7 +89,40 @@ with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="5
         contextlib.suppress(RuntimeError):
     greenlight.run(["glab", "mr", "merge", "1"])
 assert ran.call_count == 1
-assert greenlight.TRANSIENT_RE.search("HTTP 429") and greenlight.TRANSIENT_RE.search("Too Many Requests")
+assert greenlight.is_rate_limited("HTTP 429") and greenlight.is_rate_limited("Too Many Requests")
+
+# a 429 never widens a write's tries=1: after it, a 5xx or a timeout (the write may have landed) is not resent
+greenlight._backoff["spent"] = 0.0
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 429 Too Many Requests"),
+                                                                    proc(1, err="502 Bad Gateway"), proc(0, out="dup")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "-X", "POST", "projects/1/merge_requests/7/notes"], tries=1)
+assert ran.call_count == 2, f"write resent after a 5xx that followed a 429: {ran.call_count} sends"
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 429"), subprocess.TimeoutExpired("glab", 1),
+                                                                    proc(0, out="dup")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(subprocess.TimeoutExpired):
+    greenlight.run(["glab", "mr", "merge", "7"], tries=1)
+assert ran.call_count == 2, "write resent after a timeout that followed a 429"
+# ... and a 429 isn't one of a read's own tries: tries=3 still gets 3 transient tries around it
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 429")] + [proc(1, err="502 Bad Gateway")] * 3) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "projects"], tries=3)
+assert ran.call_count == 4
+
+# "429" or "rate limit" inside a URL or a repo name isn't a rate limit (glab/gh echo the request URL)
+for err in ("GET https://gitlab.example/api/v4/projects/1/merge_requests/429: 404 Not Found",
+            "PUT https://gitlab.example/api/v4/projects/acme%2Frate-limiter/merge_requests/3/merge: 405 Method Not Allowed",
+            "HTTP 404: Not Found (https://api.github.com/repos/acme/rate-limiter/pulls/429)"):
+    assert not greenlight.is_rate_limited(err), err
+for err in ("HTTP 429: Too Many Requests", "API rate limit exceeded for user ID 1.",
+            "You have exceeded a secondary rate limit. Please wait a few minutes", "glab: 429 Too Many Requests"):
+    assert greenlight.is_rate_limited(err), err
+greenlight._backoff["spent"] = 0.0
+with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="POST https://gitlab.example/api/v4/projects/"
+                                                                       "1/merge_requests/429/notes: 403 Forbidden")) as ran, \
+        mock.patch.object(greenlight.time, "sleep") as slept, contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "-X", "POST", "projects/1/merge_requests/429/notes"], tries=1)
+assert ran.call_count == 1 and not slept.called and greenlight._backoff["spent"] == 0.0
 print("429 backoff ok")
 
 
@@ -128,7 +161,7 @@ with mock.patch.object(greenlight, "scan", side_effect=lambda **kw: calls.append
         mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan", "--workspace", "ws-a", "--fresh"]), \
         contextlib.redirect_stdout(io.StringIO()):
     greenlight.main()
-assert calls == [{"save": True, "workspace": "ws-a", "reuse": False}]
+assert calls == [{"save": True, "workspace": "ws-a", "reuse": False, "flight_wait": 600.0}]
 with mock.patch.object(greenlight, "scan", side_effect=greenlight.WorkspaceNotFound("nope")), \
         mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan", "--workspace", "nope"]), \
         contextlib.redirect_stderr(io.StringIO()):
@@ -148,7 +181,7 @@ with mock.patch.object(greenlight, "scan", side_effect=lambda **kw: calls.append
         mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "report", "--workspace", "/w"]), \
         contextlib.redirect_stdout(io.StringIO()):
     greenlight.main()
-assert calls == [{"save": True, "workspace": "/w", "reuse": True}]
+assert calls == [{"save": True, "workspace": "/w", "reuse": True, "flight_wait": 600.0}]
 had_last = (STATE / "last.json").exists()
 prior_last = (STATE / "last.json").read_text() if had_last else None
 (STATE / "last.json").write_text(json.dumps({"rows": [], "scan_id": "s0"}))
@@ -198,13 +231,15 @@ def mk_mr(iid, project, **kw):
 
 FORGE = {"acme/widgets": {1: mk_mr(1, "acme/widgets"), 2: mk_mr(2, "acme/widgets")}, "acme/gadgets": {3: mk_mr(3, "acme/gadgets")}}
 DOWN = set()  # projects whose listing fails
+DOWN_CLASS = {}  # ...and how (default: a transient 503)
 details_calls = []
 
 
 def fake_gl_all(path):
     proj = next(p for p in FORGE if greenlight.pid(p) in path)
     if proj in DOWN:
-        raise greenlight._cmd_error(f"glab api {path}: 503 Service Unavailable", tool="glab", msg_class="transient", rc=1, err="503")
+        raise greenlight._cmd_error(f"glab api {path}: 503 Service Unavailable", tool="glab",
+                                    msg_class=DOWN_CLASS.get(proj, "transient"), rc=1, err="503")
     assert "merge_requests?state=opened" in path, path
     return [{k: m[k] for k in ("iid", "source_branch", "updated_at", "sha", "detailed_merge_status", "has_conflicts", "draft")}
             for m in FORGE[proj].values()]
@@ -279,6 +314,17 @@ assert cache.get("gitlab", "p", 1, ["gitlab", "t"])["x"] == [1], "hits are copie
 assert cache.get("gitlab", "p", 1, ["gitlab", "other"]) is None
 assert greenlight.mr_fingerprint({"updatedAt": "t", "headRefOid": "s"})[0] == "github"
 assert greenlight.mr_fingerprint({"iid": 1}) is None
+# GitHub's updatedAt doesn't move when the base does or a review lands: those fields are in its fingerprint
+_gh = {"updatedAt": "t", "headRefOid": "s", "isDraft": False, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+       "reviewDecision": "REVIEW_REQUIRED"}
+for field, val in (("mergeable", "CONFLICTING"), ("mergeStateStatus", "BEHIND"), ("reviewDecision", "APPROVED")):
+    assert greenlight.mr_fingerprint(_gh | {field: val}) != greenlight.mr_fingerprint(_gh), field
+with mock.patch.object(greenlight, "gh", return_value=[]) as _listing:
+    greenlight.gh_open_prs("acme/widgets")
+assert {"mergeable", "mergeStateStatus", "reviewDecision"} <= set(_listing.call_args.args[-1].split(","))
+# ... and a failed GitHub run can be re-run without touching the listing: failed CI is never cached there
+_failed = {"state": "opened", "head_pipeline": {"status": "failed"}}
+assert greenlight.mr_reusable(_failed, "gitlab") and not greenlight.mr_reusable(_failed, "github")
 assert greenlight.MrCache(full_scan=False, ttl=0).refresh, "ttl 0 turns the cache off"
 print("mr cache ok")
 
@@ -331,6 +377,12 @@ with fake_forge():
     (STATE / "last.json").unlink()
     res = greenlight.scan(workspace="ws-a")
     assert {r["name"] for r in json.loads((STATE / "last.json").read_text())["rows"]} == {"ws-a", "ws-b", "ws-c"}
+# report --workspace (every micro-tick) merges one row but still writes the whole report
+with fake_forge(), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "report", "--workspace", "ws-a"]), \
+        contextlib.redirect_stdout(io.StringIO()):
+    greenlight.main()
+html = (STATE / "report.html").read_text()
+assert all(n in html for n in ("ws-a", "ws-b", "ws-c")), "report.html lost the workspaces that weren't rescanned"
 print("workspace scan ok")
 
 # ---- one project's listing fails: its rows keep their last good state, flagged _stale_forge, never acted on
@@ -362,6 +414,20 @@ with fake_forge():
     except RuntimeError as e:
         assert e._gl_class == "transient"
     DOWN.clear()
+    # a lasting failure (404, auth) isn't a blip: no silent carry-forward, an owner-`me` error row says why; the full
+    # scan still prunes the MR cache, except for the project it couldn't list
+    greenlight.scan(save=True)
+    cached = json.loads((STATE / "mr_cache.json").read_text())
+    assert "gitlab:acme/gadgets#3" in cached["mrs"], sorted(cached["mrs"])
+    cached["mrs"]["gitlab:acme/widgets#99"] = cached["mrs"]["gitlab:acme/widgets#1"]  # an MR no longer listed open
+    (STATE / "mr_cache.json").write_text(json.dumps(cached))
+    DOWN.add("acme/gadgets")
+    DOWN_CLASS["acme/gadgets"] = "not_found"
+    c = rows_by_name(greenlight.scan(save=True))["ws-c"]
+    assert c["_stale_forge"] and c["mr"] is None and c["next"]["owner"] == "me" and "(not_found)" in c["next"]["action"], c["next"]
+    mrs = json.loads((STATE / "mr_cache.json").read_text())["mrs"]
+    assert "gitlab:acme/gadgets#3" in mrs and "gitlab:acme/widgets#99" not in mrs, sorted(mrs)
+    DOWN.clear(), DOWN_CLASS.clear()
 
 # orchestrate: a stale row is skipped in plan(), refused in act(), and never pinged about
 stale_row = {"id": "id-x", "name": "x", "path": "/x", "project": "acme/gadgets", "forge": "gitlab", "goal": "Merge !3: x",
@@ -409,14 +475,16 @@ held = threading.Event()
 release = threading.Event()
 
 
-def leader(finish_scan=True):
+def leader(finish_scan=True, started_ns=None):
+    """Holds scan.lock until released; its scan "starts" once released (after the waiter asked) unless started_ns is given."""
     with (STATE / "scan.lock").open("a+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         held.set()
         release.wait(5)
         if finish_scan:
             (STATE / "last.json").write_text(json.dumps({"scan_id": "lead", "rows": [{"id": "r"}]}))
-            greenlight._mark_scan_done({"scan_id": "lead"})
+            greenlight._mark_scan_done({"scan_id": "lead", "scan_clock_id": greenlight.scan_clock_id(),
+                                        "scan_started_ns": time.monotonic_ns() if started_ns is None else started_ns})
         fcntl.flock(fh, fcntl.LOCK_UN)
 
 
@@ -428,6 +496,16 @@ with mock.patch.object(greenlight, "_scan", side_effect=AssertionError("must reu
     got = greenlight.scan(save=True)
 t.join()
 assert got == {"scan_id": "lead", "rows": [{"id": "r"}]}
+# a scan that STARTED before we asked may predate whatever made us ask (adopt's new workspaces, a re-login): scan again
+held.clear(), release.clear()
+t = threading.Thread(target=leader, kwargs={"started_ns": time.monotonic_ns()})
+t.start()
+held.wait(5)
+threading.Timer(0.3, release.set).start()
+with mock.patch.object(greenlight, "_scan", return_value={"scan_id": "after", "rows": []}) as scanned:
+    assert greenlight.scan(save=True)["scan_id"] == "after", "reused a scan that began before the caller asked"
+t.join()
+assert scanned.call_count == 1
 
 # not queued (no one else scanning): it scans, and doesn't reuse an old finished scan
 with mock.patch.object(greenlight, "_scan", return_value={"scan_id": "mine", "rows": []}) as scanned:
@@ -482,6 +560,12 @@ with (STATE / "scan.lock").open("a+") as fh:
         greenlight.scan(workspace="ws-a")
     assert scanned.call_args.kwargs["only"] == "ws-a"
     fcntl.flock(fh, fcntl.LOCK_UN)
+# a precheck waits less for the lock: its wait plus its own scan must fit auto.py's 300 s precheck timeout
+with mock.patch.object(greenlight, "scan", return_value={"rows": []}) as scanned:
+    greenlight.scan_cli("precheck")
+    assert scanned.call_args.kwargs["flight_wait"] == greenlight.PRECHECK_FLIGHT_WAIT < 300
+    greenlight.scan_cli("scan")
+    assert scanned.call_args.kwargs["flight_wait"] == 600.0
 print("single-flight ok")
 
 # ---- forge calls from cleanup, audit and orchestrate go through greenlight.run()
@@ -608,6 +692,21 @@ with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}), \
     wake_sleep.set()
     t1.join(5)
 assert res1 == ["first-ok"] and second_done.is_set()
+# every slot held past the wait: the call never runs unthrottled; it backs off like a 429 and fails rate_limit
+held = []
+with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}):
+    held.append(greenlight._try_slot(STATE / "forge_slots", 1))
+    assert held[0] is not None
+    try:
+        with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out="ran")) as ran, \
+                mock.patch.object(greenlight, "retry_wait", return_value=0.0):
+            greenlight.run(["glab", "api", "projects"], timeout=0.1)
+        raise AssertionError("must not run without a slot")
+    except RuntimeError as e:
+        assert e._gl_class == "rate_limit" and not ran.called, "ran without a forge slot"
+    finally:
+        os.close(held[0])
+greenlight._backoff["spent"] = 0.0
 print("forge concurrency ok")
 
 # ---- http_status, "no such host" classification, doctor() cmd tracing, and scan_ws op

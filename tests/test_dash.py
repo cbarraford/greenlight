@@ -618,6 +618,16 @@ _lj.write_text(json.dumps({"ts": 1, "rows": [{**mine, "mr": {**mine["mr"], "conf
 assert dash.tree_merge("/w/b") == {"ok": True, "ref": "!58", "sha": "abc123", "target": "main", "how": "Squash"}  # the head it merged, for Chief
 assert _ran == [mine["next"]["cmd"] + ["--sha", "abc123"]], _ran
 assert dash.tree_merge("/w/b")["error"] and dash.tree_merge("/w/x")["error"] and len(_ran) == 1  # merged now; unknown path
+# a `scan --workspace` row patch for the MR mustn't replay its open row over the merge when an older full scan lands
+_ok = {**mine, "id": mine.get("id") or "id-b", "mr": {**mine["mr"], "conflicts": False, "pipeline": "success", "todo_threads": []}}
+_clk, _t0 = dash.greenlight.scan_clock_id(), time.monotonic_ns()
+_lj.write_text(json.dumps({"ts": 1, "scan_id": "s0", "scan_clock_id": _clk, "scan_started_ns": _t0, "rows": [_ok],
+                           "row_patches": [{"id": _ok["id"], "path": _ok["path"], "started_ns": _t0 + 10, "clock": _clk, "row": _ok}]}))
+assert dash.tree_merge("/w/b")["ok"]
+assert dash.greenlight.keep({"scan_id": "F", "scan_clock_id": _clk, "scan_started_ns": _t0 + 5, "rows": [json.loads(json.dumps(_ok))]})
+_after = json.loads(_lj.read_text())["rows"]
+assert [x["mr"]["state"] for x in _after] == ["merged"], [(x["mr"]["state"], x["next"]["step"]) for x in _after]
+_ran.pop()  # this check's merge: the counts below are about the ones before it
 _auto_row = {**mine, "forge": "gitlab", "mr": {**mine["mr"], **_clean, "iid": 58},
              "next": {**mine["next"], "cmd": [sys.executable, "audit.py", "checked-merge", "gitlab", mine["project"], "58", "main", "abc123", "base1", *mine["next"]["cmd"]]}}
 dash.audit.save("/w/b", "abc123", {"ok": True, "failed": [], "target_oid": "base1"}, dash.audit.ident(_auto_row, _auto_row["mr"]))
