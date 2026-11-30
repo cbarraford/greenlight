@@ -181,7 +181,7 @@ def test_tick_workspace_targets_one_workspace(gl_home, tmp_path):
     with mock.patch.object(orchestrate, "script", side_effect=lambda n, *args, timeout=0: (seq.append((n, args)), (0, ""))[1]), \
             mock.patch.object(orchestrate, "phase_cards", side_effect=lambda rows: (carded.extend(r["name"] for r in rows), ({}, []))[1]), \
             mock.patch.object(orchestrate, "phase_me", return_value=[]), \
-            mock.patch.object(orchestrate, "plan", side_effect=lambda rows, cards: planned.extend(r["name"] for r in rows) or []), \
+            mock.patch.object(orchestrate, "plan", side_effect=lambda rows, cards, judge=True: planned.extend(r["name"] for r in rows) or []), \
             mock.patch.object(orchestrate, "act", side_effect=lambda rows, cards, acts: acted.extend(r["name"] for r in rows) or []):
         out = orchestrate.tick(workspace=b + "/")
     assert [n for n, _ in seq] == ["greenlight.py"]  # no adopt, no cleanup in a micro-tick

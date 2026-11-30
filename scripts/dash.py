@@ -64,6 +64,7 @@ import external  # noqa: E402
 import audit  # noqa: E402
 import blocking  # noqa: E402
 import ci_intel  # noqa: E402
+import conflict_radar  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
 import host_metrics  # noqa: E402
@@ -510,7 +511,8 @@ def board(only=None, with_ids=False):
         location = f", {r['path']}" if identity_counts[ident] > 1 else ""
         detail = why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why)
         lines.append(((st != "needs", st != "raised"), f"- {r['name']} ({ref}, {r['project']}{location}): {where} · on {nxt['owner']} · {detail[:110]}"
-                      + (f" · do: {ad}" if ad else "") + (" · agent working" if (r.get("agent") or {}).get("state") == "working" else "")))
+                      + (f" · do: {ad}" if ad else "") + (" · agent working" if (r.get("agent") or {}).get("state") == "working" else "")
+                      + (f" · overlap: {ov}" if (ov := conflict_radar.short(r.get("overlaps"))) else "")))
     lines.sort(key=lambda x: x[0])
     result = "\n".join(l for _, l in lines) + f"\n({done} more finished)" * bool(done)
     return (result, allowed) if with_ids else result
@@ -827,6 +829,9 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             "steward": bool(card.get("steward")),
             **({"stack": r["stack"]} if r.get("stack") else {}),  # stacks.py: its place in a stack and any cascade in flight
             **({"campaign": r["campaign"]} if r.get("campaign") else {}),  # campaigns.py: its cross-repo campaign's progress
+            # conflict_radar.py: sibling workspaces changing the same files ({hunk, file} counts and the scan's entries)
+            **({"overlaps": r["overlaps"], "overlap_counts": conflict_radar.counts(r["overlaps"])}
+               if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
             **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
             "activity": ws_state.activity_of(card, limit=25),
             **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),

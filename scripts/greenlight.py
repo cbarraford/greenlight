@@ -2600,7 +2600,7 @@ def workspace_row(w, branch, forge, project, backfills):
     goal, superseded = goal_with_backfill(comment, w["worktreeId"], backfills, branch, linked, forge, project)
     row = {
         "id": w["worktreeId"], "name": w["displayName"], "path": w["path"], "branch": branch,
-        "project": project, "forge": forge, "goal": goal,
+        "project": project, "forge": forge, "repo_id": w["repoId"], "goal": goal,
         "_goal_backfill": bool(not superseded and backfills.get(w["worktreeId"]) and
                                goal == backfills[w["worktreeId"]].get("goal") and (not comment or STATUS_LINE_RE.search(comment))),
         "comment": comment,
@@ -2839,6 +2839,17 @@ def _finish_rows(rows, prev_rows, only, save):
             if (p := prev_rows.get(r["id"])) and p.get("card") and not r.get("card"):
                 r["card"] = p["card"]
     ws_state.keyed(rows, migrate=save)  # previews resolve legacy identities without writing owner pointers
+    if only is None:
+        try:
+            import conflict_radar
+            conflict_radar.annotate(rows, CONFIG)  # sibling workspaces' file and hunk overlaps: rows' `overlaps`
+        except Exception:  # noqa: BLE001 - the radar is advisory; a scan never fails on it
+            pass
+    else:  # a one-row scan has no siblings to compare: keep what the last full scan found
+        for r in rows:
+            if (p := prev_rows.get(r["id"])) and "overlaps" in p:
+                r["overlaps"] = p["overlaps"]
+
     _ensure_state_dir()
     for r in rows:
         p = prev_rows.get(r["id"])
@@ -3266,6 +3277,10 @@ def report(res):
         href = ev if re.match(r"https?://", ev) else "file://" + ev if ev.startswith("/") else ""
         ev = f' · <a href="{e(href)}">evidence</a>' if href else f" · evidence {e(ev)}" if ev else ""
         return f"<div class=sub>verify: {e(st)}{ev}</div>"
+    import conflict_radar
+    def otag(r):  # conflict_radar.py: sibling workspaces changing the same files
+        text = conflict_radar.short(r.get("overlaps"))
+        return f'<div class="sub warn">overlap: {e(text)}</div>' if text else ""
     def mr_cell(r):
         mr = r.get("mr")
         if not mr:
@@ -3279,11 +3294,11 @@ def report(res):
         if not group:
             continue
         trs = "".join(
-            "<tr><td>{n}<div class=sub>{p}</div></td><td>{mr}</td><td><code>{s}</code></td><td>{a}{g}{v}</td><td>{ag}</td></tr>".format(
+            "<tr><td>{n}<div class=sub>{p}</div></td><td>{mr}</td><td><code>{s}</code></td><td>{a}{g}{v}{ov}</td><td>{ag}</td></tr>".format(
                 n=e(r["name"]), p=e(r["project"].rsplit("/", 1)[-1] + " · " + r["branch"]),
                 mr=mr_cell(r),
                 s=e(r["next"]["step"]), a=e(r["next"]["action"]),
-                g=f'<div class=sub>goal: {e(r["goal"][:140])}</div>' if r["goal"] else '<div class="sub warn">no goal</div>', v=vtag(r),
+                g=f'<div class=sub>goal: {e(r["goal"][:140])}</div>' if r["goal"] else '<div class="sub warn">no goal</div>', v=vtag(r), ov=otag(r),
                 ag=f'{e(r["agent"]["state"])}<div class=sub>{"—" if r["agent"]["idle_h"] is None else f"{r['agent']['idle_h']}h idle"}</div>')
             for r in group)
         sections.append(f'<section><h2><i class="o-{o}"></i>{label[o]} <span class=n>{len(group)}</span></h2>'

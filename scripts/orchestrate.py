@@ -20,6 +20,8 @@ Each phase is the same step SKILL.md describes, done the same way:
              (auto_stack), and its cascade rebase is the next scan's `no_conflicts` agent step (stacks.py)
   backfill   an MR row with no goal gets "Merge !N: <title>" / "Review !N: <title>" (+ --gitlab-mr when Orca has no link),
              carrying "keep draft" / "hold" from the old comment
+  radar      overlapping sibling workspaces (conflict_radar.py, on the scan's rows): the further-along acts first, a
+             dispatch waits while a sibling it has a hunk conflict with is merging or verifying, and every brief warns
   dispatch   an `agent` row with no agent on it gets one, launched with a templated brief: the repo's own prompt for the
              step (prompts/ci|conflicts|threads.md, as the dashboard's buttons), else a /goal brief (goal, lifecycle file,
              next action, MR, the lifecycle's Rules verbatim), and always the workspace's state card. The agent is
@@ -56,6 +58,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
 import ci_intel  # noqa: E402
+import conflict_radar  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
 import guardrails  # noqa: E402
@@ -312,7 +315,8 @@ def brief(r, card, handoff=""):
                             lifecycle=doc.get("file") or "(no MR: free-form goal)", custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=extra, rules=_brief_rules(doc), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
-    return body + _intake_context(r) + (f"\n\n{handoff}" if handoff else "") + "\n\n" + ws_state.brief(card)
+    overlap = conflict_radar.brief_warning(r.get("overlaps") if isinstance(r.get("overlaps"), list) else card.get("overlaps"))
+    return body + _intake_context(r) + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card)
 
 
 def _intake_context(r):
@@ -779,6 +783,20 @@ def _note_fleet_cap(acts, why, rows, cards):
                    cap=OPTS.get("max_concurrent_agents"), held=held)
 
 
+def plan_tick(rows, cards, judge=True, peers=None):
+    """plan() with the overlap radar (conflict_radar.py): a dispatch whose hunk-conflict sibling is merging or verifying
+    waits (marked on its row, so act()'s one-row re-plan keeps it), and overlapping siblings act further-along first.
+    peers: every scanned row (a micro-tick plans only its target, but the siblings it defers to are the fleet's)."""
+    pool = peers if peers is not None else rows
+    held_ids = {r["id"] for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "greenlight"
+                and conflict_radar.merging_cmd((r.get("next") or {}).get("cmd")) and held(r)}
+    deferred = conflict_radar.deferrals(pool, greenlight.CONFIG, held_ids=held_ids)
+    for r in rows:
+        r["_deferred"] = deferred.get(r.get("id"), "")
+    ordered = conflict_radar.order_rows(rows)
+    return conflict_radar.order_acts(plan(ordered, cards, judge), rows)
+
+
 def plan(rows, cards, judge=True):
     """[{ws, do, ...}]: what this tick does, in order. judge=False: forks are reported, not sent to decide.py."""
     acts, n, records = [], 0, None
@@ -855,6 +873,9 @@ def plan(rows, cards, judge=True):
             if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
                     "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
                 act(do="skip", why="recent dispatch still settling")
+                continue
+            if r.get("_deferred"):  # plan_tick: a hunk-conflict sibling is landing
+                act(do="skip", why=r["_deferred"])
                 continue
             if latest and "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s} and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1]):
                 if n >= limit:
@@ -1790,7 +1811,7 @@ def tick(workspace=None):
     except Exception as e:
         out["phases"]["me"] = {"ok": False, "error": str(e)[:200]}
     out["phases"]["ci"] = phase_ci(rows, cards, full=not workspace)
-    acts = plan(rows, cards)
+    acts = plan_tick(rows, cards, peers=peers)
     done = act(peers, cards, acts)
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
@@ -1855,7 +1876,7 @@ def main():
         if workspace:
             keyed(peers, migrate=False)
         rows = target_rows(peers, workspace)
-        acts = plan(rows, {}, judge=False)
+        acts = plan_tick(rows, {}, judge=False, peers=peers)
         print(json.dumps(acts, indent=1) if "--json" in sys.argv else "\n".join(
             f"{a['do']:8} {a['ws']}: " + (a.get("goal") or " ".join(a.get("cmd") or []) or a.get("why") or a.get("sig") or "") for a in acts))
     elif cmd == "tick":
