@@ -2528,6 +2528,14 @@ def main():
         if isinstance(out, dict) and out.get("error"):  # done in part (native: made, but its agent didn't start)
             sys.exit(1)
         return
+    if cmd == "pane":  # greenlight.py pane ls|split|run|send|capture|wait|status|skill: agent-facing Basement pane CLI
+        import pane
+        os.environ.pop("GREENLIGHT_REQUEST", None)  # never leak a chat request id into a cold tmux server
+        try:
+            sys.exit(pane.main(sys.argv[2:]))
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+            print(f"pane: {e}", file=sys.stderr)
+            sys.exit(1)
     if cmd == "import":  # greenlight.py import [detect|preview|apply] [--from S]... [--path DIR]...: importers.py
         import importers
         try:

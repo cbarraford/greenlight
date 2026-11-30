@@ -20,6 +20,7 @@ from pathlib import Path
 import external
 import harness
 import last_agent
+import osc
 import ade
 import ade_common
 import bins
@@ -136,21 +137,48 @@ _STATE_PRIO = {"done": 0, "working": 1, "waiting": 2}
 _TITLE_PREFIX = {"codex": "⌬ ", "agy": "◈ "}
 
 
+def _osc_status_for(session, osc_states, *, cmd="", detected_agent=None):
+    """Return (state, app, status_dict) when a non-shell pane session has a fresh, matching OSC 7501 status."""
+    if cmd and osc.is_bare_shell(cmd):
+        return None, None, None
+    rec = (osc_states or {}).get(session)
+    st = rec.get("status") if isinstance(rec, dict) else None
+    if not isinstance(st, dict):
+        return None, None, None
+    osc_app = st.get("app")
+    if detected_agent and osc_app and osc_app != detected_agent:
+        return None, None, None
+    mapped = osc.status_to_agent_state(st)
+    return mapped, osc_app, st
+
+
 def pane_states():
-    """Map Basement tmux session -> {state, title} for every agent pane on TMUX_SOCKET."""
+    """Map Basement tmux session -> {state, title, ...} for every agent or OSC 7501 pane on TMUX_SOCKET."""
     out: dict[str, dict[str, str]] = {}
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     rec_paths = _path_map(recs) if recs else None
+    osc_states = osc.load_all_states(HOME)
     for p in panes():
         owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
-        kind, s, _ask = _pane_agent(p, owner, recs, now_ms)
-        if not kind or not s:
+        detected, det_s, _ask = _pane_agent(p, owner, recs, now_ms)
+        osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
+        kind = detected or osc_app
+        s = osc_st or det_s
+        if not s or (not kind and not osc_st):
             continue
-        pref = _TITLE_PREFIX.get(kind, "")
+        pref = _TITLE_PREFIX.get(kind or "", "")
         title = p["title"] if not pref or p["title"].startswith(pref) else pref + p["title"]
+        entry: dict[str, str] = {"state": s, "title": title}
+        if osc_raw:
+            if osc_app:
+                entry["agent"] = str(osc_app)
+            if osc_raw.get("kind"):
+                entry["kind"] = str(osc_raw["kind"])
+            if osc_raw.get("msg"):
+                entry["msg"] = str(osc_raw["msg"])
         prev = out.get(p["session"])
         if prev is None or _STATE_PRIO[s] >= _STATE_PRIO[prev["state"]]:
-            out[p["session"]] = {"state": s, "title": title}
+            out[p["session"]] = entry
     return out
 
 
@@ -294,13 +322,17 @@ def worktrees():
     for p in ps:
         if (owner := _owner_of(p["cwd"], pm)) is not None:
             owned.setdefault(owner, []).append(p)
-    out, ext = [], external.by_worktree_safe(paths)  # agents another ADE or a plain terminal runs in these worktrees
+    out, ext, osc_states = [], external.by_worktree_safe(paths), osc.load_all_states(HOME)  # agents another ADE or a plain terminal runs in these worktrees
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     for path in dict.fromkeys(paths):
         mine = owned.get(path, [])
         ags = []
         for p in mine:
-            kind, s, ask = _pane_agent(p, path, recs, now_ms)
+            detected, det_s, ask = _pane_agent(p, path, recs, now_ms)
+            osc_st, osc_app, _ = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
+            # Never promote a bare interactive shell into worktrees()["agents"] via a stale/spoofed OSC 7501 sidecar
+            kind = detected or (osc_app if osc_app in ("claude", "codex", "agy", "gemini", "opencode", "pi") else None)
+            s = osc_st or det_s
             if kind and s:
                 at_ms = int(p["at"] or 0) * 1000
                 ags.append({"state": s, "agentType": kind, "updatedAt": at_ms, "stateStartedAt": at_ms,
@@ -432,7 +464,7 @@ def launch(path, agent, prompt):
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     shell_cmd = "$SHELL -lic " + shlex.quote(shlex.join(harness.interactive(agent, prompt, cwd=path))) + "; exec $SHELL -l"
     env_flags: list[str] = []
-    env_map: dict[str, str] = {}
+    env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET}
     with contextlib.suppress(Exception):
         import ios
 
@@ -451,7 +483,7 @@ def launch(path, agent, prompt):
             str(Path(__file__).resolve().parent.parent), str(HOME), TMUX_SOCKET,
             session=s, cwd=path, agent=agent, python=sys.executable,
         )
-        tmux_args.extend([";", "if", "-F", "#{pane_pipe}", "", f"pipe-pane -O -t ={s}: " + pane_log.tmux_quote(pipe_cmd)])
+        tmux_args.extend([";", "if", "-F", "-t", f"={s}:", "#{pane_pipe}", "", f"pipe-pane -O -t ={s}: " + pane_log.tmux_quote(pipe_cmd)])
     except Exception:
         pass
     tmux(*tmux_args)

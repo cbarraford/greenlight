@@ -951,7 +951,7 @@ test("links: hovering one offers Open / Copy through the app; a click or ⌘-cli
   const id = (await posts(page, "open"))[0].id, url = "https://gitlab.com/acme/widgets/-/merge_requests/5131";
   await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `see ${url} now\r\n`]);
   await page.waitForTimeout(100);
-  const r = await page.$eval("#stage .pane canvas", c => c.getBoundingClientRect().toJSON());
+  const r = await page.$eval("#stage .root:not([hidden]) .pane canvas", c => c.getBoundingClientRect().toJSON());
   const {cw, ch} = await page.evaluate(() => { const t = [...document.querySelectorAll("#stage .pane")][0]._p.t; return {cw: t.renderer.charWidth, ch: t.renderer.charHeight} });
   await page.mouse.move(r.x + 12 * cw, r.y + ch / 2); await page.waitForTimeout(120);
   await page.mouse.move(r.x + 14 * cw, r.y + ch / 2);
@@ -2020,6 +2020,170 @@ test("tab context menu, split/sidebar drag, nudge() resize, and zoom() clamping 
   assert.deepEqual(z.lo, [8, 8, "8"]);
   assert.deepEqual(z.hi, [32, 32, "32"]);
   assert.deepEqual(z.mid, [15, 15]);
+});
+
+test("weighted split balancing: 3 panes in a row equalize to equal widths (1:1:1 instead of 50/25/25)", async page => {
+  await page.keyboard.press("Meta+d");
+  await page.keyboard.press("Meta+d");
+  assert.equal(await page.$$eval("#stage .pane", p => p.length), 3);
+  await page.keyboard.press("Meta+Control+=");
+  await page.waitForTimeout(120);
+  const widths = await page.$$eval("#stage .pane", ps => ps.map(p => Math.round(p.getBoundingClientRect().width)));
+  assert.ok(Math.abs(widths[0] - widths[1]) <= 4 && Math.abs(widths[1] - widths[2]) <= 4, `expected equal widths, got ${widths}`);
+});
+
+test("OSC 7501 Program Status Protocol: working, blocked (with kind/msg), done, idle/133;A clearing, and syncPanes", async page => {
+  await page.evaluate(() => newTab("/w/fix-login"));
+  const p2 = (await posts(page, "open")).pop().id;
+  await page.evaluate(() => newTab("/w/sidebar"));  // move focus away so p2 is a background tab
+  const msgB64 = Buffer.from("Apply 3 changes?").toString("base64");
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [p2, `\x1b]7501;state=working:app=opencode\x1b\\`]);
+  assert.ok(await page.locator("#tree .s-work .ws", {hasText: "fix-login"}).count() === 1, "OSC 7501 working shows in Working section");
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [p2, `\x1b]7501;state=blocked:kind=permission:app=opencode:msg=${msgB64}\x1b\\`]);
+  assert.match(await page.textContent("#tree .s-need"), /fix-login.*Permission/, "blocked kind=permission shows Permission badge");
+  assert.match(await page.textContent("#toast"), /Apply 3 changes\?/, "decoded OSC 7501 msg shows in toast");
+  // repeated identical blocked status is deduped (does not re-ping)
+  const notifyBefore = (await posts(page, "notify")).length;
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [p2, `\x1b]7501;state=blocked:kind=permission:app=opencode:msg=${msgB64}\x1b\\`]);
+  assert.equal((await posts(page, "notify")).length, notifyBefore, "duplicate blocked status does not re-notify");
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [p2, `\x1b]7501;state=working:app=opencode\x1b\\`]);
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [p2, `\x1b]7501;state=done:app=opencode\x1b\\`]);
+  assert.match(await page.textContent("#tree .s-need"), /Finished/);
+  // OSC 133;A clears osc7501 on shell prompt return
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [p2, `\x1b]133;A\x07`]);
+  assert.equal(await page.evaluate(id => panes.get(id).osc7501, p2), null, "OSC 133;A clears stale osc7501");
+  // syncPanes populates custom app osc7501 metadata from backend pane_states
+  const p2Sess = await page.evaluate(id => panes.get(id).session, p2);
+  await page.evaluate(([t, s]) => term.workspaces({...t, panes: {[s]: {state: "waiting", agent: "terraform", kind: "permission", msg: "Apply plan?"}}}), [TREES, p2Sess]);
+  assert.deepEqual(await page.evaluate(id => ({app: panes.get(id).osc7501?.app, kind: panes.get(id).osc7501?.kind}), p2), {app: "terraform", kind: "permission"});
+});
+
+test("OSC 8 hyperlinks and file:line paths show destination preview, require ⌘-click or Open button, and reject HTTP/1.1 false positives", async page => {
+  await page.evaluate(() => openWs("/w/fix-login"));
+  const id = (await posts(page, "open")).pop().id;
+  const seq = `\x1b]8;;https://example.org/docs\x07ReadDocs\x1b]8;;\x07\r\nsrc/app.py:42:5\r\nHTTP/1.1\r\n`;
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, seq]);
+  await page.waitForTimeout(100);
+  const r = await page.$eval("#stage .root:not([hidden]) .pane canvas", c => c.getBoundingClientRect().toJSON());
+  const {cw, ch} = await page.evaluate(() => { const t = cur.focus.t; return {cw: t.renderer.charWidth, ch: t.renderer.charHeight} });
+  // hovering OSC 8 shows destination preview in #lnkDest; plain click does NOT blindly navigate (prevents spoofing)
+  await page.mouse.move(r.x + 2 * cw, r.y + ch / 2); await page.waitForTimeout(80);
+  assert.equal(await page.textContent("#lnkDest"), "https://example.org/docs");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch / 2);
+  assert.equal((await posts(page, "url")).length, 0, "plain click on OSC 8 does not open without ⌘");
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch / 2);
+  await page.keyboard.up("Meta");
+  assert.equal((await posts(page, "url")).pop().url, "https://example.org/docs");
+  // hover & click file:line:col reference on row 1
+  await page.mouse.move(r.x + 3 * cw, r.y + ch * 1.5); await page.waitForTimeout(80);
+  assert.match(await page.textContent("#lnkOpen"), /Open in Zed/);
+  assert.equal(await page.textContent("#lnkDest"), "src/app.py:42:5");
+  await page.click("#lnkOpen");
+  const opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "src/app.py", line: 42, col: 5});
+  // HTTP/1.1 on row 2 is NOT matched as a file link
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 2.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || $("lnkDest").textContent !== "HTTP/1.1"), true, "HTTP/1.1 not treated as file link");
+}, "?editor=Zed");
+
+test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMUX_MARK, and term.networkUp() reconnects immediately", async page => {
+  await page.evaluate(() => { RECONN_BASE = 150 });
+  const [o] = await posts(page, "open");
+  await page.evaluate(id => term.exited(id, 255), o.id);
+  // SSH stderr before TMUX_MARK must NOT reset reconnN back to 0
+  await page.evaluate(id => term.feed(id, btoa("ssh: connect to host box: Network is unreachable\r\n")), o.id);
+  assert.equal(await page.evaluate(id => panes.get(id).reconnN, o.id), 1, "ssh stderr does not reset backoff");
+  await page.waitForTimeout(220);
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 2, "auto-reconnect fired after backoff");
+  // TMUX_MARK proves real session attachment and resets reconnN
+  await page.evaluate(id => term.feed(id, btoa("\x1b]6973;greenlight-tmux\x07")), o.id);
+  assert.equal(await page.evaluate(id => panes.get(id).reconnN, o.id), 0, "TMUX_MARK resets backoff");
+  await page.evaluate(() => { RECONN_BASE = 60000 });
+  await page.evaluate(id => term.exited(id, 255), o.id);
+  await page.evaluate(() => term.networkUp());
+  assert.equal((await posts(page, "open")).filter(m => m.session === o.session).length, 3, "networkUp reconnects dead panes immediately");
+});
+
+test("unified scrollback search (wrapped lines + XSS-safe tmux history), OSC 133 prompt jump, and keyboard copy mode", async page => {
+  const id = (await posts(page, "open"))[0].id;
+  const cols = await page.evaluate(() => cur.focus.t.cols);
+  const pad = "x".repeat(Math.max(10, cols - 4));
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `\x1b]133;A\x07$ first alpha beta\r\n${pad}WRAPTOKEN\r\n\x1b]133;A\x07$ second\r\n`]);
+  await page.waitForTimeout(80);
+  // wrapped-line ⌘F match
+  await page.keyboard.press("Meta+f");
+  await page.fill("#fq", "wraptoken");
+  assert.equal(await page.textContent("#fn"), "1 of 1", "finds match spanning wrapped rows");
+  // full tmux history search — XSS payload in terminal scrollback must render as inert text, never HTML
+  await page.click("#fhist");
+  const histReq = (await posts(page, "history")).pop();
+  assert.equal(histReq.id, id);
+  const xssLine = `found WRAPTOKEN <img src=x onerror="window.__xss=1"> in tmux`;
+  await page.evaluate(([i, t]) => term.history(i, t), [id, `old line 1\n${xssLine}\nother line`]);
+  assert.equal(await page.$eval("#fres", e => e.hidden), false);
+  assert.equal(await page.$("#fres img"), null, "history results never interpret HTML");
+  assert.equal(await page.evaluate(() => window.__xss || 0), 0, "no XSS execution");
+  await page.click("#fres button");
+  assert.equal((await posts(page, "copy")).pop().text, xssLine);
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#fres", e => e.hidden), true);
+  // OSC 133 prompt navigation
+  await page.keyboard.press("Meta+Shift+ArrowUp");
+  const marks = await page.evaluate(() => ({prompts: cur.focus.prompts.length, at: cur.focus.promptAt}));
+  assert.ok(marks.prompts >= 2 && marks.at >= 0);
+  // Keyboard copy mode: visible cursor overlay, key swallowing (unmapped keys don't leak to PTY), word motion, line yank
+  const inBefore = (await posts(page, "in")).length;
+  await page.keyboard.press("Control+Shift+Space");
+  assert.equal(await page.$eval("#cmode", e => e.hidden), false);
+  assert.ok(await page.$(".cmcur"), "copy mode renders visible cursor indicator");
+  await page.keyboard.press("x");  // unmapped key must be swallowed
+  assert.equal((await posts(page, "in")).length, inBefore, "copy mode swallows unmapped keys from PTY");
+  await page.keyboard.press("k");
+  await page.keyboard.press("0");
+  await page.keyboard.press("w");
+  assert.ok(await page.evaluate(() => cm.col > 0), "w advances across words");
+  await page.keyboard.press("V");
+  assert.equal(await page.textContent("#cmode b"), "Copy · Line");
+  await page.keyboard.press("y");
+  assert.equal(await page.$eval("#cmode", e => e.hidden), true);
+  assert.equal(await page.$(".cmcur"), null, "cursor overlay removed on exit");
+  assert.ok((await posts(page, "copy")).length >= 2);
+});
+
+test("OSC 7577 program resume: strict safe-flag allowlist, rejects unsafe flags, and pastes without Enter on FRESH_MARK", async page => {
+  const id = (await posts(page, "open"))[0].id;
+  const enc = arr => arr.map(s => Buffer.from(s).toString("base64")).join(",");
+  for (const bad of [["bash", "-c", "evil"], ["nvim", "-c", "!id"], ["claude", "--dangerously-skip-permissions"], ["/usr/bin/nvim", "-S", "/tmp/a.vim"]]) {
+    await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `\x1b]7577;pid=12:time=1795543200:argv=${enc(bad)}\x1b\\`]);
+    assert.equal(await page.evaluate(() => cur.focus.resume || null), null, `disallowed argv rejected: ${bad.join(" ")}`);
+  }
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, `\x1b]7577;pid=12:time=1795543200:argv=${enc(["nvim", "-S", "/tmp/a.vim"])}\x1b\\`]);
+  const st = await lastSave(page);
+  assert.deepEqual(st.tabs[0].tree.resume.argv, ["nvim", "-S", "/tmp/a.vim"]);
+  // restore into a fresh page and simulate post-reboot FRESH_MARK
+  const again = await boot(page.context().browser(), st);
+  const rid = (await posts(again, "open"))[0].id;
+  await again.evaluate(i => term.feed(i, btoa("\x1b]6973;greenlight-fresh\x07")), rid);
+  assert.equal(await again.$eval("#toast", e => e.hidden), false);
+  assert.match(await again.textContent("#toast"), /Paste resume/);
+  await again.click("#toast button");
+  const pasted = unbracket((await posts(again, "in")).pop().d);
+  assert.equal(pasted, "'nvim' '-S' '/tmp/a.vim'", "pastes resume command without auto-submitting Enter");
+  await again.close();
+});
+
+test("live agent split events: pane_events attaches sibling split in background tab without stealing focus or closing Find", async page => {
+  const first = (await posts(page, "open"))[0];
+  await page.evaluate(() => newTab("/w/sidebar"));  // move focus to tab 2 while tab 1 is in background
+  const fg = await page.evaluate(() => cur.focus.session);
+  await page.keyboard.press("Meta+f");
+  assert.equal(await page.$eval("#find", e => e.hidden), false);
+  await page.evaluate(([t, target]) => term.workspaces({...t, pane_events: [{op: "split", target, session: "mc-agent9", direction: "right", ts: Date.now()}]}), [TREES, first.session]);
+  assert.equal((await posts(page, "open")).pop().session, "mc-agent9");
+  assert.equal(await page.evaluate(() => cur.focus.session), fg, "background split does not steal active tab or focus");
+  assert.equal(await page.$eval("#find", e => e.hidden), false, "background split does not close Find bar");
+  assert.equal(await page.evaluate(() => paneOf(tabs[0]).length), 2, "background tab now has 2 split panes");
 });
 
 (async () => {

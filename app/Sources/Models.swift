@@ -347,6 +347,41 @@ func editorOpen(bid: String, host: String, cwd: String) -> EditorOpen? {
     guard let path = cwd.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
     return URL(string: "\(bid == "com.microsoft.VSCode" ? "vscode" : "cursor")://vscode-remote/ssh-remote+\(host)\(path)").map(EditorOpen.url)
 }
+/// Lexical POSIX path normalizer (never touches the local Mac filesystem, so remote Linux paths like /tmp stay /tmp).
+/// Expands leading `~/` only when `localHome` is non-nil (local host). Rejects `..` segments and control characters.
+func normalizePosixPath(_ raw: String, cwd: String = "", localHome: String? = nil) -> String? {
+    guard !raw.isEmpty, raw.count <= 500, !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else { return nil }
+    var p = raw
+    if p == "~" || p.hasPrefix("~/") {
+        guard let home = localHome, !home.isEmpty else { return nil }
+        p = p == "~" ? home : (home.hasSuffix("/") ? home + p.dropFirst(2) : home + "/" + p.dropFirst(2))
+    } else if !p.hasPrefix("/") {
+        guard cwd.hasPrefix("/") else { return nil }
+        p = cwd.hasSuffix("/") ? cwd + p : cwd + "/" + p
+    }
+    var parts = [Substring]()
+    for seg in p.split(separator: "/", omittingEmptySubsequences: true) {
+        if seg == "." { continue }
+        if seg == ".." { return nil }
+        parts.append(seg)
+    }
+    return "/" + parts.joined(separator: "/")
+}
+/// Open a specific file (and optional line/col) in Zed, VS Code or Cursor, locally or over SSH.
+func editorOpenFile(bid: String, host: String, path: String, line: Int? = nil, col: Int? = nil) -> EditorOpen? {
+    guard let norm = normalizePosixPath(path) else { return nil }
+    let ln = line.flatMap { (1...1_000_000).contains($0) ? $0 : nil }
+    let cl = ln != nil ? col.flatMap { (1...10_000).contains($0) ? $0 : nil } : nil
+    let loc = ln.map { cl != nil ? ":\($0):\(cl!)" : ":\($0)" } ?? ""
+    if host.isEmpty || host == "local" {
+        if bid == "dev.zed.Zed" { return .zedCLI(norm + loc) }
+        guard let enc = norm.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+        return URL(string: "\(bid == "com.microsoft.VSCode" ? "vscode" : "cursor")://file\(enc)\(loc)").map(EditorOpen.url)
+    }
+    guard let enc = norm.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+    if bid == "dev.zed.Zed" { return .zedCLI("ssh://\(host)\(enc)\(loc)") }
+    return URL(string: "\(bid == "com.microsoft.VSCode" ? "vscode" : "cursor")://vscode-remote/ssh-remote+\(host)\(enc)\(loc)").map(EditorOpen.url)
+}
 /// A dropped or pasted file's name where the pane's shell runs: a fresh tag first, plain characters only, never a dotfile.
 func droppedFileName(_ raw: String, tag: String = String(UUID().uuidString.prefix(8))) -> String {
     let name = String(raw.replacingOccurrences(of: #"[^\w.-]"#, with: "_", options: .regularExpression).prefix(80))
