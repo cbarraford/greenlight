@@ -1,7 +1,10 @@
 PY ?= uv run --no-project python
 # An x86_64 make (Intel Homebrew under Rosetta) passes x86_64 to swiftc, which the arm64-only Command Line Tools can't load
 NATIVE := $(shell [ "$$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo arch -arm64)
-SWIFTC = DEVELOPER_DIR=/Library/Developer/CommandLineTools SDKROOT="$$(app/sdk.sh)" $(NATIVE) swiftc
+# The app needs the macOS 27 SDK, whose @State is a macro from SwiftUIMacros: a plugin only Xcode ships, so use its
+# toolchain when it's installed (its license accepted). Otherwise the Command Line Tools, with an SDK sdk.sh picks
+XCODE_DEV := $(patsubst %/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib,%,$(wildcard /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib))
+SWIFTC = $(if $(XCODE_DEV),DEVELOPER_DIR=$(XCODE_DEV) $(NATIVE) xcrun --sdk macosx swiftc,DEVELOPER_DIR=/Library/Developer/CommandLineTools SDKROOT="$$(app/sdk.sh)" $(NATIVE) swiftc)
 SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 
