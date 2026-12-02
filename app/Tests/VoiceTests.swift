@@ -1374,7 +1374,7 @@ func runTranscriptTests(check: (String, Bool) -> Void) {
     check("dictation: nothing heard is empty", heard([("", false, false), (" ", false, true)]).isEmpty)
 }
 
-/// Settings › Chat & voice › Microphone & speakers: the saved pick, its route as devices come and go, voice mode's plan, and the pin
+/// Settings › Chat & voice › Microphone & speakers: the saved pick, its route as devices come and go, voice mode's restart when a pick moves, and the pin
 /// on a real engine (test_uitest.py screenshots the pane). The device list is AudioDevices.fake under --unittest; `ud` is its own suite.
 func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     let usb = AudioDevice(uid: "test-usb", name: "USB Headset"), list = AudioDevices.shared.list(.input)
@@ -1394,6 +1394,16 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
           long == "Conference hea…ely long name" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
           && SettingsView.pickName(String(repeating: "x", count: 28)).count == 28)
     AudioPick.input.set(nil)
+    // Voice mode pinned to its picks: a device coming or going that moves a pick schedules a restart (cancelled here: no mic);
+    // one that leaves the picks as they were doesn't
+    let v = Voice(); v.on = true; v.pinned = true; AudioPick.output.set(nil); v.pinnedPicks = Voice.connectedPicks()
+    NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
+    let quiet = v.defaultsRestart == nil
+    v.pinnedPicks = (AudioObjectID(9999), nil)  // pinned while a pick was connected that's since gone (back is the same difference)
+    NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
+    let queued = v.defaultsRestart != nil && v.picksMoved
+    v.defaultsRestart?.cancel(); v.on = false
+    check("audio devices: voice mode restarts when a device moves one of its picks, not when the list changes around them", quiet && queued)
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
     // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.

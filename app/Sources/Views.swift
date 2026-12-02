@@ -1461,7 +1461,7 @@ struct SettingsView: View {
                 p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // redraws the picker; engines read the pick as they start
             })) {
                 Text("System default").tag("")
-                if route == .missing { Text("\(Self.pickName(p.name)) (not connected)").tag(uid) }
+                if route == .missing { Text("\(Self.pickName(p.name, max: 20)) (not connected)").tag(uid) }  // the suffix counts toward the width too
                 ForEach(list, id: \.uid) { Text(Self.pickName($0.name)).tag($0.uid) }
             }.labelsHidden().fixedSize()
         }

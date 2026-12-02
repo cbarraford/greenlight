@@ -252,8 +252,15 @@ final class Voice: NSObject, ObservableObject {
         drawSeq += 1; shown = true; instantUp = true; idleStage = false; boardUp = false; put("stage.spec", [spec], by: "app", mark: (turnNo, nil))  // you picked it: never a turn's answer, so never timed
     }
 
-    private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?, defaultsObs: NSObjectProtocol?
-    private var defaultsRestart: DispatchWorkItem?
+    private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?, defaultsObs: NSObjectProtocol?, devicesObs: NSObjectProtocol?
+    private(set) var defaultsRestart: DispatchWorkItem?
+    /// A restart in 0.3 s if `still` holds then (a headset changes both defaults, and the device list, at once: one restart for all).
+    func restartSoon(_ still: @escaping (Voice) -> Bool) {
+        defaultsRestart?.cancel()
+        let w = DispatchWorkItem { [weak self] in if let self, self.on, still(self) { self.restart() } }
+        defaultsRestart = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+    }
     override init() {
         super.init()
         resignObs = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -272,18 +279,22 @@ final class Voice: NSObject, ObservableObject {
             self.restart()
         }
         // On pinDevices' one device the side left on System default no longer follows it by itself: a new default restarts onto it
-        // (only for a side that isn't picked; a headset changes both defaults at once, so the two come as one restart)
+        // (only for a side on the default: not picked, or its pick unplugged)
         defaultsObs = NotificationCenter.default.addObserver(forName: AudioDevices.defaultsChanged, object: nil, queue: .main) { [weak self] n in
             let side: AudioPick = n.userInfo?["input"] as? Bool == true ? .input : .output
             guard let self, self.on, self.joined, side.connected == nil else { return }
-            self.defaultsRestart?.cancel()
-            let w = DispatchWorkItem { [weak self] in if let self, self.on, self.joined { self.restart() } }
-            self.defaultsRestart = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+            self.restartSoon { $0.joined }
+        }
+        // A pick plugged back in (or unplugged) while voice mode runs on the default in its place: restart onto it. The engine's own
+        // change notice only comes for the device it's on, so it would stay on the stand-in until the next start.
+        devicesObs = NotificationCenter.default.addObserver(forName: AudioDevices.listChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.on, self.pinned, self.picksMoved else { return }
+            self.restartSoon { $0.pinned && $0.picksMoved }
         }
     }
     deinit {
         if let defaultsObs { NotificationCenter.default.removeObserver(defaultsObs) }
+        if let devicesObs { NotificationCenter.default.removeObserver(devicesObs) }
         dropDuplex()  // a closed window's
         if let claimObs { DistributedNotificationCenter.default().removeObserver(claimObs) }
         if let audioObs { NotificationCenter.default.removeObserver(audioObs) }
@@ -378,9 +389,10 @@ final class Voice: NSObject, ObservableObject {
     /// from the system's defaults). Without it the engine runs both on one unit and one device: the mic itself when it's also the
     /// output, else a private aggregate of the two.
     func pinDevices(_ input: AVAudioInputNode) {
+        _ = AudioDevices.shared  // its listeners post defaultsChanged and listChanged, which keep the engine on the devices it should be on
+        pinnedPicks = Self.connectedPicks()
         if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); dropDuplex(); return }  // an aggregate from a start without it
         guard let mic = AudioPick.input.connected ?? systemAudioDevice(.input), let out = AudioPick.output.connected ?? systemAudioDevice(.output) else { return }
-        _ = AudioDevices.shared  // its listener posts defaultsChanged, which keeps the unpicked side on the default
         let old = duplex, dev = mic == out ? mic : duplexDevice(mic, out)
         guard var id = dev else { return liveLog.error("voice: couldn't join the mic and the output") }
         let set = input.withUnit { u in u.map { AudioUnitSetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) } }
@@ -395,6 +407,9 @@ final class Voice: NSObject, ObservableObject {
     private var duplex: AudioObjectID?  // pinDevices' aggregate, while the engine is on it
     private var micTail = UInt32(0)  // on the aggregate, the mic's channels: the last of the engine's input
     private var joined = false  // the unit is on one device pinDevices chose (the aggregate, or the mic that's also the output)
+    var pinnedPicks: (AudioObjectID?, AudioObjectID?) = (nil, nil)  // the picks that were connected at the last pin
+    static func connectedPicks() -> (AudioObjectID?, AudioObjectID?) { (AudioPick.input.connected, AudioPick.output.connected) }
+    var picksMoved: Bool { pinnedPicks != Self.connectedPicks() }
     func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micTail = 0; joined = false }
 
     func startEngine() throws {
@@ -1560,7 +1575,7 @@ func coreAudioDevices(_ scope: AudioObjectPropertyScope) -> [(AudioObjectID, Aud
         // Voice processing's own aggregate (VPAUAggregateAudioDevice), the system's and ours (duplexDevice), and other hidden devices
         // aren't anything to pick
         guard audioChannels(id, scope) > 0, audioUInt(id, kAudioDevicePropertyIsHidden) == 0,
-              let uid = audioString(id, kAudioDevicePropertyDeviceUID), !uid.hasPrefix("VPAUAggregate"), !uid.hasPrefix("CADefaultDeviceAggregate"), !uid.hasPrefix("dev.greenlight.voice."),
+              let uid = audioString(id, kAudioDevicePropertyDeviceUID), !uid.isEmpty, !uid.hasPrefix("VPAUAggregate"), !uid.hasPrefix("CADefaultDeviceAggregate"), !uid.hasPrefix("dev.greenlight.voice."),
               let name = audioString(id, kAudioObjectPropertyName) else { return nil }
         return (id, AudioDevice(uid: uid, name: name))
     }
@@ -1649,11 +1664,15 @@ final class AudioDevices: ObservableObject {
     @Published private(set) var outputs = [AudioDevice]()
     /// Posted (on the main queue) when the Mac's default input or output changes; userInfo["input"] says which.
     static let defaultsChanged = Notification.Name("greenlightAudioDefaultsChanged")
+    /// Posted (on the main queue, after the lists are current) when a device comes or goes.
+    static let listChanged = Notification.Name("greenlightAudioDevicesChanged")
     private init() {
         refresh()
         let sys = AudioObjectID(kAudioObjectSystemObject)
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(sys, &a, .main) { [weak self] _, _ in self?.refresh() }
+        AudioObjectAddPropertyListenerBlock(sys, &a, .main) { [weak self] _, _ in
+            self?.refresh(); NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
+        }
         for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
             var d = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
             let input = sel == kAudioHardwarePropertyDefaultInputDevice
