@@ -1795,12 +1795,13 @@ function connBtn(ws, w, o){
   return b;
 }
 // the open card's Connect redrawn from current trees and facts: a fresh info, a trees poll (an agent that started or
-// stopped), a stale click. A workspace a complete listing no longer has loses it; a partial one (a host still out) leaves it
+// stopped), a stale click. A workspace a complete listing no longer has loses it; a partial one (a host still out) leaves it.
+// ponytail: tree info's `outside` (an agent outside the Basement) isn't re-asked while the card stays open: a background
+// info would race Delete's (delAsk takes the first answer). Reopening the card asks again. Re-ask once Delete correlates its answer
 function connSync(ws, force){
   const c = $("card"), acts = !c.hidden && cardWs === ws && c.querySelector(".acts"); if (!acts) return;
-  const o = facts.get(ws); if (o?.outside && Date.now() - o.at > 30e3) { o.at = Date.now(); post({cmd: "tree", op: "info", path: ws}) }  // trees can't say an outside agent quit: info can, every 30 s
   const w = wsInfo(ws); if (!w && !force && (!listOk || hostsPending)) return;
-  const old = acts.querySelector(".conn"), cb = w && connBtn(ws, w, o);
+  const old = acts.querySelector(".conn"), cb = w && connBtn(ws, w, facts.get(ws));
   if (old && cb && old.outerHTML === cb.outerHTML) return;  // the 5 s poll: unchanged, untouched
   const had = old && document.activeElement === old;
   if (old) old.replaceWith(...cb ? [cb] : []); else if (cb) acts.append(cb);
