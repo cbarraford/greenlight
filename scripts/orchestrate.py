@@ -1416,9 +1416,10 @@ def _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions):
         marker, marker_file, already_sent = _me_marker(r, cards)
         if already_sent:
             asked.add((r.get("forge"), r.get("project")))
-        elif r["id"] in open_keys and _me_live_ok(r, live_snapshot):
+        elif r["id"] in open_keys:
             generated_file = marker_file.with_name(marker_file.name + ".generated")
-            if _open_question_matches(r, _me_question_text(r), generated_file, load_decisions()):
+            if _open_question_matches(r, _me_question_text(r), generated_file, load_decisions()) and \
+                    _me_live_ok(r, live_snapshot):
                 marker_file.parent.mkdir(parents=True, exist_ok=True)
                 with marker_file.open("a") as fh:
                     fh.write(marker + "\n")
@@ -1443,9 +1444,7 @@ def phase_me(rows, cards):
         return all_decisions
 
     asked_repos = _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions)
-    ordered = [r for r in rows if r.get("_stale_repo") and r["id"] in open_keys] + \
-        [r for r in rows if not (r.get("_stale_repo") and r["id"] in open_keys)]
-    for r in ordered:
+    for r in rows:
         if r.get("_watchdog"):
             continue  # the watchdog asked its own keyed question about this stall
         if r["next"]["owner"] != "me":
@@ -1469,11 +1468,11 @@ def phase_me(rows, cards):
                 marker_file.parent.mkdir(parents=True, exist_ok=True)
                 with marker_file.open("a") as fh:
                     fh.write(marker + "\n")
-                if repo:
-                    asked_repos.add(repo)  # its open question covers the repo's siblings too
                 continue  # a more specific manual question already asks about this situation
             greenlight.resolve(r["id"], f"superseded by {r['next']['step']}/me")
             all_decisions = None
+            marker_file.unlink(missing_ok=True)  # the old question was closed; clear its marker so recovery re-asks it
+            generated_file.unlink(missing_ok=True)
             if repo in asked_repos:
                 continue  # a sibling already holds the repo's error question; don't ping a second time
         step = r["next"]["step"]

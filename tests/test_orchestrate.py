@@ -1150,13 +1150,20 @@ with mock.patch.object(greenlight, "pinged", return_value={open_a["id"]: 1}), \
     assert orchestrate._me_marker(open_a, {})[2]
     ping_user.assert_not_called(); resolve_user.assert_not_called()
 # a superseded open question (e.g. an older step) is resolved and re-asked once, never silently blocking the repo;
-# a second sibling's obsolete open question is also resolved without sending a duplicate repo-error ping
+# a second sibling's obsolete open question is also resolved without sending a duplicate repo-error ping, and its old
+# marker is cleared so recovering back to the previous owner-me step re-asks the unanswered question
+sup_a_ok = row("sup-a", step="ready", owner="me", action="Mark ready") | {"card": "sup-a", "project": "o/sup"}
+sup_b_ok = row("sup-b", step="merge", owner="me", action="Merge now") | {"card": "sup-b", "project": "o/sup"}
+with mock.patch.object(greenlight, "pinged", return_value={}), \
+        mock.patch.object(greenlight, "ping", return_value={"asked": "test"}) as ping_user:
+    assert orchestrate.phase_me([sup_a_ok, sup_b_ok], {}) == ["sup-a", "sup-b"]
+    assert ping_user.call_count == 2
 sup_a = row("sup-a", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "sup-a", "project": "o/sup"}
 sup_b = row("sup-b", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "sup-b", "project": "o/sup"}
-sup_q = {"key": sup_a["id"], "worktree_id": sup_a["id"], "mr": None, "step": "ready", "goal": sup_a["goal"], "sha": None,
-         "target_branch": None, "question": "Mark ready?", "answer": None, "closed": None}
-sup_qb = {"key": sup_b["id"], "worktree_id": sup_b["id"], "mr": None, "step": "merge", "goal": sup_b["goal"], "sha": None,
-          "target_branch": None, "question": "Merge now?", "answer": None, "closed": None}
+sup_q = {"key": sup_a["id"], "worktree_id": sup_a["id"], "mr": sup_a_ok["mr"]["ref"], "step": "ready", "goal": sup_a["goal"],
+         "sha": sup_a_ok["mr"]["sha"], "target_branch": sup_a_ok["mr"]["target_branch"], "question": "Mark ready?", "answer": None, "closed": None}
+sup_qb = {"key": sup_b["id"], "worktree_id": sup_b["id"], "mr": sup_b_ok["mr"]["ref"], "step": "merge", "goal": sup_b["goal"],
+          "sha": sup_b_ok["mr"]["sha"], "target_branch": sup_b_ok["mr"]["target_branch"], "question": "Merge now?", "answer": None, "closed": None}
 with mock.patch.object(greenlight, "pinged", return_value={sup_a["id"]: 1, sup_b["id"]: 1}), \
         mock.patch.object(greenlight.decisions, "load", return_value=[sup_q, sup_qb]), \
         mock.patch.object(greenlight, "ping", return_value={"asked": "test"}) as ping_user, \
@@ -1164,6 +1171,10 @@ with mock.patch.object(greenlight, "pinged", return_value={sup_a["id"]: 1, sup_b
     assert orchestrate.phase_me([sup_b, sup_a], {}) == ["sup-b"]
     assert resolve_user.call_args_list == [mock.call(sup_b["id"], "superseded by error/me"),
                                            mock.call(sup_a["id"], "superseded by error/me")]
+    assert ping_user.call_count == 1
+with mock.patch.object(greenlight, "pinged", return_value={}), \
+        mock.patch.object(greenlight, "ping", return_value={"asked": "test"}) as ping_user:
+    assert orchestrate.phase_me([sup_a_ok], {}) == ["sup-a"]  # marker cleared on resolve: unanswered question re-asks on recovery
     assert ping_user.call_count == 1
 # a superseded open question sorting before a sibling with a matching open error question resolves without double-pinging
 mix_s = row("mix-s", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "mix-s", "project": "o/mix"}
