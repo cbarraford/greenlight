@@ -1461,10 +1461,18 @@ struct SettingsView: View {
                 p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // redraws the picker; engines read the pick as they start
             })) {
                 Text("System default").tag("")
-                if route == .missing { Text("\(p.name) (not connected)").tag(uid) }
-                ForEach(list, id: \.uid) { Text($0.name).tag($0.uid) }
+                if route == .missing { Text("\(Self.pickName(p.name)) (not connected)").tag(uid) }
+                ForEach(list, id: \.uid) { Text(Self.pickName($0.name)).tag($0.uid) }
             }.labelsHidden().fixedSize()
         }
+    }
+
+    /// A device's name in its picker, at most `max` characters. A pop-up is as wide as its longest item, so one long name (even an
+    /// unpicked one) would push the row, and the window, past its edge. The middle goes, so the maker and the model both stay.
+    static func pickName(_ s: String, max: Int = 28) -> String {
+        guard s.count > max else { return s }
+        let tail = (max - 1) / 2
+        return String(s.prefix(max - 1 - tail)) + "…" + String(s.suffix(tail))
     }
 
     /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.

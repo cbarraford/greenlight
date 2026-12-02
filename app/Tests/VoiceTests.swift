@@ -1389,6 +1389,10 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     check("audio devices: Settings names an unplugged pick and says the default stands in; a connected one gets its own hint",
           SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "What it hears. “USB Headset” isn't connected: the system default stands in until it's back."
           && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
+    let long = SettingsView.pickName("Conference headset with a deliberately long name")
+    check("audio devices: a long name is cut in the middle to 28 characters, keeping both ends; a short one is left whole",
+          long == "Conference hea…ely long name" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
+          && SettingsView.pickName(String(repeating: "x", count: 28)).count == 28)
     AudioPick.input.set(nil)
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
