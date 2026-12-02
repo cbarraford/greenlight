@@ -3,7 +3,7 @@
 Proves, against the real WKWebView dashboards and the app's own window bookkeeping:
   1. Two more L1 windows opened with different projects each show only their own workspaces, while the main one shows all.
   2. Open projects in one L1 window (the dialog the app opens, clicked through) changes that window alone; the main
-     window's pick, which its Basement (terminal window 0) shares, changes only the main one.
+     window's pick changes only the main one (its Basement, terminal window 0, keeps a pick of its own).
   3. Open projects > New window opens another L1 window with the ticked projects, leaving the one it came from as it was.
   4. File > New Window (⌘N) in an L1 window opens another L1 window with that window's projects (All stays All, never
      the main window's pick); in a terminal, a terminal. In a view the main window detached, File > Open Projects… opens
@@ -11,8 +11,9 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
   5. Each window's title and Chief scope follow its projects; after a relaunch every L1 window comes back with its
      projects, and one left on a monitor that's gone is put back on a screen.
   6. Its close button forgets it.
-  Terminal New windows too: each has its own projects (Show projects in one changes no other window, the main one's
-  pick changes none of them) and gets them back after a relaunch.
+  Terminal windows too, the main window's Basement included: each has its own projects (Show projects in one changes no
+  other window, the main one's pick changes none of them) and gets them back after a relaunch. The Command Palette's
+  project items (⌘J) pick for the window it opened over, never another.
 """
 import json
 import os
@@ -160,6 +161,9 @@ def main():
         assert r["ok"] and len(r["newL1"]) == 1 and r["newTerminals"] == 0, r
         e = r["newL1"][0]
         assert other(r["l1"], e)["only"] == ["pmetrics"], "⌘N in the main window copies its projects"
+        term_pick(ui, "terminal", ["pauth"])  # the main window's Basement: a pick of its own, apart from its Center's (Metrics)
+        wait(lambda: terms(ui)[0] == ["pauth"], what="the main window's Basement's own pick")
+        assert l1(ui)["main"]["only"] == ["pmetrics"] and shown(ui, "dashboard") == ["add-metrics"], "the Basement's pick changed its Center"
         before = set(terms(ui))
         r = ui.action("newWindow", window="terminal")
         assert r["ok"] and r["newL1"] == [] and r["newTerminals"] == 1, r
@@ -167,25 +171,44 @@ def main():
         print(f"ok  ⌘N in L1 {a} opened L1 {d} (Auth), in the main one L1 {e} (Metrics), in a terminal a terminal window")
         extra = [d, e]
 
-        # 4a. that terminal window's projects are its own: Show projects there changes no other window, and back
-        assert terms(ui)[t] == ["pmetrics"], "⌘N in the main window's Basement copies its projects"
-        term_pick(ui, f"terminal:{t}", ["pauth"])
-        wait(lambda: terms(ui)[t] == ["pauth"], what=f"terminal {t}'s own pick")
-        assert term_only(ui, f"terminal:{t}") == ["pauth"]
-        assert l1(ui)["main"]["only"] == ["pmetrics"] and terms(ui)[0] == ["pmetrics"], l1(ui)
-        assert term_only(ui, "terminal") == ["pmetrics"], "the main window's Basement followed another terminal window"
+        # 4a. every terminal window's projects are its own, the main window's Basement's too: Show projects in one changes no other window
+        assert terms(ui)[t] == ["pauth"], "⌘N in the main window's Basement copies its projects"
+        term_pick(ui, f"terminal:{t}", ["pmetrics"])
+        wait(lambda: terms(ui)[t] == ["pmetrics"], what=f"terminal {t}'s own pick")
+        assert term_only(ui, f"terminal:{t}") == ["pmetrics"]
+        assert l1(ui)["main"]["only"] == ["pmetrics"] and terms(ui)[0] == ["pauth"], l1(ui)
+        assert term_only(ui, "terminal") == ["pauth"], "the main window's Basement followed another terminal window"
         assert shown(ui, "dashboard") == ["add-metrics"]
         pick(ui, "dashboard", ["pauth"])
         wait(lambda: l1(ui)["main"]["only"] == ["pauth"], what="the main window's pick")
-        wait(lambda: term_only(ui, "terminal") == ["pauth"], what="the main window's Basement to follow it")
         pick(ui, "dashboard", ["pmetrics"])
-        wait(lambda: term_only(ui, "terminal") == ["pmetrics"], what="the main window's Basement to follow it back")
-        assert terms(ui)[t] == ["pauth"] and term_only(ui, f"terminal:{t}") == ["pauth"], "a terminal window followed the main one"
+        wait(lambda: l1(ui)["main"]["only"] == ["pmetrics"], what="the main window's pick, back")
+        assert shown(ui, "dashboard") == ["add-metrics"]
+        assert terms(ui)[0] == ["pauth"] and term_only(ui, "terminal") == ["pauth"], "the main window's Basement followed its Center"
+        assert terms(ui)[t] == ["pmetrics"] and term_only(ui, f"terminal:{t}") == ["pmetrics"], "a terminal window followed the main one"
         r = ui.action("newWindow", window=f"terminal:{t}")
         assert r["ok"] and r["newTerminals"] == 1, r
         t2 = max(terms(ui))
-        assert terms(ui)[t2] == ["pauth"], "⌘N in a terminal window copies its projects, not the main one's"
-        print(f"ok  terminal windows {t} and {t2} keep their own projects (Auth) while the main window and its Basement show Metrics")
+        assert terms(ui)[t2] == ["pmetrics"], "⌘N in a terminal window copies its projects, not its Basement's"
+        print(f"ok  the main Center (Metrics), its Basement (Auth) and terminal windows {t}, {t2} (Metrics) each keep their own projects")
+
+        # 4f. the Command Palette's project items (⌘J) pick for the window it opened over, never another
+        def windows():
+            st = l1(ui)
+            return {"main": st["main"]["only"], **{f"l1:{o['id']}": o["only"] for o in st["others"]}, **{f"terminal:{k}": v for k, v in terms(ui).items()}}
+        for target, key, to in ((f"l1:{a}", f"l1:{a}", "pmetrics"), (f"terminal:{t}", f"terminal:{t}", None),
+                                ("terminal", "terminal:0", "pmetrics"), ("dashboard", "main", "pauth")):
+            was = windows()
+            r = ui.action("paletteProject", window=target, **({"id": to} if to else {}))
+            assert r["ok"], r
+            want = {**was, key: [to] if to else None}
+            assert windows() == want, (target, windows(), want)
+            if target.startswith("terminal"):
+                wait(lambda target=target, to=to: term_only(ui, target) == ([to] if to else None), what=f"{target}'s page to show the palette's pick")
+            r = ui.action("paletteProject", window=target, id=was[key][0]) if was[key] else ui.action("paletteProject", window=target)
+            assert r["ok"] and windows() == was, (target, windows(), was)
+        assert shown(ui, f"l1:{a}") == ["fix-auth"] and shown(ui, "dashboard") == ["add-metrics"]
+        print("ok  ⌘J's project items change only the window the palette opened over (an L1, a terminal window, the Basement, Center)")
 
         # 4b. an L1 window on All projects: ⌘N keeps All, not the main window's pick (Metrics)
         f = ui.action("newL1", only=None)["id"]
@@ -255,8 +278,9 @@ def main():
         got = {o["id"]: o["only"] for o in st["others"]}
         assert got == {a: ["pauth"], b: ["pauth", "pmetrics"], c: ["pmetrics"]}, got
         assert st["main"]["only"] == ["pmetrics"], st["main"]
-        assert {k: v for k, v in terms(ui).items() if k in (0, t, t2)} == {0: ["pmetrics"], t: ["pauth"], t2: ["pauth"]}, terms(ui)
-        wait(lambda: term_only(ui, f"terminal:{t}") == ["pauth"], what=f"terminal {t} to come back on its projects")
+        assert {k: v for k, v in terms(ui).items() if k in (0, t, t2)} == {0: ["pauth"], t: ["pmetrics"], t2: ["pmetrics"]}, terms(ui)
+        wait(lambda: term_only(ui, f"terminal:{t}") == ["pmetrics"], what=f"terminal {t} to come back on its projects")
+        wait(lambda: term_only(ui, "terminal") == ["pauth"], what="the main window's Basement to come back on its own projects")
         assert shown(ui, f"l1:{a}") == ["fix-auth"] and shown(ui, f"l1:{b}") == both and shown(ui, f"l1:{c}") == ["add-metrics"]
         fa = other(st, a)["frame"]
         assert on_screen(fa, st["screens"]), (fa, st["screens"])

@@ -1069,6 +1069,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        if ud.object(forKey: "centerOnly") == nil { ud.set(ud.array(forKey: "termOnly0") ?? [], forKey: "centerOnly") }  // once: the pick Center shared with its Basement
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] in
             if let w = $0.object as? NSWindow, w === self?.window { _ = self?.closeShare(w) }  // Center has no delegate: its close button, as a guest
         }
@@ -1534,9 +1535,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     private func syncHostForActiveWindows(clearOnChange: Bool) {
         let list = effectiveProjList(), saved = savedProjects
-        let mainTarget = resolveProjectHost(only: l1Only ?? sharedOnly, projList: list, savedProjects: saved, repoHosts: repoHosts)
+        let mainTarget = resolveProjectHost(only: l1Only ?? mainOnly, projList: list, savedProjects: saved, repoHosts: repoHosts)
         if clearOnChange && mainTarget != greenlight.chatHost {
-            let label = projectChip(only: sharedOnly, projList: list, projectsLoaded: true).text
+            let label = projectChip(only: mainOnly, projList: list, projectsLoaded: true).text
             greenlight.switchProject(to: mainTarget, label: label)
         } else if !clearOnChange && canSyncSilently(greenlight) {
             greenlight.syncChatHost(mainTarget)
@@ -1783,17 +1784,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if cmd == "project" {  // L1's Open projects (or Clear filters: null)
             let only = b["only"] as? [String]
             if b["only"] != nil, !(b["only"] is NSNull), only == nil || only!.count > 100 { return }
-            if let l {
-                let oldOnly = livePick(l.only, known: nil), newOnly = livePick(only, known: nil)
-                l.only = newOnly; saveL1s(); syncL1(); syncDashPaths()
-                if newOnly != oldOnly {
-                    let list = effectiveProjList()
-                    let target = resolveProjectHost(only: live(newOnly) ?? newOnly, projList: list, savedProjects: savedProjects, repoHosts: repoHosts)
-                    let label = projectChip(only: newOnly, projList: list, projectsLoaded: true).text
-                    l.c.switchProject(to: target, label: label)
-                    ensureLocalDashIfNeeded()
-                }
-            } else { setPick(only) }  // the main one: one pick for every floor and terminal window
+            setPick(only, in: l)  // this window's alone (nil: the main one's, never its Basement's)
         }
         if cmd == "window" {  // L1's Open projects, New window: another Greenlight Center, with its own Chief
             let only = b["only"] as? [String]
@@ -1815,7 +1806,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let h = r["harness"], let sid = r["sessionId"] {
                 var clean = ["harness": h, "sessionId": sid]
                 if let bin = r["bin"] { clean["bin"] = bin }
-                openSessionWindow(path: path, resume: clean, only: l.map(\.only) ?? sharedOnly, from: from.window)
+                openSessionWindow(path: path, resume: clean, only: l.map(\.only) ?? mainOnly, from: from.window)
             }
         }
         if cmd == "settings" { appSettings() }  // the top bar's gear: its own window, to the front
@@ -2167,11 +2158,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     @objc func appNewWindow() { newWindow(in: NSApp.keyWindow) }
     /// ⌘N makes another of the window you're in: in Greenlight Center, another Greenlight Center with its projects; else a terminal window.
     func newWindow(in k: NSWindow?) {
-        if let c = l1Of(k) { newL1(c.l.map(\.only) ?? sharedOnly, from: c.w); return }  // an L1 on All projects (nil) stays All
+        if let c = l1Of(k) { newL1(c.l.map(\.only) ?? mainOnly, from: c.w); return }  // an L1 on All projects (nil) stays All
         let tid = termWins.first { $0.value === k }?.key
-        newTermWindow(tid.map(termOnly) ?? sharedOnly, from: tid == nil ? nil : k)  // the projects of the terminal you're in
+        newTermWindow(tid.map(termOnly) ?? mainOnly, from: tid == nil ? nil : k)  // the projects of the terminal you're in
     }
-    @objc func appNewL1() { newL1(l1Of(NSApp.keyWindow)?.l.map(\.only) ?? sharedOnly, from: NSApp.keyWindow) }  // the projects of the one you're in
+    @objc func appNewL1() { newL1(l1Of(NSApp.keyWindow)?.l.map(\.only) ?? mainOnly, from: NSApp.keyWindow) }  // the projects of the one you're in
     /// ⌘⇧N: Open projects, on New window, in the window you're in. Its pages answer the key themselves; this is for the chat pane, a
     /// title bar or the Window menu. Anywhere else: Greenlight Center's.
     @objc func appOpenProjects() { openProjects(in: NSApp.keyWindow) }
@@ -2425,7 +2416,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 }
             }
         case let .switchProject(id, _):
-            setPick(id.map { [$0] })
+            setPick(id.map { [$0] }, window: paletteReturnWindow)  // the window the palette opened over, no other
         case let .openPort(h, port):
             guard let u = URL(string: "http://localhost:\(port)") else { return }
             let key = "\(h):\(port)"
@@ -2600,22 +2591,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var lastTreesObj: [String: Any]?  // newest valid dash.py trees payload, replayed to terminal pages and recomputed on project/theme changes
     var paneReplay = PaneReplay()  // the current refresh's pane states, every host's, for a page that loads (each publish carries only its own)
     var readyDash = Set<ObjectIdentifier>(), waitingDash = Set<ObjectIdentifier>()  // dashboard webviews that have received mc.paths vs ones waiting on projectsLoaded
-    var sharedOnly: [String]? { ud.array(forKey: "termOnly0") as? [String] }  // the main window's pick, on both its floors (terminal window 0); nil: all projects
-    /// The main window's pick: Greenlight Center's and its Basement's (terminal window 0), never another window's.
-    func setPick(_ only: [String]?, except: WKWebView? = nil) {
-        let oldOnly = livePick(sharedOnly, known: nil)
-        let only = livePick(only, known: nil)  // none ticked is all: never stored empty
-        ud.set(only, forKey: "termOnly0"); syncL1(); syncDashPaths()
-        if let w = termWins[0]?.contentView as? WKWebView, w !== except { w.callJS("window.term && term.only", [only ?? NSNull()]) }
-        if only != oldOnly {
-            let list = effectiveProjList()
-            let target = resolveProjectHost(only: live(only) ?? only, projList: list, savedProjects: savedProjects, repoHosts: repoHosts)
-            let label = projectChip(only: only, projList: list, projectsLoaded: true).text
-            greenlight.switchProject(to: target, label: label)
-            ensureLocalDashIfNeeded()
-        }
+    /// The main Greenlight Center's own pick, apart from its Basement's (termOnly0); nil: all projects. Saved as an array ([]: all) so
+    /// launch can tell a key never written (seeded once from termOnly0) from All.
+    var mainOnly: [String]? { livePick(ud.array(forKey: "centerOnly") as? [String], known: nil) }
+    /// A Greenlight Center window's pick (l: an L1; nil: the main one), changed: that window and its Chief, never another window.
+    func setPick(_ only: [String]?, in l: L1? = nil) {
+        let old = livePick(l.map(\.only) ?? mainOnly, known: nil), only = livePick(only, known: nil)  // none ticked is all: never stored empty
+        if let l { l.only = only; saveL1s() } else { ud.set(only ?? [], forKey: "centerOnly") }
+        syncL1(); syncDashPaths()
+        guard only != old else { return }
+        let list = effectiveProjList()
+        let target = resolveProjectHost(only: live(only) ?? only, projList: list, savedProjects: savedProjects, repoHosts: repoHosts)
+        (l?.c ?? greenlight).switchProject(to: target, label: projectChip(only: only, projList: list, projectsLoaded: true).text)
+        ensureLocalDashIfNeeded()
     }
-    var l1Only: [String]? { live(sharedOnly) }  // nil until projects are listed
+    /// A pick made for window `k` (the palette's): a terminal window's, an L1's, else the main Center's (its views, Settings…).
+    func setPick(_ only: [String]?, window k: NSWindow?) {
+        guard let wid = termWins.first(where: { $0.value === k })?.key else { return setPick(only, in: l1Of(k)?.l) }
+        setTermOnly(wid, only)
+        (termWins[wid]?.contentView as? WKWebView)?.callJS("window.term && term.only", [livePick(only, known: nil) ?? NSNull()])
+    }
+    var l1Only: [String]? { live(mainOnly) }  // nil until projects are listed
     /// A pick as the windows show it, against the listed projects: nil (all) until listed, and for a pick none of whose
     /// projects is still there. The pick itself stays as saved, so a project that comes back (its host's trees) is shown again.
     func live(_ only: [String]?) -> [String]? { projList.isEmpty ? nil : livePick(only, known: projList.compactMap { $0["id"] as? String }) }
@@ -2624,7 +2620,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func sel(_ only: [String]?, _ k: String) -> [String]? { only == nil ? nil : Array(Set(picked(only).flatMap { $0[k] as? [String] ?? [] })).sorted() }
     var l1Paths: [String]? { sel(l1Only, "paths") }
     var l1Repos: [String]? { sel(l1Only, "repos") }  // the dashboard matches them against its own fresh trees: l1Paths is only as new as the last trees
-    func canShowDash(for web: WKWebView) -> Bool { canShowDashboard(only: l1(web).map(\.only) ?? sharedOnly, projectsLoaded: projectsLoaded) }
+    func canShowDash(for web: WKWebView) -> Bool { canShowDashboard(only: l1(web).map(\.only) ?? mainOnly, projectsLoaded: projectsLoaded) }
     func pushPaths(to web: WKWebView) {
         let o = l1(web).map { live($0.only) } ?? l1Only
         web.callJS("window.mc && mc.paths", [sel(o, "paths") ?? NSNull(), sel(o, "repos") ?? NSNull()])
@@ -2679,15 +2675,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncHostForActiveWindows(clearOnChange: false)
         ensureLocalDashIfNeeded()
     }
-    /// Chief's scope: the main window's pick (terminal window 0's term.only, the dashboard's mc.paths), while it (on either floor) or one of
-    /// its views is up. Read straight from the pick, not asked of a page: nothing to wait on, and no answer from a window you've left.
-    /// ponytail: a terminal New window has its own pick but no Chief of its own; while only it is up, Chief sees every project
+    /// Chief's scope: the main window's floor that's up, by its own pick (the Center's mc.paths, or its Basement's term.only, terminal
+    /// window 0's). Read straight from the pick, not asked of a page: nothing to wait on, and no answer from a window you've left.
+    /// ponytail: Chief's host follows the Center's pick only; a terminal New window has no Chief of its own (while only it is up, Chief sees every project)
     var pickScope: String? {
-        windowScope(paths: l1Paths, repos: l1Repos, shown: window.isVisible || termWins[0]?.isVisible == true || viewWindows.values.contains(where: \.isVisible))
+        if window.isVisible || viewWindows.values.contains(where: \.isVisible) { return windowScope(paths: l1Paths, repos: l1Repos, shown: true) }
+        let o = live(termOnly(0))  // only its Basement up: that floor's own pick
+        return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: termWins[0]?.isVisible == true)
     }
     func l1Title(_ project: String) -> String { project.isEmpty ? greenlight.name : "\(greenlight.name) · \(project)" }
     func syncL1() {
-        for (f, raw) in [(l1Floor, sharedOnly)] + l1s.values.map({ ($0.floor, $0.only) }) {
+        for (f, raw) in [(l1Floor, mainOnly)] + l1s.values.map({ ($0.floor, $0.only) }) {
             let chip = projectChip(only: raw, projList: projList, projectsLoaded: projectsLoaded)
             f.project = chip.text
             f.colors = chip.colors
@@ -2926,12 +2924,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         loadTerm(web, only: only)
         return w
     }
-    /// A terminal window's pick: window 0's is the main window's (sharedOnly); a New window's is its own, in its termWindows entry. nil: all projects.
+    /// A terminal window's own pick: window 0's (the main window's Basement) in termOnly0, a New window's in its termWindows entry. nil: all projects.
     func termOnly(_ wid: Int) -> [String]? {
-        wid == 0 ? sharedOnly : livePick((ud.array(forKey: "termWindows") as? [[String: Any]])?.first { $0["id"] as? Int == wid }?["only"] as? [String], known: nil)
+        wid == 0 ? ud.array(forKey: "termOnly0") as? [String] : livePick((ud.array(forKey: "termWindows") as? [[String: Any]])?.first { $0["id"] as? Int == wid }?["only"] as? [String], known: nil)
     }
-    /// A New window's own pick, changed: saved in its termWindows entry, no other window touched.
+    /// A terminal window's own pick, changed: window 0's in termOnly0, a New window's in its termWindows entry, no other window touched.
     func setTermOnly(_ wid: Int, _ only: [String]?) {
+        if wid == 0 { return ud.set(livePick(only, known: nil), forKey: "termOnly0") }  // nil (all) removes it
         ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).map { d in
             guard d["id"] as? Int == wid else { return d }
             var d = d; d["only"] = livePick(only, known: nil); return d  // nil (all) drops the key: UserDefaults can't hold NSNull
@@ -3603,7 +3602,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case "only":  // the title's Show projects: this window's set, changed in place (its shells stay)
             let only = b["only"] as? [String]
             if b["only"] != nil, !(b["only"] is NSNull), only == nil || only!.count > 100 { return }
-            if wid == 0 { setPick(only, except: web) } else { setTermOnly(wid, only) }  // window 0 is the main window's Basement; a New window's pick is its own
+            setTermOnly(wid, only)  // this window's own (window 0's too: the main Center's pick is apart)
         case "window":  // New window: all projects (only null) or some, by id ("" is No Man's Land)
             let only = b["only"] as? [String]
             if b["only"] != nil, !(b["only"] is NSNull), only == nil { return }

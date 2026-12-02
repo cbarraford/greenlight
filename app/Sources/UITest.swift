@@ -271,7 +271,7 @@ final class UITestServer {
             ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
              "scope": app.scope(l) ?? NSNull(), "chatHost": l.c.chatHost]
         }
-        return ["main": ["only": app.sharedOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
+        return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "chatHost": app.greenlight.chatHost] as [String: Any],
                 "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens,
                 "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull()] as [String: Any] }]
@@ -508,12 +508,18 @@ final class UITestServer {
                 done(["ok": true, "y": Int(s.contentView.bounds.origin.y)])
             case "newL1":  // File › New Greenlight Center Window from the main one: --only a,b (omit: its projects)
                 let only = req["only"] as? [String]
-                app.newL1(req["only"] == nil ? app.sharedOnly : only, from: app.window)
+                app.newL1(req["only"] == nil ? app.mainOnly : only, from: app.window)
                 done(["ok": true, "id": app.l1s.keys.max() ?? 0, "l1": UITestServer.l1State(app)])
             case "newWindow":  // File › New Window (⌘N) with --window (dashboard, terminal, l1:<id>) as the key window
                 let before = Set(app.l1s.keys), terms = app.termWins.count
                 app.newWindow(in: window(for: req["window"] as? String ?? "dashboard", app: app))
                 done(["ok": true, "newL1": Array(Set(app.l1s.keys).subtracting(before)), "newTerminals": app.termWins.count - terms, "l1": UITestServer.l1State(app)])
+            case "paletteProject":  // ⌘J over --window, then its project item --id (omit: All projects), as Return on it picks it
+                app.openPalette(actionsMode: false, from: window(for: req["window"] as? String ?? "dashboard", app: app))
+                let key = "proj:\(req["id"] as? String ?? "__all__")"
+                guard let item = app.paletteModel.allItems.first(where: { $0.id == key }) else { return done(["ok": false, "error": "no \(key)"]) }
+                app.paletteModel.execute(item.target)
+                done(["ok": true, "l1": UITestServer.l1State(app)])
             case "openProjects":  // in --window (dashboard, l1:<id>, view:<name>, terminal): the title-bar chip (--here), else File › Open Projects… (⌘⇧N)
                 let t = req["window"] as? String ?? "dashboard"
                 if req["here"] as? Bool ?? true { app.l1Pick(here: true, in: l1(t, app: app)) } else { app.openProjects(in: window(for: t, app: app)) }
