@@ -15,7 +15,7 @@ CLI usage:
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
     python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>"   (a real AppKit click)
     python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift]
-    python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active --out FILE.png
+    python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active|titlebar:<window> --out FILE.png
     python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
     python3 scripts/uitest.py stop       --socket SOCK
 """

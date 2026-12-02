@@ -401,7 +401,6 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
   Shadows are layered and translucent from one light source, with a 1px ring built in. In dark mode, height comes mostly from lighter surfaces plus an inner top highlight.
 - **Never animate a shadow.** To lift something, change the token on hover with no transition, or move it with `transform`.
 - **Liquid Glass (macOS 26+) is for the native control layer only.** That means:
-  - the titlebar floor bar;
   - the Settings sidebar (`NavigationSplitView` with no custom background);
   - the Basement sidebar: the web view is transparent over an `NSVisualEffectView` `.sidebar` material, falling back to an opaque `bg.chrome`.
 
@@ -566,7 +565,7 @@ Each recipe lists its tokens, sizes and every state. **R** rest · **H** hover �
 
 ### 10.1 Window
 - **Background:** `bg.canvas`. Never `.black`.
-- **Titlebar:** transparent, with the floor bar as a native accessory (glass on macOS 26).
+- **Titlebar:** transparent, with the floor bar as a titlebar accessory.
 - **The chat split:** the divider is a 1px `border.subtle`, drawn by one side only.
 - **Web views:** `drawsBackground = false`, with the under-page colour `bg.canvas`. Show the window only after the web view's first presentation update, so it never flashes white or black.
 
@@ -832,8 +831,10 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Status line:** from a turn's start until it speaks or draws, and again while Chief works without speaking (about 20 s of quiet), a strip pinned to the stage's foot says what it's doing in one sentence of `label` in `status.working.fg` (under 12 words, ellipsis on overflow), after the working glyph spinning at the `spinner` period (still under reduced motion). It sits on `--bg` with a `border.subtle` top rule, updates in place, and clears when Chief speaks or the turn ends. It is never spoken. Phosphor drops the glyph for a `$ ` prompt and dashes the rule.
 
 ### 10.19 Floor bar and orb
-- **Floor bar:** a native segmented control (glass in the titlebar on macOS 26).
-  - Segments: "Center", "Basement" and "Pipe", each with a 16 glyph, sentence case, the selected one in `fg.default`. No floor colours, no glow.
+- **Floor bar:** the §10.3 segmented control, the same track as the dashboard's Overview/List. No glass behind it.
+  - Segments: Center, Basement and Pipe, each with a 16 glyph. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
+  - The highlight is always the window's floor, never the last click: a click that doesn't move the window leaves it where it was.
+  - Settings › Opens to is a system segmented picker with the three names, like the other Settings rows.
   - The Auto/Light/Dark track moves to Settings and the View menu. It doesn't belong in the titlebar.
   - The dev-copy tag becomes a `tag` "Dev" with the debug icon.
   - **Project chip:** up to 4 project colour squares are replaced by the project's monogram tag, its name in `label` and a chevron, as a quiet button.
