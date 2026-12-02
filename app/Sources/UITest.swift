@@ -458,6 +458,17 @@ final class UITestServer {
                 f.size = NSSize(width: max(w, Double(win.minSize.width)), height: max(h, Double(win.minSize.height)))
                 win.setFrame(f, display: true)
                 done(["ok": true, "width": Int(win.frame.width), "height": Int(win.frame.height)])
+            case "scroll":  // --window settings --height <points down from the top>: a pane's part below the screen's fold, for screenshots
+                guard let win = window(for: req["window"] as? String ?? "active", app: app) else { return done(["ok": false, "error": "no window"]) }
+                func scrollers(_ v: NSView) -> [NSScrollView] { ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrollers) }
+                // the pane's: the tallest document (the sidebar's list is shorter)
+                guard let s = win.contentView.map(scrollers)?.max(by: { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }) else {
+                    return done(["ok": false, "error": "no scroll view"])
+                }
+                let y = req["height"] as? Double ?? 0, flipped = s.documentView?.isFlipped ?? true
+                let top = flipped ? y : Double(s.documentView?.frame.height ?? 0) - Double(s.contentSize.height) - y
+                s.contentView.scroll(to: NSPoint(x: 0, y: max(0, top))); s.reflectScrolledClipView(s.contentView)
+                done(["ok": true, "y": Int(s.contentView.bounds.origin.y)])
             case "newL1":  // File › New Greenlight Center Window from the main one: --only a,b (omit: its projects)
                 let only = req["only"] as? [String]
                 app.newL1(req["only"] == nil ? app.sharedOnly : only, from: app.window)
