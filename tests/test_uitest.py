@@ -385,6 +385,38 @@ def assert_process_gone(pid: int, timeout: float = 5.0) -> None:
     raise AssertionError(f"leaked --uitest process survived teardown: pid={pid}")
 
 
+def verify_native_stats(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Real AppKit clicks and keys (nativeClick/nativeKey) drive the Stats sheet: a clicked window control keeps focus
+    in WKWebView through its stats response, Tab wraps inside the sheet, Escape closes it, and the shot draws the sheet."""
+    focus = "(() => { const a = document.activeElement; return a?.dataset?.window || a?.getAttribute('aria-label') || a?.id || '' })()"
+
+    def focused(want: str, why: str) -> None:  # native events reach the web process asynchronously: give it a moment
+        try:
+            ui1.wait_for("dashboard", f"{focus} === {json.dumps(want)}", timeout=3)
+        except TimeoutError:
+            raise AssertionError(f"{why} (focus on {ui1.eval('dashboard', focus).get('result')!r})") from None
+
+    ui1.wait_for("dashboard", "Boolean(document.querySelector('button[title^=Spend]'))", timeout=8)
+    assert ui1.native_click("dashboard", "button[title^=Spend]")["ok"]
+    ui1.wait_for("dashboard", "Boolean(document.querySelector('#stats .sheet .shd'))", timeout=8)
+    shot = shot_dir / "stats.png"
+    r = ui1.screenshot(shot, window="dashboard")
+    assert r["ok"], r
+    assert_png(shot)
+    op = ui1.eval("dashboard", "getComputedStyle(document.querySelector('#stats .sheet')).opacity")
+    assert op["ok"] and op["result"] == "1", f"the shot caught the sheet mid-entry (opacity {op})"
+    assert ui1.native_click("dashboard", "#stats [data-window='30d']")["ok"]
+    focused("30d", "a native click on 30 days lost focus")
+    ui1.wait_for("dashboard", "Boolean(ui.stats && ui.stats.window === '30d' && ui.stats.status !== 'loading')", timeout=15)
+    focused("30d", "the 30d stats response took focus away")
+    for shift, want in ((False, "Close"), (False, "7d"), (True, "Close")):
+        assert ui1.key("dashboard", "tab", shift=shift)["ok"]
+        focused(want, f"{'Shift+' if shift else ''}Tab did not reach {want}")
+    assert ui1.key("dashboard", "escape")["ok"]
+    ui1.wait_for("dashboard", "!document.getElementById('stats')", timeout=3)
+    print("ok  Stats sheet driven by native clicks and keys: focus kept, Tab wraps, Escape closes, shot drawn")
+
+
 def main() -> None:
     if sys.platform != "darwin":
         print("skip test_uitest.py (macOS only)")
@@ -422,6 +454,8 @@ def main() -> None:
         assert r["ok"], r
         assert_png(s_center)
         print(f"ok  Greenlight Center rendered live dash.py pucks & captured screenshot ({r['width']}x{r['height']}, {r['bytes']} bytes)")
+
+        verify_native_stats(ui1, shot_dir)
 
         # 3. Chat send -> stub reply -> clear -> toggleChat, plus Inbox ping -> confirm -> clear -> close
         verify_chat_and_inbox(ui1, shot_dir)

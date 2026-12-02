@@ -13,6 +13,8 @@ CLI usage:
     python3 scripts/uitest.py eval       --socket SOCK --target dashboard|terminal|stage "<js>"
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
+    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>"   (a real AppKit click)
+    python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift]
     python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active --out FILE.png
     python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
     python3 scripts/uitest.py stop       --socket SOCK
@@ -112,6 +114,19 @@ def build_test_binary():
         raise RuntimeError(f"swiftc failed:\n{p.stderr or p.stdout}")
     os.replace(tmp, out)
     return out
+
+
+# A background --uitest window never gets focus, and WebKit freezes a CSS entry animation at its first frame there:
+# a sheet that fades in shoots as an empty scrim. Finish the running animations (endless ones can't be) before a shot.
+SETTLE_JS = ("(() => { let n = 0; for (const a of document.getAnimations()) "
+             "{ try { a.finish(); n++ } catch (e) {} } return n })()")
+
+
+def shoot(sock_path, window, out_path):
+    if window in ("dashboard", "terminal"):
+        with contextlib.suppress(OSError, ValueError):
+            rpc(sock_path, {"cmd": "eval", "target": window, "js": SETTLE_JS})
+    return rpc(sock_path, {"cmd": "screenshot", "window": window, "path": str(Path(out_path).resolve())})
 
 
 def rpc(sock_path, payload, timeout=30.0):
@@ -1528,8 +1543,21 @@ class UITestSession:
         self._record("type", {"target": target, "selector": selector, "text": text}, res, time.monotonic() - t0)
         return res
 
+    def native_click(self, target, selector):
+        """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click()."""
+        t0 = time.monotonic()
+        res = rpc(self.socket_path, {"cmd": "nativeClick", "target": target, "selector": selector})
+        self._record("nclick", {"target": target, "selector": selector}, res, time.monotonic() - t0)
+        return res
+
+    def key(self, target, key, shift=False):
+        t0 = time.monotonic()
+        res = rpc(self.socket_path, {"cmd": "nativeKey", "target": target, "key": key, "shift": shift})
+        self._record("key", {"target": target, "key": key, "shift": shift}, res, time.monotonic() - t0)
+        return res
+
     def screenshot(self, out_path, window="active"):
-        return rpc(self.socket_path, {"cmd": "screenshot", "window": window, "path": str(Path(out_path).resolve())})
+        return shoot(self.socket_path, window, out_path)
 
     def wait_for(self, target, js_predicate, timeout=15.0, interval=0.15):
         deadline = time.time() + timeout
@@ -1623,6 +1651,17 @@ def main():
     ty.add_argument("selector")
     ty.add_argument("text")
 
+    nc = sub.add_parser("nclick")
+    nc.add_argument("--socket", required=True)
+    nc.add_argument("--target", default="dashboard")
+    nc.add_argument("selector")
+
+    ky = sub.add_parser("key")
+    ky.add_argument("--socket", required=True)
+    ky.add_argument("--target", default="dashboard")
+    ky.add_argument("key")
+    ky.add_argument("--shift", action="store_true")
+
     sh = sub.add_parser("screenshot")
     sh.add_argument("--socket", required=True)
     sh.add_argument("--window", default="active")
@@ -1676,8 +1715,14 @@ def main():
               f"el.dispatchEvent(new Event('change', {{bubbles: true}})); return true; }})()")
         print(json.dumps(rpc(a.socket, {"cmd": "eval", "target": a.target, "js": js})))
         return 0
+    if a.cmd == "nclick":
+        print(json.dumps(rpc(a.socket, {"cmd": "nativeClick", "target": a.target, "selector": a.selector})))
+        return 0
+    if a.cmd == "key":
+        print(json.dumps(rpc(a.socket, {"cmd": "nativeKey", "target": a.target, "key": a.key, "shift": a.shift})))
+        return 0
     if a.cmd == "screenshot":
-        print(json.dumps(rpc(a.socket, {"cmd": "screenshot", "window": a.window, "path": str(Path(a.out).resolve())})))
+        print(json.dumps(shoot(a.socket, a.window, a.out)))
         return 0
     if a.cmd == "wait":
         deadline = time.time() + a.timeout
