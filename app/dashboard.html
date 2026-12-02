@@ -5039,7 +5039,11 @@ window.mc = {
     return false;
   },
   stats(r){ gotStats(r) },  // dash.py stats, for the Stats sheet
-  focus: () => ({page: ui.page?.name || "", view: ui.view, paths: viewPaths(), repos: ui.paths && arr(ui.repos)}),  // for Chief: what this window shows (paths: its projects' workspaces, repos: their repos, so a workspace made after this is in it too; null for all)
+  focus: () => ({page: ui.page?.name || "", view: ui.view, paths: viewPaths(), repos: ui.paths && arr(ui.repos), path: pathOf(focusedWs()) || ""}),  // for Chief: what this window shows (paths: its projects' workspaces, repos: their repos, so a workspace made after this is in it too; null for all; path: the workspace the keys act on, its page or the ring, for a plain switch down)
+  ringPath(path){  // up from the Basement: ring its tab's workspace, unless a page or a dialog is open (they stay as you left them)
+    const p = typeof path === "string" && path && ui.snap?.pucks.find(p => p.path === path);
+    if (!p || ui.page || inDialog()) return false;
+    ringBack(p.name); return focusedWs() === p.name },
   pick(names, open){  // the hexes Chief's last reply is about; [] clears. Just one on screen: its card opens too, unless open is false (the app wasn't sure enough)
     const was = ui.picked; ui.picked = new Set(arr(names)); render();
     const on = [...ui.picked].map(n => [hexOn(n), ui.dk[n]]).filter(([e, p]) => e && p && !p.members);

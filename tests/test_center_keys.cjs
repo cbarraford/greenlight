@@ -57,6 +57,20 @@ test("⌘J and ⌘⇧P stay #269's native palette; ⌘K is not Center's (the Bas
   assert.equal((await active(page)).name, "auth-login", "a ⌘ key moved the ring");
 });
 
+test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath rings one by path, never over a page or a dialog", async page => {
+  await list(page);
+  assert.equal(await page.evaluate(() => mc.focus().path), "", "nothing ringed: no path");
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
+  assert.equal((await active(page)).name, "billing");
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing");
+  assert.equal(await page.evaluate(() => [mc.ringPath("/w/nope"), mc.ringPath(""), mc.ringPath(null)].join()), "false,false,false");
+  assert.equal((await active(page)).name, "billing", "an unknown path leaves the ring");
+  await page.keyboard.press("Enter"); await page.waitForFunction(() => ui.page?.name === "billing");
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "an open page is the focus");
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/search-box")), false, "an open page stays");
+  assert.equal(await page.evaluate(() => ui.page.name), "billing");
+});
+
 test("j/k move a focus ring through the list and the hive; ↵ opens the page; Esc clears it; the ring survives a refresh", async page => {
   await list(page);
   await page.keyboard.press("j"); assert.equal((await active(page)).name, "auth-login");

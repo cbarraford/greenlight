@@ -689,10 +689,37 @@ test("closeAll (an extra window's red button): every session back to the app, no
 test("rows: the most urgent badge, MR/CI/threads/rebase chips (open MRs only)", async page => {
   const row = n => page.$eval(`#tree .ws:has-text('${n}')`, r => ({badge: r.querySelector(".badge")?.textContent || "",
     chips: [...r.querySelectorAll(".chip")].map(c => c.className.split(" ")[1] + ":" + c.textContent + ":" + c.title.split(":")[0])}));
-  assert.deepEqual(await row("sidebar"), {badge: "Question", chips: ["k-g:!51:opened", "k-r::CI failed", "k-o:2:2 unresolved threads", "k-o::Needs a rebase"]});
+  assert.deepEqual(await row("sidebar"), {badge: "Needs you", chips: ["k-g:!51:opened", "k-r::CI failed", "k-o:2:2 unresolved threads", "k-o::Needs a rebase"]});
   await page.click("#tree .grp.sec:has-text('Done')");
   assert.deepEqual(await row("shipped"), {badge: "", chips: ["k-p:!40:merged"]}, "a merged MR shows only its ref");
   assert.equal((await row("fix-login")).badge, "Working");
+});
+
+test("badges: Center's words and order (your move above a red MR, CI running reads as working)", async page => {
+  const badge = w => page.evaluate(w => badge(w)?.[0] || "", w);
+  assert.equal(await badge({state: "raised", mr: {state: "opened", pipeline: "failed"}}), "Your move");
+  assert.equal(await badge({state: "needs", mr: {state: "opened", conflicts: true}}), "Needs you");
+  assert.equal(await badge({state: "crashed"}), "Crashed");
+  assert.equal(await badge({state: "working", agent: "none"}), "Working", "CI running: Center's working");
+  assert.equal(await badge({state: "queued", mr: {state: "opened", conflicts: true}}), "Conflicts");
+});
+
+test("step names: the same tables as dashboard.html (STEP_NAMES, STEP_DONE, OWNER_SAY)", async () => {
+  const grab = (f, k) => { const m = fs.readFileSync(path.join(__dirname, "../app/", f), "utf8").match(new RegExp(`const ${k} = (\\{[^}]*\\});`));
+    assert.ok(m, `${k} in ${f}`); return Function(`return ${m[1]}`)() };
+  for (const k of ["STEP_NAMES", "STEP_DONE", "OWNER_SAY"]) assert.deepEqual(grab("terminal.html", k), grab("dashboard.html", k), `${k} drifted`);
+});
+
+test("term.follow: a plain switch down shows Center's workspace's tab, never opens one", async page => {
+  await page.click("#tree .ws:has-text('fix-login')"); await page.waitForFunction(() => cur?.ws === "/w/fix-login");
+  await page.click("#tree .ws:has-text('sidebar')"); await page.waitForFunction(() => cur?.ws === "/w/sidebar");
+  const opens = (await posts(page, "open")).length;
+  assert.equal(await page.evaluate(() => term.follow("/w/fix-login")), true);
+  assert.equal(await page.evaluate(() => cur.ws), "/w/fix-login");
+  assert.equal(await page.evaluate(() => term.follow("/w/review")), false, "no tab: stays put");
+  assert.equal(await page.evaluate(() => [cur.ws, term.follow(""), term.follow(null)].join()), "/w/fix-login,false,false");
+  await page.waitForTimeout(100);
+  assert.equal((await posts(page, "open")).length, opens, "no new tab or shell");
 });
 
 test("a workspace opens a shell in its worktree; the strip shows only that workspace's tabs", async page => {
