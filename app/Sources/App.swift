@@ -1041,9 +1041,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// Presents a window normally, or keeps it silently in the background (`orderBack`, click-through) under `--uitest`.
     func presentWindow(_ w: NSWindow, activate: Bool = true) {
+        // A guest shown on a desktop before still belongs to that Space (.fullScreenAuxiliary doesn't change it), and macOS takes you
+        // there once it's up: as its host's child it lives in the host's full-screen Space instead. leaveShare lets it go.
+        if let sh = fsShare, w === sh.guest, w.parent !== sh.host { sh.host.addChildWindow(w, ordered: .above) }
         if uitest {
             w.ignoresMouseEvents = true
-            w.orderBack(nil)
+            if w.parent == nil { w.orderBack(nil) }  // a child is ordered in with its parent: orderBack would take it out of the host's Space
         } else {
             w.makeKeyAndOrderFront(nil)
             if activate { NSApp.activate(ignoringOtherApps: true) }
@@ -1056,6 +1059,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         for n in [NSWindow.willEnterFullScreenNotification, NSWindow.didEnterFullScreenNotification, NSWindow.willExitFullScreenNotification, NSWindow.didExitFullScreenNotification] {  // the main window has no delegate
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in ($0.object as? NSWindow).map { w in self?.fullScreen(n, w) } }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: nil, queue: .main) { [weak self] in  // Center has no delegate
+            // ordered in, a guest is kept to the desktop's visible frame (over the Dock), then or once a ride shows it: it's its host's
+            if let sh = self?.fsShare, $0.object as? NSWindow === sh.guest, sh.guest.frame != sh.host.frame { sh.guest.setFrame(sh.host.frame, display: true) }
         }
         for n in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {  // resign: the tab you were on as you went to the chat
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] in ($0.object as? NSWindow).map { self?.noteFocus($0) } }
@@ -3726,6 +3733,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func leaveShare() {
         guard let sh = fsShare else { return }
         fsShare = nil
+        sh.host.removeChildWindow(sh.guest)  // presentWindow's: a window of its own again
         let zb = sh.guest.standardWindowButton(.zoomButton); zb?.target = sh.zoom.0; zb?.action = sh.zoom.1
         restoreFrames[ObjectIdentifier(sh.guest)] = sh.frame
         if !sh.guest.isVisible { unguest(sh.guest) }
