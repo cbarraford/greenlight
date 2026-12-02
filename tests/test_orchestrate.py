@@ -1142,8 +1142,22 @@ open_q = {"key": open_a["id"], "worktree_id": open_a["id"], "mr": None, "step": 
 with mock.patch.object(greenlight, "pinged", return_value={open_a["id"]: 1}), \
         mock.patch.object(greenlight.decisions, "load", return_value=[open_q]), \
         mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve"):
+    # sibling sorting before the row with the open question still sees the repo claimed, and writes open_a's marker
+    assert orchestrate.phase_me([open_b, open_a], {}) == []
     assert orchestrate.phase_me([open_a, open_b], {}) == []
     ping_user.assert_not_called()
+# a superseded open question (e.g. an older step) is resolved and re-asked once, never silently blocking the repo
+sup_a = row("sup-a", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "sup-a", "project": "o/sup"}
+sup_b = row("sup-b", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "sup-b", "project": "o/sup"}
+sup_q = {"key": sup_a["id"], "worktree_id": sup_a["id"], "mr": None, "step": "ready", "goal": sup_a["goal"], "sha": None,
+         "target_branch": None, "question": "Mark ready?", "answer": None, "closed": None}
+with mock.patch.object(greenlight, "pinged", return_value={sup_a["id"]: 1}), \
+        mock.patch.object(greenlight.decisions, "load", return_value=[sup_q]), \
+        mock.patch.object(greenlight, "ping", return_value={"asked": "test"}) as ping_user, \
+        mock.patch.object(greenlight, "resolve") as resolve_user:
+    assert orchestrate.phase_me([sup_b, sup_a], {}) == ["sup-a"]
+    resolve_user.assert_called_once_with(sup_a["id"], "superseded by error/me")
+    assert ping_user.call_count == 1
 with mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve") as resolve_user:
     assert orchestrate.phase_me([needs_user | {"_mr_inconclusive": True}], {}) == []
     ping_user.assert_not_called(); resolve_user.assert_not_called()

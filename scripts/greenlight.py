@@ -148,7 +148,7 @@ FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
 # a method and a URL before the EOF, so "could not prompt: EOF" or a config parser's EOF stay local failures
 REPO_PATH_RE = re.compile(r"(?<![\w.-])[\w.-]+(?:/[\w.-]+)+")  # owner/repo (and group/sub/repo) paths
 SCRUB_MAX_CHARS = 16384  # cap forge stderr inspected by scrub()/forge_class() so oversized error bodies stay bounded
-OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|GOAWAY|stream error: stream ID|"
+OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|"
                         r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\"?https?://\S+?\"?:\s.*\bEOF\s*$", re.I | re.M)
 STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
                 504: "transient"}
@@ -238,11 +238,11 @@ def forge_class(err):
             else "rejected"
     if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
         return "not_found"
-    if OFFLINE_RE.search(raw):  # gh offline prints only "error connecting to api.github.com"
+    words = REPO_PATH_RE.sub(" ", bare)  # unquoted names too (acme/token-svc): only the message's own words count
+    if OFFLINE_RE.search(raw) or re.search(r"\bGOAWAY\b|stream error: stream ID", words):  # gh offline; Go's HTTP/2 resets
         return "network"
     if is_rate_limited(raw):
         return "rate_limit"
-    words = REPO_PATH_RE.sub(" ", bare)  # unquoted names too (acme/token-svc): only the message's own words count
     return next((c for c, r in diag.CLASS_RES if c != "rate_limit" and r.search(words)), "other")
 
 
@@ -2520,7 +2520,9 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         out["next"] = {"step": "error", "owner": "me", "action": action}
         out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
                                     r["agent"].get("asking"))
-    out["_stale_since"] = since or int(time.time())
+    now = int(time.time())
+    out["_stale_since"] = since or now
+    out["_stale_seen"] = now  # the scan that last saw it failing (an idle gap restarts the clock)
     if reason is None:
         out["_stale_repo"] = True  # the repo's listing failed (every workspace on it alike), not one MR
     if down:
@@ -2940,7 +2942,10 @@ class RowScanner:
                 return stale_forge_row(r, _carry_forward(prev, cls), cls, self.roster,  # turns into an error row that says so
                                        reason="greenlight couldn't evaluate this MR; it tries again on the next scan",
                                        since=_alone_since(prev))
-            r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"[:300]}
+            why = (getattr(e, "_gl_err", None) or "").strip() or str(e)  # stderr, not argv (gh's GraphQL query would fill it)
+            kind = cls or getattr(e, "_gl_class", None)
+            r["mr"], r["next"] = None, {"step": "error", "owner": "me",
+                                        "action": f"greenlight couldn't evaluate{f' ({kind})' if kind else ''}: {why}"[:300]}
             r["_stale_lasting"] = True  # won't clear by itself: asked even when the card had an MR (_mr_inconclusive)
             life = lifestage.place(r)
         r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
@@ -3004,6 +3009,9 @@ def _alone_since(prev, forge_is_down=False):
     p = prev or {}
     if forge_is_down or not p.get("_stale_forge") or p.get("_stale_down") or p.get("_stale_class") not in STALE_CLOCK_CLASSES:
         return None
+    gap = max(600.0, float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS)) / 3)
+    if time.time() - float(p.get("_stale_seen") or p.get("_stale_since") or 0) > gap:
+        return None  # no scan saw it for a while (asleep, paused): that time isn't time spent failing
     return p.get("_stale_since")
 
 

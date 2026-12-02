@@ -153,6 +153,8 @@ for err, want in (("GraphQL: Could not resolve to a Repository with the name 'ac
                   ("ERROR: project acme/token-svc not found", "not_found"),
                   ("http2: server sent GOAWAY and closed the connection; LastStreamID=1", "network"),
                   ("stream error: stream ID 3; INTERNAL_ERROR; received from peer", "network"),
+                  ("HTTP 403: Forbidden (https://api.github.com/repos/acme/GOAWAY/pulls)", "auth"),
+                  ("ERROR: project acme/GOAWAY not found", "not_found"),
                   ('no pull requests found for branch "fix-429"', "other"),
                   ("HTTP 404: Not Found (https://api.github.com/repos/acme/token-svc/pulls)", "not_found"),
                   ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth"),
@@ -582,7 +584,7 @@ assert _failed == {("gitlab", "acme/gadgets"): "not_found", ("gitlab", "acme/wid
 # one repo failing alone with a "blip" for longer than stale_forge_max_secs stops showing old facts: an error row says so
 _prev = {"mr": {"iid": 1}, "next": {"step": "merge", "owner": "greenlight", "action": "merge"}}
 assert greenlight._carry_forward(_prev, "timeout") is _prev
-_old = _prev | {"_stale_forge": True, "_stale_class": "timeout",
+_old = _prev | {"_stale_forge": True, "_stale_class": "timeout", "_stale_seen": int(time.time()) - 60,
                 "_stale_since": int(time.time()) - greenlight.STALE_FORGE_MAX_SECS - 60}  # a blip carried this long
 assert greenlight._carry_forward(_old, "timeout") is None and greenlight._carry_forward(_old, "timeout", True) is _old
 _row = {"id": "x", "forge": "gitlab", "agent": {"state": "none"}, "name": "x", "project": "acme/widgets"}
@@ -604,6 +606,12 @@ assert greenlight._carry_forward(_down, "rate_limit") is _down
 # ... nor does an earlier lasting failure (a 404 error row) age the next blip
 _gone = greenlight.stale_forge_row(_row, None, "not_found", since=int(time.time()) - 7200)
 assert greenlight._alone_since(_gone) is None and _gone["_stale_lasting"]  # a 404 won't clear by itself: asked at once
+# hours with no scan at all (asleep, automation paused) aren't time spent failing: the clock restarts
+assert greenlight._alone_since(_old | {"_stale_seen": int(time.time()) - 8 * 3600}) is None
+assert greenlight._carry_forward(_old | {"_stale_seen": int(time.time()) - 8 * 3600}, "timeout") is not None
+# pre-upgrade last.json rows without _stale_seen fall back to _stale_since safely
+_legacy = _prev | {"_stale_forge": True, "_stale_class": "timeout", "_stale_since": int(time.time()) - 120}
+assert greenlight._alone_since(_legacy) == _legacy["_stale_since"]
 # a first blip with nothing to carry (a new workspace) is an error row, but nobody is asked until it lasts
 _first = greenlight.stale_forge_row(_row, None, "rate_limit")
 assert _first["next"]["step"] == "error" and not _first.get("_stale_lasting")
@@ -1066,11 +1074,13 @@ with fake_forge():
 
     with mock.patch.object(greenlight, "mr_details", side_effect=not_found_details):
         res2 = greenlight.scan(save=False)
+    assert rows_by_name(res2)["ws-b"]["next"]["action"] == "greenlight couldn't evaluate (not_found): 404"  # stderr, not argv
     assert rows_by_name(res2)["ws-b"]["mr"] is None and rows_by_name(res2)["ws-b"]["next"]["step"] == "error"
     assert not rows_by_name(res2)["ws-b"].get("_stale_forge")
     # ... and the same 30-minute bound: one MR whose details keep timing out stops showing its old facts
     with mock.patch.object(greenlight, "mr_details", side_effect=flaky_details), \
-            mock.patch.object(greenlight, "_previous_scan", return_value=({}, {r["id"]: r | {"_stale_since": int(time.time()) - 3600}
+            mock.patch.object(greenlight, "_previous_scan", return_value=({}, {r["id"]: r | {"_stale_since": int(time.time()) - 3600,
+                                                                                                "_stale_seen": int(time.time()) - 60}
                                                                              for r in res["rows"]})):
         res3 = greenlight.scan(save=False)
     b3 = rows_by_name(res3)["ws-b"]

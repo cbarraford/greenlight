@@ -1387,10 +1387,14 @@ def phase_me(rows, cards):
         return sent  # no live evidence: do not resolve or publish a question from an old scan
     all_decisions = None
     # One question per repo whose listing keeps failing, not one per workspace on it: a repo is claimed by a row whose
-    # question is open already (seeded first, whatever the sort order) or by the row this tick actually asks.
+    # question is open already (seeded first, whatever the sort order) or by the row this tick actually asks. Visit
+    # _stale_repo rows with an open decision first so a matching open question claims its repo before siblings (and a
+    # superseded open question is resolved and re-asked instead of silencing the repo).
     asked_repos = {(r.get("forge"), r.get("project")) for r in rows if r.get("_stale_repo") and r["next"]["owner"] == "me" and
                    not me_ping_skipped(r) and _me_marker(r, cards)[2]}
-    for r in rows:
+    ordered = [r for r in rows if r.get("_stale_repo") and r["id"] in open_keys] + \
+        [r for r in rows if not (r.get("_stale_repo") and r["id"] in open_keys)]
+    for r in ordered:
         if r.get("_watchdog"):
             continue  # the watchdog asked its own keyed question about this stall
         if r["next"]["owner"] != "me":
