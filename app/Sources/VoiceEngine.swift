@@ -357,7 +357,7 @@ final class Voice: NSObject, ObservableObject {
         if vp { try? engine.inputNode.setVoiceProcessingEnabled(false); vp = false }
         player.stop()
         if engine.attachedNodes.contains(player) { engine.detach(player) }
-        engine = AVAudioEngine()
+        engine = AVAudioEngine(); pinned = false
     }
 
     func startEngine() throws {
@@ -371,7 +371,8 @@ final class Voice: NSObject, ObservableObject {
             if inputTapped { input.removeTap(onBus: 0); inputTapped = false }
             vp = (try? input.setVoiceProcessingEnabled(false)) == nil  // still on if that failed: then nothing's pinned onto its unit
         }
-        if !vp { input.pin(.input); engine.outputNode.pin(.output); pinned = picks }
+        if !vp && (picks || pinned) { input.pin(.input); engine.outputNode.pin(.output) }  // nothing picked, ever: untouched, as before
+        if !vp { pinned = picks }
         vp = echoOn && (try? input.setVoiceProcessingEnabled(true)) != nil
         let echoes = !vp  // ponytail: gates on headphones too; read the output's transport type if talking over GPT-Live while recording matters
         if !engine.attachedNodes.contains(player) { engine.attach(player) }
@@ -1622,24 +1623,41 @@ final class AudioDevices: ObservableObject {
 
 /// Dictation's recording: Settings' mic (else the default) into voiceFile as 16 kHz mono 16-bit WAV, each buffer's level to `meter`.
 /// An engine, not AVAudioRecorder: that one can't be pointed at a device. The engine stops itself when the devices change (the mic
-/// unplugged, AirPods in): `lost` says so, and what it heard until then is kept rather than the rest going silently nowhere.
-final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the rest is set up once on the main thread
+/// unplugged, AirPods switching format as their mic opens): it starts again on the new format, the picked mic else the default, into
+/// the same file. Only if it can't (or keeps changing) does `lost` say so, and what it heard until then is kept.
+final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the rest is touched on the main thread only
     let engine = AVAudioEngine()
     private let lock = NSLock()
     private var file: AVAudioFile?  // the tap writes only while it's here; stop() takes it away first
     private var obs: NSObjectProtocol?
+    private let meter: (Float) -> Void
+    private var restarts = 0  // a device that changes again on every start gets three, then `lost`
 
     init?(meter: @escaping (Float) -> Void, lost: @escaping () -> Void) {
-        let input = engine.inputNode
-        input.pin(.input)
-        let inF = input.outputFormat(forBus: 0), wav: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
-            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
-        guard inF.sampleRate > 0, inF.channelCount > 0,  // no mic: a tap would raise, not throw
-              let f = try? AVAudioFile(forWriting: voiceFile, settings: wav, commonFormat: .pcmFormatFloat32, interleaved: false),
-              let conv = AVAudioConverter(from: inF, to: f.processingFormat) else { return nil }
-        if inF.channelCount > 1 { conv.channelMap = [0] }
+        self.meter = meter
+        let wav: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1,
+                                  AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
+        guard let f = try? AVAudioFile(forWriting: voiceFile, settings: wav, commonFormat: .pcmFormatFloat32, interleaved: false) else { return nil }
         file = f
-        let fmt = f.processingFormat
+        guard run() else { return nil }
+        obs = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.engine.stop(); self.engine.inputNode.removeTap(onBus: 0)
+            self.restarts += 1
+            if self.restarts > 3 || !self.run() { lost() }
+        }
+    }
+
+    /// Taps the mic in its current format and starts the engine; false when there's no mic or it won't start.
+    private func run() -> Bool {
+        let input = engine.inputNode
+        if !AudioPick.input.uid.isEmpty { input.pin(.input) }  // nothing picked: the engine follows the default as AVAudioRecorder did
+        lock.lock(); let fmt = file?.processingFormat; lock.unlock()
+        let inF = input.outputFormat(forBus: 0)
+        guard let fmt, inF.sampleRate > 0, inF.channelCount > 0,  // no mic: a tap would raise, not throw
+              let conv = AVAudioConverter(from: inF, to: fmt) else { return false }
+        if inF.channelCount > 1 { conv.channelMap = [0] }
+        let meter = meter
         do {
             try input.tap(onBus: 0, bufferSize: 1024, format: inF) { [weak self] b, _ in
                 guard let self, let m = convert(b, conv, fmt) else { return }
@@ -1648,8 +1666,8 @@ final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the res
                 DispatchQueue.main.async { meter(l) }
             }
             engine.prepare(); try engine.start()
-        } catch { input.removeTap(onBus: 0); return nil }
-        obs = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in lost() }
+            return true
+        } catch { input.removeTap(onBus: 0); return false }
     }
 
     /// Stops recording and finishes the WAV: close() writes its header (on macOS 14, dropping the last reference to it does).
@@ -1722,7 +1740,7 @@ final class LivePreview: ObservableObject {
         guard let k = key(), !k.isEmpty else { return fail(voice, "it needs an OpenAI key (Set key… above, or export OPENAI_API_KEY and relaunch), or the Keychain didn’t let Greenlight read it") }
         guard g == gen else { return }  // stopped while the Keychain asked
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
-        e.outputNode.pin(.output)
+        if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
         e.attach(n)
         do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
         engine = e; node = n; track = PreviewTrack(); said = ""; scheduled = 0; played = 0; closed = false; opened += 1

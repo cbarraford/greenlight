@@ -835,7 +835,7 @@ final class Core: ObservableObject {
             guard ok else { return self.msgs.append(Msg(.note, "Microphone access is off: System Settings → Privacy & Security → Microphone → Greenlight.")) }
             guard let d = Dictation(meter: { [weak self] l in if let self, self.recording != nil { self.levels = Array(self.levels.dropFirst()) + [l] } }, lost: { [weak self] in
                 guard let self, self.recording != nil else { return }
-                self.msgs.append(Msg(.note, "Dictation stopped: the microphone changed. Here's what it heard until then."))
+                self.msgs.append(Msg(.note, "Dictation stopped: the microphone changed and didn't come back. Here's what it heard until then."))
                 self.stopVoice()
             }) else { return self.msgs.append(Msg(.note, "Couldn't start the microphone.")) }
             self.recorder = d
