@@ -561,3 +561,119 @@ def test_attach_respects_code_dir_and_has_nonempty_file_handles_oserror(tmp_path
     with mock.patch.object(Path, "stat", side_effect=FileNotFoundError("vanished")):
         assert pane_log._has_nonempty_file(p) is False
 
+
+def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
+    log_dir = tmp_path / "pane-logs"
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"hello world\r\n")
+    os.close(w_fd)
+    try:
+        assert pane_log.record(session="mc-ka01", cwd="/w/proj", log_dir=log_dir, in_fd=r_fd) > 0
+    finally:
+        os.close(r_fd)
+
+    # Pure CSI mode-set keepalives (agy re-arming bracketed paste + modifyOtherKeys) are not written
+    r2, w2 = os.pipe()
+    os.write(w2, b"\x1b[?2004h\x1b[>4;2m")
+    os.close(w2)
+    try:
+        assert pane_log.record(session="mc-ka01", cwd="/w/proj", log_dir=log_dir, in_fd=r2) == 0
+    finally:
+        os.close(r2)
+    lines = (log_dir / "mc-ka01.jsonl").read_text().splitlines()
+    assert len(lines) == 2  # meta header + "hello world\r\n" only
+
+    # OSC status events still update sidecar even when mixed with or followed by keepalives
+    r3, w3 = os.pipe()
+    os.write(w3, b"\x1b]7501;state=done:app=agy\x1b\\")
+    os.close(w3)
+    try:
+        pane_log.record(session="mc-ka01", cwd="/w/proj", log_dir=log_dir, in_fd=r3)
+    finally:
+        os.close(r3)
+    import osc
+    assert (osc.load_session_state("mc-ka01", home=tmp_path) or {}).get("status", {}).get("state") == "done"
+
+    # last_visible_output_ts ignores pre-existing keepalive noise and falls back to .jsonl.1 when needed
+    (log_dir / "mc-old1.jsonl.1").write_text(
+        json.dumps({"ts": 1000, "meta": {"session": "mc-old1", "gen": 0}}) + "\n"
+        + json.dumps({"ts": 5000, "d": "Finished task.\r\n"}) + "\n"
+    )
+    (log_dir / "mc-old1.jsonl").write_text(
+        json.dumps({"ts": 6000, "meta": {"session": "mc-old1", "gen": 1}}) + "\n"
+        + json.dumps({"ts": 99_000, "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+    )
+    assert pane_log.last_visible_output_ts("mc-old1", log_dir=log_dir) == (5000, True)
+    assert pane_log.last_visible_output_ts("mc-none", log_dir=log_dir) == (None, False)
+
+    # Non-finite JSON floats (NaN/Infinity) are skipped instead of crashing, and log_activity_summary bounds keepalive-only logs
+    (log_dir / "mc-nan1.jsonl").write_text(
+        '{"ts": NaN, "d": "bad"}\n{"ts": Infinity, "d": "bad2"}\n'
+        'not valid json\n{"ts": true, "d": "bool ts"}\n'
+        + json.dumps({"ts": 10_000, "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+        + json.dumps({"ts": 20_000, "d": "\x1b]7501;state=done:app=agy\x1b\\"}) + "\n"
+    )
+    summary = pane_log.log_activity_summary("mc-nan1", log_dir=log_dir)
+    assert summary == {"vis_ts": None, "non_ka_ts": 20_000, "earliest_ts": 10_000, "has_log": True}
+
+    # Standalone SGR colors and alt-screen toggles are NOT dropped as keepalives (#7.9)
+    for keep_seq in (b"\x1b[31m", b"\x1b[0m", b"\x1b[?1049h", b"\x1b[?1049l", b"\x1b[?47h"):
+        rk, wk = os.pipe()
+        os.write(wk, keep_seq)
+        os.close(wk)
+        try:
+            assert pane_log.record(session="mc-sgr1", cwd="/w/proj", log_dir=log_dir, in_fd=rk) > 0
+        finally:
+            os.close(rk)
+
+    # Meta-only log -> (None, False); keepalive-only across both .jsonl + .jsonl.1 -> (None, True) with earliest from .jsonl.1
+    (log_dir / "mc-meta.jsonl").write_text(json.dumps({"ts": 1000, "meta": {"session": "mc-meta", "gen": 0}}) + "\n")
+    assert pane_log.last_visible_output_ts("mc-meta", log_dir=log_dir) == (None, False)
+    (log_dir / "mc-kaonly.jsonl.1").write_text(json.dumps({"ts": 1000, "d": "\x1b[?2004h"}) + "\n")
+    (log_dir / "mc-kaonly.jsonl").write_text(json.dumps({"ts": 9000, "d": "\x1b[>4;2m"}) + "\n")
+    assert pane_log.last_visible_output_ts("mc-kaonly", log_dir=log_dir) == (None, True)
+    assert pane_log.log_activity_summary("mc-kaonly", log_dir=log_dir)["earliest_ts"] == 1000
+
+    # Split OSC escape across chunks does NOT falsely register continuation payload as visible output (#7.9)
+    (log_dir / "mc-split.jsonl").write_text(
+        json.dumps({"ts": 1000, "d": "Real output\n"}) + "\n"
+        + json.dumps({"ts": 5000, "d": "\x1b]7501;state="}) + "\n"
+        + json.dumps({"ts": 6000, "d": "working\x1b\\"}) + "\n"
+        + json.dumps({"ts": 7000, "d": "   \r\n"}) + "\n"
+    )
+    assert pane_log.last_visible_output_ts("mc-split", log_dir=log_dir) == (1000, True)
+
+    # Backward-block scan across >64 KiB boundary finds earlier visible output and respects cross-block split escapes (#6.7)
+    ka_line = json.dumps({"ts": 80_000, "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+    big_lines = [json.dumps({"ts": 2000, "d": "Early visible text\n"}) + "\n", "[1, 2, 3]\n"]
+    big_lines.extend([ka_line] * 1800)  # > 90 KiB of keepalives
+    (log_dir / "mc-big1.jsonl").write_text("".join(big_lines))
+    assert pane_log.last_visible_output_ts("mc-big1", log_dir=log_dir) == (2000, True)
+
+    # Split OSC escape straddling a 64 KiB block boundary triggers _preceding_chunks_from_fd lookbehind
+    pad = [json.dumps({"ts": 1000, "d": "Before boundary\n"}) + "\n"] + [ka_line] * 200
+    prefix_bytes = "".join(pad).encode("utf-8")
+    osc_start = json.dumps({"ts": 50_000, "d": "\x1b]7501;state="}) + "\n"
+    osc_end = json.dumps({"ts": 51_000, "d": "working\x1b\\"}) + "\n"
+    tail_pad = [ka_line] * 1150  # ~64 KiB so osc_end sits near the start of the final 64 KiB block
+    assert len(prefix_bytes) > 4096
+    (log_dir / "mc-xblk.jsonl").write_text("".join(pad) + osc_start + osc_end + "".join(tail_pad))
+    assert pane_log.last_visible_output_ts("mc-xblk", log_dir=log_dir) == (1000, True)
+
+    # Single chunk line larger than 64 KiB block size is reassembled cleanly
+    (log_dir / "mc-huge.jsonl").write_text(
+        json.dumps({"ts": 3000, "d": "A" * 70_000}) + "\n"
+    )
+    assert pane_log.last_visible_output_ts("mc-huge", log_dir=log_dir) == (3000, True)
+
+    # Symlink and non-regular (directory) log paths are refused with OSError (fail closed, #7.5/#7.9)
+    real_target = tmp_path / "outside.jsonl"
+    real_target.write_text(json.dumps({"ts": 5000, "d": "hi\n"}) + "\n")
+    (log_dir / "mc-sym1.jsonl").symlink_to(real_target)
+    with pytest.raises(OSError):
+        pane_log.last_visible_output_ts("mc-sym1", log_dir=log_dir)
+    (log_dir / "mc-dir1.jsonl").mkdir()
+    with pytest.raises(OSError):
+        pane_log.last_visible_output_ts("mc-dir1", log_dir=log_dir)
+
+

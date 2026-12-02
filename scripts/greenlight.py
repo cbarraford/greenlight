@@ -3750,6 +3750,12 @@ def precheck_cli(res):
             gone = sum(r["verdict"] == "candidate" for r in cleanup.scan())
             print(f"{gone} workspace(s) to delete")
             n += gone
+            if not n:
+                import session_reaper
+                reap_n = session_reaper.count_if_enabled()
+                if reap_n:
+                    print(f"{reap_n} session(s) to close")
+                    n += reap_n
         except Exception as e:
             print(f"cleanup check failed: {e}", file=sys.stderr)
     sys.exit(0 if n else 1)
