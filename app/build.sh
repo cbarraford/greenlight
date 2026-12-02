@@ -68,15 +68,18 @@ if [ -n "$apple" ] && [ -z "$team" ]; then echo "build.sh: error: couldn't read 
 # The macOS 27 SDK's @State is a macro from SwiftUIMacros, a plugin only Xcode ships: build with Xcode's toolchain when it has it
 # (as the Makefile does), else the Command Line Tools with an SDK sdk.sh picks.
 tc=/Applications/Xcode.app/Contents/Developer
-if [ ! -e "$tc/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+if [ -e "$tc/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] &&
+   sdk=$(env -u SDKROOT DEVELOPER_DIR="$tc" xcrun --sdk macosx --show-sdk-path 2>/dev/null) && [ -n "$sdk" ]; then
+  SDKROOT=$sdk; export SDKROOT
+else
   tc=/Library/Developer/CommandLineTools; SDKROOT=$(./sdk.sh); export SDKROOT
 fi
 # Production builds compile ONLY Sources/*.swift without -DGREENLIGHT_TESTS so Tests/*.swift never ships in Greenlight.app.
-DEVELOPER_DIR=$tc swiftc "$([ -n "$dev" ] && echo -Onone || echo -O)" Sources/*.swift -o "$bin"
+DEVELOPER_DIR="$tc" swiftc "$([ -n "$dev" ] && echo -Onone || echo -O)" Sources/*.swift -o "$bin"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 mv "$bin" "$app/Contents/MacOS/$name"
 if [ -f Tools/gl-sim.swift ]; then
-  DEVELOPER_DIR=$tc swiftc "$([ -n "$dev" ] && echo -Onone || echo -O)" Tools/gl-sim.swift -o "$app/Contents/Helpers/gl-sim"
+  DEVELOPER_DIR="$tc" swiftc "$([ -n "$dev" ] && echo -Onone || echo -O)" Tools/gl-sim.swift -o "$app/Contents/Helpers/gl-sim"
 fi
 ver=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 # shellcheck source=app/bundle.sh
