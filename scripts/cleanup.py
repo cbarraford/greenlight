@@ -467,7 +467,7 @@ def ask_chief(rows):
             greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
 
 
-def _reap_candidates_count():
+def reap_candidates_count():
     """Count closeable open-workspace/orphan sessions when session_reaper is enabled; 0 when disabled or on failure."""
     try:
         import session_reaper  # noqa: PLC0415
@@ -520,7 +520,7 @@ def main():
 
     if a.cmd == "precheck":
         print(f"{len(cands)} workspace(s) to delete")
-        reap_n = 0 if cands else _reap_candidates_count()
+        reap_n = 0 if cands else reap_candidates_count()
         if reap_n:
             print(f"{reap_n} session(s) to close")
         sys.exit(0 if (cands or reap_n) else 1)
@@ -556,7 +556,7 @@ def main():
             print(f"couldn't ask about the skipped workspaces: {e}", file=sys.stderr)
         reaped = _reap_open_sessions()
 
-    if a.json:
+    if a.json:  # intentionally preserves the [workspace_row, ...] schema; reaped sessions are logged to log.jsonl & diag
         print(json.dumps(rows, indent=1))
         return
     for verdict in ("candidate", "skip", "keep"):

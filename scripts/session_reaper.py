@@ -29,6 +29,7 @@ import math
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -51,8 +52,11 @@ SS_PID_RE = re.compile(r"pid=(\d+)")
 DEFAULT_THRESHOLDS = {"superseded_minutes": 15.0, "idle_minutes": 240.0, "orphan_minutes": 15.0}
 TRANSCRIPTS = ("claude", "codex", "agy")
 IDLE_HELPER_COMMS = frozenset({"codex-code-mode"})
-MCP_LAUNCHERS = frozenset({"node", "bun", "deno", "python", "python3", "npx", "uvx"})
-TEST_RUNNERS = frozenset({"pytest", "unittest", "go", "cargo", "npm", "pnpm", "yarn", "jest", "vitest", "grep", "rg"})
+MCP_LAUNCHERS = frozenset({"node", "bun", "deno", "python", "python3", "npx", "bunx", "uvx", "uv", "env"})
+MCP_LAUNCHER_VAL_FLAGS = frozenset({"-r", "--require", "--import", "--loader", "-p", "--package", "--from", "-C", "--directory"})
+MCP_LAUNCHER_SUBS = frozenset({"run", "x", "exec"})
+MCP_NAME_RE = re.compile(r"^(?:.*[-_])?mcp[-_]server(?:[-_].*)?\Z")
+INTERACTIVE_LONG_FLAGS = frozenset({"--login", "--interactive", "--norc", "--noprofile", "--noediting"})
 BG_TASK_RE = re.compile(
     r"\b\d+\s+(?:background\s+tasks?|local\s+agents?|running\s+agents?|active\s+agents?|"
     r"background\s+shells?|shells?\s+running|subagents?)\b|"
@@ -68,6 +72,11 @@ CONFIRM_RE = re.compile(
 )
 BORDER_RE = re.compile(r"^[│┃|\s─━═\-–—╭╮╰╯]+$")
 STATUS_BAR_RE = re.compile(r"^\[.+\]|^[\s•·|─━]+$|\? for shortcuts|esc to |shift\+tab|ctrl\+|auto-?accept|bypass permissions", re.I)
+TIMING_FOOTER_RE = re.compile(
+    r"^(?:[✻✽✶✳✢·∗*●⏺]\s+\S+(?:\s+\S+){0,4}\s+for\s+\d+[smh]\b|.*·\s*done\s+\d{1,2}:\d{2}\b)",
+    re.I,
+)
+OPENCODE_MODE_RE = re.compile(r"^┃\s*(?:Build|Plan)\s*(?:·|\s{2,})\S+", re.I)
 SEP = ade_basement.SEP
 _UNSET_LISTENERS: Any = object()
 
@@ -89,7 +98,8 @@ def _pos_mins(val: Any, default: float | None) -> float | None:
 def opts(config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Parse orchestrator.reap_sessions config. Opt-in for automatic apply; defaults fill thresholds for scan."""
     cfg = greenlight.CONFIG if config is None else config
-    raw = (cfg.get("orchestrator") or {}).get("reap_sessions") if isinstance(cfg, dict) else None
+    orch = cfg.get("orchestrator") if isinstance(cfg, dict) else None
+    raw = orch.get("reap_sessions") if isinstance(orch, dict) else None
     out: dict[str, Any] = {"enabled": False, **DEFAULT_THRESHOLDS}
     if raw is True:
         out["enabled"] = True
@@ -115,6 +125,15 @@ def deleted_cwd(cwd: str) -> bool:
 def _clean_cwd_for_owner(cwd: str) -> str:
     """Strip a trailing ' (deleted)' suffix so a deleted subdir inside a live worktree still resolves its owner."""
     return cwd[: -len(" (deleted)")] if cwd.endswith(" (deleted)") else cwd
+
+
+def is_orphan_cwd(cwd: str, owner: str | None = None) -> bool:
+    """True when a pane's cwd is trashed or missing on disk outside any live worktree."""
+    if is_trashed_cwd(cwd):
+        return True
+    if owner and os.path.isdir(owner):
+        return False
+    return deleted_cwd(cwd) or (bool(cwd) and not os.path.isdir(cwd))
 
 
 def list_panes() -> list[dict[str, Any]]:
@@ -145,20 +164,25 @@ def _read_procs_linux() -> dict[int, dict[str, Any]]:
         if not entry.name.isdigit():
             continue
         try:
-            stat = (entry / "stat").read_text()
-            rp = stat.rindex(")")
-            comm = stat[stat.index("(") + 1 : rp]
-            fields = stat[rp + 2 :].split()
+            stat_text = (entry / "stat").read_text()
+            rp = stat_text.rindex(")")
+            comm = stat_text[stat_text.index("(") + 1 : rp]
+            fields = stat_text[rp + 2 :].split()
             state, ppid = fields[0], int(fields[1])
             sid = int(fields[3]) if len(fields) > 3 else 0
             tty_nr = int(fields[4]) if len(fields) > 4 else 0
-            raw = (entry / "cmdline").read_bytes().split(b"\0")
-            argv = [a.decode(errors="replace") for a in raw if a]
         except (OSError, ValueError, IndexError):
             continue
+        cmdline_ok = True
+        try:
+            raw = (entry / "cmdline").read_bytes().split(b"\0")
+            argv = [a.decode(errors="replace") for a in raw if a]
+        except OSError:
+            argv = [comm]
+            cmdline_ok = False
         out[int(entry.name)] = {
             "ppid": ppid, "sid": sid, "tty": f"tty:{tty_nr}" if tty_nr else None,
-            "state": state, "comm": comm, "argv": argv,
+            "state": state, "comm": comm, "argv": argv, "cmdline_ok": cmdline_ok,
         }
     return out
 
@@ -183,8 +207,13 @@ def _read_procs_ps() -> dict[int, dict[str, Any]]:
             full_comm = parts[4].strip()
             comm = os.path.basename(full_comm)
             raw_args = args_map.get(pid, "")
-            rest = raw_args[len(full_comm) :] if full_comm and raw_args.startswith(full_comm) else " ".join(raw_args.split()[1:])
-            argv = [full_comm, *rest.split()] if full_comm else raw_args.split()
+            if full_comm and (raw_args == full_comm or raw_args.startswith(full_comm + " ")):
+                rest = raw_args[len(full_comm) :]
+                argv = [full_comm, *rest.split()]
+            elif raw_args:
+                argv = raw_args.split()
+            else:
+                argv = [comm]
             tty_raw = parts[3].strip()
             tty = None if tty_raw in ("", "?", "??", "-") else tty_raw
             out[pid] = {"ppid": int(parts[1]), "sid": 0, "tty": tty, "state": parts[2], "comm": comm, "argv": argv}
@@ -208,16 +237,71 @@ def _listening_pids_ss() -> set[int] | None:
     return {int(m.group(1)) for m in SS_PID_RE.finditer(p.stdout)}
 
 
+def _listening_inodes_proc(proc_root: Path = Path("/proc")) -> set[str] | None:
+    inodes: set[str] = set()
+    read_any = False
+    for name in ("tcp", "tcp6"):
+        table = proc_root / "net" / name
+        try:
+            lines = table.read_text().splitlines()[1:]
+            read_any = True
+        except OSError:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) >= 10 and cols[3] == "0A" and cols[9].isdigit() and cols[9] != "0":
+                inodes.add(cols[9])
+    return inodes if read_any else None
+
+
+def _listening_pids_proc(proc_root: Path = Path("/proc")) -> set[int] | None:
+    """Linux stdlib fallback: resolve TCP_LISTEN socket inodes from /proc/net/tcp{,6} to owning PIDs."""
+    inodes = _listening_inodes_proc(proc_root)
+    if inodes is None:
+        return None
+    if not inodes:
+        return set()
+    targets = {f"socket:[{ino}]" for ino in inodes}
+    pids: set[int] = set()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        fd_dir = entry / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd_link in fds:
+            try:
+                if os.readlink(fd_link) in targets:
+                    pids.add(int(entry.name))
+                    break
+            except OSError:
+                continue
+    return pids
+
+
 def listening_pids() -> set[int] | None:
-    """PIDs holding a listening TCP socket (`lsof -b -w`, Linux `ss` fallback), or None if unavailable."""
+    """PIDs holding a listening TCP socket (`lsof -b -w`, Linux `ss` + `/proc/net/tcp{,6}` fallback), or None."""
     lsof = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "lsof"
     try:
         p = subprocess.run([lsof, "-b", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fp"], capture_output=True, text=True, timeout=10)
-        if p.returncode in (0, 1):  # lsof exits 1 when no matching sockets exist
+        stderr = (getattr(p, "stderr", "") or "").strip()
+        if p.returncode == 0:
             return {int(line[1:]) for line in p.stdout.splitlines() if line.startswith("p") and line[1:].isdigit()}
+        if p.returncode == 1 and not stderr and not p.stdout.strip():
+            return set()
     except (OSError, subprocess.SubprocessError):
         pass
-    return _listening_pids_ss() if platform.system() != "Darwin" else None
+    if platform.system() != "Darwin":
+        if (via_ss := _listening_pids_ss()) is not None:
+            return via_ss
+        return _listening_pids_proc()
+    return None
 
 
 def _is_zombie(info: dict[str, Any]) -> bool:
@@ -227,13 +311,22 @@ def _is_zombie(info: dict[str, Any]) -> bool:
 def _agent_kind_of_proc(info: dict[str, Any]) -> str | None:
     argv = info.get("argv") or []
     comm = os.path.basename(str(info.get("comm") or "")).lstrip("-").lower()
+    if argv and info.get("cmdline_ok") is not False:
+        if detected := external.agent_of(argv):
+            return detected
+        b0 = os.path.basename(str(argv[0])).lstrip("-").lower().removesuffix(".js").removesuffix(".mjs")
+        if external.ALIASES.get(b0, b0) in external.AGENTS:
+            return None  # explicitly excluded by external.agent_of (e.g. `claude mcp serve`)
     if VERSION_CMD_RE.fullmatch(comm):
+        words = [str(a).lower() for a in argv[1:5] if not str(a).startswith("-")]
+        if (words[:1] and words[0] in external.SERVERS) or words[:2] == ["mcp", "serve"]:
+            return None
         return "claude"
-    if comm in external.AGENTS:
-        return comm
-    if comm in external.ALIASES:
-        return external.ALIASES[comm]
-    return external.agent_of(argv)
+    if not argv or info.get("cmdline_ok") is False:
+        canon = external.ALIASES.get(comm, comm)
+        if canon in external.AGENTS:
+            return canon
+    return None
 
 
 def _is_agent_proc(info: dict[str, Any], kind: str | None) -> bool:
@@ -241,43 +334,98 @@ def _is_agent_proc(info: dict[str, Any], kind: str | None) -> bool:
     return bool(detected and (kind is None or detected == kind))
 
 
+def _is_interactive_shell(info: dict[str, Any]) -> bool:
+    """True only for an interactive/login bare shell (never `-c`, `-s`, or a script path)."""
+    comm = os.path.basename(str(info.get("comm") or "")).lstrip("-").lower()
+    if not osc.is_bare_shell(comm) or info.get("cmdline_ok") is False:
+        return False
+    argv = [str(a) for a in (info.get("argv") or [])]
+    if not argv:
+        return False
+    for arg in argv[1:]:
+        if arg == "--":
+            return False
+        if arg.startswith("--"):
+            if arg not in INTERACTIVE_LONG_FLAGS:
+                return False
+        elif arg.startswith("-") and len(arg) > 1:
+            if any(ch not in "il" for ch in arg[1:]):
+                return False
+        else:
+            return False
+    return True
+
+
 def _is_mcp_token(tok: str) -> bool:
     low = tok.lower()
-    if low.startswith("@modelcontextprotocol/"):
+    if low.startswith("@modelcontextprotocol/") or "/node_modules/@modelcontextprotocol/" in low:
         return True
-    base = os.path.basename(low).removesuffix(".js").removesuffix(".mjs").removesuffix(".py")
-    return "mcp-server" in base or "mcp_server" in base
+    base = os.path.basename(low)
+    for ext in (".js", ".mjs", ".cjs", ".py"):
+        base = base.removesuffix(ext)
+    if base.startswith(("test_", "test-")) or base.endswith(("_test", "-test", ".test", ".spec")):
+        return False
+    return bool(MCP_NAME_RE.fullmatch(base))
+
+
+def _mcp_launcher_entrypoint(argv: list[str], start: int = 1) -> bool:
+    skip = False
+    for i, arg in enumerate(argv[start : start + 7], start=start):
+        if skip:
+            skip = False
+            continue
+        if arg in ("-m", "--module") and i + 1 < len(argv):
+            return _is_mcp_token(argv[i + 1])
+        if arg in MCP_LAUNCHER_VAL_FLAGS:
+            skip = True
+            continue
+        if arg.startswith("-") or ("=" in arg and not arg.startswith("/")):
+            continue
+        low = os.path.basename(arg).lower()
+        if low in MCP_LAUNCHER_SUBS or low in MCP_LAUNCHERS or low.startswith("python3."):
+            continue
+        if _is_mcp_token(arg):
+            return True
+        words = [w.lower() for w in argv[i + 1 : i + 5] if not w.startswith("-")]
+        return words[:2] == ["mcp", "serve"] or words[:1] in (["mcp-server"], ["mcp_server"])
+    return False
 
 
 def _is_mcp_server(info: dict[str, Any]) -> bool:
+    if info.get("cmdline_ok") is False:
+        return False
     argv = [str(a) for a in info.get("argv") or []]
     if not argv:
         return False
-    exe = os.path.basename(argv[0]).lower()
-    if _is_mcp_token(exe):
+    if _is_mcp_token(argv[0]):
         return True
-    if exe in MCP_LAUNCHERS:
-        for i, arg in enumerate(argv[1:8], start=1):
-            if arg in ("-m", "--module") and i + 1 < len(argv):
-                mod = argv[i + 1].lower()
-                return mod not in TEST_RUNNERS and _is_mcp_token(mod)
-            if arg.startswith("-"):
-                continue
-            return _is_mcp_token(arg)
-        return False
-    if exe in TEST_RUNNERS:
-        return False
-    words = [w.lower() for w in argv[1:6] if not w.startswith("-")]
-    return words[:2] == ["mcp", "serve"]
+    exe = os.path.basename(argv[0]).lstrip("-").lower()
+    if external.ALIASES.get(exe, exe) in external.AGENTS or VERSION_CMD_RE.fullmatch(exe):
+        words = [w.lower() for w in argv[1:6] if not w.startswith("-")]
+        return words[:2] == ["mcp", "serve"] or words[:1] in (["mcp-server"], ["mcp_server"])
+    if exe in MCP_LAUNCHERS or exe.startswith("python3."):
+        return _mcp_launcher_entrypoint(argv)
+    return False
 
 
-def _is_idle_helper(pid: int, procs: dict[int, dict[str, Any]], children: dict[int, list[int]]) -> bool:
+def _is_idle_helper(
+    pid: int,
+    procs: dict[int, dict[str, Any]],
+    children: dict[int, list[int]],
+    wrapper_argvs: set[tuple[str, ...]] | None = None,
+) -> bool:
     live_kids = [c for c in children.get(pid, ()) if c in procs and not _is_zombie(procs[c])]
     if live_kids:
         return False
     info = procs[pid]
+    if info.get("cmdline_ok") is False:
+        return False
+    if _is_interactive_shell(info):
+        return True
     comm = os.path.basename(str(info.get("comm") or "")).lstrip("-").lower()
-    return osc.is_bare_shell(comm) or comm in IDLE_HELPER_COMMS or _is_mcp_server(info)
+    if wrapper_argvs and osc.is_bare_shell(comm) and tuple(str(a) for a in (info.get("argv") or [])) in wrapper_argvs:
+        return True
+    return comm in IDLE_HELPER_COMMS or _is_mcp_server(info)
 
 
 def _all_live_descendants(root_pid: int, procs: dict[int, dict[str, Any]], children: dict[int, list[int]]) -> set[int]:
@@ -297,6 +445,19 @@ def _children_map(procs: dict[int, dict[str, Any]]) -> dict[int, list[int]]:
     for pid, info in procs.items():
         children.setdefault(int(info.get("ppid") or 0), []).append(pid)
     return children
+
+
+def _is_bare_shell_only(pane_pid: int, procs: dict[int, dict[str, Any]]) -> bool:
+    """True when `pane_pid` is an idle interactive shell with zero live non-zombie children."""
+    if not pane_pid or pane_pid not in procs or _is_zombie(procs[pane_pid]):
+        return False
+    if not _is_interactive_shell(procs[pane_pid]):
+        return False
+    return not any(
+        int(info.get("ppid") or 0) == pane_pid and not _is_zombie(info)
+        for pid, info in procs.items()
+        if pid != pane_pid
+    )
 
 
 def _infer_agent_kind(pane_pid: int, procs: dict[int, dict[str, Any]] | None) -> str | None:
@@ -325,7 +486,7 @@ def _walk_to_agent_proc(
     kind: str | None,
     procs: dict[int, dict[str, Any]],
     children: dict[int, list[int]],
-    listeners: Any,
+    listeners: set[int],
 ) -> tuple[int | None, set[int], str]:
     """Walk single-child wrapper shells to the agent PID; return (agent_pid_or_None, visited, block_reason)."""
     cur = pane_pid
@@ -338,7 +499,9 @@ def _walk_to_agent_proc(
         if not live_kids:
             if kind is not None:
                 return None, visited, "agent process not found under pane"
-            if listeners is not _UNSET_LISTENERS and listeners and (visited & listeners):
+            if not _is_interactive_shell(procs[cur]):
+                return None, visited, f"background process running ({cur_comm or cur})"
+            if visited & listeners:
                 return None, visited, "listening network port"
             return None, visited, ""
         if len(live_kids) > 1:
@@ -367,21 +530,30 @@ def _session_peers(pane_pid: int, desc: set[int], procs: dict[int, dict[str, Any
     return out
 
 
+def _wrapper_shell_argvs(visited: set[int], procs: dict[int, dict[str, Any]]) -> set[tuple[str, ...]]:
+    out: set[tuple[str, ...]] = set()
+    for pid in visited:
+        info = procs.get(pid) or {}
+        comm = os.path.basename(str(info.get("comm") or "")).lstrip("-").lower()
+        if osc.is_bare_shell(comm) and info.get("cmdline_ok") is not False and info.get("argv"):
+            out.add(tuple(str(a) for a in info["argv"]))
+    return out
+
+
 def _check_peers(
     peers: list[int],
     procs: dict[int, dict[str, Any]],
     children: dict[int, list[int]],
-    listeners: Any,
+    listeners: set[int],
+    wrapper_argvs: set[tuple[str, ...]],
 ) -> str:
     """Return block reason if any reparented TTY/session peer is non-helper or listening on TCP, else ''."""
     if not peers:
         return ""
-    if listeners is None:
-        return "listening ports unavailable"
-    if listeners is not _UNSET_LISTENERS and listeners and (set(peers) & listeners):
+    if set(peers) & listeners:
         return "listening network port"
     for peer in peers:
-        if not _is_idle_helper(peer, procs, children):
+        if not _is_idle_helper(peer, procs, children, wrapper_argvs=wrapper_argvs):
             comm = os.path.basename(str(procs[peer].get("comm") or "")).lstrip("-").lower()
             return f"background process running ({comm or peer})"
     return ""
@@ -400,26 +572,28 @@ def has_background_tasks(
     if procs is None:
         try:
             procs = read_procs()
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return True, "process table unavailable"
     if pane_pid not in procs:
         return True, "pane pid not in process table"
+    resolved_listeners = listening_pids() if listeners is _UNSET_LISTENERS else listeners
+    if resolved_listeners is None:
+        return True, "listening ports unavailable"
+
     children = _children_map(procs)
-    cur, visited, block_why = _walk_to_agent_proc(pane_pid, kind, procs, children, listeners)
+    cur, visited, block_why = _walk_to_agent_proc(pane_pid, kind, procs, children, resolved_listeners)
+    wrapper_argvs = _wrapper_shell_argvs(visited, procs)
     if cur is None:
         if block_why:
             return True, block_why
-        peer_why = _check_peers(_session_peers(pane_pid, visited, procs), procs, children, listeners)
+        peer_why = _check_peers(_session_peers(pane_pid, visited, procs), procs, children, resolved_listeners, wrapper_argvs)
         return (bool(peer_why), peer_why)
 
     desc = _all_live_descendants(pane_pid, procs, children)
-    if peer_why := _check_peers(_session_peers(pane_pid, desc, procs), procs, children, listeners):
+    if peer_why := _check_peers(_session_peers(pane_pid, desc, procs), procs, children, resolved_listeners, wrapper_argvs):
         return True, peer_why
 
-    extra = desc - visited
-    if listeners is None and extra:
-        return True, "listening ports unavailable"
-    if listeners is not _UNSET_LISTENERS and listeners and (extra & listeners):
+    if (desc - visited) & resolved_listeners:
         return True, "listening network port"
 
     for kid in [c for c in children.get(cur, ()) if c in procs and not _is_zombie(procs[c])]:
@@ -434,9 +608,52 @@ def _screen_has_background_task(plain_lines: list[str]) -> bool:
     return any(BG_TASK_RE.search(x) or ade_common.BUSY_RE.search(x) for x in tail)
 
 
-def _is_footer_line(line: str) -> bool:
+def _is_footer_line(line: str, kind: str | None = None) -> bool:
     t = line.strip()
-    return not t or bool(BORDER_RE.fullmatch(t)) or bool(STATUS_BAR_RE.search(t))
+    if not t or BORDER_RE.fullmatch(t) or STATUS_BAR_RE.search(t):
+        return True
+    return bool(kind == "opencode" and OPENCODE_MODE_RE.match(t))
+
+
+def _is_empty_prompt_line(line: str, kind: str | None) -> bool:
+    t = line.strip()
+    if kind == "opencode":
+        if t == "┃":
+            return True
+        if t.startswith("┃") and not t.endswith("┃"):
+            body = t[1:].strip()
+            return not body or bool(ade_common.PLACEHOLDER_RE.match(body)) or body.lower() == "ask anything..."
+        return False
+    if t in ("┃", "│", "|"):
+        return False
+    return bool(ade_common._empty_prompt(line))
+
+
+def _is_opencode_bar_line(t: str) -> bool:
+    return t == "┃" or (t.startswith("┃") and not t.endswith("┃"))
+
+
+def _has_opencode_draft(no_ghost_lines: list[str]) -> bool:
+    """True when opencode's bottom `┃` composer block holds unsent user text."""
+    nonblank = [x.strip() for x in no_ghost_lines if x.strip()]
+    if not nonblank:
+        return False
+    i = len(nonblank) - 1
+    floor = max(0, len(nonblank) - 8)
+    while i >= floor and _is_footer_line(nonblank[i], "opencode") and nonblank[i] != "┃":
+        i -= 1
+    while i >= floor and _is_opencode_bar_line(nonblank[i]):
+        body = nonblank[i][1:].strip()
+        if (
+            body
+            and not ade_common.PLACEHOLDER_RE.match(body)
+            and body.lower() != "ask anything..."
+            and not OPENCODE_MODE_RE.match(nonblank[i])
+            and not STATUS_BAR_RE.search(body)
+        ):
+            return True
+        i -= 1
+    return False
 
 
 def _prompt_index(nonblank: list[str], kind: str | None) -> int:
@@ -445,20 +662,27 @@ def _prompt_index(nonblank: list[str], kind: str | None) -> int:
         return -1
     floor = max(0, len(nonblank) - 6)
     for i in range(len(nonblank) - 1, floor - 1, -1):
-        line = nonblank[i]
-        is_prompt = (line.strip() == "┃" and kind == "opencode") or ade_common._empty_prompt(line)
-        if is_prompt and all(_is_footer_line(x) for x in nonblank[i + 1 :]):
+        if _is_empty_prompt_line(nonblank[i], kind) and all(_is_footer_line(x, kind) for x in nonblank[i + 1 :]):
+            if kind == "opencode":
+                while i > 0 and _is_opencode_bar_line(nonblank[i - 1].strip()):
+                    i -= 1
             return i
     return -1
 
 
 def _looks_like_question(nonblank: list[str], prompt_idx: int) -> bool:
     """True when the agent's final paragraph above its idle prompt asks the user a question or for confirmation."""
-    above = [x.strip() for x in nonblank[:prompt_idx] if x.strip() and not BORDER_RE.fullmatch(x.strip())]
+    above = [
+        t for x in nonblank[:prompt_idx]
+        if (t := x.strip())
+        and not BORDER_RE.fullmatch(t)
+        and not STATUS_BAR_RE.search(t)
+        and not TIMING_FOOTER_RE.match(t)
+    ]
     if not above:
         return False
-    paragraph = above[-6:]
-    if paragraph[-1].endswith("?"):
+    paragraph = above[-8:]
+    if any(line.endswith("?") for line in paragraph):
         return True
     return bool(CONFIRM_RE.search(" ".join(paragraph)))
 
@@ -466,35 +690,32 @@ def _looks_like_question(nonblank: list[str], prompt_idx: int) -> bool:
 def screen_safe_to_close(
     handle: str,
     title: str,
-    cmd: str,
     kind: str | None,
     *,
     allow_shell: bool = False,
 ) -> tuple[bool, str]:
     """Capture `handle` freshly and verify the pane is genuinely idle (never working, waiting, or holding a draft)."""
-    _ = cmd
     try:
         raw_lines = ade_basement.tmux("capture-pane", "-p", "-e", "-t", handle, "-S", "-80").splitlines()
     except Exception:  # noqa: BLE001 - fail closed when screen cannot be captured
         return False, "screen unreadable"
     screen_lines = [ade_common.screen_line(x) for x in raw_lines]
     plain_lines = [ade_common.plain(x) for x in raw_lines]
-    nonblank_plain = [x for x in plain_lines if x.strip()]
     no_ghost_lines = [ade_common.plain(x, ghost=False) for x in raw_lines]
     if ade_common.prompt_ask(plain_lines):
         return False, "waiting on prompt"
-    if ade_common.draft(no_ghost_lines):
+    if ade_common.draft(no_ghost_lines) or (kind == "opencode" and _has_opencode_draft(no_ghost_lines)):
         return False, "unsent draft"
     if _screen_has_background_task(plain_lines):
         return False, "background task or spinner on screen"
     if not kind:
         return (True, "") if allow_shell else (False, "not an agent pane")
-    if ade_basement.state(title, nonblank_plain, kind, _ask_checked=True) != "done":
+    nonblank = [x for x in screen_lines if x.strip()]
+    if ade_basement.state(title, nonblank, kind, _ask_checked=True) != "done":
         return False, "agent state not done"
     seen = ade_common.screen_state(screen_lines, _ask_checked=True)
     if seen.get("state") != "finished":
         return False, f"screen state is {seen.get('state')}"
-    nonblank = [x for x in screen_lines if x.strip()]
     p_idx = _prompt_index(nonblank, kind)
     if p_idx < 0:
         return False, "no idle prompt at bottom of screen"
@@ -519,6 +740,15 @@ def _log_ref_ms(summary: dict[str, Any]) -> int | None:
     return None
 
 
+def _read_log_summary(session: str, log_dir: Path | None) -> tuple[dict[str, Any] | None, str]:
+    try:
+        return pane_log.log_activity_summary(session, log_dir=log_dir), ""
+    except OSError:
+        return None, "pane log unreadable"
+    except ValueError:
+        return {"vis_ts": None, "non_ka_ts": None, "earliest_ts": None, "has_log": False}, ""
+
+
 def _idle_age_minutes(
     pane: dict[str, Any],
     kind: str | None,
@@ -526,11 +756,14 @@ def _idle_age_minutes(
     category: str,
     now_ms: float,
     log_dir: Path | None = None,
+    *,
+    summary: dict[str, Any] | None = None,
 ) -> tuple[float | None, str]:
     """(idle minutes, '') or (None, fail-closed reason). Immune to idle escape-sequence keepalives."""
-    summary: dict[str, Any] = {"vis_ts": None, "non_ka_ts": None, "earliest_ts": None, "has_log": False}
-    with contextlib.suppress(ValueError):
-        summary = pane_log.log_activity_summary(pane["session"], log_dir=log_dir)
+    if summary is None:
+        summary, err = _read_log_summary(pane["session"], log_dir)
+        if summary is None:
+            return None, err
     log_ref = _log_ref_ms(summary)
     at_ms = pane["at"] * 1000 if pane.get("at") else None
 
@@ -541,19 +774,15 @@ def _idle_age_minutes(
         return max(0.0, (now_ms - ref_ms) / 60_000), ""
 
     if category == "superseded":
-        # Per-session visible output isolates this old session from a busy sibling's workspace transcript writes.
         if summary["vis_ts"] is not None:
             return max(0.0, (now_ms - summary["vis_ts"]) / 60_000), ""
-        turn_ms = _last_turn_ms(owner) if owner and kind in TRANSCRIPTS else None
         if log_ref is not None:
-            # Keepalive-only / non-visible log: bound by earliest recorded chunk (or non-keepalive chunk) and workspace turn_ms.
-            ref_ms = max(log_ref, turn_ms) if turn_ms is not None else log_ref
-            return max(0.0, (now_ms - ref_ms) / 60_000), ""
-        if turn_ms is not None:
-            return max(0.0, (now_ms - turn_ms) / 60_000), ""
-        if at_ms is not None:
-            return max(0.0, (now_ms - at_ms) / 60_000), ""
-        return None, "unknown superseded idle time"
+            return max(0.0, (now_ms - log_ref) / 60_000), ""
+        turn_ms = _last_turn_ms(owner) if owner and kind in TRANSCRIPTS else None
+        ref_ms = turn_ms if turn_ms is not None else at_ms
+        if ref_ms is None:
+            return None, "unknown superseded idle time"
+        return max(0.0, (now_ms - ref_ms) / 60_000), ""
 
     # category == "idle"
     turn_ms = _last_turn_ms(owner) if owner and kind in TRANSCRIPTS else None
@@ -568,33 +797,113 @@ def _idle_age_minutes(
     return max(0.0, (now_ms - ref_ms) / 60_000), ""
 
 
+def _load_json_strict(path: Path) -> tuple[Any, bool]:
+    """Read regular JSON file refusing symlinks. Returns (None, True) if missing, (None, False) if unreadable/corrupt."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, True
+    except OSError:
+        return None, False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, False
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return json.loads(fh.read()), True
+    except (OSError, ValueError):
+        return None, False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _load_last_rows() -> dict[str, dict[str, Any]] | None:
+    """Return {normpath/realpath: row} from last.json, {} if missing, or None on unreadable/corrupt file (fail closed)."""
+    data, ok = _load_json_strict(greenlight.STATE / "last.json")
+    if not ok:
+        return None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("rows")
+    if rows is None:
+        return {}
+    if not isinstance(rows, list):
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if isinstance(r, dict) and r.get("path"):
+            np = os.path.normpath(r["path"])
+            out[np] = r
+            rp = os.path.realpath(np)
+            if rp != np:
+                out.setdefault(rp, r)
+    return out
+
+
+def _load_open_pings() -> dict[str, Any] | None:
+    """Return pinged.json dict, {} if missing, or None on unreadable/corrupt/symlinked file (fail closed)."""
+    data, ok = _load_json_strict(greenlight.STATE / "pinged.json")
+    if not ok:
+        return None
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
+def _has_open_workspace_ping(
+    owner: str,
+    row: dict[str, Any] | None,
+    open_pings: dict[str, Any],
+) -> bool:
+    if not open_pings:
+        return False
+    norm = os.path.normpath(owner)
+    real = os.path.realpath(norm)
+    direct = {owner, norm, real}
+    rid = (row.get("id") or "") if row else ""
+    name = (row.get("name") or "") if row else ""
+    card = (row.get("card") or "") if row else ""
+    if rid:
+        direct.add(rid)
+    if name:
+        direct.add(name)
+    if any(k in open_pings for k in direct):
+        return True
+    for tag in (card, rid):
+        if not tag:
+            continue
+        if f"@watchdog:{tag}" in open_pings:
+            return True
+        prefixes = (f"@stuck:{tag}:", f"@rereview:{tag}:", f"@drift:{tag}:", f"@watchdog:{tag}:")
+        if any(k.startswith(prefixes) for k in open_pings):
+            return True
+    return False
+
+
 def _workspace_blocks(
     owner: str | None,
     pane: dict[str, Any],
-    last_rows: dict[str, dict[str, Any]],
-    open_pings: dict[str, Any],
+    last_rows: dict[str, dict[str, Any]] | None,
+    open_pings: dict[str, Any] | None,
     superseded: bool,
 ) -> str | None:
     if not owner:
         return None
+    if last_rows is None:
+        return "workspace state unreadable"
+    if open_pings is None:
+        return "inbox pings unreadable"
     norm = os.path.normpath(owner)
     row = last_rows.get(norm) or last_rows.get(os.path.realpath(norm))
-    if not row:
-        return None
-    ag = row.get("agent") or {}
-    refs_pane = ag.get("terminal") == pane["handle"] or ag.get("pane_key") == f"basement:{pane['handle']}"
-    if (row.get("next") or {}).get("owner") == "me" and (refs_pane or not superseded):
+    ag = (row.get("agent") or {}) if row else {}
+    refs_pane = bool(row) and (ag.get("terminal") == pane["handle"] or ag.get("pane_key") == f"basement:{pane['handle']}")
+    if row and (row.get("next") or {}).get("owner") == "me" and (refs_pane or not superseded):
         return "workspace waiting on user"
-    if not open_pings:
-        return None
-    rid, card = row.get("id") or "", row.get("card") or ""
-    prefixes = (f"@stuck:{card}:", f"@rereview:{card}:", f"@drift:{card}:", f"@watchdog:{card}:") if card else ()
-    has_ping = (
-        (rid and (rid in open_pings or f"@watchdog:{rid}" in open_pings))
-        or (card and f"@watchdog:{card}" in open_pings)
-        or any(k.startswith(prefixes) for k in open_pings)
-    )
-    if has_ping and (refs_pane or not superseded):
+    if _has_open_workspace_ping(owner, row, open_pings) and (refs_pane or not superseded):
         return "open inbox question"
     return None
 
@@ -609,20 +918,29 @@ def _primary_session(
     owner: str,
     agent_panes_in_ws: list[dict[str, Any]],
     last_recs: dict[str, Any],
+    vis_by_session: dict[str, int | None] | None = None,
 ) -> str | None:
-    """Pick the single canonical (non-superseded) agent session for `owner` so a workspace never marks every session superseded."""
+    """Pick the single canonical (non-superseded) agent session for `owner`, incorporating visible output recency."""
     if not agent_panes_in_ws:
         return None
     if len(agent_panes_in_ws) == 1:
         return str(agent_panes_in_ws[0]["session"])
-    newest = max(agent_panes_in_ws, key=_pane_rank)
+
+    def _activity_rank(p: dict[str, Any]) -> tuple[int, int, int]:
+        vis = int((vis_by_session or {}).get(p["session"]) or 0)
+        created_ms = int(p.get("created") or 0) * 1000
+        return (max(vis, created_ms), *_pane_rank(p))
+
+    best = max(agent_panes_in_ws, key=_activity_rank)
+    best_vis = int((vis_by_session or {}).get(best["session"]) or 0)
     rec = last_recs.get(os.path.normpath(owner)) or last_recs.get(os.path.realpath(owner))
     rec_sess = rec.get("session") if isinstance(rec, dict) else None
     rec_used = int(rec.get("used") or 0) if isinstance(rec, dict) else 0
     if rec_sess and any(p["session"] == rec_sess for p in agent_panes_in_ws):
-        if rec_used >= int(newest.get("created") or 0) * 1000:
+        rec_vis = int((vis_by_session or {}).get(rec_sess) or 0)
+        if rec_used >= _activity_rank(best)[0] and (not best_vis or rec_vis >= best_vis):
             return str(rec_sess)
-    return str(newest["session"])
+    return str(best["session"])
 
 
 def _is_superseded(
@@ -630,31 +948,19 @@ def _is_superseded(
     owner: str,
     agent_panes_in_ws: list[dict[str, Any]],
     last_recs: dict[str, Any],
+    vis_by_session: dict[str, int | None] | None = None,
 ) -> bool:
-    primary = _primary_session(owner, agent_panes_in_ws, last_recs)
+    primary = _primary_session(owner, agent_panes_in_ws, last_recs, vis_by_session=vis_by_session)
     return bool(primary and pane["session"] != primary)
 
 
-def _load_last_rows() -> dict[str, dict[str, Any]]:
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text()).get("rows") or []
-    except (OSError, ValueError):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        if isinstance(r, dict) and r.get("path"):
-            np = os.path.normpath(r["path"])
-            out[np] = r
-            rp = os.path.realpath(np)
-            if rp != np:
-                out.setdefault(rp, r)
-    return out
-
-
 def _workspace_paths(all_panes: list[dict[str, Any]]) -> list[str]:
+    cwds = dict.fromkeys(
+        p["cwd"] for p in all_panes if p.get("cwd") and not deleted_cwd(p["cwd"]) and os.path.isdir(p["cwd"])
+    )
     repos = dict.fromkeys([
         *ade_basement.saved(),
-        *(ade_common.git_info(p["cwd"])["repoId"] for p in all_panes if p.get("cwd") and not deleted_cwd(p["cwd"]) and os.path.isdir(p["cwd"])),
+        *(ade_common.git_info(c)["repoId"] for c in cwds),
     ])
     paths = [
         line[9:]
@@ -672,10 +978,17 @@ def _detect_pane_kind(
     osc_states: dict[str, dict[str, Any]],
     procs: dict[int, dict[str, Any]] | None,
     now_ms: float,
+    *,
+    orphan: bool = False,
 ) -> str | None:
     """Resolve a pane's live agent harness via tmux metadata, live process tree, or OSC 7501 app."""
     if pane.get("dead"):
         return None
+    if orphan and procs is not None:
+        if inferred := _infer_agent_kind(pane.get("pid", 0), procs):
+            return inferred
+        if _is_bare_shell_only(pane.get("pid", 0), procs):
+            return None  # agent exited to `exec $SHELL -l`, leaving only a stale title on an orphaned pane
     kind = ade_basement._pane_kind(pane, owner, recs, int(now_ms))
     if kind:
         return kind
@@ -715,10 +1028,7 @@ def _pane_category(
     if pane.get("dead"):
         return None, None, "pane is dead"
     cwd = pane.get("cwd") or ""
-    orphan = is_trashed_cwd(cwd) or (
-        (not owner or not os.path.isdir(owner)) and (deleted_cwd(cwd) or (bool(cwd) and not os.path.isdir(cwd)))
-    )
-    if orphan:
+    if is_orphan_cwd(cwd, owner):
         category = "orphan"
         threshold = cfg.get("orphan_minutes")
     else:
@@ -741,10 +1051,11 @@ def evaluate_pane(
     osc_states: dict[str, dict[str, Any]],
     procs: dict[int, dict[str, Any]] | None,
     listeners: Any,
-    last_rows: dict[str, dict[str, Any]],
-    open_pings: dict[str, Any],
+    last_rows: dict[str, dict[str, Any]] | None,
+    open_pings: dict[str, Any] | None,
     now_ms: float,
     log_dir: Path | None = None,
+    log_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one tmux pane for safe reaping. Returns structured row with verdict in ('candidate', 'keep')."""
     base = {
@@ -763,7 +1074,7 @@ def evaluate_pane(
     if osc_st in ("working", "waiting"):
         return {**base, "reason": f"OSC status is {osc_st}"}
 
-    idle_mins, age_err = _idle_age_minutes(pane, kind, owner, category, now_ms, log_dir=log_dir)
+    idle_mins, age_err = _idle_age_minutes(pane, kind, owner, category, now_ms, log_dir=log_dir, summary=log_summary)
     if idle_mins is None:
         return {**base, "reason": age_err}
     base["idle_mins"] = round(idle_mins, 1)
@@ -779,12 +1090,32 @@ def evaluate_pane(
         return {**base, "reason": bg_why}
 
     ok_screen, screen_why = screen_safe_to_close(
-        pane["handle"], pane["title"], pane.get("cmd", ""), kind, allow_shell=orphan and not kind
+        pane["handle"], pane["title"], kind, allow_shell=orphan and not kind
     )
     if not ok_screen:
         return {**base, "reason": screen_why}
 
     return {**base, "verdict": "candidate", "reason": f"{category} session idle {idle_mins:.0f}m"}
+
+
+def _collect_vis_by_session(
+    ws_agents: dict[str, list[dict[str, Any]]],
+    log_dir: Path | None,
+) -> tuple[dict[str, int | None], dict[str, dict[str, Any]]]:
+    vis_by_session: dict[str, int | None] = {}
+    summaries: dict[str, dict[str, Any]] = {}
+    for group in ws_agents.values():
+        if len(group) < 2:
+            continue
+        for p in group:
+            sess = p["session"]
+            if sess in summaries:
+                continue
+            summary, _ = _read_log_summary(sess, log_dir)
+            if summary is not None:
+                summaries[sess] = summary
+                vis_by_session[sess] = summary["vis_ts"]
+    return vis_by_session, summaries
 
 
 def scan(
@@ -794,77 +1125,95 @@ def scan(
     log_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Inspect all Basement tmux panes and return candidate/keep rows without modifying anything."""
-    conf = opts() if cfg is None else cfg
-    now = time.time() * 1000 if now_ms is None else float(now_ms)
-    all_panes = list_panes()
-    if not all_panes:
-        return []
-    paths = _workspace_paths(all_panes)
-    pm = ade_basement._path_map(paths)
-    recs = ade_basement._load_recs()
-    osc_states = osc.load_all_states(Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME))
-    last_rows = _load_last_rows()
-    open_pings = greenlight.pinged()
-    try:
-        procs: dict[int, dict[str, Any]] | None = read_procs()
-    except OSError:
-        procs = None
-    listeners = listening_pids()
+    with diag.span("reap_scan", op="scan") as sp:
+        conf = opts() if cfg is None else cfg
+        now = time.time() * 1000 if now_ms is None else float(now_ms)
+        all_panes = list_panes()
+        sp["panes"] = len(all_panes)
+        if not all_panes:
+            sp["cands"] = 0
+            return []
+        pm = ade_basement._path_map(_workspace_paths(all_panes))
+        recs = ade_basement._load_recs()
+        osc_states = osc.load_all_states(Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME))
+        last_rows = _load_last_rows()
+        open_pings = _load_open_pings()
+        try:
+            procs: dict[int, dict[str, Any]] | None = read_procs()
+        except (OSError, subprocess.SubprocessError):
+            procs = None
+        listeners = listening_pids()
 
-    owners: dict[str, str | None] = {}
-    kinds: dict[str, str | None] = {}
-    ws_agents: dict[str, list[dict[str, Any]]] = {}
-    for p in all_panes:
-        cwd = p.get("cwd") or ""
-        own = None if is_trashed_cwd(cwd) else ade_basement._owner_of(_clean_cwd_for_owner(cwd), pm)
-        kind = _detect_pane_kind(p, own, recs, osc_states, procs, now)
-        owners[p["handle"]] = own
-        kinds[p["handle"]] = kind
-        if own and LAUNCHED_SESSION_RE.fullmatch(p["session"]) and _is_live_agent_pane(p, kind, procs):
-            ws_agents.setdefault(own, []).append(p)
+        owners: dict[str, str | None] = {}
+        kinds: dict[str, str | None] = {}
+        ws_agents: dict[str, list[dict[str, Any]]] = {}
+        for p in all_panes:
+            cwd = p.get("cwd") or ""
+            raw_own = None if is_trashed_cwd(cwd) else ade_basement._owner_of(_clean_cwd_for_owner(cwd), pm)
+            orphan = is_orphan_cwd(cwd, raw_own)
+            own = None if orphan else raw_own
+            kind = _detect_pane_kind(p, own, recs, osc_states, procs, now, orphan=orphan)
+            owners[p["handle"]] = own
+            kinds[p["handle"]] = kind
+            if own and LAUNCHED_SESSION_RE.fullmatch(p["session"]) and _is_live_agent_pane(p, kind, procs):
+                ws_agents.setdefault(own, []).append(p)
 
-    primary_by_ws = {own: _primary_session(own, group, recs) for own, group in ws_agents.items()}
-    rows = []
-    for p in all_panes:
-        own = owners[p["handle"]]
-        kind = kinds[p["handle"]]
-        primary = primary_by_ws.get(own) if own else None
-        superseded = bool(own and kind and primary and p["session"] != primary)
-        rows.append(evaluate_pane(
-            p, owner=own, kind=kind, superseded=superseded, cfg=conf,
-            osc_states=osc_states, procs=procs, listeners=listeners,
-            last_rows=last_rows, open_pings=open_pings, now_ms=now, log_dir=log_dir,
-        ))
-    return rows
+        vis_by_session, cached_summaries = _collect_vis_by_session(ws_agents, log_dir)
+        primary_by_ws = {
+            own: _primary_session(own, group, recs, vis_by_session=vis_by_session)
+            for own, group in ws_agents.items()
+        }
+        rows = []
+        for p in all_panes:
+            own = owners[p["handle"]]
+            kind = kinds[p["handle"]]
+            primary = primary_by_ws.get(own) if own else None
+            superseded = bool(own and kind and primary and p["session"] != primary)
+            rows.append(evaluate_pane(
+                p, owner=own, kind=kind, superseded=superseded, cfg=conf,
+                osc_states=osc_states, procs=procs, listeners=listeners,
+                last_rows=last_rows, open_pings=open_pings, now_ms=now,
+                log_dir=log_dir, log_summary=cached_summaries.get(p["session"]),
+            ))
+        sp["cands"] = sum(r["verdict"] == "candidate" for r in rows)
+        return rows
 
 
-def _has_live_agent_sibling(
+def _recheck_superseded(
     row: dict[str, Any],
     live_panes: list[dict[str, Any]],
     procs: dict[int, dict[str, Any]] | None,
     osc_states: dict[str, dict[str, Any]],
-) -> bool:
-    """Confirm at least one live Greenlight-launched agent sibling still owns `row['owner']`."""
+    log_dir: Path | None,
+) -> str | None:
+    """Confirm at least one non-orphan live agent sibling owns `row['owner']` and `row` is still superseded."""
     owner = row.get("owner")
     if not owner:
-        return False
+        return "superseding sibling session exited since scan"
     pm = ade_basement._path_map(list(dict.fromkeys([owner, *_workspace_paths(live_panes)])))
     recs = ade_basement._load_recs()
     now_ms = time.time() * 1000
     owner_norm, owner_real = os.path.normpath(owner), os.path.realpath(owner)
+    group: list[dict[str, Any]] = []
     for p in live_panes:
-        if p["session"] == row["session"] or p.get("dead") or not LAUNCHED_SESSION_RE.fullmatch(p["session"]):
+        if p.get("dead") or not LAUNCHED_SESSION_RE.fullmatch(p["session"]):
             continue
         cwd = p.get("cwd") or ""
-        if is_trashed_cwd(cwd):
+        raw_own = None if is_trashed_cwd(cwd) else ade_basement._owner_of(_clean_cwd_for_owner(cwd), pm)
+        if is_orphan_cwd(cwd, raw_own) or not raw_own:
             continue
-        p_own = ade_basement._owner_of(_clean_cwd_for_owner(cwd), pm)
-        if not p_own or (os.path.normpath(p_own) != owner_norm and os.path.realpath(p_own) != owner_real):
+        if os.path.normpath(raw_own) != owner_norm and os.path.realpath(raw_own) != owner_real:
             continue
-        p_kind = _detect_pane_kind(p, p_own, recs, osc_states, procs, now_ms)
+        p_kind = _detect_pane_kind(p, raw_own, recs, osc_states, procs, now_ms)
         if _is_live_agent_pane(p, p_kind, procs):
-            return True
-    return False
+            group.append(p)
+    siblings = [p for p in group if p["session"] != row["session"]]
+    if not siblings:
+        return "superseding sibling session exited since scan"
+    vis_by_session, _ = _collect_vis_by_session({owner: group}, log_dir)
+    if not _is_superseded({"session": row["session"]}, owner, group, recs, vis_by_session=vis_by_session):
+        return "session became primary since scan"
+    return None
 
 
 def _activity_advanced(
@@ -873,28 +1222,52 @@ def _activity_advanced(
     log_dir: Path | None,
     scan_now_ms: float | None,
 ) -> str | None:
+    summary, err = _read_log_summary(live["session"], log_dir)
+    if summary is None:
+        return f"{err} (recheck)"
     if scan_now_ms is None:
         return None
-    summary: dict[str, Any] = {"vis_ts": None, "non_ka_ts": None, "earliest_ts": None, "has_log": False}
-    with contextlib.suppress(ValueError):
-        summary = pane_log.log_activity_summary(live["session"], log_dir=log_dir)
     if (summary["vis_ts"] is not None and summary["vis_ts"] > scan_now_ms) or (
         summary["non_ka_ts"] is not None and summary["non_ka_ts"] > scan_now_ms
     ):
         return "new visible output appeared since scan"
     if not summary["has_log"] and live.get("at") and live["at"] * 1000 > scan_now_ms:
         return "terminal activity appeared since scan"
-    if row.get("category") == "idle" and row.get("owner") and row.get("harness") in TRANSCRIPTS:
+    if row.get("category") != "superseded" and row.get("owner") and row.get("harness") in TRANSCRIPTS:
         turn_ms = _last_turn_ms(row["owner"])
         if turn_ms is not None and turn_ms > scan_now_ms:
             return "new transcript activity appeared since scan"
     return None
 
 
-def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_now_ms: float | None = None) -> str | None:
-    """Re-verify attachment, pane layout, sibling, workspace blocks, activity, OSC, process tree, and screen before kill."""
-    live_panes = list_panes()
-    live = next((p for p in live_panes if p["session"] == row["session"]), None)
+def _verify_live_tmux_pane(row: dict[str, Any]) -> str | None:
+    """Fast final `tmux display-message` check right before kill-session to close slow-check TOCTOU windows."""
+    fmt = SEP.join((
+        "#{pane_id}", "#{pane_pid}", "#{session_attached}",
+        "#{session_windows}", "#{window_panes}", "#{pane_dead}",
+    ))
+    try:
+        out = ade_basement.tmux("display-message", "-p", "-t", f"={row['session']}:", fmt).strip()
+    except Exception:  # noqa: BLE001 - fail closed when live pane state cannot be confirmed
+        return "session unavailable before close"
+    if not out:
+        return "session already exited"
+    parts = out.splitlines()[0].split(SEP, 5)
+    if len(parts) != 6:
+        return "session state unreadable before close"
+    handle, pid, attached, windows, panes, dead = (
+        parts[0], _to_int(parts[1]), _to_int(parts[2]), _to_int(parts[3]), _to_int(parts[4]), _to_int(parts[5])
+    )
+    if handle != row["handle"] or pid != row.get("pid", pid) or dead:
+        return "pane changed since scan"
+    if attached:
+        return "session became attached since scan"
+    if windows != 1 or panes != 1:
+        return "session gained windows/panes since scan"
+    return None
+
+
+def _check_pane_basics(live: dict[str, Any] | None, row: dict[str, Any]) -> str | None:
     if live is None:
         return "session already exited"
     if live["handle"] != row["handle"] or live["pid"] != row.get("pid", live["pid"]) or live.get("dead"):
@@ -903,18 +1276,29 @@ def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_no
         return "session became attached since scan"
     if live.get("windows") != 1 or live.get("panes") != 1:
         return "session gained windows/panes since scan"
+    return None
+
+
+def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_now_ms: float | None = None) -> str | None:
+    """Run slow safety rechecks, then a final fast `tmux display-message` check immediately before kill-session."""
+    live_panes = list_panes()
+    live = next((p for p in live_panes if p["session"] == row["session"]), None)
+    if basic_why := _check_pane_basics(live, row):
+        return basic_why
+    assert live is not None
 
     state_home = Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME)
     osc_states = osc.load_all_states(state_home)
     try:
         procs: dict[int, dict[str, Any]] | None = read_procs()
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         procs = None
 
-    if row.get("category") == "superseded" and not _has_live_agent_sibling(row, live_panes, procs, osc_states):
-        return "superseding sibling session exited since scan"
+    if row.get("category") == "superseded":
+        if sup_why := _recheck_superseded(row, live_panes, procs, osc_states, log_dir):
+            return sup_why
     if row.get("category") != "orphan":
-        if blk := _workspace_blocks(row.get("owner"), live, _load_last_rows(), greenlight.pinged(), row.get("category") == "superseded"):
+        if blk := _workspace_blocks(row.get("owner"), live, _load_last_rows(), _load_open_pings(), row.get("category") == "superseded"):
             return f"{blk} (recheck)"
     if adv := _activity_advanced(row, live, log_dir, scan_now_ms):
         return adv
@@ -928,19 +1312,24 @@ def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_no
     if has_bg:
         return f"{bg_why} (recheck)"
     ok_screen, screen_why = screen_safe_to_close(
-        live["handle"], live["title"], live.get("cmd", ""), row["harness"],
-        allow_shell=row["category"] == "orphan" and not row["harness"],
+        live["handle"], live["title"], row["harness"], allow_shell=row["category"] == "orphan" and not row["harness"]
     )
     if not ok_screen:
         return f"{screen_why} (recheck)"
-    return None
+    return _verify_live_tmux_pane(row)
+
+
+def _open_state_file_nofollow(path: Path, flags: int) -> int:
+    if path.parent.is_symlink() or path.is_symlink():
+        raise OSError(f"refusing symlink state path: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(path.parent, 0o700)
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
 
 def _log_reap(row: dict[str, Any]) -> None:
     log_path = greenlight.STATE / "log.jsonl"
-    log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(log_path.parent, 0o700)
     entry = {
         "ts": int(time.time()),
         "reap_session": row["session"],
@@ -951,7 +1340,7 @@ def _log_reap(row: dict[str, Any]) -> None:
         "closed": row.get("closed", False),
         **({"error": row["error"]} if row.get("error") else {}),
     }
-    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = _open_state_file_nofollow(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
     with os.fdopen(fd, "a") as fh:
         fh.write(json.dumps(entry) + "\n")
     diag.event(
@@ -969,31 +1358,37 @@ def apply(
     log_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Close every candidate session after a fresh TOCTOU re-check; transcripts and pane logs are preserved."""
-    lock_path = greenlight.STATE / "session_reaper.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w") as lock_fh:
-        try:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return []
-        scan_now = time.time() * 1000 if now_ms is None else float(now_ms)
-        rows = scan(cfg, now_ms=scan_now, log_dir=log_dir)
-        state_home = Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME)
-        for r in rows:
-            if r["verdict"] != "candidate":
-                continue
+    with diag.span("reap_apply", op="apply") as sp:
+        lock_fd = _open_state_file_nofollow(greenlight.STATE / "session_reaper.lock", os.O_WRONLY | os.O_CREAT)
+        with os.fdopen(lock_fd, "w") as lock_fh:
             try:
-                if why := _toctou_recheck(r, log_dir=log_dir, scan_now_ms=scan_now):
-                    raise RuntimeError(why)
-                ade_basement.tmux("kill-session", "-t", f"={r['session']}")
-                with contextlib.suppress(Exception):
-                    osc.remove_session_state(r["session"], state_home)
-                r["closed"] = True
-            except Exception as e:  # noqa: BLE001
-                r["closed"], r["error"] = False, str(e)[-300:]
-            with contextlib.suppress(OSError):
-                _log_reap(r)
-        return rows
+                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sp["cands"] = sp["closed"] = sp["failed"] = 0
+                return []
+            scan_now = time.time() * 1000 if now_ms is None else float(now_ms)
+            rows = scan(cfg, now_ms=scan_now, log_dir=log_dir)
+            state_home = Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME)
+            cands = closed = failed = 0
+            for r in rows:
+                if r["verdict"] != "candidate":
+                    continue
+                cands += 1
+                try:
+                    if why := _toctou_recheck(r, log_dir=log_dir, scan_now_ms=scan_now):
+                        raise RuntimeError(why)
+                    ade_basement.tmux("kill-session", "-t", f"={r['session']}")
+                    with contextlib.suppress(Exception):
+                        osc.remove_session_state(r["session"], state_home)
+                    r["closed"] = True
+                    closed += 1
+                except Exception as e:  # noqa: BLE001
+                    r["closed"], r["error"] = False, str(e)[-300:]
+                    failed += 1
+                with contextlib.suppress(OSError):
+                    _log_reap(r)
+            sp["cands"], sp["closed"], sp["failed"] = cands, closed, failed
+            return rows
 
 
 def count_if_enabled(config: dict[str, Any] | None = None) -> int:

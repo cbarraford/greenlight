@@ -22,6 +22,7 @@ import re
 import select
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -69,9 +70,12 @@ CSI_RE = re.compile(r"\x1b\[([0-?]*[ -/]*)([@-~])")
 ESC_RE = re.compile(r"\x1b(?:[()#%*+\-./][0-9A-Za-z]|[@-Z\\\-_])")
 RAW_CTRL_RE = re.compile(r"[\x00-\x07\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]")
 STRAY_ESC_RE = re.compile(r"\x1b")
-# Pure CSI mode-set / SGR keepalives (e.g. agy re-arming bracketed paste `\x1b[?2004h\x1b[>4;2m` every ~2s):
-# complete escape sequences only, zero visible characters, zero cursor movement, zero OSC payloads.
-KEEPALIVE_ESC_RE = re.compile(r"^(?:\x1b\[[?>]?[0-9;]*[hlm])+\Z")
+# Pure CSI mode-set / modifyOtherKeys keepalives (e.g. agy re-arming bracketed paste `\x1b[?2004h\x1b[>4;2m` every ~2s):
+# complete sequences only, excluding standalone SGR (`\x1b[...m`) and alt-screen toggles (`?47`/`?1047`/`?1049`).
+KEEPALIVE_ESC_RE = re.compile(
+    r"^(?:\x1b\[(?:>[0-9;]*m|\?(?!(?:[0-9;]*;)?(?:47|1047|1049)(?:;|[hl]))[0-9;]*[hl]))+\Z"
+)
+_SCAN_BLOCK_BYTES = 65536
 
 # Best-effort tool invocation detection from Claude Code / Codex terminal lines.
 TOOL_RE = re.compile(
@@ -754,39 +758,119 @@ def _load_session_entries(cur: Path, prev: Path, session: str, need_prev: bool) 
     return [], 0, False
 
 
+def _open_readonly_nofollow(path: Path) -> int | None:
+    """Open regular file read-only refusing symlinks. Returns None if missing; raises OSError on symlink/unreadable."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _parse_chunk_line(raw: bytes) -> tuple[int, str] | None:
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    ts, d = obj.get("ts"), obj.get("d")
+    if not isinstance(d, str) or isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return None
+    return int(ts), d
+
+
+def _preceding_chunks_from_fd(fd: int, before_offset: int, max_bytes: int = 4096) -> list[tuple[int, str]]:
+    if before_offset <= 0:
+        return []
+    start = max(0, before_offset - max_bytes)
+    lines = os.pread(fd, before_offset - start, start).splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return [p for line in lines if (p := _parse_chunk_line(line)) is not None]
+
+
+def _chunk_is_visible(chunks: list[tuple[int, str]], idx: int, fd: int, lines_offset: int) -> bool:
+    d = chunks[idx][1]
+    if KEEPALIVE_ESC_RE.fullmatch(d) or not _clean_chunk(d).strip():
+        return False
+    prev: list[str] = []
+    chars, j = 0, idx - 1
+    while j >= 0 and chars < MAX_ESC_CARRY:
+        prev.append(chunks[j][1])
+        chars += len(chunks[j][1])
+        j -= 1
+    if chars < MAX_ESC_CARRY and lines_offset > 0:
+        for _, pd in reversed(_preceding_chunks_from_fd(fd, lines_offset)):
+            prev.append(pd)
+            chars += len(pd)
+            if chars >= MAX_ESC_CARRY:
+                break
+    pending = ""
+    for pd in reversed(prev):
+        _, pending = _split_incomplete_esc(pending + pd)
+    buf, _ = _split_incomplete_esc(pending + d)
+    return bool(_clean_chunk(buf).strip())
+
+
+def _scan_block_chunks(
+    chunks: list[tuple[int, str]],
+    fd: int,
+    lines_offset: int,
+    best_non_ka: int | None,
+    earliest: int | None,
+) -> tuple[int | None, int | None, int | None, bool]:
+    saw_data = bool(chunks)
+    for ts, d in reversed(chunks):
+        if earliest is None or ts < earliest:
+            earliest = ts
+        if not KEEPALIVE_ESC_RE.fullmatch(d) and (best_non_ka is None or ts > best_non_ka):
+            best_non_ka = ts
+    for i in range(len(chunks) - 1, -1, -1):
+        if _chunk_is_visible(chunks, i, fd, lines_offset):
+            ts = chunks[i][0]
+            non_ka = ts if best_non_ka is None or ts > best_non_ka else best_non_ka
+            return ts, non_ka, earliest, True
+    return None, best_non_ka, earliest, saw_data
+
+
 def _scan_log_activity(path: Path) -> tuple[int | None, int | None, int | None, bool]:
-    """Return (max_visible_ts, max_non_keepalive_ts, earliest_chunk_ts, saw_data) for one JSONL log file."""
-    if not path.is_file() or path.is_symlink():
+    """Scan one JSONL log backwards from EOF in 64 KiB blocks. Raises OSError on symlink/unreadable file."""
+    fd = _open_readonly_nofollow(path)
+    if fd is None:
         return None, None, None, False
-    best_vis: int | None = None
     best_non_ka: int | None = None
     earliest: int | None = None
     saw_data = False
     try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            for raw_line in fh:
-                try:
-                    obj = json.loads(raw_line)
-                except ValueError:
+        end, carry = os.fstat(fd).st_size, b""
+        while end > 0:
+            start = max(0, end - _SCAN_BLOCK_BYTES)
+            buf = os.pread(fd, end - start, start) + carry
+            if start > 0:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    carry, end = buf, start
                     continue
-                if not isinstance(obj, dict):
-                    continue
-                ts, d = obj.get("ts"), obj.get("d")
-                if not isinstance(d, str) or isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
-                    continue
-                its = int(ts)
-                saw_data = True
-                if earliest is None or its < earliest:
-                    earliest = its
-                if KEEPALIVE_ESC_RE.fullmatch(d):
-                    continue
-                if best_non_ka is None or its > best_non_ka:
-                    best_non_ka = its
-                if _clean_chunk(d).strip() and (best_vis is None or its > best_vis):
-                    best_vis = its
-    except OSError:
-        return None, None, None, False
-    return best_vis, best_non_ka, earliest, saw_data
+                carry, complete, lines_offset = buf[:nl], buf[nl + 1 :], start + nl + 1
+            else:
+                carry, complete, lines_offset = b"", buf, 0
+            end = start
+            chunks = [p for line in complete.splitlines() if (p := _parse_chunk_line(line)) is not None]
+            vis, best_non_ka, earliest, blk_data = _scan_block_chunks(chunks, fd, lines_offset, best_non_ka, earliest)
+            saw_data = saw_data or blk_data
+            if vis is not None:
+                return vis, best_non_ka, earliest, True
+    finally:
+        os.close(fd)
+    return None, best_non_ka, earliest, saw_data
 
 
 def _max_visible_ts(path: Path) -> tuple[int | None, bool]:
