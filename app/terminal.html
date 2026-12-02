@@ -1208,7 +1208,7 @@ const normAgent = a => { const s = String(a || "").trim().toLowerCase(); return 
 const agentLabel = a => ({claude: "Claude", codex: "Codex", agy: "Antigravity", gemini: "Gemini", opencode: "OpenCode", pi: "Pi"}[normAgent(a)] || a || "Claude");
 const agentIcon = (a, w) => (I[normAgent(a)] || I.shell)(w);
 const agentCmd = (a, prompt, flags) => {  // flags: a move's own model and effort args (dash.py moves, from Settings › Repositories › Prompts)
-  const k = normAgent(a), c = [k, ...(Array.isArray(flags) ? flags.map(ansi) : [])].join(" ");
+  const raw = normAgent(a), k = KNOWN_AGENTS.has(raw) ? raw : "claude", c = [k, ...(Array.isArray(flags) ? flags.map(ansi) : [])].join(" ");
   if (!prompt) return c;
   if (k === "agy" || k === "gemini") return `${c} -i ${ansi(prompt)}`;
   if (k === "opencode") return `${c} --prompt ${ansi(prompt)}`;

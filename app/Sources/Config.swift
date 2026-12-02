@@ -1641,13 +1641,22 @@ final class RulesStore: ObservableObject {
         promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
     }
     func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
-        let r = repo, own = reviewOwn && !review.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: promptModel.isEmpty ? [:] : ["model": promptModel, "effort": promptEffort])) ?? Data(), as: UTF8.self)
-        call("prompt-agent-set", "\(r)/\(kind)", pick) { [weak self] a in
-            guard let self, self.repo == r else { return }
-            if let e = a["error"] as? String, !self.promptModel.isEmpty { self.status = "Couldn't save the agent: \(e)."; return }  // Default on an older host (no op): the prompt still saves
-            self.call("prompt-set", "\(r)/\(kind)", own ? self.review : "") { [weak self] j in if self?.repo == r { self?.gotReview(j); self?.status = own ? "Saved the prompt." : "Using the default prompt." } }
+        let r = repo, k = kind, text = review, model = promptModel
+        let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
+        let savePrompt: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
+                guard let self, self.repo == r else { return }
+                self.gotReview(j)
+                if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
+            }
         }
+        call("prompt-agent-set", "\(r)/\(k)", pick, onError: { [weak self] in
+            guard let self else { return }
+            if model.isEmpty { savePrompt(); return }  // Default on an older host (no op): the prompt still saves
+            if self.repo == r && self.kind == k { self.status = "Couldn't save the agent: \(self.status)." }
+        }) { _ in savePrompt() }
     }
     func got(_ j: [String: Any], for targetRepo: String? = nil, clearOnChange: Bool = false, applyHost: Bool = true) {
         let r = targetRepo ?? repo

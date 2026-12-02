@@ -399,6 +399,8 @@ def prompt_pick(r):
     kind = FIX_KIND.get(r["next"]["step"])
     if not (kind and r.get("mr") and r.get("project")):
         return None
+    if kind == "verify" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+        return None  # builder fix after verify fail / local-gate fail: never run the verifier's own pick
     import dash  # noqa: PLC0415 - as brief(): the dashboard's own buttons' picks
     return dash.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
 

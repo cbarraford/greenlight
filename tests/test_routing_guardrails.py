@@ -113,6 +113,20 @@ def test_route_order_and_dispatch_lead_with_prompt_pick(cfg, monkeypatch):
     dash.settings("prompt-agent-set", "app/conflicts", "{}")
 
 
+def test_verify_builder_fix_skips_verify_prompt_pick(cfg):
+    import dash  # noqa: PLC0415
+    greenlight.CONFIG["routing"] = ROUTING
+    card = ws_state.load("v")
+    dash.settings("prompt-agent-set", "app/verify", json.dumps({"model": "codex:gpt-5.5", "effort": "high"}))
+    ver = row("v", "verified", mr=True)
+    assert orchestrate.prompt_pick(ver) == ("codex", "gpt-5.5", "high")
+    assert orchestrate.route_order(ver, card)[0] == ("codex", "gpt-5.5")
+    fix = {**ver, "mr": {**ver["mr"], "verify": {"phase": "fix", "defects": ["failed check"]}}}
+    assert orchestrate.prompt_pick(fix) is None  # builder fix must not inherit the verifier prompt's pick
+    assert orchestrate.route_order(fix, card) == [("claude", None), ("codex", None)]
+    dash.settings("prompt-agent-set", "app/verify", "{}")
+
+
 def _dispatch_env(monkeypatch, launched, fail=()):
     def fake_launch(agent, wid, prompt, model=None):
         launched.append((agent, model))
