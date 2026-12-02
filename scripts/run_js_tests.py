@@ -15,7 +15,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
-from run_py_tests import ROOT, default_jobs, host_test_lock, run_jobs  # noqa: E402
+from run_py_tests import ROOT, default_jobs, default_lock_slots, host_test_lock, run_jobs  # noqa: E402
 
 SHARDS = {"test_dashboard.cjs": 3, "test_terminal.cjs": 3}  # ~210 s each on CI WebKit, alone; every other file is under 60 s
 
@@ -35,7 +35,7 @@ def js_jobs(node, tests_dir, env=None):
 
 def run(jobs_n, node, tests_dir, env=None, label="make test-js"):
     """Run every page test; returns the failed labels."""
-    with host_test_lock(label):
+    with host_test_lock(label, slots=default_lock_slots(label)):
         return run_jobs(js_jobs(node, tests_dir, env), jobs_n, os.environ.get("GITHUB_ACTIONS") == "true")
 
 

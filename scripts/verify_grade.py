@@ -90,6 +90,7 @@ DIMENSIONS: tuple[dict[str, Any], ...] = (
 DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
+PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
 
@@ -165,6 +166,21 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
         "required_dimensions": req_dims,
         "file_count": len([f for f in (files or ()) if isinstance(f, str) and f.strip()]),
     }
+
+
+def is_pure_docs_diff(files: list[str]) -> bool:
+    """True when a non-empty diff touches only pure documentation files (.md/.txt/.rst outside app/brand/prompts/lifecycles/.github)."""
+    cleaned = [f.replace("\\", "/").lstrip("./").strip() for f in (files or ()) if isinstance(f, str) and f.strip()]
+    if not cleaned:
+        return False
+    if classify_diff(cleaned)["tier"] != "docs":
+        return False
+    for p in cleaned:
+        if p.startswith((".github/", ".githooks/", "app/", "brand/", "prompts/", "lifecycles/", "scripts/", "tests/")):
+            return False
+        if Path(p).suffix.lower() not in PURE_DOCS_EXTS:
+            return False
+    return True
 
 
 def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str]:
@@ -349,7 +365,20 @@ def grade_bundle(
     provider = str(bundle.get("grader_provider") or ("manual" if scores else ""))
     uncalibrated = False
 
-    missing = [k for k in req_dims if k not in scores]
+    norm_gates = normalize_gates(bundle.get("gates"))
+    docs_fasttrack = (
+        tier == "docs"
+        and not scores
+        and is_pure_docs_diff(diff_files)
+        and not (bundle.get("scenarios") or ())
+        and not (bundle.get("defects") or ())
+        and not (bundle.get("unproven") or ())
+        and bool(norm_gates)
+        and all(g["ok"] for g in norm_gates)
+    )
+    missing = [] if docs_fasttrack else [k for k in req_dims if k not in scores]
+    if docs_fasttrack:
+        provider = provider or "docs-fasttrack"
     if missing:
         try:
             dec = decide_mod or importlib.import_module("decide")

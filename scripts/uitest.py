@@ -90,6 +90,13 @@ def swift_sources(include_tests: bool = True):
     return [ROOT / "app" / "Greenlight.swift"]
 
 
+def _swift_module_cache() -> Path:
+    raw = os.environ.get("GREENLIGHT_SWIFT_MODULE_CACHE", "").strip()
+    cache = Path(raw).expanduser() if raw else (Path.home() / ".cache" / "greenlight-swift-module-cache")
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
 def build_test_binary():
     """Compile an unoptimized scratch Greenlight test binary cached by Swift source hash."""
     srcs = swift_sources(include_tests=True)
@@ -105,7 +112,8 @@ def build_test_binary():
     if out.is_file() and os.access(out, os.X_OK):
         return out
     tmp = BIN_CACHE / f"Greenlight-{key}.{os.getpid()}"
-    cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", *[str(p) for p in srcs], "-o", str(tmp)]
+    mod_cache = _swift_module_cache()
+    cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", "-module-cache-path", str(mod_cache), *[str(p) for p in srcs], "-o", str(tmp)]
     if platform.machine() == "arm64":
         cmd = ["arch", "-arm64", *cmd]
     p = subprocess.run(cmd, env=swift_env(), capture_output=True, text=True)
@@ -1357,7 +1365,9 @@ class UITestSession:
 
     def start(self):
         try:
-            binary = self.binary = self.binary or build_test_binary()
+            env_bin = os.environ.get("UITEST_BINARY", "").strip()
+            env_path = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else None
+            binary = self.binary = self.binary or env_path or build_test_binary()
             self.home, bindir, webdir = _make_fixture(self.root, self.fixture)
             if self.fixture == "dual-host":
                 self.remote_home = self.root / "home-remote"
