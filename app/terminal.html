@@ -1777,7 +1777,7 @@ function connTarget(w, o){  // {live: a session to attach, cmd: else the resume 
   const s = o?.session, mine = SESSION_ID_OK(s?.id) && [...panes.values()].find(p => p.resumes?.id === s.id && Date.now() - p.resumes.at < 60e3);
   const live = [w.resume?.session, ...w.agentSessions || [], mine?.session].find(SESSION_OK) || "";
   if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness))) return null;
-  return {live, id: s?.id, h: (live && w.resume?.harness) || s?.harness, cmd: live ? "" : resumeCmd(s.harness, s.id, s.bin),
+  return {live, id: s?.id, h: (live && live === w.resume?.session && w.resume.harness) || s?.harness, cmd: live ? "" : resumeCmd(s.harness, s.id, s.bin),
     busy: !live && !!(["working", "waiting"].includes(w.agent) || o?.outside)};
 }
 function connBtn(ws, w, o){

@@ -1219,6 +1219,10 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   assert.equal(await page.$("#card .acts .conn"), null, "a complete listing without it: no Connect");
   await page.keyboard.press("Escape");
   // its agent still runs in a Basement session: Connect attaches a new tab to it, nothing typed (resume's, else agentSessions')
+  // a stale resume record (its agent gone) doesn't name the agentSessions one it attaches to
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex"}, agentSessions: ["mc-5e6f7a8b"]}));
+  await open(); assert.match(await page.$eval("#card .acts .conn", b => b.getAttribute("aria-label")), /'s Claude session/, "named from the session's harness, not a stale resume");
+  await page.keyboard.press("Escape");
   for (const [x, s] of [[{resume: {harness: "claude", session: "mc-1a2b3c4d"}}, "mc-1a2b3c4d"], [{agentSessions: ["mc-5e6f7a8b"]}, "mc-5e6f7a8b"]]) {
     await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", ...x}));
     const ins = (await posts(page, "in")).length;
