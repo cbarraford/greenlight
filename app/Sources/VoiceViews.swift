@@ -464,16 +464,20 @@ func forEar(_ s: String) -> String {
 /// the gist despite the voice note) is said as a pointer with its reason, every code span on it dropped: matched once its
 /// backtick streams in, before which "blocked:" is no whole sentence, so `said` stays valid. A ``` fence after it is left to
 /// plain(), which drops the fenced call whole.
-/// ponytail: a line-start `blocked:` (list mark, quote or bold allowed) with a backticked call only; an unquoted or mid-sentence
-/// call, or a backtick inside a ``double`` span, is still spoken, and the voice note is the first line of defence.
+/// ponytail: a line-start lowercase `blocked:` with a backticked call only; an unquoted, mid-sentence, capitalised or
+/// multi-line call, or a backtick inside a ``double`` span, is still spoken. The prompts are the defence, this is the net.
 func spokenSoFar(_ gist: String) -> String {
+    // up to the call's first backtick, after any marks (list, quote, heading, emoji); lowercase as the base prompt writes it,
+    // so a status line like "- Blocked: `fix-auth` needs review" isn't taken for a denied call
+    let prefix = #"^[ \t]*(?:(?:[^\w\s`]+|\d+\.)[ \t]+)*[*_]*blocked[*_]*:[*_]*[ \t]*(?=`(?!``))"#
     let lines = gist.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-        guard let r = line.range(of: blockedLine, options: [.regularExpression, .caseInsensitive]) else { return String(line) }
-        return "That call is blocked and on your screen" + line[r.upperBound...].replacingOccurrences(of: #"`+[^`]*(`+|$)"#, with: "", options: .regularExpression)
+        guard let r = line.range(of: prefix, options: .regularExpression) else { return String(line) }
+        // inline spans of one or two backticks; a ``` run is a fence, left whole for plain()
+        let rest = line[r.upperBound...].replacingOccurrences(of: #"(?<!`)`{1,2}(?!`)[^`]*(?:`{1,2}(?!`)|$)"#, with: "", options: .regularExpression)
+        return "That call is blocked and on your screen" + rest
     }
     return plain(lines.joined(separator: "\n")).replacingOccurrences(of: #"(?im)^[ \t]*options:.*$"#, with: "", options: .regularExpression)
 }
-let blockedLine = #"^[ \t]*(?:(?:[-*+>]|\d+\.)[ \t]+)?[*_]*blocked[*_]*:[*_]*[ \t]*(?=`(?!``))"#
 
 /// Markdown off, for speaking: code blocks and bare URLs out, links to their text, emphasis/heading/quote/bullet marks gone.
 /// The reply without a leading emoji-only line: Chief used to open with a three-emoji mood line, and older transcripts

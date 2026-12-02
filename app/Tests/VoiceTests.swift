@@ -1031,14 +1031,19 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: a blocked: `call` line in the gist is never read out (its reason still is), as it streams or at its end: \(streams)",
               streams[0] == "blocked:" && streams[1...].allSatisfy { $0.hasPrefix(pointer) && !$0.contains("git") }
                 && streams[3].trimmingCharacters(in: .whitespacesAndNewlines) == pointer + " — needed to inspect history")
-        let blockedForms = ["**blocked:** `git log`", "**Blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> blocked: `git log`"]
-            .map(spokenSoFar)
+        let blockedForms = ["**blocked:** `git log`", "**blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> - blocked: `git log`",
+                            "🚫 blocked: `git log`", "### blocked: `git log`"].map(spokenSoFar)
         let others = ["blocked: ``git -C ~/w/api log -1`` — needed history", "blocked: `git fetch` and `git log -1`", "blocked: `git fetch` and `git lo",
-                      "Sorry.\nblocked: ```\ngit log -1\n```\nI needed the log."].map(spokenSoFar)
-        check("voice: bold, listed and quoted blocked: lines are a pointer; double-backtick, several and fenced calls stay silent; "
-              + "a plain \"Blocked:\" gist is said: \(blockedForms) \(others)",
-              blockedForms.allSatisfy { $0 == pointer } && others.allSatisfy { $0.contains("lock") && !$0.contains("git") }
-                && others[0] == pointer + " — needed history" && spokenSoFar("Blocked: I needed the log.") == "Blocked: I needed the log.")
+                      "Sorry.\nblocked: ```\ngit log -1\n```\nI needed the log.", "blocked: `git fetch` and ```\ngit log -1\n```\nI needed history."]
+            .map(spokenSoFar)
+        check("voice: marked blocked: lines (bold, list, quote, heading, emoji) are a pointer; double-backtick, several and fenced calls "
+              + "stay silent: \(blockedForms) \(others)",
+              blockedForms.allSatisfy { $0 == pointer } && others.allSatisfy { $0.lowercased().contains("blocked") && !$0.contains("git") }
+                && others[0] == pointer + " — needed history" && others[4].hasSuffix("I needed history."))
+        // a capitalised status line or a plain "Blocked:" sentence is the reply's own words, said as written
+        check("voice: a \"Blocked:\" status line or sentence is said, not taken for a denied call",
+              spokenSoFar("- Blocked: `fix-auth` needs your review.") == "Blocked: fix-auth needs your review."
+                && spokenSoFar("Blocked: I needed the log.") == "Blocked: I needed the log.")
         func events(_ t: Int) -> [String] {
             Diag.q.sync {}
             return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n")
