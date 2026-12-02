@@ -1455,7 +1455,7 @@ struct SettingsView: View {
         return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
             Picker(label, selection: Binding(get: { p.uid }, set: { u in
                 guard u != p.uid else { return }
-                p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // every window's engine re-pins as it next starts
+                p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // redraws the picker; engines read the pick as they start
             })) {
                 Text("System default").tag("")
                 if route == .missing { Text("\(p.name) (not connected)").tag(uid) }

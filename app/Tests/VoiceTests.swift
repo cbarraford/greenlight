@@ -1374,13 +1374,9 @@ func runTranscriptTests(check: (String, Bool) -> Void) {
     check("dictation: nothing heard is empty", heard([("", false, false), (" ", false, true)]).isEmpty)
 }
 
-/// Settings › Chat & voice › Microphone & speakers: the saved pick, its route as devices come and go, and the pin's fallback on a
-/// real engine (test_uitest.py screenshots the pane). The device list is AudioDevices.fake under --unittest.
+/// Settings › Chat & voice › Microphone & speakers: the saved pick, its route as devices come and go, voice mode's plan, and the pin
+/// on a real engine (test_uitest.py screenshots the pane). The device list is AudioDevices.fake under --unittest; `ud` is its own suite.
 func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
-    let keep = (AudioPick.input.uid, AudioPick.input.name, AudioPick.output.uid, AudioPick.output.name)
-    defer {
-        ud.set(keep.0, forKey: "audioIn"); ud.set(keep.1, forKey: "audioInName"); ud.set(keep.2, forKey: "audioOut"); ud.set(keep.3, forKey: "audioOutName")
-    }
     let usb = AudioDevice(uid: "test-usb", name: "USB Headset"), list = AudioDevices.shared.list(.input)
     check("audio devices: the fake mics are listed, and outputs apart from inputs", list.map(\.uid) == ["test-mic", "test-usb"] && AudioDevices.shared.list(.output).first?.uid == "test-spk")
     check("audio devices: no pick is the system default, a connected one is used, an unplugged one gives way",
@@ -1395,19 +1391,49 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
           && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
     AudioPick.input.set(nil)
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
-    // A real engine's output unit (output only: the mic would need a permission prompt): no pick leaves it alone; a pick that's gone,
-    // or one the unit refuses (the fake IDs aren't real devices), falls back to the system default instead of failing the start.
-    let e = AVAudioEngine()
+    // Voice mode: nothing picked now or at the last pin leaves voice processing and the units alone (as before the picker); a pick,
+    // or one cleared since the last pin, turns voice processing off and pins the plain units
+    check("audio devices: voice mode pins only with a pick (now or at the last pin), voice processing off first",
+          devicePlan(vpOn: true, picks: false, pinned: false) == (false, false) && devicePlan(vpOn: false, picks: false, pinned: false) == (false, false)
+          && devicePlan(vpOn: true, picks: true, pinned: false) == (true, true) && devicePlan(vpOn: true, picks: false, pinned: true) == (true, true)
+          && devicePlan(vpOn: false, picks: true, pinned: false) == (false, true))
+    // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
+    // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
+    let e = AVAudioEngine(), def = systemAudioDevice(.output)
     AudioPick.output.set(nil)
     let none = e.outputNode.pin(.output)
     ud.set("unplugged-uid", forKey: "audioOut")
     let gone = e.outputNode.pin(.output)
     AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
-    let refused = e.outputNode.pin(.output)
-    check("audio devices: the pin leaves an unpicked engine alone and falls back for a pick that's gone or refused",
-          none == .system && gone == .missing && refused == .missing && pinAudio(nil, .output) == .missing)
-    AudioPick.output.set(nil)
-    let back = e.outputNode.pin(.output), cur = e.outputNode.currentDevice
-    check("audio devices: clearing the pick puts an engine pinned earlier back on the system default",
-          back == .system && (systemAudioDevice(.output) == nil || cur == systemAudioDevice(.output)))
+    let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
+    check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
+          none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
+    // With a second real output (not on a CI Mac over SSH): pin to it, check the unit moved, clear the pick, check it's back
+    let fake = AudioDevices.fake
+    AudioDevices.fake = nil
+    defer { AudioDevices.fake = fake; AudioPick.output.set(nil) }
+    if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
+        let e2 = AVAudioEngine()
+        AudioPick.output.set(other.1)
+        let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
+        AudioPick.output.set(nil)
+        let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
+        check("audio devices: a real second output is pinned, and clearing the pick puts the engine back on the default", moved && back)
+    }
+}
+
+extension AVAudioIONode {
+    /// The device the node's unit is on.
+    var currentDevice: AudioDeviceID? {
+        let read = { (u: AudioUnit?) -> AudioDeviceID? in
+            var d = AudioDeviceID(0), n = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard let u, AudioUnitGetProperty(u, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &d, &n) == noErr else { return nil }
+            return d
+        }
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) { return withAudioUnit { u in read(u) } } else { return read(audioUnit) }
+        #else
+        return read(audioUnit)
+        #endif
+    }
 }
