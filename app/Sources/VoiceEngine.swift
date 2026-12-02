@@ -252,7 +252,7 @@ final class Voice: NSObject, ObservableObject {
         drawSeq += 1; shown = true; instantUp = true; idleStage = false; boardUp = false; put("stage.spec", [spec], by: "app", mark: (turnNo, nil))  // you picked it: never a turn's answer, so never timed
     }
 
-    private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?
+    private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?, defaultsObs: NSObjectProtocol?
     override init() {
         super.init()
         resignObs = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -270,8 +270,15 @@ final class Voice: NSObject, ObservableObject {
             guard let self, self.on, n.object as AnyObject? === self.engine else { return }  // a headset in or out: the engine stopped itself
             self.restart()
         }
+        // On pinDevices' aggregate the side left on System default no longer follows it by itself: a new default restarts onto it
+        defaultsObs = NotificationCenter.default.addObserver(forName: AudioDevices.defaultsChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.on, self.duplex != nil else { return }
+            self.restart()
+        }
     }
     deinit {
+        if let defaultsObs { NotificationCenter.default.removeObserver(defaultsObs) }
+        dropDuplex()  // a closed window's
         if let claimObs { DistributedNotificationCenter.default().removeObserver(claimObs) }
         if let audioObs { NotificationCenter.default.removeObserver(audioObs) }
         if let resignObs { NotificationCenter.default.removeObserver(resignObs) }
@@ -292,7 +299,7 @@ final class Voice: NSObject, ObservableObject {
     func toggle() { Diag.event("voice", ["on": !(on || starting)]); on || starting ? stopAll() : start() }  // a press while it's still starting cancels it
     @Published var starting = false  // a start (and its retries) under way: the voice button shows it, and a press cancels it
     var startGen = 0  // stopAll() bumps it, which ends a start still under way
-    var staleEngine = false  // its restart failed: the next start begins on a new engine
+    var staleEngine = false  // the next start begins on a new engine: a restart failed, or this one was pinned to Settings' devices
     func start() {
         guard !on, !starting else { return }
         starting = true; startGen += 1
@@ -367,14 +374,21 @@ final class Voice: NSObject, ObservableObject {
     func pinDevices(_ input: AVAudioInputNode) {
         if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); return }
         guard let mic = AudioPick.input.connected ?? systemAudioDevice(.input), let out = AudioPick.output.connected ?? systemAudioDevice(.output) else { return }
+        _ = AudioDevices.shared  // its listener posts defaultsChanged, which keeps the unpicked side on the default
         let old = duplex, dev = mic == out ? mic : duplexDevice(mic, out)
         guard var id = dev else { return liveLog.error("voice: couldn't join the mic and the output") }
-        input.withUnit { u in _ = u.map { AudioUnitSetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) } }
+        let set = input.withUnit { u in u.map { AudioUnitSetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) } }
+        guard set == noErr else {  // still on the old device: keep it, and drop the new aggregate
+            if mic != out { AudioHardwareDestroyAggregateDevice(id) }
+            return liveLog.error("voice: couldn't move to the mic and the output")
+        }
         duplex = mic == out ? nil : id
+        micChannel = mic == out ? 0 : UInt32(audioChannels(out, kAudioDevicePropertyScopeInput))  // the aggregate lists the output's inputs first
         if let old { AudioHardwareDestroyAggregateDevice(old) }
     }
     private var duplex: AudioObjectID?  // pinDevices' aggregate, while the engine is on it
-    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil }
+    private var micChannel = UInt32(0)  // where the mic's audio starts in the engine's input
+    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micChannel = 0 }
 
     func startEngine() throws {
         engine.stop()
@@ -398,7 +412,9 @@ final class Voice: NSObject, ObservableObject {
             try engine.link(engine.mainMixerNode, to: engine.outputNode, format: outFmt)
         }
         let conv = AVAudioConverter(from: inFormat, to: micFormat), lconv = isLive ? AVAudioConverter(from: inFormat, to: live.fmt) : nil
-        if inFormat.channelCount > 1 { conv?.channelMap = [0]; lconv?.channelMap = [0] }
+        // the mic's first channel: on pinDevices' aggregate the output device's own inputs (a headset's mic) come first
+        let ch = inFormat.channelCount > micChannel ? micChannel : 0
+        if inFormat.channelCount > 1 { conv?.channelMap = [NSNumber(value: ch)]; lconv?.channelMap = [NSNumber(value: ch)] }
         input.removeTap(onBus: 0)
         try input.tap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] b, _ in
             guard let self else { return }
@@ -1624,10 +1640,17 @@ final class AudioDevices: ObservableObject {
            [AudioDevice(uid: "test-spk", name: "Built-in Speakers"), AudioDevice(uid: "test-usb", name: "USB Headset")]) : nil
     @Published private(set) var inputs = [AudioDevice]()
     @Published private(set) var outputs = [AudioDevice]()
+    /// Posted (on the main queue) when the Mac's default input or output changes.
+    static let defaultsChanged = Notification.Name("greenlightAudioDefaultsChanged")
     private init() {
         refresh()
+        let sys = AudioObjectID(kAudioObjectSystemObject)
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, .main) { [weak self] _, _ in self?.refresh() }
+        AudioObjectAddPropertyListenerBlock(sys, &a, .main) { [weak self] _, _ in self?.refresh() }
+        for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
+            var d = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(sys, &d, .main) { _, _ in NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil) }
+        }
     }
     func refresh() { inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1); outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1) }
     func list(_ p: AudioPick) -> [AudioDevice] { p == .input ? inputs : outputs }
