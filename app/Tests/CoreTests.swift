@@ -1160,7 +1160,6 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.chatHost = "local"
         xh.scope = { #"["ledger"]"# }
         xh.doneSince = ["LocalBtn: ok"]
-        xh.context = 42_000; xh.window = 200_000
 
         // Host equivalence: "" and "local" are the same host; a local-alias ping does not take the cross-host path
         let hostEqOk = sameHost("", "local") && sameHost("local", "") && !sameHost("srv", "local") && !sameHost("srv", "") && sameHost("srv", "srv")
@@ -1204,6 +1203,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.doneSince = ["LocalBtn: ok"]  // restore after same-host turn consumed it
 
         // Cross-host approval preserves r.runHost, keeps chatHost's pending approval & context meter intact, and routes approve/always to "srv"
+        xh.context = 42_000; xh.window = 200_000
         let localPending = Msg(.greenlight, "local pending")
         localPending.approvals = [Approval(id: "aaaabbbbcccc", tool: "Bash", what: "ls /tmp", kind: "exec")]
         localPending.approvalsAt = Date()
@@ -1238,9 +1238,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let deniedClean = remoteDenyMsg?.decided == "denied" && xh.doneSince == ["LocalBtn: ok"]
         localPending.decided = "denied"  // clear local pending so queue tests below run freely
 
-        // Cross-host follow-up Options: propagates host and routes choose() to "srv" without closing chatHost questions
-        let localChatQ = Question(text: "Local choice?", options: ["a", "b"], ping: false)
-        xh.questions.append(localChatQ)
+        // Cross-host follow-up Options: propagates host, does not hijack chatHost submit(), and routes choose() to "srv" without closing chatHost questions
         replyMode = "options"
         var srvOptPing = Question(text: "ws: check?", options: ["go", "stop"], ping: true, key: "ws-opt")
         srvOptPing.host = "srv"
@@ -1249,6 +1247,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let followMsg = xh.msgs.last
         let followQ = followMsg.flatMap { xh.question(for: $0) }
         replyMode = "plain"
+        xhSends.removeAll()
+        xh.input = "local composer message"
+        xh.submit()
+        let submitStayedLocal = xhSends.count == 1 && xhSends[0].host == "local"
+            && xhSends[0].remote.contains("--only") && xh.questions.first { $0.id == followQ?.id }?.answer == nil
+        let localChatQ = Question(text: "Local choice?", options: ["a", "b"], ping: false)
+        xh.questions.append(localChatQ)
         xhSends.removeAll()
         if let m = followMsg { xh.choose(m, "merge") }
         let followRouted = followMsg?.host == "srv" && followQ?.host == "srv" && followQ?.ping == false
@@ -1296,9 +1301,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         srvNewExit?(0)
         let srvDrainedAfterNew = xh.clearingCount(on: "srv") == 0 && xh.queue.isEmpty && xhSends.map(\.host) == ["local", "srv"]
 
-        check("core: cross-host approvals/deny/Options/reset, host equivalence, and per-host clearingByHost queue/drain",
+        check("core: cross-host approvals/deny/Options/submit/reset, host equivalence, and per-host clearingByHost (\(hostEqOk),\(localAliasSameHost),\(savedHostRoundTrip),\(meterAndLocalKept),\(approvedOnSrv),\(deniedClean),\(submitStayedLocal),\(followRouted),\(resetIgnored),\(clearStates),\(queuedForSrv),\(localNotBlocked),\(srvDrainedAfterNew))",
               hostEqOk && localAliasSameHost && savedHostRoundTrip && meterAndLocalKept && approvedOnSrv
-              && deniedClean && followRouted && resetIgnored && clearStates && queuedForSrv && localNotBlocked && srvDrainedAfterNew)
+              && deniedClean && submitStayedLocal && followRouted && resetIgnored && clearStates && queuedForSrv && localNotBlocked && srvDrainedAfterNew)
     }
 
     // 9b. Turns that outlive the app: the "turn" id is kept until the reply, a dropped connection follows the turn again,

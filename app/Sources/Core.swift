@@ -882,7 +882,7 @@ final class Core: ObservableObject {
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
-        let q = t.isEmpty ? nil : waiting.last(where: { !$0.ping })  // typing answers the open chat question
+        let q = t.isEmpty ? nil : waiting.last(where: { !$0.ping && sameHost($0.host ?? chatHost, chatHost) })  // typing answers this chat's open question
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
