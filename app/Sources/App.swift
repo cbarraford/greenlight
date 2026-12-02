@@ -49,6 +49,10 @@ struct Floors: View {
     let go: (String) -> Void
     /// (floor, name, glyph): center = the mark, basement = terminal, pipe = a single pane.
     static let levels = [("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
+    /// The track at its widest: Basement named at the largest Text size (17), the other two as glyphs. Fixed, so the project chip's
+    /// clearance (floorBar) is set once.
+    static let width: CGFloat = ceil(("Basement" as NSString).size(withAttributes:
+        [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * 17 / 13, weight: .medium)]).width) + 10 * 2 + 16 + 6 + 28 * 2 + DS.Space.s2 * 2
     var body: some View {
         let _ = c.look
         HStack(spacing: DS.Space.s8) {
@@ -58,27 +62,27 @@ struct Floors: View {
                     .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(surface))
                     .help("Dev copy of the \(devName) workspace").accessibilityLabel("Dev copy: \(devName)")
             }
-            FloorSegments(at: s.at, dark: isDark, go: go).fixedSize()
-        }.frame(width: 300 + devTagWidth, height: 28, alignment: .trailing).padding(.trailing, DS.Space.s8)
+            FloorSegments(at: s.at, dark: isDark, size: fontSize, go: go).fixedSize()
+        }.frame(width: Floors.width + devTagWidth, height: 28, alignment: .trailing).padding(.trailing, DS.Space.s8)
     }
 }
 /// The floors as the §10.3 track. Stateless: the highlight is always `at`, the window's floor, never the last click (an
 /// NSSegmentedControl kept its clicked segment when the floor didn't change, e.g. Center's window after a ride down and back).
 struct FloorSegments: View {
-    let at: String, dark: Bool, go: (String) -> Void  // dark: an input, so an appearance switch redraws it (Center's `at` never changes)
+    let at: String, dark: Bool, size: Double, go: (String) -> Void  // dark, size: inputs, so an appearance or Text size change redraws it (Center's `at` never changes)
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(Floors.levels, id: \.0) { l in FloorSegment(level: l, on: l.0 == at, dark: dark) { if l.0 != at { go(l.0) } } }
+            ForEach(Floors.levels, id: \.0) { l in FloorSegment(level: l, on: l.0 == at, dark: dark, size: size) { if l.0 != at { go(l.0) } } }
         }.padding(DS.Space.s2)
             .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(dark ? Color(DS.Palette.elementRest, dark: true) : Color(DS.Palette.bgSunken, dark: false)))
             .accessibilityElement(children: .contain).accessibilityLabel("Floor")
     }
 }
 struct FloorSegment: View {
-    let level: (String, String, String), on: Bool, dark: Bool, pick: () -> Void
+    let level: (String, String, String), on: Bool, dark: Bool, size: Double, pick: () -> Void
     @StateObject private var hover = Flag()  // not @State: see Config.swift
     var body: some View {
-        Button(action: pick) {
+        Button { hover.on = false; pick() } label: {  // a ride hides this window under the pointer: no exit event, so clear it here
             HStack(spacing: 6) {
                 Image(nsImage: level.0 == "greenlight" ? GreenlightMark.image(.lit) : DSIcon.image(level.2, size: 16))
                 if on { Text(level.1).font(ds(DS.TypeRole.label)) }
@@ -118,7 +122,7 @@ struct ProjectChip: View {
 /// Floors in a window's title bar, top right; the project chip in its middle.
 func floorBar(_ w: NSWindow, _ f: Floors) {
     let a = NSTitlebarAccessoryViewController(), h = NSHostingView(rootView: f)
-    h.frame = NSRect(x: 0, y: 0, width: 310 + devTagWidth, height: 28)
+    h.frame = NSRect(x: 0, y: 0, width: Floors.width + devTagWidth + DS.Space.s8 + 2, height: 28)
     a.view = h; a.layoutAttribute = .trailing
     w.addTitlebarAccessoryViewController(a)
     guard let tb = w.standardWindowButton(.closeButton)?.superview else { return }  // the title bar itself: no accessory slot is centered

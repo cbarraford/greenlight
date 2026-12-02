@@ -436,6 +436,9 @@ final class UITestServer {
                 done(["ok": true, "cleared": cleared])
             case "setAppearance":
                 applyAppearance(req, app: app, done: done)
+            case "textSize":  // --to 11…17: Settings › Text size
+                app.greenlight.restyle { fontSize = min(17, max(11, Double(req["to"] as? String ?? "") ?? 13)) }
+                done(["ok": true, "size": fontSize])
             case "openWorkspace":
                 guard let path = req["path"] as? String else { return done(["ok": false, "error": "missing path"]) }
                 app.toWorkspace(path)
