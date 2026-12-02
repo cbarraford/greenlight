@@ -572,15 +572,17 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
         envKeyRead = (false, nil); let fromEnv = environmentOpenAIKey(["OPENAI_API_KEY": " sk-env\n", "SHELL": slow.path]), viaEnv = openAIKey()
         envKeyRead = (false, nil); let viaShell = environmentOpenAIKey(["OPENAI_API_KEY": "", "SHELL": sh.path]), cached = environmentOpenAIKey(["OPENAI_API_KEY": "sk-later"])
         envKeyRead = (false, nil); let none = environmentOpenAIKey(["SHELL": "/usr/bin/true"]), noKey = openAIKey(), noneSource = openAIKeySource()
+        envKeyRead = (false, nil); let unanswered = environmentOpenAIKey(["SHELL": dir.appendingPathComponent("missing").path])
+        let retried = environmentOpenAIKey(["SHELL": sh.path]), retryKept = environmentOpenAIKey(["SHELL": "/usr/bin/true"])
         envKeyRead = (true, "sk-env")
         keyLock.lock(); keys["openai"] = .some(" sk-chain\n"); keyLock.unlock()
         let chainFirst = openAIKey(), chainSource = openAIKeySource()
         keyLock.lock(); keys["openai"] = .some(nil); keyLock.unlock()
         let envSource = openAIKeySource()
-        keyLock.lock(); keys["openai"] = savedChain; keyLock.unlock(); envKeyRead = saved
+        keyLock.lock(); keys["openai"] = savedChain; keyLock.unlock(); envKeyRead = saved; envKeyUnanswered = false
         try? FileManager.default.removeItem(at: dir)
-        check("voice: the OpenAI key is Settings' first, else OPENAI_API_KEY (the app's environment, else the login shell's, read once; a hung shell is killed at the timeout, a prompt helper holding the pipe doesn't hold up the read), trimmed (\(chainSource) / \(envSource) / \(noneSource))",
-              fromShell == "sk-shell" && hung == nil && hungFor < 3 && killed && fromHeld == "sk-held" && heldFor < 2 && fromEnv == "sk-env" && viaEnv == "sk-env" && viaShell == "sk-shell" && cached == "sk-shell"
+        check("voice: the OpenAI key is Settings' first, else OPENAI_API_KEY (the app's environment, else the login shell's, read once; a hung shell is killed at the timeout and read again next time, a prompt helper holding the pipe doesn't hold up the read), trimmed (\(chainSource) / \(envSource) / \(noneSource))",
+              fromShell == "sk-shell" && hung == .none && hungFor < 3 && unanswered == nil && retried == "sk-shell" && retryKept == "sk-shell" && killed && fromHeld == "sk-held" && heldFor < 2 && fromEnv == "sk-env" && viaEnv == "sk-env" && viaShell == "sk-shell" && cached == "sk-shell"
               && none == nil && noKey == nil && noneSource.hasPrefix("No key") && chainFirst == "sk-chain" && chainSource.contains("Keychain") && envSource.contains("OPENAI_API_KEY"))
     }
     // Settings' voice preview: a session of its own that speaks first, played from the first speech to the quiet after it
