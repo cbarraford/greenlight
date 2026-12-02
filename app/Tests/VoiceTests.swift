@@ -1390,20 +1390,33 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
           SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "What it hears. “USB Headset” isn't connected: the system default stands in until it's back."
           && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
     let long = SettingsView.pickName("Conference headset with a deliberately long name")
-    check("audio devices: a long name is cut in the middle to 28 characters, keeping both ends; a short one is left whole",
-          long == "Conference hea…ely long name" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
+    check("audio devices: a long name is cut at the end to 28 characters, keeping the maker and model up front; a short one is left whole",
+          long == "Conference headset with a d…" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
           && SettingsView.pickName(String(repeating: "x", count: 28)).count == 28)
     AudioPick.input.set(nil)
-    // Voice mode pinned to its picks: a device coming or going that moves a pick schedules a restart (cancelled here: no mic);
-    // one that leaves the picks as they were doesn't
-    let v = Voice(); v.on = true; v.pinned = true; AudioPick.output.set(nil); v.pinnedPicks = Voice.connectedPicks()
-    NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
-    let quiet = v.defaultsRestart == nil
-    v.pinnedPicks = (AudioObjectID(9999), nil)  // pinned while a pick was connected that's since gone (back is the same difference)
-    NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
-    let queued = v.defaultsRestart != nil && v.picksMoved
-    v.defaultsRestart?.cancel(); v.on = false
-    check("audio devices: voice mode restarts when a device moves one of its picks, not when the list changes around them", quiet && queued)
+    // Voice mode started while its picked mic was unplugged (on the default in its place): plugging it back in schedules a restart
+    // onto it; a device change that moves no pick doesn't, nor does a pick changed in Settings. Each is cancelled: no mic here.
+    let lists = AudioDevices.fake, v = Voice()
+    func listChanged() -> Bool {
+        let before = v.pendingRestart
+        NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
+        defer { v.pendingRestart?.cancel() }
+        return v.pendingRestart !== before
+    }
+    AudioPick.input.set(usb); AudioPick.output.set(nil); AudioDevices.fake = lists.map { ($0.0.filter { $0.uid != "test-usb" }, $0.1) }
+    v.on = true; v.pinned = true; v.notePins()
+    let quiet = !listChanged()
+    AudioDevices.fake = lists
+    let replugged = listChanged()
+    v.notePins(); AudioPick.input.set(AudioDevice(uid: "test-mic", name: "Built-in Microphone"))
+    let settingsEdit = listChanged()
+    check("audio devices: voice mode restarts when its pick is plugged back in, not when the list changes around it or the pick changes in Settings",
+          quiet && replugged && !settingsEdit)
+    // A later reason to restart never drops an earlier one still waiting (a new default, then a device that came and went)
+    var asked = [String]()
+    v.restartSoon { _ in asked.append("first"); return true }; v.restartSoon { _ in asked.append("second"); return false }
+    v.pendingRestart?.cancel(); v.on = false; AudioPick.input.set(nil)
+    check("audio devices: two reasons to restart within the debounce come as one, and either one holding is enough", v.pendingWhy?(v) == true && asked == ["first"])
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
     // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.

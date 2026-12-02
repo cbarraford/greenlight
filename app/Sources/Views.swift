@@ -1468,12 +1468,10 @@ struct SettingsView: View {
     }
 
     /// A device's name in its picker, at most `max` characters. A pop-up is as wide as its longest item, so one long name (even an
-    /// unpicked one) would push the row, and the window, past its edge. The middle goes, so the maker and the model both stay.
-    static func pickName(_ s: String, max: Int = 28) -> String {
-        guard s.count > max else { return s }
-        let tail = (max - 1) / 2
-        return String(s.prefix(max - 1 - tail)) + "…" + String(s.suffix(tail))
-    }
+    /// unpicked one) would push the row, and the window, past its edge. The end goes: makers put the model up front ("Jabra Evolve2 65 …").
+    // ponytail: characters, not points; a name of wide glyphs (CJK, emoji) can still run past the 620pt row. Measure with the
+    // control's NSFont if that turns up.
+    static func pickName(_ s: String, max: Int = 28) -> String { s.count > max ? s.prefix(max - 1) + "…" : s }
 
     /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
     static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
