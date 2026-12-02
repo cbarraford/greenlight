@@ -1594,16 +1594,18 @@ def tree_info(path):
     return {"dirty": len(lines), "unpushed": len(ahead), "commit": int(last) * 1000 if last.isdigit() else None, "ports": [p for p, _ in lp],
             "procs": {str(p): c for p, c in lp}, "untracked": sum(l[:2] == "??" for l in lines), "files": [[l[:2].strip(), l[3:]] for l in lines[:20]],
             "commits": ahead[:10], "teardown": cmd if isinstance(cmd, str) else "", "outside": outside_agent(path),
-            "added": n("insertion"), "removed": n("deletion"), **tree_session(path)}
+            "added": n("insertion"), "removed": n("deletion")}
 
 
 def tree_session(path):
     """The Basement card's Connect: the worktree's agent session to resume in a new tab (add_sessions), of the harness the
-    Basement last ran there (last_agent), else the newest of any. Only when a card opens, never on the trees poll."""
-    ag = {"type": (last_agent.load().get(path) or {}).get("harness")}
+    Basement last ran there (last_agent: not a deleted workspace's at the same path), else the newest of any. Only `tree info`
+    asks (a card opening), never the trees poll or Delete."""
+    rec, born = last_agent.load().get(path) or {}, created(path)
+    ag = {"type": None if born and rec.get("used") and rec["used"] < born else rec.get("harness")}
     try:
         add_sessions([{"path": path, "agent": ag}], [(path, None)])
-    except Exception:  # noqa: BLE001 - an unreadable session store hides Connect, never the card's facts or Delete's check
+    except Exception:  # noqa: BLE001 - an unreadable session store hides Connect, never the card's facts
         return {}
     return {"session": {"id": ag["session_id"], "harness": ag.get("session_harness") or "", "bin": ag.get("session_bin") or ""}} if ag.get("session_id") else {}
 
@@ -3894,7 +3896,7 @@ def main():
     elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
         try:
             op, arg = a[1], a[2]
-            out = tree_info(arg) if op == "info" else tree_merge(arg, automatic=op == "auto-merge") if op in ("merge", "auto-merge") else tree_ready(arg) if op == "ready" else tree_signoff(arg) if op == "signoff" else tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]) if op == "rm" \
+            out = {**tree_info(arg), **tree_session(arg)} if op == "info" else tree_merge(arg, automatic=op == "auto-merge") if op in ("merge", "auto-merge") else tree_ready(arg) if op == "ready" else tree_signoff(arg) if op == "signoff" else tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]) if op == "rm" \
                 else tree_goal(arg, sys.stdin.read()[:2000]) if op == "goal" else tree_diff(arg, sys.stdin.read(20).strip()) if op == "diff" \
                 else tree_new(arg, json.loads(sys.stdin.read(8193) or "{}")) if op == "new" \
                 else tree_attempt(arg, sys.stdin.read(2048)) if op == "attempt" \

@@ -1142,18 +1142,38 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   assert.equal(await page.$eval("#card", c => c.hidden), true, "the click closes the card");
   assert.equal(await page.evaluate(() => tabs.length), n0 + 1, "a new tab");
   assert.match((await posts(page, "in")).pop().d, /^codex resume abababab-abab-abab-abab-abababababab\r?$/);
+  // a second Connect before trees list that pane's agent attaches to the pane it resumed in: never two copies of one session
+  const resumedIn = await page.evaluate(() => cur.focus.session), nIn = (await posts(page, "in")).length;
+  await open(); await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "open")).filter(o => o.session === resumedIn).length, 2, "the second tab attaches to the first's session");
+  assert.equal((await posts(page, "in")).length, nIn, "nothing resumed again");
   // a reopen draws it from the last answer (a hover within 30 s asks for no new one); a bad ID or unknown harness draws none
   await open(); assert.ok(await page.$("#card .acts .conn"), "from cached facts"); await page.keyboard.press("Escape");
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "--bad; rm -rf", harness: "claude"}}));
   await open(); assert.equal(await page.$("#card .acts .conn"), null, "bad session ID"); await page.keyboard.press("Escape");
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "abc", harness: "bash"}}));
   await open(); assert.equal(await page.$("#card .acts .conn"), null, "unknown harness"); await page.keyboard.press("Escape");
-  // its agent still runs in a Basement session: Connect attaches a new tab to it, nothing typed
-  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "claude", session: "mc-1a2b3c4d"}}));
-  const ins = (await posts(page, "in")).length;
-  await open(); await page.click("#card .acts .conn");
-  assert.equal((await posts(page, "open")).filter(o => o.session === "mc-1a2b3c4d").length, 1, "attached");
-  assert.equal((await posts(page, "in")).length, ins, "no command typed into an attached session");
+  // the fresh answer replaces the cached one's button: a newer session, then none
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "11111111-2222", harness: "claude"}}));
+  await open();
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "33333333-4444", harness: "claude"}}));
+  assert.deepEqual(await page.$$eval("#card .acts .conn", b => b.map(x => x.title)), ["Open a new tab and run: claude --resume 33333333-4444"], "one button, the fresh session");
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar"}));
+  assert.equal(await page.$("#card .acts .conn"), null, "a fresh answer with no session takes it away"); await page.keyboard.press("Escape");
+  // its agent still runs outside our tmux: no second copy resumed beside it, the button says why
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working"}));
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "33333333-4444", harness: "claude"}}));
+  await open();
+  assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.disabled, /still running/.test(b.title)]), [true, true], "busy elsewhere: disabled");
+  await page.keyboard.press("Escape");
+  // its agent still runs in a Basement session: Connect attaches a new tab to it, nothing typed (resume's, else agentSessions')
+  for (const [x, s] of [[{resume: {harness: "claude", session: "mc-1a2b3c4d"}}, "mc-1a2b3c4d"], [{agentSessions: ["mc-5e6f7a8b"]}, "mc-5e6f7a8b"]]) {
+    await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", ...x}));
+    const ins = (await posts(page, "in")).length;
+    await open(); await page.click("#card .acts .conn");
+    assert.equal((await posts(page, "open")).filter(o => o.session === s).length, 1, "attached " + s);
+    assert.equal((await posts(page, "in")).length, ins, "no command typed into an attached session");
+  }
 });
 
 test("workspace card: facts, agent actions, inline goal, delete asks once (or never) and a refusal always asks", async page => {

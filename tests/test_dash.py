@@ -1424,6 +1424,9 @@ with tempfile.TemporaryDirectory() as _td:
         assert dash.tree_session(_tw)["session"] == {"id": "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd", "harness": "codex", "bin": ""}, "no record: newest"
         _tla.write_text(json.dumps({_tw: {"harness": "claude", "session": "mc-ws", "used": 1}}))
         assert dash.tree_session(_tw)["session"] == {"id": "abababab-abab-abab-abab-abababababab", "harness": "claude", "bin": "/opt/local/claude"}, "recorded harness wins"
+        (Path(_tw) / ".git").write_text("gitdir: x\n")  # the worktree born after the record: a deleted workspace's, ignored
+        os.utime(Path(_tw) / ".git", (time.time() - 50, time.time() - 50))  # and before the codex session
+        assert dash.tree_session(_tw)["session"]["harness"] == "codex", "a stale record falls back to the newest"
         assert dash.tree_session(str(_tr / "nothing")) == {}
         with mock.patch.object(dash, "add_sessions", side_effect=RuntimeError("boom")):
             assert dash.tree_session(_tw) == {}, "a failing lookup hides Connect, never the card's facts"
