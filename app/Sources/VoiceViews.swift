@@ -1359,7 +1359,7 @@ let voiceNote = "(Voice mode: the user is talking to you out loud. Your reply ha
     + "few-short-lines rule (lists and bold are fine there; still no tables or headings). Put [screen] alone on its line, and an Options line last, after the text. "
     + "Leave [screen] out only when the gist says it all (a yes, a done, a single fact). "
     + "A tool call that's denied never goes in the spoken part: say only that it's blocked and what you needed it for, "
-    + "then put the line blocked: <the exact call> after [screen]. "
+    + "then put the line blocked: <the exact call> after [screen] (here this replaces the one-line blocked reply). "
     + "Their screen shows a stage beside your voice: "
     + "the [screen] text as you write it, or else your gist. "
     + "To draw it yourself instead, or when they ask you to draw or redraw something, add one ```stage fenced block (it outranks [screen] on the stage) "
