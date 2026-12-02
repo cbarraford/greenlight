@@ -1600,7 +1600,7 @@ def tree_info(path):
 def tree_session(path):
     """The Basement card's Connect: the worktree's agent session to resume in a new tab (add_sessions), of the harness the
     Basement last ran there (last_agent: not a deleted workspace's at the same path), else the newest of any. Only `tree info`
-    asks (a card opening), never the trees poll or Delete."""
+    asks (a card opening, Delete's pre-check), never the trees poll or tree_info's other callers (`rm`)."""
     rec, born = last_agent.load().get(path) or {}, created(path)
     ag = {"type": None if born and rec.get("used") and rec["used"] < born else rec.get("harness")}
     try:

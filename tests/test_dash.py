@@ -1430,7 +1430,8 @@ with tempfile.TemporaryDirectory() as _td:
         assert dash.tree_session(str(_tr / "nothing")) == {}
         with mock.patch.object(dash, "add_sessions", side_effect=RuntimeError("boom")):
             assert dash.tree_session(_tw) == {}, "a failing lookup hides Connect, never the card's facts"
-    # the CLI's `tree info` (what the card asks) carries it; tree_info itself (Delete's rm) doesn't look
+    assert "session" not in dash.tree_info(_tw), "tree_info itself (rm's check) doesn't look"
+    # the CLI's `tree info` (what the card asks) carries it
     _ti = _io.StringIO()
     with mock.patch.object(sys, "argv", ["dash.py", "tree", "info", "/w/x"]), mock.patch.object(sys, "stdout", _ti), \
          mock.patch.object(dash, "tree_info", return_value={"dirty": 0}), \

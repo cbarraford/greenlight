@@ -333,7 +333,7 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 #card .acts{display:flex;flex-wrap:wrap;gap:4px} #card .acts button{display:flex;align-items:center;justify-content:center;gap:4px;height:28px;padding:0 8px;border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)}
 #card .acts button:hover:not(:disabled){background:var(--fill-h)} #card .acts button:active:not(:disabled){transform:scale(.97)}
 #card .acts button.pri{background:var(--accent);color:var(--on-accent)} #card .acts button.pri:hover:not(:disabled){background:var(--accent-h)} #card .acts button.pri .ic-claude,#card .acts button.pri .ic-agy{color:inherit}
-#card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri{background:var(--fill);color:var(--fg)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri .ic-claude{color:var(--ds-clay-9)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri .ic-agy{color:var(--b)}  /* the move is the primary */
+#card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri{background:var(--fill);color:var(--fg)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-claude{color:var(--ds-clay-9)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-agy{color:var(--b)}  /* the move is the primary */
 #card button:disabled{color:var(--faint)} #card .acts button:disabled :is(.ic-claude,.ic-agy){color:inherit} #card .acts button.pri:disabled{background:var(--fill);color:var(--faint)}
 #card .acts small{margin-left:2px;color:var(--dim);font:400 var(--fs-cap)/14px var(--font);font-variant-numeric:tabular-nums}
 #card .nx{display:flex;align-items:flex-start;gap:8px;width:100%;padding:8px 12px;border:0;border-radius:var(--r-md);background:var(--fill);color:var(--fg);font:inherit;text-align:left} #card .nx[hidden]{display:none}
@@ -1773,17 +1773,25 @@ function renameLocal(){
 // outside our tmux isn't resumed beside itself (two writers on one session, last_agent.resume's busy): Connect waits for it.
 // A pane Connect resumed it in (p.resumes) counts as live for a minute, until trees list it (agentSessions): a second click
 // attaches, never resumes twice; after that a quit agent's leftover shell isn't mistaken for it
-function connBtn(ws, w, o){
+function connTarget(w, o){  // {live: a session to attach, cmd: else the resume to type, h: harness, busy} or null
   const s = o?.session, mine = SESSION_ID_OK(s?.id) && [...panes.values()].find(p => p.resumes?.id === s.id && Date.now() - p.resumes.at < 60e3);
   const live = [w.resume?.session, ...w.agentSessions || [], mine?.session].find(SESSION_OK) || "";
   if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness))) return null;
-  const h = (live && w.resume?.harness) || s?.harness, cmd = live ? "" : resumeCmd(s.harness, s.id, s.bin);
-  const busy = !live && (["working", "waiting"].includes(w.agent) || o?.outside);
-  const b = el("button", "conn", agentIcon(h, 16) + "Connect"); b.type = "button";
-  b.title = busy ? `Its agent is still running outside the Basement: Connect when it stops` : live ? `Open a new tab on ${agentLabel(h)}'s running session` : `Open a new tab and run: ${cmd}`;
-  b.setAttribute("aria-label", `Connect to ${w.name || wsName(ws)}'s ${agentLabel(h)} session in a new tab`);
-  b.disabled = !!busy;
-  b.onclick = () => { $("card").hidden = true; if (live) { newTab(ws, undefined, false, live); cur.focus.keep = true } else { newTab(ws, cmd); cur.focus.resumes = {id: s.id, at: Date.now()} } };
+  return {live, id: s?.id, h: (live && w.resume?.harness) || s?.harness, cmd: live ? "" : resumeCmd(s.harness, s.id, s.bin),
+    busy: !live && !!(["working", "waiting"].includes(w.agent) || o?.outside)};
+}
+function connBtn(ws, w, o){
+  const t = connTarget(w, o); if (!t) return null;
+  const b = el("button", "conn", agentIcon(t.h, 16) + "Connect"); b.type = "button";
+  b.title = t.busy ? `Its agent is still running outside the Basement: Connect when it stops` : t.live ? `Open a new tab on ${agentLabel(t.h)}'s running session` : `Open a new tab and run: ${t.cmd}`;
+  b.setAttribute("aria-label", `Connect to ${w.name || wsName(ws)}'s ${agentLabel(t.h)} session in a new tab`);
+  b.disabled = t.busy;
+  b.onclick = () => {  // again from what's known now: a trees poll while the card stayed open may have started its agent
+    const n = connTarget(wsInfo(ws) || w, facts.get(ws) || o);
+    if (!n || n.busy) { const f = connBtn(ws, wsInfo(ws) || w, facts.get(ws) || o); b.replaceWith(...f ? [f] : []); return }
+    $("card").hidden = true;
+    if (n.live) { newTab(ws, undefined, false, n.live); cur.focus.keep = true } else { newTab(ws, n.cmd); cur.focus.resumes = {id: n.id, at: Date.now()} }
+  };
   return b;
 }
 function wsMenu(e, ws, w){

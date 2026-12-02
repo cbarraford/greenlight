@@ -1170,6 +1170,19 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   await open();
   assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.disabled, /still running/.test(b.title)]), [true, true], "busy elsewhere: disabled");
   await page.keyboard.press("Escape");
+  // an outside agent in the tree (tree info's outside) with a stopped state disables it too
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", outside: "claude", session: {id: "33333333-4444", harness: "claude"}}));
+  await open(); assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), true, "outside: disabled");
+  // its agent starts while the card stays open: the click goes by what's known now, not what the button was drawn with
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "33333333-4444", harness: "claude"}}));
+  assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), false);
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working"}));
+  const before = (await posts(page, "in")).length;
+  await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "in")).length, before, "nothing resumed beside the agent that started");
+  assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), true, "the button now says why");
+  await page.keyboard.press("Escape");
   // its agent still runs in a Basement session: Connect attaches a new tab to it, nothing typed (resume's, else agentSessions')
   for (const [x, s] of [[{resume: {harness: "claude", session: "mc-1a2b3c4d"}}, "mc-1a2b3c4d"], [{agentSessions: ["mc-5e6f7a8b"]}, "mc-5e6f7a8b"]]) {
     await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", ...x}));
