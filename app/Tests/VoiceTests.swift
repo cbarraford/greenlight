@@ -1023,6 +1023,13 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: a denied call is spoken as blocked and why, and the exact call goes after [screen]",
               voiceNote.contains("denied never goes in the spoken part") && voiceNote.contains("blocked: <the exact call> after [screen]")
                 && !blocked.text.contains("git") && blocked.screen?.contains("blocked: `git -C ~/w/api log -1`") == true)
+        // a reply that follows the base prompt anyway (one line, no [screen]) is said as a pointer, as it streams and at its end,
+        // and a gist that only starts with "Blocked:" is still said
+        let raw = "blocked: `git -C ~/w/api log -1` — needed to inspect history\nOptions: Run it | Skip"
+        let streams = ["blocked:", "blocked: `", "blocked: `git -C ~/w", raw].map { spokenSoFar(staged($0).text) }
+        check("voice: a blocked: `call` line in the gist is never read out, as it streams or at its end",
+              streams[0] == "blocked:" && streams[1...].allSatisfy { $0.hasPrefix("That call is blocked; it's on your screen.") && !$0.contains("git") }
+                && spokenSoFar("Blocked: I needed the log.") == "Blocked: I needed the log.")
         func events(_ t: Int) -> [String] {
             Diag.q.sync {}
             return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n")

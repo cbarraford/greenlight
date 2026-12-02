@@ -460,9 +460,14 @@ func forEar(_ s: String) -> String {
 }
 
 /// The gist as it streams, without an Options line (its buttons, never said). Removing it whole keeps `said` valid: the line
-/// is always removed, from its first characters on.
+/// is always removed, from its first characters on. A `blocked: `<call>`` line the base prompt asks for (when the model put it in
+/// the gist despite the voice note) is said as a pointer, never read out: matched once its backtick streams in, before which
+/// "blocked:" is no whole sentence, so `said` stays valid.
+/// ponytail: keys on the backtick, so an unquoted call still gets spoken; the voice note is the first line of defence.
 func spokenSoFar(_ gist: String) -> String {
-    plain(gist).replacingOccurrences(of: #"(?im)^[ \t]*options:.*$"#, with: "", options: .regularExpression)
+    plain(gist.replacingOccurrences(of: #"(?im)^[ \t]*blocked:[ \t]*`.*$"#, with: "That call is blocked; it's on your screen.",
+                                    options: .regularExpression))
+        .replacingOccurrences(of: #"(?im)^[ \t]*options:.*$"#, with: "", options: .regularExpression)
 }
 
 /// Markdown off, for speaking: code blocks and bare URLs out, links to their text, emphasis/heading/quote/bullet marks gone.
@@ -1359,7 +1364,7 @@ let voiceNote = "(Voice mode: the user is talking to you out loud. Your reply ha
     + "few-short-lines rule (lists and bold are fine there; still no tables or headings). Put [screen] alone on its line, and an Options line last, after the text. "
     + "Leave [screen] out only when the gist says it all (a yes, a done, a single fact). "
     + "A tool call that's denied never goes in the spoken part: say only that it's blocked and what you needed it for, "
-    + "then put the line blocked: <the exact call> after [screen] (here this replaces the one-line blocked reply). "
+    + "then put the line blocked: <the exact call> after [screen] (in voice mode this replaces the one-line blocked reply). "
     + "Their screen shows a stage beside your voice: "
     + "the [screen] text as you write it, or else your gist. "
     + "To draw it yourself instead, or when they ask you to draw or redraw something, add one ```stage fenced block (it outranks [screen] on the stage) "
