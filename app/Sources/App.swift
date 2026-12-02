@@ -39,8 +39,8 @@ struct LevelFace: View {
     }
 }
 
-/// The window bar's floor control (§10.19): a native segmented control, Center, Basement and Pipe, each with its glyph, in
-/// sentence case. No floor colours, no glow: the selected segment is the system's own. On macOS 26 it sits on Liquid Glass.
+/// The window bar's floor control (§10.19): the §10.3 segmented recipe, Center, Basement and Pipe, each with its glyph. Only the
+/// current floor shows its name; the others are glyphs with a tooltip. No floor colours, no glow.
 final class FloorState: ObservableObject { @Published var at = "pipe"; @Published var project = ""; @Published var colors = [String]() }  // project: the window's, centered in the title bar; colors: its projects' (none: All projects)
 struct Floors: View {
     @ObservedObject var s: FloorState
@@ -59,34 +59,37 @@ struct Floors: View {
                     .help("Dev copy of the \(devName) workspace").accessibilityLabel("Dev copy: \(devName)")
             }
             FloorSegments(at: s.at, go: go).fixedSize()
-        }.modifier(ChromeGlass()).frame(width: 300 + devTagWidth, height: 28, alignment: .trailing).padding(.trailing, DS.Space.s8)
+        }.frame(width: 300 + devTagWidth, height: 28, alignment: .trailing).padding(.trailing, DS.Space.s8)
     }
 }
-/// The floors as an NSSegmentedControl: SwiftUI's segmented picker shows a title or an image, and each floor wants both.
-struct FloorSegments: NSViewRepresentable {
+/// The floors as the §10.3 track. Stateless: the highlight is always `at`, the window's floor, never the last click (an
+/// NSSegmentedControl kept its clicked segment when the floor didn't change, e.g. Center's window after a ride down and back).
+struct FloorSegments: View {
     let at: String, go: (String) -> Void
-    final class Coord: NSObject { var go: (String) -> Void = { _ in }; @objc func pick(_ c: NSSegmentedControl) { go(Floors.levels[c.selectedSegment].0) } }
-    func makeCoordinator() -> Coord { Coord() }
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let c = NSSegmentedControl(labels: Floors.levels.map(\.1), trackingMode: .selectOne, target: context.coordinator, action: #selector(Coord.pick(_:)))
-        for (i, l) in Floors.levels.enumerated() {
-            c.setImage(l.0 == "greenlight" ? GreenlightMark.image(.lit) : DSIcon.image(l.2, size: 16), forSegment: i); c.setImageScaling(.scaleNone, forSegment: i)
-            c.setToolTip("Go to \(l.1)", forSegment: i)
-        }
-        c.segmentStyle = .automatic; c.controlSize = .regular
-        c.setAccessibilityLabel("Floor")
-        return c
-    }
-    func updateNSView(_ c: NSSegmentedControl, context: Context) {
-        context.coordinator.go = { f in if f != at { go(f) } }
-        let i = Floors.levels.firstIndex { $0.0 == at } ?? 0
-        if c.selectedSegment != i { c.selectedSegment = i }
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Floors.levels, id: \.0) { l in FloorSegment(level: l, on: l.0 == at) { if l.0 != at { go(l.0) } } }
+        }.padding(DS.Space.s2)
+            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(isDark ? Color(DS.Palette.elementRest, dark: true) : Color(DS.Palette.bgSunken, dark: false)))
+            .accessibilityElement(children: .contain).accessibilityLabel("Floor")
     }
 }
-/// Liquid Glass for the native control layer only (§5), where the toolchain has it; plain chrome otherwise.
-struct ChromeGlass: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26, *) { content.glassEffect(.regular, in: Capsule()) } else { content }
+struct FloorSegment: View {
+    let level: (String, String, String), on: Bool, pick: () -> Void
+    @StateObject private var hover = Flag()  // not @State: see Config.swift
+    var body: some View {
+        Button(action: pick) {
+            HStack(spacing: 6) {
+                Image(nsImage: level.0 == "greenlight" ? GreenlightMark.image(.lit) : DSIcon.image(level.2, size: 16))
+                if on { Text(level.1).font(ds(DS.TypeRole.label)) }
+            }.foregroundColor(on || hover.on ? fg : dim)
+                .padding(.horizontal, on ? 10 : 6).frame(minWidth: 28).frame(height: DS.Layout.controlHeightSm)
+                .background(RoundedRectangle(cornerRadius: DS.Radius.sm - DS.Space.s2)  // concentric: the track's radius less its padding
+                    .fill(on ? Color(isDark ? DS.Palette.elementActive : DS.Palette.bgSurface, dark: isDark) : .clear)
+                    .shadow(color: .black.opacity(on && !isDark ? 0.08 : 0), radius: 1, y: 1))  // elevation 1, light only (§10.3)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover { hover.on = $0 }
+            .help("Go to \(level.1)").accessibilityLabel(level.1).accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
     }
 }
 /// The project chip (§10.19): the project's monogram tag, its name in `label` and a chevron, as a quiet button centered in the

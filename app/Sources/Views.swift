@@ -1228,8 +1228,9 @@ struct SettingsView: View {
     @ViewBuilder var general: some View {
         heading("General", "How Greenlight starts and how it shows up on this Mac.")
         box {
-            row("Opens to", "The floor Greenlight opens on. New windows (⌘N) always open to the Pipe.") {  // the title bar's own control
-                FloorSegments(at: c.termOpens, go: { c.termOpens = $0 }).fixedSize()
+            row("Opens to", "The floor Greenlight opens on. New windows (⌘N) always open to the Pipe.") {
+                Picker("Opens to", selection: $c.termOpens) { ForEach(Floors.levels, id: \.0) { Text($0.1).tag($0.0) } }
+                    .labelsHidden().pickerStyle(.segmented).fixedSize()
             }
             row("Name", "What the chat calls itself. ⌃⌥M shows or hides it from any app.") {
                 TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 220)
