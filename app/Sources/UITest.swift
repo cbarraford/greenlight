@@ -300,7 +300,7 @@ final class UITestServer {
                     "wantFloor": app.wantFloor ?? "",
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
                               "age": Date().timeIntervalSince(app.treesAt)] as [String: Any],
-                    "riding": app.riding, "rideNext": app.rideNextName,
+                    "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,

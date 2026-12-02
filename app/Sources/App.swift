@@ -2818,7 +2818,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let h = FloatHost(rootView: OrbFace(s: orbState))
         h.onPress = { [weak self] in self?.orbState.pressed = $0 }
         h.draggable = true
-        h.onClick = { [weak self] in guard let self else { return }; if headedUp { followDown(); ride(up: false) } else { goUp() } }
+        h.onClick = { [weak self] in self?.flipFloors() }
         orbState.tap = h.onClick
         h.onMoved = { [weak self] in self?.saveOrb(self?.termOrb, "termOrbOff") }
         h.inside = { [weak self] in self?.orbArea }
@@ -3034,8 +3034,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var opensBasement: Bool { (wantFloor ?? (greenlight.termOpens == "basement" ? "basement" : "pipe")) == "basement" }
     /// ⌘⇧T: down to the Basement from Greenlight; in the Basement, hides or shows the terminal.
     func toggleTerm() {
-        if headedUp { followDown(); return ride(up: false) }
-        if riding { return goUp() }  // mid-ride down: back up when it lands
+        if riding || upstairs { return flipFloors() }
         if termWindow.isVisible && termWindow.isKeyWindow { hideLevel(termWindow); return }
         basement()
     }
@@ -3888,7 +3887,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var lastQueue = Date.distantPast
     @objc func appGoUp() { goUp() }
     /// Up to Center, the tab you were on ringed there (followUp). `from`: the terminal page asking (default: the main window's).
-    func goUp(from web: WKWebView? = nil) { if !headedUp { followUp(web); ride(up: true) } else if !riding { show() } }
+    func goUp(from web: WKWebView? = nil) {
+        if headedUp { if !riding { show() }; return }
+        if !riding { followUp(web) }  // mid-ride Center is as you left it: the Basement's tab may not have followed it yet
+        ride(up: true)
+    }
+    /// A toggle (the orb, ⌘⇧T): the other floor, or mid-ride back where it came from, neither floor following the other
+    /// (the one you return to is as you left it).
+    func flipFloors() {
+        if riding { return ride(up: !headedUp) }
+        if upstairs { followDown(); ride(up: false) } else { goUp() }
+    }
     var rideNext: Bool?  // a switch asked for mid-ride: the last one runs when it lands, never dropped
     /// Where the floors are headed: mid-ride, the switch queued after it or the ride's own end (`upstairs` flips only once
     /// its snapshot is taken); else where they are. A toggle (⌘⇧T, the orb) reverses this, not the stale `upstairs`.
@@ -3946,6 +3955,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     later(reduce ? 0.22 : 0.5) { [self] in
                         rideWin?.orderOut(nil); rideWin = nil; riding = false; rideTo = nil
                         keepAt = c; syncOrbs()  // the orb lands where you clicked it
+                        if !upstairs { keysOnShow = false }  // a way up turned back: Center's keys stay where they are
                         if let n = rideNext { rideNext = nil; ride(up: n) }  // a no-op when it's where you already are
                     }
                 } }
@@ -4186,7 +4196,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case .task:
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
-        case .center: if !upstairs { followUp() }; show()  // as the other ways up: Center rings the tab's workspace
+        case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
         case .voice: appLive()
         case .inbox: greenlight.settingsOpen = false; greenlight.inboxOpen = true; show()

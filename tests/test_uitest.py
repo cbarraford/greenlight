@@ -451,12 +451,8 @@ def verify_floor_handoff(ui1: uitest.UITestSession) -> None:
     assert ui1.action("floor", to="basement")["ok"]
     ui1.wait_for("terminal", f"window.term.focusInfo().path === {fix!r}", timeout=10)
     print("ok  down: the Basement shows the ringed workspace's tab (fix-auth)")
-    tabbed = set(ui1.eval("terminal", "tabs.map(t => t.ws)")["result"])
-    bare = next((p for _, p in pucks if p not in tabbed), None)
-    closed = not bare
-    if closed:  # every fixture workspace has a tab: close add-metrics's, so one has none (reopened below)
-        bare = metrics
-        ui1.eval("terminal", f"tabs.filter(t => t.ws === {bare!r}).forEach(t => closeTab(t))")
+    bare = metrics  # close add-metrics's tabs, so a workspace has none (reopened below)
+    ui1.eval("terminal", f"tabs.filter(t => t.ws === {bare!r}).forEach(t => closeTab(t))")
     assert ui1.action("floor", to="center")["ok"]
     count = ui1.eval("terminal", "tabs.length")["result"]
     assert ui1.eval("dashboard", f"mc.ringPath({bare!r})")["result"] is True
@@ -464,10 +460,9 @@ def verify_floor_handoff(ui1: uitest.UITestSession) -> None:
     time.sleep(1)  # nothing must happen: no wait to end on
     assert ui1.eval("terminal", "[term.focusInfo().path, tabs.length]")["result"] == [fix, count], "a workspace with no tab opened one"
     print("ok  down: a ringed workspace with no tab opens nothing")
-    if closed:
-        assert ui1.action("openWorkspace", path=bare)["ok"]
-        ui1.wait_for("terminal", f"window.term.focusInfo().path === {bare!r}", timeout=10)
-        wait_state(ui1, lambda st: not st["upstairs"] and not st["riding"], "down, the ride landed")
+    assert ui1.action("openWorkspace", path=bare)["ok"]
+    ui1.wait_for("terminal", f"window.term.focusInfo().path === {bare!r}", timeout=10)
+    wait_state(ui1, lambda st: not st["upstairs"] and not st["riding"], "down, the ride landed")
     assert ui1.action("floor", to="center")["ok"]
 
 
@@ -503,11 +498,22 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
         print(f"ok  up by {way}: Center rings the tab's workspace")
         if way != "palette:center":
             go(["palette:basement"], False, "back down")
-    for steps in (["floorBar:basement", "toggle"], ["orb", "orb"], ["toggle", "up"]):  # down, then back up asked mid-ride
+    a, b = tabbed
+    for steps in (["floorBar:basement", "toggle"], ["orb", "orb"], ["toggle", "up"], ["toggle", "glance:center"]):  # down, then back up mid-ride
+        assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
+        assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True  # the Basement on another workspace's tab
         r = ui1.action("press", steps=steps)
         assert r["riding"] is True and r["rideNext"] == "up", f"{steps}: {r}"
         landed(True, f"{steps}: back up once the ride lands")
-        print(f"ok  {' then '.join(steps)} mid-ride: down, then up as asked")
+        time.sleep(0.5)  # a late ring would land now
+        assert ui1.eval("dashboard", "document.activeElement?.dataset?.name")["result"] == names[a], f"{steps}: Center's ring moved"
+        print(f"ok  {' then '.join(steps)} mid-ride: down, then up as asked; Center's ring as it was")
+    r = ui1.action("press", steps=["toggle", "toggle", "toggle"])  # down; back up, then down again, both asked mid-ride
+    assert r["riding"] is True and r["rideNext"] == "down", r
+    st = wait_state(ui1, lambda st: not st["upstairs"] and not st["riding"] and st["rideNext"] == "", "down, as last asked")
+    assert st["keysOnShow"] is False, "a way up turned back left Center to take the keys on its next show"
+    print("ok  toggle ×3 mid-ride: down as last asked, and Center won't take the keys on a later show")
+    go(["palette:center"], True, "up again")
 
 
 def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:

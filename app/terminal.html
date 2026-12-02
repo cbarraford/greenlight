@@ -2891,7 +2891,7 @@ function restore(st){
   // a name that matches nothing (Chief's [console: …]) falls through to the usual first tab
   if (pendingWs) { const [w, r] = pendingWs; pendingWs = null; lastSaved = snap(); openWs(w, r, true); if (waitTrees.length && !tabs.length) { firstWait = true; return } if (cur) { if (lastPanes) { syncPanes(lastPanes); render() } return } }
   if (!tabs.length) { firstWait = true; return treesIn || ONLY?.length !== 1 || Object.keys(acctCfg).length || acct()?.dir ? firstShell() : setTimeout(firstShell, 5000) }  // a new project window waits (a bit) for its host
-  show((follow && latestTab(t => t.ws === follow)) || tabs[st.cur] || tabs[0]); tabs.forEach(refit);
+  const saved = tabs[st.cur] || tabs[0]; show(follow && saved?.ws !== follow && latestTab(t => t.ws === follow) || saved); tabs.forEach(refit);
   lastSaved = snap();  // what was just restored is what's saved
   if (lastPanes) { syncPanes(lastPanes); render() }
   if (pendingPaneEvents.length) { const evs = pendingPaneEvents; pendingPaneEvents = []; applyPaneEvents(evs) }

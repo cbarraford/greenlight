@@ -722,6 +722,14 @@ test("term.follow before the layout is in: restore shows that workspace's tab ov
     assert.equal(await fresh.evaluate(() => tabs.length), 2, "no new tab");
     await fresh.close();
   }
+  // the saved tab is already that workspace's (its second one): it stays
+  const two = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
+  await two.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
+  await two.goto(page.url()); await two.waitForFunction(() => window.term);
+  await two.evaluate(() => term.follow("/w/review"));
+  await two.evaluate(() => term.restore({cur: 1, tabs: [{ws: "/w/review", tree: {s: "mc-1a2b3c4d", keep: true}}, {ws: "/w/review", tree: {s: "mc-5e6f7a8b", keep: true}}]}));
+  assert.equal(await two.evaluate(() => tabs.indexOf(cur)), 1, "the saved tab of that workspace stays");
+  await two.close();
 });
 
 test("term.follow: a plain switch down shows Center's workspace's tab, never opens one", async page => {
