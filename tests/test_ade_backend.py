@@ -490,3 +490,51 @@ def test_unregister_by_name_forge_path_and_deleted_dir(home, repo, monkeypatch, 
     assert ade_basement.resolve_saved("") is None
     with pytest.raises(RuntimeError, match="not registered"):
         ade_basement.unregister("ghost")
+
+
+def test_remove_closes_worktree_tmux_sessions_and_ignores_trashed_cwds(home, monkeypatch):
+    import osc
+
+    osc.save_session_state("mc-06498300", {"status": {"state": "done", "app": "agy"}}, home=home)
+    osc.save_session_state("mc-other123", {"status": {"state": "working", "app": "claude"}}, home=home)
+    fake_trees = [
+        {"id": "/repo", "path": "/repo", "repoId": "/repo", "isMainWorktree": True},
+        {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False},
+    ]
+    fake_panes = [
+        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
+        {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%40", "session": "mc-shared01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
+        {"handle": "%41", "session": "mc-shared01", "cwd": "/repo", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%42", "session": "mc-other123", "cwd": "/repo", "title": "✳", "at": "1", "cmd": "claude"},
+    ]
+    calls = []
+    monkeypatch.setattr(ade_basement, "worktrees", lambda: fake_trees)
+    monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: fake_panes)
+    monkeypatch.setattr(ade_basement, "outside", lambda *a, **k: None)
+    monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda *a, **k: None)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: calls.append(("tmux", a)) or "")
+
+    # If worktrunk.remove fails, nothing is killed
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
+    with pytest.raises(RuntimeError, match="dirty"):
+        ade_basement.remove("/repo.feat", hooks=False)
+    assert calls == []
+    assert osc.load_session_state("mc-06498300", home=home) is not None
+
+    # On successful removal, whole sessions inside the worktree are killed, spanning sessions only lose their pane here
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: calls.append(("wt_rm", a[1])))
+    ade_basement.remove("/repo.feat", hooks=False)
+    assert calls == [
+        ("wt_rm", "/repo.feat"),
+        ("tmux", ("kill-session", "-t", "=mc-06498300")),
+        ("tmux", ("kill-pane", "-t", "%40")),
+    ]
+    assert osc.load_session_state("mc-06498300", home=home) is None
+    assert osc.load_session_state("mc-other123", home=home) is not None
+
+    # Orphaned panes whose cwd was moved to Worktrunk's trash or unlinked never attach to the main checkout
+    assert ade_basement._owner_of("/repo/.git/wt/trash/repo.feat-1796220395 (deleted)", ["/repo"]) is None
+    assert ade_basement._owner_of("/repo/.git/wt/trash/repo.feat-1796220395", ["/repo"]) is None
+    assert ade_basement._owner_of("/repo/subdir (deleted)", ["/repo"]) is None
+    assert ade_basement._owner_of("/repo/subdir", ["/repo"]) == "/repo"
