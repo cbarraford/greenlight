@@ -39,4 +39,4 @@ Options: `automerge`
 
 ## Local Checks
 
-- `lint` — `make lint` Glob: `scripts/*` `tests/*` `app/*.html` `app/*.js` `app/kokoro.py` `brand/*` `.githooks/*` Timeout: `300`
+- `lint` — `make lint` Glob: `scripts/*` `tests/*` `app/*.html` `app/*.js` `app/*.sh` `app/kokoro.py` `brand/*` `.githooks/*` `Makefile` `ruff.toml` `pyproject.toml` Timeout: `300`

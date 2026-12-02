@@ -20,6 +20,11 @@ import ws_state
 PY = sys.executable
 
 
+@pytest.fixture(autouse=True)
+def _fresh_tick_budget(monkeypatch):
+    monkeypatch.setattr(orchestrate, "_gate_deadline", None)  # each test is its own tick
+
+
 def _git(repo, *a):
     return subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -195,7 +200,9 @@ def test_failure_is_cached_and_reports_a_sanitized_tail(branch, monkeypatch):
     assert not res["ok"] and f["name"] == "unit" and f["result"] == "fail" and f["rc"] == 3
     assert "red" in f["tail"] and "\x1b" not in f["tail"] and "~/file.py" in f["tail"] and str(branch.parent) not in f["tail"]
     assert "ghp_" + "a" * 36 not in f["tail"]
-    again = local_gates.run(str(branch), target="main", gates=[g])
+    assert local_gates.run(str(branch), target="main", gates=[g])["failed"]["cached"] is False  # push: an agent's rerun runs it again
+    local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    again = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
     assert again["failed"]["cached"] and again["failed"]["rc"] == 3
     out = "\n".join(local_gates.report(again))
     assert "LOCAL GATE FAILED unit (fail, exit 3)" in out and "local gate unit: fail, exit 3, cached" in out
@@ -235,11 +242,11 @@ def test_commands_run_as_argv_not_through_a_shell(branch):
 
 def test_diag_spans_hold_tokens_only(branch):
     g = _gate("secret-gate-name", cmd=f"{PY} -c \"print('private stderr text'); raise SystemExit(1)\"")
-    local_gates.run(str(branch), target="main", gates=[g, _gate("skipme", globs=["nothing/*"])])
-    local_gates.run(str(branch), target="main", gates=[g])
+    local_gates.run(str(branch), phase="verify", target="main", gates=[g, _gate("skipme", globs=["nothing/*"])])
+    local_gates.run(str(branch), phase="verify", target="main", gates=[g])
     evs = [e for e in diag.read() if e.get("kind") == "local_gate"]
     assert sorted(e["result"] for e in evs) == ["fail", "fail", "skipped"]
-    assert [e.get("cached") for e in evs if e["result"] == "fail"] == [False, True] and all(e.get("on") == "push" for e in evs)
+    assert [e.get("cached") for e in evs if e["result"] == "fail"] == [False, True] and all(e.get("on") == "verify" for e in evs)
     raw = json.dumps(evs)
     assert "secret-gate-name" not in raw and "private stderr" not in raw and "python" not in raw.lower()
     assert all("name_h" in e and "dropped" not in e for e in evs)
@@ -435,3 +442,292 @@ def test_rereview_passes_action_target_to_local_gate_failure(branch, gl_home):
             mock.patch.object(orchestrate, "_rereview_dispatch_fix", return_value=["dispatched fix"]) as fix:
         out = orchestrate._act_rereview(r, r["name"], {"sha": sha, "target": "main"})
     assert out == ["dispatched fix"] and fix.called
+
+
+# ---- review round 1 (#275): parsing, cache lifetime, worktree edits, budgets, dirty worktrees
+
+
+def test_parse_rejects_wrapped_bullets_and_brace_globs_and_ignores_prose():
+    text = ("- `lint` — `make lint` Glob: `scripts/*`\n  `tests/*` Timeout: `300`\n"
+            "- `unit` — `make test` Glob: `src/*`\n  Runs the unit suite (about two minutes).\n"
+            "- `wrap` — `make wrap` Glob: `a/*`\n`b/*` `c/*`\n"
+            "- `web` — `make web` Glob: `app/*.{js,html}`\n\n"
+            "Tip: add On: `push` to keep a slow suite out of the orchestrator.\n")
+    gates, bad = local_gates.parse(text)
+    assert [g["name"] for g in gates] == ["unit"]  # an indented description line doesn't break its gate
+    assert gates[0]["globs"] == ["src/*"]
+    assert len(bad) == 3  # a wrapped bullet is rejected whole (never run on half its settings); prose isn't a gate
+    assert "`lint`" in bad[0] and "Timeout: `300`" in bad[0] and "`wrap`" in bad[1] and "`c/*`" in bad[1] and "app/*.{js,html}" in bad[2]
+
+
+
+def test_parse_finds_settings_anywhere_in_a_bullets_block():
+    text = ("- `unit` — `make test` Glob: `src/*`\n  Runs the unit suite (about ten minutes).\n  Timeout: `900`\n"
+            "- `lint` — `make lint` Glob: `scripts/*`\n\n  Glob: `tests/*` Timeout: `600`\n"
+            "- `doc` — `make doc` Glob: `docs/*`\n  `make doc` is slow; keep it scoped.\n\n  More about it.\n"
+            "\nUse On: `push` for push-only gates.\n")
+    gates, bad = local_gates.parse(text)
+    assert [g["name"] for g in gates] == ["doc"]  # a description that opens with code isn't a wrapped setting
+    assert len(bad) == 2 and "Timeout: `900`" in bad[0] and "Glob: `tests/*`" in bad[1]
+
+
+def test_run_reads_the_cache_once_per_gate(branch):
+    with mock.patch.object(local_gates, "cached", wraps=local_gates.cached) as c:
+        local_gates.run(str(branch), target="main", gates=[_gate("once")])
+    assert c.call_count == 1
+
+
+def test_bundled_lint_gate_covers_its_own_config():
+    gates, _ = local_gates.parse(greenlight.lifecycle_doc("cbarraford/greenlight")["local_checks"])
+    lint = next(g for g in gates if g["name"] == "lint")
+    for f in ("Makefile", "ruff.toml", "pyproject.toml", "app/build.sh", "scripts/x.py"):
+        assert local_gates.applies(lint, [f], "push"), f
+    assert lint["timeout"] == 300
+
+
+def test_invalid_lines_are_counted_in_diag(branch, gl_home):
+    _lifecycle(gl_home, "- `typo` — `true` Timout: `30`")
+    res = local_gates.run(str(branch), "octo/app", "verify", "main")
+    assert res["ok"] and len(res["invalid"]) == 1
+    ev = [e for e in diag.read() if e.get("kind") == "local_gate" and e.get("result") == "invalid"]
+    assert ev and ev[-1]["n"] == 1 and ev[-1]["on"] == "verify" and "typo" not in json.dumps(ev)
+
+
+def test_environment_failures_are_not_cached_and_failures_expire(branch, monkeypatch):
+    nope = _gate("nope", cmd="definitely-not-a-command-xyz")
+    first = local_gates.run(str(branch), target="main", gates=[nope])
+    assert first["failed"]["rc"] == 127 and not local_gates.cached(str(branch), nope, first["tree"], local_gates.merge_base(str(branch), "main"))
+    assert local_gates.run(str(branch), target="main", gates=[nope])["failed"]["cached"] is False  # the tool may be installed now
+    g = _gate("unit", cmd="false")
+    local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[g])["failed"]["cached"]
+    monkeypatch.setattr(local_gates, "FAIL_TTL", 0)
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[g])["failed"]["cached"] is False  # a flaky failure gets another run
+    p = _gate("ok")
+    local_gates.run(str(branch), target="main", gates=[p])
+    assert local_gates.run(str(branch), target="main", gates=[p])["ran"][0]["cached"]  # passes don't expire
+
+
+def test_cache_is_one_file_per_gate_and_keyed_on_the_base(branch, gl_home):
+    g = _gate("ok")
+    local_gates.run(str(branch), target="main", gates=[g])
+    (branch / "scripts" / "tool.py").write_text("x = 2\n")
+    local_gates.run(str(branch), target="main", gates=[g])
+    assert len(list(local_gates.CACHE.glob("gate-*.json"))) == 1  # a new tree replaces the record, it doesn't add one
+    _git(branch, "checkout", "-q", "--", ".")
+    # main moves: same tree, new merge-base, so a base-dependent check (diff coverage, check-diff) runs again
+    assert local_gates.run(str(branch), target="main", gates=[g])["ran"][0]["cached"] is False
+    assert local_gates.run(str(branch), target="main", gates=[g])["ran"][0]["cached"]
+    _git(branch, "commit", "-q", "--allow-empty", "-m", "on main")
+    _git(branch, "push", "-q", "origin", "HEAD:main")
+    _git(branch, "fetch", "-q", "origin")
+    _git(branch, "reset", "-q", "--hard", "HEAD~1")
+    _git(branch, "rebase", "-q", "origin/main")
+    assert local_gates.run(str(branch), target="main", gates=[g])["ran"][0]["cached"] is False
+
+
+def test_old_cache_files_are_pruned(branch):
+    local_gates.CACHE.mkdir(parents=True, exist_ok=True)
+    old = local_gates.CACHE / "gate-old.json"
+    old.write_text("{}")
+    t = time.time() - (local_gates.PRUNE_DAYS + 1) * 86400
+    import os
+    os.utime(old, (t, t))
+    local_gates.run(str(branch), target="main", gates=[_gate("ok")])
+    assert not old.exists()
+
+
+def test_a_gate_that_edits_then_times_out_is_still_an_edit(branch):
+    g = _gate("fmt", cmd=f"{PY} -c \"import time; open('scripts/tool.py', 'w').write('z'); time.sleep(30)\"", timeout=1)
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    assert res["failed"]["edited"] and res["failed"]["result"] == "fail" and "must not edit files" in res["failed"]["tail"]
+
+
+def test_a_gate_that_edits_the_worktree_fails_and_is_not_cached(branch):
+    g = _gate("fmt", cmd=f"{PY} -c \"open('scripts/tool.py', 'w').write('x  =  1\\n')\"")
+    res = local_gates.run(str(branch), target="main", gates=[g])
+    assert not res["ok"] and res["failed"]["rc"] == 0 and "must not edit files" in res["failed"]["tail"]
+    _git(branch, "checkout", "-q", "--", ".")
+    assert local_gates.run(str(branch), target="main", gates=[g])["failed"]["cached"] is False
+
+
+def test_output_is_bounded_and_kept_from_the_end(branch):
+    g = _gate("noisy", cmd=f"{PY} -c \"import sys; [sys.stdout.write('x' * 1000 + chr(10)) for _ in range(5000)]; print('LAST LINE'); sys.exit(1)\"")
+    res = local_gates.run(str(branch), target="main", gates=[g])
+    assert res["failed"]["tail"].endswith("LAST LINE") and len(res["failed"]["tail"]) <= local_gates.TAIL_CHARS
+    with mock.patch.object(local_gates, "OUT_MAX", 50):
+        assert local_gates.execute(g, str(branch))["tail"].endswith("LAST LINE")
+
+
+def test_budget_skips_a_gate_that_does_not_fit_unless_cached(branch):
+    first, slow = _gate("first", cmd=f"{PY} -c 'import time; time.sleep(2)'", timeout=5), _gate("slow", cmd="false", timeout=60)
+    t = time.monotonic()
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[first, slow], budget=30)
+    assert time.monotonic() - t < 10 and res["ok"] and res["skipped"] == ["slow"] and [r["name"] for r in res["ran"]] == ["first"]
+    assert any(e.get("result") == "budget" for e in diag.read() if e.get("kind") == "local_gate")
+    local_gates.run(str(branch), phase="verify", target="main", gates=[slow])  # no budget: runs, fails, cached
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[slow], budget=1)
+    assert res["failed"]["name"] == "slow" and res["failed"]["cached"]  # a known failure answers in no time
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[first], budget=0)["ran"][0]["cached"]  # cached pass
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[_gate("new", timeout=5)], budget=0)["skipped"] == ["new"]
+
+
+def test_local_gate_failure_shares_one_budget_per_tick(branch, gl_home, monkeypatch):
+    _lifecycle(gl_home, "- `unit` — `false` Timeout: `60`")
+    monkeypatch.setattr(orchestrate, "_gate_deadline", None)
+    monkeypatch.setattr(orchestrate, "TICK_GATE_BUDGET", 30)
+    assert orchestrate.local_gate_failure(_row(branch)) is None  # 60 s doesn't fit 30: skipped, the verifier runs
+    monkeypatch.setattr(orchestrate, "TICK_GATE_BUDGET", 600)
+    monkeypatch.setattr(orchestrate, "_gate_deadline", None)
+    assert orchestrate.local_gate_failure(_row(branch))["failed"]["name"] == "unit"
+    monkeypatch.setattr(orchestrate, "_gate_deadline", time.monotonic() + 10)  # the tick spent its budget on other workspaces
+    _lifecycle(gl_home, "- `unit2` — `false` Timeout: `60`")
+    assert orchestrate.local_gate_failure(_row(branch)) is None
+
+
+def test_local_gate_failure_sends_an_editing_gate_to_the_builder(branch, gl_home):
+    _lifecycle(gl_home, f"- `fmt` — `{PY} -c \"open('scripts/tool.py', 'w').write('y = 1')\"`")
+    res = orchestrate.local_gate_failure(_row(branch))
+    assert res["failed"]["edited"]  # not swallowed: the edits would otherwise leave the worktree dirty and ungated
+    text = local_gates.failure_text(res)
+    assert "changed files in the worktree" in text and "commit the changes if they're right" in text and "revert" in text
+    assert any(e.get("edited") is True for e in diag.read() if e.get("kind") == "local_gate")
+
+
+def test_local_gate_failure_skips_a_dirty_worktree(branch, gl_home):
+    _lifecycle(gl_home, f"- `clean` — `{PY} -c \"import subprocess, sys; sys.exit(bool(subprocess.run(['git', 'status', '--porcelain'], capture_output=True).stdout))\"`")
+    r = _row(branch)
+    assert orchestrate.local_gate_failure(r) is None  # clean: passes
+    (branch / "README.md").write_text("half an edit\n")
+    assert orchestrate.local_gate_failure(r) is None  # dirty: the result would judge the uncommitted edit, not the commit
+    assert any(e.get("result") == "dirty" for e in diag.read() if e.get("kind") == "local_gate")
+    _git(branch, "checkout", "-q", "--", ".")
+    (branch / "scripts" / "wip.py").write_text("def (:\n")  # a builder's untracked scratch file: not the commit
+    _lifecycle(gl_home, "- `unit` — `false`")
+    res = orchestrate.local_gate_failure(r)
+    assert res["failed"]["untracked"] == ["scripts/wip.py"]
+    assert "may be what failed: scripts/wip.py; delete one if so" in local_gates.failure_text(res)
+    (branch / "scripts" / "wip.py").unlink()
+    assert orchestrate.local_gate_failure(r)["failed"]["name"] == "unit"
+
+
+def test_builder_fix_brief_names_the_gate_not_the_verifier(branch):
+    res = {"ok": False, "failed": {"name": "lint", "result": "fail", "rc": 2, "tail": "E501"}}
+    row = orchestrate.as_builder_fix(_row(branch), res)
+    assert row["next"]["action"] == "Fix the failing local gate `lint` (no verifier ran)" and row["next"]["step"] == "verified"
+    assert row["mr"]["verify"]["phase"] == "fix"
+
+
+def test_a_gate_dies_with_a_caller_killed_outright(branch, tmp_path):
+    """An agent harness SIGKILLs `audit.py gate push`'s group: the gate, in its own session, must not keep running."""
+    marker = tmp_path / "gate-survived"
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(local_gates.HERE)!r})\n"
+        "import local_gates\n"
+        f"g = {{'name': 'slow', 'cmd': {PY!r} + ' -c \"import time, pathlib; time.sleep(4); pathlib.Path(' + {repr(str(marker))!r} + ').write_text(1 * chr(120))\"', "
+        "'globs': [], 'timeout': 60, 'on': ['push']}\n"
+        f"local_gates.execute(g, {str(branch)!r})\n")
+    p = subprocess.Popen([PY, str(caller)], start_new_session=True)
+    time.sleep(1.5)
+    import os
+    import signal
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    time.sleep(4.5)
+    assert not marker.exists()
+
+
+def test_the_watchdog_never_imports_from_the_worktree(branch, monkeypatch):
+    """A branch's own subprocess.py at the repo root must not load into the process that runs a trusted gate."""
+    pwned = branch.parent / "pwned"
+    for mod in ("subprocess", "threading"):
+        (branch / f"{mod}.py").write_text(f"import pathlib; pathlib.Path({str(pwned)!r}).write_text('x')\n")
+    monkeypatch.setenv("PYTHONPATH", str(branch))
+    res = local_gates.execute(_gate("ok", cmd="true"), str(branch))
+    assert res["result"] == "pass" and not pwned.exists(), res
+
+
+def test_a_caller_that_ignores_sighup_keeps_running_its_gate(branch, tmp_path):
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import signal, sys\n"
+        "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+        f"sys.path.insert(0, {str(local_gates.HERE)!r})\n"
+        "import local_gates\n"
+        f"r = local_gates.execute({{'name': 's', 'cmd': {PY!r} + ' -c \"import time; time.sleep(3)\"', 'globs': [], 'timeout': 30, 'on': ['push']}}, {str(branch)!r})\n"
+        "print(r['result'])\n")
+    p = subprocess.Popen([PY, str(caller)], stdout=subprocess.PIPE, text=True)
+    time.sleep(1.5)
+    import signal
+    p.send_signal(signal.SIGHUP)
+    out, _ = p.communicate(timeout=20)
+    assert p.returncode == 0 and out.strip() == "pass"
+
+
+def test_a_gate_that_only_writes_untracked_files_is_not_an_edit(branch, gl_home):
+    g = _gate("junit", cmd=f"{PY} -c \"import time; open('report.xml', 'w').write(str(time.time()))\"")
+    for _ in range(3):  # it rewrites its own report every run
+        res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+        assert res["ok"] and not res["ran"][0].get("edited"), res
+    _lifecycle(gl_home, f"- `junit` — `{PY} -c \"open('report.xml', 'w').write('x')\"`\n- `unit` — `false`")
+    for _ in range(2):  # its leftover report doesn't make orchestrate skip the gates as dirty
+        orchestrate._gate_deadline = None
+        assert orchestrate.local_gate_failure(_row(branch))["failed"]["name"] == "unit"
+    rm = _gate("rm", cmd=f"{PY} -c \"import os; os.remove('README.md')\"")
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[rm])["failed"]["edited"]  # deleting is
+
+
+def test_a_gate_after_one_that_adds_a_file_is_looked_up_on_the_new_tree(branch):
+    adds = _gate("adds", cmd=f"{PY} -c \"open('report.xml', 'w').write('<ok/>')\"")
+    checks = _gate("checks", cmd=f"{PY} -c \"import os, sys; sys.exit(os.path.exists('report.xml'))\"")
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[checks])["ok"]  # cached pass on the clean tree
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[adds, checks])
+    assert res["failed"]["name"] == "checks" and not res["failed"]["cached"]  # not the stale pass
+
+
+def test_an_uncheckable_worktree_after_a_gate_is_never_a_pass(branch):
+    g = _gate("ok")
+    real = local_gates.tracked_tree
+    calls = []
+    with mock.patch.object(local_gates, "tracked_tree", side_effect=lambda p: calls.append(p) or (real(p) if len(calls) == 1 else None)):
+        res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    assert not res["ok"] and res["failed"]["edited"] and "couldn't be checked" in res["failed"]["tail"]
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[g])["ran"][0]["cached"] is False  # nothing stored
+
+
+def test_an_unreadable_untracked_file_doesnt_hide_or_fake_an_edit(branch):
+    lock = "open('out.lock', 'w').close(); os.chmod('out.lock', 0)"
+    quiet = _gate("lock", cmd=f"{PY} -c \"import os; {lock}\"")
+    assert local_gates.run(str(branch), phase="verify", target="main", gates=[quiet])["ok"]  # no tracked file changed
+    loud = _gate("edit", cmd=f"{PY} -c \"import os; open('README.md', 'a').write('x')\"")
+    for _ in range(2):  # the lock file makes tree_of fail, every run: the edit is still caught
+        assert local_gates.run(str(branch), phase="verify", target="main", gates=[loud])["failed"]["edited"]
+        _git(branch, "checkout", "-q", "--", "README.md")
+    (branch / "out.lock").chmod(0o600)  # let pytest clean up
+
+
+def test_an_edit_is_caught_from_a_subdirectory(branch):
+    g = _gate("edit", cmd=f"{PY} -c \"open('tool.py', 'a').write('y = 2')\"")
+    res = local_gates.run(str(branch / "scripts"), phase="verify", target="main", gates=[g])
+    assert not res["ok"] and res["failed"]["edited"]
+
+
+def test_a_gate_that_git_rms_a_tracked_file_is_an_edit(branch):
+    g = _gate("gitrm", cmd="git rm -q README.md")
+    res = local_gates.run(str(branch), phase="verify", target="main", gates=[g])
+    assert not res["ok"] and res["failed"]["edited"]
+
+
+def test_failure_text_keeps_the_untracked_note_for_an_edited_gate():
+    f = {"name": "fmt", "result": "fail", "rc": 0, "edited": True, "untracked": ["scratch.py"], "tail": "x"}
+    text = local_gates.failure_text({"failed": f})
+    assert "changed files in the worktree" in text and "scratch.py" in text
+
+
+def test_a_failing_gates_own_output_isnt_blamed_as_a_scratch_file(branch, gl_home):
+    _lifecycle(gl_home, f"- `unit` — `{PY} -c \"open('report.xml', 'w').write('x'); raise SystemExit(1)\"`")
+    res = orchestrate.local_gate_failure(_row(branch))
+    assert res["failed"]["name"] == "unit" and "untracked" not in res["failed"]
+    assert "report.xml" not in local_gates.failure_text(res)

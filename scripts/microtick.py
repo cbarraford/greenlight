@@ -224,8 +224,12 @@ def run_tick(path: str, timeout: float) -> int:
     try:
         return p.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(p.pid, signal.SIGKILL)
+        try:
+            import auto  # noqa: PLC0415 - heavy, and only a timed-out tick needs it
+            auto.kill_process_tree(p.pid)  # every descendant's group too: a local gate runs in its own session
+        except Exception:  # noqa: BLE001 - the tick's own group still dies
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
         p.wait()
         return 124
 

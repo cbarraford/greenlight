@@ -46,7 +46,8 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - Spans (`cmd`, `scan`, `audit`, `chat_turn`, `decide`) carry `secs` and either `ok: true` or `err` (exception type),
   `msg_class` (`auth`, `rate_limit`, `timeout`, `network`, `not_found`, …) and `where` (`file.py:line:func`, our frames only).
 - `local_gate` (local_gates.py, a lifecycle's `## Local Checks` run before any LLM audit or fresh verifier): `on` (`push`/`verify`),
-  `result` (`pass`/`fail`/`timeout`/`skipped`), `rc`, `cached` and `name_h`; never the command or its output.
+  `result` (`pass`/`fail`/`timeout`/`skipped`/`budget`, `invalid` with `n` unparsable lines, `dirty` when orchestrate
+  skips a dirty worktree), `rc`, `cached`, `edited` and `name_h`; never the command or its output.
 - Point events: `script` and `phase` (orchestrator steps), `orch` / `adopt` / `cleanup` (what a tick did), `guard` (`guard`: `routing`,
   `concurrency`, `quota` or `watchdog`; `did`: what it did), `automation`,
   `ping`, `dash_error`, and `uncaught` (a script's crash, with `err` and `where`).
