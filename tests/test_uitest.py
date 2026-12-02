@@ -434,6 +434,39 @@ def verify_native_stats(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     print("ok  Stats sheet driven by native clicks and keys: focus kept, Tab wraps, Escape closes, shot drawn")
 
 
+def verify_floor_handoff(ui1: uitest.UITestSession) -> None:
+    """A plain floor switch carries the workspace: up rings the Basement tab's workspace in Center; down shows the tab of
+    the one Center has ringed, and opens nothing for one without a tab."""
+    pucks = ui1.eval("dashboard", "ui.snap.pucks.map(p => [p.name, p.path])")["result"]
+    path_of = dict(pucks)
+    fix, metrics = path_of["fix-auth"], path_of["add-metrics"]
+    for ws in (fix, metrics):  # each gets a tab; the Basement ends on add-metrics's
+        assert ui1.action("openWorkspace", path=ws)["ok"]
+        ui1.wait_for("terminal", f"window.term.focusInfo().path === {ws!r}", timeout=10)
+    wait_state(ui1, lambda st: not st["upstairs"], "down to the Basement")
+    time.sleep(1.0)  # openWorkspace from Center rides down (0.6 s): let it land before the cut back up
+    assert ui1.action("floor", to="center")["ok"]
+    ui1.wait_for("dashboard", "document.activeElement?.dataset?.name === 'add-metrics'", timeout=10)
+    print("ok  up: Center rings the Basement tab's workspace (add-metrics)")
+    assert ui1.eval("dashboard", f"mc.ringPath({fix!r})")["result"] is True
+    assert ui1.action("floor", to="basement")["ok"]
+    ui1.wait_for("terminal", f"window.term.focusInfo().path === {fix!r}", timeout=10)
+    print("ok  down: the Basement shows the ringed workspace's tab (fix-auth)")
+    tabbed = set(ui1.eval("terminal", "tabs.map(t => t.ws)")["result"])
+    bare = next((p for _, p in pucks if p not in tabbed), None)
+    assert ui1.action("floor", to="center")["ok"]
+    if bare:
+        count = ui1.eval("terminal", "tabs.length")["result"]
+        assert ui1.eval("dashboard", f"mc.ringPath({bare!r})")["result"] is True
+        assert ui1.action("floor", to="basement")["ok"]
+        time.sleep(1)
+        assert ui1.eval("terminal", "[term.focusInfo().path, tabs.length]")["result"] == [fix, count], "a workspace with no tab opened one"
+        print("ok  down: a ringed workspace with no tab opens nothing")
+        assert ui1.action("floor", to="center")["ok"]
+    else:
+        print("skip no-tab handoff: every fixture workspace has a tab")
+
+
 def main() -> None:
     if sys.platform != "darwin":
         print("skip test_uitest.py (macOS only)")
@@ -473,6 +506,7 @@ def main() -> None:
         assert_png(s_center)
         print(f"ok  Greenlight Center rendered live dash.py pucks & captured screenshot ({r['width']}x{r['height']}, {r['bytes']} bytes)")
 
+        verify_floor_handoff(ui1)
         verify_native_stats(ui1, shot_dir)
 
         # 3. Chat send -> stub reply -> clear -> toggleChat, plus Inbox ping -> confirm -> clear -> close

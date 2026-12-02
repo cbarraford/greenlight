@@ -361,8 +361,10 @@ final class UITestServer {
             case "floor":
                 let to = req["to"] as? String ?? "basement"
                 if to == "center" || to == "greenlight" {
+                    if !app.upstairs { app.followUp() }  // as the app's own switches up: Center rings the tab's workspace
                     app.show()
                 } else {
+                    app.followDown()  // as ⌘⇧T: the Basement shows Center's workspace's tab, if it has one
                     app.wantFloor = to
                     (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.opens", [to, !app.termWindow.isVisible])  // as the app's own floor switches
                     app.basement()
