@@ -1115,7 +1115,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let self, self.capture == nil, let tv = e.window?.firstResponder as? NSTextView,
                   let c = tv.isDescendant(of: self.chat) ? self.greenlight : self.l1s.values.first(where: { tv.isDescendant(of: $0.chat) })?.c else { return e }
             if paste, !c.editingName && !c.inboxOpen && !c.settingsOpen && c.replyingTo == nil, c.pasteFiles() { return nil }  // in the composer only  // ⌘V of files or an image attaches them
-            if c.voice.on && !c.voice.transcript { return e }  // the stage's quick-type bar (#14): no composer history or vim keys there
+            if c.voice.on { return e }  // the stage's quick-type bar (#14): no composer history or vim keys there
             if c.historyKey(e, tv) {  // ↑↓ / ⌃R history and readline keys, ahead of vim (whose ⌃R would be redo)
                 guard c.toEnd else { return nil }
                 c.toEnd = false

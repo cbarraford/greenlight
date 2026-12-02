@@ -1552,7 +1552,7 @@ struct StageTranscript: View {
             .onAppear { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after layout, or it lands short
             .onChange(of: c.msgs.count) { sv.scrollTo("bottom") }
             .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom") }
-        }
+        }.id(c.look)
     }
 }
 
