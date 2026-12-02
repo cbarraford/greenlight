@@ -284,6 +284,17 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
         check("voice: every stage call carries thinking motion, and turning it off mid-load corrects the queued one",
               carried && v.stageQueued.map { $0.hasSuffix("dataset.motion = 'off';") } ?? false)
     }
+    do {  // Settings ▸ Thinking visual: Phyllotaxis by default and for an unknown saved id, stored, and carried by every stage call
+        let saved = ud.object(forKey: "thinkingVisual"); defer { ud.set(saved, forKey: "thinkingVisual") }
+        ud.set("needles", forKey: "thinkingVisual")
+        let v = Voice(), fallback = v.thinkingVisual == .phyllotaxis && v.motionVars.contains("dataset.visual = 'phyllotaxis'")
+        v.wait("One minute", "x")
+        v.thinkingVisual = .flow
+        check("voice: thinking visual falls back to phyllotaxis, is stored, and a change reaches the queued stage call",
+              fallback && ud.string(forKey: "thinkingVisual") == "flow" && Voice().thinkingVisual == .flow
+              && (v.stageQueued.map { $0.hasSuffix(v.motionVars) && $0.contains("dataset.visual = 'flow';") } ?? false)
+              && ThinkingVisual.allCases.map(\.name) == ["Phyllotaxis", "Murmuration", "Prime sieve", "Contour lines", "Flow field"])
+    }
     do {  // reactive field payload: floor priority (speaking > thinking > muted > listening), clamped & rounded energy
         let sp = voiceFXPayload(speaking: true, thinking: true, micMuted: true, youLevel: 0.8, chiefLevel: 0.642)
         let th = voiceFXPayload(speaking: false, thinking: true, micMuted: false, youLevel: 0.7, chiefLevel: 0.4)

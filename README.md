@@ -83,7 +83,7 @@ Chief's board lists the workspaces on other hosts that run greenlight too: `conf
 
 **Verbose activity** (Settings › Chat & voice, off by default) adds a live log above the chat's message box: Chief's every command with its output and thinking, each workspace agent's state, and every move Greenlight makes.
 
-**Thinking motion** (Settings › Chat & voice › Voice mode, on by default): while Chief works in voice mode, a field of needles drifts on the stage and falls into step as the answer arrives, landing as the lines of what it shows. Turn it off for a still stage; Reduce Motion keeps it still either way.
+**Thinking motion** (Settings › Chat & voice › Voice mode, on by default): while Chief works in voice mode, a field of needles drifts on the stage and falls into step as the answer arrives, landing as the lines of what it shows. Turn it off for a still stage; Reduce Motion keeps it still either way. **Thinking visual**, just under it, picks what plays while Chief works: Phyllotaxis (the default), Murmuration, Prime sieve, Contour lines or Flow field, each tile a live preview.
 
 ## Configuration
 
