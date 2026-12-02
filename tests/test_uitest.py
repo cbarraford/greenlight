@@ -428,7 +428,8 @@ def main() -> None:
 
     shot_dir = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-shots-"))
     shot_dir.mkdir(parents=True, exist_ok=True)
-    binary = Path(os.environ["UITEST_BINARY"]) if os.environ.get("UITEST_BINARY") else uitest.build_test_binary()
+    env_bin = os.environ.get("UITEST_BINARY", "").strip()
+    binary = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else uitest.build_test_binary()
 
     # Launch TWO concurrent instances simultaneously (default + adversarial) to verify parallel isolation
     with (

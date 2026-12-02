@@ -1262,6 +1262,8 @@ def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
         return False
     try:
         import microtick  # noqa: PLC0415
+        if microtick.config().get("verify") is False:
+            return False
         rec = microtick.enqueue(ws_path, reason="verify", blocking=False, immediate=True)
         if not rec:
             return False

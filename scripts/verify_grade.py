@@ -112,8 +112,15 @@ def thresholds(config: dict[str, Any] | None = None) -> dict[str, float]:
     return {"pass_avg": round(pass_avg, 2), "floor": round(floor, 2)}
 
 
+def _norm_rel_path(rel: str) -> str:
+    p = rel.replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
 def _file_categories(rel: str) -> set[str]:
-    p = rel.replace("\\", "/").lstrip("./")
+    p = _norm_rel_path(rel)
     if p.startswith(("app/Sources/", "app/Tests/", "app/Tools/")) or p in ("app/build.sh", "app/bundle.sh", "app/release.sh"):
         return {"swift"}
     if (p.startswith(("app/", "brand/")) and p.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and p.endswith(".cjs")):
@@ -122,7 +129,7 @@ def _file_categories(rel: str) -> set[str]:
         return {"macos"}
     if (p.startswith(("scripts/", "tests/")) and p.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or p.endswith(".sh"):
         return {"python"}
-    if p.endswith((".md", ".txt", ".json", ".toml", ".yml", ".yaml")):
+    if p.endswith((".md", ".txt", ".rst", ".json", ".toml", ".yml", ".yaml")):
         return {"docs"}
     return {"python"}
 
@@ -162,6 +169,7 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
         "tiers": sorted(cats),
         "needs_mac": has_swift or has_web or has_macos,
         "ux_required": ux_required,
+        "pure_docs": is_pure_docs_diff(files or []),
         "required_gates": dedup_gates,
         "required_dimensions": req_dims,
         "file_count": len([f for f in (files or ()) if isinstance(f, str) and f.strip()]),
@@ -170,10 +178,8 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
 
 def is_pure_docs_diff(files: list[str]) -> bool:
     """True when a non-empty diff touches only pure documentation files (.md/.txt/.rst outside app/brand/prompts/lifecycles/.github)."""
-    cleaned = [f.replace("\\", "/").lstrip("./").strip() for f in (files or ()) if isinstance(f, str) and f.strip()]
+    cleaned = [_norm_rel_path(f) for f in (files or ()) if isinstance(f, str) and f.strip()]
     if not cleaned:
-        return False
-    if classify_diff(cleaned)["tier"] != "docs":
         return False
     for p in cleaned:
         if p.startswith((".github/", ".githooks/", "app/", "brand/", "prompts/", "lifecycles/", "scripts/", "tests/")):
@@ -366,10 +372,14 @@ def grade_bundle(
     uncalibrated = False
 
     norm_gates = normalize_gates(bundle.get("gates"))
+    truncated_diff = isinstance(bundle.get("file_count"), int) and bundle["file_count"] > len(diff_files)
+    is_docs_bundle = bundle["pure_docs"] is True if isinstance(bundle.get("pure_docs"), bool) else (
+        not truncated_diff and is_pure_docs_diff(diff_files)
+    )
     docs_fasttrack = (
         tier == "docs"
         and not scores
-        and is_pure_docs_diff(diff_files)
+        and is_docs_bundle
         and not (bundle.get("scenarios") or ())
         and not (bundle.get("defects") or ())
         and not (bundle.get("unproven") or ())

@@ -134,19 +134,23 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
 
     ci_payload = json.dumps({
         "check_runs": [
-            {"name": "python-and-lint", "status": "completed", "conclusion": "success"},
-            {"name": "js-playwright (chromium)", "status": "completed", "conclusion": "success"},
-            {"name": "macos-swift", "status": "completed", "conclusion": "failure"},
-            {"name": "pending-job", "status": "in_progress", "conclusion": None},
+            {"id": 10, "name": "python-and-lint", "status": "completed", "conclusion": "success"},
+            {"id": 11, "name": "js-playwright (chromium)", "status": "completed", "conclusion": "success"},
+            {"id": 12, "name": "js-playwright (webkit)", "status": "completed", "conclusion": "success"},
+            {"id": 13, "name": "js-playwright (webkit)", "status": "completed", "conclusion": "failure"},
+            {"id": 14, "name": "macos-swift", "status": "completed", "conclusion": "failure"},
+            {"id": 15, "name": "pending-job", "status": "in_progress", "conclusion": None},
         ]
     })
     with mock.patch.object(tryout.shutil, "which", return_value="/usr/bin/gh"), \
          mock.patch("subprocess.run", side_effect=[
+             subprocess.CompletedProcess(["git"], 0, f"{sha}\n", ""),  # rev-parse HEAD
              subprocess.CompletedProcess(["git"], 0, "", ""),  # status --porcelain (clean)
              subprocess.CompletedProcess(["git"], 0, "https://github.com/acme/greenlight.git\n", ""),
              subprocess.CompletedProcess(["gh"], 0, ci_payload, ""),
          ]):
         green = tryout.fetch_green_ci_checks(repo, sha)
+    # Newer failed webkit run (#13) must override older green run (#12).
     assert green == {"python-and-lint", "js-playwright (chromium)"}
 
     reusable = tryout.ci_reusable_gates(green | {"CustomCheck"}, {"ci_check_map": {"customcheck": ["test-webkit"]}})
@@ -223,6 +227,26 @@ def test_local_slots_default_jobs_batching_and_multislot_lock(isolated, tmp_path
     monkeypatch.setenv("GREENLIGHT_TEST_LOCK_SLOTS", "3")
     assert rpt.default_lock_slots("make test-py") == 3
     monkeypatch.delenv("GREENLIGHT_TEST_LOCK_SLOTS", raising=False)
+
+    # _batch_pytest_files isolates files that mutate os.environ['GREENLIGHT_HOME'] at top level.
+    mutator = tmp_path / "test_mutator.py"
+    mutator.write_text("import os\nos.environ['GREENLIGHT_HOME'] = '/tmp/x'\ndef test_ok(): pass\n")
+    batches_iso = rpt._batch_pytest_files([*files, mutator], workers=2)
+    assert [mutator] in batches_iso
+
+    # High-core Linux browser lock uses separate lock path from test-py slot 0 so parallel gates don't serialize.
+    with mock.patch.object(rpt.sys, "platform", "linux"), \
+         mock.patch.object(rpt.os, "cpu_count", return_value=48), \
+         mock.patch.object(rpt, "_host_ram_gb", return_value=128.0):
+        assert rpt._lock_path(0, browser=True).name != rpt._lock_path(0, browser=False).name
+
+    # Real >200KB stdout in _run_gate_cancellable does not deadlock pipe buffers.
+    bigrepo = tmp_path / "bigrepo"
+    bigrepo.mkdir()
+    big_out = [sys.executable, "-c", "print('A' * 250000)"]
+    with mock.patch.dict(tryout.GATE_CMDS, {"lint": big_out, "test-py": big_out}):
+        b_big = tryout.exec_local(bigrepo, tmp_path / "bigout", ["lint", "test-py"], "python", tmp_path / "locks-big", min_free_gb=0.01)
+    assert b_big["ok"] and len(b_big["gates"]) == 2
 
     # Multi-slot host_test_lock allows 2 concurrent runs when slots=2, and queues a 3rd.
     monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(tmp_path / "multi.lock"))
@@ -308,14 +332,31 @@ def test_hybrid_concurrency_parallel_local_gates_and_fail_fast(isolated, tmp_pat
         b_noff = tryout.exec_local(repo, tmp_path / "noff", ["typecheck", "test-swift"], "swift", tmp_path / "locks", min_free_gb=0.01, fail_fast=False)
         assert not b_noff["ok"] and ran_ff == ["typecheck", "test-swift"]
 
-    # Swift build dedupe env + uitest.py warm module cache + UITEST_BINARY reuse.
+    # Swift build dedupe env + uitest.py warm module cache + UITEST_BINARY only when producer gate runs.
     with mock.patch.object(tryout.sys, "platform", "darwin"):
-        senv = tryout._swift_gate_env(tmp_path / "out", tmp_path / "locks" / "cpu", ["typecheck", "test-swift"], False)
+        senv = tryout._swift_gate_env(tmp_path / "bin", tmp_path / "locks" / "cpu", ["typecheck", "test-swift"], False)
         assert senv["GREENLIGHT_SWIFT_EMIT_BIN"] == "1"
         assert senv["UITEST_BINARY"].endswith("Greenlight-test")
         assert "swift-module-cache" in senv["GREENLIGHT_SWIFT_MODULE_CACHE"]
+        # test-ui alone (no producer gate) must NOT export a non-existent UITEST_BINARY.
+        senv_ui = tryout._swift_gate_env(tmp_path / "bin", tmp_path / "locks" / "gui", ["test-ui"], True)
+        assert "UITEST_BINARY" not in senv_ui and "GREENLIGHT_SWIFT_MODULE_CACHE" in senv_ui
     with mock.patch.object(tryout.sys, "platform", "linux"):
-        assert tryout._swift_gate_env(tmp_path / "out", tmp_path / "locks", ["typecheck"], False) == {}
+        assert tryout._swift_gate_env(tmp_path / "bin", tmp_path / "locks", ["typecheck"], False) == {}
+
+    # Cached Mac gates + want_screenshots still splits loc_gates locally and runs remote screenshots in parallel.
+    fake_ui_plan = {
+        "tier": "web", "tiers": ["python", "web"], "needs_mac": True, "ux_required": True,
+        "required_gates": ["lint", "test-webkit"], "required_dimensions": ["goal_fit", "ux_craft"],
+        "cwd": str(repo), "sha": "abc1234567", "base": "origin/main", "host": "mini",
+        "files": ["scripts/a.py", "app/dashboard.html"], "scenarios": [], "pure_docs": False, "file_count": 2,
+    }
+    with mock.patch.object(tryout, "make_plan", return_value=fake_ui_plan), \
+         mock.patch.object(tryout, "_resolve_cached_gates", return_value=({"test-webkit": {"name": "test-webkit", "ok": True, "cached": True}}, ["lint"])), \
+         mock.patch.object(tryout, "exec_local", return_value={"ok": True, "gates": [{"name": "lint", "ok": True}], "defects": [], "unproven": [], "screenshots": [], "telemetry": {}}) as m_loc2, \
+         mock.patch.object(tryout, "_run_remote_tryout", return_value={"ok": True, "gates": [], "defects": [], "unproven": [], "screenshots": ["/tmp/s.png"], "telemetry": {}}) as m_rem2:
+        b_hyb2 = tryout.run_tryout(cwd=repo, host="mini", want_screenshots=True, out_dir=str(tmp_path / "hyb2"))
+    assert b_hyb2["ok"] and m_loc2.called and m_rem2.called and m_rem2.call_args.args[3] == []
 
     # uitest._swift_module_cache respects GREENLIGHT_SWIFT_MODULE_CACHE.
     custom_mc = tmp_path / "modcache"
@@ -380,14 +421,33 @@ def test_docs_fasttrack_and_prebake_orchestration(isolated, tmp_path, monkeypatc
     home, tryout, _, vg, orch, gl, microtick, _ = isolated
     import ws_state
 
-    # Pure docs diff classifier: docs only vs config/code/prompts/workflows.
-    assert vg.is_pure_docs_diff(["README.md", "docs/guide.md", "CHANGELOG.txt"]) is True
+    # Pure docs diff classifier: docs only vs config/code/prompts/workflows/.github/.githooks/.rst.
+    assert vg.is_pure_docs_diff(["README.md", "docs/guide.md", "CHANGELOG.txt", "docs/api.rst"]) is True
+    assert vg.classify_diff(["docs/api.rst"])["tier"] == "docs"
     assert vg.is_pure_docs_diff([]) is False
     assert vg.is_pure_docs_diff(["README.md", ".github/workflows/tests.yml"]) is False
+    assert vg.is_pure_docs_diff([".github/PULL_REQUEST_TEMPLATE.md"]) is False
+    assert vg.is_pure_docs_diff([".githooks/README.md"]) is False
     assert vg.is_pure_docs_diff(["pyproject.toml"]) is False
     assert vg.is_pure_docs_diff(["prompts/verify.md"]) is False
     assert vg.is_pure_docs_diff(["brand/DESIGN.md"]) is False
     assert vg.is_pure_docs_diff(["scripts/tryout.py"]) is False
+
+    # Truncated >60-file diff must NOT fast-track as pure docs.
+    gb_trunc = vg.grade_bundle({
+        "tier": "docs",
+        "diff_files": [f"docs/f{i}.md" for i in range(60)],
+        "file_count": 61,
+        "gates": [{"name": "lint", "ok": True, "secs": 1.0}],
+    })
+    assert gb_trunc["provider"] != "docs-fasttrack"
+
+    # External repo with Makefile containing `lint:` only (no `test-py:`) does NOT support tryout pre-bake.
+    ext_repo = tmp_path / "ext-repo"
+    ext_repo.mkdir()
+    (ext_repo / "Makefile").write_text("lint:\n\t@true\n")
+    assert orch._repo_supports_tryout(ext_repo, ["lint", "test-py"]) is False
+    assert orch._repo_supports_tryout(ext_repo, ["lint"]) is True
 
     # grade_bundle fast-tracks pure docs bundle without calling decide.batch.
     gb = vg.grade_bundle({
@@ -509,6 +569,13 @@ def test_verify_records_immediate_microtick_and_prompts_lifecycle_contract(isola
          mock.patch.object(gl.subprocess, "Popen") as m_popen:
         assert gl._trigger_verify_microtick("acme/repo", 42, spawn=True) is True
     assert m_popen.called and "microtick.py" in str(m_popen.call_args.args[0][1]) and "drain" in m_popen.call_args.args[0]
+
+    # Respects config.json microticks.verify: false opt-out.
+    (home / "config.json").write_text(json.dumps({"microticks": {"verify": False}}))
+    monkeypatch.setattr(microtick, "_cfg_cache", None)
+    assert gl._trigger_verify_microtick("acme/repo", 42, spawn=True) is False
+    (home / "config.json").unlink()
+    monkeypatch.setattr(microtick, "_cfg_cache", None)
 
     # prompts/verify.md uses only valid dash placeholders, and lifecycles/greenlight.md round-trips.
     verify_md = (ROOT / "prompts" / "verify.md").read_text()

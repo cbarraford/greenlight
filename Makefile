@@ -57,16 +57,16 @@ test-webkit: ## page tests on WebKit (matches macOS WKWebView), side by side
 	BROWSER=webkit $(PY) scripts/run_js_tests.py
 
 test-swift: ## compile and run offline Swift unit + vim tests (macOS)
-	@mkdir -p "$(SWIFT_MODULE_CACHE)"; \
+	@set -e; mkdir -p "$(SWIFT_MODULE_CACHE)"; \
 	if [ -n "$${UITEST_BINARY:-}" ] && [ -x "$${UITEST_BINARY:-}" ]; then \
 		bin="$$UITEST_BINARY"; \
 	elif [ -n "$${UITEST_BINARY:-}" ]; then \
 		mkdir -p "$$(dirname "$$UITEST_BINARY")"; \
-		$(SWIFTC) -Onone -DGREENLIGHT_TESTS -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$UITEST_BINARY" && \
+		$(SWIFTC) -Onone -DGREENLIGHT_TESTS -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$UITEST_BINARY"; \
 		bin="$$UITEST_BINARY"; \
 	else \
 		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-		$(SWIFTC) -Onone -DGREENLIGHT_TESTS -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$tmp/Greenlight-test" && \
+		$(SWIFTC) -Onone -DGREENLIGHT_TESTS -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$tmp/Greenlight-test"; \
 		bin="$$tmp/Greenlight-test"; \
 	fi; \
 	"$$bin" --unittest && \

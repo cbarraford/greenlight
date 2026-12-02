@@ -423,8 +423,11 @@ def as_builder_fix(r, res):
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
+_MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
+
+
 def _repo_supports_tryout(path, gates):
-    """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with matching tryout gate target(s)."""
+    """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every required tryout target."""
     root = Path(path)
     if (root / ".greenlight-tryout.json").is_file():
         return True
@@ -435,8 +438,11 @@ def _repo_supports_tryout(path, gates):
         text = makefile.read_text(errors="replace")
     except OSError:
         return False
-    targets = [g for g in (gates or ()) if g in ("lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui")]
-    return any(re.search(rf"^{re.escape(t)}\s*:", text, re.M) for t in (targets or ["lint"]))
+    req = list(gates or ())
+    if not req:
+        return False
+    targets = [g for g in req if g in _MAKEFILE_TRYOUT_GATES]
+    return len(targets) == len(req) and all(re.search(rf"^{re.escape(t)}\s*:", text, re.M) for t in targets)
 
 
 def as_tryout_builder_fix(r, bundle):
@@ -469,25 +475,24 @@ def prebake_tryout(r):
     try:
         import local_gates  # noqa: PLC0415
         import tryout  # noqa: PLC0415
-        import verify_grade  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return None
         if local_gates.dirty(path) is not False:
             return None
         _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
-        if _gate_deadline - time.monotonic() < 30:
+        budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
+        if budget < 30:
             return None
         target = mr.get("target_branch") or ""
         base = local_gates.base_ref(path, target) or (f"origin/{target}" if target else "origin/main")
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
-        files = plan.get("files") or []
-        pure_docs = verify_grade.is_pure_docs_diff(files) and not (plan.get("scenarios") or ())
+        pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
         want_shots = bool(plan.get("ux_required")) and bool(tryout.configured_hosts(tryout.load_config(path))) and not pure_docs
         bundle = tryout.run_tryout(
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
-            fail_fast=True, goal=r.get("goal") or mr.get("title") or "",
+            fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
         )
         return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs}
     except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
@@ -498,7 +503,9 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
     """Auto-verify a pure docs-tier diff when hard gates are green, skipping a full LLM verifier session."""
     mr = r.get("mr") or {}
     sha, iid, proj = mr.get("sha") or "", mr.get("iid"), r.get("project")
-    if not (proj and iid and sha and bundle.get("ok") and not bundle.get("defects") and not bundle.get("unproven")):
+    gates = [g for g in (bundle.get("gates") or ()) if isinstance(g, dict)]
+    if not (proj and iid and sha and gates and all(g.get("ok") for g in gates)
+            and bundle.get("ok") and not bundle.get("defects") and not bundle.get("unproven")):
         return None
     rec = greenlight.verify_record(
         proj, iid, "auto", sha=sha,
