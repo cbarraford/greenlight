@@ -1116,27 +1116,34 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: reply, choose, submit, stale-backend, reset, DWIM error/retry, and stop/queue flows",
           validReplyAnswered && expiredRecorded && staleNoteHit && resetCleared && errToast?.failed == true && retryMsg && queuedWhileBusy && stoppedMsg)
 
-    // 9a. An inbox ping's reply goes to the Chief on the host that asked it, not the host the chat is switched to
-    var sends = [String]()
-    sshOverride = { remote, h, _, onLine, onExit in
-        if remote.contains("chat.py send") { sends.append(h); onLine(#"{"e":"done","ok":true,"text":"ok"}"#) }
+    // 9a. An inbox ping's reply goes to the Chief on the host that asked it, not the host the chat is switched to, as the bare
+    // reply decisions.heard matches there: this chat's focus, --done buttons and --only scope stay for this chat's next turn
+    var sends = [(host: String, remote: String, stdin: String)]()
+    sshOverride = { remote, h, stdin, onLine, onExit in
+        if remote.contains("chat.py send") { sends.append((h, remote, stdin)); onLine(#"{"e":"done","ok":true,"text":"ok"}"#) }
         onExit(0)
         return Process()
     }
     _ = spin { mainC.clearing == 0 && mainC.run == nil }
     mainC.chatHost = "local"
+    mainC.focus = "the ledger window"; mainC.focusSent = ""; mainC.doneSince = ["Merge #7: ok"]
+    let oldScope = mainC.scope; mainC.scope = { #"["ledger"]"# }
     var remotePing = Question(text: "ws: verifier uncertain", options: ["proceed", "leave it"], ping: true, key: "ws"); remotePing.host = "srv"
-    let oldPing = Question(text: "old: merge?", options: ["merge now", "keep waiting"], ping: true, key: "old")  // saved before `host`
+    let oldPing = Question(text: "old: merge?", options: ["merge now", "keep waiting"], ping: true, key: "old")  // saved before `host`: the backend's
     mainC.questions += [remotePing, oldPing]
     mainC.answer(remotePing, "proceed")
     let notedThere = mainC.msgs.contains { $0.text.hasPrefix("Answered on srv") }
     _ = spin { mainC.run == nil }
+    let bare = sends.first.map { $0.stdin == "(Replying to your question: \"ws: verifier uncertain\")\nproceed" &&
+        !$0.remote.contains("--only") && !$0.remote.contains("--done") } ?? false
+    let stateKept = mainC.focusSent == "" && mainC.doneSince == ["Merge #7: ok"]
     mainC.answer(oldPing, "merge now")
     _ = spin { mainC.run == nil }
     mainC.send("plain chat")
     _ = spin { mainC.run == nil }
-    check("core: a ping's reply runs on the host that asked (\(sends)); a ping without a host and plain chat stay on chatHost",
-          sends == ["srv", "local", "local"] && notedThere)
+    mainC.scope = oldScope
+    check("core: a ping's reply runs bare on the host that asked (\(sends.map(\.host))); a ping without a host and plain chat stay here",
+          sends.map(\.host) == ["srv", host, "local"] && notedThere && bare && stateKept && sends.last?.remote.contains("--only") == true)
 
     // 9b. Turns that outlive the app: the "turn" id is kept until the reply, a dropped connection follows the turn again,
     // a relaunch picks it up (or notes it's gone), and quitting leaves it for the next launch

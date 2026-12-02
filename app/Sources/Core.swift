@@ -698,7 +698,7 @@ final class Core: ObservableObject {
         }
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         // a ping's reply goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
-        if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text, on: q.ping ? q.host : nil) }
+        if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text, on: q.ping ? q.host ?? host : nil) }
         if !doSend && text == "(dismissed)" && !selftest, let d = try? JSONSerialization.data(withJSONObject: dismissal(q)) {
             ssh("\(py)/decisions.py dismiss", stdin: String(decoding: d, as: UTF8.self))  // the ✕: autonomy.py's gate counts it against its kind
         }
@@ -966,7 +966,11 @@ final class Core: ObservableObject {
         let h = target ?? chatHost
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
         msgs.append(Msg(.you, you))
-        if h != chatHost { msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked.")) }
+        if h != chatHost {  // the asking host's Chief gets the bare reply decisions.heard matches: not this chat's hexes, focus, --done or --only
+            msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked."))
+            let r = Run(shown ?? text, on: h); r.spoken = spoken
+            return start(r, chatSend(on: h, scoped: false), tellDone: false, stdin: text)
+        }
         var payload = voice.on ? voiceNote + text : text
         let new = attached.filter { !$0.sent }  // each docked hex goes over once; the chat session keeps it
         if !new.isEmpty {
@@ -1024,8 +1028,8 @@ final class Core: ObservableObject {
     // these. nil: every project (none picked, or no window up: you're in the menubar alone). App.pickScope.
     var scope: () -> String? = { nil }
     var chatSend: String { chatSend(on: chatHost) }
-    func chatSend(on h: String) -> String {
-        let only = scope().map { " --only \(shellQuote($0))" } ?? ""
+    func chatSend(on h: String, scoped: Bool = true) -> String {
+        let only = (scoped ? scope() : nil).map { " --only \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(activeChatFallbacks, explicit: modelFallbacks != nil)
         let peers = isLocalHost(h) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
         return "\(peers)\(chief(on: h)) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
@@ -1448,8 +1452,7 @@ final class Core: ObservableObject {
         }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil)
-        q.host = host  // tailOutbox reads the outbox on `host`
-        // ponytail: a ping saved before this field (host nil) still replies to chatHost, as before; it ages out of the inbox
+        q.host = host  // tailOutbox reads the outbox on `host`; a ping saved before this field answers there too (answer())
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid
             questions.append(q)
