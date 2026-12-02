@@ -271,13 +271,13 @@ final class Voice: NSObject, ObservableObject {
             guard let self, self.on, n.object as AnyObject? === self.engine else { return }  // a headset in or out: the engine stopped itself
             self.restart()
         }
-        // On pinDevices' aggregate the side left on System default no longer follows it by itself: a new default restarts onto it
+        // On pinDevices' one device the side left on System default no longer follows it by itself: a new default restarts onto it
         // (only for a side that isn't picked; a headset changes both defaults at once, so the two come as one restart)
         defaultsObs = NotificationCenter.default.addObserver(forName: AudioDevices.defaultsChanged, object: nil, queue: .main) { [weak self] n in
             let side: AudioPick = n.userInfo?["input"] as? Bool == true ? .input : .output
-            guard let self, self.on, self.duplex != nil, side.connected == nil else { return }
+            guard let self, self.on, self.joined, side.connected == nil else { return }
             self.defaultsRestart?.cancel()
-            let w = DispatchWorkItem { [weak self] in if let self, self.on, self.duplex != nil { self.restart() } }
+            let w = DispatchWorkItem { [weak self] in if let self, self.on, self.joined { self.restart() } }
             self.defaultsRestart = w
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
         }
@@ -388,13 +388,14 @@ final class Voice: NSObject, ObservableObject {
             if mic != out { AudioHardwareDestroyAggregateDevice(id) }
             return liveLog.error("voice: couldn't move to the mic and the output")
         }
-        duplex = mic == out ? nil : id
+        duplex = mic == out ? nil : id; joined = true
         micTail = mic == out ? 0 : UInt32(audioChannels(mic, kAudioDevicePropertyScopeInput))  // the aggregate lists the output's inputs first
         if let old { AudioHardwareDestroyAggregateDevice(old) }
     }
     private var duplex: AudioObjectID?  // pinDevices' aggregate, while the engine is on it
     private var micTail = UInt32(0)  // on the aggregate, the mic's channels: the last of the engine's input
-    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micTail = 0 }
+    private var joined = false  // the unit is on one device pinDevices chose (the aggregate, or the mic that's also the output)
+    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micTail = 0; joined = false }
 
     func startEngine() throws {
         engine.stop()
