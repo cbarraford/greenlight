@@ -49,10 +49,11 @@ struct Floors: View {
     let go: (String) -> Void
     /// (floor, name, glyph): center = the mark, basement = terminal, pipe = a single pane.
     static let levels = [("greenlight", "Center", "hex"), ("basement", "Basement", "terminal"), ("pipe", "Pipe", "window")]
-    /// The track at its widest: Basement named at the largest Text size (17), the other two as glyphs. Fixed, so the project chip's
+    /// The track at its widest: Basement named at the largest Text size, the other two as glyphs. Fixed, so the project chip's
     /// clearance (floorBar) is set once.
     static let width: CGFloat = ceil(("Basement" as NSString).size(withAttributes:
-        [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * 17 / 13, weight: .medium)]).width) + 10 * 2 + 16 + 6 + 28 * 2 + DS.Space.s2 * 2
+        [.font: NSFont.systemFont(ofSize: DS.TypeRole.label.size * textSizes.upperBound / 13, weight: .medium)]).width)
+        + FloorSegment.padOn * 2 + FloorSegment.glyph + FloorSegment.gap + FloorSegment.minWidth * 2 + DS.Space.s2 * 2
     var body: some View {
         let _ = c.look
         HStack(spacing: DS.Space.s8) {
@@ -80,19 +81,26 @@ struct FloorSegments: View {
 }
 struct FloorSegment: View {
     let level: (String, String, String), on: Bool, dark: Bool, size: Double, pick: () -> Void
+    /// Its measures, shared with Floors.width: the named segment's padding, the glyph-only one's, glyph, gap and the narrowest.
+    static let padOn: CGFloat = 10, padOff: CGFloat = 6, glyph = DS.Space.s16, gap: CGFloat = 6, minWidth = DS.Layout.hitTargetPrimary
     @StateObject private var hover = Flag()  // not @State: see Config.swift
     var body: some View {
-        Button { hover.on = false; pick() } label: {  // a ride hides this window under the pointer: no exit event, so clear it here
-            HStack(spacing: 6) {
-                Image(nsImage: level.0 == "greenlight" ? GreenlightMark.image(.lit) : DSIcon.image(level.2, size: 16))
+        Button(action: pick) {
+            HStack(spacing: Self.gap) {
+                Image(nsImage: level.0 == "greenlight" ? GreenlightMark.image(.lit, size: Self.glyph) : DSIcon.image(level.2, size: Self.glyph))
                 if on { Text(level.1).font(ds(DS.TypeRole.label)) }
             }.foregroundColor(Color(on || hover.on ? DS.Palette.fgDefault : DS.Palette.fgMuted, dark: dark))
-                .padding(.horizontal, on ? 10 : 6).frame(minWidth: 28).frame(height: DS.Layout.controlHeightSm)
+                .padding(.horizontal, on ? Self.padOn : Self.padOff).frame(minWidth: Self.minWidth).frame(height: DS.Layout.controlHeightSm)
                 .background(RoundedRectangle(cornerRadius: DS.Radius.sm - DS.Space.s2)  // concentric: the track's radius less its padding
                     .fill(on ? Color(dark ? DS.Palette.elementActive : DS.Palette.bgSurface, dark: dark) : .clear)
                     .shadow(color: .black.opacity(on && !dark ? 0.08 : 0), radius: 1, y: 1))  // elevation 1, light only (§10.3)
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover.on = $0 }
+            // A window that hides under the pointer (a ride, by click or ⌘⇧T/⌘⇧G) sends no exit, so drop hover when one hides.
+            // ponytail: any window hiding clears every segment's hover; a still-hovered one re-lights on the next move.
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { n in
+                if let w = n.object as? NSWindow, !w.occlusionState.contains(.visible) { hover.on = false }
+            }
             .help("Go to \(level.1)").accessibilityLabel(level.1).accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
     }
 }
@@ -122,7 +130,7 @@ struct ProjectChip: View {
 /// Floors in a window's title bar, top right; the project chip in its middle.
 func floorBar(_ w: NSWindow, _ f: Floors) {
     let a = NSTitlebarAccessoryViewController(), h = NSHostingView(rootView: f)
-    h.frame = NSRect(x: 0, y: 0, width: Floors.width + devTagWidth + DS.Space.s8 + 2, height: 28)
+    h.frame = NSRect(x: 0, y: 0, width: Floors.width + devTagWidth + DS.Space.s8 + DS.Space.s2, height: 28)  // the trailing pad, and 2 of slack
     a.view = h; a.layoutAttribute = .trailing
     w.addTitlebarAccessoryViewController(a)
     guard let tb = w.standardWindowButton(.closeButton)?.superview else { return }  // the title bar itself: no accessory slot is centered

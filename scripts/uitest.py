@@ -9,7 +9,7 @@ CLI usage:
     python3 scripts/uitest.py start [--fixture default|empty|adversarial|scale|chaos|corrupt|projects|dual-host|rich-forge] [--binary PATH]
     python3 scripts/uitest.py ping       --socket SOCK
     python3 scripts/uitest.py state      --socket SOCK
-    python3 scripts/uitest.py action     --socket SOCK <name> [--to FLOOR] [--path P] [--text T] [--width W] [--height H]
+    python3 scripts/uitest.py action     --socket SOCK <name> [--to FLOOR|SIZE] [--path P] [--text T] [--width W] [--height H]
     python3 scripts/uitest.py eval       --socket SOCK --target dashboard|terminal|stage "<js>"
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"

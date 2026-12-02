@@ -564,7 +564,11 @@ let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? Strin
 let devDir = Bundle.main.object(forInfoDictionaryKey: "GreenlightDev") as? String
 /// A dev copy's workspace ("faster-qa"): on its menubar item and in its window bar, so you can tell the copies and Greenlight apart.
 let devName = devDir.map { URL(fileURLWithPath: $0).lastPathComponent }
-let devTagWidth: CGFloat = devName.map { min(190, ceil(($0 as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)]).width) + 44) } ?? 0  // the window bar's tag: 0 in Greenlight
+/// The window bar's "Dev" tag and its gap to the floors, at the largest Text size: the word, the hammer, Label's gap (8, measured),
+/// its padding and the HStack's s8. 0 in Greenlight.
+let devTagWidth: CGFloat = devName == nil ? 0 : ceil(("Dev" as NSString).size(withAttributes:
+    [.font: NSFont.systemFont(ofSize: DS.TypeRole.labelSm.size * textSizes.upperBound / 13, weight: .medium)]).width)
+    + iconSize(DS.TypeRole.labelSm.size, scaled: false) + 8 + DS.Space.s4 * 2 + DS.Space.s8
 /// A dev copy's extra ssh options to a host dev.py has a tunnel to: the tunnel's socket, so nothing connects in the copy's
 /// name and a firewall (Little Snitch) has no new app to ask about, however many copies there are. Empty otherwise.
 func devSsh(_ h: String) -> [String] {
@@ -723,7 +727,9 @@ var accentName = ud.string(forKey: "accentName").flatMap { n in accents.contains
 var accentSet: AccentSet { accents.first { $0.id == accentName } ?? accents[0] }
 var chatFont = ud.string(forKey: "chatFont") ?? "System"
 var codeFont = ud.string(forKey: "codeFont") ?? "SF Mono"
-var fontSize = ud.object(forKey: "fontSize") as? Double ?? 13
+/// Settings › Text size's range: the slider's, and the widest the window bar's floors are sized for (Floors.width).
+let textSizes: ClosedRange<Double> = 11...17
+var fontSize = min(textSizes.upperBound, max(textSizes.lowerBound, ud.object(forKey: "fontSize") as? Double ?? 13))
 
 // The app's native colours: the semantic tokens (§2) in the current appearance.
 var accent: Color { Color(accentSet.solid, dark: isDark) }

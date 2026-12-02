@@ -1274,7 +1274,7 @@ struct SettingsView: View {
             }
             row("Text size", "Chat, settings and terminal. The dashboard keeps its own size.") {
                 Text("A").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub).accessibilityHidden(true)
-                Slider(value: Binding(get: { fontSize }, set: { v in c.restyle { fontSize = v } }), in: 11...17, step: 1).frame(width: 140).accessibilityLabel("Text size")
+                Slider(value: Binding(get: { fontSize }, set: { v in c.restyle { fontSize = v } }), in: textSizes, step: 1).frame(width: 140).accessibilityLabel("Text size")
                 Text("A").font(sys(size: DS.TypeRole.title.size)).foregroundColor(sub).accessibilityHidden(true)
                 Text("\(Int(fontSize)) pt").font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).frame(width: 36, alignment: .trailing)
             }
