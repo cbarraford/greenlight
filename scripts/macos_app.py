@@ -20,12 +20,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import functools
 import json
 import os
 import plistlib
 import re
 import shutil
 import signal
+import socket
 import sys
 import time
 from pathlib import Path
@@ -264,8 +266,8 @@ def doctor(ws_path: str | Path = ".") -> dict[str, Any]:
             "tool": vm_tool or "none",
             **({} if vm_tool else {"fix": "brew install cirruslabs/cli/tart (optional: for isolated Tier-2 HID/TCC VM tests)"}),
         })
-    else:
-        mac_host = str(cfg.get("mac_host") or "").strip()
+    if sys.platform != "darwin" or resolve_mac_host(ws_path):
+        mac_host = resolve_mac_host(ws_path) if sys.platform == "darwin" else str(cfg.get("mac_host") or "").strip()
         if mac_host:
             import ios_bridge
 
@@ -287,11 +289,77 @@ def doctor(ws_path: str | Path = ".") -> dict[str, Any]:
 # ---- Remote Mac delegation helper
 
 
+LOCAL_HOSTS = frozenset({"local", "localhost", "127.0.0.1", "::1"})
+_LOOPBACK_RE = re.compile(r"127(?:\.\d{1,3}){3}")
+
+
+def _names_this_machine(name: str) -> bool:
+    bare = name.strip().lower().split("@")[-1]
+    if not bare or bare in LOCAL_HOSTS or _LOOPBACK_RE.fullmatch(bare):
+        return True
+    me = socket.gethostname().lower()
+    if me and bare.split(".")[0] in (me, me.split(".")[0]):
+        return True
+    with contextlib.suppress(OSError, UnicodeError):
+        return bare in {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None)}
+    return False
+
+
+@functools.lru_cache(maxsize=32)
+def _ssh_hostname(alias: str) -> str:
+    """The HostName ssh would connect to for `alias` (`ssh -G` only reads config, it never connects)."""
+    if alias.startswith("-"):
+        return ""
+    p = ios._run(["ssh", "-G", alias], timeout=5)
+    for line in (p.stdout or "").splitlines() if p.returncode == 0 else []:
+        k, _, v = line.partition(" ")
+        if k.lower() == "hostname":
+            return v.strip()
+    return ""
+
+
+def is_this_machine(host: str) -> bool:
+    """True when `host` names this machine: `local`, localhost, our own hostname or address, or an SSH alias
+    whose HostName is one of those (the test Mac's `mini` alias seen from the mini itself)."""
+    if _names_this_machine(host or ""):
+        return True
+    resolved = _ssh_hostname((host or "").strip().split("@")[-1])
+    return bool(resolved) and _names_this_machine(resolved)
+
+
+def _desktop_host_setting(ws_path: str | Path) -> str:
+    """mac_host from `macos` sections and GREENLIGHT_MACOS_HOST only: an iOS-only Mac host doesn't take desktop work."""
+    if env := (os.environ.get("GREENLIGHT_MACOS_HOST") or "").strip():
+        return env
+    root = Path(ws_path).resolve()
+    layers = [ios._load_json(ios.gl_home() / "config.json", {})]
+    main = ios._git_main_checkout(root)
+    if main and main.resolve() != root:
+        layers.append(ios._read_greenlight_json(main))
+    layers.append(ios._read_greenlight_json(root))
+    host = ""
+    for layer in layers:
+        sec = layer.get("macos") if isinstance(layer, dict) else None
+        if isinstance(sec, dict) and sec.get("mac_host"):
+            host = str(sec["mac_host"]).strip()
+    return host
+
+
+def resolve_mac_host(ws_path: str | Path, mac_host: str = "") -> str:
+    """The SSH host macOS work goes to, or "" to run here.
+
+    `--mac` wins, then GREENLIGHT_MACOS_HOST, then config `macos.mac_host`. A configured host is used even on a
+    Mac, so agents on a laptop launch the app on the test Mac (e.g. `mini`), not on the owner's desktop. On a Mac
+    only the `macos` setting counts (an `ios.mac_host` build box keeps desktop work here); elsewhere either does.
+    """
+    if not (host := mac_host.strip()):
+        host = _desktop_host_setting(ws_path) if sys.platform == "darwin" else str(load_macos_config(ws_path).get("mac_host") or "")
+    host = host.strip()
+    return "" if is_this_machine(host) else host
+
+
 def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str], sync: bool = True) -> dict[str, Any] | None:
-    cfg = load_macos_config(ws_path)
-    host = mac_host.strip() or str(cfg.get("mac_host") or "").strip()
-    if sys.platform == "darwin" and not mac_host.strip():
-        return None
+    host = resolve_mac_host(ws_path, mac_host)
     if not host:
         if sys.platform != "darwin":
             raise RuntimeError(
@@ -492,13 +560,16 @@ def _pids_for_app(app_path: str | Path) -> list[int]:
 
 
 def stop_app(ws_path: str | Path = ".", mac_host: str = "") -> dict[str, Any]:
-    """Terminate only this worktree's isolated macOS app copy (SIGTERM, then SIGKILL)."""
-    if mac_host or sys.platform != "darwin":
-        cfg = load_macos_config(ws_path)
-        host = mac_host.strip() or str(cfg.get("mac_host") or "").strip()
-        if host:
-            if remote := _maybe_delegate_mac("stop", ws_path, host, [], sync=False):
-                return remote
+    """Terminate only this worktree's isolated macOS app copy (SIGTERM, then SIGKILL).
+
+    With a remote host it stops the copy there, and on a Mac also any copy still running here (one launched
+    before the host was configured)."""
+    if host := resolve_mac_host(ws_path, mac_host):
+        if remote := _maybe_delegate_mac("stop", ws_path, host, [], sync=False):
+            if sys.platform == "darwin":
+                here = stop_app(ws_path, mac_host="local")
+                remote = {**remote, "stopped_here": here.get("stopped", [])}
+            return remote
     root = ios.canonical_ws_path(ws_path)
     rec = load_workspaces().get(root) or {}
     app_path = rec.get("app_path") or ""
@@ -533,7 +604,7 @@ def run_app(
     if remote := _maybe_delegate_mac("run", ws_path, mac_host, extra):
         return remote
     root = Path(ios.canonical_ws_path(ws_path))
-    built = build_app(root, scheme=scheme, isolate_bundle=True)
+    built = build_app(root, scheme=scheme, isolate_bundle=True, mac_host="local")
     if not built["ok"]:
         return built
     if built.get("build_system") == "swiftpm":
@@ -552,7 +623,7 @@ def run_app(
         }
     home_dir = data_dir(root)
     home_dir.mkdir(parents=True, exist_ok=True)
-    stop_app(root)
+    stop_app(root, mac_host="local")
     env = {
         **os.environ,
         "GREENLIGHT_APP_HOME": str(home_dir),
@@ -597,7 +668,7 @@ def ui_action(
 ) -> dict[str, Any]:
     """Inspect or drive the worktree's isolated macOS app strictly by PID via `gl-sim` (zero global HID)."""
     a = args or {}
-    if mac_host or sys.platform != "darwin":
+    if resolve_mac_host(ws_path, mac_host) or sys.platform != "darwin":
         extra = [subcmd]
         for k, v in a.items():
             if v is not None and v != "":
@@ -738,7 +809,9 @@ def audit_entitlements(ws_path: str | Path = ".", base_ref: str = "") -> dict[st
 
 def verify_release(app_path: str | Path, mac_host: str = "") -> dict[str, Any]:
     """Verify codesign (--deep --strict), Gatekeeper (spctl), binary architectures (lipo), and notarization staple."""
-    if remote := _maybe_delegate_mac("verify-release", ".", mac_host, [str(app_path)], sync=False):
+    # The bundle is a path on this machine (nothing is synced): on a Mac only an explicit --mac sends it away.
+    target = mac_host.strip() or ("local" if sys.platform == "darwin" else "")
+    if remote := _maybe_delegate_mac("verify-release", ".", target, [str(app_path)], sync=False):
         return remote
     bundle = Path(app_path).expanduser().resolve()
     if not bundle.is_dir() or not (bundle / "Contents" / "Info.plist").is_file():
@@ -853,15 +926,16 @@ def _wipe_isolated_prefs(bid: str) -> bool:
 def cleanup_workspace(ws_path: str | Path, mac_host: str = "") -> dict[str, Any]:
     """Stop isolated macOS app copy, unregister from LaunchServices, and wipe its isolated prefs/DerivedData/data."""
     root = ios.canonical_ws_path(ws_path)
+    env_host = (os.environ.get("GREENLIGHT_MACOS_HOST") or os.environ.get("GREENLIGHT_IOS_HOST") or "").strip()
     cfg = load_macos_config(root) if Path(root).is_dir() else (ios._load_json(ios.gl_home() / "config.json", {}).get("macos") or {})
-    host = mac_host.strip() or (str(cfg.get("mac_host") or "").strip() if isinstance(cfg, dict) else "")
-    if sys.platform != "darwin" and host:
+    host = mac_host.strip() or env_host or (str(cfg.get("mac_host") or "").strip() if isinstance(cfg, dict) else "")
+    if host and not is_this_machine(host):
         with contextlib.suppress(Exception):
             import ios_bridge
 
             ios_bridge.run_remote(host, root, ["cleanup"], sync=False, pull_artifacts=False, script="macos_app.py")
             ios_bridge.cleanup_mirror(host, root)
-    stop_app(root)
+    stop_app(root, mac_host="local")  # any copy launched here before the host was configured
     rec = drop_workspace_record(root)
     bid = str((rec or {}).get("bundle_id") or "")
     app_path = str((rec or {}).get("app_path") or "")

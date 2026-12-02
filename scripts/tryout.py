@@ -71,6 +71,17 @@ def tryout_root() -> Path:
     return gl_home() / "tryout"
 
 
+def _is_this_machine(host: str) -> bool:
+    import macos_app  # one definition: names, addresses and SSH aliases that point back here
+
+    return macos_app.is_this_machine(host)
+
+
+def _resolve_host(host: str, cfg: dict[str, Any], needs_mac: bool) -> str:
+    chosen = validate_host(host or (cfg["host"] if needs_mac else "local"))
+    return "local" if chosen != "local" and _is_this_machine(chosen) else chosen
+
+
 def validate_host(host: str) -> str:
     h = (host or "").strip()
     if h in ("", "local"):
@@ -646,7 +657,8 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "") 
     cfg = load_config(root)
     files = verify_grade.diff_files_git(root, base=base)
     info = verify_grade.classify_diff(files)
-    chosen = validate_host(host or (cfg["host"] if info["needs_mac"] and sys.platform != "darwin" else "local"))
+    # A configured host takes the Mac-only gates even on a Mac: agents on a laptop must not launch the app there.
+    chosen = _resolve_host(host, cfg, bool(info["needs_mac"]))
     sc = lifestage.scenarios_for({"path": str(root)})
     return {
         **info,
@@ -732,7 +744,15 @@ def run_tryout(
     plan = make_plan(root, base=base, host=host)
     tier = plan["tier"] if tier_override == "auto" else tier_override
     gates = gates_override if gates_override is not None else list(plan["required_gates"])
-    chosen_host = validate_host(host or plan["host"])
+    gates_need_mac = any(g in MAC_ONLY_GATES for g in gates) or want_screenshots or want_fuzz
+    if host:
+        chosen_host = "local" if validate_host(host) == "local" else validate_host(plan["host"])
+    elif gates_override is not None:
+        chosen_host = _resolve_host("", cfg, gates_need_mac)
+    elif gates_need_mac and plan["host"] == "local":
+        chosen_host = _resolve_host("", cfg, True)
+    else:
+        chosen_host = validate_host(plan["host"])
     sha = plan["sha"] or "working"
     local_out = Path(out_dir).expanduser().resolve() if out_dir else (gl_home() / "verify" / "tryout" / f"{workspace_slug(root)}-{sha[:10]}")
     local_out.mkdir(parents=True, exist_ok=True)

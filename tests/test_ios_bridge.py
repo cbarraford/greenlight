@@ -164,3 +164,17 @@ def test_status_run_remote_artifact_pull_and_cli(gl_home, tmp_path, monkeypatch,
 
     with pytest.raises(ValueError):
         ios_bridge.run_remote("my-mac", ws, ["build"], script="evil.py")
+
+
+def test_remote_macos_cmd_pins_local_host(monkeypatch):
+    cmd = ios_bridge._build_remote_cmd("~/gl", "macos_app.py", ["run"], "/m/ws")
+    assert "GREENLIGHT_MACOS_HOST=local python3 ~/gl/scripts/macos_app.py run --cwd /m/ws --json" in cmd
+    assert "GREENLIGHT_MACOS_HOST" not in ios_bridge._build_remote_cmd("~/gl", "ios.py", ["run"], "/m/ws")
+
+    seen = []
+    monkeypatch.setattr(
+        ios_bridge, "_ssh_run",
+        lambda host, remote_cmd, **_kw: seen.append(remote_cmd) or subprocess.CompletedProcess(["ssh"], 0, b'Darwin\n{"ok":true}\n', b""),
+    )
+    assert ios_bridge.status("mini", script="macos_app.py")["ok"] is True
+    assert "GREENLIGHT_MACOS_HOST=local python3 " in seen[-1]
