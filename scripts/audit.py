@@ -994,8 +994,13 @@ def live_thread_snapshot(project, iid, forge, tid):
 
 
 def live_threads(project, iid, forge, ids):
-    """Fetch only requested unresolved discussions and their full text."""
-    return {tid: live_thread_snapshot(project, iid, forge, tid)["text"] for tid in set(ids)}
+    """Fetch only requested unresolved discussions and their full text (in parallel for batches)."""
+    unique = list(dict.fromkeys(ids))
+    if len(unique) <= 1:
+        return {tid: live_thread_snapshot(project, iid, forge, tid)["text"] for tid in unique}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(unique))) as ex:
+        snaps = list(ex.map(lambda tid: live_thread_snapshot(project, iid, forge, tid)["text"], unique))
+    return dict(zip(unique, snaps))
 
 
 def post_reply(project, iid, forge, thread_id, body, baseline_text):

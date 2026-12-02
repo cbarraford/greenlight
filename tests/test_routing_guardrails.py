@@ -202,13 +202,15 @@ def test_interactive_model(gl_home):
             harness.interactive("claude", "go", model=bad)
 
 
-def test_basement_launch_and_ade_dispatch_pass_model(gl_home, monkeypatch):
+def test_basement_launch_and_ade_dispatch_pass_model(gl_home, tmp_path, monkeypatch):
     seen = {}
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
     monkeypatch.setattr(ade_basement, "outside", lambda path, paths=None, idle_ok=False: None)
     real = harness.interactive
     monkeypatch.setattr(ade_basement.harness, "interactive", lambda *a, **k: seen.setdefault("argv", real(*a, **k)))
     monkeypatch.setattr(ade_basement, "tmux", lambda *a: "%1")
-    ade_basement.launch("/w/ws", "claude", "go", model="sonnet")
+    ade_basement.launch(str(ws_dir), "claude", "go", model="sonnet")
     assert seen["argv"][seen["argv"].index("--model") + 1] == "sonnet"
     calls = []
     b = mock.Mock(launch=lambda *a, **k: calls.append((a, k)) or {})

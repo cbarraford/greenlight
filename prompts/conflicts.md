@@ -8,8 +8,8 @@ Fix the merge conflicts on {mr} ({url}), {branch} → {target}. Follow this repo
 
 4. Generated files and lockfiles: regenerate them, don't hand-merge (for iOS repos with `project.yml` or `Project.swift`, regenerate `.xcodeproj` with `ios.py bootstrap --force` instead of hand-merging `project.pbxproj`).
 
-5. Build, and run the tests for what the conflicts touched.
+5. Build, run the targeted tests for what the conflicts touched (in parallel with lint/checks when independent), and self-review your conflict resolution diff before pushing.
 
 6. Show me each resolution: the file, what each side wanted, what you kept.
 
-When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute --force-with-lease` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. If someone pushed to {branch} since {sha}, stop and tell me instead.
+When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute --force-with-lease` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. If someone pushed to {branch} since {sha}, stop and tell me instead. Once pushed, stop and exit cleanly — do not poll or sleep waiting for CI or review bots.

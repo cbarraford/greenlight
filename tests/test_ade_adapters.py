@@ -198,13 +198,14 @@ def test_basement_full_lifecycle(tmp_path):
         assert any(c[0] == "paste-buffer" for c in tmux_calls)
         assert any(c[:2] == ("send-keys", "-t") and "-l" in c for c in tmux_calls)
 
-        launched = ade_basement.call("agent", "launch", "--worktree", "/w/feat-1", "--agent", "claude", "--prompt", "a\nb")
-        assert launched["terminal"]["handle"] == "%9" and launched["terminal"]["session"].startswith("mc-")
-        assert len(list(briefs_dir.glob("*.md"))) == 1
-        # a prompt's own pick (dash.prompt_agent): orca-style --model/--effort reach the agent's command line
-        ade_basement.call("agent", "launch", "--worktree", "/w/feat-1", "--agent", "codex", "--prompt", "go", "--model", "gpt-5.5", "--effort", "low")
-        started = next(a for c in reversed(tmux_calls) if "new-session" in c for a in c if "codex" in a and "$SHELL" in a)
-        assert "-m gpt-5.5 -c model_reasoning_effort=low -- go" in started, started
+        with mock.patch.object(ade_basement.os.path, "isdir", return_value=True):
+            launched = ade_basement.call("agent", "launch", "--worktree", "/w/feat-1", "--agent", "claude", "--prompt", "a\nb")
+            assert launched["terminal"]["handle"] == "%9" and launched["terminal"]["session"].startswith("mc-")
+            assert len(list(briefs_dir.glob("*.md"))) == 1
+            # a prompt's own pick (dash.prompt_agent): orca-style --model/--effort reach the agent's command line
+            ade_basement.call("agent", "launch", "--worktree", "/w/feat-1", "--agent", "codex", "--prompt", "go", "--model", "gpt-5.5", "--effort", "low")
+            started = next(a for c in reversed(tmux_calls) if "new-session" in c for a in c if "codex" in a and "$SHELL" in a)
+            assert "-m gpt-5.5 -c model_reasoning_effort=low -- go" in started, started
 
         created = ade_basement.call("worktree", "create", "--repo", "id:/r/widgets", "--name", "new-wt", "--comment", "Goal")
         assert created == {"worktree": {"id": "/w/new-wt", "path": "/w/new-wt"}}

@@ -174,18 +174,22 @@ def test_resume():
     assert last_agent.resume(a, running, created=101) == {"harness": "claude", "session": "mc-a"}  # live: .git's mtime can't hide it
 
 
-def test_basement_launch_records_its_session(home):
+def test_basement_launch_records_its_session(home, tmp_path):
+    ws = tmp_path / "feat"
+    ws.mkdir()
     with mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: "%9\n" if a[0] == "display-message" else ""):
-        out = ade_basement.launch("/w/feat", "codex", "go")
+        out = ade_basement.launch(str(ws), "codex", "go")
     s = out["terminal"]["session"]
-    rec = last_agent.load()["/w/feat"]
+    rec = last_agent.load()[str(ws)]
     assert last_agent.resume(rec, [{"session": s, "cmd": "node"}], created=NOW - 1) == {"harness": "codex", "session": s}
 
 
-def test_basement_launch_survives_an_unwritable_home(home):
+def test_basement_launch_survives_an_unwritable_home(home, tmp_path):
+    ws = tmp_path / "feat"
+    ws.mkdir()
     with mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: "%9\n" if a[0] == "display-message" else ""), \
             mock.patch.object(last_agent, "note", side_effect=OSError("read-only")):
-        assert ade_basement.launch("/w/feat", "claude", "")["terminal"]["handle"] == "%9"
+        assert ade_basement.launch(str(ws), "claude", "")["terminal"]["handle"] == "%9"
 
 
 def test_panes_cmd():

@@ -223,7 +223,9 @@ with tempfile.TemporaryDirectory() as td:
             ade_basement.send("%1", "hello\nworld", True)
             assert any("load-buffer" in c.args[0] for c in mrun.call_args_list)
             assert any("delete-buffer" in c.args[0] for c in mrun.call_args_list)
-            ade_basement.launch("/w/app", "claude", "line1\nline2")
+            app_ws = base_tmp / "app"
+            app_ws.mkdir(parents=True, exist_ok=True)
+            ade_basement.launch(str(app_ws), "claude", "line1\nline2")
             briefs = list((base_tmp / "briefs").glob("*.md"))
             assert len(briefs) == 1 and (briefs[0].stat().st_mode & 0o777) == 0o600
 

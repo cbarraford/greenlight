@@ -94,11 +94,13 @@ def _brief_rules(doc):
     lines = []
     if not keys or "threads" in keys:
         lines += ["- verify each review claim with a refuting subagent before acting on it;",
-                  "- fix it with a test, or reply inline with evidence, then resolve the thread (always leave a comment);"]
+                  "- fix it with a test, or reply inline with evidence, then batch all replies and resolutions in one `audit.py gate post <file> --kind reply --execute` call (always leave a comment);"]
     if not keys or "ci_green" in keys:
-        lines.append("- get CI green;")
+        lines.append("- iterate with targeted tests, then run final lint/codegen/test suites concurrently before pushing to get CI green;")
     if not keys or "ready" in keys:
-        lines.append("- keep drafts as drafts.")
+        lines.append("- keep drafts as drafts;")
+    lines += ["- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running `audit.py gate push --execute`;",
+              "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh worker when new events arrive)."]
     return "\n".join(lines) or "- follow the lifecycle stages and rules below."
 
 

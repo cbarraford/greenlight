@@ -3663,10 +3663,50 @@ def scan_cli(cmd, workspace=None, reuse=True):
     return res
 
 
+def _held_stuck_agent(row, cards, records):
+    """True when an `agent` row already asked the user at this exact step@sha and no answer arrived yet."""
+    key = row.get("card")
+    if not key or key not in cards:
+        return False
+    card = cards[key]
+    import orchestrate  # noqa: PLC0415 - precheck only
+    s = orchestrate.sig(row)
+    cached = (card.get("forks") or {}).get(s)
+    if not (cached and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
+        return False
+    pkey = cached.get("ping_key")
+    if not pkey:
+        return True
+    since = cached.get("ts", 0)
+    return not any(d.get("key") == pkey and d.get("answered", 0) and d["answered"] >= since for d in records)
+
+
+def _actionable_precheck_counts(rows):
+    """(actionable_rows, held_stuck_rows) excluding stale forge rows and unchanged stuck-agent forks awaiting the user."""
+    candidates = [r for r in rows if r["next"]["owner"] in ("greenlight", "agent") and not r.get("_stale_forge")]
+    agent_rows = [r for r in candidates if r["next"]["owner"] == "agent"]
+    if not agent_rows:
+        return len(candidates), 0
+    cards, records = {}, []
+    try:
+        import ws_state  # noqa: PLC0415 - precheck only
+        ws_state.keyed(agent_rows, migrate=False)
+        for r in agent_rows:
+            key = r.get("card")
+            if key and ws_state.path(key).exists():
+                cards[key] = ws_state.load(key)
+        if any((c.get("forks") or {}) for c in cards.values()):
+            records = ws_state.decision_records()
+    except Exception:  # noqa: BLE001 - fail open: treat rows as actionable if card state is unreadable
+        return len(candidates), 0
+    held = sum(1 for r in agent_rows if _held_stuck_agent(r, cards, records))
+    return len(candidates) - held, held
+
+
 def precheck_cli(res):
     """Exit 0 when a run has work: an actionable row, an MR to adopt, or a workspace cleanup.py would delete.
     One command for the automation's precheck: a shell `a || b` would turn a's exit 2 into b's verdict."""
-    n = sum(r["next"]["owner"] in ("greenlight", "agent") and not r.get("_stale_forge") for r in res["rows"])  # no paid tick on stale rows
+    n, held = _actionable_precheck_counts(res["rows"])
     try:  # MRs with no workspace yet: adopt.py creates them, so a run should follow
         import adopt
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
@@ -3674,7 +3714,8 @@ def precheck_cli(res):
         print(f"adopt plan failed: {e}", file=sys.stderr)
     if not n and keep(res):  # no run follows its scan, so this is the freshest snapshot the dashboard will get
         _mark_scan_done(res)
-    print(f"{n} actionable workspace(s) or adoption(s)")
+    suffix = f" ({held} held awaiting user)" if held else ""
+    print(f"{n} actionable workspace(s) or adoption(s){suffix}")
     if not n:
         try:  # finished workspaces: the run's cleanup.py apply deletes them
             import cleanup

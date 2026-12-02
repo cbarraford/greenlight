@@ -40,6 +40,7 @@ Diag gets one `local_gate` span per gate with `result` (pass/fail/timeout/skippe
 `edited`, plus one `invalid` event with `n` per run that met unparsable lines (orchestrate adds `dirty` when it skips a
 dirty worktree): never the command, its output or the gate's name (hashed as `name_h`).
 """
+import concurrent.futures
 import contextlib
 import fnmatch
 import hashlib
@@ -406,8 +407,73 @@ def merge_base(path, target=None, sha="HEAD"):
     return (_git(path, "merge-base", base, sha) or "").strip() or None if base else None
 
 
-def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, budget=None):
+def _run_parallel_gates(todo, path, tree, phase, base, end):
+    """Run uncached gates concurrently while verifying tracked files remain untouched."""
+    hits = {g["name"]: lookup(path, g, tree, base, phase) for g in todo}
+    to_exec, skipped = [], []
+    for g in todo:
+        if end is not None and g["timeout"] > end - time.monotonic() and hits[g["name"]] is None:
+            skipped.append(g["name"])
+            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
+        elif hits[g["name"]] is None:
+            to_exec.append(g)
+    before = tracked_tree(path) if to_exec else None
+    executed = {}
+    if to_exec:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_exec))) as ex:
+            futs = {ex.submit(execute, g, path): g for g in to_exec}
+            for fut in concurrent.futures.as_completed(futs):
+                g = futs[fut]
+                executed[g["name"]] = {"name": g["name"], "tree": tree} | fut.result()
+    after = tracked_tree(path) if to_exec else before
+    edited = bool(to_exec) and (before is None or after != before)
+    ran, failed = [], None
+    for g in todo:
+        if g["name"] in skipped:
+            continue
+        hit = hits[g["name"]]
+        if hit is not None:
+            rec = hit | {"name": g["name"], "cached": True}
+            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result=rec["result"],
+                       rc=rec.get("rc"), cached=True, gate_secs=rec.get("secs"), edited=bool(rec.get("edited")), ok=True)
+        else:
+            rec = executed[g["name"]]
+            if edited:
+                why = "changed tracked files in the worktree: a local check must not edit files" if before and after else \
+                    "left a worktree git couldn't read, so it couldn't be checked for edits"
+                rec |= {"result": "fail", "edited": True, "tail": (rec.get("tail") or "") + f"\n(the gate {why})"}
+            store(path, g, tree, rec, base)
+            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result=rec["result"],
+                       rc=rec.get("rc"), cached=False, gate_secs=rec.get("secs"), edited=bool(rec.get("edited")), ok=True)
+            rec = rec | {"name": g["name"], "cached": False}
+        ran.append(rec)
+        if failed is None and rec["result"] != "pass":
+            failed = rec
+    return ran, failed, skipped
+
+
+def _run_sequential_gates(todo, path, tree, phase, base, end):
+    """Run matching gates in declared order, stopping at the first failure."""
+    ran, failed, skipped = [], None, []
+    for g in todo:
+        hit = lookup(path, g, tree, base, phase)
+        if end is not None and g["timeout"] > end - time.monotonic() and hit is None:
+            skipped.append(g["name"])
+            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
+            continue
+        rec = run_gate(g, path, tree, phase, base, hit)
+        if not rec["cached"]:
+            tree = tree_of(path) or tree  # a report the gate added is part of what the next gate sees
+        ran.append(rec)
+        if rec["result"] != "pass":
+            failed = rec
+            break
+    return ran, failed, skipped, tree
+
+
+def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, budget=None, parallel=False):
     """Every gate for this phase whose globs match the diff, in order, stopping at the first that doesn't pass.
+    With parallel=True and >1 matching gate, runs uncached gates concurrently and reports results in declared order.
     budget: seconds all of them may take (a caller inside a timed tick); a gate whose timeout doesn't fit what's left
     is skipped unless the cache answers it, so nothing is started only to be cut short.
     -> {ok, ran: [result], failed: result|None, skipped: [name], tree, untrusted, invalid}."""
@@ -430,19 +496,16 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
         return out
     out["tree"], base = tree_of(path), merge_base(path, target, sha)
     end = time.monotonic() + budget if budget is not None else None
-    for g in todo:
-        hit = lookup(path, g, out["tree"], base, phase)
-        if end is not None and g["timeout"] > end - time.monotonic() and hit is None:
-            out["skipped"].append(g["name"])
-            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
-            continue
-        rec = run_gate(g, path, out["tree"], phase, base, hit)
-        if not rec["cached"]:
-            out["tree"] = tree_of(path) or out["tree"]  # a report the gate added is part of what the next gate sees
-        out["ran"].append(rec)
-        if rec["result"] != "pass":
-            out["ok"], out["failed"] = False, rec
-            break
+    if parallel and len(todo) > 1:
+        ran, failed, skipped = _run_parallel_gates(todo, path, out["tree"], phase, base, end)
+        if any(not r["cached"] for r in ran):
+            out["tree"] = tree_of(path) or out["tree"]
+    else:
+        ran, failed, skipped, out["tree"] = _run_sequential_gates(todo, path, out["tree"], phase, base, end)
+    out["skipped"].extend(skipped)
+    out["ran"] = ran
+    if failed is not None:
+        out["ok"], out["failed"] = False, failed
     return out
 
 
@@ -492,6 +555,9 @@ def main(argv=None):
     as_json = "--json" in args
     if as_json:
         args.remove("--json")
+    parallel = "--parallel" in args
+    if parallel:
+        args.remove("--parallel")
     if args not in (["list"], ["run"]) or phase not in PHASES:
         print(__doc__.strip())
         return 2
@@ -507,7 +573,7 @@ def main(argv=None):
         info = declared(project, root)
         print(json.dumps(info, indent=1))
         return 0
-    res = run(root, project, phase, target)
+    res = run(root, project, phase, target, parallel=parallel)
     print(json.dumps(res, indent=1) if as_json else "\n".join(report(res)) or "no local gate matched this diff")
     return 0 if res["ok"] else 3
 

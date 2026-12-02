@@ -15,8 +15,8 @@ What greenlight already knows about these failures (signature, infra vs test, ve
    - flaky or infra: a timeout, a runner, a network pull; say what in the log shows it;
    - already broken on {target}: check the latest {target} pipeline.
 
-4. Real: reproduce it locally with the job's own command, then fix the cause. Don't skip or loosen tests, widen timeouts, or hide it behind a retry.
+4. Real: reproduce it locally with the job's own targeted command, then fix the cause. Don't skip or loosen tests, widen timeouts, or hide it behind a retry. Run final lint/test checks concurrently and review your own `git diff` locally for regressions before pushing.
 
 5. Show me the cause in one line, the diff, and what you ran to prove it passes. If this failure exposed a class of bug that local verification missed, suggest one diff-triggered line for the repo's `## Checklist`.
 
-When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. Retry a flaky job only when I say so. If {target} is broken too, say so and stop.
+When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree. The gate pushes the audited commit; do not run a separate git push. Retry a flaky job only when I say so. If {target} is broken too, say so and stop. Once pushed, stop and exit cleanly — do not poll or sleep waiting for the new pipeline.
