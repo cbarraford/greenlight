@@ -64,7 +64,11 @@ VALUE_FLAGS = frozenset({
 def flags(args):
     out, i = {}, 0
     while i < len(args):
-        if args[i].startswith("--"):
+        if args[i].startswith("--") and "=" in args[i]:  # --worktree=id:/x as well as --worktree id:/x
+            k, _, v = args[i][2:].partition("=")
+            out[k] = v
+            i += 1
+        elif args[i].startswith("--"):
             k = args[i][2:]
             val = i + 1 < len(args) and (k in VALUE_FLAGS or not args[i + 1].startswith("--"))
             out[k] = args[i + 1] if val else True

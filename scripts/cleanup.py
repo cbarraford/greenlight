@@ -20,8 +20,10 @@ names an MR (review checkouts); every other detached tree is kept.
 Nothing is removed unless nothing can be lost. Never touched: the repo's main checkout, detached
 HEADs (e.g. cache trees), pinned workspaces, the default branch, and anything whose state
 can't be observed. A candidate is skipped (and reported) when it has uncommitted or untracked
-changes, a local tip that no MR/PR head, pushed MR version or remote contains, or a terminal that printed output
-in the last ACTIVE_MINUTES.
+changes, a local tip that no MR/PR head, pushed MR version or remote contains (unless a squash or rebase merge
+already landed its changes: squash_landed), or a terminal that printed output in the last ACTIVE_MINUTES (after a
+merge, an agent idle at its prompt doesn't count: in_use). `apply` asks Chief once about the finished workspaces it
+still skips (ask_chief).
 
 A merged-looking branch with no MR could just be a fresh branch with no commits yet, so that case
 also requires the branch to have been pushed under its own name, or the workspace to be idle for
@@ -31,7 +33,10 @@ Stdlib only. Needs `glab` (gitlab.com) and `gh` (github.com) authenticated.
 """
 
 import argparse
+import collections
 import contextlib
+import datetime
+import fcntl
 import json
 import os
 import re
@@ -146,9 +151,10 @@ class Repo:
                         state = "approved by me"
                     elif not ap.get("user_can_approve", True) and m["source_branch"] != branch:
                         state = "not mine to approve"  # review checkout, my commits are in it: nothing left for me
-                out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha")}
+                out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
+                                 "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch")}
             return sorted(out.values(), key=lambda m: -m["iid"])
-        fields = "number,state,headRefOid,headRefName,author,latestReviews"
+        fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,baseRefName"
         ps = [json.loads(run(["gh", "pr", "view", str(n), "-R", self.project, "--json", fields]).stdout) for n in iids]
         if branch:
             ps += json.loads(run(["gh", "pr", "list", "-R", self.project, "--head", branch, "--state", "all",
@@ -160,7 +166,8 @@ class Repo:
             me = self._gh_me
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
-        out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"], "state":
+        out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
+                             "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"), "state":
                              "approved by me" if p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                              and any((r.get("author") or {}).get("login") == me and r.get("state") == "APPROVED" for r in p["latestReviews"])
                              else p["state"].lower()} for p in reversed(ps)}
@@ -174,6 +181,57 @@ class Repo:
         pid = urllib.parse.quote(self.project, safe="")
         vs = json.loads(run(["glab", "api", f"projects/{pid}/merge_requests/{iid}/versions?per_page=100"]).stdout)
         return [v["head_commit_sha"] for v in vs if v.get("head_commit_sha")]
+
+
+def _ms(iso):
+    """A forge timestamp (ISO 8601) in epoch ms, None when there isn't one."""
+    try:
+        return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000 if iso else None  # Z: < 3.11
+    except ValueError:
+        return None
+
+
+def squash_landed(path, tip, base):
+    """True when a squash or rebase merge already put tip's changes on base, though tip's SHAs aren't there: merging tip
+    into base changes nothing (merge-tree's result is base's own tree), or every commit only this checkout has is named
+    on base since the fork, once each (a rebase keeps each subject; a squash commit's body lists them as "* subject",
+    its title takes " (#N)"). Anything that fails to run is False: a human looks."""
+    p = run(["git", "-C", path, "merge-tree", "--write-tree", base, tip], check=False)
+    if p.returncode == 0 and p.stdout.split()[:1] == [git(path, "rev-parse", f"{base}^{{tree}}", check=False)]:
+        return True
+    local = git(path, "log", "--format=%s", tip, "--not", "--remotes", check=False).splitlines()
+    fork = git(path, "merge-base", tip, base, check=False)
+    if not local or not fork:
+        return False
+    landed = collections.Counter(re.sub(r"\s+\([#!]\d+\)$", "", line.strip().lstrip("*- ").strip())
+                                 for line in git(path, "log", "--format=%B", f"{fork}..{base}", check=False).splitlines())
+    landed.subtract(s.strip() for s in local)
+    return all(n >= 0 for n in landed.values())  # ponytail: subject match, a reworded squash falls back to a human
+
+
+def last_turn_ms(path):
+    """When an agent session in path last wrote its transcript (Claude, with its subagents; Codex; agy), else None."""
+    import dash  # noqa: PLC0415 - heavy, and only a merged workspace with a busy terminal needs it
+    files = [f for f, _ in dash.transcript_files(path)]
+    files += (Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*/subagents/*.jsonl")
+    times = []
+    for f in files:
+        with contextlib.suppress(OSError):
+            times.append(f.stat().st_mtime * 1000)
+    return max(times, default=None)
+
+
+def in_use(wt, busy, merged_ms=None):
+    """A terminal of the workspace printed in the last ACTIVE_MINUTES. Once its MR merged, an agent's pane isn't activity
+    unless the agent is mid-turn: an idle prompt still redraws (an unsent input line, a leftover "1 agent" row) and the
+    engine can read that as working. Mid-turn = its last turn (transcript write) is after the merge, and it's working
+    or wrote in the last ACTIVE_MINUTES. No agent there, or no transcript to read: the terminal rule stands."""
+    if not any(i in busy for i in wt.get("ids") or [wt["id"]]):
+        return False
+    ags = [a for a in wt.get("agents") or [] if not a.get("external")]  # outside_agent judges another ADE's
+    if not merged_ms or not ags or (last := last_turn_ms(wt["path"])) is None:
+        return True
+    return last > merged_ms and (any(a.get("state") == "working" for a in ags) or last > NOW_MS - ACTIVE_MINUTES * 60_000)
 
 
 def post_merge_left(path, project):
@@ -245,8 +303,12 @@ def evaluate(wt, repo, busy):
         # branch), in an earlier pushed version of the MR (GitLab rebases before merging), or in a remote.
         finished = [m for m in mrs if m["state"] != "open"]
         contains = lambda sha: sha and (tip == sha or is_ancestor(path, tip, sha))
+        target = newest.get("target")
+        base = f"origin/{target}" if target and git(path, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{target}",
+                                                   check=False) else repo.base
         safe = (any(contains(m["sha"]) for m in finished)
                 or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
+                or (newest["state"] == "merged" and squash_landed(path, tip, base))
                 or any(contains(sha) for m in finished for sha in repo.pushed_heads(m["iid"])))
         if not safe:
             return "skip", f"{reason}, but local commits aren't in the MR head or any remote"
@@ -272,7 +334,8 @@ def evaluate(wt, repo, busy):
     # reply. Another ADE's "waiting" is its own prompt signal: kept.
     if any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or []):
         return "skip", f"{reason}, but its agent is stopped on a prompt waiting for you"  # quiet, so the busy check misses it
-    if any(i in busy for i in wt.get("ids") or [wt["id"]]):
+    wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
+    if in_use(wt, busy, wt["merged_at"]):
         return "skip", f"{reason}, but a terminal was active in the last {ACTIVE_MINUTES}m"
     if (ext := outside_agent(path, quiet=ACTIVE_MINUTES * 60)):
         return "skip", f"{reason}, but {ext} runs in it outside Greenlight"
@@ -346,7 +409,7 @@ def scan():
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
                 "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
-                "verdict": verdict, "reason": reason}
+                "verdict": verdict, "reason": reason, "merged_at": w.get("merged_at")}
 
     with ThreadPoolExecutor(8) as ex:
         return list(ex.map(one, wts))
@@ -375,12 +438,48 @@ def _record_campaign_cleanup(r):
         campaigns.record_closed_path(r["path"])
 
 
+def still_busy(r):
+    """apply's re-check of a row's terminals, by in_use()'s rule: a merged workspace's idle prompt doesn't count."""
+    cutoff = time.time() * 1000 - ACTIVE_MINUTES * 60_000
+    busy = {t["worktreeId"] for t in orca("terminal", "list", "--limit", "10000")["terminals"] if (t.get("lastOutputAt") or 0) > cutoff}
+    wt = {"id": r["id"], "ids": r.get("ids"), "path": r["path"]}
+    if r.get("merged_at") and any(i in busy for i in r.get("ids") or [r["id"]]):  # its agents, live
+        live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000")["worktrees"])
+                if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
+        wt["agents"] = live[0].get("agents") if live else None
+    return in_use(wt, busy, r.get("merged_at"))
+
+
+CHIEF_KEY = "@cleanup"
+
+
+def ask_chief(rows):
+    """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
+    none is left. A failed lookup or an agent mid-turn isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
+    left = [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"] and "terminal was active" not in r["reason"]]
+    with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
+        if left:
+            greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
+                            + "\n".join(f"- {r['name']}: {r['reason']}" for r in left)
+                            + "\nDelete them by hand once you've checked, or tell me what to keep.",
+                            key=CHIEF_KEY, ws=[r["name"] for r in left], kind="cleanup")
+        elif CHIEF_KEY in greenlight.pinged():
+            greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["scan", "precheck", "apply"])
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
 
+    if a.cmd == "apply":  # one at a time: a micro-tick's apply and the scheduled tick's would remove the same tree
+        lock = (greenlight.STATE / "cleanup.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another cleanup.py apply is running")
+            return
     try:
         rows = scan()
     except Exception as e:
@@ -402,10 +501,7 @@ def main():
                         raise RuntimeError("HEAD changed since scan")
                     if git(r["path"], "status", "--porcelain", "--untracked-files=normal"):
                         raise RuntimeError("uncommitted/untracked changes appeared since scan")
-                    cutoff = time.time() * 1000 - ACTIVE_MINUTES * 60_000
-                    live_busy = {t["worktreeId"] for t in orca("terminal", "list", "--limit", "10000")["terminals"]
-                                 if (t.get("lastOutputAt") or 0) > cutoff}
-                    if any(i in live_busy for i in r.get("ids") or [r["id"]]):
+                    if still_busy(r):
                         raise RuntimeError("terminal became active since scan")
                     if outside_agent(r["path"], fresh=True, quiet=ACTIVE_MINUTES * 60):
                         raise RuntimeError("an agent outside Greenlight started in it since scan")
@@ -419,6 +515,10 @@ def main():
             except Exception as e:
                 r["removed"], r["error"] = False, str(e)[-300:]
             log({k: r[k] for k in ("name", "path", "branch", "reason", "removed")} | ({"error": r["error"]} if not r["removed"] else {}))
+        try:
+            ask_chief(rows)
+        except Exception as e:  # noqa: BLE001 - the question is a courtesy; the removals stand
+            print(f"couldn't ask about the skipped workspaces: {e}", file=sys.stderr)
 
     if a.json:
         print(json.dumps(rows, indent=1))

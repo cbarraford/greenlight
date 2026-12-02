@@ -28,7 +28,8 @@ Each phase is the same step SKILL.md describes, done the same way:
              next.agent or config agents[0]; on a usage limit the next one takes it with the card and a handoff note.
   cleanup    `cleanup.py apply`
 `tick --workspace <path>` is a micro-tick (microtick.py queues them on a pane finishing or a forge webhook): the same
-scan, then cards, me, plan and act for that one workspace only; adopt and cleanup are left to the scheduled tick.
+scan, then cards, me, plan and act for that one workspace only; adopt is left to the scheduled tick, and cleanup too
+unless that scan found the workspace finished (merged or closed).
 It shares orchestrate.lock with the scheduled tick and exits 75 when that lock is held, so the queue retries it.
 The only judgment calls go to decide.py (System One), and only at ambiguous forks: a step that an earlier dispatch
 didn't move (same step at the same commit, or the step's third dispatch), or a free-form goal an agent has already
@@ -1883,8 +1884,9 @@ def target_rows(rows, workspace):
 
 
 def tick(workspace=None):
-    """One orchestrator run. workspace=<path>: a micro-tick, acting on that workspace only (no adopt, no cleanup:
-    those are fleet-wide and stay on the scheduled tick); the other rows still guard merges as peers."""
+    """One orchestrator run. workspace=<path>: a micro-tick, acting on that workspace only (no adopt: fleet-wide, it stays
+    on the scheduled tick; cleanup only when its scan saw the workspace finished, so a merge doesn't wait for the
+    next scheduled tick); the other rows still guard merges as peers."""
     global _gate_deadline
     _gate_deadline = None  # each tick gets its own TICK_GATE_BUDGET for local gates
     out: dict = {"phases": {}}
@@ -1934,7 +1936,7 @@ def tick(workspace=None):
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
     code = 0
-    if not workspace:
+    if not workspace or any(r["next"]["owner"] == "done" for r in rows):
         code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if adopt_failed or card_failures or failures or code or not out["phases"]["me"]["ok"]:
