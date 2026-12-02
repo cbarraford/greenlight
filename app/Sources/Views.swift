@@ -2134,12 +2134,12 @@ struct SettingsView: View {
     }
 }
 
-/// The stage while voice mode is on (and the transcript isn't asked for), else the chat.
+/// The stage while voice mode is on (its transcript too: Live.stage swaps the card in place), else the chat.
 struct StageOr<A: View, B: View>: View {
     @ObservedObject var v: Voice
     @ViewBuilder var stage: () -> A
     @ViewBuilder var chat: () -> B
-    var body: some View { if v.on && !v.transcript { stage() } else { chat() } }
+    var body: some View { if v.on { stage() } else { chat() } }
 }
 
 /// The chat pane (§10.17): a header (name, state, voice knobs), the conversation, the live log, and the composer.
@@ -2199,8 +2199,7 @@ struct ChatView: View, Looked {
     // MARK: the look's chrome (header, rules, queued messages, composer)
 
     var busy: Bool { c.run != nil }
-    /// The conversation without the transcript's greeting note: the empty state says it.
-    var shown: [Msg] { c.msgs.filter { !($0.role == .note && $0.text.hasPrefix("Ask me anything")) } }
+    var shown: [Msg] { c.shown }
     /// §10.21: centred, a 20 icon, a title-sm line and a body line that names the first action; ⌃R once there's history.
     var emptyState: some View {
         VStack(spacing: DS.Space.s8) {

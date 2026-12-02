@@ -71,6 +71,8 @@ final class Core: ObservableObject {
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
         didSet { saveTranscript() }
     }
+    /// The conversation without the transcript's greeting note: the chat's empty state says it (the chat and voice mode's transcript).
+    var shown: [Msg] { msgs.filter { !($0.role == .note && $0.text.hasPrefix("Ask me anything")) } }
     private func saveTranscript() {  // ponytail: rewrites the whole file per message; capped at 300 so that stays cheap
         try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)

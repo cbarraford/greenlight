@@ -710,9 +710,12 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
     let liveErrCount = c.msgs.filter { $0.text == "GPT-Live: slow down" }.count
     v.fellBack("no credits"); v.fellBack("no credits")  // deduped
     let fbCount = c.msgs.filter { $0.text.contains("no credits") }.count
+    v.heard = "what's red"; v.caption = "Two MRs are red."
+    let capOnShows = Live(v: v, c: c).heard == "what's red" && Live(v: v, c: c).said == "Two MRs are red."
     v.run(.captions(false))
-    let capOff = !v.captions
+    let capOff = !v.captions && Live(v: v, c: c).heard.isEmpty && Live(v: v, c: c).said.isEmpty  // both lines go, not just the flag
     v.run(.captions(true))
+    v.heard = ""; v.caption = ""
     let r = Run("Check CI"); r.spoken = true; c.pucks = [["name": "a", "state": "needs"]]
     v.began(r)
     v.status("Scanning")
@@ -1257,7 +1260,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
     check("voice: Voice state machine handles GPT-Live events, cues, audio silence, stage blocks, fallback dedupe, barge-in, and close (\(heardText) / \(handedOff) / \(awaitingCue) / \(cueCleared) / \(startedSpeaking) / \(endedSpeaking) / \(liveErrCount) / \(fbCount) / \(capOff) / \(closedStopped) / \(bargedIn) / \(turnRanCmd))",
           heardText == "What is status?" && handedOff && awaitingCue && cueCleared
           && startedSpeaking && endedSpeaking && liveErrCount == 1 && fbCount == 1
-          && capOff && v.captions && closedStopped && bargedIn && turnRanCmd)
+          && capOnShows && capOff && v.captions && closedStopped && bargedIn && turnRanCmd)
 }
 
 /// Dictation keeps every utterance the Apple recognizer hears in a recording, not just the last (#172). The sequences are the
