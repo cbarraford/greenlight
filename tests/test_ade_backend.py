@@ -270,6 +270,11 @@ def test_native_registry_and_create_launches_agent(home, repo, monkeypatch):
         assert path not in [w["path"] for w in ade_basement.worktrees()]
         with pytest.raises(RuntimeError, match="no native workspace"):
             ade_basement.remove(path)
+        with pytest.raises(RuntimeError, match=r"pass --worktree id:<its full path>"):
+            ade_basement.remove("")  # `--worktree` missing or empty: say what it takes, not "no native workspace  on this host"
+        with pytest.raises(RuntimeError, match=r"no native workspace widgets\.feat-x.*a native id is the worktree's full path"):
+            ade_basement.remove("widgets.feat-x")  # a name, not the id
+        assert ade_basement.ade_common.flags(["--worktree=id:/w/x", "--force"]) == {"worktree": "id:/w/x", "force": True}
     assert ade_basement.ade_common.goals() == {}  # its goal goes with it
     with mock.patch.object(ade_basement, "launch", side_effect=FileNotFoundError("tmux")):
         out = ade_basement.create(str(repo), "feat-z", None, "Ship Z", "claude", "go")  # no tmux: the workspace stays

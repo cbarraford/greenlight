@@ -599,14 +599,20 @@ def _teardown(main, path):
     return err if ran else None
 
 
+ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
+
+
 def remove(worktree_id, force=False, hooks=True):
     """Delete a workspace's worktree (never its branch). hooks: the repo's .greenlight.json teardown runs first, only
     when trust.py says you approved it (adopt.py's and cleanup.py's removes come through here)."""
+    if not worktree_id:
+        raise RuntimeError(f"no workspace named: pass --worktree id:<its full path> ({ID_HELP})")
     trees = worktrees()
     ws = next((w for w in trees if w["id"] == worktree_id), None)
     if ws is None:
         import peers  # noqa: PLC0415 - here: it reads only its cache
-        raise RuntimeError(f"no native workspace {worktree_id}{peers.hint(worktree_id)}")
+        why = "" if os.path.isabs(worktree_id) else f"; a native id is the worktree's full path ({ID_HELP})"
+        raise RuntimeError(f"no native workspace {worktree_id}{peers.hint(worktree_id)}{why}")
     if ws["isMainWorktree"]:
         raise RuntimeError(f"{worktree_id} is a repo's main checkout: it is never removed")
     if out := outside(ws["path"], [w["path"] for w in trees], idle_ok=True):
