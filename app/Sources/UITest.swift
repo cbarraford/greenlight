@@ -494,12 +494,17 @@ final class UITestServer {
             guard let path = req["path"] as? String, !path.isEmpty else {
                 return done(["ok": false, "error": "missing path"])
             }
-            guard let win = window(for: target, app: app) else {
+            let bar = target.hasPrefix("titlebar:")  // titlebar:<window>: the title bar alone (floor bar, project chip); snap() draws only the content
+            guard let win = window(for: bar ? String(target.dropFirst(9)) : target, app: app) else {
                 return done(["ok": false, "error": "unknown window: \(target)"])
             }
             if !win.isVisible { app.presentWindow(win) }
             win.displayIfNeeded()
-            app.snap(win) { img in
+            let shot: (@escaping (NSImage?) -> Void) -> Void = !bar ? { app.snap(win, $0) } : { f in
+                guard let tb = win.standardWindowButton(.closeButton)?.superview, let rep = tb.bitmapImageRepForCachingDisplay(in: tb.bounds) else { return f(nil) }
+                tb.cacheDisplay(in: tb.bounds, to: rep); let i = NSImage(size: tb.bounds.size); i.addRepresentation(rep); f(i)
+            }
+            shot { img in
                 guard let img,
                       let tiff = img.tiffRepresentation,
                       let rep = NSBitmapImageRep(data: tiff),

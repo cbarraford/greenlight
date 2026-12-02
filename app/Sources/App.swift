@@ -58,35 +58,35 @@ struct Floors: View {
                     .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(surface))
                     .help("Dev copy of the \(devName) workspace").accessibilityLabel("Dev copy: \(devName)")
             }
-            FloorSegments(at: s.at, go: go).fixedSize()
+            FloorSegments(at: s.at, dark: isDark, go: go).fixedSize()
         }.frame(width: 300 + devTagWidth, height: 28, alignment: .trailing).padding(.trailing, DS.Space.s8)
     }
 }
 /// The floors as the §10.3 track. Stateless: the highlight is always `at`, the window's floor, never the last click (an
 /// NSSegmentedControl kept its clicked segment when the floor didn't change, e.g. Center's window after a ride down and back).
 struct FloorSegments: View {
-    let at: String, go: (String) -> Void
+    let at: String, dark: Bool, go: (String) -> Void  // dark: an input, so an appearance switch redraws it (Center's `at` never changes)
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(Floors.levels, id: \.0) { l in FloorSegment(level: l, on: l.0 == at) { if l.0 != at { go(l.0) } } }
+            ForEach(Floors.levels, id: \.0) { l in FloorSegment(level: l, on: l.0 == at, dark: dark) { if l.0 != at { go(l.0) } } }
         }.padding(DS.Space.s2)
-            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(isDark ? Color(DS.Palette.elementRest, dark: true) : Color(DS.Palette.bgSunken, dark: false)))
+            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(dark ? Color(DS.Palette.elementRest, dark: true) : Color(DS.Palette.bgSunken, dark: false)))
             .accessibilityElement(children: .contain).accessibilityLabel("Floor")
     }
 }
 struct FloorSegment: View {
-    let level: (String, String, String), on: Bool, pick: () -> Void
+    let level: (String, String, String), on: Bool, dark: Bool, pick: () -> Void
     @StateObject private var hover = Flag()  // not @State: see Config.swift
     var body: some View {
         Button(action: pick) {
             HStack(spacing: 6) {
                 Image(nsImage: level.0 == "greenlight" ? GreenlightMark.image(.lit) : DSIcon.image(level.2, size: 16))
                 if on { Text(level.1).font(ds(DS.TypeRole.label)) }
-            }.foregroundColor(on || hover.on ? fg : dim)
+            }.foregroundColor(Color(on || hover.on ? DS.Palette.fgDefault : DS.Palette.fgMuted, dark: dark))
                 .padding(.horizontal, on ? 10 : 6).frame(minWidth: 28).frame(height: DS.Layout.controlHeightSm)
                 .background(RoundedRectangle(cornerRadius: DS.Radius.sm - DS.Space.s2)  // concentric: the track's radius less its padding
-                    .fill(on ? Color(isDark ? DS.Palette.elementActive : DS.Palette.bgSurface, dark: isDark) : .clear)
-                    .shadow(color: .black.opacity(on && !isDark ? 0.08 : 0), radius: 1, y: 1))  // elevation 1, light only (§10.3)
+                    .fill(on ? Color(dark ? DS.Palette.elementActive : DS.Palette.bgSurface, dark: dark) : .clear)
+                    .shadow(color: .black.opacity(on && !dark ? 0.08 : 0), radius: 1, y: 1))  // elevation 1, light only (§10.3)
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover.on = $0 }
             .help("Go to \(level.1)").accessibilityLabel(level.1).accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
