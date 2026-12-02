@@ -711,25 +711,19 @@ test("step names: the same tables as dashboard.html (STEP_NAMES, STEP_DONE, OWNE
 });
 
 test("term.follow before the layout is in: restore shows that workspace's tab over the saved one; none: the saved one", async page => {
-  const b = page.context().browser(), saved = {cur: 0, tabs: [{ws: "/w/review", tree: {s: "mc-1a2b3c4d", keep: true}}, {ws: "/mac/app", tree: {s: "mc-5e6f7a8b", keep: true}}]};
-  for (const [want, got] of [["/mac/app", "/mac/app"], ["/w/nowhere", "/w/review"]]) {
+  const b = page.context().browser(), tab = (ws, s) => ({ws, tree: {s, keep: true}});
+  const two = {cur: 0, tabs: [tab("/w/review", "mc-1a2b3c4d"), tab("/mac/app", "mc-5e6f7a8b")]};
+  const same = {cur: 1, tabs: [tab("/w/review", "mc-1a2b3c4d"), tab("/w/review", "mc-5e6f7a8b")]};  // the saved tab is that workspace's second
+  for (const [saved, want, at] of [[two, "/mac/app", 1], [two, "/w/nowhere", 0], [same, "/w/review", 1]]) {
     const fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
     await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
     await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
     assert.equal(await fresh.evaluate(p => term.follow(p), want), false, "not restored yet: held");
     await fresh.evaluate(s => term.restore(s), saved);
-    assert.equal(await fresh.evaluate(() => cur.ws), got, want);
+    assert.equal(await fresh.evaluate(() => tabs.indexOf(cur)), at, want);
     assert.equal(await fresh.evaluate(() => tabs.length), 2, "no new tab");
     await fresh.close();
   }
-  // the saved tab is already that workspace's (its second one): it stays
-  const two = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
-  await two.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
-  await two.goto(page.url()); await two.waitForFunction(() => window.term);
-  await two.evaluate(() => term.follow("/w/review"));
-  await two.evaluate(() => term.restore({cur: 1, tabs: [{ws: "/w/review", tree: {s: "mc-1a2b3c4d", keep: true}}, {ws: "/w/review", tree: {s: "mc-5e6f7a8b", keep: true}}]}));
-  assert.equal(await two.evaluate(() => tabs.indexOf(cur)), 1, "the saved tab of that workspace stays");
-  await two.close();
 });
 
 test("term.follow: a plain switch down shows Center's workspace's tab, never opens one", async page => {

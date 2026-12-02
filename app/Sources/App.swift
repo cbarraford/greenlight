@@ -3086,7 +3086,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let self, let p = (r as? [String: Any])?["path"] as? String, !p.isEmpty else { return }
             fluid.callJS("window.mc && mc.ringPath", [p]) { [weak self] r, _ in
                 guard let self, r as? Bool == true else { return }
-                if upstairs && window.isVisible { window.makeFirstResponder(fluid) } else { keysOnShow = true }  // the ride may still be on: show() hands them over
+                if upstairs && window.isVisible { window.makeFirstResponder(fluid) } else if headedUp { keysOnShow = true }  // the ride may still be on: show() hands them over (not one turned back)
             }
         }
     }
@@ -3955,7 +3955,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     later(reduce ? 0.22 : 0.5) { [self] in
                         rideWin?.orderOut(nil); rideWin = nil; riding = false; rideTo = nil
                         keepAt = c; syncOrbs()  // the orb lands where you clicked it
-                        if !upstairs { keysOnShow = false }  // a way up turned back: Center's keys stay where they are
                         if let n = rideNext { rideNext = nil; ride(up: n) }  // a no-op when it's where you already are
                     }
                 } }
