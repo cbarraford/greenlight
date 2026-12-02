@@ -234,7 +234,7 @@ def main():
         ui.action("closeSettings")
         assert ui.action("floor", to="basement")["ok"]  # the Center itself, while its Basement is the floor that's up: still the Center's
         was = windows()
-        pal("dashboard", ["pauth"])
+        pal("dashboard", None if was["main"] else ["pmetrics"])  # All, unlike both floors (Metrics, Auth): a misrouted pick shows
         got = windows()
         assert {k for k in got if got[k] != was[k]} == {"main"}, ("⌘J over Center changed another window", got, was)
         pal("dashboard", was["main"])

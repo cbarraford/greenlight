@@ -2610,11 +2610,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         (l?.c ?? greenlight).switchProject(to: target, label: projectChip(only: only, projList: list, projectsLoaded: true).text)
         ensureLocalDashIfNeeded()
     }
-    /// A pick made for window `k` (the palette's): a terminal window's, an L1's or the main Center's (its views, its chat). A window with
+    /// A pick made for window `k` (the palette's): a terminal window's, an L1's or the main Center's (its views, its docked chat). A window with
     /// no pick of its own (Settings, one closed under the palette): the main window's floor that's up.
     func setPick(_ only: [String]?, window k: NSWindow?) {
-        let k = greenlight.chatOut && k === chatWindow ? nil : k  // popped out, the chat serves both floors: ⌘J picks for the one that's up
-        // (⌘N from it still copies Center's). Docked, chat.window is the Center itself
+        // Popped out, the chat serves both floors: ⌘J picks for the one that's up (⌘N from it still copies Center's). Docked, it's the Center's
+        let k = greenlight.chatOut && k === chatWindow ? nil : k
         if let c = l1Of(k) { return setPick(only, in: c.l) }
         guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return setPick(only) }
         setTermOnly(wid, only)
