@@ -882,7 +882,10 @@ struct VisualTile: View {
         let on = c.voice.thinkingVisual == v, hover = c.hint == v.name
         Button { c.voice.thinkingVisual = v; c.objectWillChange.send() } label: {
             VStack(spacing: DS.Space.s4) {
-                VisualPreview(id: v.rawValue, dark: isDark).frame(width: 72, height: 48).clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
+                Group {
+                    if c.settingsOpen { VisualPreview(id: v.rawValue, dark: isDark, motion: c.voice.thinkingMotion) }
+                    else { Color.clear }
+                }.frame(width: 72, height: 48).clipShape(RoundedRectangle(cornerRadius: DS.Radius.sm))
                     .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(on ? fg : hover || focused ? edge : line, lineWidth: on ? 2 : 1))
                 Text(v.name).font(ds(DS.TypeRole.caption)).foregroundColor(on ? fg : dim).lineLimit(1).fixedSize()
             }.contentShape(Rectangle())
@@ -892,19 +895,33 @@ struct VisualTile: View {
 }
 /// A tile's preview: stage.html showing one visual alone. No message handlers, and it takes no clicks (the tile does).
 struct VisualPreview: NSViewRepresentable {
-    let id: String, dark: Bool  // dark: an input, so a theme change reaches updateNSView
-    final class Still: WKWebView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
+    let id: String, dark: Bool, motion: Bool  // dark & motion: inputs, so changes reach updateNSView
+    final class Still: WKWebView {
+        var lastMotion: Bool?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = .nonPersistent()
         let w = Still(frame: .zero, configuration: cfg)
         w.setValue(false, forKey: "drawsBackground"); w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)  // the app's theme, as Settings wears it
-        if let u = page("stage"), var q = URLComponents(url: u, resolvingAgainstBaseURL: false) {
-            q.fragment = "preview=\(id)"
-            if let p = q.url { w.loadFileURL(p, allowingReadAccessTo: u) }
-        }
+        load(w)
         return w
     }
-    func updateNSView(_ w: WKWebView, context: Context) { w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
+    func updateNSView(_ w: WKWebView, context: Context) {
+        w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        if let s = w as? Still, s.lastMotion != motion { load(s) }
+    }
+    static func dismantleNSView(_ w: WKWebView, coordinator: ()) {
+        w.stopLoading()
+        w.loadHTMLString("", baseURL: nil)
+    }
+    private func load(_ w: Still) {
+        w.lastMotion = motion
+        if let u = page("stage"), var q = URLComponents(url: u, resolvingAgainstBaseURL: false) {
+            q.fragment = motion ? "preview=\(id)" : "preview=\(id)&still=1"
+            if let p = q.url { w.loadFileURL(p, allowingReadAccessTo: u) }
+        }
+    }
 }
 
 /// The system sidebar material (§5: glass and materials only in native chrome).

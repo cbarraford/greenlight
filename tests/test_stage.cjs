@@ -865,27 +865,53 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
   const qv = await b.newPage(); await qv.setViewportSize({ width: 640, height: 400 });
   await qv.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
   const seen = new Set();
-  for (const id of ["phyllotaxis", "murmuration", "sieve", "contour", "flow", "bogus"]) {
+  for (const id of ["phyllotaxis", "murmuration", "sieve", "contour", "flow", "bogus", "constructor"]) {
     await qv.evaluate(v => { document.documentElement.dataset.visual = v; stage.voice("off", 0); stage.hold("Working"); }, id);
     await qv.waitForFunction(() => document.body.dataset.fx === "think");
     await qv.waitForTimeout(400);
     const [n, h] = await inked(qv); assert.ok(n > 50, `${id} draws on the stage (${n} px)`); seen.add(h);
   }
   assert.ok(seen.size >= 5, "each visual draws its own picture");
+  // regression: a full-height reply card's floorY must NOT stay cut out of the next turn's thinking visual
+  await qv.evaluate(() => {
+    document.documentElement.dataset.visual = "phyllotaxis";
+    stage.html("<div>" + "<p>Full-height reply content</p>".repeat(30) + "</div>");
+  });
+  await qv.waitForTimeout(200);
+  await qv.evaluate(() => { stage.voice("listen", 0); });
+  await qv.waitForTimeout(200);
+  await qv.evaluate(() => { stage.hold("Next turn"); });
+  await qv.waitForFunction(() => document.body.dataset.fx === "think");
+  await qv.waitForTimeout(400);
+  const [afterFullN] = await inked(qv);
+  assert.ok(afterFullN > 50, `thinking visual draws after a full-height card (${afterFullN} px)`);
   await qv.evaluate(() => { document.documentElement.dataset.visual = "flow"; stage.wait("One minute", "Looking at your MRs"); });
   await qv.waitForTimeout(600);
   assert.equal(await qv.evaluate(() => { const g = document.createRange(); g.selectNodeContents(document.querySelector("#s h1").firstChild); const r = g.getBoundingClientRect(), c = document.getElementById("fx"), k = c.width / innerWidth;
     const d = c.getContext("2d").getImageData(r.left * k, r.top * k, r.width * k, r.height * k).data; let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 0; return n; }), 0,
     "the visual keeps clear of a wait card's words");
   await qv.close();
-  for (const [id, reduce] of [["sieve", false], ["contour", true]]) {
+  for (const [id, reduce, stillFlag] of [["sieve", false, false], ["contour", true, false], ["flow", false, true]]) {
     const pv = await b.newPage(); await pv.setViewportSize({ width: 96, height: 64 });
     if (reduce) await pv.emulateMedia({ reducedMotion: "reduce" });
-    await pv.goto("file://" + require("path").join(__dirname, "../app/stage.html") + "#preview=" + id);
+    await pv.goto("file://" + require("path").join(__dirname, "../app/stage.html") + "#preview=" + id + (stillFlag ? "&still=1" : ""));
     await pv.waitForTimeout(300);
     assert.equal(await pv.evaluate(() => document.body.dataset.preview), id);
     assert.equal(await pv.$eval("#s", e => getComputedStyle(e).display), "none", "a preview is the visual alone");
-    assert.ok((await inked(pv))[0] > 20, `preview ${id} draws${reduce ? " a still frame under reduced motion" : ""}`);
+    const [n1, h1] = await inked(pv);
+    assert.ok(n1 > 20, `preview ${id} draws${reduce || stillFlag ? " a still frame" : ""}`);
+    if (reduce || stillFlag) {
+      await pv.waitForTimeout(200);
+      const [, h2] = await inked(pv);
+      assert.equal(h2, h1, `preview ${id} stays frozen when still`);
+    } else {
+      await pv.evaluate(() => { location.hash = "#preview=sieve&still=1"; });
+      await pv.waitForTimeout(100);
+      const [, hf1] = await inked(pv);
+      await pv.waitForTimeout(200);
+      const [, hf2] = await inked(pv);
+      assert.equal(hf2, hf1, "preview freezes on hashchange to &still=1");
+    }
     await pv.close();
   }
   console.log("stage ok"); await b.close();

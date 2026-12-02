@@ -967,6 +967,7 @@ const fx = (() => {
   // in as a turn starts, gives way above a streaming reply's frontier and fades out as a card lands. It clears the words of a
   // wait card, a card above its floor, and #hist, as the needles do.
   function visual(dt, e, q){
+    if (w <= 0 || h <= 0) return;
     const id = document.documentElement.dataset.visual, key = `${id} ${w}x${h}`;
     if (key !== vzKey) { vz = visualFor(id)(w, h); vzKey = key; }
     vt += dt / 1000;
@@ -1045,7 +1046,7 @@ const fx = (() => {
     if (!ls.length) return think();
     aim(ls);
     for (let i = 0; i < n; i++) if (aimAt[i * 4 + 2] >= 0) th[i] = 0;
-    zone.fill(1); mode = "scatter"; t0 = performance.now(); vis = Math.max(vis, .85);
+    zone.fill(1); floorY = 0; words = []; mode = "scatter"; t0 = performance.now(); vis = Math.max(vis, .85);
     document.body.dataset.fx = "scatter"; kick();
   }
   function think(){
@@ -1068,7 +1069,7 @@ const fx = (() => {
     if (!n || w !== innerWidth || h !== innerHeight) size(true);
     const b = contentBottom(el), now = performance.now();
     if (mode !== "frontier") {
-      land(); aimAt = null; lockT.fill(0); zone.fill(1); histMask();
+      land(); aimAt = null; lockT.fill(0); zone.fill(1); floorY = 0; words = []; histMask();
       mode = "frontier"; document.body.dataset.fx = "frontier";
       frontierY = 0; targetFrontierY = b;
       for (let i = 0; i < n; i++) { const y = oy + Math.floor(i / cols) * pit; if (y <= b + 8) lockT[i] = now; }
@@ -1368,18 +1369,44 @@ window.stage = {
 document.querySelector("#hist [data-go=back]").append(dsIcon("chevron-left", 16));
 document.querySelector("#hist [data-go=forward]").append(dsIcon("chevron-right", 16));
 document.querySelectorAll("#hist button").forEach(b => b.addEventListener("click", () => b.dataset.go === "back" ? stage.back() : stage.forward()));
-// Settings ▸ Thinking visual's tiles: one visual alone on the canvas, looping (a still frame under reduced motion).
+// Settings ▸ Thinking visual's tiles: one visual alone on the canvas, looping (a still frame under reduced motion or &still=1).
 function preview(id){
-  const cv = document.getElementById("fx"), g = cv.getContext("2d"), still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let draw, w = 0, h = 0, t = 0, last = 0;
-  const fit = () => { const d = Math.min(2, devicePixelRatio || 1); w = innerWidth; h = innerHeight; cv.width = Math.round(w * d); cv.height = Math.round(h * d); g.setTransform(d, 0, 0, d, 0, 0); draw = visualFor(id)(w, h); };
-  const paint = dt => { t += dt; g.clearRect(0, 0, w, h); g.lineCap = "round"; g.lineWidth = 1; g.strokeStyle = g.fillStyle = getComputedStyle(document.body).color; draw(g, t, 1); };
-  const tick = now => { paint(Math.min(.05, (now - (last || now)) / 1000)); last = now; if (!still()) requestAnimationFrame(tick); };
-  const start = () => { fit(); if (still()) for (let i = 0; i < 150; i++) paint(1 / 30); };  // a still frame 5 s in
+  const cv = document.getElementById("fx"), g = cv.getContext("2d");
+  const rm = matchMedia("(prefers-reduced-motion: reduce)"), cs = matchMedia("(prefers-color-scheme: dark)");
+  const still = () => /^#preview=\w+&still=1$/.test(location.hash) || rm.matches || document.documentElement.dataset.motion === "off";
+  let draw, w = 0, h = 0, t = 0, last = 0, raf = 0;
+  const stopRaf = () => { if (raf) { cancelAnimationFrame(raf); raf = 0; } last = 0; };
+  const fit = () => {
+    const d = Math.min(2, devicePixelRatio || 1); w = innerWidth; h = innerHeight;
+    if (w <= 0 || h <= 0) { draw = null; return; }
+    cv.width = Math.round(w * d); cv.height = Math.round(h * d);
+    g.setTransform(d, 0, 0, d, 0, 0); draw = visualFor(id)(w, h);
+  };
+  const paint = dt => {
+    if (!draw || w <= 0 || h <= 0) return;
+    t += dt; g.clearRect(0, 0, w, h); g.lineCap = "round"; g.lineWidth = 1;
+    g.strokeStyle = g.fillStyle = getComputedStyle(document.body).color; draw(g, t, 1);
+  };
+  const tick = now => {
+    raf = 0;
+    if (document.hidden || still()) { last = 0; return; }
+    paint(Math.min(.05, (now - (last || now)) / 1000)); last = now;
+    raf = requestAnimationFrame(tick);
+  };
+  const sync = () => {
+    stopRaf();
+    if (document.hidden || !draw || w <= 0 || h <= 0) return;
+    if (still()) { if (t === 0) for (let i = 0; i < 150; i++) paint(1 / 30); else paint(0); }  // a still frame 5 s in
+    else raf = requestAnimationFrame(tick);
+  };
+  const start = () => { t = 0; fit(); sync(); };
   document.body.dataset.preview = id; start();
-  if (!still()) requestAnimationFrame(tick);
   addEventListener("resize", start);
+  addEventListener("hashchange", sync);
+  document.addEventListener("visibilitychange", sync);
+  rm.addEventListener("change", sync);
+  cs.addEventListener("change", () => { if (!document.hidden && draw && w > 0 && h > 0) paint(0); });
 }
-const previewId = /^#preview=(\w+)$/.exec(location.hash)?.[1];
+const previewId = /^#preview=(\w+)(?:&still=1)?$/.exec(location.hash)?.[1];
 if (previewId) preview(previewId); else stage.wait("Listening", "Say something, or “goodbye” to stop.");
 </script></body></html>
