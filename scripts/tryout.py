@@ -71,6 +71,11 @@ def tryout_root() -> Path:
     return gl_home() / "tryout"
 
 
+def _is_this_machine(host: str) -> bool:
+    me = platform.node().lower()
+    return host.lower().split("@")[-1].split(".")[0] in ("localhost", "127", me, me.split(".")[0])
+
+
 def validate_host(host: str) -> str:
     h = (host or "").strip()
     if h in ("", "local"):
@@ -646,7 +651,10 @@ def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "") 
     cfg = load_config(root)
     files = verify_grade.diff_files_git(root, base=base)
     info = verify_grade.classify_diff(files)
-    chosen = validate_host(host or (cfg["host"] if info["needs_mac"] and sys.platform != "darwin" else "local"))
+    # A configured host takes the Mac-only gates even on a Mac: agents on a laptop must not launch the app there.
+    chosen = validate_host(host or (cfg["host"] if info["needs_mac"] else "local"))
+    if chosen != "local" and _is_this_machine(chosen):
+        chosen = "local"
     sc = lifestage.scenarios_for({"path": str(root)})
     return {
         **info,

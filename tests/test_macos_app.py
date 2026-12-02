@@ -296,3 +296,36 @@ def test_audit_entitlements_verify_release_vm_test_and_cli(gl_home, git_repo, tm
     assert macos_app.ui_action("set-value", repo, {"label": "Title", "text": "Hi"})["args"][:3] == ["set-value", "--pid", "4242"]
     with pytest.raises(ValueError):
         macos_app.ui_action("press", repo, {})
+
+
+def test_configured_mac_host_wins_on_a_mac(gl_home, tmp_path, monkeypatch):
+    """A Mac with `macos.mac_host` set sends build/run/stop to that host instead of launching the app locally."""
+    repo = tmp_path / "MacApp"
+    repo.mkdir()
+    (repo / ".greenlight.json").write_text(json.dumps({"macos": {"scheme": "MacApp", "mac_host": "mini"}}))
+    monkeypatch.setattr(macos_app.sys, "platform", "darwin")
+    monkeypatch.delenv("GREENLIGHT_MACOS_HOST", raising=False)
+    monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
+    monkeypatch.setattr(macos_app.socket, "gethostname", lambda: "laptop.local")
+    calls = []
+    monkeypatch.setattr(ios_bridge, "run_remote", lambda host, ws, args, **kw: calls.append((host, args[0])) or {"ok": True, "remote": host})
+    assert macos_app.resolve_mac_host(repo) == "mini"
+    assert macos_app.run_app(repo)["remote"] == "mini"
+    assert macos_app.build_app(repo)["remote"] == "mini"
+    assert macos_app.stop_app(repo)["remote"] == "mini"
+    assert [c[1] for c in calls] == ["run", "build", "stop"]
+
+    # The remote side (and an explicit opt-out) runs locally: no ssh loop back to itself.
+    monkeypatch.setenv("GREENLIGHT_MACOS_HOST", "local")
+    assert macos_app.resolve_mac_host(repo) == ""
+    assert macos_app.stop_app(repo) == {"ok": True, "stopped": [], "path": ios.canonical_ws_path(repo)}
+    monkeypatch.delenv("GREENLIGHT_MACOS_HOST")
+    assert macos_app.resolve_mac_host(repo, "laptop") == ""
+    assert macos_app.is_this_machine("LAPTOP.lan") and not macos_app.is_this_machine("mini")
+    assert len(calls) == 3
+
+
+def test_remote_macos_cmd_pins_local_host():
+    cmd = ios_bridge._build_remote_cmd("~/gl", "macos_app.py", ["run"], "/m/ws")
+    assert "GREENLIGHT_MACOS_HOST=local python3 ~/gl/scripts/macos_app.py run --cwd /m/ws --json" in cmd
+    assert "GREENLIGHT_MACOS_HOST" not in ios_bridge._build_remote_cmd("~/gl", "ios.py", ["run"], "/m/ws")

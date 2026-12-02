@@ -639,3 +639,21 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         assert tryout.main(["run", "--cwd", str(repo), "--host", "local", "--gates", "lint"]) == 0
     assert tryout.main(["doctor", "--host=bad;host"]) == 1
     assert capsys.readouterr().out
+
+
+def test_make_plan_offloads_mac_gates_from_a_mac(isolated_env, tmp_path, monkeypatch):
+    """On a Mac, a configured tryout.host still takes the Mac-only gates (the app never launches on the laptop)."""
+    home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
+    (home / "config.json").write_text(json.dumps({"tryout": {"host": "mini"}}))
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["app/Sources/Glance.swift"])
+    monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
+    monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc")
+    monkeypatch.setattr(tryout.platform, "node", lambda: "laptop.local")
+    with mock.patch.object(tryout.sys, "platform", "darwin"):
+        assert tryout.make_plan(tmp_path)["host"] == "mini"
+        monkeypatch.setattr(tryout.platform, "node", lambda: "mini.local")
+        assert tryout.make_plan(tmp_path)["host"] == "local"
+        monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["scripts/diag.py"])
+        monkeypatch.setattr(tryout.platform, "node", lambda: "laptop")
+        assert tryout.make_plan(tmp_path)["host"] == "local"
