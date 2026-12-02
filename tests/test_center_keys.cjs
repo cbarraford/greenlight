@@ -63,6 +63,9 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
   assert.equal((await active(page)).name, "billing");
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing");
+  // rung while Center is still behind the ride (the page without focus), then a refresh: the ring stays
+  await page.evaluate(s => { document.hasFocus = () => false; mc.update({...s, ts: 2, pucks: s.pucks.map(p => ({...p, sig: p.sig + "2", why: "moved"}))}); delete document.hasFocus }, SNAP);
+  assert.equal((await active(page)).name, "billing", "a refresh without focus lost the ring");
   assert.equal(await page.evaluate(() => [mc.ringPath("/w/nope"), mc.ringPath(""), mc.ringPath(null)].join()), "false,false,false");
   assert.equal((await active(page)).name, "billing", "an unknown path leaves the ring");
   await page.keyboard.press("Enter"); await page.waitForFunction(() => ui.page?.name === "billing");

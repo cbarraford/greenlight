@@ -2854,7 +2854,7 @@ function build(tab, n, mounts){
   a.style.flex = n.flex?.[0] || ""; b.style.flex = n.flex?.[1] || "";
   wrap.append(a, divider(n.col), b); return wrap;
 }
-let firstWait = false, pendingWs = null, onScreen = false;
+let firstWait = false, pendingWs = null, pendingFollow = null, onScreen = false;
 // the window shows only once its restored layout has drawn (issue 196): the app keeps it at alpha 0 until "painted" (2 s at most)
 function drawn(){ const go = () => { if (!onScreen) { onScreen = true; post({cmd: "painted"}) } }; setTimeout(() => requestAnimationFrame(go), 100); setTimeout(go, 250) }  // after refit's 80 ms fit, then its frame; 250 ms if frames are held back
 const firstShell = () => { if (waitTrees.length) return; if (firstWait && !tabs.length) newTab(acctHome()); firstWait = false };  // a waiting request opens the first tab
@@ -2886,11 +2886,12 @@ function restore(st){
     }
   } catch (e) { post({cmd: "error", text: "restore: " + e}) }
   restored = true;
+  const follow = pendingFollow; pendingFollow = null;  // a plain switch down before the layout came: its tab, if it has one, over the saved one
   // a Basement button's worktree (the app sends it before the layout): the restored layout is what's saved, so its tab saves;
   // a name that matches nothing (Chief's [console: …]) falls through to the usual first tab
   if (pendingWs) { const [w, r] = pendingWs; pendingWs = null; lastSaved = snap(); openWs(w, r, true); if (waitTrees.length && !tabs.length) { firstWait = true; return } if (cur) { if (lastPanes) { syncPanes(lastPanes); render() } return } }
   if (!tabs.length) { firstWait = true; return treesIn || ONLY?.length !== 1 || Object.keys(acctCfg).length || acct()?.dir ? firstShell() : setTimeout(firstShell, 5000) }  // a new project window waits (a bit) for its host
-  show(tabs[st.cur] || tabs[0]); tabs.forEach(refit);
+  show((follow && latestTab(t => t.ws === follow)) || tabs[st.cur] || tabs[0]); tabs.forEach(refit);
   lastSaved = snap();  // what was just restored is what's saved
   if (lastPanes) { syncPanes(lastPanes); render() }
   if (pendingPaneEvents.length) { const evs = pendingPaneEvents; pendingPaneEvents = []; applyPaneEvents(evs) }
@@ -3730,7 +3731,8 @@ window.term = {
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
   ws: (path, r) => { if (typeof path !== "string") return; if (restored) openWs(path, r, true); else pendingWs = [path, r] },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
   follow: path => {  // a plain switch down (⌘⇧T, the orb, the floor bar): Center's workspace, only if it has a tab here; never a new one
-    if (!restored || typeof path !== "string" || !path) return false;
+    if (typeof path !== "string" || !path) return false;
+    if (!restored) { pendingFollow = path; return false }  // the layout isn't in yet: restore shows its tab
     if (cur?.ws === path) return true;
     const t = latestTab(t => t.ws === path); if (!t) return false;
     if (reveal(path)) save();
@@ -3786,7 +3788,7 @@ window.term = {
   projects: o => { projects = Array.isArray(o) ? o.filter(p => p && typeof p.id === "string" && p.id && Array.isArray(p.repos) && Array.isArray(p.dirs)) : [];
     merge(); setTitle(); render(); if (!$("pal").hidden) palRender() },
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
-  closeAll: () => { restored = false; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
+  closeAll: () => { restored = false; pendingFollow = null; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; lastScrollTab = lastScrollWs = null; return out },
   workspaces: o => { basementFoot(o?.usage); if (o?.hostMetrics) applyHostMetrics(o.hostMetrics, false); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();

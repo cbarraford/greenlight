@@ -300,7 +300,7 @@ final class UITestServer {
                     "wantFloor": app.wantFloor ?? "",
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
                               "age": Date().timeIntervalSince(app.treesAt)] as [String: Any],
-                    "riding": app.riding, "rideNext": app.rideNext.map { $0 ? "up" : "down" } ?? "",
+                    "riding": app.riding, "rideNext": app.rideNextName,
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
@@ -370,11 +370,7 @@ final class UITestServer {
                     if !app.upstairs { app.followUp() }  // as the app's own switches up: Center rings the tab's workspace
                     app.show()
                 } else {
-                    app.followDown()  // as ⌘⇧T: the Basement shows Center's workspace's tab, if it has one
-                    app.wantFloor = to
-                    (app.termWindow.contentView as? WKWebView)?.callJS("window.term && ((v, c) => (term.opens(v, c), 1))", [to, !app.termWindow.isVisible]) { r, _ in
-                        if r as? Int == 1 { app.wantFloor = nil }  // as the app's own floor switches: the page has it
-                    }
+                    app.floorDown(to)  // the floor bar's way down, as a cut
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
@@ -437,7 +433,10 @@ final class UITestServer {
                 done(["ok": true])
             case "ride":  // --up [true, false, …]: app.ride for each in turn, at once; the ones after the first land mid-ride
                 for up in req["up"] as? [Bool] ?? [] { app.ride(up: up) }
-                done(["ok": true, "riding": app.riding, "rideNext": app.rideNext.map { $0 ? "up" : "down" } ?? ""])
+                done(["ok": true, "riding": app.riding, "rideNext": app.rideNextName])
+            case "press":  // --steps [..]: the user's own ways between floors, in turn at once (the ones after the first land mid-ride)
+                for step in req["steps"] as? [String] ?? [] { press(step, app: app) }
+                done(["ok": true, "riding": app.riding, "rideNext": app.rideNextName])
             case "chatClear":
                 app.greenlight.clear()
                 done(["ok": true])
@@ -704,4 +703,32 @@ final class UITestServer {
             }
         }
     }
+}
+
+extension UITestServer {
+    /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents, the orb's
+    /// click, a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
+    func press(_ step: String, app: App) {
+        func key(_ c: String, _ code: UInt16) {
+            guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: 0,
+                                           context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code) else { return }
+            _ = NSApp.mainMenu?.performKeyEquivalent(with: e)
+        }
+        switch step {
+        case "toggle": key("T", 17)  // ⌘⇧T: Window › Basement (Terminal)
+        case "up": key("G", 5)  // ⌘⇧G: Window › Up to Greenlight Center
+        case "orb": app.orbState.tap()
+        case "floorBar:basement": app.floorGo[ObjectIdentifier(app.window)]?.1("basement")
+        case "floorBar:center": app.floorGo[ObjectIdentifier(app.termWindow)]?.1("greenlight")
+        case "glance:basement": app.glanceDid(.basement)
+        case "glance:center": app.glanceDid(.center)
+        case "palette:basement": app.executePaletteAction(.appAction(id: "goBasement"))
+        case "palette:center": app.executePaletteAction(.appAction(id: "goCenter"))
+        default: break
+        }
+    }
+}
+
+extension App {
+    var rideNextName: String { rideNext.map { $0 ? "up" : "down" } ?? "" }
 }

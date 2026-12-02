@@ -710,6 +710,20 @@ test("step names: the same tables as dashboard.html (STEP_NAMES, STEP_DONE, OWNE
   for (const k of ["STEP_NAMES", "STEP_DONE", "OWNER_SAY"]) assert.deepEqual(grab("terminal.html", k), grab("dashboard.html", k), `${k} drifted`);
 });
 
+test("term.follow before the layout is in: restore shows that workspace's tab over the saved one; none: the saved one", async page => {
+  const b = page.context().browser(), saved = {cur: 0, tabs: [{ws: "/w/review", tree: {s: "mc-1a2b3c4d", keep: true}}, {ws: "/mac/app", tree: {s: "mc-5e6f7a8b", keep: true}}]};
+  for (const [want, got] of [["/mac/app", "/mac/app"], ["/w/nowhere", "/w/review"]]) {
+    const fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "dark"});
+    await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
+    await fresh.goto(page.url()); await fresh.waitForFunction(() => window.term);
+    assert.equal(await fresh.evaluate(p => term.follow(p), want), false, "not restored yet: held");
+    await fresh.evaluate(s => term.restore(s), saved);
+    assert.equal(await fresh.evaluate(() => cur.ws), got, want);
+    assert.equal(await fresh.evaluate(() => tabs.length), 2, "no new tab");
+    await fresh.close();
+  }
+});
+
 test("term.follow: a plain switch down shows Center's workspace's tab, never opens one", async page => {
   await page.click("#tree .ws:has-text('fix-login')"); await page.waitForFunction(() => cur?.ws === "/w/fix-login");
   await page.click("#tree .ws:has-text('sidebar')"); await page.waitForFunction(() => cur?.ws === "/w/sidebar");
@@ -1048,6 +1062,14 @@ test("workspace card: the recommendation when it's on you, and the lifecycle bar
   await page.evaluate(() => term.suggest({name: "sidebar", label: "QA", prompt: "Run QA.", advice: "Ask QA to test the build, then sign off."}));
   assert.equal(await page.$eval("#card .rec", d => d.textContent), "RecommendedAsk QA to test the build, then sign off.");
   await page.keyboard.press("Escape");
+  // the step it's on reads as Center's (STEP_NAMES): "CI pending", "Fix CI" once it failed; the checklist keeps the done names
+  for (const [pipeline, want] of [["running", "CI pending"], ["failed", "Fix CI"]]) {
+    await tree({advice: "", step: "ci_green", steps: ["mr_open", "ci_green", "merge"], step_index: 1, mr: {ref: "!5", state: "opened", pipeline}});
+    await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])");
+    assert.match(await page.$eval("#card .sbar", d => d.textContent), new RegExp(`Step 2 of 3 · ${want}`), pipeline);
+    assert.match(await page.$eval("#card .chk", d => d.textContent), /now: CI green/, "the checklist's own name for it");
+    await page.keyboard.press("Escape");
+  }
   await tree({advice: "", steps: []});
   await row("sidebar").click({button: "right"});
   assert.equal(await page.$("#card .rec"), null); assert.equal(await page.$("#card .sbar"), null);
