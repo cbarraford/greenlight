@@ -1553,20 +1553,23 @@ struct StageView: View {
     }
 }
 
+/// StageQuickBar's text (an object, not @State: see Config.swift).
+final class Draft: ObservableObject { @Published var text = "" }
+
 /// The stage's foot (#14): type or paste a branch name, an MR number or a stack trace into the voice session without leaving it
 /// (Return sends, ⌥Return a new line), the mic's mode (open mic or push to talk) and, in push to talk, the button you hold to talk.
 struct StageQuickBar: View {
     @ObservedObject var v: Voice
     @ObservedObject var c: Core
     let l: Look
-    @State private var draft = ""
+    @StateObject private var draft = Draft()  // not @State: see Config.swift
     @FocusState private var focused: Bool
     var mono: Bool { l.id == "phosphor" }
     var r: CGFloat { mono ? 0 : DS.Radius.sm }
     var body: some View {
         HStack(spacing: DS.Space.s8) {
             modeButton
-            TextField("Type or paste for \(c.name)", text: $draft, axis: .vertical)
+            TextField("Type or paste for \(c.name)", text: $draft.text, axis: .vertical)
                 .textFieldStyle(.plain).font(ds(DS.TypeRole.body, mono: mono)).foregroundColor(hx(l.text)).lineLimit(1...5)
                 .focused($focused).onSubmit(send)
                 .padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4).frame(minHeight: DS.Layout.controlHeightMd)
@@ -1581,10 +1584,10 @@ struct StageQuickBar: View {
         }.padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8)
             .background(hx(l.stage)).overlay(alignment: .top) { Rectangle().fill(hx(l.line)).frame(height: 1) }
     }
-    var blank: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var blank: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     func send() {
         guard !blank else { return }
-        v.typed(draft); draft = ""
+        v.typed(draft.text); draft.text = ""
         if v.pttOn { focused = false }  // hand the keys back so Space works as push to talk right away
     }
     /// Open mic or push to talk, as a quiet button that switches between them (GPT-Live: open mic only).

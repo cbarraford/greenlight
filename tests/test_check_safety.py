@@ -72,6 +72,15 @@ with tempfile.TemporaryDirectory() as td:
     assert len(ud_errs) == 1 and "Views.swift:1" in ud_errs[0], ud_errs
     (root / "app" / "Sources" / "Views.swift").unlink()
 
+    # 3b. Catches SwiftUI macros the CLT swiftc can't expand; @StateObject, @FocusState and comments pass
+    (root / "app" / "Sources" / "Views.swift").write_text(
+        '@State private var a = false\n@Observable final class M {}\n'
+        '@StateObject private var b = Flag()  // not @State\n@FocusState private var f: Bool\n// @State is a macro\n'
+    )
+    macro_errs = check_safety.check_swift_macros(root)
+    assert [e.split(":")[1] for e in macro_errs] == ["1", "2"], macro_errs
+    (root / "app" / "Sources" / "Views.swift").unlink()
+
     # 4. Catches WKScriptMessageHandler attached to stageWeb
     (root / "app" / "Sources" / "VoiceEngine.swift").write_text(
         'lazy var stageWeb: WKWebView = {\n    c.userContentController.add(self, name: "x")\n}()\n'

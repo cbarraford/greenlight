@@ -13,6 +13,7 @@ Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
   9. Design-token drift ratchet: literal colours, font sizes, radii and shadows in app/*.html (outside the
      generated `ds-tokens` block) and in Swift (outside Config.swift and Tokens.swift) may only go down from
      scripts/drift_baseline.json. Lower the baseline with `check_safety.py --update-drift` once they fall.
+ 10. No `@State` / `@Observable` in Swift: SwiftUI macros the Command Line Tools swiftc can't expand (use @StateObject).
 """
 import json
 import os
@@ -120,6 +121,20 @@ def check_swift_user_defaults(root=ROOT):
             )
             if not allowed:
                 errs.append(f"{path.relative_to(root)}:{i}: stray UserDefaults.standard (use `ud` so --uitest stays isolated)")
+    return errs
+
+
+SWIFTUI_MACRO_RE = re.compile(r"@(State|Observable)\b(?!Object)")
+
+
+def check_swift_macros(root=ROOT):
+    """`@State` / `@Observable` are macros in the macOS 27 SDK; the Command Line Tools swiftc can't expand them."""
+    errs = []
+    root = Path(root)
+    for path in swift_files(root):
+        for i, line in enumerate(path.read_text().splitlines(), 1):
+            if SWIFTUI_MACRO_RE.search(line.split("//", 1)[0]):
+                errs.append(f"{path.relative_to(root)}:{i}: SwiftUI macro (@State/@Observable) breaks the CLT build (use @StateObject)")
     return errs
 
 
@@ -315,6 +330,7 @@ def run_all(root=ROOT):
     errs = []
     errs.extend(check_swift_eval_js(root))
     errs.extend(check_swift_user_defaults(root))
+    errs.extend(check_swift_macros(root))
     errs.extend(check_stage_web_isolated(root))
     errs.extend(check_python_shell_true(root))
     errs.extend(check_html_csp_and_handlers(root))
