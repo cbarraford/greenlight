@@ -1018,12 +1018,64 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: the voice note names the catalog (chart, table, timeline, diff, lifecycle, card) and no fast-model card (issue 208)",
               ["\"chart\":", "\"kind\": \"table\"", "\"kind\": \"timeline\"", "\"kind\": \"diff\"", "\"kind\": \"lifecycle\"", "\"items\": [short lines]"]
                 .allSatisfy { voiceNote.contains($0) } && !voiceNote.contains("fast model") && voiceNote.contains("Only for a picture"))
+        // chat.py's base prompt says to reply `blocked: <the exact call>`; in voice mode the call goes on the screen, never spoken
+        let blocked = staged("That's blocked: I needed it to read the API's failing test.\n[screen]\nblocked: `git -C ~/w/api log -1`")
+        check("voice: a denied call is spoken as blocked and why, and the exact call goes after [screen]",
+              voiceNote.contains("denied never goes in the spoken part") && voiceNote.contains("blocked: <the exact call> after [screen]")
+                && !blocked.text.contains("git") && blocked.screen?.contains("blocked: `git -C ~/w/api log -1`") == true)
+        // a reply that follows the base prompt anyway (one line, no [screen]) is said as a pointer, as it streams and at its end,
+        // keeping its reason; a gist that only starts with "Blocked:" is still said
+        let raw = "blocked: `git -C ~/w/api log -1` — needed to inspect history\nOptions: Run it | Skip"
+        let streams = ["blocked:", "blocked: `", "blocked: `git -C ~/w", raw].map { spokenSoFar(staged($0).text) }
+        let pointer = "That call is blocked and on your screen"
+        check("voice: a blocked: `call` line in the gist is never read out (its reason still is), as it streams or at its end: \(streams)",
+              streams[0] == "blocked:" && streams[1...].allSatisfy { $0.hasPrefix(pointer) && !$0.contains("git") }
+                && streams[3].trimmingCharacters(in: .whitespacesAndNewlines) == pointer + " — needed to inspect history")
+        // each marked form ends on the pointer, its marks left to plain() as on any other line
+        for input in ["**blocked:** `git log`", "**blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> - blocked: `git log`",
+                      "🚫 blocked: `git log`", "⚠️ blocked: `git log`", "👩‍💻 blocked: `git log`", "### blocked: `git log`", "... blocked: `git log`",
+                      "blocked: **`git log`**", "blocked: _`git log`_", "blocked: (`git log`)", "blocked: [`git log`]", "blocked: \"`git log`\""] {
+            let out = spokenSoFar(input)
+            check("voice: the marked blocked: line \(input.debugDescription) ends on the pointer, got \(out.debugDescription)",
+                  out.hasSuffix(pointer) && !out.contains("git"))
+        }
+        // streamed a character at a time, what live() has said never changes: a "1." said before the call came stays "1."
+        for input in ["> 1. blocked: `rm -rf x`. Needed it.", "- 1. blocked: `rm -rf x`. Needed it.", "... blocked: `rm -rf x`. Needed it."] {
+            var to = 0, saidText = "", spoken = [String](), stable = true  // as live() keeps `said`, then finished() says the rest
+            for n in 1...input.count {
+                let now = spokenSoFar(String(input.prefix(n))), r = sentences(now, from: to)
+                stable = stable && now.hasPrefix(saidText); spoken += r.said; to = r.to; saidText = String(now.prefix(to))
+            }
+            spoken += sentences(spokenSoFar(input) + "\n", from: to).said
+            check("voice: streaming \(input.debugDescription) never changes what was said: \(spoken)",
+                  stable && !spoken.joined().contains("rm") && spoken.last == "Needed it." && spoken.contains { $0.hasPrefix("That call") })
+        }
+        // each call form stays silent, and the words around it are still said
+        for (input, want) in [("blocked: ``git -C ~/w/api log -1`` — needed history", pointer + " — needed history"),
+                              ("blocked: `git fetch` and `git log -1`", pointer + " and"),
+                              ("blocked: `git fetch` and `git lo", pointer + " and"),
+                              ("Sorry.\nblocked: ```\ngit log -1\n```\nI needed the log.", "Sorry.\nblocked:\nI needed the log."),
+                              ("blocked: `git fetch` and ```\ngit log -1\n```\nI needed history.", pointer + " and\nI needed history.")] {
+            let out = spokenSoFar(input).replacingOccurrences(of: #"[ \t]+(?=\n|$)"#, with: "", options: .regularExpression)
+            check("voice: the call in \(input.debugDescription) stays silent, got \(out.debugDescription)", out == want)
+        }
+        // a capitalised status line or a plain "Blocked:" sentence is the reply's own words, said as written
+        check("voice: a \"Blocked:\" status line or sentence is said, not taken for a denied call",
+              spokenSoFar("- Blocked: `fix-auth` needs your review.") == "Blocked: fix-auth needs your review."
+                && spokenSoFar("Blocked: I needed the log.") == "Blocked: I needed the log.")
         func events(_ t: Int) -> [String] {
             Diag.q.sync {}
             return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n")
                 .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
                 .filter { $0["turn"] as? Int == t }.map { "\($0["draw"] ?? "")/\($0["by"] ?? "")" }
         }
+        // a blocked: line said as the pointer still shows its call on the stage as it streams, as on the screen it points to
+        let gb = Run("blocked?"); c.run = gb; v.on = true; v.isLive = false; v.hush(); v.began(gb)
+        gb.live = "blocked: `git log -1` needed for the history. More"; v.live(gb)
+        let blockedLead = v.streamNext?["lead"] as? String ?? ""
+        v.hush(); v.clearStatus(); c.run = nil
+        check("voice: the stage lead keeps a blocked call the voice doesn't say, got \(blockedLead.debugDescription)",
+              blockedLead.contains("git log -1") && blockedLead.contains("needed for the history."))
         let g1 = Run("gist?"); c.run = g1; v.on = true; v.isLive = false; v.hush(); v.began(g1)
         g1.live = "All three are gre"; v.live(g1); let noHalf = !v.streamed
         g1.live = "All three are green. The las"; v.live(g1)

@@ -549,7 +549,7 @@ final class Voice: NSObject, ObservableObject {
         guard st.stage == nil, st.stageOpen == nil, !chiefDrew || streamed else { return }
         // the [screen] text as it's written, under the gist; before it (or with none), the gist's whole sentences as the lead.
         // The instant card (or a card you picked) stays until Chief's own detail comes: the gist alone says no more than it.
-        let md = st.screen.map(streamable) ?? "", lead = st.screen != nil ? st.text : sentences(p, from: 0).said.joined(separator: " ")
+        let md = st.screen.map(streamable) ?? "", lead = st.screen != nil ? st.text : sentences(shownSoFar(st.text), from: 0).said.joined(separator: " ")
         if !md.isEmpty || (!lead.isEmpty && !instantUp) { stream(lead, md) }
     }
     /// A ```stage block still being written (#208): JSON is drawn as soon as it parses as a chart or a card, plain notes stream

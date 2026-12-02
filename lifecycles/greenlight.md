@@ -37,6 +37,7 @@ Options: `automerge`
 - `app/*.html` (a button whose click re-renders its own panel, like Files Retry, or a focus trap): macOS WebKit doesn't focus a clicked button and its own Tab skips buttons, so run the page's suite with `BROWSER=webkit` on the mini, confirm focus stays in the view after the click and its response, and make a trap move focus on every Tab, not only at the ends.
 - `app/Sources/*.swift`: Run `tryout.py run --host mini --screenshots --fuzz` (`typecheck`, `test-swift`, `test-ui`, `test-webkit`, short `bughunt` fuzz), and confirm every `dash.py` JSON key the change reads matches the Swift side (`RulesStore` and the message handlers).
 - `app/Sources/*.swift` (a SwiftUI view that reads `isDark`, `fg`/`sub`/`dim` or `DS.Palette` colours): Flip light ↔ dark while the view is open and check every row re-inks, `ForEach` rows and small `View` structs with unchanged data included (key them on `c.look` or pass it in); a render test drawing it after a flip vs. opened fresh (`runGlanceRenderUnitTests`) catches it.
+- `scripts/chat.py`'s base prompt or `voiceNote` (`app/Sources/VoiceViews.swift`): Check that every reply form the base prompt prescribes (like `blocked: <the exact call>`) has a voice-mode form in `voiceNote` that keeps commands, paths, URLs and IDs after `[screen]`, never in the spoken gist.
 - `prompts/*.md`, `lifecycles/*.md` or `SKILL.md`: Check that template placeholders match `COMMON` / `KINDS` in `scripts/dash.py` and that no standing rule contradicts `scripts/greenlight.py`.
 
 ## Local Checks
