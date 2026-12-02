@@ -911,6 +911,11 @@ func floatPanel(_ size: NSSize) -> NSPanel {
 
 /// The projects a window shows (ids, "" No Man's Land); nil is all of them, the default. Never empty: none ticked, or none of the ticked
 /// still among `known` (the projects listed; nil: not listed yet, keep them all), is all again. A gone one drops out of a pick that keeps others.
+/// Once, on the first launch where the main Center keeps its own pick (centerOnly): it starts on the one it shared with its Basement
+/// (termOnly0). Saved as an array, [] for all projects, so a key never written stays tellable from All.
+func seedCenterPick(_ d: UserDefaults) {
+    if d.object(forKey: "centerOnly") == nil { d.set(d.array(forKey: "termOnly0") ?? [], forKey: "centerOnly") }
+}
 func livePick(_ only: [String]?, known: [String]?) -> [String]? {
     guard let only else { return nil }
     let k = known.map { ids in only.filter(ids.contains) } ?? only
@@ -1069,7 +1074,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        if ud.object(forKey: "centerOnly") == nil { ud.set(ud.array(forKey: "termOnly0") ?? [], forKey: "centerOnly") }  // once: the pick Center shared with its Basement
+        seedCenterPick(ud)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] in
             if let w = $0.object as? NSWindow, w === self?.window { _ = self?.closeShare(w) }  // Center has no delegate: its close button, as a guest
         }
@@ -2605,8 +2610,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         (l?.c ?? greenlight).switchProject(to: target, label: projectChip(only: only, projList: list, projectsLoaded: true).text)
         ensureLocalDashIfNeeded()
     }
-    /// A pick made for window `k` (the palette's): a terminal window's, an L1's, else the main Center's (its views, Settings…).
+    /// A pick made for window `k` (the palette's): a terminal window's, an L1's or the main Center's (its views, its chat). A window with
+    /// no pick of its own (Settings, one closed under the palette): the main window's floor that's up.
     func setPick(_ only: [String]?, window k: NSWindow?) {
+        let k = k.flatMap { l1Of($0) != nil || termWins.values.contains($0) ? $0 : nil } ?? (upstairs ? window : termWindow)
         guard let wid = termWins.first(where: { $0.value === k })?.key else { return setPick(only, in: l1Of(k)?.l) }
         setTermOnly(wid, only)
         (termWins[wid]?.contentView as? WKWebView)?.callJS("window.term && term.only", [livePick(only, known: nil) ?? NSNull()])
@@ -2675,13 +2682,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncHostForActiveWindows(clearOnChange: false)
         ensureLocalDashIfNeeded()
     }
-    /// Chief's scope: the main window's floor that's up, by its own pick (the Center's mc.paths, or its Basement's term.only, terminal
-    /// window 0's). Read straight from the pick, not asked of a page: nothing to wait on, and no answer from a window you've left.
-    /// ponytail: Chief's host follows the Center's pick only; a terminal New window has no Chief of its own (while only it is up, Chief sees every project)
+    /// Chief's scope: the main Center's pick (the dashboard's mc.paths), while the main window (on either floor) or one of its views is up:
+    /// the pick its host comes from, so the two never disagree. Read straight from the pick: nothing to wait on, no answer from a window you've left.
+    /// ponytail: the Basement (terminal window 0) and terminal New windows have their own picks but no Chief of their own; Chief keeps the Center's
     var pickScope: String? {
-        if window.isVisible || viewWindows.values.contains(where: \.isVisible) { return windowScope(paths: l1Paths, repos: l1Repos, shown: true) }
-        let o = live(termOnly(0))  // only its Basement up: that floor's own pick
-        return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: termWins[0]?.isVisible == true)
+        windowScope(paths: l1Paths, repos: l1Repos, shown: window.isVisible || termWins[0]?.isVisible == true || viewWindows.values.contains(where: \.isVisible))
     }
     func l1Title(_ project: String) -> String { project.isEmpty ? greenlight.name : "\(greenlight.name) · \(project)" }
     func syncL1() {
@@ -2871,7 +2876,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var wantFloor: String?  // the floor Greenlight's indicator asked for, if the terminal page wasn't loaded yet
     var floors = [Int: FloorState]()  // each terminal window's floor indicator
     var floorGo = [ObjectIdentifier: (FloorState, (String) -> Void)]()  // every window with floors (L1's too): where it is, how it rides; ⌘↑/⌘↓ use it
-    lazy var termWindow: NSWindow = makeTermWindow(0, only: ud.array(forKey: "termOnly0") as? [String])  // the orb's window shows all projects unless you narrowed it
+    lazy var termWindow: NSWindow = makeTermWindow(0, only: termOnly(0))  // the orb's window shows all projects unless you narrowed it
     var termWebs: [WKWebView] { termWins.values.compactMap { $0.contentView as? WKWebView } }
     func termId(_ web: WKWebView?) -> Int? { termWins.first { $0.value.contentView === web }?.key }
     func termState(_ wid: Int) -> URL { support.appendingPathComponent(wid == 0 ? "terminals.json" : "terminals-\(wid).json") }
@@ -2926,7 +2931,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// A terminal window's own pick: window 0's (the main window's Basement) in termOnly0, a New window's in its termWindows entry. nil: all projects.
     func termOnly(_ wid: Int) -> [String]? {
-        wid == 0 ? ud.array(forKey: "termOnly0") as? [String] : livePick((ud.array(forKey: "termWindows") as? [[String: Any]])?.first { $0["id"] as? Int == wid }?["only"] as? [String], known: nil)
+        livePick(wid == 0 ? ud.array(forKey: "termOnly0") as? [String]
+                 : (ud.array(forKey: "termWindows") as? [[String: Any]])?.first { $0["id"] as? Int == wid }?["only"] as? [String], known: nil)
     }
     /// A terminal window's own pick, changed: window 0's in termOnly0, a New window's in its termWindows entry, no other window touched.
     func setTermOnly(_ wid: Int, _ only: [String]?) {

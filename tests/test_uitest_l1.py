@@ -207,8 +207,18 @@ def main():
                 wait(lambda target=target, to=to: term_only(ui, target) == ([to] if to else None), what=f"{target}'s page to show the palette's pick")
             r = ui.action("paletteProject", window=target, id=was[key][0]) if was[key] else ui.action("paletteProject", window=target)
             assert r["ok"] and windows() == was, (target, windows(), was)
+        assert ui.action("openSettings")["ok"]  # Settings has no pick of its own: the main window's floor that's up
+        for floor, key in (("basement", "terminal:0"), ("center", "main")):
+            assert ui.action("floor", to=floor)["ok"]
+            was = windows()
+            assert ui.action("paletteProject", window="settings", id="pmetrics" if was[key] != ["pmetrics"] else "pauth")["ok"]
+            got = windows()
+            assert {k for k in got if got[k] != was[k]} == {key}, (floor, got, was)
+            assert ui.action("paletteProject", window="settings", id=was[key][0])["ok"] and windows() == was, (floor, windows(), was)
+        ui.action("closeSettings")
         assert shown(ui, f"l1:{a}") == ["fix-auth"] and shown(ui, "dashboard") == ["add-metrics"]
-        print("ok  ⌘J's project items change only the window the palette opened over (an L1, a terminal window, the Basement, Center)")
+        print("ok  ⌘J's project items change only the window the palette opened over (an L1, a terminal window, the Basement, Center;"
+              " over Settings, the main window's floor that's up)")
 
         # 4b. an L1 window on All projects: ⌘N keeps All, not the main window's pick (Metrics)
         f = ui.action("newL1", only=None)["id"]

@@ -138,6 +138,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("projects: a pick is never empty: none, or none still listed, is all; a gone one drops out of the rest",
           livePick(nil, known: ["a"]) == nil && livePick([], known: nil) == nil && livePick([], known: ["a"]) == nil && livePick(["gone"], known: ["a", ""]) == nil
           && livePick(["a", "gone"], known: ["a", ""]) == ["a"] && livePick([""], known: ["a", ""]) == [""] && livePick(["gone"], known: nil) == ["gone"])
+    let seedSuite = "gl-test-seed-\(UUID().uuidString)"
+    if let d = UserDefaults(suiteName: seedSuite) {
+        defer { d.removePersistentDomain(forName: seedSuite) }
+        d.set(["pauth"], forKey: "termOnly0"); seedCenterPick(d)
+        let carried = d.array(forKey: "centerOnly") as? [String] == ["pauth"]
+        d.set(["pmetrics"], forKey: "termOnly0"); seedCenterPick(d)
+        let once = d.array(forKey: "centerOnly") as? [String] == ["pauth"]
+        d.removeObject(forKey: "centerOnly"); d.removeObject(forKey: "termOnly0"); seedCenterPick(d)
+        let all = (d.array(forKey: "centerOnly") as? [String]) == [] && livePick(d.array(forKey: "centerOnly") as? [String], known: nil) == nil
+        check("projects: the main Center starts on the pick it shared with its Basement, once; none saved is All, kept as [] so it's never re-seeded",
+              carried && once && all)
+    }
     let savedProjs: [[String: Any]] = [
         ["id": "p1", "name": "Platform", "repos": ["acme/widgets"], "dirs": ["/notes"]],
         ["id": "p2", "name": "Review", "repos": [String](), "dirs": ["/w/review"]],
