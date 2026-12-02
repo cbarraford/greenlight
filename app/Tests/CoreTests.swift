@@ -1125,6 +1125,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         return Process()
     }
     _ = spin { mainC.clearing == 0 && mainC.run == nil }
+    let oldChatHost = mainC.chatHost
     mainC.chatHost = "local"
     mainC.focus = "the ledger window"; mainC.focusSent = ""; mainC.doneSince = ["Merge #7: ok"]
     let oldScope = mainC.scope; mainC.scope = { #"["ledger"]"# }
@@ -1142,8 +1143,163 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.send("plain chat")
     _ = spin { mainC.run == nil }
     mainC.scope = oldScope
+    mainC.chatHost = oldChatHost
     check("core: a ping's reply runs bare on the host that asked (\(sends.map(\.host))); a ping without a host and plain chat stay here",
           sends.map(\.host) == ["srv", host, "local"] && notedThere && bare && stateKept && sends.last?.remote.contains("--only") == true)
+
+    // 9a2. Cross-host ping replies preserve r.runHost for approvals, follow-up Options:, [chat: reset], host equivalence, and per-host clearingByHost
+    do {
+        let xh = Core(session: -9096)
+        let prevSsh = sshOverride
+        defer {
+            sshOverride = prevSsh
+            try? FileManager.default.removeItem(at: xh.transcriptFile)
+            try? FileManager.default.removeItem(at: xh.questionsURL)
+        }
+        xh.model = "claude-opus-5-5"
+        xh.chatHost = "local"
+        xh.scope = { #"["ledger"]"# }
+        xh.doneSince = ["LocalBtn: ok"]
+        xh.context = 42_000; xh.window = 200_000
+
+        // Host equivalence: "" and "local" are the same host; a local-alias ping does not take the cross-host path
+        let hostEqOk = sameHost("", "local") && sameHost("local", "") && !sameHost("srv", "local") && !sameHost("srv", "") && sameHost("srv", "srv")
+        var xhSends = [(host: String, remote: String, stdin: String)]()
+        var xhNews = [String]()
+        var replyMode = "plain"
+        sshOverride = { remote, h, stdin, onLine, onExit in
+            if remote.contains("chat.py new") {
+                xhNews.append(h)
+                onExit(0)
+                return Process()
+            }
+            if remote.contains("chat.py send") {
+                xhSends.append((h, remote, stdin))
+                switch replyMode {
+                case "approve":
+                    onLine(#"{"e":"approval","items":[{"id":"0123456789ab","tool":"Bash","kind":"exec","what":"gh pr merge 1","always":["Bash(gh pr merge:*)"]}]}"#)
+                    onLine(#"{"e":"usage","context":99999}"#)
+                    onLine(#"{"e":"done","ok":true,"text":"Need ok on srv.","context":99999,"window":128000}"#)
+                case "deny":
+                    onLine(#"{"e":"approval","items":[{"id":"fedcba987654","tool":"Bash","kind":"exec","what":"git push"}]}"#)
+                    onLine(#"{"e":"done","ok":true,"text":"Need push ok on srv."}"#)
+                case "options":
+                    onLine(#"{"e":"done","ok":true,"text":"Merge #42 too?\nOptions: merge | hold"}"#)
+                case "reset":
+                    onLine(#"{"e":"done","ok":true,"text":"Resetting remote.\n[chat: reset]"}"#)
+                default:
+                    onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+                }
+            }
+            onExit(0)
+            return Process()
+        }
+
+        var localAliasPing = Question(text: "mac: run build?", options: ["yes", "no"], ping: true, key: "mac")
+        localAliasPing.host = ""
+        xh.questions.append(localAliasPing)
+        xh.answer(localAliasPing, "yes")
+        let localAliasSameHost = !xh.msgs.contains { $0.text.hasPrefix("Answered on this Mac") }
+            && xhSends.last?.remote.contains("--only") == true
+        xh.doneSince = ["LocalBtn: ok"]  // restore after same-host turn consumed it
+
+        // Cross-host approval preserves r.runHost, keeps chatHost's pending approval & context meter intact, and routes approve/always to "srv"
+        let localPending = Msg(.greenlight, "local pending")
+        localPending.approvals = [Approval(id: "aaaabbbbcccc", tool: "Bash", what: "ls /tmp", kind: "exec")]
+        localPending.approvalsAt = Date()
+        xh.msgs.append(localPending)
+        replyMode = "approve"
+        var srvApprovePing = Question(text: "ws: merge pr?", options: ["merge", "wait"], ping: true, key: "ws-app")
+        srvApprovePing.host = "srv"
+        xh.questions.append(srvApprovePing)
+        xh.answer(srvApprovePing, "merge")
+        let remoteApproveMsg = xh.msgs.last
+        let savedHostRoundTrip = remoteApproveMsg.flatMap { try? JSONEncoder().encode($0.saved) }
+            .flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }
+            .map(Msg.init)?.host == "srv"
+        let meterAndLocalKept = remoteApproveMsg?.host == "srv" && localPending.decided == nil
+            && xh.context == 42_000 && xh.window == 200_000
+        replyMode = "plain"
+        xhSends.removeAll()
+        if let m = remoteApproveMsg { xh.approve(m, always: true) }
+        let approvedOnSrv = remoteApproveMsg?.decided == "always" && xhSends.count == 1
+            && xhSends[0].host == "srv" && xhSends[0].remote.contains("--approve") && xhSends[0].remote.contains("--always")
+            && !xhSends[0].remote.contains("--only") && !xhSends[0].remote.contains("--done")
+            && xh.doneSince == ["LocalBtn: ok"] && localPending.decided == nil
+
+        // Cross-host deny does not pollute chatHost's doneSince
+        replyMode = "deny"
+        var srvDenyPing = Question(text: "ws: push?", options: ["push", "no"], ping: true, key: "ws-deny")
+        srvDenyPing.host = "srv"
+        xh.questions.append(srvDenyPing)
+        xh.answer(srvDenyPing, "push")
+        let remoteDenyMsg = xh.msgs.last
+        if let m = remoteDenyMsg { xh.deny(m) }
+        let deniedClean = remoteDenyMsg?.decided == "denied" && xh.doneSince == ["LocalBtn: ok"]
+        localPending.decided = "denied"  // clear local pending so queue tests below run freely
+
+        // Cross-host follow-up Options: propagates host and routes choose() to "srv" without closing chatHost questions
+        let localChatQ = Question(text: "Local choice?", options: ["a", "b"], ping: false)
+        xh.questions.append(localChatQ)
+        replyMode = "options"
+        var srvOptPing = Question(text: "ws: check?", options: ["go", "stop"], ping: true, key: "ws-opt")
+        srvOptPing.host = "srv"
+        xh.questions.append(srvOptPing)
+        xh.answer(srvOptPing, "go")
+        let followMsg = xh.msgs.last
+        let followQ = followMsg.flatMap { xh.question(for: $0) }
+        replyMode = "plain"
+        xhSends.removeAll()
+        if let m = followMsg { xh.choose(m, "merge") }
+        let followRouted = followMsg?.host == "srv" && followQ?.host == "srv" && followQ?.ping == false
+            && xhSends.count == 1 && xhSends[0].host == "srv" && xhSends[0].stdin == "merge"
+            && xh.questions.first { $0.id == localChatQ.id }?.answer == nil
+
+        // Cross-host [chat: reset] does not clear chatHost
+        xhNews.removeAll()
+        replyMode = "reset"
+        var srvResetPing = Question(text: "ws: reset?", options: ["yes", "no"], ping: true, key: "ws-rst")
+        srvResetPing.host = "srv"
+        xh.questions.append(srvResetPing)
+        xh.answer(srvResetPing, "yes")
+        RunLoop.main.run(until: Date() + 0.05)
+        let resetIgnored = xhNews.isEmpty && xh.clearing == 0
+            && xh.msgs.first?.text.hasPrefix("Context cleared") != true
+
+        // Per-host clearingByHost: answering a "srv" ping while "srv" is clearing queues it,
+        // without blocking "local" chat sends, and drains once "srv"'s `chat.py new` exits
+        var srvNewExit: ((Int32) -> Void)?
+        xhSends.removeAll()
+        sshOverride = { remote, h, stdin, onLine, onExit in
+            if remote.contains("chat.py new") {
+                if h == "srv" { srvNewExit = onExit } else { onExit(0) }
+                return Process()
+            }
+            if remote.contains("chat.py send") {
+                xhSends.append((h, remote, stdin))
+                onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+            }
+            onExit(0)
+            return Process()
+        }
+        xh.chatHost = "srv"
+        xh.switchProject(to: "local", label: "mac-app")
+        let clearStates = xh.clearing == 0 && xh.clearingCount(on: "srv") == 1 && srvNewExit != nil
+        var clearRacePing = Question(text: "ws: still clearing?", options: ["ok", "no"], ping: true, key: "ws-clr")
+        clearRacePing.host = "srv"
+        xh.questions.append(clearRacePing)
+        xh.answer(clearRacePing, "ok")
+        let queuedForSrv = xh.queue.count == 1 && xhSends.isEmpty
+        xh.queue.append(Core.Queued(text: "queued local while srv clears"))
+        xh.next()  // must skip the clearing "srv" item and run the queued "local" turn
+        let localNotBlocked = xhSends.map(\.host) == ["local"] && xh.queue.count == 1 && xh.queue.first?.on == "srv"
+        srvNewExit?(0)
+        let srvDrainedAfterNew = xh.clearingCount(on: "srv") == 0 && xh.queue.isEmpty && xhSends.map(\.host) == ["local", "srv"]
+
+        check("core: cross-host approvals/deny/Options/reset, host equivalence, and per-host clearingByHost queue/drain",
+              hostEqOk && localAliasSameHost && savedHostRoundTrip && meterAndLocalKept && approvedOnSrv
+              && deniedClean && followRouted && resetIgnored && clearStates && queuedForSrv && localNotBlocked && srvDrainedAfterNew)
+    }
 
     // 9b. Turns that outlive the app: the "turn" id is kept until the reply, a dropped connection follows the turn again,
     // a relaunch picks it up (or notes it's gone), and quitting leaves it for the next launch
