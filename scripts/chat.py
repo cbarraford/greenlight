@@ -439,6 +439,33 @@ def context_note(query, board="", seen=None, allow=None):
             f"for a whole card; ask about a specific workspace for more context):\n{body}\n\n")
 
 
+def _format_scan_time(scanned):
+    """Format the last full scan's unix timestamp in local time (HH:MM today, YYYY-MM-DD HH:MM on another day), or ''."""
+    if not isinstance(scanned, (int, float)) or isinstance(scanned, bool) or scanned <= 0:
+        return ""
+    try:
+        when = time.localtime(scanned)
+    except (OSError, OverflowError, ValueError):
+        return ""
+    fmt = "%H:%M" if when[:3] == time.localtime()[:3] else "%Y-%m-%d %H:%M"
+    return time.strftime(fmt, when)
+
+
+def _board_header(seen, digest, scanned, scope, is_initial):
+    """Header for BOARD (initial full board or delta lines), stamped with the last full scan's finish time."""
+    scan_when = _format_scan_time(scanned)
+    when = f", {scan_when}" if scan_when else ""
+    if is_initial:
+        return f"BOARD (greenlight's latest scan{when}{scope}):"
+    same_scan = scanned == seen.get("scanned")
+    if seen.get("board") == digest and (same_scan or not scan_when):
+        return "BOARD (more lines from the same scan, for this message):"
+    if not same_scan and scan_when:
+        kind = "more lines" if seen.get("board") == digest else "updates"
+        return f"BOARD ({kind} from latest scan{when}):"
+    return f"BOARD (updated lines; last full scan{when}):" if scan_when else "BOARD (updated lines):"
+
+
 def board_note(query="", key="", seen=None, snapshot=None):
     """The BOARD ahead of the user's message, or "" when the session (key: "<engine>:<sid>") already has it (or there's no
     scan). A long board is focused on the message (focus). The same scan isn't sent again: a later message only adds the
@@ -465,10 +492,11 @@ def board_note(query="", key="", seen=None, snapshot=None):
     import ws_state
     scope_key = ws_state.digest(json.dumps(sorted((allow or {}).keys()))) if os.environ.get("GREENLIGHT_ONLY") else "all"
     if seen.get("scope") not in (None, scope_key):
-        seen.update(board=None, lines={}, context={}, heads={})
+        seen.update(board=None, lines={}, context={}, heads={}, scanned=None)
     seen["scope"] = scope_key
     focused = focus(b, query, hits) if b else b
     digest = ws_state.digest(full)
+    scanned = getattr(allow, "scanned", None)
     scope = ", only the workspaces in the window the user is in (`dash.py board --all` prints every one)" if os.environ.get("GREENLIGHT_ONLY") else ""
     note = ""
     heads = {name: identity[3] for name, identity in (allow or {}).items() if isinstance(identity, tuple) and len(identity) > 3 and identity[3]}
@@ -477,12 +505,15 @@ def board_note(query="", key="", seen=None, snapshot=None):
         note += "BOARD head update: " + ", ".join(changed_heads[:10]) + ". Earlier head-specific approvals and card facts may be stale; verify this commit again.\n\n"
     previous_heads = seen.get("heads") or {}
     seen["heads"] = heads | {name: previous_heads[name] for name in changed_heads[10:]}
+    header_sent = False
     if focused and seen["board"] is None:
-        note += f"BOARD (greenlight's latest scan, {time.strftime('%H:%M')}{scope}):\n{focused}\n\n"
+        note += f"{_board_header(seen, digest, scanned, scope, True)}\n{focused}\n\n"
+        header_sent = True
     elif focused:
         extra = [l for l in focused.splitlines() if board_name(l) and seen["lines"].get(l) != ws_state.digest(l)]
         if extra:
-            note += "BOARD (more lines from the same scan, for this message):\n" + "\n".join(extra) + "\n\n"
+            note += f"{_board_header(seen, digest, scanned, scope, False)}\n" + "\n".join(extra) + "\n\n"
+            header_sent = True
     if seen["board"] is not None and seen.get("finished", 0) != finished:
         note += f"BOARD update: {finished} more finished\n\n"
     seen["finished"] = finished
@@ -517,6 +548,8 @@ def board_note(query="", key="", seen=None, snapshot=None):
         if board_name(line):
             seen["lines"][line] = ws_state.digest(line)
     seen["board"] = digest
+    if header_sent:
+        seen["scanned"] = scanned
     note += context_note(query, full, seen, allow)
     if own:
         seen_save(seen)

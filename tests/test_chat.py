@@ -2963,3 +2963,104 @@ def test_background_and_run_chat_attempt_branches(gl_home, monkeypatch):
         )
     assert new_sid == "s2" and err is None and not missing and not unusable
     assert calls == [["fake", "old-sid"], ["fake", "None"]]
+
+
+def test_board_note_stamps_last_full_scan_time_not_current_time(monkeypatch):
+    import dash, ws_state
+    monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
+    # Anchor "now" to 2026-12-02 14:30 local time, and a stale full scan 30 minutes earlier (14:00).
+    now_local = time.mktime((2026, 12, 2, 14, 30, 0, 0, 0, -1))
+    stale_same_day = now_local - 1800
+    prev_day = now_local - 86400
+    real_localtime = time.localtime
+    monkeypatch.setattr(chat.time, "localtime", lambda secs=None: real_localtime(now_local if secs is None else secs))
+    line = "- feat (no MR, octo/app): step 1/5 implement · on agent · working"
+
+    # 1) Same-day stale scan: header uses 14:00 (scan finish), not 14:30 (current message time).
+    allow = dash.BoardAllow({"feat": ("github", "octo/app", "", "", "Goal", "main", "id-1", "feat")})
+    allow.scanned = int(stale_same_day)
+    seen = {"key": "claude:s1", "board": None, "lines": {}, "context": {}}
+    note = chat.board_note("status", "claude:s1", seen, (line, allow))
+    assert note.startswith("BOARD (greenlight's latest scan, 14:00):\n"), note
+    assert "14:30" not in note
+
+    # 2) Earlier-day scan includes the date so yesterday's scan never looks like today's.
+    allow_old = dash.BoardAllow(allow)
+    allow_old.scanned = int(prev_day)
+    seen_old = {"key": "claude:s2", "board": None, "lines": {}, "context": {}}
+    note_old = chat.board_note("status", "claude:s2", seen_old, (line, allow_old))
+    assert note_old.startswith("BOARD (greenlight's latest scan, 2026-12-01 14:30):\n"), note_old
+
+    # 3) Missing or invalid timestamp omits the time instead of stamping current time.
+    for bad in (None, 0, -1, True, float("inf")):
+        assert chat._format_scan_time(bad) == ""
+    seen_plain = {"key": "claude:s3", "board": None, "lines": {}, "context": {}}
+    note_plain = chat.board_note("status", "claude:s3", seen_plain, (line, {}))
+    assert note_plain.startswith("BOARD (greenlight's latest scan):\n"), note_plain
+    assert "14:30" not in note_plain
+
+    # 4) Subsequent turn headers distinguish same scan, single-row refresh, and a newer full scan.
+    extra_line = "- other (#9, octo/app): step 2/5 review · on me · Ready"
+    full_board = "\n".join([f"- w{i} (no MR, octo/app): step 1/5 · on agent" for i in range(13)] + [extra_line])
+    seen_delta = {"key": "claude:s4", "board": None, "lines": {}, "context": {}}
+    chat.board_note("unrelated", "claude:s4", seen_delta, (full_board, allow))
+    same_scan_more = chat.board_note("what about #9?", "claude:s4", seen_delta, (full_board, allow))
+    assert same_scan_more.startswith("BOARD (more lines from the same scan, for this message):\n"), same_scan_more
+
+    # Single-workspace refresh changes a row while full-scan ts stays 14:00.
+    refreshed_board = full_board + "\n- single (#10, octo/app): step 2/5 ci · on agent · running"
+    single_note = chat.board_note("what about #10?", "claude:s4", seen_delta, (refreshed_board, allow))
+    assert single_note.startswith("BOARD (updated lines; last full scan, 14:00):\n"), single_note
+
+    # Newer full scan at 14:25 updates the timestamp.
+    allow_fresh = dash.BoardAllow(allow)
+    allow_fresh.scanned = int(now_local - 300)
+    newer_board = refreshed_board + "\n- fresh (#11, octo/app): step 3/5 review · on me · Ready"
+    fresh_note = chat.board_note("what about #11?", "claude:s4", seen_delta, (newer_board, allow_fresh))
+    assert fresh_note.startswith("BOARD (updates from latest scan, 14:25):\n"), fresh_note
+    assert seen_delta["scanned"] == int(now_local - 300)
+
+    # 5) Newer full scan with unchanged board text + newly focused line announces the newer scan time.
+    allow_newer_same = dash.BoardAllow(allow)
+    allow_newer_same.scanned = int(now_local - 120)  # 14:28
+    same_text_board = "\n".join([f"- w{i} (no MR, octo/app): step 1/5 · on agent" for i in range(13)] + [extra_line])
+    seen_same = {"key": "claude:s5", "board": None, "lines": {}, "context": {}}
+    chat.board_note("unrelated", "claude:s5", seen_same, (same_text_board, allow))
+    assert seen_same["scanned"] == int(stale_same_day)
+    newer_same_note = chat.board_note("what about #9?", "claude:s5", seen_same, (same_text_board, allow_newer_same))
+    assert newer_same_note.startswith("BOARD (more lines from latest scan, 14:28):\n"), newer_same_note
+    assert seen_same["scanned"] == int(now_local - 120)
+
+    # 6) Newer full scan whose turn emits no BOARD header does not swallow the new scan timestamp before a later turn.
+    seen_quiet = {"key": "claude:s6", "board": None, "lines": {}, "context": {}}
+    chat.board_note("unrelated", "claude:s6", seen_quiet, (same_text_board, allow))
+    quiet_board = same_text_board + "\n- hidden (#12, octo/app): step 2/5 ci · on agent · running"
+    quiet_note = chat.board_note("still unrelated", "claude:s6", seen_quiet, (quiet_board, allow_newer_same))
+    assert "BOARD (" not in quiet_note
+    assert seen_quiet["scanned"] == int(stale_same_day)  # unchanged until a header actually delivers 14:28
+    later_note = chat.board_note("what about #12?", "claude:s6", seen_quiet, (quiet_board, allow_newer_same))
+    assert later_note.startswith("BOARD (more lines from latest scan, 14:28):\n"), later_note
+    assert seen_quiet["scanned"] == int(now_local - 120)
+
+
+def test_board_note_reads_last_json_scan_timestamp_end_to_end(tmp_path, monkeypatch):
+    import dash, greenlight, ws_state
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    monkeypatch.setattr(ws_state, "top", lambda *a, **kw: [])
+    now_local = time.mktime((2026, 12, 2, 16, 45, 0, 0, 0, -1))
+    full_scan_ts = int(now_local - 1800)  # 16:15, 30 minutes before current time 16:45
+    real_localtime = time.localtime
+    monkeypatch.setattr(chat.time, "localtime", lambda secs=None: real_localtime(now_local if secs is None else secs))
+    row = {
+        "id": "wt-1", "name": "feat", "project": "octo/app", "path": "/w/feat",
+        "agent": {"state": "idle"}, "next": {"step": "implement", "owner": "agent", "action": "keep going"},
+    }
+    (tmp_path / "last.json").write_text(json.dumps({"scan_id": "s1", "ts": full_scan_ts, "rows": [row]}))
+    monkeypatch.setattr(dash, "live_agents", lambda: {"wt-1": ({"worktreeId": "wt-1", "displayName": "feat", "path": "/w/feat", "repo": "app", "branch": "refs/heads/feat"}, {})})
+    seen = {"key": "claude:e2e", "board": None, "lines": {}, "context": {}}
+    note = chat.board_note("where does feat stand?", "claude:e2e", seen)
+    assert note.startswith("BOARD (greenlight's latest scan, 16:15):\n"), note
+    assert "16:45" not in note
+    assert seen["scanned"] == full_scan_ts
+
+

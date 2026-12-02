@@ -45,6 +45,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import shutil
@@ -506,9 +507,10 @@ def tree_signoff(path):
 
 
 class BoardAllow(dict):
-    """Card identities plus displayed worktree IDs and in-scope done targets."""
+    """Card identities plus displayed worktree IDs, in-scope done targets, and the last full scan's timestamp."""
     members: list
     done: dict
+    scanned: int | None = None
 
 
 def board(only=None, with_ids=False):
@@ -524,7 +526,7 @@ def board(only=None, with_ids=False):
         only = json.loads(os.environ["GREENLIGHT_ONLY"])
         if not isinstance(only, (list, dict)):
             raise ValueError("GREENLIGHT_ONLY must be a JSON list or object")
-    rows, blk = _board_rows()
+    rows, blk, scanned = _board_rows()
     identity_counts = {}
     for r in rows:
         ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
@@ -535,6 +537,7 @@ def board(only=None, with_ids=False):
     lines, done, allowed = [], 0, BoardAllow()
     allowed.members = []
     allowed.done = {}
+    allowed.scanned = scanned
     for r in rows:
         st, why = state_of(r, blk)
         mr = r.get("mr") or {}
@@ -573,8 +576,11 @@ def board(only=None, with_ids=False):
 
 def _board_rows():
     """The latest scan's rows joined with a live `worktree ps` (a workspace created since the scan is there at once),
-    and the blocking cache."""
-    rows, blk = json.loads((greenlight.STATE / "last.json").read_text())["rows"], blocking.cached()
+    the blocking cache, and the last full scan's unix timestamp (or None)."""
+    snap = json.loads((greenlight.STATE / "last.json").read_text())
+    rows, blk = snap["rows"], blocking.cached()
+    raw_ts = snap.get("ts")
+    scanned = int(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) and raw_ts > 0 else None
     try:
         live = live_agents()
     except Exception:  # noqa: BLE001 - the ADE isn't answering: the scan alone
@@ -591,13 +597,13 @@ def _board_rows():
     if any(not r.get("card") for r in rows):
         import ws_state
         rows = ws_state.keyed(rows, migrate=False)  # a pre-upgrade scan still needs stable question targets
-    return rows, blk
+    return rows, blk, scanned
 
 
 def board_json():
     """`dash.py board --all --json`: this host's unfinished workspaces as rows, for another host's peers.py (#292).
     No peers' rows: each host lists only its own."""
-    rows, blk = _board_rows()
+    rows, blk, _ = _board_rows()
     out, done = [], 0
     for r in rows:
         st, why = state_of(r, blk)

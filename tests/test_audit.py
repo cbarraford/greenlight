@@ -969,9 +969,29 @@ with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.obj
     code, out = cli("gate", "pr", str(meta), "--path", wt, "--execute")
 assert code == 3 and "SafeToPublish" in out and tok not in out and not created.called, out
 meta.write_text(json.dumps({"title": "Fix the bug", "body": "Closes #1\nSafe description"}))
-with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.object(audit, "git", side_effect=clean_git), mock.patch.object(audit, "create_draft_pr", return_value=0) as created:
+with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.object(audit, "git", side_effect=clean_git), \
+     mock.patch.object(audit, "create_draft_pr", return_value=0) as created, mock.patch.object(audit, "rescan") as pr_rescan:
     code, out = cli("gate", "pr", str(meta), "--path", wt, "--execute")
 assert code == 0 and created.call_args.args == (wt, "o/x", "github", "feat", "main", "Fix the bug", "Closes #1\nSafe description"), out
+assert pr_rescan.call_args_list == [mock.call(wt)], pr_rescan.call_args_list
+# Failed PR creation and dry-run gate pr must not rescan; post-create drift still rescans the new draft PR and returns 4.
+with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.object(audit, "git", side_effect=clean_git), \
+     mock.patch.object(audit, "create_draft_pr", return_value=1), mock.patch.object(audit, "rescan") as pr_rescan:
+    code, out = cli("gate", "pr", str(meta), "--path", wt, "--execute")
+assert code == 1 and not pr_rescan.called, (code, pr_rescan.call_args_list)
+with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.object(audit, "git", side_effect=clean_git), \
+     mock.patch.object(audit, "create_draft_pr") as created, mock.patch.object(audit, "rescan") as pr_rescan:
+    code, out = cli("gate", "pr", str(meta), "--path", wt)
+assert code == 0 and not created.called and not pr_rescan.called, (code, out)
+_drift_calls = [0]
+def _drift_after_create(p, u, b):
+    _drift_calls[0] += 1
+    return "c" * 40 if _drift_calls[0] > 4 and b == "feat" else (receipt["new_sha"] if b == "feat" else receipt["target_oid"])
+with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.object(audit, "git", side_effect=clean_git), \
+     mock.patch.object(audit, "remote_branch_sha", side_effect=_drift_after_create), \
+     mock.patch.object(audit, "create_draft_pr", return_value=0), mock.patch.object(audit, "rescan") as pr_rescan:
+    code, out = cli("gate", "pr", str(meta), "--path", wt, "--execute")
+assert code == 4 and "changed while opening the draft PR" in out and pr_rescan.call_args_list == [mock.call(wt)], (code, out, pr_rescan.call_args_list)
 with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.object(audit, "git", side_effect=clean_git), \
      mock.patch.object(audit, "remote_branch_sha", return_value="b" * 40), mock.patch.object(audit, "create_draft_pr") as created:
     code, out = cli("gate", "pr", str(meta), "--path", wt, "--execute")
