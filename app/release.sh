@@ -24,10 +24,15 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app=$work/$name.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-SDKROOT=$(./sdk.sh); export SDKROOT  # an SDK the Command Line Tools can build SwiftUI with
+# The macOS 27 SDK's @State is a macro from SwiftUIMacros, a plugin only Xcode ships: build with Xcode's toolchain when it has it
+# (as the Makefile does), else the Command Line Tools with an SDK sdk.sh picks.
+tc=/Applications/Xcode.app/Contents/Developer
+if [ ! -e "$tc/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+  tc=/Library/Developer/CommandLineTools; SDKROOT=$(./sdk.sh); export SDKROOT
+fi
 # Universal: both architectures, each for macOS 14, joined with lipo
 for arch in arm64 x86_64; do
-  DEVELOPER_DIR=/Library/Developer/CommandLineTools swiftc -O -target "$arch-apple-macos$min_macos" Sources/*.swift -o "$work/$arch"
+  DEVELOPER_DIR=$tc swiftc -O -target "$arch-apple-macos$min_macos" Sources/*.swift -o "$work/$arch"
 done
 lipo -create "$work/arm64" "$work/x86_64" -output "$app/Contents/MacOS/$name"
 # shellcheck source=app/bundle.sh
