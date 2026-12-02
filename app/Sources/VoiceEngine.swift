@@ -1491,6 +1491,7 @@ final class LivePreview: ObservableObject {
     private(set) var said = "", gen = 0, opened = 0
     /// Optional loopback endpoint override for offline `--unittest` preview tests.
     var testEndpoint: (host: String, port: UInt16, tls: Bool)?
+    var testVolume: Float? { engine?.mainMixerNode.outputVolume }  // nil until an engine's up
     private var live: LiveVoice?, engine: AVAudioEngine?, node: AVAudioPlayerNode?, conv: AVAudioConverter?, feed: Timer?
     private(set) var scheduled = 0, played = 0
     private var track = PreviewTrack(), closed = false
@@ -1542,6 +1543,7 @@ final class LivePreview: ObservableObject {
         guard g == gen else { return }  // stopped while the Keychain asked
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
         e.attach(n)
+        if unittest { e.mainMixerNode.outputVolume = 0 }  // --unittest's loopback tone would beep the speakers on every run; the engine still runs, so playback callbacks are still tested
         do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
         engine = e; node = n; track = PreviewTrack(); said = ""; scheduled = 0; played = 0; closed = false; opened += 1
         let l = LiveVoice()

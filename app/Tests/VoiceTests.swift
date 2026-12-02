@@ -828,7 +828,9 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         lp.testEndpoint = ("127.0.0.1", pf.l.port?.rawValue ?? 1, false)
         lp.play("cedar", voiceOn: false, muted: false, settle: 0, key: { "sk-test" })
         let end = Date() + 5
-        while lp.busy && Date() < end { RunLoop.main.run(until: Date() + 0.02) }
+        var volume: Float?
+        while lp.busy && Date() < end { RunLoop.main.run(until: Date() + 0.02); volume = lp.testVolume ?? volume }
+        check("voice: LivePreview's engine is silent under --unittest (\(String(describing: volume)))", volume == 0)
         let previewHint = lp.hint ?? ""
         lp.stop(); pf.l.cancel()
         check("voice: LivePreview streams audio, tracks speech-to-silence, and finishes cleanly (\(lp.phase) / \(previewHint))",
