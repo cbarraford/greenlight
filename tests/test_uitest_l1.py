@@ -102,6 +102,30 @@ def on_screen(frame, screens):
     return any(sx <= x + 60 and x <= sx + sw - 60 and sy <= y + h - 12 and y + h <= sy + sh + 1 for sx, sy, sw, sh in screens)
 
 
+def full_screen_scope(ui, up, down):
+    """Full screen keeps the Center visible under its Basement: Chief's scope still goes by the floor that's up (upstairs), not visibility."""
+    assert ui.action("fullScreen", window="dashboard")["ok"]
+    try:
+        wait(lambda: ui.state()["windows"]["dashboard"]["fullScreen"], timeout=10, what="Center full screen")
+        time.sleep(1.5)  # the Space's animation
+        assert ui.action("floor", to="basement")["ok"]
+        w = ui.state()["windows"]
+        assert w["dashboard"]["fullScreen"] and w["dashboard"]["visible"] and w["terminal"]["visible"], w
+        assert l1(ui)["main"]["scope"] == down, ("full screen: Chief's scope kept the Center's under its Basement", l1(ui)["main"])
+        assert ui.action("floor", to="center")["ok"] and l1(ui)["main"]["scope"] == up, l1(ui)["main"]
+        print("ok  full-screen Center: Chief's scope follows the floor that's up, not which window is visible")
+    except AssertionError as err:
+        if ui.state()["windows"]["dashboard"]["fullScreen"]:
+            raise
+        print(f"skip full-screen Chief scope: macOS didn't enter full screen (a locked screen or no GUI session): {err}")  # UNPROVEN
+    finally:
+        assert ui.action("floor", to="center")["ok"]
+        if ui.state()["windows"]["dashboard"]["fullScreen"]:
+            assert ui.action("fullScreen", window="dashboard")["ok"]
+            wait(lambda: not ui.state()["windows"]["dashboard"]["fullScreen"], timeout=10, what="Center out of full screen")
+            time.sleep(1.5)
+
+
 def main():
     if sys.platform != "darwin":
         print("skip test_uitest_l1.py (macOS only)")
@@ -169,26 +193,8 @@ def main():
         down = l1(ui)["main"]["scope"]
         assert ui.action("floor", to="center")["ok"]
         assert up and down and up != down and l1(ui)["main"]["scope"] == up, ("Chief's scope follows the main window's floor that's up", up, down)
-        assert ui.action("fullScreen", window="dashboard")["ok"]  # full screen keeps the Center visible under its Basement: still the floor that's up
-        try:
-            wait(lambda: ui.state()["windows"]["dashboard"]["fullScreen"], timeout=10, what="Center full screen")
-            time.sleep(1.5)  # the Space's animation
-            assert ui.action("floor", to="basement")["ok"]
-            w = ui.state()["windows"]
-            assert w["dashboard"]["fullScreen"] and w["dashboard"]["visible"] and w["terminal"]["visible"], w
-            assert l1(ui)["main"]["scope"] == down, ("full screen: Chief's scope kept the Center's under its Basement", l1(ui)["main"])
-            assert ui.action("floor", to="center")["ok"] and l1(ui)["main"]["scope"] == up, l1(ui)["main"]
-            print("ok  full-screen Center: Chief's scope follows the floor that's up, not which window is visible")
-        except AssertionError as err:
-            if ui.state()["windows"]["dashboard"]["fullScreen"]:
-                raise
-            print(f"skip full-screen Chief scope: macOS didn't enter full screen (a locked screen or no GUI session): {err}")  # UNPROVEN
-        finally:
-            assert ui.action("floor", to="center")["ok"]
-            if ui.state()["windows"]["dashboard"]["fullScreen"]:
-                assert ui.action("fullScreen", window="dashboard")["ok"]
-                wait(lambda: not ui.state()["windows"]["dashboard"]["fullScreen"], timeout=10, what="Center out of full screen")
-                time.sleep(1.5)
+        if os.environ.get("UITEST_FULLSCREEN"):  # opt in, as test_uitest.py's: it takes over the display's Spaces
+            full_screen_scope(ui, up, down)
         assert ui.action("paletteProject", window="terminal")["ok"]  # ⌘J's All projects in the Basement: Chief keeps the Center's scope (its conversation is keyed on having one)
         assert terms(ui)[0] is None, terms(ui)
         assert ui.action("floor", to="basement")["ok"]
