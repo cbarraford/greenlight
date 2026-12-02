@@ -169,6 +169,12 @@ def main():
         down = l1(ui)["main"]["scope"]
         assert ui.action("floor", to="center")["ok"]
         assert up and down and up != down and l1(ui)["main"]["scope"] == up, ("Chief's scope follows the main window's floor that's up", up, down)
+        assert ui.action("paletteProject", window="terminal")["ok"]  # ⌘J's All projects in the Basement: Chief keeps the Center's scope (its conversation is keyed on having one)
+        assert terms(ui)[0] is None, terms(ui)
+        assert ui.action("floor", to="basement")["ok"]
+        assert l1(ui)["main"]["scope"] == up, ("a ride to a Basement on All dropped Chief's scope", l1(ui)["main"])
+        assert ui.action("floor", to="center")["ok"]
+        assert ui.action("paletteProject", window="terminal", id="pauth")["ok"] and terms(ui)[0] == ["pauth"], terms(ui)
         before = set(terms(ui))
         r = ui.action("newWindow", window="terminal")
         assert r["ok"] and r["newL1"] == [] and r["newTerminals"] == 1, r
@@ -186,6 +192,7 @@ def main():
         assert shown(ui, "dashboard") == ["add-metrics"]
         pick(ui, "dashboard", ["pauth"])
         wait(lambda: l1(ui)["main"]["only"] == ["pauth"], what="the main window's pick")
+        assert terms(ui)[t] == ["pmetrics"] and terms(ui)[0] == ["pauth"], ("a terminal window followed the main one", terms(ui))
         pick(ui, "dashboard", ["pmetrics"])
         wait(lambda: l1(ui)["main"]["only"] == ["pmetrics"], what="the main window's pick, back")
         assert shown(ui, "dashboard") == ["add-metrics"]
@@ -198,28 +205,32 @@ def main():
         print(f"ok  the main Center (Metrics), its Basement (Auth) and terminal windows {t}, {t2} (Metrics) each keep their own projects")
 
         # 4f. the Command Palette's project items (⌘J) pick for the window it opened over, never another
+        def pal(target, only):  # ⌘J over `target`, then its first project's item (None: All projects)
+            r = ui.action("paletteProject", window=target, **({"id": only[0]} if only else {}))
+            assert r["ok"], r
+
         def windows():
             st = l1(ui)
             return {"main": st["main"]["only"], **{f"l1:{o['id']}": o["only"] for o in st["others"]}, **{f"terminal:{k}": v for k, v in terms(ui).items()}}
         for target, key, to in ((f"l1:{a}", f"l1:{a}", "pmetrics"), (f"terminal:{t}", f"terminal:{t}", None),
                                 ("terminal", "terminal:0", "pmetrics"), ("dashboard", "main", "pauth")):
             was = windows()
-            r = ui.action("paletteProject", window=target, **({"id": to} if to else {}))
-            assert r["ok"], r
+            pal(target, [to] if to else None)
             want = {**was, key: [to] if to else None}
             assert windows() == want, (target, windows(), want)
             if target.startswith("terminal"):
                 wait(lambda target=target, to=to: term_only(ui, target) == ([to] if to else None), what=f"{target}'s page to show the palette's pick")
-            r = ui.action("paletteProject", window=target, id=was[key][0]) if was[key] else ui.action("paletteProject", window=target)
-            assert r["ok"] and windows() == was, (target, windows(), was)
+            pal(target, was[key])
+            assert windows() == was, (target, windows(), was)
         assert ui.action("openSettings")["ok"]  # Settings has no pick of its own: the main window's floor that's up
         for floor, key in (("basement", "terminal:0"), ("center", "main")):
             assert ui.action("floor", to=floor)["ok"]
             was = windows()
-            assert ui.action("paletteProject", window="settings", id="pmetrics" if was[key] != ["pmetrics"] else "pauth")["ok"]
+            pal("settings", ["pmetrics"] if was[key] != ["pmetrics"] else ["pauth"])
             got = windows()
             assert {k for k in got if got[k] != was[k]} == {key}, (floor, got, was)
-            assert ui.action("paletteProject", window="settings", id=was[key][0])["ok"] and windows() == was, (floor, windows(), was)
+            pal("settings", was[key])
+            assert windows() == was, (floor, windows(), was)
         ui.action("closeSettings")
         assert shown(ui, f"l1:{a}") == ["fix-auth"] and shown(ui, "dashboard") == ["add-metrics"]
         print("ok  ⌘J's project items change only the window the palette opened over (an L1, a terminal window, the Basement, Center;"

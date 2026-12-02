@@ -909,13 +909,13 @@ func floatPanel(_ size: NSSize) -> NSPanel {
 }
 
 
-/// The projects a window shows (ids, "" No Man's Land); nil is all of them, the default. Never empty: none ticked, or none of the ticked
-/// still among `known` (the projects listed; nil: not listed yet, keep them all), is all again. A gone one drops out of a pick that keeps others.
 /// Once, on the first launch where the main Center keeps its own pick (centerOnly): it starts on the one it shared with its Basement
 /// (termOnly0). Saved as an array, [] for all projects, so a key never written stays tellable from All.
 func seedCenterPick(_ d: UserDefaults) {
     if d.object(forKey: "centerOnly") == nil { d.set(d.array(forKey: "termOnly0") ?? [], forKey: "centerOnly") }
 }
+/// The projects a window shows (ids, "" No Man's Land); nil is all of them, the default. Never empty: none ticked, or none of the ticked
+/// still among `known` (the projects listed; nil: not listed yet, keep them all), is all again. A gone one drops out of a pick that keeps others.
 func livePick(_ only: [String]?, known: [String]?) -> [String]? {
     guard let only else { return nil }
     let k = known.map { ids in only.filter(ids.contains) } ?? only
@@ -2165,7 +2165,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func newWindow(in k: NSWindow?) {
         if let c = l1Of(k) { newL1(c.l.map(\.only) ?? mainOnly, from: c.w); return }  // an L1 on All projects (nil) stays All
         let tid = termWins.first { $0.value === k }?.key
-        newTermWindow(tid.map(termOnly) ?? mainOnly, from: tid == nil ? nil : k)  // the projects of the terminal you're in
+        newTermWindow(tid.map(termOnly) ?? (upstairs ? mainOnly : termOnly(0)), from: tid == nil ? nil : k)  // the projects of the terminal you're in, else the floor that's up
     }
     @objc func appNewL1() { newL1(l1Of(NSApp.keyWindow)?.l.map(\.only) ?? mainOnly, from: NSApp.keyWindow) }  // the projects of the one you're in
     /// ⌘⇧N: Open projects, on New window, in the window you're in. Its pages answer the key themselves; this is for the chat pane, a
@@ -2613,8 +2613,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// A pick made for window `k` (the palette's): a terminal window's, an L1's or the main Center's (its views, its chat). A window with
     /// no pick of its own (Settings, one closed under the palette): the main window's floor that's up.
     func setPick(_ only: [String]?, window k: NSWindow?) {
-        let k = k.flatMap { l1Of($0) != nil || termWins.values.contains($0) ? $0 : nil } ?? (upstairs ? window : termWindow)
-        guard let wid = termWins.first(where: { $0.value === k })?.key else { return setPick(only, in: l1Of(k)?.l) }
+        let k = k === chat.window ? nil : k  // the popped-out chat serves both floors: the one that's up
+        if let c = l1Of(k) { return setPick(only, in: c.l) }
+        guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return setPick(only) }
         setTermOnly(wid, only)
         (termWins[wid]?.contentView as? WKWebView)?.callJS("window.term && term.only", [livePick(only, known: nil) ?? NSNull()])
     }
@@ -2685,13 +2686,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Chief's scope: the main window's floor that's up, by its own pick (the Center's mc.paths, or its Basement's term.only: terminal
     /// window 0's), while that window (on either floor) or one of its views is up. By `upstairs`, not visibility: full screen keeps Center up
     /// under its Basement. Read straight from the pick: nothing to wait on, and no answer from a window you've left.
-    /// ponytail: Chief's host comes from the Center's pick; a Basement pick on another host keeps the Center's scope rather than name paths
-    /// Chief's host doesn't have. A terminal New window has no Chief of its own (while only it is up, Chief sees every project)
+    /// ponytail: Chief's host comes from the Center's pick; a Basement on All, a Center on All, or a Basement pick on another host keeps the
+    /// Center's scope (no ride flips Chief's conversation, nor names paths its host doesn't have). A terminal New window has no Chief of its own (while only it is up, Chief sees every project)
     var pickScope: String? {
-        if !upstairs, termWins[0]?.isVisible == true {
-            let raw = termOnly(0), o = live(raw)
-            let h = resolveProjectHost(only: o ?? raw, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts)
-            if sameHost(h, greenlight.chatHost) { return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: true) }
+        // Both floors narrowed, or the Center's: chat.py keys Chief's conversation, question and approvals on --only being there at all
+        if !upstairs, termWins[0]?.isVisible == true, l1Only != nil, let o = live(termOnly(0)),
+           sameHost(resolveProjectHost(only: o, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts), greenlight.chatHost) {
+            return scope(o)
         }
         return windowScope(paths: l1Paths, repos: l1Repos, shown: window.isVisible || termWins[0]?.isVisible == true || viewWindows.values.contains(where: \.isVisible))
     }
@@ -2727,7 +2728,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func l1(_ web: WKWebView?) -> L1? { l1s.values.first { $0.web === web } }
     func saveL1s() { ud.set(l1s.values.sorted { $0.id < $1.id }.map { l in l.only.map { ["id": l.id, "only": $0] as [String: Any] } ?? ["id": l.id] }, forKey: "l1Windows") }
     /// Its Chief's scope: its projects, the whole time it's open (it's a window: it closes rather than hides).
-    func scope(_ l: L1) -> String? { let o = live(l.only); return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: true) }
+    func scope(_ only: [String]?) -> String? { let o = live(only); return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: true) }
 
     @discardableResult
     func makeL1(_ id: Int, only: [String]?, from: NSWindow? = nil) -> L1 {
@@ -2741,7 +2742,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         ensureLocalDashIfNeeded()
         c.follow(greenlight)
         c.$hint.receive(on: RunLoop.main).sink { [weak self, weak c] t in if let self, let c { self.hint(t, from: c) } }.store(in: &c.subs)  // its hover hints, by the cursor too
-        c.scope = { [weak self, weak l] in l.flatMap { self?.scope($0) } }
+        c.scope = { [weak self, weak l] in l.flatMap { self?.scope($0.only) } }
         c.popoverShown = { [weak w] in NSApp.isActive && w?.isKeyWindow == true }
         c.light = { [weak self, weak l] names, open in
             guard let self, let l else { return }
