@@ -308,6 +308,8 @@ def test_configured_mac_host_wins_on_a_mac(gl_home, tmp_path, monkeypatch):
     monkeypatch.delenv("GREENLIGHT_MACOS_HOST", raising=False)
     monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
     monkeypatch.setattr(macos_app.socket, "gethostname", lambda: "laptop.local")
+    monkeypatch.setattr(macos_app.socket, "getaddrinfo", lambda *_a, **_k: [(2, 1, 6, "", ("10.0.0.5", 0))])
+    monkeypatch.setattr(macos_app, "_ssh_hostname", lambda alias: {"mini": "192.168.1.20", "me": "10.0.0.5"}.get(alias, ""))
     calls = []
     monkeypatch.setattr(ios_bridge, "run_remote", lambda host, ws, args, **kw: calls.append((host, args[0])) or {"ok": True, "remote": host})
     monkeypatch.setattr(ios_bridge, "cleanup_mirror", lambda host, ws: {"ok": True})
@@ -339,15 +341,51 @@ def test_configured_mac_host_wins_on_a_mac(gl_home, tmp_path, monkeypatch):
     assert len(calls) == 6
 
 
-def test_remote_macos_cmd_pins_local_host(monkeypatch):
-    cmd = ios_bridge._build_remote_cmd("~/gl", "macos_app.py", ["run"], "/m/ws")
-    assert "GREENLIGHT_MACOS_HOST=local python3 ~/gl/scripts/macos_app.py run --cwd /m/ws --json" in cmd
-    assert "GREENLIGHT_MACOS_HOST" not in ios_bridge._build_remote_cmd("~/gl", "ios.py", ["run"], "/m/ws")
+def test_mac_host_review_fixes_on_a_mac(gl_home, tmp_path, monkeypatch):
+    """#307 review: alias back to this Mac, iOS-only host, verify-release, doctor and stop on a Mac."""
+    repo = tmp_path / "MacApp"
+    repo.mkdir()
+    monkeypatch.setattr(macos_app.sys, "platform", "darwin")
+    for v in ("GREENLIGHT_MACOS_HOST", "GREENLIGHT_IOS_HOST"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(macos_app.socket, "gethostname", lambda: "Mac-mini.west")
+    monkeypatch.setattr(macos_app.socket, "getaddrinfo", lambda *_a, **_k: [(2, 1, 6, "", ("10.0.0.5", 0))])
+    aliases = {"mini": "mac-mini.west", "minip": "10.0.0.5", "buildbox": "192.168.1.30"}
+    monkeypatch.setattr(macos_app, "_ssh_hostname", lambda alias: aliases.get(alias, ""))
+    calls = []
+    monkeypatch.setattr(ios_bridge, "run_remote", lambda host, ws, args, **kw: calls.append((host, args[0])) or {"ok": True, "remote": host})
+    monkeypatch.setattr(ios_bridge, "status", lambda host, ws, **kw: {"ok": False})
 
-    seen = []
-    monkeypatch.setattr(
-        ios_bridge, "_ssh_run",
-        lambda host, remote_cmd, **_kw: seen.append(remote_cmd) or subprocess.CompletedProcess(["ssh"], 0, b'Darwin\n{"ok":true}\n', b""),
-    )
-    assert ios_bridge.status("mini", script="macos_app.py")["ok"] is True
-    assert "GREENLIGHT_MACOS_HOST=local python3 " in seen[-1]
+    # On the mini, its own alias (by name or by address) is this machine: no ssh to itself.
+    assert macos_app.is_this_machine("mini") and macos_app.is_this_machine("me@minip")
+    assert not macos_app.is_this_machine("buildbox")
+    (gl_home / "config.json").write_text(json.dumps({"macos": {"mac_host": "mini"}}))
+    assert macos_app.resolve_mac_host(repo) == ""
+
+    # An iOS-only build box doesn't take desktop work on a Mac (it still does off a Mac).
+    (gl_home / "config.json").write_text(json.dumps({"ios": {"mac_host": "buildbox"}}))
+    assert macos_app.resolve_mac_host(repo) == ""
+    monkeypatch.setattr(macos_app.sys, "platform", "linux")
+    assert macos_app.resolve_mac_host(repo) == "buildbox"
+    monkeypatch.setattr(macos_app.sys, "platform", "darwin")
+
+    # verify-release checks the bundle on this Mac unless --mac names a host.
+    (gl_home / "config.json").write_text(json.dumps({"macos": {"mac_host": "buildbox"}}))
+    assert "not a valid macOS .app bundle" in macos_app.verify_release(tmp_path / "Nope.app")["error"]
+    assert macos_app.verify_release(tmp_path / "Nope.app", mac_host="buildbox")["remote"] == "buildbox"
+
+    # doctor checks the host the work goes to.
+    monkeypatch.setattr(macos_app.ios, "_run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    bridge = [c for c in macos_app.doctor(repo)["checks"] if c["name"] == "mac_bridge"]
+    assert bridge == [{"name": "mac_bridge", "ok": False, "state": "unreachable"}]
+
+    # stop reaches the remote copy and a copy still running here.
+    bundle = tmp_path / "MacApp.app"
+    macos_app.save_workspace_record(repo, {"app_path": str(bundle), "bundle_id": "dev.acme.app"})
+    live = {4242}
+    monkeypatch.setattr(macos_app, "_pids_for_app", lambda _p: sorted(live))
+    monkeypatch.setattr(macos_app.os, "kill", lambda pid, _sig: live.discard(pid))
+    res = macos_app.stop_app(repo)
+    assert res["remote"] == "buildbox" and res["stopped_here"] == [4242] and not live
+    assert [c[1] for c in calls] == ["verify-release", "stop"]
+

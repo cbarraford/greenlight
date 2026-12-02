@@ -71,15 +71,10 @@ def tryout_root() -> Path:
     return gl_home() / "tryout"
 
 
-_LOOPBACK_RE = re.compile(r"127(?:\.\d{1,3}){3}")
-
-
 def _is_this_machine(host: str) -> bool:
-    bare = (host or "").strip().lower().split("@")[-1]
-    if not bare or bare in ("local", "localhost", "::1") or _LOOPBACK_RE.fullmatch(bare):
-        return True
-    me = platform.node().lower()
-    return bool(me) and bare.split(".")[0] in (me, me.split(".")[0])
+    import macos_app  # one definition: names, addresses and SSH aliases that point back here
+
+    return macos_app.is_this_machine(host)
 
 
 def _resolve_host(host: str, cfg: dict[str, Any], needs_mac: bool) -> str:

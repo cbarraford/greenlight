@@ -641,6 +641,15 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     assert capsys.readouterr().out
 
 
+def _host_is(monkeypatch, name):
+    """Pretend this machine is `name`: no SSH alias resolves anywhere, and it has one LAN address."""
+    import macos_app
+
+    monkeypatch.setattr(macos_app.socket, "gethostname", lambda: name)
+    monkeypatch.setattr(macos_app.socket, "getaddrinfo", lambda *_a, **_k: [(2, 1, 6, "", ("10.0.0.5", 0))])
+    monkeypatch.setattr(macos_app, "_ssh_hostname", lambda alias: "")
+
+
 def test_make_plan_offloads_mac_gates_from_a_mac(isolated_env, tmp_path, monkeypatch):
     """On a Mac, a configured tryout.host still takes the Mac-only gates (the app never launches on the laptop)."""
     home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
@@ -649,15 +658,15 @@ def test_make_plan_offloads_mac_gates_from_a_mac(isolated_env, tmp_path, monkeyp
     monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["app/Sources/Glance.swift"])
     monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
     monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc")
-    monkeypatch.setattr(tryout.platform, "node", lambda: "laptop.local")
+    _host_is(monkeypatch, "laptop.local")
     assert tryout._is_this_machine("alice@localhost") and tryout._is_this_machine("127.0.0.1")
     assert not tryout._is_this_machine("127.example.com") and not tryout._is_this_machine("mini")
     with mock.patch.object(tryout.sys, "platform", "darwin"):
         assert tryout.make_plan(tmp_path)["host"] == "mini"
-        monkeypatch.setattr(tryout.platform, "node", lambda: "mini.local")
+        _host_is(monkeypatch, "mini.local")
         assert tryout.make_plan(tmp_path)["host"] == "local"
         monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["scripts/diag.py"])
-        monkeypatch.setattr(tryout.platform, "node", lambda: "laptop")
+        _host_is(monkeypatch, "laptop")
         assert tryout.make_plan(tmp_path)["host"] == "local"
 
 
@@ -669,7 +678,7 @@ def test_run_tryout_offloads_mac_gates_override_and_self_host(isolated_env, tmp_
     monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["scripts/diag.py"])
     monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
     monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc1234567")
-    monkeypatch.setattr(tryout.platform, "node", lambda: "laptop.local")
+    _host_is(monkeypatch, "laptop.local")
     ok_res = {"ok": True, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}
 
     with mock.patch.object(tryout.sys, "platform", "darwin"), \
