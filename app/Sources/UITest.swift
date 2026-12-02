@@ -222,9 +222,10 @@ final class UITestServer {
     /// "view:<name>": a view the main window gave its own window (its pop-out button).
     private func view(_ target: String, app: App) -> NSWindow? { target.hasPrefix("view:") ? app.viewWindows[String(target.dropFirst(5))] : nil }
 
-    /// "term:<id>": a terminal window by id (`0` is the main `termWindow`, `>0` are secondary terminal windows).
+    /// "term:<id>" or "terminal:<id>": a terminal window by id (`0` is the main window's Basement, `termWindow`; the rest File › New Window made).
     private func termWin(_ target: String, app: App) -> NSWindow? {
-        guard target.hasPrefix("term:"), let id = Int(target.dropFirst(5)) else { return nil }
+        let parts = target.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0] == "term" || parts[0] == "terminal", let id = Int(parts[1]) else { return nil }
         return id == 0 ? app.termWindow : app.termWins[id]
     }
 
@@ -268,7 +269,8 @@ final class UITestServer {
         }
         return ["main": ["only": app.sharedOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "chatHost": app.greenlight.chatHost] as [String: Any],
-                "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens]
+                "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens,
+                "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull()] as [String: Any] }]
     }
 
     private func dispatch(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
