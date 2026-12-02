@@ -467,6 +467,27 @@ def ask_chief(rows):
             greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
 
 
+def _reap_open_sessions():
+    """Run the opt-in open-workspace/orphan session reaper (session_reaper.py); failures only warn."""
+    try:
+        import session_reaper  # noqa: PLC0415
+        return session_reaper.apply_if_enabled()
+    except Exception as e:  # noqa: BLE001 - session reaping never fails workspace cleanup
+        print(f"session reaper failed: {e}", file=sys.stderr)
+        return []
+
+
+def _print_reaped(reaped):
+    closed = [r for r in reaped if r.get("verdict") == "candidate"]
+    if not closed:
+        return
+    print(f"\n## CLOSED SESSIONS ({len(closed)})")
+    for r in sorted(closed, key=lambda x: x["session"]):
+        mark = "✓ " if r.get("closed") else "✗ "
+        err = f" — {r['error']}" if r.get("error") else ""
+        print(f"- {mark}{r['session']} ({r['harness'] or 'shell'}) — {r['reason']}{err}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["scan", "precheck", "apply"])
@@ -491,6 +512,7 @@ def main():
         print(f"{len(cands)} workspace(s) to delete")
         sys.exit(0 if cands else 1)
 
+    reaped = []
     if a.cmd == "apply":
         for r in cands:
             try:
@@ -519,6 +541,7 @@ def main():
             ask_chief(rows)
         except Exception as e:  # noqa: BLE001 - the question is a courtesy; the removals stand
             print(f"couldn't ask about the skipped workspaces: {e}", file=sys.stderr)
+        reaped = _reap_open_sessions()
 
     if a.json:
         print(json.dumps(rows, indent=1))
@@ -533,6 +556,7 @@ def main():
         for r in sorted(group, key=lambda r: r["path"]):
             mark = "" if verdict != "candidate" or a.cmd != "apply" else ("✓ " if r["removed"] else "✗ ")
             print(f"- {mark}{r['name']} [{r['branch'] or '-'}] — {r['reason']}" + (f" — {r['error']}" if r.get("error") else ""))
+    _print_reaped(reaped)
 
 
 if __name__ == "__main__":

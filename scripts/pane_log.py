@@ -68,6 +68,9 @@ CSI_RE = re.compile(r"\x1b\[([0-?]*[ -/]*)([@-~])")
 ESC_RE = re.compile(r"\x1b(?:[()#%*+\-./][0-9A-Za-z]|[@-Z\\\-_])")
 RAW_CTRL_RE = re.compile(r"[\x00-\x07\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]")
 STRAY_ESC_RE = re.compile(r"\x1b")
+# Pure CSI mode-set / SGR keepalives (e.g. agy re-arming bracketed paste `\x1b[?2004h\x1b[>4;2m` every ~2s):
+# complete escape sequences only, zero visible characters, zero cursor movement, zero OSC payloads.
+KEEPALIVE_ESC_RE = re.compile(r"^(?:\x1b\[[?>]?[0-9;]*[hlm])+\Z")
 
 # Best-effort tool invocation detection from Claude Code / Codex terminal lines.
 TOOL_RE = re.compile(
@@ -446,7 +449,10 @@ def record(
                 text = decoder.decode(_read_coalesced(in_fd, raw, limit=chunk_cap), final=False)
                 if not text:
                     continue
+                prev_osc_carry = osc_carry
                 osc_carry = _record_osc(session, text, osc_carry, state_home, seen)
+                if not prev_osc_carry and not osc_carry and KEEPALIVE_ESC_RE.fullmatch(text):
+                    continue  # idle terminal mode keepalive: don't rotate real scrollback away
                 rec = json.dumps({"ts": ts, "d": text}, ensure_ascii=False) + "\n"
                 rec_len = len(rec.encode("utf-8"))
                 if has_data and size + rec_len > half:
@@ -745,6 +751,47 @@ def _load_session_entries(cur: Path, prev: Path, session: str, need_prev: bool) 
             continue
         return prev_entries + cur_entries, max(prev_ts, cur_ts), False
     return [], 0, False
+
+
+def _max_visible_ts(path: Path) -> tuple[int | None, bool]:
+    """Return (newest epoch-ms ts of chunks with visible text, whether any chunk existed) in one JSONL log file."""
+    if not path.is_file() or path.is_symlink():
+        return None, False
+    best: int | None = None
+    saw_data = False
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                try:
+                    obj = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts, d = obj.get("ts"), obj.get("d")
+                if not isinstance(d, str) or not isinstance(ts, (int, float)):
+                    continue
+                saw_data = True
+                if KEEPALIVE_ESC_RE.fullmatch(d):
+                    continue
+                if _clean_chunk(d).strip():
+                    its = int(ts)
+                    if best is None or its > best:
+                        best = its
+    except OSError:
+        return None, False
+    return best, saw_data
+
+
+def last_visible_output_ts(session: str, log_dir: Path | None = None) -> tuple[int | None, bool]:
+    """(epoch-ms of last visible non-keepalive PTY output, log_has_chunks) for `session`."""
+    session = valid_session(session)
+    d = log_dir or default_log_dir()
+    cur_ts, cur_any = _max_visible_ts(d / f"{session}.jsonl")
+    if cur_ts is not None:
+        return cur_ts, True
+    prev_ts, prev_any = _max_visible_ts(d / f"{session}.jsonl.1")
+    return prev_ts, cur_any or prev_any
 
 
 def read_session(

@@ -561,3 +561,49 @@ def test_attach_respects_code_dir_and_has_nonempty_file_handles_oserror(tmp_path
     with mock.patch.object(Path, "stat", side_effect=FileNotFoundError("vanished")):
         assert pane_log._has_nonempty_file(p) is False
 
+
+def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
+    log_dir = tmp_path / "pane-logs"
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"hello world\r\n")
+    os.close(w_fd)
+    try:
+        assert pane_log.record(session="mc-ka01", cwd="/w/proj", log_dir=log_dir, in_fd=r_fd) > 0
+    finally:
+        os.close(r_fd)
+
+    # Pure CSI mode-set keepalives (agy re-arming bracketed paste + modifyOtherKeys) are not written
+    r2, w2 = os.pipe()
+    os.write(w2, b"\x1b[?2004h\x1b[>4;2m")
+    os.close(w2)
+    try:
+        assert pane_log.record(session="mc-ka01", cwd="/w/proj", log_dir=log_dir, in_fd=r2) == 0
+    finally:
+        os.close(r2)
+    lines = (log_dir / "mc-ka01.jsonl").read_text().splitlines()
+    assert len(lines) == 2  # meta header + "hello world\r\n" only
+
+    # OSC status events still update sidecar even when mixed with or followed by keepalives
+    r3, w3 = os.pipe()
+    os.write(w3, b"\x1b]7501;state=done:app=agy\x1b\\")
+    os.close(w3)
+    try:
+        pane_log.record(session="mc-ka01", cwd="/w/proj", log_dir=log_dir, in_fd=r3)
+    finally:
+        os.close(r3)
+    import osc
+    assert (osc.load_session_state("mc-ka01", home=tmp_path) or {}).get("status", {}).get("state") == "done"
+
+    # last_visible_output_ts ignores pre-existing keepalive noise and falls back to .jsonl.1 when needed
+    (log_dir / "mc-old1.jsonl.1").write_text(
+        json.dumps({"ts": 1000, "meta": {"session": "mc-old1", "gen": 0}}) + "\n"
+        + json.dumps({"ts": 5000, "d": "Finished task.\r\n"}) + "\n"
+    )
+    (log_dir / "mc-old1.jsonl").write_text(
+        json.dumps({"ts": 6000, "meta": {"session": "mc-old1", "gen": 1}}) + "\n"
+        + json.dumps({"ts": 99_000, "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+    )
+    assert pane_log.last_visible_output_ts("mc-old1", log_dir=log_dir) == (5000, True)
+    assert pane_log.last_visible_output_ts("mc-none", log_dir=log_dir) == (None, False)
+
+
