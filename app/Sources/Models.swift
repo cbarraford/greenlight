@@ -58,20 +58,22 @@ final class Msg: ObservableObject, Identifiable {
     var canvas = false  // this reply drew the chat's canvas (#208): "Updated the canvas" under it
     var approvals: [Approval] = []  // calls the turn was denied: each with Approve & run (Core.approve)
     var approvalsAt: Date? = nil  // when those approvals arrived: matched against Core.approvalTTL (chat.py APPROVAL_TTL)
+    var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
+        host = s.host
     }
 }
 
@@ -100,6 +102,7 @@ struct Question: Codable, Identifiable {
     var ws: [String]? = nil  // workspaces it names (`greenlight.py ping --ws`): the dashboard lifts their hexes while it waits. Optional so old questions.json decodes
     var suggest: Suggest? = nil  // autonomy.py's tier 2: the option you'd likely pick, preselected with a badge
     var auto: String? = nil  // autonomy.py's tier 1: greenlight answered it for you; the audit id Undo sends back
+    var host: String? = nil  // the host whose outbox sent the ping: its reply goes to that host's Chief, wherever the chat is switched
 }
 
 /// autonomy.py's guess at a ping's answer: the option, how likely, and how many past answers of its kind (agree: picked it).

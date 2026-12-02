@@ -85,6 +85,8 @@ struct RepoHostInfo: Equatable {
 }
 
 func isLocalHost(_ h: String) -> Bool { h.isEmpty || h == "local" }
+func hostNorm(_ h: String) -> String { isLocalHost(h) ? "local" : h }
+func sameHost(_ a: String, _ b: String) -> Bool { hostNorm(a) == hostNorm(b) }
 func hostDisplayName(_ h: String) -> String { isLocalHost(h) ? "this Mac" : h }
 func hostBadgeName(_ h: String, defaultHost: String = host) -> String {
     isLocalHost(h) ? (isLocalHost(defaultHost) ? (h.isEmpty ? "local" : h) : "Mac") : h

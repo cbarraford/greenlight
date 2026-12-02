@@ -100,7 +100,7 @@ final class Core: ObservableObject {
     @Published var queue: [Queued] = []
     /// spoken: a voice-mode turn. It takes the tray's files (and refusals) when said; waits: files were still being read then, so it takes
     /// the tray's files when it goes, and holds until they're read.
-    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var display: String { shown ?? text } }  // note: for Chief, not shown
+    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost
     @Published var files: [ChatFile] = []  // attached in the composer, sent with the next message
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
@@ -200,7 +200,7 @@ final class Core: ObservableObject {
                 expireApprovals(as: "expired_harness", save: false, only: { $0.approvals.contains(where: \.needsClaude) })  // exec ones run on any harness
                 msgs.append(Msg(.note, isClaude ? "Back to the Claude conversation." : "\(modelName) keeps its own conversation, separate from Claude's."))
                 context = 0; window = 0; run?.meterStale = true  // the meter was the other harness's: tokens only until this one reports
-                if run == nil && clearing == 0 { next() }
+                if run == nil { next() }
             }
         }
     }
@@ -691,13 +691,16 @@ final class Core: ObservableObject {
         else { send("(Replying to your notification: \"\(about)\")\n\(text)", shown: text) }
     }
 
-    /// Answers an inbox question (chip, reply field, banner reply or chat chip). Any chat answer closes the other chat questions.
+    /// Answers an inbox question (chip, reply field, banner reply or chat chip). Any chat answer closes the other chat questions on the same host.
     func answer(_ q: Question, _ text: String, send doSend: Bool = true) {
-        for i in questions.indices where questions[i].answer == nil && (questions[i].id == q.id || (!q.ping && !questions[i].ping)) {
+        let qHost = q.host ?? (q.ping ? host : chatHost)
+        for i in questions.indices where questions[i].answer == nil
+            && (questions[i].id == q.id || (!q.ping && !questions[i].ping && sameHost(questions[i].host ?? chatHost, qHost))) {
             questions[i].answer = text
         }
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
-        if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text) }
+        // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
+        if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text, on: q.host ?? (q.ping ? host : nil)) }
         if !doSend && text == "(dismissed)" && !selftest, let d = try? JSONSerialization.data(withJSONObject: dismissal(q)) {
             ssh("\(py)/decisions.py dismiss", stdin: String(decoding: d, as: UTF8.self))  // the ✕: autonomy.py's gate counts it against its kind
         }
@@ -769,7 +772,8 @@ final class Core: ObservableObject {
     /// call is allowed on that turn only (chat.py send --approve). always: also keep the commands' prefix rules for good.
     func approve(_ m: Msg, always: Bool = false) {
         expireStaleApprovals()
-        guard run == nil, clearing == 0, m.decided == nil, canApprove(m) else { return }
+        let h = m.host ?? chatHost
+        guard run == nil, clearingCount(on: h) == 0, m.decided == nil, canApprove(m) else { return }
         let live = m.approvals.filter(\.runnable)
         let keep = always ? live.flatMap { $0.always ?? [] } : []
         active()
@@ -781,30 +785,37 @@ final class Core: ObservableObject {
             + "Greenlight has already run for you, its output below; any other approved call is allowed for this turn only: make it now as it was. "
             + "Then carry on with what they asked.)"
         let flags = " --approve " + shellQuote(live.map(\.id).joined(separator: ",")) + (keep.isEmpty ? "" : " --always")
-        start(Run(shown, on: chatHost), chatSend + flags, stdin: voice.on ? voiceNote + body : body)
+        let onChat = sameHost(h, chatHost)
+        let r = Run(shown, on: h)
+        if !onChat { r.meterStale = true }
+        start(r, chatSend(on: h, scoped: onChat) + flags, tellDone: onChat, stdin: onChat && voice.on ? voiceNote + body : body)
     }
 
     /// Deny: the calls stay denied; Chief hears it with the next message.
     func deny(_ m: Msg) {
-        guard run == nil, clearing == 0, m.decided == nil, !m.approvals.isEmpty else { return }
+        let h = m.host ?? chatHost
+        guard run == nil, clearingCount(on: h) == 0, m.decided == nil, !m.approvals.isEmpty else { return }
         active()
         m.decided = "denied"
         saveTranscript()
-        keepDone(doneSince + ["Denied: " + m.approvals.map(\.what).joined(separator: ", ")])
+        if sameHost(h, chatHost) {
+            keepDone(doneSince + ["Denied: " + m.approvals.map(\.what).joined(separator: ", ")])
+        }
         next()
     }
 
     /// An answer chip under a message in the chat.
     func choose(_ m: Msg, _ option: String) {
-        if let q = question(for: m), q.answer == nil { answer(q, option) } else { send(option) }
+        if let q = question(for: m), q.answer == nil { answer(q, option) } else { send(option, on: m.host) }
     }
 
     /// The inbox question a chat reply asked: the same text, else (the question saved in other words) the newest reply offering the same choices.
     func question(for m: Msg) -> Question? {
         guard !m.options.isEmpty else { return nil }
-        if let q = questions.last(where: { !$0.ping && $0.text == m.text }) { return q }
-        guard msgs.last(where: { !$0.options.isEmpty }) === m else { return nil }
-        return questions.last { !$0.ping && $0.options == m.options }
+        let mh = m.host ?? chatHost
+        if let q = questions.last(where: { !$0.ping && $0.text == m.text && sameHost($0.host ?? chatHost, mh) }) { return q }
+        guard msgs.last(where: { !$0.options.isEmpty && sameHost($0.host ?? chatHost, mh) }) === m else { return nil }
+        return questions.last { !$0.ping && $0.options == m.options && sameHost($0.host ?? chatHost, mh) }
     }
 
     /// Mic button / voice shortcut: start recording, or stop and transcribe into the input box (not sent).
@@ -871,7 +882,7 @@ final class Core: ObservableObject {
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
-        let q = t.isEmpty ? nil : waiting.last(where: { !$0.ping })  // typing answers the open chat question
+        let q = t.isEmpty ? nil : waiting.last(where: { !$0.ping && sameHost($0.host ?? chatHost, chatHost) })  // typing answers this chat's open question
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
@@ -947,22 +958,36 @@ final class Core: ObservableObject {
         if reading > 0 && run == nil && clearing == 0 { voice.wait("Reading your file", "It goes with what you said, once it's read.") }
         next()
     }
-    /// The next queued message, when nothing is running: a spoken one waits for files still being read.
+    /// The next queued message, when nothing is running: a spoken one waits for files still being read, and a clearing host holds only its own turns.
     func next() {
-        guard run == nil, clearing == 0, let q = queue.first, !(q.waits && reading > 0) else { return }
-        queue.removeFirst()
+        guard run == nil else { return }
+        var blockedHosts = Set<String>()
+        guard let i = queue.firstIndex(where: { q in
+            let h = hostNorm(q.on ?? chatHost)
+            if clearingCount(on: h) > 0 || blockedHosts.contains(h) { return false }
+            if q.waits && reading > 0 { blockedHosts.insert(h); return false }
+            return true
+        }) else { return }
+        let q = queue.remove(at: i)
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
         if q.waits { files = []; refused = [] }
         let told = no.isEmpty ? "" : "(Greenlight, not said by the user: files they tried to attach weren't: \(no.joined(separator: " ")) Tell them briefly.)\n"
-        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken)  // send() adds voiceNote
+        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken, on: q.on)  // send() adds voiceNote
     }
 
-    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false) {
+    /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
+    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil) {
         active()
-        if run != nil || clearing > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken)); return }  // after Clear's `new`: it deletes attachments
-        expireApprovals(as: "expired_replaced", save: false)
+        let h = target ?? chatHost
+        if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target)); return }  // after Clear's `new`: it deletes attachments
+        expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, h) })
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
         msgs.append(Msg(.you, you))
+        if !sameHost(h, chatHost) {  // the asking host's Chief gets the bare reply decisions.heard matches: not this chat's hexes, focus, --done or --only
+            msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked."))
+            let r = Run(shown ?? text, on: h); r.spoken = spoken; r.meterStale = true
+            return start(r, chatSend(on: h, scoped: false), tellDone: false, stdin: text)
+        }
         var payload = voice.on ? voiceNote + text : text
         let new = attached.filter { !$0.sent }  // each docked hex goes over once; the chat session keeps it
         if !new.isEmpty {
@@ -974,11 +999,11 @@ final class Core: ObservableObject {
             payload = "(Greenlight, not typed by the user: they were last in \(focus). \"This\", \"here\" or \"it\" likely means that.)\n" + payload
             focusSent = focus
         }
-        if fs.isEmpty { let r = Run(shown ?? text, on: chatHost); r.spoken = spoken; return start(r, chatSend, stdin: payload) }  // spoken: began() draws its instant card
+        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
         // chat.py send --attach: the message and the files as one JSON object (attach.py)
         let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        let r = Run(you, on: chatHost); r.files = fs; r.text = shown ?? text; r.spoken = spoken
-        start(r, chatSend + " --attach", stdin: body)
+        let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken
+        start(r, chatSend(on: h) + " --attach", stdin: body)
     }
 
     // The idle check-in: at the Mac but nothing done in Greenlight (chat, a card's button, typing in a Basement terminal) for
@@ -1019,11 +1044,12 @@ final class Core: ObservableObject {
     // The projects every window shows (one pick for all of them) as JSON, while one is up: Chief's BOARD and the watch have only
     // these. nil: every project (none picked, or no window up: you're in the menubar alone). App.pickScope.
     var scope: () -> String? = { nil }
-    var chatSend: String {
-        let only = scope().map { " --only \(shellQuote($0))" } ?? ""
+    var chatSend: String { chatSend(on: chatHost) }
+    func chatSend(on h: String, scoped: Bool = true) -> String {
+        let only = (scoped ? scope() : nil).map { " --only \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(activeChatFallbacks, explicit: modelFallbacks != nil)
-        let peers = isLocalHost(chatHost) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
-        return "\(peers)\(chief) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
+        let peers = isLocalHost(h) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
+        return "\(peers)\(chief(on: h)) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
     }
     var pucks: [[String: Any]] = [], picks = 0  // the latest snapshot's workspaces; picks: the newest highlight asked for
     @Published var agents: [Agent] = []  // the agents in your workspaces: the activity feed is live while one works
@@ -1070,7 +1096,8 @@ final class Core: ObservableObject {
     }
 
     @Published private var clearingByHost = [String: Int]()  // per-host `chat.py new`s in flight: an offline old host never blocks the new one
-    var clearing: Int { clearingByHost[chatHost] ?? 0 }
+    var clearing: Int { clearingCount(on: chatHost) }
+    func clearingCount(on targetHost: String) -> Int { clearingByHost[hostNorm(targetHost)] ?? 0 }
     private var chatEpoch = 0  // bumped on clear/switchProject so late DWIM replies don't land in the new chat
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
@@ -1101,12 +1128,13 @@ final class Core: ObservableObject {
     }
 
     private func sendNew(on targetHost: String) {
-        clearingByHost[targetHost, default: 0] += 1
+        let key = hostNorm(targetHost)
+        clearingByHost[key, default: 0] += 1
         ssh("\(chief(on: targetHost)) new", on: targetHost, onExit: { [weak self] _ in
             guard let self else { return }
-            let left = max(0, (self.clearingByHost[targetHost] ?? 1) - 1)
-            self.clearingByHost[targetHost] = left == 0 ? nil : left
-            guard targetHost == self.chatHost, self.clearing == 0 else { return }
+            let left = max(0, (self.clearingByHost[key] ?? 1) - 1)
+            self.clearingByHost[key] = left == 0 ? nil : left
+            guard left == 0 else { return }
             self.next()
         })
     }
@@ -1129,7 +1157,7 @@ final class Core: ObservableObject {
         chatHost = targetHost
         syncConnected()
         sendNew(on: oldHost)
-        if targetHost != oldHost { sendNew(on: targetHost) }
+        if !sameHost(targetHost, oldHost) { sendNew(on: targetHost) }
     }
 
     func stop() {
@@ -1166,6 +1194,7 @@ final class Core: ObservableObject {
         ud.removeObject(forKey: key)
         guard let id = p["id"] as? String, id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else { return }  // not one chat.py made
         let r = Run(p["question"] as? String ?? "The reply in progress", on: p["host"] as? String ?? chatHost)  // where it runs, even if the project moved since
+        if !sameHost(r.runHost, chatHost) { r.meterStale = true }
         r.watch = p["watch"] as? Bool ?? false; r.checkIn = p["checkIn"] as? Bool ?? false
         r.turnId = id; r.model = model; r.resumed = true
         savePending(r, id)  // until its reply, as for any turn
@@ -1350,21 +1379,27 @@ final class Core: ObservableObject {
         else if !r.watch && !r.checkIn {  // a failure says the gist, never the detail
             voice.failed(parts.detail == nil ? body : parts.gist.isEmpty ? "It stopped. What it wrote is in the transcript." : parts.gist)
         }
+        let onChat = sameHost(r.runHost, chatHost)
         let m = Msg(.greenlight, body)
         m.steps = r.steps.map { var s = $0; if s.end == nil { s.end = Date() }; return s }
         m.duration = Date().timeIntervalSince(r.start)
         m.options = options
+        if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
             if !m.approvals.contains(where: \.runnable) { m.decided = "blocked" }  // nothing to approve: it doesn't hold the queue
             else if canApprove(m) { m.approvalsAt = Date() } else { m.decided = "expired_harness" }
         }
-        expireApprovals(as: "expired_replaced", save: false)  // chat.py keeps the last turn's only
+        expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })  // chat.py keeps the last turn's only per host
         m.failed = !ok
         if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
         msgs.append(m)
         var chatQ: Question?
-        if ok && !options.isEmpty { let q = Question(text: body, options: options, ping: false); questions.append(q); chatQ = q }
+        if ok && !options.isEmpty {
+            var q = Question(text: body, options: options, ping: false)
+            if !onChat { q.host = r.runHost }
+            questions.append(q); chatQ = q
+        }
         if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
             picks += 1
             let n = picks
@@ -1378,15 +1413,16 @@ final class Core: ObservableObject {
             if let w = st.console { delegate.toConsole(w) }
             if let u = st.open ?? r.open { browse(u) }  // the reply's own [open: URL], else one from a block before it
         }
-        if ok && st.reset {  // [chat: reset]: after this reply, which says so; what's queued goes to the new conversation, once it's clear
-            let h = chatHost, epoch = chatEpoch
-            clearingByHost[h, default: 0] += 1  // now, so nothing sent before the clear goes to the old conversation
+        let doReset = ok && st.reset && onChat
+        if doReset {  // [chat: reset]: after this reply, which says so; what's queued goes to the new conversation, once it's clear
+            let key = hostNorm(chatHost), epoch = chatEpoch
+            clearingByHost[key, default: 0] += 1  // now, so nothing sent before the clear goes to the old conversation
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                let left = max(0, (self.clearingByHost[h] ?? 1) - 1)
-                self.clearingByHost[h] = left == 0 ? nil : left
-                guard self.chatEpoch == epoch else { return }
-                self.clear(keepQueue: true)
+                let left = max(0, (self.clearingByHost[key] ?? 1) - 1)
+                self.clearingByHost[key] = left == 0 ? nil : left
+                if self.chatEpoch == epoch { self.clear(keepQueue: true) }
+                else if left == 0 { self.next() }
             }
         }
         if !popoverShown() && !r.stopping {
@@ -1394,7 +1430,7 @@ final class Core: ObservableObject {
             missed += 1
             notify(title: r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))", body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration), questionID: chatQ?.id, freeform: true)
         }
-        if !(ok && st.reset) && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
+        if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }
 
     // MARK: pings
@@ -1443,6 +1479,7 @@ final class Core: ObservableObject {
         }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil)
+        q.host = host  // tailOutbox reads the outbox on `host`; a ping saved before this field answers there too (answer())
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid
             questions.append(q)
