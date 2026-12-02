@@ -540,13 +540,20 @@ def test_review_hardening_guards(gl_home, tmp_path, monkeypatch):
     assert rows_sub["mc-44444444"]["category"] == "idle" and rows_sub["mc-44444444"]["owner"] == str(real_ws)
     assert rows_sub["mc-44444444"]["verdict"] == "keep"
 
-    # 4) Reparented process sharing pane sid/tty blocks reaping, and listeners=None fails closed when children exist
+    # 4) Reparented non-helper peer blocks reaping, while idle reparented zsh prompt subshell (0 children) is allowed
     rep_procs = {
         **_idle_procs(100, 102, "agy"),
         100: {"ppid": 1, "sid": 100, "tty": "tty:99", "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
         999: {"ppid": 1, "sid": 100, "tty": "tty:99", "state": "S", "comm": "node", "argv": ["node", "dev-server.js"]},
     }
     assert sr.has_background_tasks(100, "agy", procs=rep_procs, listeners=set()) == (True, "background process running (node)")
+    rep_zsh_idle = {
+        **_idle_procs(100, 102, "agy"),
+        100: {"ppid": 1, "sid": 100, "tty": "tty:99", "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
+        998: {"ppid": 1, "sid": 100, "tty": "tty:99", "state": "S", "comm": "zsh", "argv": ["/usr/bin/zsh", "-lic", "agy"]},
+    }
+    assert sr.has_background_tasks(100, "agy", procs=rep_zsh_idle, listeners=set()) == (False, "")
+    assert sr.has_background_tasks(100, "agy", procs=rep_zsh_idle, listeners=None) == (True, "listening ports unavailable")
     mcp_helper = _idle_procs(100, 102, "claude", {103: {"ppid": 102, "state": "Sl", "comm": "node", "argv": ["node", "mcp-server.js"]}})
     assert sr.has_background_tasks(100, "claude", procs=mcp_helper, listeners=None) == (True, "listening ports unavailable")
 

@@ -367,6 +367,26 @@ def _session_peers(pane_pid: int, desc: set[int], procs: dict[int, dict[str, Any
     return out
 
 
+def _check_peers(
+    peers: list[int],
+    procs: dict[int, dict[str, Any]],
+    children: dict[int, list[int]],
+    listeners: Any,
+) -> str:
+    """Return block reason if any reparented TTY/session peer is non-helper or listening on TCP, else ''."""
+    if not peers:
+        return ""
+    if listeners is None:
+        return "listening ports unavailable"
+    if listeners is not _UNSET_LISTENERS and listeners and (set(peers) & listeners):
+        return "listening network port"
+    for peer in peers:
+        if not _is_idle_helper(peer, procs, children):
+            comm = os.path.basename(str(procs[peer].get("comm") or "")).lstrip("-").lower()
+            return f"background process running ({comm or peer})"
+    return ""
+
+
 def has_background_tasks(
     pane_pid: int,
     kind: str | None,
@@ -389,17 +409,12 @@ def has_background_tasks(
     if cur is None:
         if block_why:
             return True, block_why
-        peers = _session_peers(pane_pid, visited, procs)
-        if peers:
-            comm = os.path.basename(str(procs[peers[0]].get("comm") or "")).lstrip("-").lower()
-            return True, f"background process running ({comm or peers[0]})"
-        return False, ""
+        peer_why = _check_peers(_session_peers(pane_pid, visited, procs), procs, children, listeners)
+        return (bool(peer_why), peer_why)
 
     desc = _all_live_descendants(pane_pid, procs, children)
-    peers = _session_peers(pane_pid, desc, procs)
-    if peers:
-        comm = os.path.basename(str(procs[peers[0]].get("comm") or "")).lstrip("-").lower()
-        return True, f"background process running ({comm or peers[0]})"
+    if peer_why := _check_peers(_session_peers(pane_pid, desc, procs), procs, children, listeners):
+        return True, peer_why
 
     extra = desc - visited
     if listeners is None and extra:
