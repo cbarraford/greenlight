@@ -2,7 +2,8 @@
 """dash: live data for the Greenlight left pane (app/dashboard.html).
 
     dash.py snapshot          one JSON line: every workspace as a puck
-    dash.py stream [secs]     a snapshot every `secs` (default 10); records state changes as history
+    dash.py stream [secs] [--trees]  a snapshot every `secs` (default 10); records state changes as history. --trees: each
+                              also carries the Basement's `dash.py trees` payload as `basement` (the app's one feed)
     dash.py page <ws> [--fresh] [--model M] [--effort E]  one JSON line: facts + an AI-designed layout for that workspace's page
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
@@ -908,7 +909,7 @@ def auto_parked(r, card):
     return bool(nxt.get("auto") or nxt.get("owner") == "dependency")
 
 
-def snapshot(full=False):  # full: the agent's whole last message (pages); the 5s stream keeps the tail
+def snapshot(full=False, live=None):  # full: the agent's whole last message (pages); the 5s stream keeps the tail. live: live_agents()
     try:
         snap = json.loads((greenlight.STATE / "last.json").read_text())
     except FileNotFoundError:
@@ -917,7 +918,7 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             return {"ts": int(time.time()), "scanned": 0, "scan_started": None, "pucks": [], "trees": [], "usage": usage_now(),
                     **({"hostMetrics": hm} if hm else {}), "scan_error": err}
         raise
-    live = live_agents()
+    live = live_agents() if live is None else live
     now = time.time() * 1000
     rows = ws_state.keyed(live_rows(snap["rows"], live), migrate=False)
     pucks, blk = [], blocking.cached()
@@ -1103,9 +1104,10 @@ def _ade_worktrees(name, failed=None):
         return []
 
 
-def trees(failed=None):
+def trees(failed=None, listings=None):
     """Every installed ADE's worktrees merged, first ADE wins a shared path. An ADE whose CLI is missing or
-    app isn't running raises, and is skipped (its name appended to `failed`: the listing is incomplete)."""
+    app isn't running raises, and is skipped (its name appended to `failed`: the listing is incomplete).
+    listings: {ade: its `worktree ps` rows} already in hand (the stream's, shared with Center's snapshot)."""
     out, seen = [], set()
     try:  # greenlight's last scan: the MR, CI, threads and "needs you" for the workspaces it tracks (no API calls here)
         raw_rows = json.loads((greenlight.STATE / "last.json").read_text()).get("rows")
@@ -1116,7 +1118,8 @@ def trees(failed=None):
     except (OSError, ValueError, KeyError, AttributeError):
         scan, blk = {}, None
     for name in ades():
-        ws = _ade_worktrees(name, failed)
+        ws = (listings or {}).get(name)
+        ws = _ade_worktrees(name, failed) if ws is None else ws
         bases = greenlight.base_branches(ws)
         for w in ws:
             if w.get("isArchived") or not w.get("path") or w["path"] in seen:
@@ -3817,10 +3820,37 @@ def oops(a, e):
     diag.event("dash_error", op=a[0], sub=a[1] if a[0] in ("task", "tree", "steward") else None, **diag.failure(e))
 
 
-def _stream(every):
+def trees_payload(listings=None):
+    """The Basement's sidebar: every worktree with its live agent and greenlight's state, the tmux panes' states, usage."""
+    failed: list[str] = []
+    ts = trees(failed, listings)
+    tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts])
+    bp, rh, ug, hm, sf, pe = basement_panes(), repo_hosts(ts), usage_now(), host_metrics_now(), scan_facts(), pane_events()
+    # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
+    return {"trees": ts, "listOk": tmux_ok and not failed, "panes": bp, "repoHosts": rh,
+            "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
+            **({"hostMetrics": hm} if hm else {}), **({"pane_events": pe} if pe else {}), **sf}
+
+
+def _frame(with_trees):
+    """One stream line. with_trees: the Basement's payload rides along as `basement`, built from the same worktree listing as
+    Center's pucks, so the two floors never disagree about an agent (one feed, one cadence)."""
+    if not with_trees:
+        return snapshot()
+    live = live_agents()
+    s = snapshot(live=live)
+    try:
+        native = ADES is None and ade.is_native()
+        s["basement"] = trees_payload({"native": [w for w, _ in live.values()]} if native else None)
+    except Exception as e:  # Center's frame still goes out; the app falls back to `dash.py trees` for the sidebar
+        oops(["stream"], e)
+    return s
+
+
+def _stream(every, with_trees=False):
     while True:
         try:
-            s = snapshot()
+            s = _frame(with_trees)
             print(json.dumps(s), flush=True)
         except BrokenPipeError:
             return
@@ -3861,7 +3891,7 @@ def main():
             every = max(1.0, float(a[1])) if len(a) > 1 else 10.0
         except ValueError:
             every = 10.0
-        _stream(every)
+        _stream(every, with_trees="--trees" in a)
     elif a[:1] == ["page"] and len(a) > 1 and NAME_RE.match(a[1]):
         opt = _model_opts(a)
         try:
@@ -3951,20 +3981,7 @@ def main():
     elif a[:1] == ["forge"] and (len(a) == 1 or len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1])):
         print(forge(a[1] if len(a) == 2 else None))
     elif a[:1] == ["trees"]:
-        failed: list[str] = []
-        ts = trees(failed)
-        tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts])
-        bp = basement_panes()
-        rh = repo_hosts(ts)
-        ug = usage_now()
-        hm = host_metrics_now()
-        sf = scan_facts()
-        pe = pane_events()
-        # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
-        print(json.dumps({"trees": ts, "listOk": tmux_ok and not failed, "panes": bp, "repoHosts": rh,
-                          "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
-                          **({"hostMetrics": hm} if hm else {}),
-                          **({"pane_events": pe} if pe else {}), **sf}))
+        print(json.dumps(trees_payload()))
     elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):
         window = a[2] if len(a) == 3 else "7d"
         try:

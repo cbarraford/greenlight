@@ -948,6 +948,31 @@ with mock.patch.object(dash.os, "replace", side_effect=OSError("fail")), _cl.sup
 assert not list(dash.DASH.glob(".fail.json.*.tmp"))
 print("resilience ok")
 
+# one feed: `stream --trees` builds the Basement's payload from the listing Center's snapshot used (one `worktree ps` a frame)
+_wt = {"worktreeId": "w1", "path": "/w/one", "displayName": "one"}
+with mock.patch.object(dash, "live_agents", return_value={"w1": (_wt, None)}) as _la, \
+     mock.patch.object(dash, "snapshot", return_value={"pucks": []}) as _snap, \
+     mock.patch.object(dash, "trees_payload", return_value={"trees": [], "listOk": True}) as _tp, \
+     mock.patch.object(dash, "ADES", None), mock.patch.object(dash.ade, "is_native", return_value=True):
+    _f = dash._frame(True)
+assert _f == {"pucks": [], "basement": {"trees": [], "listOk": True}}, _f
+assert _la.call_count == 1 and _snap.call_args.kwargs["live"] == {"w1": (_wt, None)}
+assert _tp.call_args.args[0] == {"native": [_wt]}, _tp.call_args
+with mock.patch.object(dash, "snapshot", return_value={"pucks": []}) as _snap2:
+    assert dash._frame(False) == {"pucks": []} and _snap2.call_args.kwargs == {}  # without --trees: the stream as before
+with mock.patch.object(dash, "live_agents", return_value={}), mock.patch.object(dash, "snapshot", return_value={"pucks": []}), \
+     mock.patch.object(dash, "trees_payload", side_effect=RuntimeError("tmux gone")), mock.patch.object(dash, "oops") as _oops4:
+    assert dash._frame(True) == {"pucks": []} and _oops4.call_count == 1  # Center's frame still goes out
+with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "_ade_worktrees") as _aw, \
+     mock.patch.object(dash, "mark_external"):
+    _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": []}]})
+assert _aw.call_count == 0 and [r["path"] for r in _rows] == ["/w/one"], _rows  # the listing in hand: no second `worktree ps`
+_out5 = _io.StringIO()
+with mock.patch.object(sys, "argv", ["dash.py", "stream", "5", "--trees"]), mock.patch.object(dash, "_stream") as _st:
+    dash.main()
+assert _st.call_args.args == (5.0,) and _st.call_args.kwargs == {"with_trees": True}, _st.call_args
+print("one feed ok")
+
 # per-repo qualified lifecycles (org/repo) and pre-merge / pre-MR custom signoff moves
 _org = dash.settings("lifecycle-set", "team-a/shared", json.dumps({
     "stages": [{"key": "rfc", "req": "RFC ready.", "done": "signoff"}, {"key": "mr_open", "req": ""},

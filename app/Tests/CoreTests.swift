@@ -648,6 +648,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("command not found") == "not_found"
           && Diag.classify("HTTP 429 rate limit") == "rate_limit"
           && Diag.classify("Traceback (most recent)") == "traceback"
+          && Diag.classify("Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: '/Users'") == "traceback"
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)

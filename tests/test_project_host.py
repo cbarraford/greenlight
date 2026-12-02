@@ -140,7 +140,7 @@ def test_dash_trees_cli_includes_repo_hosts(tmp_path, monkeypatch, capsys):
     (lc_dir / "mac-tool.md").write_text("# mac-tool\n\nOptions: `host=auto`\n\n1. `mr_open` — Open.\n")
     fake_trees = [{"ade": "orca", "project": "mac-tool", "name": "main", "path": str(app_dir), "branch": "main",
                    "main": True, "agent": "none", "goal": "", "pinned": False, "active": None, "since": None, "created": None}]
-    monkeypatch.setattr(dash, "trees", lambda failed=None: fake_trees)
+    monkeypatch.setattr(dash, "trees", lambda failed=None, listings=None: fake_trees)
     monkeypatch.setattr(dash, "basement_panes", dict)
     monkeypatch.setattr(sys, "argv", ["dash.py", "trees"])
     dash.main()

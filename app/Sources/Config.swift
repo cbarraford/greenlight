@@ -1771,9 +1771,10 @@ enum Diag {
     }
     /// stderr's class (diag.py's names where they match), never its text.
     static func classify(_ s: String) -> String {
-        for (re, c) in [("Permission denied|publickey|Host key verification", "auth"), ("timed out|Timeout", "timeout"),
+        for (re, c) in [("Traceback", "traceback"),  // first: a script's own crash (PermissionError: …Permission denied) isn't ssh's auth
+                        ("Permission denied|publickey|Host key verification", "auth"), ("timed out|Timeout", "timeout"),
                         ("Could not resolve|Connection refused|No route to host|Network is unreachable|Connection reset|closed by remote", "network"),
-                        ("command not found|No such file", "not_found"), ("rate limit|429", "rate_limit"), ("Traceback", "traceback")]
+                        ("command not found|No such file", "not_found"), ("rate limit|429", "rate_limit")]
         where s.range(of: re, options: [.regularExpression, .caseInsensitive]) != nil { return c }
         return s.isEmpty ? "none" : "other"
     }

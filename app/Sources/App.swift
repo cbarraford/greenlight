@@ -1654,10 +1654,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var dashProc: Process?, localDashProc: Process?
     func streamDash() {
         serverFrameAt = Date()
-        dashProc = ssh("\(py)/dash.py stream 5", onLine: { [weak self] l in
+        dashProc = ssh("\(py)/dash.py stream 5 --trees", onLine: { [weak self] l in
             guard let self, l.hasPrefix("{"), let d = l.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  var obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                   JSONSerialization.isValidJSONObject(obj) else { return }
+            if let b = obj.removeValue(forKey: "basement") as? [String: Any] { self.takeTrees(b, server: true) }
             if obj["error"] != nil {
                 if self.serverSnapObj == nil && self.localSnapObj == nil {
                     for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
@@ -1683,10 +1684,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func streamLocalDash() {
         guard !isLocalHost(host), !uitest, !selftest else { return }
         localFrameAt = Date()
-        localDashProc = ssh("\(pyCmd(on: "local"))/dash.py stream 5", on: "local", onLine: { [weak self] l in
+        localDashProc = ssh("\(pyCmd(on: "local"))/dash.py stream 5 --trees", on: "local", onLine: { [weak self] l in
             guard let self, l.hasPrefix("{"), let d = l.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  var obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                   JSONSerialization.isValidJSONObject(obj) else { return }
+            if let b = obj.removeValue(forKey: "basement") as? [String: Any] { self.takeTrees(b, server: false) }
             if obj["error"] != nil { return }  // keep existing snapshots; local scan will populate last.json
             self.localSnapObj = obj; self.localFrameAt = Date()
             self.publishDashSnap()
@@ -3528,6 +3530,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
+    /// One feed: a stream frame's `basement` (dash.py stream --trees) is the sidebar, built from the same listing as Center's pucks,
+    /// every 5 s. A fresh one keeps the tick's `dash.py trees` away; that fetch stays for a tree op, ↻, and a stream that's down
+    /// or an older host's that sends none.
+    func takeTrees(_ b: [String: Any], server: Bool) {
+        if server { serverTreesObj = b; initialServerTreesDone = true; treesAt = Date(); paneReplay.start() }
+        else { localTreesObj = b; initialLocalTreesDone = true }
+        publishTrees()
+    }
     private func publishTrees() {
         let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
                                  serverPending: !initialServerTreesDone,
