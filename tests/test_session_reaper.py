@@ -378,11 +378,25 @@ def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tm
     assert sr._idle_age_minutes(_pane("mc-00000002", at=0, created=0), "agy", str(ws), "idle", now_ms, log_dir=log_dir)[0] is None
     assert sr._idle_age_minutes(_pane("mc-00000003", at=now_s - 600, created=0), "opencode", str(ws), "idle", now_ms, log_dir=log_dir)[0] == 10.0
     assert sr._idle_age_minutes(_pane("mc-00000004", at=0, created=0), "opencode", str(ws), "idle", now_ms, log_dir=log_dir)[0] is None
-    # Superseded with keepalive-only log falls back to max(created_ms, turn_ms)
+    # Superseded with keepalive-only log uses earliest recorded chunk (NEVER session birth time `created_ms`)
     (log_dir / "mc-00000005.jsonl").parent.mkdir(parents=True, exist_ok=True)
-    (log_dir / "mc-00000005.jsonl").write_text(json.dumps({"ts": int(now_ms - 1000), "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n")
-    age_ka, _ = sr._idle_age_minutes(_pane("mc-00000005", at=now_s - 1, created=now_s - 1800), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)
+    (log_dir / "mc-00000005.jsonl").write_text(
+        json.dumps({"ts": int(now_ms - 1800_000), "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+        + json.dumps({"ts": int(now_ms - 1000), "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+    )
+    age_ka, _ = sr._idle_age_minutes(_pane("mc-00000005", at=now_s - 1, created=now_s - 20_000), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)
     assert age_ka == 30.0
+    # Late-attached keepalive-only log (started 1m ago) on a 4h-old session reports 1m, NOT 240m
+    (log_dir / "mc-0000005b.jsonl").write_text(json.dumps({"ts": int(now_ms - 60_000), "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n")
+    age_late, _ = sr._idle_age_minutes(_pane("mc-0000005b", at=now_s - 1, created=now_s - 20_000), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)
+    assert age_late == 1.0
+    # Recent non-keepalive OSC chunk (1m ago) also bounds idle age to 1m
+    (log_dir / "mc-0000005c.jsonl").write_text(
+        json.dumps({"ts": int(now_ms - 1800_000), "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+        + json.dumps({"ts": int(now_ms - 60_000), "d": "\x1b]7501;state=done:app=agy\x1b\\"}) + "\n"
+    )
+    age_osc, _ = sr._idle_age_minutes(_pane("mc-0000005c", at=now_s - 1, created=now_s - 20_000), "agy", str(ws), "orphan", now_ms, log_dir=log_dir)
+    assert age_osc == 1.0
     # Superseded without log uses turn_ms, then at_ms, else None
     monkeypatch.setattr(sr, "_last_turn_ms", lambda _p: now_ms - 1200_000)
     assert sr._idle_age_minutes(_pane("mc-00000006", at=now_s - 1, created=0), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)[0] == 20.0
@@ -408,6 +422,8 @@ def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tm
     monkeypatch.setattr(sr, "list_panes", lambda: [p_live])
     assert "sibling" in (sr._toctou_recheck(base_row) or "")
     p_sib = _pane("mc-22222222", "%2", str(ws), pid=200)
+    monkeypatch.setattr(sr, "read_procs", lambda: {**_idle_procs(100, 102, "agy"), **_idle_procs(200, 202, "agy")})
+    monkeypatch.setattr(sr, "_workspace_paths", lambda _ps: [str(ws)])
     monkeypatch.setattr(sr, "list_panes", lambda: [p_live, p_sib])
     _write_log(log_dir, "mc-11111111", int(now_ms + 5000))
     assert "new visible output" in (sr._toctou_recheck(base_row, log_dir=log_dir, scan_now_ms=now_ms) or "")
@@ -421,18 +437,31 @@ def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tm
     monkeypatch.setattr(sr, "screen_safe_to_close", lambda *a, **kw: (False, "unsent draft"))
     assert "unsent draft" in (sr._toctou_recheck(base_row, log_dir=log_dir, scan_now_ms=now_ms) or "")
 
-    # _read_procs_ps & listening_pids parsing
+    # _read_procs_ps (preserving macOS paths with spaces + tty) & listening_pids (lsof -b -w + ss fallback)
     class _CP:
         def __init__(self, rc, out):
             self.returncode, self.stdout = rc, out
 
-    ps_out = iter([_CP(0, "  10 zsh -l\n  11 claude --resume\n"), _CP(0, "10 1 Ss /bin/zsh\n11 10 Sl+ claude\n")])
+    ps_out = iter([
+        _CP(0, "  10 /bin/zsh -l\n  11 /opt/My App/Tools/claude --resume\n"),
+        _CP(0, "10 1 Ss ttys001 /bin/zsh\n11 10 Sl+ ttys001 /opt/My App/Tools/claude\n"),
+    ])
     monkeypatch.setattr(sr.subprocess, "run", lambda *a, **kw: next(ps_out))
     parsed = sr._read_procs_ps()
-    assert parsed[11]["ppid"] == 10 and parsed[11]["comm"] == "claude" and parsed[11]["argv"] == ["claude", "--resume"]
+    assert parsed[11]["ppid"] == 10 and parsed[11]["comm"] == "claude" and parsed[11]["tty"] == "ttys001"
+    assert parsed[11]["argv"] == ["/opt/My App/Tools/claude", "--resume"]
 
-    monkeypatch.setattr(sr.subprocess, "run", lambda *a, **kw: _CP(0, "p123\nn*:3000\np456\n"))
+    lsof_cmds: list[list[str]] = []
+    def _fake_net(cmd, **_kw):
+        lsof_cmds.append(cmd)
+        if cmd[0].endswith("lsof"):
+            return _CP(0, "p123\nn*:3000\np456\n")
+        return _CP(0, 'LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:(("node",pid=789,fd=9))\n')
+    monkeypatch.setattr(sr.subprocess, "run", _fake_net)
     assert sr.listening_pids() == {123, 456}
+    assert "-b" in lsof_cmds[0] and "-w" in lsof_cmds[0]
+    monkeypatch.setattr(sr.subprocess, "run", lambda cmd, **_kw: _CP(2, "") if cmd[0].endswith("lsof") else _CP(0, 'users:(("node",pid=789,fd=9))\n'))
+    assert sr.listening_pids() == {789}
     monkeypatch.setattr(sr.subprocess, "run", lambda *a, **kw: _CP(2, ""))
     assert sr.listening_pids() is None
 
@@ -446,12 +475,115 @@ def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tm
     out = capsys.readouterr().out
     assert "WOULD CLOSE (1)" in out and "KEPT (1)" in out
 
+    # Negative / non-finite CLI flags are rejected loudly
+    import pytest as _pytest
+    for bad in ("-5", "nan", "inf"):
+        monkeypatch.setattr(sys, "argv", ["session_reaper.py", "scan", "--idle-minutes", bad])
+        with _pytest.raises(SystemExit):
+            sr.main()
+
     # cleanup._reap_candidates_count honors opt-in and counts candidates
     assert cleanup._reap_candidates_count() == 0
     monkeypatch.setitem(greenlight.CONFIG, "orchestrator", {"reap_sessions": True})
     assert cleanup._reap_candidates_count() == 1
     monkeypatch.setattr(sr.ade, "is_native", lambda: False)
     assert sr.apply_if_enabled() == [] and cleanup._reap_candidates_count() == 0
+
+
+def test_review_hardening_guards(gl_home, tmp_path, monkeypatch):
+    """Regression tests for every confirmed finding from the three independent reviews."""
+    import fcntl as _fcntl
+
+    real_ws = tmp_path / "real-ws"
+    real_ws.mkdir()
+    link_ws = tmp_path / "link-ws"
+    link_ws.symlink_to(real_ws)
+    log_dir = gl_home / "pane-logs"
+    now_ms = 1_800_000_000_000.0
+    now_s = int(now_ms / 1000)
+
+    # 1) Orphan pane running a wrapped/versioned agent (`kind=None` from tmux) is inferred from procs and blocked on question
+    p_wrap_orphan = _pane("mc-11111111", "%1", "/repo/.git/wt/trash/old-1 (deleted)", title="devbox", cmd="zsh", pid=100, created=now_s - 7200)
+    _write_log(log_dir, "mc-11111111", int(now_ms - 60 * 60_000))
+    monkeypatch.setattr(sr, "list_panes", lambda: [p_wrap_orphan])
+    monkeypatch.setattr(sr, "_workspace_paths", lambda _ps: [])
+    monkeypatch.setattr(sr, "read_procs", lambda: _idle_procs(100, 102, "2.1.104"))
+    monkeypatch.setattr(sr, "listening_pids", set)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "Please confirm before I force-push.\n❯ \n")
+    rows_o = {r["session"]: r for r in sr.scan(now_ms=now_ms, log_dir=log_dir)}
+    assert rows_o["mc-11111111"]["harness"] == "claude"
+    assert rows_o["mc-11111111"]["verdict"] == "keep" and rows_o["mc-11111111"]["reason"] == "waiting on question"
+
+    # 2) Exited Claude pane (stale `✳` title, bare zsh) and user tab `mc-mx...` do NOT supersede the sole live agent
+    p_live = _pane("mc-22222222", "%2", str(real_ws), title="devbox", cmd="agy", pid=200, created=now_s - 3600)
+    p_exited = _pane("mc-33333333", "%3", str(real_ws), title="✳ Claude", cmd="zsh", pid=300, created=now_s - 300)
+    p_user = _pane("mc-mxuser000001", "%4", str(real_ws), title="devbox", cmd="agy", pid=400, created=now_s - 100)
+    _write_log(log_dir, "mc-22222222", int(now_ms - 30 * 60_000))
+    procs_2 = {
+        **_idle_procs(200, 202, "agy"),
+        300: {"ppid": 1, "sid": 300, "tty": "tty:3", "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
+        **_idle_procs(400, 402, "agy"),
+    }
+    monkeypatch.setattr(sr, "list_panes", lambda: [p_live, p_exited, p_user])
+    monkeypatch.setattr(sr, "_workspace_paths", lambda _ps: [str(real_ws)])
+    monkeypatch.setattr(sr, "read_procs", lambda: procs_2)
+    monkeypatch.setattr(sr, "_last_turn_ms", lambda _p: now_ms - 30 * 60_000)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: IDLE_AGY_SCREEN)
+    rows_2 = {r["session"]: r for r in sr.scan(now_ms=now_ms, log_dir=log_dir)}
+    assert rows_2["mc-22222222"]["category"] == "idle" and rows_2["mc-22222222"]["verdict"] == "keep"
+
+    # 3) Deleted subdirectory inside a live open worktree is NOT misclassified as orphan
+    p_sub = _pane("mc-44444444", "%5", f"{real_ws}/removed-sub (deleted)", title="devbox", cmd="agy", pid=200, created=now_s - 3600)
+    _write_log(log_dir, "mc-44444444", int(now_ms - 30 * 60_000))
+    monkeypatch.setattr(sr, "list_panes", lambda: [p_sub])
+    rows_sub = {r["session"]: r for r in sr.scan(now_ms=now_ms, log_dir=log_dir)}
+    assert rows_sub["mc-44444444"]["category"] == "idle" and rows_sub["mc-44444444"]["owner"] == str(real_ws)
+    assert rows_sub["mc-44444444"]["verdict"] == "keep"
+
+    # 4) Reparented process sharing pane sid/tty blocks reaping, and listeners=None fails closed when children exist
+    rep_procs = {
+        **_idle_procs(100, 102, "agy"),
+        100: {"ppid": 1, "sid": 100, "tty": "tty:99", "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
+        999: {"ppid": 1, "sid": 100, "tty": "tty:99", "state": "S", "comm": "node", "argv": ["node", "dev-server.js"]},
+    }
+    assert sr.has_background_tasks(100, "agy", procs=rep_procs, listeners=set()) == (True, "background process running (node)")
+    mcp_helper = _idle_procs(100, 102, "claude", {103: {"ppid": 102, "state": "Sl", "comm": "node", "argv": ["node", "mcp-server.js"]}})
+    assert sr.has_background_tasks(100, "claude", procs=mcp_helper, listeners=None) == (True, "listening ports unavailable")
+
+    # 5) _is_mcp_server rejects test runners / grep matching mcp_server in args
+    pytest_mcp = _idle_procs(100, 102, "claude", {103: {"ppid": 102, "state": "S", "comm": "pytest", "argv": ["pytest", "tests/test_mcp_server.py"]}})
+    assert sr.has_background_tasks(100, "claude", procs=pytest_mcp, listeners=set())[0] is True
+    py_mod_pytest = _idle_procs(100, 102, "claude", {103: {"ppid": 102, "state": "S", "comm": "python3", "argv": ["python3", "-m", "pytest", "test_mcp_server.py"]}})
+    assert sr.has_background_tasks(100, "claude", procs=py_mod_pytest, listeners=set())[0] is True
+
+    # 6) Tall terminal with 20 trailing blank rows below timerless Claude spinner still blocks reaping
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "✶ Skedaddling…\n❯ \n" + "\n" * 20)
+    assert sr.screen_safe_to_close("%1", "✳ Claude", "claude", "claude") == (False, "agent state not done")
+
+    # 7) _workspace_blocks matches @watchdog:{card}, @watchdog:{rid}, @drift:{card}:, and symlinked real_ws vs link_ws
+    (gl_home / "last.json").write_text(json.dumps({
+        "rows": [{"id": "rid-1", "path": str(real_ws), "card": "my-card", "next": {"owner": "agent"}, "agent": {"terminal": "%2"}}],
+    }))
+    lr = sr._load_last_rows()
+    assert sr._workspace_blocks(str(link_ws), p_live, lr, {"@watchdog:my-card": {}}, superseded=False) == "open inbox question"
+    assert sr._workspace_blocks(str(link_ws), p_live, lr, {"@watchdog:rid-1": {}}, superseded=False) == "open inbox question"
+    assert sr._workspace_blocks(str(link_ws), p_live, lr, {"@drift:my-card:abc": {}}, superseded=False) == "open inbox question"
+
+    # 8) _toctou_recheck rejects plain-shell sibling & catches newly arrived inbox ping, and apply() honors flock
+    p_shell = _pane("mc-55555555", "%6", str(real_ws), title="zsh", cmd="zsh", pid=300)
+    monkeypatch.setattr(sr, "list_panes", lambda: [p_live, p_shell])
+    monkeypatch.setattr(sr, "read_procs", lambda: procs_2)
+    row_sup = {"session": "mc-22222222", "handle": "%2", "pid": 200, "owner": str(link_ws), "cwd": str(real_ws), "harness": "agy", "category": "superseded"}
+    assert "sibling" in (sr._toctou_recheck(row_sup, log_dir=log_dir, scan_now_ms=now_ms) or "")
+
+    # Active lock makes apply() a safe no-op
+    lock_file = gl_home / "session_reaper.lock"
+    with lock_file.open("w") as fh:
+        _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        try:
+            assert sr.apply(now_ms=now_ms, log_dir=log_dir) == []
+        finally:
+            _fcntl.flock(fh, _fcntl.LOCK_UN)
 
 
 def test_real_tmux_end_to_end_reap_and_protections(gl_home, tmp_path, monkeypatch):

@@ -606,4 +606,13 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
     assert pane_log.last_visible_output_ts("mc-old1", log_dir=log_dir) == (5000, True)
     assert pane_log.last_visible_output_ts("mc-none", log_dir=log_dir) == (None, False)
 
+    # Non-finite JSON floats (NaN/Infinity) are skipped instead of crashing, and log_activity_summary bounds keepalive-only logs
+    (log_dir / "mc-nan1.jsonl").write_text(
+        '{"ts": NaN, "d": "bad"}\n{"ts": Infinity, "d": "bad2"}\n'
+        + json.dumps({"ts": 10_000, "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
+        + json.dumps({"ts": 20_000, "d": "\x1b]7501;state=done:app=agy\x1b\\"}) + "\n"
+    )
+    summary = pane_log.log_activity_summary("mc-nan1", log_dir=log_dir)
+    assert summary == {"vis_ts": None, "non_ka_ts": 20_000, "earliest_ts": 10_000, "has_log": True}
+
 

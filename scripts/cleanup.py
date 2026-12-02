@@ -471,9 +471,7 @@ def _reap_candidates_count():
     """Count closeable open-workspace/orphan sessions when session_reaper is enabled; 0 when disabled or on failure."""
     try:
         import session_reaper  # noqa: PLC0415
-        if not ade.is_native() or not session_reaper.opts().get("enabled"):
-            return 0
-        return sum(r.get("verdict") == "candidate" for r in session_reaper.scan())
+        return session_reaper.count_if_enabled()
     except Exception as e:  # noqa: BLE001 - session reaping never fails workspace cleanup
         print(f"session reaper scan failed: {e}", file=sys.stderr)
         return 0

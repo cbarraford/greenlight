@@ -3682,7 +3682,8 @@ def precheck_cli(res):
             print(f"{gone} workspace(s) to delete")
             n += gone
             if not n:
-                reap_n = cleanup._reap_candidates_count()
+                import session_reaper
+                reap_n = session_reaper.count_if_enabled()
                 if reap_n:
                     print(f"{reap_n} session(s) to close")
                     n += reap_n
