@@ -108,6 +108,9 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 /* Hosts: a host with shells open is a group (its shells, Close all, +); the idle ones are chips under them; most used first */
 .hc{margin:0;padding:0} .hc .ws .wn{font-weight:400}
 .hc .tm{padding-left:24px}
+/* a host's window (a set of 2+ tabs): a row with a chevron, its tabs indented under it; one tab stays a plain row */
+.hc .grp.win{padding-left:9px;font:inherit;color:var(--fg)} .hc .grp.win .gn{margin-left:4px} .hc .grp.win.ns{margin-top:4px} .grp.win.on{background:var(--fill-a);color:var(--fg)}
+.hc .tm.in{padding-left:40px}
 .ca{display:none;height:24px;margin:-4px 0;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)}
 .ws:hover .ca,.ws:focus-within .ca,.ws:focus .ca{display:block} .ca:hover{background:var(--fill-h);color:var(--fg)}
 .hchips{display:flex;flex-wrap:wrap;gap:4px;padding:4px 4px 0}
@@ -1088,6 +1091,7 @@ function openMsg(p){ return {cmd: "open", id: p.id, session: p.session, ws: p.ta
 function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // session: attach to one already running (a Basement-made agent)  // a project window's home tab: its default folder. fresh: its own set of tabs (the sidebar's +)
   if (HOMES.includes(ws)) uses[ws] = (uses[ws] || 0) + 1;
   const tab = mkTab(ws, {set: fresh ? undefined : cur?.ws === ws ? cur.set : wsTabs(ws).sort((a, b) => b.used - a.used)[0]?.set});
+  shut.delete("win:" + tab.set);  // a new tab never lands in a collapsed window
   const {p, mount} = newPane(tab, cmd, session);
   tab.r.append(p.box); tab.focus = p;
   tabs.forEach(x => x.r.hidden = x !== tab);  // lay out at final geometry before mount() so fit() runs once
@@ -2496,8 +2500,21 @@ function renderSide(){
   const ades = new Set(trees.map(w => w.ade)).size > 1, rows = [];
   const tmRows = ws => { const ts = wsTabs(ws), first = new Map();
     ts.forEach((x, i) => first.has(x.set) || first.set(x.set, i)); ts.sort((a, b) => first.get(a.set) - first.get(b.set));  // a set's tabs together
-    return ts.map((x, i) => {
-    const r = el("div", "tm" + (x === cur ? " on" : "") + (i && x.set !== ts[i - 1].set ? " ns" : "")); r.setAttribute("role", "treeitem"); r.dataset.k = "t" + x.key; r.setAttribute("aria-selected", x === cur);
+    const host = !ws || ws[0] === "@", out = [];
+    ts.forEach((x, i) => {
+      const ns = i && x.set !== ts[i - 1].set, st = host ? ts.filter(y => y.set === x.set) : [x], win = st.length > 1, k = "win:" + x.set;
+      if (win && st[0] === x) {  // Hosts: a window of 2+ tabs is a row (named for its open tab), its tabs under it; ←/→ or a click folds it
+        const top = st.includes(cur) ? cur : [...st].sort((a, b) => b.used - a.used)[0], g = [];
+        grp(k, shown(tabName(top)), st.length, "win" + (ns ? " ns" : "") + (isShut(k) && st.includes(cur) ? " on" : ""), g);
+        g[0].querySelector(".gn").insertAdjacentHTML("beforebegin", ico("window", 12));
+        if (isShut(k) && st.some(y => y !== cur && paneOf(y).some(p => p.bell))) g[0].querySelector(".gn").insertAdjacentHTML("afterend", I.bell(12));  // folded, its bell still shows
+        out.push(g[0]);
+      }
+      if (!win) out.push(tmRow(x, ns ? " ns" : "")); else if (!isShut(k)) out.push(tmRow(x, " in"));
+    });
+    return out };
+  const tmRow = (x, cls) => {
+    const r = el("div", "tm" + (x === cur ? " on" : "") + cls); r.setAttribute("role", "treeitem"); r.dataset.k = "t" + x.key; r.setAttribute("aria-selected", x === cur);
     r.insertAdjacentHTML("beforeend", x.auto ? I.bolt(12) : paneIcon(x.focus, 12));
     r.onclick = () => x !== cur && show(x); r.oncontextmenu = e => { e.preventDefault(); menu(e, x, true) };  // the current one: no re-render or refocus, so a double-click lands and its field keeps focus
     if (editing === x && editSide) { nameField(x, r); return r }
@@ -2506,7 +2523,7 @@ function renderSide(){
     r.append(iconBtn("ib", I.x(11), `Close ${shown(tabName(x))}`, () => closeTab(x), "Close terminal"));
     r.ondblclick = e => { if (!e.target.closest(".ib")) rename(x, true) };
     return r;
-  }) };
+  };
   const wsRow = (ws, w) => {
     const r = el("div", "ws" + (ws === curWs ? " on" : "") + (w?.main ? " main" : "")); r.setAttribute("role", "treeitem"); r.dataset.k = "w" + ws; r.setAttribute("aria-selected", ws === curWs);
     const bd = w && badge(w), l1 = el("span", "l1");
@@ -2608,8 +2625,8 @@ $("tree").addEventListener("keydown", e => {
   const items = treeItems(), i = items.indexOf(it), isG = it.classList.contains("grp"), open = isG && it.getAttribute("aria-expanded") === "true";
   const go = t => { if (!t) return; items.forEach(x => x.tabIndex = -1); t.tabIndex = 0; treeKey = t.dataset.k; t.focus(); t.scrollIntoView({block: "nearest"}) };
   const up = test => { for (let j = i - 1; j >= 0; j--) if (test(items[j])) return items[j] };
-  const parent = () => it.classList.contains("tm") ? up(x => x.classList.contains("ws")) : it.classList.contains("prj") ? up(x => x.classList.contains("sec"))
-    : isG ? null : up(x => x.classList.contains("grp"));
+  const parent = () => it.classList.contains("tm") ? up(x => x.classList.contains(it.classList.contains("in") ? "win" : "ws")) : it.classList.contains("prj") ? up(x => x.classList.contains("sec"))
+    : it.classList.contains("win") ? up(x => x.classList.contains("ws")) : isG ? null : up(x => x.classList.contains("grp") && !x.classList.contains("win"));
   if (e.key === "ArrowDown") go(items[i + 1]);
   else if (e.key === "ArrowUp") go(items[i - 1]);
   else if (e.key === "Home") go(items[0]);
@@ -2991,8 +3008,8 @@ const ser = n => n.classList.contains("pane")
   ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: n._p.title} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
-const snap = () => JSON.stringify({cur: tabs.indexOf(cur), side: sideW, shut: [...shut], noAskDel, uses, lights, skin, skinLight, skinHist, acct: acctCfg,
-  tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined, tree: ser(x.r.firstElementChild)})), autoDone});
+const snap = () => JSON.stringify({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, lights, skin, skinLight, skinHist, acct: acctCfg,
+  tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined, tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
 function save(){
   if (!restored) return;  // never overwrite the saved layout with the empty page that's about to restore it
   clearTimeout(saveT);
