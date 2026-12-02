@@ -179,13 +179,18 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
             ("eval", "--socket", str(sock), "--target", "dashboard", "1+1"),
             ("click", "--socket", str(sock), "#btn"),
             ("type", "--socket", str(sock), "#inp", "hello"),
+            ("nclick", "--socket", str(sock), "#btn"),
+            ("key", "--socket", str(sock), "tab", "--shift"),
             ("screenshot", "--socket", str(sock), "--out", str(tmp_path / "s.png")),
             ("wait", "--socket", str(sock), "true", "--timeout", "1"),
             ("stop", "--socket", str(sock)),
         ):
             rc, out = run(*cmd)
             assert rc == 0 and json.loads(out)["ok"] is True
-        assert m_rpc.call_count >= 9
+        assert m_rpc.call_count >= 11
+        sent = [c.args[1] for c in m_rpc.call_args_list]
+        assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#btn"} in sent
+        assert {"cmd": "nativeKey", "target": "dashboard", "key": "tab", "shift": True} in sent
 
     # wait timeout returns 1
     with mock.patch.object(uitest, "rpc", return_value={"ok": True, "result": False}):
@@ -212,6 +217,29 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
     ):
         rc, out = run("stop", "--socket", str(sock))
         assert rc == 0 and json.loads(out)["ok"] is True
+
+
+def test_screenshot_finishes_entry_animations_first(tmp_path):
+    """A background --uitest window freezes CSS entry animations at frame one: shots of a web window settle them first."""
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        uitest.shoot("s.sock", "dashboard", tmp_path / "a.png")
+        uitest.shoot("s.sock", "settings", tmp_path / "b.png")
+    sent = [c.args[1] for c in m_rpc.call_args_list]
+    assert sent[0] == {"cmd": "eval", "target": "dashboard", "js": uitest.SETTLE_JS}
+    assert sent[1]["cmd"] == "screenshot" and sent[1]["window"] == "dashboard"
+    assert [c["cmd"] for c in sent[2:]] == ["screenshot"], "a SwiftUI window has no page to settle"
+    with mock.patch.object(uitest, "rpc", side_effect=[OSError("gone"), {"ok": True}]):
+        assert uitest.shoot("s.sock", "terminal", tmp_path / "c.png") == {"ok": True}, "a failed settle still shoots"
+
+
+def test_session_native_click_and_key_record_their_steps():
+    sess = uitest.UITestSession.__new__(uitest.UITestSession)
+    sess.socket_path, sess.record_trace, sess.trace = "s.sock", True, []
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.native_click("dashboard", "#go")
+        sess.key("dashboard", "escape")
+    assert [c.args[1]["cmd"] for c in m_rpc.call_args_list] == ["nativeClick", "nativeKey"]
+    assert [t["op"] for t in sess.trace] == ["nclick", "key"]
 
 
 def test_make_fixture_resolves_symlinked_root_for_native_worktrees(tmp_path):

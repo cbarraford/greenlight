@@ -349,6 +349,12 @@ final class UITestServer {
                 done(["ok": true, "result": NSNull()])
             }
 
+        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant
+            nativeClick(req, app: app, done: done)
+
+        case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space or one character) into the target's page
+            nativeKey(req, app: app, done: done)
+
         case "action":
             let name = req["name"] as? String ?? ""
             switch name {
@@ -511,6 +517,50 @@ final class UITestServer {
         default:
             done(["ok": false, "error": "unknown cmd: \(cmd)"])
         }
+    }
+
+    /// Native events go to the WKWebView itself, as the window would route them, so WebKit treats them as the user's:
+    /// trusted, with its own focus rules (a clicked button on macOS doesn't take focus). Over ssh there's no TCC grant for
+    /// CGEvent posting, and a background --uitest window ignores the pointer, so this is how a verifier clicks for real.
+    private func nativeClick(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let target = req["target"] as? String ?? "dashboard"
+        guard let sel = req["selector"] as? String, let web = webView(for: target, app: app), let win = web.window else {
+            return done(["ok": false, "error": "invalid target or missing selector"])
+        }
+        let js = "((s) => { const e = document.querySelector(s); if (!e) return null; e.scrollIntoView({block: 'nearest'}); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] })"
+        web.callJS(js, [sel], done: { val, _ in
+            guard let xy = val as? [Double], xy.count == 2 else { return done(["ok": false, "error": "no element for selector"]) }
+            let p = web.convert(NSPoint(x: xy[0], y: web.isFlipped ? xy[1] : web.bounds.height - xy[1]), to: nil)
+            let t = ProcessInfo.processInfo.systemUptime
+            func ev(_ type: NSEvent.EventType) -> NSEvent? {
+                NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
+                                   context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+            }
+            guard let down = ev(.leftMouseDown), let up = ev(.leftMouseUp) else { return done(["ok": false, "error": "no event"]) }
+            win.makeFirstResponder(web)
+            web.mouseDown(with: down); web.mouseUp(with: up)
+            done(["ok": true, "x": xy[0], "y": xy[1]])
+        })
+    }
+
+    private static let nativeKeys: [String: (UInt16, String)] = ["tab": (48, "\t"), "escape": (53, "\u{1b}"), "return": (36, "\r"), "space": (49, " ")]
+
+    private func nativeKey(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let target = req["target"] as? String ?? "dashboard", key = req["key"] as? String ?? ""
+        guard let web = webView(for: target, app: app), let win = web.window else { return done(["ok": false, "error": "invalid target"]) }
+        guard let (code, chars) = UITestServer.nativeKeys[key.lowercased()] ?? (key.count == 1 ? (0, key) : nil) else {
+            return done(["ok": false, "error": "unknown key: \(key)"])
+        }
+        let flags: NSEvent.ModifierFlags = (req["shift"] as? Bool ?? false) ? .shift : []
+        func ev(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: win.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                             isARepeat: false, keyCode: code)
+        }
+        guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
+        if win.firstResponder !== web { win.makeFirstResponder(web) }
+        web.keyDown(with: down); web.keyUp(with: up)
+        done(["ok": true, "key": key, "shift": !flags.isEmpty])
     }
 
     private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
