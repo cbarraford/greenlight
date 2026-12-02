@@ -2686,22 +2686,6 @@ def _exec_sanitizer_suites(
     return findings
 
 
-def _clt_build_env(repo_dir: Path) -> dict[str, str]:
-    """Command Line Tools swiftc's env, with app/sdk.sh's SDKROOT: one they can build SwiftUI with (as app/build.sh)."""
-    env = {**os.environ, "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
-    picker = repo_dir / "app" / "sdk.sh"
-    if env.get("SDKROOT") or not picker.is_file():
-        return env
-    try:
-        p = subprocess.run(["bash", str(picker)], env=env, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return env
-    sdk = p.stdout.strip()
-    if p.returncode == 0 and sdk.startswith("/"):
-        env["SDKROOT"] = sdk
-    return env
-
-
 def run_swift_sanitizer(
     repo_dir: Path = ROOT,
     mode: str | None = None,
@@ -2727,7 +2711,7 @@ def run_swift_sanitizer(
         cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", san_flag, *[str(s) for s in (*srcs, *tests)], "-o", str(bin_path)]
         if platform.machine() == "arm64":
             cmd = ["arch", "-arm64", *cmd]
-        build_env = _clt_build_env(repo_dir)
+        build_env = uitest.swift_env(repo_dir)
         with diag.span("bughunt", phase="sanitizer"):
             try:
                 bp = subprocess.run(cmd, cwd=str(repo_dir), env=build_env, capture_output=True, text=True, timeout=240)
@@ -3257,8 +3241,7 @@ def _verify_trace_replay(wt_dir: Path, finding: dict[str, Any], touched_files: l
             cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", *[str(s) for s in (*wt_srcs, *wt_tests)], "-o", str(wt_bin)]
             if platform.machine() == "arm64":
                 cmd = ["arch", "-arm64", *cmd]
-            env = {**os.environ, "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
-            cp = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+            cp = subprocess.run(cmd, env=uitest.swift_env(wt_dir), capture_output=True, text=True, timeout=180)
             if cp.returncode != 0:
                 return False, f"Worktree swiftc build failed:\n{(cp.stderr or cp.stdout)[-1000:]}"
         else:
