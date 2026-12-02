@@ -1147,6 +1147,10 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   await open(); await page.click("#card .acts .conn");
   assert.equal((await posts(page, "open")).filter(o => o.session === resumedIn).length, 2, "the second tab attaches to the first's session");
   assert.equal((await posts(page, "in")).length, nIn, "nothing resumed again");
+  // a minute on, trees list it if it still runs: the pane's own mark lapses, so a quit agent's shell is resumed past, not attached to
+  await page.evaluate(() => tabs.forEach(t => paneOf(t).forEach(p => { if (p.resumes) p.resumes.at -= 61e3 })));
+  await open(); await page.click("#card .acts .conn");
+  assert.match((await posts(page, "in")).pop().d, /^codex resume abababab/, "resumed again after the mark lapses");
   // a reopen draws it from the last answer (a hover within 30 s asks for no new one); a bad ID or unknown harness draws none
   await open(); assert.ok(await page.$("#card .acts .conn"), "from cached facts"); await page.keyboard.press("Escape");
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "--bad; rm -rf", harness: "claude"}}));
