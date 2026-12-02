@@ -293,6 +293,10 @@ def verify_resize_rescan_and_settings(ui1: uitest.UITestSession, shot_dir: Path)
         s_tab = shot_dir / f"settings-{slug}.png"
         assert ui1.screenshot(s_tab, window="settings")["ok"]
         assert_png(s_tab)
+    for to, want in (("17", 17), (15, 15), ("99", 17), ("12.6", 13), ("13", 13)):  # Text size: string or number, whole, clamped
+        r_ts = ui1.action("textSize", to=to)
+        assert r_ts["ok"] and r_ts["size"] == want, (to, r_ts)
+    assert not ui1.action("textSize", to="abc")["ok"]
     r_narrow = ui1.action("resize", window="settings", width=560, height=460)
     assert r_narrow["ok"] and r_narrow["width"] == 620, r_narrow  # minSize 620x460
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]

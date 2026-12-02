@@ -436,6 +436,11 @@ final class UITestServer {
                 done(["ok": true, "cleared": cleared])
             case "setAppearance":
                 applyAppearance(req, app: app, done: done)
+            case "textSize":  // --to 11…17 (a number or a string): Settings › Text size, whole points as its slider sets them
+                guard let v = (req["to"] as? Double) ?? (req["to"] as? String).flatMap({ Double($0.trimmingCharacters(in: .whitespaces)) }),
+                      v.isFinite else { return done(["ok": false, "error": "textSize needs --to 11…17"]) }
+                app.greenlight.restyle { fontSize = min(textSizes.upperBound, max(textSizes.lowerBound, v.rounded())) }
+                done(["ok": true, "size": fontSize])
             case "openWorkspace":
                 guard let path = req["path"] as? String else { return done(["ok": false, "error": "missing path"]) }
                 app.toWorkspace(path)
