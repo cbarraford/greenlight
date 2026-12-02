@@ -1366,9 +1366,9 @@ struct SettingsView: View {
             toggleRow("Live activity", "Under the reply as \(c.name) works: the running tool call, time, tokens and speed, like Claude Code.", $c.liveLine)
             toggleRow("Verbose activity", "A live log above the message box: \(c.name)'s every command with its output, what your agents are doing, and each move Greenlight makes.", $c.verbose)
         }
-        box("Microphone & speakers", aside: "For dictation and voice mode. One that's unplugged gives way to the system default until it's back.") {
+        box("Microphone & speakers") {
             devicePicker("Microphone", .input, "What dictation and voice mode hear.")
-            devicePicker("Speakers", .output, "Where voice mode, its previews and Test play.")
+            devicePicker("Speakers", .output, "Where voice mode and voice previews play.")
         }
         let status = engineStatus  // "Ready · …" or "Not ready · …": the hint says it, no dot
         box("Dictation") {
@@ -1453,6 +1453,9 @@ struct SettingsView: View {
     func devicePicker(_ label: String, _ p: AudioPick, _ hint: String) -> some View {
         let list = audio.list(p), uid = p.uid, route = audioRoute(uid, list)
         return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
+            if route == .missing {  // the state in a shape too, not only the words (§13)
+                Image(ds: "alert", size: iconSize(DS.TypeRole.body.size)).foregroundColor(dim).help("Not connected").accessibilityLabel("Not connected")
+            }
             Picker(label, selection: Binding(get: { p.uid }, set: { u in
                 guard u != p.uid else { return }
                 p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // redraws the picker; engines read the pick as they start
@@ -1464,9 +1467,9 @@ struct SettingsView: View {
         }
     }
 
-    /// Under a device picker: what it's for, or that the pick is unplugged and the default stands in.
+    /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
     static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
-        let why = audioRoute(p.uid, list) == .missing ? "“\(p.name)” isn't connected, so the system default stands in until it's back." : hint
+        let why = audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
         return voiceOn ? why + " Voice mode switches when it next starts." : why
     }
 

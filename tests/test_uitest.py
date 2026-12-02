@@ -300,7 +300,7 @@ def verify_resize_rescan_and_settings(ui1: uitest.UITestSession, shot_dir: Path)
     # Microphone & speakers: a mic that's unplugged keeps its name and gives way to the default; the fake device list is --uitest's
     r_pick = ui1.action("audioPick", to="input", text="gone-uid\nUSB Headset")
     assert r_pick["ok"] and r_pick["route"] == "missing", r_pick
-    assert ui1.action("audioPick", to="output", text="test-usb")["route"] == "picked"
+    assert ui1.action("audioPick", to="output", text="test-spk")["route"] == "picked"
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]
     assert ui1.action("scroll", window="settings", height=700)["ok"]  # the section sits below the Model box
     time.sleep(0.2)

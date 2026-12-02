@@ -1387,7 +1387,7 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     ud.set("unplugged-uid", forKey: "audioIn")
     check("audio devices: an unplugged pick stays saved but doesn't resolve", AudioPick.input.connected == nil && AudioPick.input.name == "USB Headset")
     check("audio devices: Settings names an unplugged pick and says the default stands in; a connected one gets its own hint",
-          SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "“USB Headset” isn't connected, so the system default stands in until it's back."
+          SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "What it hears. “USB Headset” isn't connected: the system default stands in until it's back."
           && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
     AudioPick.input.set(nil)
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
