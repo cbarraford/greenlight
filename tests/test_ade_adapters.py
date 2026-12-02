@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -212,6 +213,99 @@ def test_basement_full_lifecycle(tmp_path):
         assert ade_basement.call("repo", "list")["repos"][0]["id"] == "/r/widgets"
         with pytest.raises(RuntimeError, match="no native equivalent"):
             ade_basement.call("bad", "cmd")
+
+
+def test_basement_working_clock_keeps_its_start(tmp_path):
+    """tmux's window_activity moves while an agent works: stateStartedAt stays when it started working, and restarts on a
+    new state (a done turn reads its own, newer time)."""
+    rows = {"t": ("⠋ Working", "1700000")}
+
+    def fake_tmux(*args):
+        return "\t".join(["%2", "mc-b", "/w/widgets", *rows["t"]]) + "\n" if args[:2] == ("list-panes", "-a") else ""
+
+    def since():
+        return ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"]
+
+    with (
+        mock.patch.object(ade_basement, "STARTS", tmp_path / "work-starts.json"),
+        mock.patch.object(ade_basement, "REPOS", tmp_path / "repos.json"),
+        mock.patch("ade_common.GOALS", tmp_path / "goals.json"),
+        mock.patch("importers.first_run"),
+        mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=_fake_git_info),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+    ):
+        assert since() == 1700000000
+        rows["t"] = ("⠙ Working", "1700042")
+        assert since() == 1700000000  # still working: the clock doesn't restart
+        rows["t"] = ("✳ Claude", "1700050")
+        assert since() == 1700050000
+        rows["t"] = ("⠋ Working", "1700060")
+        assert since() == 1700060000  # a new turn: a new start
+        (tmp_path / "work-starts.json").write_text("[]")
+        assert since() == 1700060000  # a bad file: last activity, never an error
+
+
+def test_basement_working_clock_concurrent_rmw_and_hygiene(tmp_path):
+    """Concurrent polls preserve earlier starts and newly added panes; fresh parent dirs get created with 0o600 files;
+    corrupt 0/bool/future values and missing window_activity never pin a bogus start."""
+    starts_file = tmp_path / "fresh-home" / "work-starts.json"
+    rows = {"t": ("⠋ Working", "1700010")}
+    mid_poll: list = []
+
+    def fake_tmux(*args):
+        if args[:2] == ("list-panes", "-a"):
+            return "\t".join(["%2", "mc-b", "/w/widgets", *rows["t"]]) + "\n"
+        return ""
+
+    def fake_ext(_paths):
+        if mid_poll:
+            mid_poll.pop(0)()
+        return {}
+
+    with (
+        mock.patch.object(ade_basement, "STARTS", starts_file),
+        mock.patch.object(ade_basement, "REPOS", tmp_path / "fresh-home" / "repos.json"),
+        mock.patch("ade_common.GOALS", tmp_path / "fresh-home" / "goals.json"),
+        mock.patch("importers.first_run"),
+        mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=_fake_git_info),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", side_effect=fake_ext),
+    ):
+        # 1. Missing parent dir is created and work-starts.json is written with 0o600 permissions
+        assert ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"] == 1700010000
+        assert starts_file.exists()
+        assert stat.S_IMODE(starts_file.stat().st_mode) == 0o600
+        assert not list(starts_file.parent.glob("*.tmp"))
+
+        # 2. Concurrent writer records an earlier start for %2 AND a newly-working sibling %3 while this poll is in flight
+        starts_file.unlink()
+        mid_poll.append(lambda: starts_file.write_text(json.dumps({"mc-b:%2": 1700000000, "mc-c:%3": 1700005000})))
+        got = ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"]
+        assert got == 1700000000  # earlier concurrent start wins in both return value and disk
+        saved = json.loads(starts_file.read_text())
+        assert saved == {"mc-b:%2": 1700000000, "mc-c:%3": 1700005000}
+
+        # 3. Once %3 was already present at poll start and isn't in tmux, it is pruned cleanly
+        assert ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"] == 1700000000
+        assert json.loads(starts_file.read_text()) == {"mc-b:%2": 1700000000}
+
+        # 4. Corrupt values (bool, 0, negative, future) are ignored and replaced with real activity time
+        for bad in (True, False, 0, -5, 9999999000):
+            starts_file.write_text(json.dumps({"mc-b:%2": bad}))
+            assert ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"] == 1700010000
+            assert json.loads(starts_file.read_text()) == {"mc-b:%2": 1700010000}
+
+        # 5. Missing window_activity on first poll does not pin 0 once activity arrives
+        starts_file.unlink()
+        rows["t"] = ("⠋ Working", "")
+        assert ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"] == 0
+        assert not starts_file.exists() or json.loads(starts_file.read_text()) == {}
+        rows["t"] = ("⠙ Working", "1700025")
+        assert ade_basement.worktrees()[0]["agents"][0]["stateStartedAt"] == 1700025000
+        assert json.loads(starts_file.read_text()) == {"mc-b:%2": 1700025000}
 
 
 def test_basement_detects_codex_and_agy_panes(tmp_path):
