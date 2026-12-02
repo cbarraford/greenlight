@@ -38,6 +38,7 @@ Options: `automerge`
 - `app/Sources/*.swift`: Run `tryout.py run --host mini --screenshots --fuzz` (`typecheck`, `test-swift`, `test-ui`, `test-webkit`, short `bughunt` fuzz), and confirm every `dash.py` JSON key the change reads matches the Swift side (`RulesStore` and the message handlers).
 - `app/Sources/*.swift` (a SwiftUI view that reads `isDark`, `fg`/`sub`/`dim` or `DS.Palette` colours): Flip light ↔ dark while the view is open and check every row re-inks, `ForEach` rows and small `View` structs with unchanged data included (key them on `c.look` or pass it in); a render test drawing it after a flip vs. opened fresh (`runGlanceRenderUnitTests`) catches it.
 - `scripts/chat.py`'s base prompt or `voiceNote` (`app/Sources/VoiceViews.swift`): Check that every reply form the base prompt prescribes (like `blocked: <the exact call>`) has a voice-mode form in `voiceNote` that keeps commands, paths, URLs and IDs after `[screen]`, never in the spoken gist.
+- `scripts/greenlight.py` `screen()` or `scripts/ade_common.py` (reading an agent's terminal: idle prompt, draft, busy): Test with real screen text that has Claude's custom status line and its `-- INSERT -- ⏵⏵ auto mode on` line under the input box's bottom rule, and the negatives under that footer: an unsent draft, a numbered permission prompt, a spinner above the box.
 - `prompts/*.md`, `lifecycles/*.md` or `SKILL.md`: Check that template placeholders match `COMMON` / `KINDS` in `scripts/dash.py` and that no standing rule contradicts `scripts/greenlight.py`.
 
 ## Local Checks

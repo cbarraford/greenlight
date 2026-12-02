@@ -310,6 +310,23 @@ def prompt_ask(lines):
     return {"agent": agent, "kind": kind, "text": text, "cmd": cmd}
 
 
+FOOTER_MAX = 6  # rows a harness draws under its input box's bottom rule (Claude: a status line, its mode line)
+CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")
+
+
+def footer_start(rows):
+    """Where the footer under the agent's input box starts in a screen's non-blank plain rows; len(rows) when it has none.
+    Claude draws a custom status line and its `-- INSERT -- ⏵⏵ auto mode on` line below the box's bottom rule, so the
+    input box isn't the last row. A tail that could be anything else (a prompt row, a spinner, an auth or quota error,
+    more rows than a footer) is no footer."""
+    rule = max((i for i, t in enumerate(rows) if CLOSE_RE.fullmatch(t.strip().replace(" ", ""))), default=-1)
+    tail = rows[rule + 1:]
+    if rule < 0 or len(tail) > FOOTER_MAX or any(t.strip()[:1] in "❯›>" or BUSY_RE.search(t) or LIMIT_RE.search(t) or DEAD_RE.match(t)
+                                                 for t in tail):
+        return len(rows)
+    return rule + 1
+
+
 def _empty_prompt(x):
     t = x.strip()
     if t in ("┃", "│", "|"):
@@ -355,6 +372,7 @@ def screen_state(lines, _ask_checked=False):
     if not _ask_checked and (ask := prompt_ask(ls)):  # a known harness prompt: stopped on the user, whatever else the screen shows
         return _state_result("waiting_for_user", PROMPT_P, ask=ask)
     nonblank = [x for x in ls if x.strip()]
+    nonblank = nonblank[:footer_start(nonblank)]  # what's under the input box (a status line) is neither output nor the box
     at = lambda rx: max((i for i, x in enumerate(nonblank) if rx.search(x)), default=-1)
     busy = at(BUSY_RE)
     # A loop is current only if the repeated output is the latest substantive output.

@@ -2243,12 +2243,16 @@ def screen(ws, terminals):
         return None
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
     seen = ade_common.agent_state(lines, ws["agent"].get("type") or terms[0].get("agentIdentity") or "")
-    visible = [t for x in lines if (t := ade_common.plain(str(x)).strip()) and t.lower() != "? for shortcuts" and
-               (t == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t))]
+    shown = [ade_common.screen_line(str(x)) for x in lines]  # a dim prompt suggestion in the box isn't a draft
+    rows = [t for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]
+    visible = [t for t in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
+               if t == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
     if seen["state"] == "finished" and visible:
         prompt = visible[-1]
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
-        idle_prompt = (prompt == "┃" and agent_type == "opencode") or (inner[:1] in "❯›>" and not ade_common.draft([prompt]))
+        busy = any(ade_common.BUSY_RE.search(x) for x in visible[-8:])  # a spinner above the box: the turn still runs
+        idle_prompt = not busy and ((prompt == "┃" and agent_type == "opencode") or
+                                    (inner[:1] in "❯›>" and not ade_common.MENU_ITEM_RE.match(inner) and not ade_common.draft(shown)))
         seen["idle_prompt"] = bool(idle_prompt)
         if len(visible) >= 2:
             completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"

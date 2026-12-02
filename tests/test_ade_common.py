@@ -506,3 +506,67 @@ def test_screen_state_agy_working_with_tip_checklist_and_status_bar():
     assert not ade_common.STATUS_BAR_RE.match("[pytest] 3 failed | 12 passed")
     assert ade_common.screen_state(["⣾ Running pytest...", "[pytest] 3 failed | 12 passed", rule, ">", rule])["state"] == "finished"
     assert ade_common.screen_state(["[ERROR] dial tcp timeout | retrying"] * 6)["state"] == "stuck_looping"
+
+
+# Claude Code with a custom status line: a live screen whose merge greenlight held as "working" (#313). The box's bottom
+# rule, then the status line and the permission-mode line: the input box isn't the last row.
+RULE = "─" * 60
+CLAUDE_FOOTER = [RULE, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 0% | 🖥 host | 📁 widgets",
+                 "  -- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle) · PR #313 · ← 1 agent"]
+CLAUDE_IDLE = ["⏺ Pushed the fix and CI is green.", "", "✻ Compacted while idle", "", RULE, "❯ ", *CLAUDE_FOOTER]
+
+
+def _claude_overlay(lines, model="finished", state="working", owner="greenlight"):
+    ws = {"id": "w", "agent": {"state": state, "type": "claude", "pane_key": "basement:%7", "last": ""},
+          "next": {"step": "merge", "owner": owner, "action": "merge"}}
+    terms = {"w": [{"tabId": "basement", "leafId": "%7", "handle": "%7", "agentIdentity": "claude", "lastOutputAt": 1}]}
+    verdict = {"choice": model, "confidence": 0.9, "probs": {model: 0.9}, "provider": "test"}
+    with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": lines}}), \
+         mock.patch("decide.choice", return_value=verdict):
+        seen = greenlight.screen(dict(ws, agent=dict(ws["agent"])), terms)
+        greenlight.agent_overlay(ws, terms)
+    return seen, ws
+
+
+def test_claude_status_line_under_the_box_is_not_the_prompt():
+    rows = [x.strip() for x in CLAUDE_IDLE if x.strip()]
+    assert ade_common.footer_start(rows) == len(rows) - 2 and rows[ade_common.footer_start(rows) - 2] == "❯"
+    seen, ws = _claude_overlay(CLAUDE_IDLE)
+    assert seen["idle_prompt"] is True, seen
+    assert ws["next"]["owner"] == "greenlight", ws  # finished at an empty box: the merge runs
+    # Claude's grey suggestion in the box, read with its colours, is still an empty box
+    ghost = [*CLAUDE_IDLE[:5], "\x1b[39m❯ \x1b[2mrun greenlight\x1b[0m", *CLAUDE_FOOTER]
+    assert _claude_overlay(ghost)[0]["idle_prompt"] is True
+    # the old reading, a plain footer and no status line, still works
+    assert _claude_overlay([*CLAUDE_IDLE[:6], RULE, "  ? for shortcuts"])[0]["idle_prompt"] is True
+
+
+def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
+    # an unsent draft above the footer (one line or two), even when the model calls the screen finished
+    for box in (["❯ fix the flaky test"], ["❯ fix the flaky test", "  and rerun CI"]):
+        seen, ws = _claude_overlay([*CLAUDE_IDLE[:5], *box, *CLAUDE_FOOTER])
+        assert seen["state"] == "unsent_draft" and not seen.get("idle_prompt"), seen
+        assert ws["next"]["owner"] == "me" and "draft" in ws["next"]["action"], ws
+    assert ade_common.draft([*CLAUDE_IDLE[:5], "❯ fix the flaky test", *CLAUDE_FOOTER]) == "fix the flaky test"
+    # a picker row above the footer is a prompt, not an empty box
+    picker = ["⏺ Which branch should I rebase on?", RULE, "❯ 1. main", "  2. release", *CLAUDE_FOOTER]
+    assert not _claude_overlay(picker)[0].get("idle_prompt")
+    assert not _claude_overlay(["Pick one", RULE, "❯ 1. Yes", *CLAUDE_FOOTER])[0].get("idle_prompt")
+    # a permission dialog: waiting on the user, never merged over
+    perm = ["⏺ Bash(make test-py)", RULE, " Bash command", "   make test-py", " Do you want to proceed?",
+            " ❯ 1. Yes", "   2. No", "", " Esc to cancel"]
+    seen, ws = _claude_overlay(perm)
+    assert seen["state"] == "waiting_for_user" and ws["next"]["owner"] == "me", (seen, ws)
+    # a running turn: the spinner sits above the box. The patterns see it past the footer; with its todo list under it
+    # they don't, and a wrong "finished" from the model still isn't an idle box
+    running = ["⏺ Running the suite", "", "✻ Cogitating… (42s · ↓ 1.2k tokens · esc to interrupt)", "", RULE, "❯ ", *CLAUDE_FOOTER]
+    seen, ws = _claude_overlay(running)
+    assert seen["state"] == "working" and ws["next"]["owner"] == "working", (seen, ws)
+    todo = [*running[:3], "  ⎿  ☐ Fix the footer read", "     ☐ Rerun CI", *running[3:]]
+    seen, ws = _claude_overlay(todo)
+    assert seen["state"] == "finished" and seen["idle_prompt"] is False and ws["next"]["owner"] == "working", (seen, ws)
+    # a footer that says it's busy or out of usage is no footer: the last row stays the prompt row
+    for tail in ("  esc to interrupt", "  You've hit your usage limit · resets 5pm"):
+        rows = [x.strip() for x in [*CLAUDE_IDLE[:6], RULE, tail] if x.strip()]
+        assert ade_common.footer_start(rows) == len(rows)
+    assert not _claude_overlay([*CLAUDE_IDLE[:6], RULE, "  esc to interrupt"])[0].get("idle_prompt")
