@@ -2662,11 +2662,10 @@ function statsTrap(e){
   if (e.key !== "Tab") return;
   const sh = document.querySelector("#stats .sheet"); if (!sh) return;
   const fs = [...sh.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])")];
-  if (!fs.length) { e.preventDefault(); sh.focus(); return }
-  const first = fs[0], last = fs[fs.length - 1], cur = document.activeElement;
-  if (e.shiftKey ? (cur === first || cur === sh || !sh.contains(cur)) : (cur === last || !sh.contains(cur))) {
-    e.preventDefault(); (e.shiftKey ? last : first).focus();
-  }
+  if (!fs.length) { e.stopPropagation(); e.preventDefault(); sh.focus(); return }
+  const at = fs.indexOf(document.activeElement);
+  e.stopPropagation(); e.preventDefault();
+  fs[e.shiftKey ? (at <= 0 ? fs.length - 1 : at - 1) : (at < 0 || at === fs.length - 1 ? 0 : at + 1)].focus();
 }
 function statsOpen(open){
   document.getElementById("stats")?.remove();
@@ -2755,7 +2754,7 @@ function statsSpots(spots){
 }
 function statsBody(st){
   if (st.status === "error" && !st.data) return h("div", {class:"sstate", role:"alert"}, h("p", {}, `Couldn't load stats: ${short(st.err, 160)}`),
-    h("button", {class:"btn", id:"stats-retry-btn", onclick: () => { statsAsk(); statsRender() }}, "Retry"));
+    h("button", {class:"btn", id:"stats-retry-btn", onclick: () => { statsAsk(); statsRender(); document.querySelector("#stats .sheet")?.focus() }}, "Retry"));
   if (!st.data) return h("div", {class:"sstate", "aria-busy":"true"}, h("p", {class:"dim"}, "Loading…"));
   const d = st.data, src = d.sources || {};
   if (!num(src.events) && !num(src.runs) && !num(src.decisions)) return h("div", {class:"sstate", id:"stats-empty"},
@@ -2767,12 +2766,16 @@ function statsRender(){
   const st = ui.stats, el = document.querySelector("#stats .sheet"); if (!st || !el) return;
   const act = document.activeElement, had = act && el.contains(act), win = had && act.dataset && act.dataset.window;
   const id = had && act.id, close = had && act.getAttribute("aria-label") === "Close";
-  el.replaceChildren(
+  if (!el.firstElementChild) el.append(
     h("div", {class:"shd"}, h("h2", {id:"stats-t", style:"flex-grow:1"}, "Stats"),
       h("div", {class:"seg", role:"group", "aria-label":"Window"}, ["7d", "30d"].map(w =>
-        h("button", {"aria-pressed": String(st.window === w), "data-window": w, onclick: () => statsWindow(w)}, w === "7d" ? "7 days" : "30 days"))),
-      h("button", {class:"btn ico", "aria-label":"Close", onclick: () => statsOpen(false)}, icon("close", 14))),
-    ...[statsBody(st)].flat());
+        h("button", {"aria-pressed": String(st.window === w), "data-window": w, onclick: e => { statsWindow(w); e.currentTarget.focus() }}, w === "7d" ? "7 days" : "30 days"))),
+      h("button", {class:"btn ico", "aria-label":"Close", onclick: () => statsOpen(false)}, icon("close", 14))));
+  const head = el.firstElementChild;
+  for (const button of head.querySelectorAll("[data-window]"))
+    button.setAttribute("aria-pressed", String(st.window === button.dataset.window));
+  while (head.nextSibling) head.nextSibling.remove();
+  el.append(...[statsBody(st)].flat());
   if (had) ((win && el.querySelector(`[data-window="${win}"]`)) || (close && el.querySelector("button[aria-label='Close']")) || (id && document.getElementById(id)) || el).focus();
 }
 
@@ -4996,6 +4999,7 @@ document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
   if (centerKeys(e)) return;  // n, j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
+  if (e.key === "Tab" && ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom,#pp:not([hidden])")) { statsTrap(e); return }
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && ui.answering) closeAnswer();
