@@ -549,24 +549,12 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     unk = tryout.exec_local(repo, tmp_path / "unk", ["nonexistent_gate"], "python", locks, min_free_gb=0.01)
     assert any("unknown gate" in u for u in unk["unproven"])
 
-    # _collect_sync_files non-git walk + _tar_bytes + sync_to_remote (rsync & tar fallback)
+    # _collect_sync_files non-git walk + _tar_bytes
     (repo / "hello.txt").write_text("world")
     files = tryout._collect_sync_files(repo)
     assert Path("hello.txt") in files
     assert len(tryout._tar_bytes(repo, files)) > 0
 
-    with mock.patch.object(tryout, "_ssh_run", return_value=subprocess.CompletedProcess(["ssh"], 0, b"/remote/mirror\n", b"")), \
-         mock.patch("shutil.which", return_value="/usr/bin/rsync"), \
-         mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["rsync"], 0, "", "")):
-        sy_r = tryout.sync_to_remote("mini", repo)
-    assert sy_r["ok"] and sy_r["method"] == "rsync"
-
-    with mock.patch.object(tryout, "_ssh_run", side_effect=[
-        subprocess.CompletedProcess(["ssh"], 0, b"/remote/mirror\n", b""),
-        subprocess.CompletedProcess(["ssh"], 0, b"", b""),
-    ]), mock.patch("shutil.which", return_value=None):
-        sy_t = tryout.sync_to_remote("mini", repo)
-    assert sy_t["ok"] and sy_t["method"] == "tar"
 
     # remote_doctor / remote_status / remote_gc (local + mocked SSH)
     assert tryout.remote_doctor("local", min_free_gb=0.01)["ok"]
@@ -648,6 +636,46 @@ def _host_is(monkeypatch, name):
     monkeypatch.setattr(macos_app.socket, "gethostname", lambda: name)
     monkeypatch.setattr(macos_app.socket, "getaddrinfo", lambda *_a, **_k: [(2, 1, 6, "", ("10.0.0.5", 0))])
     monkeypatch.setattr(macos_app, "_ssh_hostname", lambda alias: "")
+
+
+def _local_ssh(host, remote_cmd, timeout=300, input_bytes=None):
+    """`_ssh_run` against this machine: the real remote shell command, run by bash here."""
+    return subprocess.run(["bash", "-c", remote_cmd], input=input_bytes, capture_output=True, timeout=timeout)
+
+
+def test_second_sync_of_a_workspace_never_touches_a_running_tree(isolated_env, tmp_path):
+    """mini: a second try-out of one workspace swapped the shared mirror out from under the first's make (ENOENT uv_cwd)."""
+    import tryout
+
+    repo = tmp_path / "ws"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "a.txt").write_text("one")
+    remote_root = str(tmp_path / "remote")
+    with mock.patch.object(tryout, "_ssh_run", side_effect=_local_ssh):
+        first = tryout.sync_to_remote("mini", repo, remote_root=remote_root, run_id="ws-1")
+        assert first["ok"] and first["method"] == "tar", first
+        tree = Path(first["remote_path"])
+        ino = tree.stat().st_ino  # a make sitting in this tree keeps its cwd only while this inode lives
+        (repo / "tests" / "a.txt").write_text("two")
+        second = tryout.sync_to_remote("mini", repo, remote_root=remote_root, run_id="ws-2")
+        assert second["ok"] and second["remote_path"] != first["remote_path"]
+        assert tree.stat().st_ino == ino and (tree / "tests" / "a.txt").read_text() == "one", "the running tree was replaced"
+        assert (Path(second["remote_path"]) / "tests" / "a.txt").read_text() == "two"
+
+    # the run's own remote command removes its tree when it ends, and only its tree
+    cfg = {"max_slots": 2}
+    seen: list[str] = []
+
+    def fake(host, remote_cmd, timeout=300, input_bytes=None):
+        if "_exec-local" in remote_cmd:
+            seen.append(remote_cmd)
+            return subprocess.run(["bash", "-c", remote_cmd.replace("python3 ", "true ")], capture_output=True)
+        return _local_ssh(host, remote_cmd, timeout, input_bytes)
+
+    with mock.patch.object(tryout, "_ssh_run", side_effect=fake), mock.patch.object(tryout, "_pull_dir_tar", return_value=False):
+        tryout._run_remote_tryout("mini", repo, tmp_path / "out", ["typecheck"], "swift", remote_root, cfg, False, False)
+    assert seen and "--max-slots 2" in seen[0]
+    assert sorted(p.name for p in (tmp_path / "remote" / "mirrors").iterdir()) == ["ws-1", "ws-2"], "only the finished run's tree goes"
 
 
 def test_make_plan_offloads_mac_gates_from_a_mac(isolated_env, tmp_path, monkeypatch):
