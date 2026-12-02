@@ -564,6 +564,28 @@ def test_docs_fasttrack_and_prebake_orchestration(isolated, tmp_path, monkeypatc
         out_to = orch.act_one(r_code3, "wt-code3", {"do": "dispatch", "sig": orch.sig(r_code3)}, {})
     assert any(line.startswith("dispatched ") for line in out_to) and not any("fix tryout gate" in line for line in out_to)
 
+    # Budget exhaustion marks bundle ok=False; errored bundle never attaches as _tryout_prebake; mixed bundle excludes clipped gate.
+    assert orch.as_tryout_builder_fix(r_code, {
+        "gates": [
+            {"name": "lint", "ok": False, "rc": 124, "timed_out": True, "budget_clipped": True, "detail": "timed out"},
+            {"name": "test-py", "ok": False, "rc": 1, "detail": "AssertionError"},
+        ],
+    })[1] == ["test-py"]
+    err_bundle = {"ok": False, "error": "ssh timed out", "gates": [], "telemetry": {}, "bundle_path": str(tmp_path / "err.json")}
+    launched.clear()
+    r_code4 = {**r_code, "id": "wt-code4", "name": "wt-code4", "card": "wt-code4", "linked_mr": 11, "mr": {**r_code["mr"], "iid": 11}}
+    ws_state.observe(r_code4)
+    live_code4 = {**live, "worktreeId": "wt-code4", "linkedPR": 11}
+    with mock.patch.object(orch, "live_worktree", return_value=live_code4), \
+         mock.patch.object(orch, "current_mr_state", side_effect=orch.scanned_mr_state), \
+         mock.patch.object(gl, "orca", return_value={"worktrees": []}), \
+         mock.patch.object(gl, "note"), \
+         mock.patch.object(orch, "local_gate_failure", return_value=None), \
+         mock.patch.object(tryout, "run_tryout", return_value=err_bundle), \
+         mock.patch.object(orch, "launch", side_effect=lambda a, w, p, **kw: launched.append((a, p))):
+        orch.act_one(r_code4, "wt-code4", {"do": "dispatch", "sig": orch.sig(r_code4)}, {})
+    assert launched and "err.json" not in launched[0][1]
+
     # _probe_host_slot("local", ...) detects an active lock in tryout_root()/locks.
     loc_lock = tryout.tryout_root() / "locks" / "slot-1.lock"
     loc_lock.mkdir(parents=True)

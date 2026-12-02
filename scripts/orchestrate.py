@@ -448,11 +448,10 @@ def _repo_supports_tryout(path, gates):
 def as_tryout_builder_fix(r, bundle):
     """Convert a failed deterministic tryout pre-bake into a builder-fix turn at zero verifier LLM cost."""
     mr = r.get("mr") or {}
-    failed = [g for g in (bundle.get("gates") or ()) if isinstance(g, dict) and not g.get("ok")]
+    failed = [g for g in (bundle.get("gates") or ())
+              if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124]
     names = [str(g.get("name") or "gate") for g in failed] or ["tryout"]
-    defects = list(bundle.get("defects") or ()) or [
-        f"hard gate `{g.get('name')}` failed: {g.get('detail') or 'failed'}" for g in failed
-    ]
+    defects = [f"hard gate `{g.get('name')}` failed: {g.get('detail') or 'failed'}" for g in failed] or list(bundle.get("defects") or ())
     v = {
         "phase": "fix",
         "defects": defects[:10],
@@ -1893,10 +1892,11 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 pb = prebake["bundle"]
                 # Budget-clipped timeouts (rc=124) never bounce a healthy PR to the builder; fall through to the verifier.
                 real_failed = [g for g in (pb.get("gates") or ())
-                               if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and g.get("rc") != 124]
+                               if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124]
                 if real_failed:
                     r, tryout_failed = as_tryout_builder_fix(r, pb)
-                elif any(isinstance(g, dict) and not g.get("ok") for g in (pb.get("gates") or ())) or (pb.get("telemetry") or {}).get("budget_exceeded"):
+                elif (not pb.get("ok") or pb.get("error") or (pb.get("telemetry") or {}).get("budget_exceeded")
+                      or any(isinstance(g, dict) and not g.get("ok") for g in (pb.get("gates") or ()))):
                     pass
                 elif prebake.get("pure_docs") and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
                     return fast

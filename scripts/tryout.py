@@ -19,6 +19,7 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -484,8 +485,38 @@ def _swift_gate_env(bin_dir: Path, slot_dir: Path, gate_list: list[str], want_sc
     return env
 
 
+def _capture_theme_shots(
+    prefix: list[str], sock: str, cwd: Path, shot_dir: Path, deadline: float | None,
+) -> tuple[list[str], dict[str, Any], list[str]]:
+    shots: list[str] = []
+    tel: dict[str, Any] = {}
+    unp: list[str] = []
+    for theme, w, h in (("light", 1280, 820), ("dark", 1280, 820), ("dark", 480, 760)):
+        step_to = _remaining_timeout(deadline, 20)
+        if step_to is not None and step_to <= 0:
+            tel["budget_exceeded"] = True
+            unp.append("screenshots truncated (tryout budget exhausted)")
+            break
+        subprocess.run([*prefix, "action", "--socket", sock, "resize", "--width", str(w), "--height", str(h)],
+                       cwd=str(cwd), capture_output=True, text=True, timeout=step_to or 20)
+        js_theme = (
+            "(() => { const r = document.documentElement; "
+            "for (const p of [...r.style]) if (p.startsWith('--mc-')) r.style.removeProperty(p); "
+            f"r.dataset.appearance = {json.dumps(theme)}; return r.dataset.appearance; }})()"
+        )
+        subprocess.run([*prefix, "eval", "--socket", sock, "--target", "dashboard", js_theme],
+                       cwd=str(cwd), capture_output=True, text=True, timeout=_remaining_timeout(deadline, 20) or 20)
+        time.sleep(0.25)
+        out_png = shot_dir / f"dashboard-{theme}-{w}x{h}.png"
+        cap = subprocess.run([*prefix, "screenshot", "--socket", sock, "--window", "dashboard", "--out", str(out_png)],
+                             cwd=str(cwd), capture_output=True, text=True, timeout=_remaining_timeout(deadline, 30) or 30)
+        if cap.returncode == 0 and out_png.is_file():
+            shots.append(str(out_png))
+    return shots, tel, unp
+
+
 def _capture_uitest_shots(
-    cwd: Path, out_dir: Path, extra_env: dict[str, str] | None = None,
+    cwd: Path, out_dir: Path, extra_env: dict[str, str] | None = None, deadline: float | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
     """Capture isolated light/dark screenshots via scripts/uitest.py when running on macOS."""
     shots: list[str] = []
@@ -507,35 +538,27 @@ def _capture_uitest_shots(
         start_cmd.extend(["--binary", bin_path])
     sock = ""
     try:
-        st = subprocess.run(start_cmd, cwd=str(cwd), capture_output=True, text=True, timeout=180,
+        start_to = _remaining_timeout(deadline, 180)
+        if start_to is not None and start_to <= 0:
+            telemetry["budget_exceeded"] = True
+            return shots, telemetry, ["screenshots skipped (tryout budget exhausted)"]
+        st = subprocess.run(start_cmd, cwd=str(cwd), capture_output=True, text=True, timeout=start_to or 180,
                             **({"env": run_env} if run_env else {}))
         if st.returncode != 0:
             return shots, telemetry, [f"uitest start failed: {(st.stderr or st.stdout).strip()[:160]}"]
-        info = json.loads(st.stdout)
-        sock = str(info.get("socket") or "")
+        sock = str(json.loads(st.stdout).get("socket") or "")
         if not sock:
             return shots, telemetry, ["uitest start returned no socket"]
-        for theme, w, h in (("light", 1280, 820), ("dark", 1280, 820), ("dark", 480, 760)):
-            subprocess.run([*prefix, "action", "--socket", sock, "resize", "--width", str(w), "--height", str(h)],
-                           cwd=str(cwd), capture_output=True, text=True, timeout=20)
-            js_theme = (
-                "(() => { const r = document.documentElement; "
-                "for (const p of [...r.style]) if (p.startsWith('--mc-')) r.style.removeProperty(p); "
-                f"r.dataset.appearance = {json.dumps(theme)}; return r.dataset.appearance; }})()"
-            )
-            subprocess.run([*prefix, "eval", "--socket", sock, "--target", "dashboard", js_theme],
-                           cwd=str(cwd), capture_output=True, text=True, timeout=20)
-            time.sleep(0.25)
-            out_png = shot_dir / f"dashboard-{theme}-{w}x{h}.png"
-            cap = subprocess.run([*prefix, "screenshot", "--socket", sock, "--window", "dashboard", "--out", str(out_png)],
-                                 cwd=str(cwd), capture_output=True, text=True, timeout=30)
-            if cap.returncode == 0 and out_png.is_file():
-                shots.append(str(out_png))
-        state_p = subprocess.run([*prefix, "state", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20)
-        if state_p.returncode == 0:
-            with contextlib.suppress(ValueError):
-                st_j = json.loads(state_p.stdout)
-                telemetry["page_errors"] = len(st_j.get("jsErrors") or [])
+        t_shots, t_tel, t_unp = _capture_theme_shots(prefix, sock, cwd, shot_dir, deadline)
+        shots.extend(t_shots)
+        telemetry.update(t_tel)
+        unproven.extend(t_unp)
+        state_to = _remaining_timeout(deadline, 20)
+        if state_to is None or state_to > 0:
+            state_p = subprocess.run([*prefix, "state", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=state_to or 20)
+            if state_p.returncode == 0:
+                with contextlib.suppress(ValueError):
+                    telemetry["page_errors"] = len(json.loads(state_p.stdout).get("jsErrors") or [])
     except Exception as e:  # noqa: BLE001
         unproven.append(f"uitest screenshot error: {type(e).__name__}: {str(e)[:140]}")
     finally:
@@ -568,8 +591,8 @@ def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Eve
     if eff_to is not None:
         kw["timeout"] = eff_to
     res = _run_gate_cmd(cwd, g, argv, **kw)
-    if deadline is not None and res.get("rc") == 124:
-        res = {**res, "timed_out": True, "budget_clipped": True}
+    if deadline is not None and res.get("timed_out"):
+        res = {**res, "budget_clipped": True}
     return res
 
 
@@ -650,7 +673,7 @@ def _capture_shots_budgeted(
     rem = _remaining_timeout(deadline, None)
     if rem is not None and rem < 15:
         return [], {"budget_exceeded": True}, ["screenshots skipped (tryout budget exhausted)"]
-    return _capture_uitest_shots(cwd, out_dir, extra_env=extra_env)
+    return _capture_uitest_shots(cwd, out_dir, extra_env=extra_env, deadline=deadline)
 
 
 def _run_pool_phase(
@@ -660,9 +683,50 @@ def _run_pool_phase(
     rem_wait = _remaining_timeout(deadline, slot_wait_secs)
     if rem_wait is not None and rem_wait <= 0:
         return [], [], ["tryout budget exhausted before pool slot acquisition"], list(batch), True, True
-    with acquire_slot(pool_dir, max_slots=max_slots, wait_secs=rem_wait or slot_wait_secs, label=cwd.name):
-        r, d, u, sk, failed = _run_gate_batch(cwd, batch, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
+    try:
+        with acquire_slot(pool_dir, max_slots=max_slots, wait_secs=rem_wait or slot_wait_secs, label=cwd.name):
+            r, d, u, sk, failed = _run_gate_batch(cwd, batch, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
+    except TimeoutError:
+        if deadline is not None:
+            return [], [], ["tryout slot busy within budget"], list(batch), True, True
+        raise
     return r, d, u, sk, failed, False
+
+
+def _run_gui_pool(
+    slot_dir: Path, gui_gates: list[str], want_screenshots: bool, cwd: Path, out_dir: Path,
+    max_slots: int, slot_wait_secs: int, fail_fast: bool, extra_env: dict[str, str] | None,
+    gate_timeout: int | None, deadline: float | None,
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
+    rem_wait = _remaining_timeout(deadline, slot_wait_secs)
+    if rem_wait is not None and rem_wait <= 0:
+        return [], [], ["tryout budget exhausted before gui pool"], list(gui_gates), [], {"budget_exceeded": True}
+    results: list[dict[str, Any]] = []
+    defects: list[str] = []
+    unproven: list[str] = []
+    skipped: list[str] = []
+    shots: list[str] = []
+    tel: dict[str, Any] = {}
+    aborted = False
+    try:
+        with acquire_slot(slot_dir / "gui", max_slots=max_slots, wait_secs=rem_wait or slot_wait_secs, label=cwd.name):
+            if gui_gates:
+                r, d, u, sk, failed = _run_gate_batch(cwd, gui_gates, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
+                results.extend(r)
+                defects.extend(d)
+                unproven.extend(u)
+                skipped.extend(sk)
+                aborted = fail_fast and failed
+            if want_screenshots and not aborted:
+                s_paths, s_tel, s_unp = _capture_shots_budgeted(cwd, out_dir, extra_env, deadline)
+                shots.extend(s_paths)
+                tel.update(s_tel)
+                unproven.extend(s_unp)
+    except TimeoutError:
+        if deadline is not None:
+            return results, defects, [*unproven, "gui slot busy within budget"], [*skipped, *gui_gates], shots, {**tel, "budget_exceeded": True}
+        raise
+    return results, defects, unproven, skipped, shots, tel
 
 
 def _exec_split_pools(
@@ -698,24 +762,15 @@ def _exec_split_pools(
     if aborted:
         skipped.extend(gui_gates)
     elif gui_gates or want_screenshots:
-        rem_wait = _remaining_timeout(deadline, slot_wait_secs)
-        if rem_wait is not None and rem_wait <= 0:
-            unproven.append("tryout budget exhausted before gui pool")
-            tel["budget_exceeded"] = True
-        else:
-            with acquire_slot(slot_dir / "gui", max_slots=max_slots, wait_secs=rem_wait or slot_wait_secs, label=cwd.name):
-                if gui_gates:
-                    r, d, u, sk, failed = _run_gate_batch(cwd, gui_gates, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
-                    results.extend(r)
-                    defects.extend(d)
-                    unproven.extend(u)
-                    skipped.extend(sk)
-                    aborted = fail_fast and failed
-                if want_screenshots and not aborted:
-                    s_paths, s_tel, s_unp = _capture_shots_budgeted(cwd, out_dir, extra_env, deadline)
-                    shots.extend(s_paths)
-                    tel.update(s_tel)
-                    unproven.extend(s_unp)
+        gr, gd, gu, gsk, gsh, gtel = _run_gui_pool(
+            slot_dir, gui_gates, want_screenshots, cwd, out_dir, max_slots, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
+        )
+        results.extend(gr)
+        defects.extend(gd)
+        unproven.extend(gu)
+        skipped.extend(gsk)
+        shots.extend(gsh)
+        tel.update(gtel)
     return results, defects, unproven, skipped, shots, tel
 
 
@@ -751,7 +806,9 @@ def exec_local(
 
     telemetry: dict[str, Any] = {"runner_os": platform.system(), "free_gb": free_gb}
     t0 = time.monotonic()
-    deadline = (t0 + max(1.0, float(budget_secs))) if budget_secs is not None else None
+    deadline: float | None = None
+    if budget_secs is not None and math.isfinite(float(budget_secs)):
+        deadline = t0 + max(1.0, float(budget_secs))
 
     # Keep any compiled Swift test binary in a per-run temp dir outside out_dir (never tarred over SSH, never stale).
     with tempfile.TemporaryDirectory(prefix="gl-tryout-bin-") as bin_tmp:
@@ -763,22 +820,29 @@ def exec_local(
             )
             telemetry.update(extra_tel)
         else:
-            shots = []
+            results, defects, unproven, skipped, shots = [], [], [], [], []
             rem_wait = _remaining_timeout(deadline, slot_wait_secs)
-            with acquire_slot(slot_dir, max_slots=max_slots, wait_secs=max(1, rem_wait if rem_wait is not None else slot_wait_secs), label=cwd.name):
-                results, defects, unproven, skipped, had_fail = _run_gate_batch(
-                    cwd, gate_list, fail_fast=fail_fast, extra_env=swift_env or None, gate_timeout=gate_timeout, deadline=deadline,
-                )
-                if want_screenshots and not (fail_fast and had_fail):
-                    rem_shots = _remaining_timeout(deadline, None)
-                    if rem_shots is not None and rem_shots < 15:
-                        unproven.append("screenshots skipped (tryout budget exhausted)")
-                        telemetry["budget_exceeded"] = True
-                    else:
-                        s_paths, s_tel, s_unp = _capture_uitest_shots(cwd, out_dir, extra_env=swift_env or None)
-                        shots.extend(s_paths)
-                        telemetry.update(s_tel)
-                        unproven.extend(s_unp)
+            if rem_wait is not None and rem_wait <= 0:
+                unproven.append("tryout budget exhausted before slot acquisition")
+                skipped.extend(gate_list)
+                telemetry["budget_exceeded"] = True
+            else:
+                try:
+                    with acquire_slot(slot_dir, max_slots=max_slots, wait_secs=rem_wait or slot_wait_secs, label=cwd.name):
+                        results, defects, unproven, skipped, had_fail = _run_gate_batch(
+                            cwd, gate_list, fail_fast=fail_fast, extra_env=swift_env or None, gate_timeout=gate_timeout, deadline=deadline,
+                        )
+                        if want_screenshots and not (fail_fast and had_fail):
+                            s_paths, s_tel, s_unp = _capture_shots_budgeted(cwd, out_dir, swift_env or None, deadline)
+                            shots.extend(s_paths)
+                            telemetry.update(s_tel)
+                            unproven.extend(s_unp)
+                except TimeoutError:
+                    if deadline is None:
+                        raise
+                    unproven.append("tryout slot busy within budget")
+                    skipped.extend(gate_list)
+                    telemetry["budget_exceeded"] = True
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
     telemetry["gates_passed"] = sum(1 for r in results if r["ok"])
@@ -786,7 +850,7 @@ def exec_local(
     if skipped:
         telemetry["skipped_fail_fast"] = skipped
     bundle = {
-        "ok": all(r["ok"] for r in results) and not defects,
+        "ok": all(r["ok"] for r in results) and not defects and not telemetry.get("budget_exceeded"),
         "tier": tier,
         "runner": runner_label,
         "gates": results,
@@ -1487,6 +1551,7 @@ def _run_remote_tryout(
     ssh_timeout: int = 1200, slot_wait_secs: int | None = None,
     budget_secs: float | None = None,
 ) -> dict[str, Any]:
+    t_start = time.monotonic()
     run_id = _run_id(root)
     synced = sync_to_remote(host, root, remote_root=remote_root, run_id=run_id)
     if not synced.get("ok"):
@@ -1517,15 +1582,20 @@ def _run_remote_tryout(
         env_bits.append("GREENLIGHT_TRYOUT_FAIL_FAST=0")
     if slot_wait_secs is not None:
         env_bits.append(f"GREENLIGHT_TRYOUT_SLOT_WAIT={max(1, int(slot_wait_secs))}")
-    if budget_secs is not None:
-        env_bits.append(f"GREENLIGHT_TRYOUT_BUDGET_SECS={max(1, int(budget_secs))}")
+    eff_ssh_to = ssh_timeout
+    if budget_secs is not None and math.isfinite(float(budget_secs)):
+        rem_b = max(1, int(float(budget_secs) - (time.monotonic() - t_start)))
+        # Keep remote budget strictly below SSH timeout so remote finishes, flushes JSON, and cleans up before SSH kills it.
+        remote_b = max(1, rem_b - 15)
+        env_bits.append(f"GREENLIGHT_TRYOUT_BUDGET_SECS={remote_b}")
+        eff_ssh_to = max(30, remote_b + 20)
     env_prefix = (f"export {' '.join(env_bits)}; " if env_bits else "")
     py_cmd = f"python3 {shlex.quote(r_path)}/scripts/tryout.py {' '.join(flags)}"
     # The run removes its own tree when it ends, even if this side's SSH has given up waiting
     # (`caffeinate … || py` ran every gate twice when one failed, and printed two JSON documents)
     cmd = (f"{REMOTE_PATH_EXPORT}{env_prefix}if command -v caffeinate >/dev/null 2>&1; then caffeinate -dimsu -- {py_cmd}; else {py_cmd}; fi; "
            f"rc=$?; rm -rf {shlex.quote(r_path)}; exit $rc")
-    p = _ssh_run(host, cmd, timeout=ssh_timeout)
+    p = _ssh_run(host, cmd, timeout=eff_ssh_to)
     raw = p.stdout.decode(errors="replace").strip()
     err = p.stderr.decode(errors="replace").strip()
     res: dict[str, Any]
@@ -1534,6 +1604,8 @@ def _run_remote_tryout(
         res = parsed if isinstance(parsed, dict) else {"ok": False, "error": "unexpected remote tryout response"}
     except ValueError:
         res = {"ok": False, "error": (err or raw)[:300] or "remote tryout returned non-JSON"}
+    if p.returncode == 124 and budget_secs is not None:
+        res.setdefault("telemetry", {})["budget_exceeded"] = True
     # Pull back artifacts (screenshots + bundle.json) and rewrite local screenshot paths
     resolved_out_p = _ssh_run(host, f"cd {r_out_sh} && pwd", timeout=20)
     resolved_out = resolved_out_p.stdout.decode(errors="replace").strip().splitlines()[-1] if resolved_out_p.returncode == 0 and resolved_out_p.stdout.strip() else ""
@@ -1633,8 +1705,11 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(ValueError):
                 if os.environ.get("GREENLIGHT_TRYOUT_SLOT_WAIT"):
                     env_wait = max(1, int(os.environ["GREENLIGHT_TRYOUT_SLOT_WAIT"]))
+            with contextlib.suppress(ValueError):
                 if os.environ.get("GREENLIGHT_TRYOUT_BUDGET_SECS"):
-                    env_budget = max(1.0, float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"]))
+                    val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
+                    if math.isfinite(val):
+                        env_budget = max(1.0, val)
             res = exec_local(
                 Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
                 max_slots=a.max_slots, min_free_gb=a.min_free_gb,
