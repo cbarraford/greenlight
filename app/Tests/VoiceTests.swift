@@ -1391,12 +1391,6 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
           && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
     AudioPick.input.set(nil)
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
-    // Voice mode: nothing picked now or at the last pin leaves voice processing and the units alone (as before the picker); a pick,
-    // or one cleared since the last pin, turns voice processing off and pins the plain units
-    check("audio devices: voice mode pins only with a pick (now or at the last pin), voice processing off first",
-          devicePlan(vpOn: true, picks: false, pinned: false) == (false, false) && devicePlan(vpOn: false, picks: false, pinned: false) == (false, false)
-          && devicePlan(vpOn: true, picks: true, pinned: false) == (true, true) && devicePlan(vpOn: true, picks: false, pinned: true) == (true, true)
-          && devicePlan(vpOn: false, picks: true, pinned: false) == (false, true))
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
     // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
     let e = AVAudioEngine(), def = systemAudioDevice(.output)
@@ -1419,6 +1413,15 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
         AudioPick.output.set(nil)
         let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
         check("audio devices: a real second output is pinned, and clearing the pick puts the engine back on the default", moved && back)
+    }
+    // Voice mode without voice processing runs mic and output on one unit: a private aggregate joins a separate mic and output
+    if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {
+        let agg = duplexDevice(mic, out)
+        let both = agg.map { audioChannels($0, kAudioDevicePropertyScopeInput) > 0 && audioChannels($0, kAudioDevicePropertyScopeOutput) > 0 }
+        let listed = agg.map { id in coreAudioDevices(kAudioDevicePropertyScopeInput).contains { $0.0 == id } }
+        agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
+        check("audio devices: a separate mic and output join in one private device with both sides, kept out of Settings' lists",
+              both == true && listed == false)
     }
 }
 

@@ -79,7 +79,7 @@ final class Voice: NSObject, ObservableObject {
     let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), lock = NSLock()
     var request: SFSpeechAudioBufferRecognitionRequest?, task: SFSpeechRecognitionTask?, endTurn: DispatchWorkItem?
     var vp = false  // echo cancellation took; without it Chief can't be interrupted (it would hear itself)
-    var pinned = false  // a pick was set when the engine's units were last pinned: a restart re-pins them, voice processing off first
+    var pinned = false  // this engine's devices were set from Settings: restarts re-pin them, and stopping replaces it
     var inputTapped = false, mixerTapped = false  // avoid lazily opening inputNode/mainMixerNode in stopAll/freshEngine when never tapped
     var waitWord = "One minute"
     var ending = false  // Chief said [voice: off]: stop once it's done speaking
@@ -358,21 +358,31 @@ final class Voice: NSObject, ObservableObject {
         player.stop()
         if engine.attachedNodes.contains(player) { engine.detach(player) }
         engine = AVAudioEngine(); pinned = false
+        dropDuplex()  // after the engine's off it
     }
+
+    /// Voice processing has one unit with a side for each (element 1 the mic, 0 the output), set after it's on (it builds the unit
+    /// from the system's defaults). Without it the engine runs both on one unit and one device: the mic itself when it's also the
+    /// output, else a private aggregate of the two.
+    func pinDevices(_ input: AVAudioInputNode) {
+        if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); return }
+        guard let mic = AudioPick.input.connected ?? systemAudioDevice(.input), let out = AudioPick.output.connected ?? systemAudioDevice(.output) else { return }
+        let old = duplex, dev = mic == out ? mic : duplexDevice(mic, out)
+        guard var id = dev else { return liveLog.error("voice: couldn't join the mic and the output") }
+        input.withUnit { u in _ = u.map { AudioUnitSetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) } }
+        duplex = mic == out ? nil : id
+        if let old { AudioHardwareDestroyAggregateDevice(old) }
+    }
+    private var duplex: AudioObjectID?  // pinDevices' aggregate, while the engine is on it
+    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil }
 
     func startEngine() throws {
         engine.stop()
         let input = engine.inputNode
-        // Settings' mic and speakers, on the plain I/O units before voice processing builds its own unit from them (a restart turns
-        // it off first: its unit has other elements), and again on every restart: one that went away falls back to the default.
-        // With nothing picked now or at the last pin, a restart is as before: voice processing stays on and nothing's touched.
-        let picks = !(AudioPick.input.uid + AudioPick.output.uid).isEmpty, plan = devicePlan(vpOn: vp, picks: picks, pinned: pinned)
-        if plan.vpOff {
-            if inputTapped { input.removeTap(onBus: 0); inputTapped = false }
-            vp = (try? input.setVoiceProcessingEnabled(false)) == nil  // still on if that failed: then nothing's pinned onto its unit
-        }
-        if plan.pin && !vp { input.pin(.input); engine.outputNode.pin(.output); pinned = picks }
         vp = echoOn && (try? input.setVoiceProcessingEnabled(true)) != nil
+        // Settings' mic and speakers, again on every restart (one that went away falls back to the default). With nothing picked now
+        // or since this engine was made, nothing's touched: it runs on the system's defaults as before the picker existed.
+        if !(AudioPick.input.uid + AudioPick.output.uid).isEmpty || pinned { pinDevices(input); pinned = true }
         let echoes = !vp  // ponytail: gates on headphones too; read the output's transport type if talking over GPT-Live while recording matters
         if !engine.attachedNodes.contains(player) { engine.attach(player) }
         try engine.link(player, to: engine.mainMixerNode, format: speechFormat)
@@ -887,6 +897,7 @@ final class Voice: NSObject, ObservableObject {
         if inputTapped { engine.inputNode.removeTap(onBus: 0); inputTapped = false }
         if mixerTapped { engine.mainMixerNode.removeTap(onBus: 0); mixerTapped = false }
         if vp { try? engine.inputNode.setVoiceProcessingEnabled(false); vp = false }
+        if pinned { staleEngine = true }  // the next start gets a new engine, on the defaults unless something's picked then
         on = false; transcript = false; ending = false
         heard = ""; caption = ""
         meter.you = meter.you.map { _ in 0 }; meter.chief = meter.chief.map { _ in 0 }
@@ -1507,10 +1518,6 @@ enum AudioPick: String {
     var connected: AudioObjectID? { uid.isEmpty ? nil : coreAudioDevices(scope).first { $0.1.uid == uid }?.0 }
 }
 
-/// What voice mode's engine does about Settings' devices as it starts: turn voice processing off first (its unit isn't the plain I/O
-/// units a pin needs), then pin. With nothing picked now or at the last pin it does neither, so it runs as before the picker existed.
-func devicePlan(vpOn: Bool, picks: Bool, pinned: Bool) -> (vpOff: Bool, pin: Bool) { (vpOn && (picks || pinned), picks || pinned) }
-
 /// What a pick comes to with these devices connected: the system default (no pick), the pick, or the default standing in for a
 /// pick that isn't connected.
 enum AudioRoute: String { case system, picked, missing }
@@ -1527,9 +1534,10 @@ func coreAudioDevices(_ scope: AudioObjectPropertyScope) -> [(AudioObjectID, Aud
     var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
     guard AudioObjectGetPropertyData(sys, &a, 0, nil, &size, &ids) == noErr else { return [] }
     return ids.compactMap { id in
-        // Voice processing's own aggregate (VPAUAggregateAudioDevice) and other hidden devices aren't anything to pick
+        // Voice processing's own aggregate (VPAUAggregateAudioDevice), the system's and ours (duplexDevice), and other hidden devices
+        // aren't anything to pick
         guard audioChannels(id, scope) > 0, audioUInt(id, kAudioDevicePropertyIsHidden) == 0,
-              let uid = audioString(id, kAudioDevicePropertyDeviceUID), !uid.hasPrefix("VPAUAggregate"), !uid.hasPrefix("CADefaultDeviceAggregate"),
+              let uid = audioString(id, kAudioDevicePropertyDeviceUID), !uid.hasPrefix("VPAUAggregate"), !uid.hasPrefix("CADefaultDeviceAggregate"), !uid.hasPrefix("dev.greenlight.voice."),
               let name = audioString(id, kAudioObjectPropertyName) else { return nil }
         return (id, AudioDevice(uid: uid, name: name))
     }
@@ -1541,36 +1549,48 @@ func systemAudioDevice(_ p: AudioPick) -> AudioObjectID? {
     return id.flatMap { $0 == 0 ? nil : $0 }
 }
 
-/// Points an engine's input or output unit (a plain I/O unit: voice processing off) at the picked device. With no pick, a unit
-/// still on the default is left alone, so it keeps following the system default as before, and one pinned earlier (a pick since
-/// cleared, in this window or another) goes back to the default. A pick that isn't connected gets the system default's ID, so a
-/// restart after it was unplugged moves off the device that's gone. Returns the route it took (the tests read it).
-@discardableResult func pinAudio(_ unit: AudioUnit?, _ p: AudioPick) -> AudioRoute {
+/// Points an I/O unit's `element` at the picked device: element 0 of an input-only or output-only engine's unit, or one side of the
+/// voice-processing unit (1 the mic, 0 the output). With no pick, a unit still on the default is left alone, so it keeps following the
+/// system default as before, and one pinned earlier (a pick since cleared) goes back to the default. A pick that isn't connected, or
+/// one the unit refuses (gone between the listing and the set), gets the system default. Returns the route it took (the tests read it).
+@discardableResult func pinAudio(_ unit: AudioUnit?, _ p: AudioPick, element: AudioUnitElement = 0) -> AudioRoute {
+    guard let unit else { return p.uid.isEmpty ? .system : .missing }
     let size = UInt32(MemoryLayout<AudioDeviceID>.size), picked = p.connected
+    func set(_ id: AudioObjectID) -> Bool { var id = id; return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &id, size) == noErr }
     if p.uid.isEmpty {
         var cur = AudioDeviceID(0), n = size
-        guard let unit, var def = systemAudioDevice(p),
-              AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &cur, &n) == noErr, cur != def else { return .system }
-        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &def, size)
+        if let def = systemAudioDevice(p), AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &cur, &n) == noErr, cur != def { _ = set(def) }
         return .system
     }
-    guard let unit, var id = picked ?? systemAudioDevice(p) else { return .missing }
-    if AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, size) == noErr { return picked != nil ? .picked : .missing }
-    liveLog.error("voice: couldn't set the \(p.rawValue, privacy: .public) device")
-    // refused (gone between the listing and the set, say): the default, so a restart doesn't stay on a device that's gone
-    if picked != nil, var def = systemAudioDevice(p) { AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &def, size) }
+    if let picked, set(picked) { return .picked }
+    if picked != nil { liveLog.error("voice: couldn't set the \(p.rawValue, privacy: .public) device") }
+    if let def = systemAudioDevice(p) { _ = set(def) }
     return .missing
 }
 
+/// A private device (this process only) of a mic and an output, for voice mode without voice processing: macOS runs an engine's
+/// input and output on one unit, so one device has to carry both (as the system's own default aggregate does). The output's clock
+/// leads and the mic's drift is corrected. Destroy it with AudioHardwareDestroyAggregateDevice once the engine is off it.
+func duplexDevice(_ mic: AudioObjectID, _ out: AudioObjectID) -> AudioObjectID? {
+    guard let m = audioString(mic, kAudioDevicePropertyDeviceUID), let o = audioString(out, kAudioDevicePropertyDeviceUID) else { return nil }
+    let d: [String: Any] = [kAudioAggregateDeviceUIDKey: "dev.greenlight.voice.\(UUID().uuidString)", kAudioAggregateDeviceNameKey: "Greenlight voice",
+                            kAudioAggregateDeviceIsPrivateKey: 1, kAudioAggregateDeviceMainSubDeviceKey: o,
+                            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: o], [kAudioSubDeviceUIDKey: m, kAudioSubDeviceDriftCompensationKey: 1]]]
+    var id = AudioObjectID(0)
+    return AudioHardwareCreateAggregateDevice(d as CFDictionary, &id) == noErr && id != 0 ? id : nil
+}
+
 extension AVAudioIONode {
-    /// pinAudio on this node's unit. macOS 27 lends the unit through withAudioUnit and deprecated `audioUnit` (see `link`'s note).
-    @discardableResult func pin(_ p: AudioPick) -> AudioRoute {
+    /// The node's I/O unit. macOS 27 lends it through withAudioUnit and deprecated `audioUnit` (see `link`'s note).
+    func withUnit<R>(_ body: (AudioUnit?) -> R) -> R {
         #if compiler(>=6.4)
-        if #available(macOS 27, *) { return withAudioUnit { u in pinAudio(u, p) } } else { return pinAudio(audioUnit, p) }
+        if #available(macOS 27, *) { return withAudioUnit { u in body(u) } } else { return body(audioUnit) }
         #else
-        return pinAudio(audioUnit, p)
+        return body(audioUnit)
         #endif
     }
+    /// pinAudio on this node's unit.
+    @discardableResult func pin(_ p: AudioPick, element: AudioUnitElement = 0) -> AudioRoute { withUnit { pinAudio($0, p, element: element) } }
 }
 
 private func audioUInt(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32? {
@@ -1585,7 +1605,7 @@ private func audioString(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector
     let err = withUnsafeMutablePointer(to: &s) { AudioObjectGetPropertyData(id, &a, 0, nil, &size, $0) }
     return err == noErr ? s?.takeRetainedValue() as String? : nil
 }
-private func audioChannels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Int {
+func audioChannels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Int {
     var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     var size = UInt32(0)
     guard AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size) == noErr, size > 0 else { return 0 }
@@ -1623,7 +1643,7 @@ final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the res
     private var file: AVAudioFile?  // the tap writes only while it's here; stop() takes it away first
     private var obs: NSObjectProtocol?
     private let meter: (Float) -> Void
-    private var restarts = 0  // a device that changes again on every start gets three, then `lost`
+    private var restarts = 0, lastChange = Date.distantPast  // a device that changes again on every start gets three, then `lost`
 
     init?(meter: @escaping (Float) -> Void, lost: @escaping () -> Void) {
         self.meter = meter
@@ -1637,7 +1657,8 @@ final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the res
         obs = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in DispatchQueue.main.async {
             guard let self, self.obs != nil else { return }  // stopped meanwhile
             self.engine.stop(); self.engine.inputNode.removeTap(onBus: 0)
-            self.restarts += 1
+            self.restarts = Date().timeIntervalSince(self.lastChange) < 5 ? self.restarts + 1 : 1  // only changes close together count
+            self.lastChange = Date()
             if self.restarts > 3 || !self.run() { lost() }
         } }
     }
