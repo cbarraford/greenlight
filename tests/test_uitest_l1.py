@@ -13,7 +13,9 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
   6. Its close button forgets it.
   Terminal windows too, the main window's Basement included: each has its own projects (Show projects in one changes no
   other window, the main one's pick changes none of them) and gets them back after a relaunch. The Command Palette's
-  project items (⌘J) pick for the window it opened over, never another.
+  project items (⌘J) pick for the window it opened over, never another; over Settings or the popped-out chat, for the main
+  window's floor that's up, as ⌘N from Settings copies it. UITEST_FULLSCREEN=1 also checks Chief's scope in a full-screen
+  Center (opt in: it takes over the display's Spaces).
 """
 import json
 import os
@@ -107,17 +109,20 @@ def full_screen_scope(ui, up, down):
     assert ui.action("fullScreen", window="dashboard")["ok"]
     try:
         wait(lambda: ui.state()["windows"]["dashboard"]["fullScreen"], timeout=10, what="Center full screen")
+    except AssertionError as err:
+        print(f"skip full-screen Chief scope: macOS didn't enter full screen (a locked screen or no GUI session): {err}")  # UNPROVEN
+        return
+    try:
         time.sleep(1.5)  # the Space's animation
+        if not ui.state()["windows"]["dashboard"]["fullScreen"]:  # a locked screen lets it in for a moment, then throws it out
+            print("skip full-screen Chief scope: macOS left full screen at once (a locked screen?)")  # UNPROVEN
+            return
         assert ui.action("floor", to="basement")["ok"]
         w = ui.state()["windows"]
         assert w["dashboard"]["fullScreen"] and w["dashboard"]["visible"] and w["terminal"]["visible"], w
         assert l1(ui)["main"]["scope"] == down, ("full screen: Chief's scope kept the Center's under its Basement", l1(ui)["main"])
         assert ui.action("floor", to="center")["ok"] and l1(ui)["main"]["scope"] == up, l1(ui)["main"]
         print("ok  full-screen Center: Chief's scope follows the floor that's up, not which window is visible")
-    except AssertionError as err:
-        if ui.state()["windows"]["dashboard"]["fullScreen"]:
-            raise
-        print(f"skip full-screen Chief scope: macOS didn't enter full screen (a locked screen or no GUI session): {err}")  # UNPROVEN
     finally:
         assert ui.action("floor", to="center")["ok"]
         if ui.state()["windows"]["dashboard"]["fullScreen"]:
@@ -252,6 +257,7 @@ def main():
         for floor, key in (("basement", "terminal:0"), ("center", "main")):
             assert ui.action("floor", to=floor)["ok"]
             was = windows()
+            assert was["main"] != was["terminal:0"], was  # the floors differ: a pick routed to the wrong one shows
             pal("settings", ["pmetrics"] if was[key] != ["pmetrics"] else ["pauth"])
             got = windows()
             assert {k for k in got if got[k] != was[k]} == {key}, (floor, got, was)
@@ -261,7 +267,7 @@ def main():
             r = ui.action("newWindow", window="settings")
             assert r["ok"] and r["newL1"] == [] and r["newTerminals"] == 1, r
             n = (set(terms(ui)) - before).pop()
-            assert terms(ui)[n] == was[key] and was["main"] != was["terminal:0"], (floor, terms(ui), was)
+            assert terms(ui)[n] == was[key], (floor, terms(ui), was)
         ui.action("closeSettings")
         assert ui.action("popChat", out=True)["ok"]  # popped out, the chat serves both floors: ⌘J over it picks for the floor that's up
         try:

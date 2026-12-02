@@ -916,7 +916,7 @@ func seedCenterPick(_ d: UserDefaults) {
 }
 /// pickScope's rule for a narrowed Basement (its pick on `basementHost`): Chief's scope is that pick, not its Center's, only while the
 /// Basement is the floor that's up (by `upstairs`, not visibility: full screen keeps the Center visible under it), its Center is narrowed
-/// too and the pick is on Chief's host. chat.py keys Chief's conversation on --only being there at all: no ride may flip it.
+/// too and the pick is on Chief's host. chat.py keys Chief's conversation, question and approvals on --only being there at all: no ride may flip it.
 func basementScopesChief(upstairs: Bool, basementShown: Bool, centerNarrowed: Bool, chiefHost: String, basementHost: @autoclosure () -> String) -> Bool {
     !upstairs && basementShown && centerNarrowed && sameHost(basementHost(), chiefHost)
 }
@@ -2693,8 +2693,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Chief's scope: the main window's floor that's up, by its own pick (the Center's mc.paths, or its Basement's term.only: terminal
     /// window 0's), while that window (on either floor) or one of its views is up. By `upstairs`, not visibility: full screen keeps Center up
     /// under its Basement. Read straight from the pick: nothing to wait on, and no answer from a window you've left.
-    /// ponytail: Chief's host comes from the Center's pick; a Basement on All, a Center on All, or a Basement pick on another host keeps the
-    /// Center's scope (no ride flips Chief's conversation, nor names paths its host doesn't have). A terminal New window has no Chief of its own (while only it is up, Chief sees every project)
+    /// ponytail: Chief's host comes from the Center's pick, so the Basement's pick scopes it only as basementScopesChief allows (else the
+    /// Center's). A terminal New window has no Chief of its own (while only it is up, Chief sees every project)
     var pickScope: String? {
         if let o = live(termOnly(0)), basementScopesChief(upstairs: upstairs, basementShown: termWins[0]?.isVisible == true, centerNarrowed: l1Only != nil,
                                                           chiefHost: greenlight.chatHost, basementHost: resolveProjectHost(only: o, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts)) {

@@ -1545,9 +1545,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && resolveRepoTargetHost("api", repoHosts: hostMap, defaultHost: "devbox") == "devbox"
           && hostBadgeName("local", defaultHost: "devbox") == "Mac"
           && hostBadgeName("devbox", defaultHost: "devbox") == "devbox")
-    func basementHost(_ only: [String]) -> String { resolveProjectHost(only: only, projList: hostProjs, repoHosts: hostMap, defaultHost: "devbox") }
     func scoped(up: Bool = false, shown: Bool = true, narrowed: Bool = true, chief: String = "devbox", _ only: [String]) -> Bool {
-        basementScopesChief(upstairs: up, basementShown: shown, centerNarrowed: narrowed, chiefHost: chief, basementHost: basementHost(only))
+        basementScopesChief(upstairs: up, basementShown: shown, centerNarrowed: narrowed, chiefHost: chief,
+                            basementHost: resolveProjectHost(only: only, projList: hostProjs, repoHosts: hostMap, defaultHost: "devbox"))
     }
     check("Chief's scope: the Basement's pick only while it's the floor that's up (upstairs, even with the Center shown under it), the Center narrowed, on Chief's host",
           scoped(["papi"]) && scoped(chief: "local", ["pios"]) && !scoped(["pios"]) && !scoped(chief: "local", ["papi"])
