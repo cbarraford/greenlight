@@ -1018,6 +1018,11 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: the voice note names the catalog (chart, table, timeline, diff, lifecycle, card) and no fast-model card (issue 208)",
               ["\"chart\":", "\"kind\": \"table\"", "\"kind\": \"timeline\"", "\"kind\": \"diff\"", "\"kind\": \"lifecycle\"", "\"items\": [short lines]"]
                 .allSatisfy { voiceNote.contains($0) } && !voiceNote.contains("fast model") && voiceNote.contains("Only for a picture"))
+        // chat.py's base prompt says to reply `blocked: <the exact call>`; in voice mode the call goes on the screen, never spoken
+        let blocked = staged("That's blocked: I needed it to read the API's failing test.\n[screen]\nblocked: `git -C ~/w/api log -1`")
+        check("voice: a denied call is spoken as blocked and why, and the exact call goes after [screen]",
+              voiceNote.contains("denied never goes in the spoken part") && voiceNote.contains("blocked: <the exact call> after [screen]")
+                && !blocked.text.contains("git") && blocked.screen?.contains("blocked: `git -C ~/w/api log -1`") == true)
         func events(_ t: Int) -> [String] {
             Diag.q.sync {}
             return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n")
