@@ -1407,9 +1407,7 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     check("audio devices: the pin leaves an unpicked engine alone and falls back for a pick that's gone or refused",
           none == .system && gone == .missing && refused == .missing && pinAudio(nil, .output) == .missing)
     AudioPick.output.set(nil)
-    var cur = AudioDeviceID(0), n = UInt32(MemoryLayout<AudioDeviceID>.size)
-    let back = e.outputNode.pin(.output)
-    e.outputNode.withAudioUnit { u in _ = u.map { AudioUnitGetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &cur, &n) } }
+    let back = e.outputNode.pin(.output), cur = e.outputNode.currentDevice
     check("audio devices: clearing the pick puts an engine pinned earlier back on the system default",
           back == .system && (systemAudioDevice(.output) == nil || cur == systemAudioDevice(.output)))
 }

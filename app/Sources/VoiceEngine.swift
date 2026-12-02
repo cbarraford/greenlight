@@ -79,6 +79,7 @@ final class Voice: NSObject, ObservableObject {
     let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), lock = NSLock()
     var request: SFSpeechAudioBufferRecognitionRequest?, task: SFSpeechRecognitionTask?, endTurn: DispatchWorkItem?
     var vp = false  // echo cancellation took; without it Chief can't be interrupted (it would hear itself)
+    var pinned = false  // a pick was set when the engine's units were last pinned: a restart re-pins them, voice processing off first
     var inputTapped = false, mixerTapped = false  // avoid lazily opening inputNode/mainMixerNode in stopAll/freshEngine when never tapped
     var waitWord = "One minute"
     var ending = false  // Chief said [voice: off]: stop once it's done speaking
@@ -364,9 +365,13 @@ final class Voice: NSObject, ObservableObject {
         let input = engine.inputNode
         // Settings' mic and speakers, on the plain I/O units before voice processing builds its own unit from them (a restart turns
         // it off first: its unit has other elements), and again on every restart: one that went away falls back to the default.
-        // With nothing picked a restart is as before: voice processing stays on and nothing's pinned.
-        if vp && !(AudioPick.input.uid + AudioPick.output.uid).isEmpty { try? input.setVoiceProcessingEnabled(false); vp = false }
-        input.pin(.input); engine.outputNode.pin(.output)
+        // With nothing picked now or at the last pin, a restart is as before: voice processing stays on and nothing's touched.
+        let picks = !(AudioPick.input.uid + AudioPick.output.uid).isEmpty
+        if vp && (picks || pinned) {
+            if inputTapped { input.removeTap(onBus: 0); inputTapped = false }
+            try? input.setVoiceProcessingEnabled(false); vp = false
+        }
+        if !vp { input.pin(.input); engine.outputNode.pin(.output); pinned = picks }
         vp = echoOn && (try? input.setVoiceProcessingEnabled(true)) != nil
         let echoes = !vp  // ponytail: gates on headphones too; read the output's transport type if talking over GPT-Live while recording matters
         if !engine.attachedNodes.contains(player) { engine.attach(player) }
@@ -1558,6 +1563,19 @@ extension AVAudioIONode {
         if #available(macOS 27, *) { return withAudioUnit { u in pinAudio(u, p) } } else { return pinAudio(audioUnit, p) }
         #else
         return pinAudio(audioUnit, p)
+        #endif
+    }
+    /// The device the node's unit is on (the tests read it).
+    var currentDevice: AudioDeviceID? {
+        let read = { (u: AudioUnit?) -> AudioDeviceID? in
+            var d = AudioDeviceID(0), n = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard let u, AudioUnitGetProperty(u, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &d, &n) == noErr else { return nil }
+            return d
+        }
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) { return withAudioUnit { u in read(u) } } else { return read(audioUnit) }
+        #else
+        return read(audioUnit)
         #endif
     }
 }
