@@ -472,12 +472,12 @@ func spokenSoFar(_ gist: String) -> String {
     let marks = #"^[ \t]*(?:(?:[^\sA-Za-z0-9`]+|\d+\.)[ \t]+)*"#
     // then up to the call's first backtick; lowercase as the base prompt writes it, so a status line like
     // "- Blocked: `fix-auth` needs review" isn't taken for a denied call
-    let head = #"^[*_]*blocked[*_]*:[*_]*[ \t]*(?=`(?!``))"#
+    let head = #"^[*_]*blocked[*_]*:[*_]*[ \t]*[*_("']*(?=`(?!``))"#  // the call may sit in emphasis, brackets or quotes
     let lines = gist.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
         let m = line.range(of: marks, options: .regularExpression)?.upperBound ?? line.startIndex
         guard let r = line[m...].range(of: head, options: .regularExpression) else { return String(line) }
         // inline spans of one or two backticks; a ``` run is a fence, left whole for plain()
-        let rest = line[r.upperBound...].replacingOccurrences(of: #"(?<!`)`{1,2}(?!`)[^`]*(?:`{1,2}(?!`)|$)"#, with: "", options: .regularExpression)
+        let rest = line[r.upperBound...].replacingOccurrences(of: #"(?<!`)`{1,2}(?!`)[^`]*(?:`{1,2}(?!`)[*_)"']*|$)"#, with: "", options: .regularExpression)
         return line[..<m] + "That call is blocked and on your screen" + rest
     }
     return plain(lines.joined(separator: "\n")).replacingOccurrences(of: #"(?im)^[ \t]*options:.*$"#, with: "", options: .regularExpression)

@@ -1033,13 +1033,14 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
                 && streams[3].trimmingCharacters(in: .whitespacesAndNewlines) == pointer + " — needed to inspect history")
         // each marked form ends on the pointer, its marks left to plain() as on any other line
         for input in ["**blocked:** `git log`", "**blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> - blocked: `git log`",
-                      "🚫 blocked: `git log`", "⚠️ blocked: `git log`", "👩‍💻 blocked: `git log`", "### blocked: `git log`", "... blocked: `git log`"] {
+                      "🚫 blocked: `git log`", "⚠️ blocked: `git log`", "👩‍💻 blocked: `git log`", "### blocked: `git log`", "... blocked: `git log`",
+                      "blocked: **`git log`**", "blocked: _`git log`_", "blocked: (`git log`)", "blocked: \"`git log`\""] {
             let out = spokenSoFar(input)
             check("voice: the marked blocked: line \(input.debugDescription) ends on the pointer, got \(out.debugDescription)",
                   out.hasSuffix(pointer) && !out.contains("git"))
         }
         // streamed a character at a time, what live() has said never changes: a "1." said before the call came stays "1."
-        for input in ["> 1. blocked: `rm -rf x`. Needed it.", "- 1. blocked: `rm -rf x`. Needed it.", "... blocked: `x`. Needed it."] {
+        for input in ["> 1. blocked: `rm -rf x`. Needed it.", "- 1. blocked: `rm -rf x`. Needed it.", "... blocked: `rm -rf x`. Needed it."] {
             var to = 0, saidText = "", spoken = [String](), stable = true  // as live() keeps `said`, then finished() says the rest
             for n in 1...input.count {
                 let now = spokenSoFar(String(input.prefix(n))), r = sentences(now, from: to)
