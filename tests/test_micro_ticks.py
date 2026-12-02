@@ -203,6 +203,15 @@ def test_tick_workspace_that_finished_runs_cleanup(gl_home, tmp_path):
             mock.patch.object(orchestrate, "act", return_value=[]):
         out = orchestrate.tick(workspace=a)
     assert seq == ["greenlight.py", "cleanup.py"] and out["phases"]["cleanup"]["ok"]  # the merge doesn't wait for the next tick
+    (gl_home / "cleanup.lock").touch()  # an apply started just now: the next micro-tick leaves it be
+    seq.clear()
+    with mock.patch.object(orchestrate, "script", side_effect=lambda n, *args, timeout=0: (seq.append(n), (0, ""))[1]), \
+            mock.patch.object(orchestrate, "phase_cards", return_value=({}, [])), \
+            mock.patch.object(orchestrate, "phase_me", return_value=[]), \
+            mock.patch.object(orchestrate, "plan", return_value=[]), \
+            mock.patch.object(orchestrate, "act", return_value=[]):
+        orchestrate.tick(workspace=a)
+    assert seq == ["greenlight.py"]
 
 
 def test_tick_workspace_passes_flag_when_greenlight_supports_it(gl_home, tmp_path):

@@ -195,10 +195,13 @@ def squash_landed(path, tip, base):
     """True when a squash or rebase merge already put tip's changes on base, though tip's SHAs aren't there: merging tip
     into base changes nothing (merge-tree's result is base's own tree), or every commit only this checkout has is named
     on base since the fork, once each (a rebase keeps each subject; a squash commit's body lists them as "* subject",
-    its title takes " (#N)"). Anything that fails to run is False: a human looks."""
+    its title takes " (#N)"). Subjects are only asked on a conflict: a clean merge that changes base's tree proves tip
+    has content base lacks, whatever its subjects say. Anything that fails to run is False: a human looks."""
     p = run(["git", "-C", path, "merge-tree", "--write-tree", base, tip], check=False)
-    if p.returncode == 0 and p.stdout.split()[:1] == [git(path, "rev-parse", f"{base}^{{tree}}", check=False)]:
-        return True
+    if p.returncode == 0:
+        return p.stdout.split()[:1] == [git(path, "rev-parse", f"{base}^{{tree}}", check=False)]
+    if p.returncode != 1:  # 1 = conflicts; anything else is an error
+        return False
     local = git(path, "log", "--format=%s", tip, "--not", "--remotes", check=False).splitlines()
     fork = git(path, "merge-base", tip, base, check=False)
     if not local or not fork:

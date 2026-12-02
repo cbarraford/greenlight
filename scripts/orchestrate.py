@@ -1883,6 +1883,15 @@ def target_rows(rows, workspace):
     return rows if not workspace else [r for r in rows if same_path(r.get("path"), workspace)]
 
 
+def cleanup_ran_lately(secs=300):
+    """A cleanup.py apply started in the last secs (it opens cleanup.lock first). ponytail: one fleet-wide apply per 5 min
+    from micro-ticks, so an agent busy in a finished workspace can't run one every cooldown."""
+    try:
+        return time.time() - (greenlight.STATE / "cleanup.lock").stat().st_mtime < secs
+    except OSError:
+        return False
+
+
 def tick(workspace=None):
     """One orchestrator run. workspace=<path>: a micro-tick, acting on that workspace only (no adopt: fleet-wide, it stays
     on the scheduled tick; cleanup only when its scan saw the workspace finished, so a merge doesn't wait for the
@@ -1936,7 +1945,7 @@ def tick(workspace=None):
     failures = [d for d in done if d.startswith("FAILED ") or " failed on " in d]
     out["phases"]["act"] = {"ok": not failures, "done": done}
     code = 0
-    if not workspace or any(r["next"]["owner"] == "done" for r in rows):
+    if not workspace or (any(r["next"]["owner"] == "done" for r in rows) and not cleanup_ran_lately()):
         code, text = script("cleanup.py", "apply")
         out["phases"]["cleanup"] = {"ok": code == 0, "out": text[-1500:]}
     if adopt_failed or card_failures or failures or code or not out["phases"]["me"]["ok"]:

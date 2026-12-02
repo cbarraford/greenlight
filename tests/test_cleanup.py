@@ -4,6 +4,7 @@ Fixtures replay misses from earlier runs: a merged MR kept, a rebased-then-delet
 approved-by-me review checkouts (kept as "detached HEAD" / "no MR/PR").
 """
 import json
+import os
 import subprocess
 import time
 import urllib.parse
@@ -443,9 +444,10 @@ def _git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def _squashed_world(tmp_path, monkeypatch, conflict=False):
-    """origin/main with a branch's one commit squash-merged as "Add b (#7)" (GitHub's title, its body listing the
-    commit) and the branch deleted on the remote: the checkout's tip is in no remote and no MR head."""
+def _squashed_world(tmp_path, monkeypatch, conflict=False, body=False):
+    """origin/main with a branch's one commit squash-merged as "Add b (#7)" and the branch deleted on the remote: the
+    checkout's tip is in no remote and no MR head. No subject matches (body: the squash lists it), so only the tree can clear it; conflict: main
+    then rewrote the file, so merge-tree conflicts and the squash body ("* add b", as GitHub writes it) must."""
     for k, v in {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                  "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}.items():
         monkeypatch.setenv(k, v)
@@ -459,7 +461,7 @@ def _squashed_world(tmp_path, monkeypatch, conflict=False):
     _git(wt, "add", "."), _git(wt, "commit", "-qm", "add b"), _git(wt, "push", "-q", "origin", "feat")
     subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True, capture_output=True)
     (other / "b.txt").write_text("b\n")
-    _git(other, "add", "."), _git(other, "commit", "-qm", "Add b (#7)", "-m", "* add b")
+    _git(other, "add", "."), _git(other, "commit", "-qm", "Add b (#7)", *(["-m", "* add b"] if conflict or body else []))
     if conflict:  # main moved on over the same file: merge-tree can't prove it, the subjects still do
         (other / "b.txt").write_text("b, reworded\n")
         _git(other, "commit", "-qam", "reword b")
@@ -485,15 +487,36 @@ def test_squash_merged_workspace_is_a_candidate(gl_home, tmp_path, monkeypatch):
 
 
 def test_real_unpushed_commit_after_a_squash_stays_skipped(gl_home, tmp_path, monkeypatch):
-    wt, rp = _squashed_world(tmp_path, monkeypatch)
+    wt, rp = _squashed_world(tmp_path, monkeypatch, body=True)
     w = {"id": str(wt), "path": str(wt), "branch": "refs/heads/feat"}
     (wt / "c.txt").write_text("work nobody has\n")
     _git(wt, "add", "."), _git(wt, "commit", "-qm", "more work")
     assert cleanup.evaluate(w, rp, set()) == ("skip", "MR #7 merged, but local commits aren't in the MR head or any remote")
-    _git(wt, "reset", "-q", "--hard", "HEAD~1")  # a second commit reusing a landed subject: counted once, so still kept
+    _git(wt, "reset", "-q", "--hard", "HEAD~1")
     (wt / "c.txt").write_text("work nobody has\n")
-    _git(wt, "add", "."), _git(wt, "commit", "-qm", "add b")
-    assert cleanup.evaluate(w, rp, set())[0] == "skip"
+    _git(wt, "add", "."), _git(wt, "commit", "-q", "--amend", "--no-edit")  # the squashed commit's subject, more content
+    assert cleanup.evaluate(w, rp, set())[0] == "skip"  # a clean merge that changes the tree: subjects aren't asked
+
+    wt2, rp2 = _squashed_world(tmp_path / "c", monkeypatch, conflict=True)
+    (wt2 / "c.txt").write_text("work nobody has\n")
+    _git(wt2, "add", "."), _git(wt2, "commit", "-qm", "add b")  # on a conflict, a reused subject is counted once
+    assert cleanup.evaluate({**w, "id": str(wt2), "path": str(wt2)}, rp2, set())[0] == "skip"
+
+
+def test_last_turn_is_the_newest_transcript_write(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    ws = str(tmp_path / "ws")
+    assert cleanup.last_turn_ms(ws) is None  # no session ever ran there
+    proj = tmp_path / ".claude/projects" / ws.replace("/", "-").replace(".", "-").replace("_", "-")
+    (proj / "s1/subagents").mkdir(parents=True)
+    (proj / "s1.jsonl").write_text("{}\n")
+    (proj / "s1/subagents/a.jsonl").write_text("{}\n")
+    os.utime(proj / "s1.jsonl", (1000, 1000))
+    os.utime(proj / "s1/subagents/a.jsonl", (2000, 2000))
+    assert cleanup.last_turn_ms(ws) == 2000 * 1000  # a subagent still writing counts
+    os.utime(proj / "s1.jsonl", (3000, 3000))
+    assert cleanup.last_turn_ms(ws) == 3000 * 1000
 
 
 def test_idle_prompt_after_merge_is_not_activity(gl_home, monkeypatch):
@@ -521,6 +544,17 @@ def test_idle_prompt_after_merge_is_not_activity(gl_home, monkeypatch):
     monkeypatch.setattr(cleanup, "orca", lambda *a: live[a[:2]])
     assert cleanup.still_busy(r) is False
     assert cleanup.still_busy({**r, "merged_at": None}) is True
+
+
+def test_chief_question_goes_through_the_real_outbox(gl_home):
+    rows = [{"name": "a", "verdict": "skip", "reason": "MR !1 merged, but has uncommitted/untracked changes"}]
+    cleanup.ask_chief(rows)
+    cleanup.ask_chief(rows)  # the next tick: not asked twice
+    asked = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e]
+    assert len(asked) == 1 and "- a: MR !1 merged" in asked[0]["text"] and "@cleanup" in cleanup.greenlight.pinged()
+    cleanup.ask_chief([])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
 
 
 def test_skipped_finished_workspaces_become_one_chief_question(gl_home, monkeypatch):
