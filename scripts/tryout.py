@@ -908,6 +908,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "plan":
             res = make_plan(a.cwd, base=a.base, host=a.host)
         elif a.cmd == "_exec-local":
+            os.environ.setdefault("GREENLIGHT_TEST_LOCK", "tryout")  # a try-out host's slots are its queue (max_slots)
             gates = [g.strip() for g in a.gates.split(",") if g.strip()]
             res = exec_local(
                 Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),

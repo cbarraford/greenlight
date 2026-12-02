@@ -9,7 +9,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -203,14 +202,10 @@ def _check_js_thresholds(summary: dict[str, Any], fail_under: float | None, min_
 
 
 def _run_js_suites(node: str, node_path: str, cov_dir: Path) -> list[str]:
+    import run_js_tests  # side by side, as make test-js runs them; each process writes its own v8-<pid>-*.json
+
     env = {**os.environ, "NODE_PATH": node_path, "BROWSER": "chromium", "JS_COV_DIR": str(cov_dir)}
-    failed: list[str] = []
-    for tf in sorted((ROOT / "tests").glob("test_*.cjs")):
-        rel = str(tf.relative_to(ROOT))
-        if subprocess.run([node, str(tf)], cwd=ROOT, env=env).returncode != 0:
-            print(f"FAIL {rel}", file=sys.stderr)
-            failed.append(rel)
-    return failed
+    return run_js_tests.run(run_js_tests.default_jobs(), node, ROOT / "tests", env=env, label="js coverage")
 
 
 def main(argv: list[str] | None = None) -> int:

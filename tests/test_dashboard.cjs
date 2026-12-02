@@ -5,7 +5,7 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE, chromium, browserPath, shard } = require("./js_harness.cjs");
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 // Playwright WebKit doesn't intercept file:// subresources via page.route(), so stage terminal.html + ghostty-web.js side by side.
@@ -3212,7 +3212,8 @@ test("Center command palette trigger (#pal-btn), ⌘J / ⌘⇧P forwarding, and 
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
-  for (const t of tests) {
+  const mine = shard(tests);
+  for (const t of mine) {
     const page = await boot(browser);
     try { await t.fn(page); assert.deepEqual(page._errs, [], "page errors: " + page._errs.join("; ")); console.log("ok  ", t.name) }
     catch (e) { failed++; console.log("FAIL", t.name, "\n    ", e.message.split("\n").join("\n     ")) }
@@ -3220,6 +3221,6 @@ test("Center command palette trigger (#pal-btn), ⌘J / ⌘⇧P forwarding, and 
   }
   await browser.close();
   fs.rmSync(TERM_DIR, {recursive: true, force: true});
-  console.log(`${tests.length - failed}/${tests.length} passed`);
+  console.log(`${mine.length - failed}/${mine.length} passed`);
   process.exit(failed ? 1 : 0);
 })();

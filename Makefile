@@ -49,11 +49,11 @@ setup-hooks: ## install versioned .githooks for local pre-commit/pre-push checks
 test-py: ## Python tests (what CI runs; auto-routes pytest vs script suites)
 	$(PY) scripts/run_py_tests.py
 
-test-js: ## page tests on Chromium (need playwright-core)
-	@fail=0; for t in tests/test_*.cjs; do node "$$t" || { echo "FAIL $$t"; fail=1; }; done; exit $$fail
+test-js: ## page tests on Chromium, side by side (need playwright-core)
+	$(PY) scripts/run_js_tests.py
 
-test-webkit: ## page tests on WebKit (matches macOS WKWebView)
-	@fail=0; for t in tests/test_*.cjs; do BROWSER=webkit node "$$t" || { echo "FAIL $$t"; fail=1; }; done; exit $$fail
+test-webkit: ## page tests on WebKit (matches macOS WKWebView), side by side
+	BROWSER=webkit $(PY) scripts/run_js_tests.py
 
 test-swift: ## compile and run offline Swift unit + vim tests (macOS)
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
