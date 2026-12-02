@@ -1107,6 +1107,43 @@ with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.ap
     new_commit_user_step = row("me-ping", step="signoff", owner="me", action="Approve release", sha="next-head") | {"card": "me-ping"}
     assert orchestrate.phase_me([new_commit_user_step], {"me-ping": {"handoff_epoch": "two"}}) == ["me-ping"]
 assert len(sent_pings) == 3 and sent_pings[0][0].endswith("Options: approve | leave it")
+# a repo whose listing keeps failing is asked about once, not once per workspace on it, and the question names the cause
+_gone_repo = {"_stale_forge": True, "_stale_repo": True, "_stale_lasting": True, "_stale_class": "auth", "mr": None}
+gone_a = row("gone-a", step="error", owner="me", action="greenlight couldn't list this repo's MRs; it tries again on the next scan") \
+    | _gone_repo | {"card": "gone-a"}
+gone_b = row("gone-b", step="error", owner="me", action="greenlight couldn't list this repo's MRs; it tries again on the next scan") \
+    | _gone_repo | {"card": "gone-b"}
+assert gone_a["project"] == gone_b["project"]
+sent_pings.clear()
+with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.append(a), {"asked": "test"})[1]), \
+        mock.patch.object(greenlight, "pinged", return_value={}):
+    assert orchestrate.phase_me([gone_a, gone_b], {}) == ["gone-a"]
+assert len(sent_pings) == 1 and "(cause: auth)" in sent_pings[0][0], sent_pings
+# the repo stays claimed by the row already asked, even when a sibling that sorts before it turns lasting later
+gone_0 = row("gone-0", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "gone-0"}
+with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.append(a), {"asked": "test"})[1]), \
+        mock.patch.object(greenlight, "pinged", return_value={}):
+    assert orchestrate.phase_me([gone_0, gone_a, gone_b], {}) == []
+# ... and a row that fails the live check doesn't silence its siblings for the tick
+sent_pings.clear()
+gone_c = row("gone-c", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "gone-c", "project": "o/other"}
+gone_d = row("gone-d", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "gone-d", "project": "o/other"}
+with mock.patch.object(greenlight, "ping", side_effect=lambda *a: (sent_pings.append(a), {"asked": "test"})[1]), \
+        mock.patch.object(greenlight, "pinged", return_value={}), \
+        mock.patch.object(orchestrate, "live_worktree", side_effect=lambda r, snapshot=None: None if r["id"] == gone_c["id"] else
+                          {"comment": r.get("comment"), "branch": r.get("branch"), "linkedPR": r.get("linked_mr"),
+                           "linkedGitLabMR": r.get("linked_mr")}):
+    assert real_phase_me([gone_c, gone_d], {}) == ["gone-d"], sent_pings
+# a repo whose question is open already (no marker file yet: asked by hand, or by an older greenlight) isn't asked again
+open_a = row("open-a", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "open-a", "project": "o/open"}
+open_b = row("open-b", step="error", owner="me", action=gone_a["next"]["action"]) | _gone_repo | {"card": "open-b", "project": "o/open"}
+open_q = {"key": open_a["id"], "worktree_id": open_a["id"], "mr": None, "step": "error", "goal": open_a["goal"], "sha": None,
+          "target_branch": None, "question": f"{open_a['name']}: {open_a['next']['action']} (cause: auth)", "answer": None, "closed": None}
+with mock.patch.object(greenlight, "pinged", return_value={open_a["id"]: 1}), \
+        mock.patch.object(greenlight.decisions, "load", return_value=[open_q]), \
+        mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve"):
+    assert orchestrate.phase_me([open_a, open_b], {}) == []
+    ping_user.assert_not_called()
 with mock.patch.object(greenlight, "ping") as ping_user, mock.patch.object(greenlight, "resolve") as resolve_user:
     assert orchestrate.phase_me([needs_user | {"_mr_inconclusive": True}], {}) == []
     ping_user.assert_not_called(); resolve_user.assert_not_called()

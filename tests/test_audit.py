@@ -1144,6 +1144,29 @@ with mock.patch.object(audit, "row_for", return_value=fresh), \
     assert audit.refresh_stale_scan(mwt) == fresh and not rescans
 assert audit.push_scan_stale(mwt, {**fresh, "goal": ""})  # no goal in the scan: refresh
 assert not audit.push_scan_stale(mwt, {"path": mwt, "goal": "g"})  # no MR: nothing to compare, the gate decides
+# a row whose forge read failed (a 404'd repo: mr None) is stale, and the gate refuses it rather than skip the MR checks
+_gone = {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None, "_stale_forge": True, "_stale_repo": True,
+         "_stale_class": "not_found", "next": {"step": "error", "owner": "me", "action": "couldn't list"}}
+assert audit.push_scan_stale(mwt, _gone)
+# ... and so is a row whose listing worked but whose MR couldn't be evaluated (an error row with no MR facts)
+_crashed = {"path": mwt, "goal": "g", "project": "o/x", "forge": "github", "mr": None,
+            "next": {"step": "error", "owner": "me", "action": "greenlight couldn't evaluate: x"}}
+assert audit.push_scan_stale(mwt, _crashed)
+_out = io.StringIO()
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_crashed), contextlib.redirect_stdout(_out):
+    assert audit.main(["gate", "push", "--path", mwt]) == 4
+assert "couldn't evaluate this workspace's MR" in _out.getvalue(), _out.getvalue()  # not "wait for the forge"
+# gate pr: an unread row's missing MR isn't "no PR yet"
+_meta = Path(tempfile.mkdtemp()) / "pr.json"
+_meta.write_text(json.dumps({"title": "t", "body": "b"}))
+_out = io.StringIO()
+with mock.patch.object(audit, "row_for", return_value=_crashed | {"branch": "feat"}), contextlib.redirect_stdout(_out):
+    assert audit.main(["gate", "pr", str(_meta), "--path", mwt]) == 4
+assert "couldn't read this branch's PR state" in _out.getvalue(), _out.getvalue()
+_out = io.StringIO()
+with mock.patch.object(audit, "refresh_stale_scan", return_value=_gone), contextlib.redirect_stdout(_out):
+    assert audit.main(["gate", "push", "--path", mwt]) == 4
+assert "couldn't read this workspace's repo (not_found)" in _out.getvalue(), _out.getvalue()
 with mock.patch.object(audit, "forge_refs", return_value=("new", "main", "f" * 40)):
     assert audit.push_scan_stale(mwt, fresh)  # local origin/main behind the forge's target
 gm("update-ref", "refs/remotes/origin/feat", gm("rev-parse", "HEAD"))

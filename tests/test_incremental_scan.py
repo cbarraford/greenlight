@@ -78,6 +78,10 @@ with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="4
         mock.patch.object(greenlight.time, "sleep") as slept, contextlib.suppress(RuntimeError):
     greenlight.run(["glab", "api", "x"], tries=3)
 assert ran.call_count == 1 and not slept.called
+with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="HTTP 429")) as ran, \
+        mock.patch.object(greenlight.time, "sleep") as slept, contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "x"], tries=3)
+assert ran.call_count == 1 and not slept.called  # a real 429 with the budget spent: fails at once
 greenlight._backoff["spent"] = 0.0
 
 # not a forge, not retried on a 429 unless the caller asked for tries; a 5xx with tries=1 isn't retried either
@@ -89,7 +93,132 @@ with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="5
         contextlib.suppress(RuntimeError):
     greenlight.run(["glab", "mr", "merge", "1"])
 assert ran.call_count == 1
-assert greenlight.TRANSIENT_RE.search("HTTP 429") and greenlight.TRANSIENT_RE.search("Too Many Requests")
+assert greenlight.is_rate_limited("HTTP 429") and greenlight.is_rate_limited("Too Many Requests")
+
+# a 429 never widens a write's tries=1: after it, a 5xx or a timeout (the write may have landed) is not resent
+greenlight._backoff["spent"] = 0.0
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 429 Too Many Requests"),
+                                                                    proc(1, err="502 Bad Gateway"), proc(0, out="dup")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "-X", "POST", "projects/1/merge_requests/7/notes"], tries=1)
+assert ran.call_count == 2, f"write resent after a 5xx that followed a 429: {ran.call_count} sends"
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 429"), subprocess.TimeoutExpired("glab", 1),
+                                                                    proc(0, out="dup")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(subprocess.TimeoutExpired):
+    greenlight.run(["glab", "mr", "merge", "7"], tries=1)
+assert ran.call_count == 2, "write resent after a timeout that followed a 429"
+# ... and a 429 isn't one of a read's own tries: tries=3 still gets 3 transient tries around it
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 429")] + [proc(1, err="502 Bad Gateway")] * 3) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "projects"], tries=3)
+assert ran.call_count == 4
+
+# "429" or "rate limit" inside a URL or a repo name isn't a rate limit (glab/gh echo the request URL)
+for err in ("GET https://gitlab.example/api/v4/projects/1/merge_requests/429: 404 Not Found",
+            "PUT https://gitlab.example/api/v4/projects/acme%2Frate-limiter/merge_requests/3/merge: 405 Method Not Allowed",
+            "HTTP 404: Not Found (https://api.github.com/repos/acme/rate-limiter/pulls/429)"):
+    assert not greenlight.is_rate_limited(err), err
+for err in ("HTTP 429: Too Many Requests", "API rate limit exceeded for user ID 1.",
+            "You have exceeded a secondary rate limit. Please wait a few minutes", "glab: 429 Too Many Requests",
+            # go-gitlab (glab mr merge/view/update/note): "METHOD url: status message"
+            "POST https://gitlab.com/api/v4/projects/1/merge_requests/3/merge: 429 failed to parse unknown error format: Retry later",
+            "PUT https://gitlab.com/api/v4/projects/1/merge_requests/3: 429 {message: This endpoint has been requested too many times}"):
+    assert greenlight.is_rate_limited(err), err
+greenlight._backoff["spent"] = 0.0
+with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="POST https://gitlab.example/api/v4/projects/"
+                                                                       "1/merge_requests/429/notes: 403 Forbidden")) as ran, \
+        mock.patch.object(greenlight.time, "sleep") as slept, contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "-X", "POST", "projects/1/merge_requests/429/notes"], tries=1)
+assert ran.call_count == 1 and not slept.called and greenlight._backoff["spent"] == 0.0
+# ... nor does the URL pick the failure's class (it decides carry-forward vs an error row for a listing)
+for err, want in (("GET https://gitlab.example/api/v4/projects/acme%2Flogin-service/merge_requests?state=opened: "
+                   "503 Service Unavailable", "transient"),
+                  ("GET https://gitlab.example/api/v4/projects/1/merge_requests/429: 404 Not Found", "not_found")):
+    with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err=err)), mock.patch.object(greenlight.time, "sleep"):
+        try:
+            greenlight.run(["glab", "mr", "view", "1"])
+            raise AssertionError("must fail")
+        except RuntimeError as e:
+            assert e._gl_class == want, (err, e._gl_class)
+# names a forge CLI prints outside URLs don't pick the class either; an HTTP status does
+for err, want in (("GraphQL: Could not resolve to a Repository with the name 'acme/login-service'. (repository)", "not_found"),
+                  ("failed to merge merge request !429: 405 Method Not Allowed", "rejected"),
+                  ("POST https://gitlab.com/api/v4/projects/1/merge_requests/3/merge: 405 {message: 405 Method Not Allowed}",
+                   "rejected"),
+                  ("HTTP 522: <none> (https://gitlab.com/api/v4/projects)", "transient"),
+                  ("glab: 520 {message: 520 Origin Error}", "transient"), ("HTTP 408: Request Timeout", "timeout"),
+                  # wording fallback: only is_rate_limited() may say rate_limit, never a name
+                  ("ERROR: project acme/rate-limiter not found", "not_found"),
+                  ("could not find merge request 429 in acme/api", "other"),
+                  ("ERROR: project acme/token-svc not found", "not_found"),
+                  ("http2: server sent GOAWAY and closed the connection; LastStreamID=1", "network"),
+                  ("stream error: stream ID 3; INTERNAL_ERROR; received from peer", "network"),
+                  ('no pull requests found for branch "fix-429"', "other"),
+                  ("HTTP 404: Not Found (https://api.github.com/repos/acme/token-svc/pulls)", "not_found"),
+                  ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "auth"),
+                  # gh offline prints only this (the DNS error stays in debug output); Go's dropped connection is a bare EOF
+                  ("error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com", "network"),
+                  ('Get "https://gitlab.com/api/v4/projects/1/merge_requests": EOF', "network"),
+                  # only space-free quoted names go: a contraction or a quoted message keeps its words
+                  ("couldn't connect: connection refused; you're offline", "network"),
+                  ('error: "rate limit exceeded"', "rate_limit"),
+                  # a prompt or a config parser's EOF isn't the network; a 4xx is the forge answering "no"
+                  ("could not prompt: EOF", "other"), ("error: EOF while parsing config.yml", "other"),
+                  ("error parsing config: EOF", "other"), ("failed to read configuration: EOF", "other"),
+                  ('Get "https://gitlab.com/api/v4/projects/1/merge_requests": read tcp 10.0.0.2:5123->1.2.3.4:443: EOF', "network"),
+                  ("Post https://api.github.com/graphql: EOF", "network"),
+                  ('HTTP 400: Bad Request {"error":"invalid_grant"}', "auth"),
+                  ("HTTP 410: Gone (https://api.github.com/repos/o/r/pulls)", "rejected"),
+                  ("HTTP 400: Bad Request", "rejected")):
+    assert greenlight.forge_class(err) == want, (err, greenlight.forge_class(err))
+# a 520 (Cloudflare) on a read is retried like any 5xx; a write still isn't resent
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 520: <none>"), proc(0, out="ok")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"):
+    assert greenlight.run(["glab", "api", "projects"], tries=3) == "ok" and ran.call_count == 2
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[proc(1, err="HTTP 520: <none>"), proc(0, out="dup")]) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "-X", "POST", "projects/1/merge_requests/2/notes"], tries=1)
+assert ran.call_count == 1
+# a 404 whose URL holds "/502/" isn't a transient failure to retry
+with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="GET https://gitlab.example/api/v4/projects/502/"
+                                                                       "merge_requests: 404 Not Found")) as ran, \
+        mock.patch.object(greenlight.time, "sleep"), contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "api", "projects/502/merge_requests"], tries=3)
+assert ran.call_count == 1
+# the cmd span carries the final class: rate_limit when the 429s run out (not stderr's "other" wording)
+spans = []
+
+
+@contextlib.contextmanager
+def capture_span(*a, **kw):
+    spans.append(dict(kw))
+    yield spans[-1]
+
+
+greenlight._backoff["spent"] = 0.0
+with mock.patch.object(greenlight.diag, "span", capture_span), mock.patch.object(greenlight.time, "sleep"), \
+        mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="PUT https://gitlab.example/x: 429 {message: "
+                                                                          "This endpoint has been requested too many times}")), \
+        contextlib.suppress(RuntimeError):
+    greenlight.run(["glab", "mr", "merge", "3"])
+assert spans[-1]["msg_class"] == "rate_limit", spans[-1]
+greenlight._backoff["spent"] = 0.0
+# ReDoS regression: URL_RE, REPO_PATH_RE, scrub(), forge_class(), and is_rate_limited() stay linear on large
+# adversarial stderr bodies while still scrubbing real URLs and owner/repo paths accurately
+assert "gitlab.example" not in greenlight.scrub("POST https://gitlab.example/acme/login-service: 404 Not Found")
+assert "404 Not Found" in greenlight.scrub("POST https://gitlab.example/acme/login-service: 404 Not Found")
+assert "acme/token-svc" not in greenlight.REPO_PATH_RE.sub(" ", "ERROR: project acme/token-svc not found")
+assert "group/sub/repo.git" not in greenlight.REPO_PATH_RE.sub(" ", "missing (group/sub/repo.git)!")
+assert len(greenlight.scrub("x" * (greenlight.SCRUB_MAX_CHARS + 5000))) == greenlight.SCRUB_MAX_CHARS
+t0 = time.monotonic()
+for blob in ("a" * 20000, "a-" * 10000, "a." * 10000, "a" * 50000):
+    assert greenlight.URL_RE.sub(" ", blob) == blob
+    assert greenlight.REPO_PATH_RE.sub(" ", blob) == blob
+    assert len(greenlight.scrub(blob)) == greenlight.SCRUB_MAX_CHARS
+    assert greenlight.forge_class(blob) == "other"
+    assert not greenlight.is_rate_limited(blob)
+elapsed = time.monotonic() - t0
+assert elapsed < 0.2, f"ReDoS regression in scrub/forge_class/is_rate_limited: {elapsed:.3f}s"
 print("429 backoff ok")
 
 
@@ -198,13 +327,15 @@ def mk_mr(iid, project, **kw):
 
 FORGE = {"acme/widgets": {1: mk_mr(1, "acme/widgets"), 2: mk_mr(2, "acme/widgets")}, "acme/gadgets": {3: mk_mr(3, "acme/gadgets")}}
 DOWN = set()  # projects whose listing fails
+DOWN_CLASS = {}  # ...and how (default: a transient 503)
 details_calls = []
 
 
 def fake_gl_all(path):
     proj = next(p for p in FORGE if greenlight.pid(p) in path)
     if proj in DOWN:
-        raise greenlight._cmd_error(f"glab api {path}: 503 Service Unavailable", tool="glab", msg_class="transient", rc=1, err="503")
+        raise greenlight._cmd_error(f"glab api {path}: 503 Service Unavailable", tool="glab",
+                                    msg_class=DOWN_CLASS.get(proj, "transient"), rc=1, err="503")
     assert "merge_requests?state=opened" in path, path
     return [{k: m[k] for k in ("iid", "source_branch", "updated_at", "sha", "detailed_merge_status", "has_conflicts", "draft")}
             for m in FORGE[proj].values()]
@@ -279,6 +410,23 @@ assert cache.get("gitlab", "p", 1, ["gitlab", "t"])["x"] == [1], "hits are copie
 assert cache.get("gitlab", "p", 1, ["gitlab", "other"]) is None
 assert greenlight.mr_fingerprint({"updatedAt": "t", "headRefOid": "s"})[0] == "github"
 assert greenlight.mr_fingerprint({"iid": 1}) is None
+# GitHub's updatedAt doesn't move when a review lands or the base branch changes: those are in its fingerprint
+_gh = {"updatedAt": "t", "headRefOid": "s", "isDraft": False, "baseRefName": "main", "reviewDecision": "REVIEW_REQUIRED"}
+for field, val in (("reviewDecision", "APPROVED"), ("baseRefName", "develop")):
+    assert greenlight.mr_fingerprint(_gh | {field: val}) != greenlight.mr_fingerprint(_gh), field
+with mock.patch.object(greenlight, "gh", return_value=[]) as _listing:
+    greenlight.gh_open_prs("acme/widgets")
+assert "reviewDecision" in _listing.call_args.args[-1].split(",")
+# mergeStateStatus times out 500-PR listings, so it isn't listed: a GitHub entry is reused for GITHUB_CACHE_TTL at most
+_ghc = greenlight.MrCache(full_scan=False, ttl=600, every=0)
+_ghc.put("github", "o/r", 1, ["github", "t"], {"state": "opened", "head_pipeline": {"status": "success"}})
+_ghc.put("gitlab", "o/r", 1, ["gitlab", "t"], {"state": "opened", "head_pipeline": {"status": "success"}})
+for _k in _ghc.entries:
+    _ghc.entries[_k]["at"] = time.time() - greenlight.GITHUB_CACHE_TTL - 1
+assert _ghc.get("github", "o/r", 1, ["github", "t"]) is None and _ghc.get("gitlab", "o/r", 1, ["gitlab", "t"]) is not None
+# ... and a failed GitHub run can be re-run without touching the listing: failed CI is never cached there
+_failed = {"state": "opened", "head_pipeline": {"status": "failed"}}
+assert greenlight.mr_reusable(_failed, "gitlab") and not greenlight.mr_reusable(_failed, "github")
 assert greenlight.MrCache(full_scan=False, ttl=0).refresh, "ttl 0 turns the cache off"
 print("mr cache ok")
 
@@ -331,6 +479,12 @@ with fake_forge():
     (STATE / "last.json").unlink()
     res = greenlight.scan(workspace="ws-a")
     assert {r["name"] for r in json.loads((STATE / "last.json").read_text())["rows"]} == {"ws-a", "ws-b", "ws-c"}
+# report --workspace (every micro-tick) merges one row but still writes the whole report
+with fake_forge(), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "report", "--workspace", "ws-a"]), \
+        contextlib.redirect_stdout(io.StringIO()):
+    greenlight.main()
+html = (STATE / "report.html").read_text()
+assert all(n in html for n in ("ws-a", "ws-b", "ws-c")), "report.html lost the workspaces that weren't rescanned"
 print("workspace scan ok")
 
 # ---- one project's listing fails: its rows keep their last good state, flagged _stale_forge, never acted on
@@ -362,6 +516,145 @@ with fake_forge():
     except RuntimeError as e:
         assert e._gl_class == "transient"
     DOWN.clear()
+    # a lasting failure (404, auth) isn't a blip: no silent carry-forward, an owner-`me` error row says why; the full
+    # scan still prunes the MR cache, except for the project it couldn't list
+    greenlight.scan(save=True)
+    cached = json.loads((STATE / "mr_cache.json").read_text())
+    assert "gitlab:acme/gadgets#3" in cached["mrs"], sorted(cached["mrs"])
+    cached["mrs"]["gitlab:acme/widgets#99"] = cached["mrs"]["gitlab:acme/widgets#1"]  # an MR no longer listed open
+    (STATE / "mr_cache.json").write_text(json.dumps(cached))
+    DOWN.add("acme/gadgets")
+    DOWN_CLASS["acme/gadgets"] = "not_found"
+    c = rows_by_name(greenlight.scan(save=True))["ws-c"]
+    assert c["_stale_forge"] and c["mr"] is None and c["next"]["owner"] == "me" and "(not_found)" in c["next"]["action"], c["next"]
+    mrs = json.loads((STATE / "mr_cache.json").read_text())["mrs"]
+    assert "gitlab:acme/gadgets#3" in mrs and "gitlab:acme/widgets#99" not in mrs, sorted(mrs)
+    # every repo 404s: not an outage (no "@gitlab-down: check your connection" ping, no failed scan), each row says why
+    DOWN.update({"acme/widgets", "acme/gadgets"})
+    DOWN_CLASS.update({"acme/widgets": "not_found", "acme/gadgets": "not_found"})
+    with mock.patch.object(greenlight, "ping") as pinged:
+        rows = greenlight.scan(save=True)["rows"]
+    assert not pinged.called, pinged.call_args
+    assert all(r["next"]["owner"] == "me" and "(not_found)" in r["next"]["action"] for r in rows), [r["next"] for r in rows]
+    # ... but the push gate's one-workspace rescan still fails loudly (it must not treat a gone repo as "no MR")
+    try:
+        greenlight.scan(workspace="ws-a", save=False)
+        raise AssertionError("a --workspace scan of a repo it can't list must raise")
+    except RuntimeError as e:
+        assert e._gl_class == "not_found"
+    # every local forge slot busy: this machine's queue, not "@gitlab-down"; the rows ride it out stale
+    DOWN_CLASS.update({"acme/widgets": "busy", "acme/gadgets": "busy"})
+    with mock.patch.object(greenlight, "ping") as pinged:
+        rows = greenlight.scan(save=False)["rows"]
+    assert not pinged.called and all(r["_stale_forge"] and r["_stale_class"] == "busy" for r in rows)
+    # mixed: one repo 404s and the login is gone for the other: the scan fails (and pings) as auth, not as the 404
+    DOWN_CLASS.update({"acme/gadgets": "not_found", "acme/widgets": "auth"})
+    with mock.patch.object(greenlight, "ping") as pinged:
+        try:
+            greenlight.scan(save=False)
+            raise AssertionError("must raise")
+        except RuntimeError as e:
+            assert e._gl_class == "auth", e._gl_class
+    assert "login expired" in pinged.call_args.args[0], pinged.call_args
+    DOWN.clear(), DOWN_CLASS.clear()
+# an open @gitlab-down resolves only once GitLab answered (a listing, or a 404): busy local slots prove nothing
+_pairs = [("gitlab", "acme/widgets"), ("gitlab", "acme/gadgets")]
+for failed, resolves in (({p: "busy" for p in _pairs}, False), ({_pairs[0]: "busy"}, True),
+                         ({p: "not_found" for p in _pairs}, True), ({p: "other" for p in _pairs}, False),
+                         ({p: "missing" for p in _pairs}, False), ({p: "rejected" for p in _pairs}, True),
+                         ({_pairs[0]: "not_found", _pairs[1]: "network"}, True)):
+    with mock.patch.object(greenlight, "pinged", return_value={"@gitlab-down": {}}), \
+            mock.patch.object(greenlight, "resolve") as resolved, mock.patch.object(greenlight, "ping"):
+        greenlight._sync_forge_outage_pings(_pairs, failed)
+    assert resolved.called == resolves, (failed, resolved.call_args)
+# ... and no fresh outage ping when one repo answered 404 while another's connection failed; auth still pings
+for failed, pings in (({_pairs[0]: "not_found", _pairs[1]: "network"}, False), ({p: "network" for p in _pairs}, True),
+                      ({_pairs[0]: "not_found", _pairs[1]: "auth"}, True), ({p: "missing" for p in _pairs}, True)):
+    with mock.patch.object(greenlight, "pinged", return_value={}), mock.patch.object(greenlight, "ping") as pinged:
+        greenlight._sync_forge_outage_pings(_pairs, failed)
+    assert pinged.called == pings, (failed, pinged.call_args)
+# the full scan agrees with the ping: a 404 beside a network failure means GitLab answered, so per-row results, no raise
+with mock.patch.object(greenlight, "gl_all", side_effect=[greenlight._cmd_error("x: 404", tool="glab", msg_class="not_found", rc=1),
+                                                          greenlight._cmd_error("x: net", tool="glab", msg_class="network")]), \
+        mock.patch.object(greenlight, "ping"):
+    _failed = greenlight.list_projects(set(_pairs), notify=True)[4]  # sorted: gadgets lists first
+assert _failed == {("gitlab", "acme/gadgets"): "not_found", ("gitlab", "acme/widgets"): "network"}, _failed
+# one repo failing alone with a "blip" for longer than stale_forge_max_secs stops showing old facts: an error row says so
+_prev = {"mr": {"iid": 1}, "next": {"step": "merge", "owner": "greenlight", "action": "merge"}}
+assert greenlight._carry_forward(_prev, "timeout") is _prev
+_old = _prev | {"_stale_forge": True, "_stale_class": "timeout",
+                "_stale_since": int(time.time()) - greenlight.STALE_FORGE_MAX_SECS - 60}  # a blip carried this long
+assert greenlight._carry_forward(_old, "timeout") is None and greenlight._carry_forward(_old, "timeout", True) is _old
+_row = {"id": "x", "forge": "gitlab", "agent": {"state": "none"}, "name": "x", "project": "acme/widgets"}
+_carried = greenlight.stale_forge_row(_row, _prev, "timeout", since=greenlight._alone_since(_prev))
+assert _carried["_stale_since"] > 0 and _carried["mr"] == {"iid": 1}
+assert greenlight._alone_since(_old) == _old["_stale_since"]  # kept across scans, not restarted
+_err = greenlight.stale_forge_row(_row, greenlight._carry_forward(_old, "timeout"), "timeout", since=greenlight._alone_since(_old))
+assert _err["next"]["owner"] == "me" and _err["mr"] is None and _err["_stale_since"] == _old["_stale_since"], _err
+# an error row is never carried (its diagnosis is rebuilt from this failure), and its action is stable (it keys the ping)
+_again = greenlight.stale_forge_row(_row, greenlight._carry_forward(_err, "transient"), "transient", since=greenlight._alone_since(_err))
+assert _again["next"]["step"] == "error" and _again["_stale_class"] == "transient" and _again["_stale_since"] == _old["_stale_since"]
+assert _again["_stale_lasting"]  # failing alone past the bound: the owner is asked
+assert _again["next"]["action"] == _err["next"]["action"]  # the class flipped (timeout -> transient): same ping key
+assert greenlight.stale_forge_row(_row, None, "transient", since=_err["_stale_since"])["next"]["action"] == _again["next"]["action"]
+# time the whole forge spent down doesn't age a repo: the first blip after an outage is still just a blip
+_down = greenlight.stale_forge_row(_row, _old, "auth", since=greenlight._alone_since(_old, True), down=True)
+assert _down["mr"] == {"iid": 1} and _down["_stale_down"] and greenlight._alone_since(_down) is None
+assert greenlight._carry_forward(_down, "rate_limit") is _down
+# ... nor does an earlier lasting failure (a 404 error row) age the next blip
+_gone = greenlight.stale_forge_row(_row, None, "not_found", since=int(time.time()) - 7200)
+assert greenlight._alone_since(_gone) is None and _gone["_stale_lasting"]  # a 404 won't clear by itself: asked at once
+# a first blip with nothing to carry (a new workspace) is an error row, but nobody is asked until it lasts
+_first = greenlight.stale_forge_row(_row, None, "rate_limit")
+assert _first["next"]["step"] == "error" and not _first.get("_stale_lasting")
+# nor while its whole forge is down (the outage ping speaks for it), however long
+assert not greenlight.stale_forge_row(_row, None, "network", since=int(time.time()) - 7200, down=True).get("_stale_lasting")
+# a listing exception that didn't come from glab/gh (a code bug, unparseable output) is "local": asked at once
+with mock.patch.object(greenlight, "gl_all", side_effect=ValueError("Expecting value: line 1 column 1")), \
+        mock.patch.object(greenlight, "ping"):
+    assert greenlight.list_projects({("gitlab", "acme/a"), ("gitlab", "acme/b")}, notify=True)[4] == \
+        {("gitlab", "acme/a"): "local", ("gitlab", "acme/b"): "local"}
+assert greenlight.stale_forge_row(_row, None, "local")["_stale_lasting"]
+# down is judged per forge: GitLab's login expired while GitHub listed fine (or 404'd) keeps GitLab's rows' facts
+_two = {("gitlab", "acme/widgets"), ("github", "acme/site")}
+assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth"}) == {"gitlab"}
+assert greenlight.down_forges(_two, {("gitlab", "acme/widgets"): "auth", ("github", "acme/site"): "not_found"}) == {"gitlab"}
+assert greenlight._carry_forward({"mr": {"iid": 1}}, "auth", True) == {"mr": {"iid": 1}}
+# an auth failure on some repos only (a token renewed mid-scan) rides the 30-minute clock like a blip; a 404 doesn't
+assert greenlight._carry_forward({"mr": {"iid": 1}}, "auth", False) == {"mr": {"iid": 1}}
+assert greenlight._carry_forward({"mr": {"iid": 1}}, "not_found", False) is None
+assert not greenlight.stale_forge_row(_row, None, "auth").get("_stale_lasting")  # quiet until it lasts
+with mock.patch.object(greenlight, "gl_all", side_effect=greenlight._cmd_error("x: 401", tool="glab", msg_class="auth", rc=1)), \
+        mock.patch.object(greenlight, "gh_open_prs", side_effect=greenlight._cmd_error("x: 404", tool="gh", msg_class="not_found", rc=1)), \
+        mock.patch.object(greenlight, "ping"):
+    _failed = greenlight.list_projects(_two, notify=True)[4]  # GitHub answered: not every forge is down, so no raise
+assert _failed == {("gitlab", "acme/widgets"): "auth", ("github", "acme/site"): "not_found"}, _failed
+# glab off PATH is "missing" (this machine), never "not_found" (a gone repo): rows ride it out, the scan says so
+with mock.patch.object(greenlight.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory")):
+    try:
+        greenlight.run(["glab", "api", "projects"])
+        raise AssertionError("must fail")
+    except RuntimeError as e:
+        assert e._gl_class == "missing", e._gl_class
+assert "missing" in greenlight.RETRYABLE_FORGE_CLASSES and "missing" in greenlight.FORGE_OUTAGE_CLASSES
+# ... but a cwd that no longer exists (a worktree removed mid-run) is not a missing CLI
+try:
+    greenlight.run(["glab", "mr", "create"], cwd=os.path.join(STATE, "gone-worktree"))
+    raise AssertionError("must fail")
+except RuntimeError as e:
+    assert e._gl_class != "missing", e._gl_class
+# a one-workspace scan that can't read its repo fails, but leaves the dashboard footer (scan_error.json) alone
+(STATE / "scan_error.json").unlink(missing_ok=True)
+with mock.patch.object(greenlight, "scan", side_effect=greenlight._cmd_error("glab: 404", tool="glab", msg_class="not_found")):
+    with contextlib.suppress(RuntimeError):
+        greenlight.scan_cli("scan", workspace="ws-a")
+    assert not (STATE / "scan_error.json").exists()
+    with contextlib.suppress(RuntimeError):
+        greenlight.scan_cli("scan")
+    assert (STATE / "scan_error.json").exists(), "a full scan's failure still reaches the footer"
+(STATE / "scan_error.json").unlink(missing_ok=True)
+import bughunt_diag  # noqa: E402
+assert "busy" in bughunt_diag.TRANSIENT_CLASSES, "slot contention is transient, not a bug to file"
 
 # orchestrate: a stale row is skipped in plan(), refused in act(), and never pinged about
 stale_row = {"id": "id-x", "name": "x", "path": "/x", "project": "acme/gadgets", "forge": "gitlab", "goal": "Merge !3: x",
@@ -379,6 +672,15 @@ with mock.patch.object(orchestrate, "keyed", side_effect=lambda rows, migrate=Tr
 with mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), mock.patch.object(greenlight, "ping") as pinged:
     orchestrate.phase_me([stale_row | {"next": {"step": "merge", "owner": "me", "action": "merge?"}}], {})
 assert not pinged.called
+assert orchestrate.me_ping_skipped(stale_row)  # a carried blip: never asked about
+_lasting = stale_row | {"next": {"step": "error", "owner": "me", "action": "greenlight couldn't list this repo's MRs (not_found)"},
+                        "mr": None, "_mr_inconclusive": True, "_stale_lasting": True}
+assert not orchestrate.me_ping_skipped(_lasting)  # a repo that stays unreadable: the owner hears about it
+_blip = {k: v for k, v in _lasting.items() if k != "_stale_lasting"}
+assert orchestrate.me_ping_skipped(_blip)  # a fresh 429 error row (nothing to carry) or a down forge's row: quiet
+assert orchestrate.me_ping_skipped({"_card_error": True, "next": {"step": "error"}})
+# a per-MR failure that won't clear by itself is asked about even when the card had an MR (_mr_inconclusive)
+assert not orchestrate.me_ping_skipped({"_mr_inconclusive": True, "_stale_lasting": True, "next": {"step": "error"}})
 
 # precheck: a stale actionable row doesn't wake a paid tick
 with mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
@@ -482,6 +784,12 @@ with (STATE / "scan.lock").open("a+") as fh:
         greenlight.scan(workspace="ws-a")
     assert scanned.call_args.kwargs["only"] == "ws-a"
     fcntl.flock(fh, fcntl.LOCK_UN)
+# a precheck waits less for the lock: its wait plus its own scan must fit auto.py's 300 s precheck timeout
+with mock.patch.object(greenlight, "scan", return_value={"rows": []}) as scanned:
+    greenlight.scan_cli("precheck")
+    assert scanned.call_args.kwargs["flight_wait"] == greenlight.PRECHECK_FLIGHT_WAIT < 300
+    greenlight.scan_cli("scan")
+    assert "flight_wait" not in scanned.call_args.kwargs  # scan()'s own 600 s default
 print("single-flight ok")
 
 # ---- forge calls from cleanup, audit and orchestrate go through greenlight.run()
@@ -608,6 +916,42 @@ with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}), \
     wake_sleep.set()
     t1.join(5)
 assert res1 == ["first-ok"] and second_done.is_set()
+# every slot held past the wait: the call never runs unthrottled; it tries SLOT_BUSY_TRIES times (no extra sleep, no
+# 429 budget spent) and fails as "busy" (this machine's queue, never a forge outage), far inside auto.py's 300 s kill
+held = []
+greenlight._backoff["spent"] = 0.0
+with mock.patch.dict(greenlight.CONFIG, {"forge_concurrency": 1}):
+    held.append(greenlight._try_slot(STATE / "forge_slots", 1))
+    assert held[0] is not None
+    try:
+        t0 = time.monotonic()
+        with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out="ran")) as ran, \
+                mock.patch.object(greenlight.time, "sleep", wraps=time.sleep) as slept, \
+                mock.patch.object(greenlight, "forge_slot", wraps=greenlight.forge_slot) as slots:
+            greenlight.run(["glab", "api", "projects"], timeout=0.1)
+        raise AssertionError("must not run without a slot")
+    except RuntimeError as e:
+        assert e._gl_class == "busy" and not ran.called, "ran without a forge slot"
+        assert slots.call_count == greenlight.SLOT_BUSY_TRIES, slots.call_count
+        assert "busy" in greenlight.RETRYABLE_FORGE_CLASSES and "busy" not in greenlight.FORGE_OUTAGE_CLASSES
+        assert all(c.args[0] <= 0.05 for c in slept.call_args_list), "no backoff sleep after a slot wait"
+        assert time.monotonic() - t0 < 0.1 * greenlight.SLOT_BUSY_TRIES + 1 and greenlight._backoff["spent"] == 0.0
+        assert greenlight._slots["starved"]
+        # once starved, the next call in this process tries once with a short wait: waits don't stack per project
+        with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out="ran")), \
+                mock.patch.object(greenlight, "forge_slot", wraps=greenlight.forge_slot) as slots2, \
+                mock.patch.object(greenlight, "_try_slot", return_value=None), contextlib.suppress(RuntimeError):
+            greenlight.run(["glab", "api", "projects"], timeout=45)
+        assert slots2.call_count == 1 and slots2.call_args.kwargs["wait"] == 5.0, slots2.call_args
+        # ... and the first call that gets a slot again clears it: a long-lived dash.py isn't stuck failing fast
+        os.close(held.pop())
+        with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out="ok")):
+            assert greenlight.run(["glab", "api", "projects"], timeout=45) == "ok"
+        assert not greenlight._slots["starved"]
+    finally:
+        for fd in held:
+            os.close(fd)
+greenlight._backoff["spent"] = 0.0
 print("forge concurrency ok")
 
 # ---- http_status, "no such host" classification, doctor() cmd tracing, and scan_ws op
@@ -724,6 +1068,32 @@ with fake_forge():
         res2 = greenlight.scan(save=False)
     assert rows_by_name(res2)["ws-b"]["mr"] is None and rows_by_name(res2)["ws-b"]["next"]["step"] == "error"
     assert not rows_by_name(res2)["ws-b"].get("_stale_forge")
+    # ... and the same 30-minute bound: one MR whose details keep timing out stops showing its old facts
+    with mock.patch.object(greenlight, "mr_details", side_effect=flaky_details), \
+            mock.patch.object(greenlight, "_previous_scan", return_value=({}, {r["id"]: r | {"_stale_since": int(time.time()) - 3600}
+                                                                             for r in res["rows"]})):
+        res3 = greenlight.scan(save=False)
+    b3 = rows_by_name(res3)["ws-b"]
+    assert b3["mr"] is None and b3["next"]["owner"] == "me" and b3["_stale_class"] == "rate_limit" and b3["_stale_lasting"], b3
+    assert b3["_stale_since"] < time.time() - 3000  # the failure's start, kept
+    # an auth failure on one MR's details (a token renewed mid-scan) rides the stale clock: carried, not asked at once
+    def auth_details(project, iid, forge="gitlab"):
+        if (project, iid) == ("acme/widgets", 2):
+            raise greenlight._cmd_error("glab api ...: 401 Unauthorized", tool="glab", msg_class="auth", rc=1, err="401")
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=auth_details):
+        b4 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b4["_stale_forge"] and b4["_stale_class"] == "auth" and not b4.get("_stale_lasting"), b4
+
+    def odd_details(project, iid, forge="gitlab"):  # a reply nothing recognises (a proxy's error page)
+        if (project, iid) == ("acme/widgets", 2):
+            raise greenlight._cmd_error("glab api ...: <html>bad</html>", tool="glab", msg_class="other", rc=1, err="<html>")
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=odd_details):
+        b5 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b5["_stale_forge"] and b5["_stale_class"] == "other" and not b5.get("_stale_lasting"), b5
 print("per-row stale fallback ok")
 
 # ---- whole-forge outage pings (@gitlab-down): pings once on auth/outage even if GitHub is up, auto-resolves, re-pings within 24h

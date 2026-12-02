@@ -134,20 +134,38 @@ PLAN_RE = re.compile(r"^Plan:")  # planning-only workspace goal: never driven au
 # Old /workspaces status lines ("Rebase !42 — dispatched 2026-01-13") aren't goals.
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")
 TRANSIENT_RE = re.compile(r"\b50[0234]\b|bad gateway|service unavailable|gateway time-?out|timed? ?out|"
-                          r"connection (?:reset|refused)|unexpected EOF|TLS handshake|\b429\b|too many requests|"
-                          r"rate.?limit", re.I)
+                          r"connection (?:reset|refused)|unexpected EOF|TLS handshake", re.I)
 # A forge said "slow down": the request wasn't processed, so even a write is safe to send again after a wait.
-RATE_LIMIT_RE = re.compile(r"\b429\b|too many requests|rate.?limit", re.I)
+# Specific phrases only (plus a parsed 429 status, see is_rate_limited): glab/gh echo the URL, so a bare "429" or
+# "rate.?limit" would match MR !429 or a repo named rate-limiter and resend a write.
+RATE_LIMIT_RE = re.compile(r"too many requests|rate limit (?:exceeded|reached)|exceeded (?:a|the|your) (?:secondary )?rate limit|"
+                           r"secondary rate limit|API rate limit|requested too many times|(?:^|\s):\s*429\b", re.I)
+# A URL up to (not including) the ": " go-gitlab puts before the status: `POST https://…/merge: 429 {message: …}`
+URL_RE = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
+# Quoted repo/branch names ('acme/x', "fix-429": no spaces, so contractions and quoted messages stay) and !N / #N refs
+FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
+# gh offline, and Go's dropped connection on the RAW stderr (`Get "https://…": EOF`, `Post https://…: read tcp …: EOF`):
+# a method and a URL before the EOF, so "could not prompt: EOF" or a config parser's EOF stay local failures
+REPO_PATH_RE = re.compile(r"(?<![\w.-])[\w.-]+(?:/[\w.-]+)+")  # owner/repo (and group/sub/repo) paths
+SCRUB_MAX_CHARS = 16384  # cap forge stderr inspected by scrub()/forge_class() so oversized error bodies stay bounded
+OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|GOAWAY|stream error: stream ID|"
+                        r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\"?https?://\S+?\"?:\s.*\bEOF\s*$", re.I | re.M)
+STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
+                504: "transient"}
 RETRY_AFTER_RE = re.compile(r"retry.?after\W{0,3}(\d{1,4})", re.I)  # "Retry-After: 12" when the tool prints headers
 HTTP_STATUS_RE = re.compile(
     r"\bHTTP(?:/[\d.]+)?\s+([45]\d\d)\b|\bstatus(?:\s+code)?[:\s]+([45]\d\d)\b|"
     r"\b([45]\d\d)\s+(?:Too Many Requests|Bad Gateway|Service Unavailable|Gateway Time-?out|"
-    r"Unauthori[sz]ed|Forbidden|Not Found|Conflict|Internal Server Error)\b", re.I,
+    r"Unauthori[sz]ed|Forbidden|Not Found|Conflict|Internal Server Error|Method Not Allowed|Gone|Bad Request|"
+    r"Unprocessable Entity|Request Time-?out)\b|"
+    r":\s*([45]\d\d)\s*\{", re.I,  # go-gitlab: `POST <url>: 405 {message: …}`, `glab: 520 {message: …}`
 )
 FORGE_TOOLS = frozenset({"glab", "gh"})
 RATE_LIMIT_TRIES = 6  # tries for a rate-limited forge call, whatever the caller asked for
 RATE_LIMIT_MAX_WAIT = 30.0  # one wait's cap, Retry-After included
 RATE_LIMIT_BUDGET = 120.0  # all rate-limit waits in one process (summed across threads): a precheck under auto.py's 300 s timeout must not sleep it out
+PRECHECK_FLIGHT_WAIT = 150.0  # a precheck queued behind a scan, so its wait plus its own scan usually fit auto.py's 300 s
+#                               kill (forge slots starved by other processes can still add up to ~2 min)
 _backoff = {"spent": 0.0}
 _backoff_lock = threading.Lock()
 # Order matters in the report: who needs to act, most urgent first.
@@ -190,6 +208,44 @@ def _spend_backoff(secs):
         return True
 
 
+def scrub(err):
+    """stderr without the names a forge CLI echoes (URLs, quoted repos and branches, !N / #N): a repo called
+    login-service or MR !429 mustn't decide a failure's class or whether it's retried."""
+    return FORGE_NAME_RE.sub(" ", URL_RE.sub(" ", (err or "")[:SCRUB_MAX_CHARS]))
+
+
+def is_rate_limited(err):
+    """A forge's own "slow down" (HTTP 429 or its rate-limit wording), judged on scrub(stderr)."""
+    bare = scrub(err)
+    return _http_status(bare) == 429 or bool(RATE_LIMIT_RE.search(bare))
+
+
+def forge_class(err):
+    """A failure's class from scrub(stderr): its HTTP status when it prints one, else its wording (diag's classes,
+    except that only is_rate_limited() says rate_limit: a repo called rate-limiter mustn't)."""
+    raw = (err or "")[:SCRUB_MAX_CHARS]
+    bare = scrub(raw)
+    code = _http_status(bare)
+    if code in STATUS_CLASS:
+        return STATUS_CLASS[code]
+    if code and code >= 500:  # 501, 505, Cloudflare's 520-524: the forge's front end, not the request
+        return "transient"
+    if code == 408:
+        return "timeout"
+    if code and 400 <= code < 500 and code != 403:  # 400, 405, 410, 422...: the forge answered and said no (403: auth or rate)
+        # an OAuth 400 ({"error":"invalid_grant"}: quoted, so judged with only URLs removed) is the login failing
+        return "auth" if re.search(r"invalid_grant|invalid_token|bad credentials", URL_RE.sub(" ", raw), re.I) \
+            else "rejected"
+    if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
+        return "not_found"
+    if OFFLINE_RE.search(raw):  # gh offline prints only "error connecting to api.github.com"
+        return "network"
+    if is_rate_limited(raw):
+        return "rate_limit"
+    words = REPO_PATH_RE.sub(" ", bare)  # unquoted names too (acme/token-svc): only the message's own words count
+    return next((c for c, r in diag.CLASS_RES if c != "rate_limit" and r.search(words)), "other")
+
+
 def _http_status(err):
     """Extract a 4xx/5xx HTTP status integer from tool stderr for diag spans, or None."""
     m = HTTP_STATUS_RE.search(err or "")
@@ -212,6 +268,10 @@ def _try_slot(slot_dir, cap):
     return None
 
 
+class SlotBusy(RuntimeError):
+    """forge_slot waited out its timeout: the command never ran."""
+
+
 @contextlib.contextmanager
 def forge_slot(tool, wait=60.0):
     """Cross-process concurrency cap for glab/gh: at most `forge_concurrency` live forge calls at once across all
@@ -232,10 +292,13 @@ def forge_slot(tool, wait=60.0):
         try:
             fd = _try_slot(slot_dir, cap)
         except OSError:
-            break
-        if fd is not None or time.monotonic() - t0 > wait:
-            break
-        time.sleep(0.05)
+            break  # the slot files themselves are broken: run unthrottled rather than not at all
+        if fd is not None:
+            _slots["starved"] = False
+        elif time.monotonic() - t0 > wait:
+            raise SlotBusy(f"{tool}: all {cap} forge slots busy for {wait:.0f}s")  # nothing was sent: safe to retry
+        else:
+            time.sleep(0.05)
     try:
         yield
     finally:
@@ -246,47 +309,77 @@ def forge_slot(tool, wait=60.0):
                 os.close(fd)
 
 
+SLOT_BUSY_TRIES = 2  # a call that found every forge slot busy this many times fails (class busy): local contention, not a 429
+_slots = {"starved": False}  # while calls in this process starve, later ones try once, briefly (waits mustn't stack per
+#                              project); the first call that gets a slot clears it
+
+
 def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
+    """One command with retries. `tries` bounds timeouts and transient failures (a write passes 1: never resent once it
+    may have landed). A forge's 429 means nothing was processed, so it gets its own RATE_LIMIT_TRIES and never widens
+    the caller's limit; every forge slot busy (nothing sent either) gets SLOT_BUSY_TRIES, with no extra sleep."""
     tool = Path(cmd[0]).name
-    i, limit = 0, max(1, tries)
-    slot_wait = min(float(timeout or 60), 60.0)
+    fails = limited = busy = 0
+    starved = _slots["starved"]
+    slot_wait = min(float(timeout or 60), 5.0 if starved else 60.0)
     while True:
-        d["tries"] = i + 1
+        d["tries"] = fails + limited + busy + 1
         d.pop("rc", None), d.pop("msg_class", None), d.pop("http_status", None)  # an earlier try's failure isn't this one's
-        err, rate = "", False
         try:
             with forge_slot(tool, wait=slot_wait):
                 p = subprocess.run(bins.argv(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    timeout=timeout, cwd=cwd, pass_fds=tuple(pass_fds or ()))
+        except SlotBusy as e:
+            busy += 1
+            d["slot_busy"] = busy
+            if busy >= (1 if starved else SLOT_BUSY_TRIES):
+                _slots["starved"] = True
+                d["msg_class"] = "busy"
+                raise _cmd_error(f"{' '.join(cmd)}: {e}", tool=tool, msg_class="busy") from None
+            continue  # it already waited slot_wait
         except subprocess.TimeoutExpired as e:
-            if i >= limit - 1:
+            fails += 1
+            if fails >= max(1, tries):
                 e._gl_tool = tool  # type: ignore[attr-defined]
                 raise
-        except OSError as e:
-            cls = diag.classify(e)
+            time.sleep(retry_wait(fails - 1))
+            continue
+        except OSError as e:  # glab/gh not on PATH is "missing", never the forge's "not_found" (a gone repo)
+            gone_cwd = cwd is not None and not os.path.isdir(cwd)  # a deleted cwd isn't a missing CLI (nor its path's words)
+            cls = "other" if gone_cwd else "missing" if tool in FORGE_TOOLS and isinstance(e, FileNotFoundError) \
+                else diag.classify(e)
             d.update(msg_class=cls)
             raise _cmd_error(f"{cmd[0]}: {e.strerror or type(e).__name__}", tool=tool, msg_class=cls) from None
+        if p.returncode == 0:
+            return p.stdout
+        err, cls = _failed_try(p, d)
+        failure = _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class=cls,  # orca's JSON error puts its cause last
+                             rc=p.returncode, err=err[:2000])
+        if tool in FORGE_TOOLS and is_rate_limited(err):
+            limited += 1
+            d["rate_limited_tries"] = limited
+            wait = retry_wait(limited - 1, err, True)
+            if limited >= RATE_LIMIT_TRIES or not _spend_backoff(wait):
+                d["backoff_spent"] = limited < RATE_LIMIT_TRIES or None
+                d["msg_class"] = failure._gl_class = "rate_limit"  # type: ignore[attr-defined]
+                raise failure
         else:
-            if p.returncode == 0:
-                return p.stdout
-            err = (p.stderr or p.stdout).strip()
-            cls = diag.classify(err)
-            d.update(rc=p.returncode, msg_class=cls)  # the class of stderr, not the message (it has argv)
-            if (code := _http_status(err)) is not None:
-                d["http_status"] = code
-            rate = tool in FORGE_TOOLS and bool(RATE_LIMIT_RE.search(err))
-            if rate:
-                d["rate_limited_tries"] = d.get("rate_limited_tries", 0) + 1
-                limit = max(limit, RATE_LIMIT_TRIES)
-            if i >= limit - 1 or not TRANSIENT_RE.search(err):
-                raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class=cls,  # orca's JSON error puts its cause last
-                                 rc=p.returncode, err=err[:2000])
-        wait = retry_wait(i, err, rate)
-        if rate and not _spend_backoff(wait):
-            d["backoff_spent"] = True
-            raise _cmd_error(f"{' '.join(cmd)}: {err[:2000]}", tool=tool, msg_class="rate_limit", rc=p.returncode, err=err[:2000])
+            fails += 1
+            if fails >= max(1, tries) or not (TRANSIENT_RE.search(scrub(err)) or
+                                              tool in FORGE_TOOLS and cls in ("transient", "timeout", "network")):
+                raise failure
+            wait = retry_wait(fails - 1)
         time.sleep(wait)
-        i += 1
+
+
+def _failed_try(p, d):
+    """A nonzero exit's stderr and its class (judged without URLs), noted on the span. -> (err, class)"""
+    err = (p.stderr or p.stdout).strip()
+    cls = forge_class(err)  # a repo named login-service or MR !429 isn't auth or a rate limit
+    d.update(rc=p.returncode, msg_class=cls)  # the class of stderr, not the message (it has argv)
+    if (code := _http_status(err)) is not None:
+        d["http_status"] = code
+    return err, cls
 
 
 def _ensure_state_dir():
@@ -1266,6 +1359,7 @@ def mr_details(project, iid, forge="gitlab"):
 
 # ---- incremental scans: an MR whose listing fingerprint hasn't moved reuses its cached details
 MR_CACHE = "mr_cache.json"
+GITHUB_CACHE_TTL = 120  # GitHub's listing can't see the base moving (mergeStateStatus is too costly to list): reuse briefly
 LIVE_PIPELINE = frozenset({"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"})
 LIVE_MERGE_STATUS = frozenset({"checking", "unchecked", "ci_still_running", "approvals_syncing", "preparing"})
 
@@ -1275,7 +1369,10 @@ def mr_fingerprint(listed):
     if not isinstance(listed, dict):
         return None
     if listed.get("updatedAt"):  # gh_open_prs
-        return ["github", listed["updatedAt"], listed.get("headRefOid"), bool(listed.get("isDraft")), listed.get("baseRefName")]
+        # GitHub doesn't bump updatedAt when a review lands, so that's listed too. Nor when the base moves (BEHIND/DIRTY),
+        # but mergeStateStatus is computed per PR and times out 500-PR listings: GITHUB_CACHE_TTL bounds that instead.
+        return ["github", listed["updatedAt"], listed.get("headRefOid"), bool(listed.get("isDraft")), listed.get("baseRefName"),
+                listed.get("reviewDecision")]
     if not listed.get("updated_at"):
         return None
     ms = listed.get("milestone")
@@ -1290,9 +1387,12 @@ def mr_fingerprint(listed):
     ]
 
 
-def mr_reusable(mr):
-    """A cached MR is reusable only when nothing in it moves on its own: no pipeline or merge check still running."""
+def mr_reusable(mr, forge=None):
+    """A cached MR is reusable only when nothing in it moves on its own: no pipeline or merge check still running.
+    On GitHub a failed run can be re-run without changing the PR listing, so failed CI is always refetched there."""
     pl = (mr or {}).get("head_pipeline") or {}
+    if forge == "github" and pl.get("status") == "failed":
+        return False
     return (mr or {}).get("state") == "opened" and pl.get("status") not in LIVE_PIPELINE and \
         (mr or {}).get("detailed_merge_status") not in LIVE_MERGE_STATUS
 
@@ -1332,7 +1432,7 @@ class MrCache:
             self.seen.add(k)
             e = self.entries.get(k)
             if self.refresh or not fp or not isinstance(e, dict) or e.get("fp") != fp or \
-                    time.time() - float(e.get("at") or 0) > self.ttl:
+                    time.time() - float(e.get("at") or 0) > (min(self.ttl, GITHUB_CACHE_TTL) if forge == "github" else self.ttl):
                 self.misses += 1
                 return None
             self.hits += 1
@@ -1342,7 +1442,7 @@ class MrCache:
         k = self.key(forge, project, iid)
         with self.lock:
             self.seen.add(k)
-            if fp and mr_reusable(mr):
+            if fp and mr_reusable(mr, forge):
                 entry = {"fp": fp, "at": time.time(), "mr": json.loads(json.dumps(mr))}
                 self.entries[k] = entry
                 self.written[k] = entry
@@ -1352,9 +1452,10 @@ class MrCache:
                 self.written.pop(k, None)
                 self.deleted.add(k)
 
-    def save(self, prune=True):
-        """Write the cache under mr_cache.lock; prune=True (a full scan) drops MRs no longer listed open, while
-        prune=False merges only this scan's updates into the current file so concurrent scans don't clobber each other."""
+    def save(self, prune=True, spare=()):
+        """Write the cache under mr_cache.lock; prune=True (a full scan) drops MRs no longer listed open, except under
+        `spare` ((forge, project) pairs whose listing failed, so nothing about them is known), while prune=False merges
+        only this scan's updates into the current file so concurrent scans don't clobber each other."""
         with self.lock:
             snap_entries = dict(self.entries)
             snap_seen = set(self.seen)
@@ -1366,7 +1467,8 @@ class MrCache:
             with (STATE / "mr_cache.lock").open("a+") as lf:
                 fcntl.flock(lf, fcntl.LOCK_EX)
                 if prune:
-                    keep = {k: e for k, e in snap_entries.items() if k in snap_seen}
+                    kept = tuple(self.key(f, p, "") for f, p in spare)
+                    keep = {k: e for k, e in snap_entries.items() if k in snap_seen or k.startswith(kept)}
                     out = {"scans": scans, "mrs": keep}
                 else:
                     try:
@@ -1430,7 +1532,7 @@ def gh(*args):
 
 def gh_open_prs(project):
     return gh("pr", "list", "-R", project, "--state", "open", "--limit", "500",
-              "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft")
+              "--json", "number,headRefName,baseRefName,closingIssuesReferences,updatedAt,headRefOid,isDraft,reviewDecision")
 
 
 def mr_state(forge, project, iid):
@@ -2274,7 +2376,14 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
-RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network"})
+FORGE_ANSWERED = frozenset({"not_found", "conflict", "rejected"})  # failures only a reachable forge returns
+# Carried forward as a blip; "missing" (glab/gh not on PATH) too: the repo's facts didn't change, this machine did.
+RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy", "missing"})
+# A whole forge failing this way is down, not one repo gone; "busy" (every local forge slot taken) is this machine's queue.
+FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
+# Failures a repo's row rides out (carried, quiet) for stale_forge_max_secs when its forge isn't down: the blips, and an
+# auth failure on some repos only (a token renewed partway through a scan). The rest (404, rejected) are lasting at once.
+STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "other"}  # other: a forge reply nothing recognises (a proxy page)
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -2305,29 +2414,55 @@ def _sync_forge_outage_pings(pairs, failed):
         label = SCAN_TOOLS.get(tool, forge.capitalize())
         key = f"@{forge}-down"
         classes = [failed[p] for p in fpairs if p in failed]
-        if len(classes) == len(fpairs):
+        answered = len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)  # a listing or a 4xx got through
+        if forge_down(classes, len(fpairs)):
             if key not in open_pings:
-                cls = "auth" if "auth" in classes else classes[0]
+                cls = _outage_class(classes)
                 why = SCAN_WHY.get(cls, "unreachable")
                 fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else SCAN_FIX_CLASS.get(cls, "check your connection, then ↻")
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True)
-        elif key in open_pings:
+        elif key in open_pings and answered:  # busy slots, a missing glab or a local crash alone prove nothing
             with contextlib.suppress(Exception):
                 resolve(key, f"{label} is responding again")
 
 
-def list_projects(pairs, notify=False):
+def forge_down(classes, total):
+    """Every one of `total` listings failed with `classes`, and the forge looks down: its login failed (GitLab 404s
+    private repos to a bad token, so a 404 beside an auth failure doesn't clear it), or an outage class with no answer
+    (404, 4xx, conflict) from the forge at all."""
+    return bool(classes) and len(classes) == total and (
+        "auth" in classes or not any(c in FORGE_ANSWERED for c in classes) and any(c in FORGE_OUTAGE_CLASSES for c in classes))
+
+
+def down_forges(pairs, failed):
+    """The forges whose every listing failed the forge_down() way this scan."""
+    out = set()
+    for forge in {f for f, _ in pairs}:
+        fp = [p for p in pairs if p[0] == forge]
+        if forge_down([failed[p] for p in fp if p in failed], len(fp)):
+            out.add(forge)
+    return out
+
+
+def _outage_class(classes):
+    """The class a down forge is reported under: auth first (it has a fix), else the first outage class."""
+    return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
+
+
+def list_projects(pairs, notify=False, strict=False):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
-    good state, flagged `_stale_forge`. When every listing fails the forge is down for this scan, and that still raises."""
+    good state, flagged `_stale_forge` (or, for a lasting failure, an error row). When every listing fails it raises if the
+    forge looks down (an outage class: auth, network, 429, 5xx, timeout, missing tool) or when `strict` (a one-workspace
+    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead."""
     open_by_branch: dict = {}
     closes: dict = {}
     milestones: dict = {}
     listed: dict = {}
     failed: dict = {}
-    first = None
+    errors: dict = {}
     for forge, proj in sorted(pairs):
         try:
             if forge == "github":
@@ -2341,8 +2476,10 @@ def list_projects(pairs, notify=False):
                     open_by_branch[(proj, m["source_branch"])] = m["iid"]
                     listed[(proj, m["iid"])] = m
         except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
-            failed[(forge, proj)] = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else "other")
-            first = first or e
+            failed[(forge, proj)] = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
+                                                                      "other" if getattr(e, "_gl_tool", None) in FORGE_TOOLS else
+                                                                      "local")  # a code bug or bad output here: asked at once
+            errors[(forge, proj)] = e
             diag.event("forge_listing", forge=forge, ok=False, msg_class=failed[(forge, proj)])
             continue
         try:
@@ -2351,15 +2488,22 @@ def list_projects(pairs, notify=False):
             milestones[proj] = None
     if notify and pairs:
         _sync_forge_outage_pings(pairs, failed)
-    if first is not None and len(failed) == len(pairs):
-        raise first
+    down = [c for c in failed.values() if c in FORGE_OUTAGE_CLASSES]
+    forges = {f for f, _ in pairs}
+    if failed and len(failed) == len(pairs) and (strict or forges <= down_forges(pairs, failed)):
+        # the forge is down (or the login is), or a strict one-workspace scan (the push gate) couldn't read its repo:
+        # fail loudly; a full scan where every repo 404s shows per-row errors instead
+        cls = _outage_class(down) if down else None
+        raise next(e for k, e in errors.items() if cls is None or failed[k] == cls)
     return open_by_branch, closes, milestones, listed, failed
 
 
-def stale_forge_row(r, prev, cls, roster=None, reason=None):
+def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=False):
     """A row whose forge read failed this scan: the last good row's MR facts, next step and stage carried forward,
     flagged `_stale_forge` (so nothing automated merges, dispatches or pings on it) and without `next.cmd`. The owner is
-    kept, so a blip doesn't close the workspace's open question (close_stale)."""
+    kept, so a blip doesn't close the workspace's open question (close_stale). Without a last good row it's an owner-`me`
+    error row saying why. `since` (from _alone_since) starts the stale_forge_max_secs clock; `down`: its whole forge is
+    down this scan, which never ages a row (the outage ping speaks for it)."""
     out = dict(r)
     if isinstance(prev, dict) and isinstance(prev.get("next"), dict):
         for k in ("mr", "life", "branch_gone", "_base_next", "card", "_revisit"):
@@ -2368,13 +2512,23 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None):
         out["next"] = {k: v for k, v in prev["next"].items() if k != "cmd"}
         if isinstance(out.get("_base_next"), dict):
             out["_base_next"].pop("cmd", None)
-    else:
-        out["mr"] = None
-        action = reason or (f"greenlight couldn't list this repo's {'PRs' if r.get('forge') == 'github' else 'MRs'} ({cls}); "
-                            "it tries again on the next scan")
+    else:  # the action stays the same scan to scan: it keys the owner-me ping (the age is in _stale_since, the class in
+        out["mr"] = None  # _stale_class: a blip's class flips between 429, 5xx and timeouts, so it isn't in the text)
+        what = "PRs" if r.get("forge") == "github" else "MRs"
+        action = reason or f"greenlight couldn't list this repo's {what}" + (
+            f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         out["life"] = lifestage.now(lifestage.place(out), r["agent"]["state"], False, lifestage.block_of(out, roster or {}),
                                     r["agent"].get("asking"))
+    out["_stale_since"] = since or int(time.time())
+    if reason is None:
+        out["_stale_repo"] = True  # the repo's listing failed (every workspace on it alike), not one MR
+    if down:
+        out["_stale_down"] = True
+    limit = float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS))
+    if out["next"].get("step") == "error" and not down and (
+            cls not in STALE_CLOCK_CLASSES or time.time() - out["_stale_since"] > limit):
+        out["_stale_lasting"] = True  # won't clear by itself: phase_me asks the owner (a blip, or a down forge, doesn't)
     out["_stale_forge"], out["_stale_class"] = True, cls
     return out
 
@@ -2507,7 +2661,9 @@ def _scan_done_file():
 
 
 def _reusable_scan(asked, waited, asked_ns=None, clock=None):
-    """last.json, when a full saved scan finished while we queued for the lock or within scan_fresh_secs; else None."""
+    """last.json, when a full saved scan finished while we queued for the lock or within scan_fresh_secs; else None.
+    That scan began before we asked (we queued behind it), so its facts can be one scan older than our trigger: the
+    price of single-flight. A caller that must see its own change first passes reuse=False (--fresh)."""
     try:
         done = json.loads(_scan_done_file().read_text())
         last = json.loads((STATE / "last.json").read_text())
@@ -2558,7 +2714,7 @@ def scan_flight(wait=600.0):
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def scan(save=True, workspace=None, reuse=True, _backfill_retries=0):
+def scan(save=True, workspace=None, reuse=True, _backfill_retries=0, flight_wait=600.0):
     """Facts + next step per workspace. Full scans are single-flight (scan_flight): one queued behind another reuses the
     result it just saved (reuse=False never does, and also bypasses MrCache). workspace=<path|id|name> scans only that
     row (fresh) and merges it into last.json."""
@@ -2567,7 +2723,7 @@ def scan(save=True, workspace=None, reuse=True, _backfill_retries=0):
     if getattr(_flight, "held", False):  # already inside a scan in this thread
         return _scan(save=save, fresh=not reuse, _backfill_retries=_backfill_retries)
     asked, asked_ns, clock = time.time(), time.monotonic_ns(), scan_clock_id()
-    with scan_flight() as waited:
+    with scan_flight(wait=flight_wait) as waited:
         if reuse and (hit := _reusable_scan(asked, waited, asked_ns=asked_ns, clock=clock)) is not None:
             diag.event("scan_reused", waited=waited)
             return hit
@@ -2776,10 +2932,16 @@ class RowScanner:
             agent_overlay(r, self.terminals)
         except Exception as e:
             retryable, cls = _retryable_forge_error(e)
+            if not retryable and getattr(e, "_gl_tool", None) in FORGE_TOOLS and \
+                    (getattr(e, "_gl_class", None) or "other") in STALE_CLOCK_CLASSES:  # a token renewed mid-scan, a
+                retryable, cls = True, getattr(e, "_gl_class", None) or "other"  # proxy page: ride the stale clock
             if retryable:  # 429, 5xx, timeout or network blip: carry the last good row forward instead of blanking MR
-                return stale_forge_row(r, self.prev_rows.get(r["id"]), cls, self.roster,
-                                       reason=f"greenlight couldn't evaluate ({cls}): {e}")
-            r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"}
+                prev = self.prev_rows.get(r["id"])  # bounded like a listing failure: one MR's details failing for good
+                return stale_forge_row(r, _carry_forward(prev, cls), cls, self.roster,  # turns into an error row that says so
+                                       reason="greenlight couldn't evaluate this MR; it tries again on the next scan",
+                                       since=_alone_since(prev))
+            r["mr"], r["next"] = None, {"step": "error", "owner": "me", "action": f"greenlight couldn't evaluate: {e}"[:300]}
+            r["_stale_lasting"] = True  # won't clear by itself: asked even when the card had an MR (_mr_inconclusive)
             life = lifestage.place(r)
         r["life"] = lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), lifestage.block_of(r, self.roster),
                                    r["agent"].get("asking"))
@@ -2822,13 +2984,42 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     prev_list = list(prev_rows.values())
     camps = campaigns.load()
     campaigns.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
-    stale = [stale_forge_row(r, prev_rows.get(r["id"]), failed[(r["forge"], r["project"])], scanner.roster)
-             for r in rows if (r["forge"], r["project"]) in failed]
+    down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
+    stale = [stale_forge_row(r, _carry_forward(p, cls, d), cls, scanner.roster, since=_alone_since(p, d), down=d)
+             for r in rows if (cls := failed.get((r["forge"], r["project"])))
+             for p, d in [(prev_rows.get(r["id"]), r["forge"] in down)]]
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
     scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
     scanner.campaigns = (camps, rows, prev_list)
     return rows
+
+
+STALE_FORGE_MAX_SECS = 1800  # one repo failing alone this long (its forge fine) turns into an error row that says why
+
+
+def _alone_since(prev, forge_is_down=False):
+    """When this repo started failing on its own with a blip: the previous row's `_stale_since`, but only if that row was
+    a carried blip too. Time its forge spent down, or a different (lasting) failure before, doesn't count."""
+    p = prev or {}
+    if forge_is_down or not p.get("_stale_forge") or p.get("_stale_down") or p.get("_stale_class") not in STALE_CLOCK_CLASSES:
+        return None
+    return p.get("_stale_since")
+
+
+def _carry_forward(prev, cls, forge_is_down=False):
+    """The last good row to keep while a listing fails: for a blip (429, 5xx, timeout, network), or while its whole forge
+    is down (an expired login too: the row's facts didn't change, the access did; the outage ping says so). One repo's
+    404 or rejection won't clear by itself, so that row turns into an owner-`me` error that says why."""
+    if (prev or {}).get("next", {}).get("step") == "error":
+        return None  # an error row has no facts to keep: rebuild its diagnosis from this failure
+    if forge_is_down:  # the outage ping speaks for these rows
+        return prev
+    since = _alone_since(prev)
+    limit = float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS))
+    if cls not in STALE_CLOCK_CLASSES or since and time.time() - since > limit:
+        return None  # a lasting failure, or a "blip" that never cleared on its own: say so instead of showing old facts
+    return prev
 
 
 def _finish_rows(rows, prev_rows, only, save):
@@ -2901,14 +3092,14 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
 
     # One open-MR/PR listing per project resolves most branches without per-branch lookups.
     pairs = {(r["forge"], r["project"]) for r in rows}
-    open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None)
+    open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          lifestage.blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, pairs)
     rows = _evaluate_rows(rows, prev_rows, failed, scanner)
-    mr_cache.save(prune=only is None and not failed)
+    mr_cache.save(prune=only is None, spare=failed)
     if diag_d := getattr(_flight, "span", None):
         diag_d.update(mr_cache_hits=mr_cache.hits, mr_cache_misses=mr_cache.misses, stale_projects=len(failed) or None)
     rows = _finish_rows(rows, prev_rows, only, save)
@@ -3342,9 +3533,11 @@ def note(name, text):
 SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca", "orca-ide": "Orca",
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
 SCAN_WHY = {"auth": "login expired", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
+            "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
             "transient": "server error", "permission": "permission denied"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
-SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again",
+SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
+                  "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻"}
 
 
@@ -3433,11 +3626,13 @@ def scan_cli(cmd, workspace=None, reuse=True):
             scan_start_ns = time.time_ns()
             _flight.span = d
             try:
-                res = scan(save=cmd != "precheck", workspace=workspace, reuse=reuse)
+                wait = {"flight_wait": PRECHECK_FLIGHT_WAIT} if cmd == "precheck" else {}  # wait + scan fit auto.py's 300 s
+                res = scan(save=cmd != "precheck", workspace=workspace, reuse=reuse, **wait)
             except WorkspaceNotFound:
                 raise
             except Exception as e:
-                info = scan_failed(e, started_ns=scan_start_ns)
+                if workspace is None:  # one workspace's repo failing isn't the fleet's: no dashboard footer for it
+                    info = scan_failed(e, started_ns=scan_start_ns)
                 raise
             finally:
                 _flight.span = None
@@ -3636,6 +3831,9 @@ def scan_main(argv):
         precheck_cli(res)
     if cmd == "report":
         out = STATE / "report.html"
+        if opts["workspace"]:  # a one-row rescan was merged into last.json: the report still covers every workspace
+            with contextlib.suppress(OSError, ValueError):
+                res = json.loads((STATE / "last.json").read_text())
         out.write_text(report(res))
         print(out)
         return

@@ -702,12 +702,18 @@ def row_for(path):
     return next((r for r in rows if r.get("path") and os.path.realpath(r["path"]) == path), None)
 
 
+def unread_row(row):
+    """The scan couldn't read this row's forge facts: its listing failed (_stale_forge), or evaluating its MR did (an
+    error row with no MR). Either way `mr` can't be trusted to scope the push checks."""
+    return bool(row.get("_stale_forge") or (row.get("next") or {}).get("step") == "error")
+
+
 def push_scan_stale(path, row, execute=False):
     """True when `gate push` would refuse on a stale scan or stale local refs: no goal for this worktree in the last scan, a
     forge MR head or target that moved since it, or (fetchable) origin refs behind the forge. Only ever a reason to refresh;
     the gate's own checks still decide."""
     mr = row.get("mr") or {}
-    if not str(row.get("goal") or "").strip():
+    if not str(row.get("goal") or "").strip() or unread_row(row):  # a forge read failed: its MR facts can't be trusted
         return True
     if not (row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch")):
         return False
@@ -1502,6 +1508,8 @@ def main(argv=None):
                 raise RuntimeError("no fully scoped branch in the latest scan; rescan before opening a draft PR")
             if row.get("mr"):
                 raise RuntimeError("this branch already has a scanned PR; rescan before opening another")
+            if unread_row(row):  # no MR in an unread row isn't "no PR yet"
+                raise RuntimeError("the latest scan couldn't read this branch's PR state; rescan before opening a draft PR")
             branch = (git(path, "symbolic-ref", "--short", "HEAD") or "").strip()
             if branch != row["branch"]:
                 raise RuntimeError("checked-out branch does not match the scanned branch")
@@ -1561,6 +1569,11 @@ def main(argv=None):
         try:
             if not str(row.get("goal") or "").strip():
                 raise RuntimeError(f"no principal goal for {path} in the latest scan")
+            if unread_row(row):  # without its MR facts the gate would skip the head/target/fork checks
+                raise RuntimeError(f"the latest scan couldn't read this workspace's repo ({row['_stale_class']}); fix access or "
+                                   "wait for the forge, then rescan before the push audit" if row.get("_stale_repo") else
+                                   "the latest scan couldn't evaluate this workspace's MR; fix what its row says, then rescan "
+                                   "before the push audit")
             dirty = git(path, "status", "--porcelain=v1", "--untracked-files=all")
             if dirty is None or dirty.strip():
                 raise RuntimeError(f"worktree is not clean in {path}; commit changes before the push audit")
