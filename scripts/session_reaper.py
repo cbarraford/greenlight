@@ -64,7 +64,7 @@ CONFIRM_RE = re.compile(
 )
 BORDER_RE = re.compile(r"^[│┃|\s─━═\-–—╭╮╰╯]+$")
 STATUS_BAR_RE = re.compile(r"^\[.+\]|^[\s•·|─━]+$|\? for shortcuts|esc to |shift\+tab|ctrl\+|auto-?accept|bypass permissions", re.I)
-SEP = "\t"
+SEP = ade_basement.SEP
 
 
 def _pos_mins(val: Any, default: float | None) -> float | None:
@@ -103,23 +103,23 @@ def deleted_cwd(cwd: str) -> bool:
 def list_panes() -> list[dict[str, Any]]:
     """Every non-warm Basement tmux pane with session attachment, window/pane counts, PID, and creation time."""
     fmt = SEP.join((
-        "#{pane_id}", "#{session_name}", "#{pane_current_path}", "#{pane_title}",
+        "#{pane_id}", "#{session_name}", "#{pane_current_path}",
         "#{window_activity}", "#{pane_current_command}", "#{pane_pid}",
         "#{session_attached}", "#{session_windows}", "#{window_panes}",
-        "#{pane_dead}", "#{session_created}",
+        "#{pane_dead}", "#{session_created}", "#{pane_title}",
     ))
     out: list[dict[str, Any]] = []
     for line in ade_basement.tmux("list-panes", "-a", "-F", fmt).splitlines():
-        parts = line.split(SEP)
+        parts = line.split(SEP, 11)
         if len(parts) != 12 or parts[1].startswith("gl-warm-"):
             continue
         def _int(s: str) -> int:
             return int(s) if s.isdigit() else 0
         out.append({
-            "handle": parts[0], "session": parts[1], "cwd": parts[2], "title": parts[3],
-            "at": _int(parts[4]), "cmd": parts[5], "pid": _int(parts[6]),
-            "attached": _int(parts[7]), "windows": _int(parts[8]), "panes": _int(parts[9]),
-            "dead": _int(parts[10]), "created": _int(parts[11]),
+            "handle": parts[0], "session": parts[1], "cwd": parts[2], "title": parts[11],
+            "at": _int(parts[3]), "cmd": parts[4], "pid": _int(parts[5]),
+            "attached": _int(parts[6]), "windows": _int(parts[7]), "panes": _int(parts[8]),
+            "dead": _int(parts[9]), "created": _int(parts[10]),
         })
     return out
 
@@ -229,6 +229,33 @@ def _all_live_descendants(root_pid: int, procs: dict[int, dict[str, Any]], child
     return seen
 
 
+def _walk_to_agent_proc(
+    pane_pid: int,
+    kind: str | None,
+    procs: dict[int, dict[str, Any]],
+    children: dict[int, list[int]],
+    listeners: set[int] | None,
+) -> tuple[int | None, set[int], str]:
+    """Walk single-child wrapper shells to the agent PID; return (agent_pid_or_None, visited, block_reason)."""
+    cur = pane_pid
+    visited = {cur}
+    while not _is_agent_proc(procs[cur], kind):
+        cur_comm = os.path.basename(str(procs[cur].get("comm") or "")).lstrip("-").lower()
+        if not osc.is_bare_shell(cur_comm):
+            return None, visited, f"background process running ({cur_comm or cur})"
+        live_kids = [c for c in children.get(cur, ()) if c in procs and not _is_zombie(procs[c]) and c not in visited]
+        if not live_kids:
+            if kind is not None:
+                return None, visited, "agent process not found under pane"
+            return None, visited, "listening network port" if (listeners and (visited & listeners)) else ""
+        if len(live_kids) > 1:
+            return None, visited, "multiple processes running in pane"
+        nxt = live_kids[0]
+        visited.add(nxt)
+        cur = nxt
+    return cur, visited, ""
+
+
 def has_background_tasks(
     pane_pid: int,
     kind: str | None,
@@ -250,21 +277,9 @@ def has_background_tasks(
     for pid, info in procs.items():
         children.setdefault(int(info.get("ppid") or 0), []).append(pid)
 
-    # Walk down single-child wrapper shells (tmux pane shell -> `$SHELL -lic` -> agent)
-    cur = pane_pid
-    visited = {cur}
-    while not _is_agent_proc(procs[cur], kind):
-        live_kids = [c for c in children.get(cur, ()) if c in procs and not _is_zombie(procs[c]) and c not in visited]
-        if not live_kids:
-            return (False, "") if kind is None else (True, "agent process not found under pane")
-        if len(live_kids) > 1:
-            return True, "multiple processes running in pane"
-        nxt = live_kids[0]
-        comm = os.path.basename(str(procs[nxt].get("comm") or "")).lstrip("-").lower()
-        if not _is_agent_proc(procs[nxt], kind) and not osc.is_bare_shell(comm):
-            return True, f"background process running ({comm})"
-        visited.add(nxt)
-        cur = nxt
+    cur, visited, block_why = _walk_to_agent_proc(pane_pid, kind, procs, children, listeners)
+    if cur is None:
+        return (bool(block_why), block_why)
 
     desc = _all_live_descendants(pane_pid, procs, children)
     # Only child/descendant processes spawned inside the pane count (claude/agy themselves listen on loopback IPC ports)
@@ -337,7 +352,7 @@ def screen_safe_to_close(
         return False, "background task or spinner on screen"
     if not kind:
         return (True, "") if allow_shell else (False, "not an agent pane")
-    if ade_basement.state(title, plain_lines, cmd) != "done":
+    if ade_basement.state(title, plain_lines, kind, _ask_checked=True) != "done":
         return False, "agent state not done"
     seen = ade_common.screen_state(screen_lines, _ask_checked=True)
     if seen.get("state") != "finished":
@@ -437,21 +452,34 @@ def _pane_rank(pane: dict[str, Any]) -> tuple[int, int]:
     return (int(pane.get("created") or 0), num)
 
 
+def _primary_session(
+    owner: str,
+    agent_panes_in_ws: list[dict[str, Any]],
+    last_recs: dict[str, Any],
+) -> str | None:
+    """Pick the single canonical (non-superseded) agent session for `owner` so a workspace never marks every session superseded."""
+    if not agent_panes_in_ws:
+        return None
+    if len(agent_panes_in_ws) == 1:
+        return str(agent_panes_in_ws[0]["session"])
+    newest = max(agent_panes_in_ws, key=_pane_rank)
+    rec = last_recs.get(os.path.normpath(owner)) or last_recs.get(os.path.realpath(owner))
+    rec_sess = rec.get("session") if isinstance(rec, dict) else None
+    rec_used = int(rec.get("used") or 0) if isinstance(rec, dict) else 0
+    if rec_sess and any(p["session"] == rec_sess for p in agent_panes_in_ws):
+        if rec_used >= int(newest.get("created") or 0) * 1000:
+            return str(rec_sess)
+    return str(newest["session"])
+
+
 def _is_superseded(
     pane: dict[str, Any],
     owner: str,
     agent_panes_in_ws: list[dict[str, Any]],
     last_recs: dict[str, Any],
 ) -> bool:
-    others = [p for p in agent_panes_in_ws if p["session"] != pane["session"]]
-    if not others:
-        return False
-    my_rank = _pane_rank(pane)
-    if any(_pane_rank(o) > my_rank for o in others):
-        return True
-    rec = last_recs.get(os.path.normpath(owner)) or last_recs.get(os.path.realpath(owner))
-    rec_sess = rec.get("session") if isinstance(rec, dict) else None
-    return bool(rec_sess and rec_sess != pane["session"] and any(o["session"] == rec_sess for o in others))
+    primary = _primary_session(owner, agent_panes_in_ws, last_recs)
+    return bool(primary and pane["session"] != primary)
 
 
 def _load_last_rows() -> dict[str, dict[str, Any]]:
@@ -530,7 +558,9 @@ def evaluate_pane(
     if skip_why or category is None or threshold is None:
         return {**base, "reason": skip_why}
 
-    osc_st, _, _ = ade_basement._osc_status_for(pane["session"], osc_states, cmd=pane.get("cmd", ""), detected_agent=kind)
+    osc_st, _, _ = ade_basement._osc_status_for(
+        pane["session"], osc_states, cmd="" if kind else pane.get("cmd", ""), detected_agent=kind
+    )
     if osc_st in ("working", "waiting"):
         return {**base, "reason": f"OSC status is {osc_st}"}
 
@@ -605,9 +635,10 @@ def scan(
     return rows
 
 
-def _toctou_recheck(row: dict[str, Any]) -> str | None:
-    """Re-verify attachment, pane layout, OSC, process tree, and screen immediately before kill-session."""
-    live = next((p for p in list_panes() if p["session"] == row["session"]), None)
+def _toctou_recheck(row: dict[str, Any], *, log_dir: Path | None = None, scan_now_ms: float | None = None) -> str | None:
+    """Re-verify attachment, pane layout, sibling presence, OSC, activity, process tree, and screen before kill-session."""
+    live_panes = list_panes()
+    live = next((p for p in live_panes if p["session"] == row["session"]), None)
     if live is None:
         return "session already exited"
     if live["handle"] != row["handle"] or live["pid"] != row.get("pid", live["pid"]):
@@ -616,9 +647,28 @@ def _toctou_recheck(row: dict[str, Any]) -> str | None:
         return "session became attached since scan"
     if live.get("windows") != 1 or live.get("panes") != 1:
         return "session gained windows/panes since scan"
+    if row.get("category") == "superseded" and row.get("owner"):
+        owner_norm = os.path.normpath(row["owner"])
+        has_sibling = any(
+            p["session"] != row["session"]
+            and p.get("cwd")
+            and not deleted_cwd(p["cwd"])
+            and (os.path.normpath(p["cwd"]) == owner_norm or os.path.normpath(p["cwd"]).startswith(owner_norm + os.sep))
+            for p in live_panes
+        )
+        if not has_sibling:
+            return "superseding sibling session exited since scan"
+    if scan_now_ms is not None:
+        with contextlib.suppress(ValueError):
+            vis_ts, _ = pane_log.last_visible_output_ts(live["session"], log_dir=log_dir)
+            if vis_ts is not None and vis_ts > scan_now_ms:
+                return "new visible output appeared since scan"
     state_home = Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME)
     osc_st, _, _ = ade_basement._osc_status_for(
-        live["session"], osc.load_all_states(state_home), cmd=live.get("cmd", ""), detected_agent=row["harness"]
+        live["session"],
+        osc.load_all_states(state_home),
+        cmd="" if row["harness"] else live.get("cmd", ""),
+        detected_agent=row["harness"],
     )
     if osc_st in ("working", "waiting"):
         return f"OSC status became {osc_st} since scan"
@@ -666,13 +716,14 @@ def apply(
     log_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Close every candidate session after a fresh TOCTOU re-check; transcripts and pane logs are preserved."""
-    rows = scan(cfg, now_ms=now_ms, log_dir=log_dir)
+    scan_now = time.time() * 1000 if now_ms is None else float(now_ms)
+    rows = scan(cfg, now_ms=scan_now, log_dir=log_dir)
     state_home = Path(os.environ.get("GREENLIGHT_HOME") or ade_basement.HOME)
     for r in rows:
         if r["verdict"] != "candidate":
             continue
         try:
-            if why := _toctou_recheck(r):
+            if why := _toctou_recheck(r, log_dir=log_dir, scan_now_ms=scan_now):
                 raise RuntimeError(why)
             ade_basement.tmux("kill-session", "-t", f"={r['session']}")
             with contextlib.suppress(Exception):

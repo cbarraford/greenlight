@@ -301,3 +301,224 @@ def test_apply_closes_candidates_enforces_toctou_and_cleanup_opt_in(gl_home, tmp
     monkeypatch.setattr(sys, "argv", ["session_reaper.py", "scan", "--json"])
     sr.main()
     assert json.loads(capsys.readouterr().out)[0]["session"] == "mc-aaaaaaaa"
+
+
+def test_superseded_never_marks_all_sessions_and_respects_resumed_primary(gl_home, tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    now_s = 1_800_000_000
+    old_p = _pane("mc-11111111", "%1", str(ws), pid=100, created=now_s - 3600)
+    new_p = _pane("mc-22222222", "%2", str(ws), pid=200, created=now_s - 300)
+
+    # Stale last_recs pointing to old_p (used BEFORE new_p was created): new_p is primary, old_p is superseded
+    stale_recs = {str(ws): {"session": "mc-11111111", "harness": "agy", "used": (now_s - 3500) * 1000}}
+    assert sr._is_superseded(old_p, str(ws), [old_p, new_p], stale_recs) is True
+    assert sr._is_superseded(new_p, str(ws), [old_p, new_p], stale_recs) is False
+
+    # Resumed old_p (used AFTER new_p was created): old_p is primary, new_p is superseded — never both
+    resumed_recs = {str(ws): {"session": "mc-11111111", "harness": "agy", "used": (now_s - 60) * 1000}}
+    assert sr._is_superseded(old_p, str(ws), [old_p, new_p], resumed_recs) is False
+    assert sr._is_superseded(new_p, str(ws), [old_p, new_p], resumed_recs) is True
+
+    # Single pane is never superseded
+    assert sr._is_superseded(old_p, str(ws), [old_p], {}) is False
+
+
+def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tmp_path, monkeypatch, capsys):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    log_dir = gl_home / "pane-logs"
+    now_ms = 1_800_000_000_000.0
+    now_s = int(now_ms / 1000)
+
+    # Wrapped harness (cmd="node" / version string "2.1.104", plain title) still passes screen_safe_to_close via `kind`
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: IDLE_CLAUDE_SCREEN)
+    assert sr.screen_safe_to_close("%1", "devbox", "2.1.104", "claude") == (True, "")
+    assert sr.screen_safe_to_close("%1", "devbox", "zsh", None, allow_shell=True) == (True, "")
+    assert sr.screen_safe_to_close("%1", "devbox", "zsh", None, allow_shell=False) == (False, "not an agent pane")
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "just some text without a prompt\n")
+    assert sr.screen_safe_to_close("%1", "devbox", "agy", "agy")[0] is False
+    assert sr._prompt_index([], "agy") == -1
+    assert sr._looks_like_question([">"], 0) is False
+
+    # Version binary comm (`2.1.104`) and `mcp serve` helper in process tree
+    ver_procs = _idle_procs(100, 102, "2.1.104", {103: {"ppid": 102, "state": "Sl", "comm": "claude", "argv": ["claude", "mcp", "serve"]}})
+    assert sr.has_background_tasks(100, "claude", procs=ver_procs) == (False, "")
+    # Wrapper shell running non-agent program directly -> blocked
+    bad_wrap = {100: {"ppid": 1, "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
+                101: {"ppid": 100, "state": "S", "comm": "vim", "argv": ["vim", "a.py"]}}
+    assert sr.has_background_tasks(100, "claude", procs=bad_wrap)[0] is True
+    # Bare shell with no children: safe for kind=None (orphan shell), blocked when expecting agent
+    bare = {100: {"ppid": 1, "state": "Ss", "comm": "zsh", "argv": ["zsh"]}}
+    assert sr.has_background_tasks(100, None, procs=bare) == (False, "")
+    assert sr.has_background_tasks(100, "agy", procs=bare)[0] is True
+    monkeypatch.setattr(sr, "read_procs", lambda: (_ for _ in ()).throw(OSError("no proc")))
+    assert sr.has_background_tasks(100, "agy") == (True, "process table unavailable")
+
+    # Wrapped shell cmd="zsh" with known kind still respects OSC working status
+    p_wrap = _pane("mc-11111111", "%1", str(ws), cmd="zsh", pid=100, created=now_s - 20_000)
+    osc_work = {"mc-11111111": {"status": {"state": "working", "app": "agy"}}}
+    ev = sr.evaluate_pane(
+        p_wrap, owner=str(ws), kind="agy", superseded=False, cfg=sr.opts({"orchestrator": {"reap_sessions": True}}),
+        osc_states=osc_work, procs=_idle_procs(100, 102, "agy"), listeners=set(),
+        last_rows={}, open_pings={}, now_ms=now_ms, log_dir=log_dir,
+    )
+    assert ev["verdict"] == "keep" and "OSC status is working" in ev["reason"]
+
+    # Workspace inbox ping blocks sole idle session and superseded session referencing pane, not unrelated superseded
+    last_rows = {str(ws): {"id": str(ws), "path": str(ws), "card": "ws-card", "next": {"owner": "agent"}, "agent": {"terminal": "%2"}}}
+    assert sr._workspace_blocks(str(ws), p_wrap, last_rows, {"@stuck:ws-card:1": {}}, superseded=False) == "open inbox question"
+    assert sr._workspace_blocks(str(ws), p_wrap, last_rows, {"@stuck:ws-card:1": {}}, superseded=True) is None
+    assert sr._workspace_blocks(None, p_wrap, last_rows, {"@stuck:ws-card:1": {}}, superseded=False) is None
+
+    # Idle age branches: orphan without timestamps, idle without transcript/log, non-transcript idle, superseded fallbacks
+    assert sr.deleted_cwd("") is False
+    assert sr._idle_age_minutes(_pane("mc-00000001", at=0, created=0), None, None, "orphan", now_ms, log_dir=log_dir)[0] is None
+    monkeypatch.setattr(sr, "_last_turn_ms", lambda _p: None)
+    assert sr._idle_age_minutes(_pane("mc-00000002", at=0, created=0), "agy", str(ws), "idle", now_ms, log_dir=log_dir)[0] is None
+    assert sr._idle_age_minutes(_pane("mc-00000003", at=now_s - 600, created=0), "opencode", str(ws), "idle", now_ms, log_dir=log_dir)[0] == 10.0
+    assert sr._idle_age_minutes(_pane("mc-00000004", at=0, created=0), "opencode", str(ws), "idle", now_ms, log_dir=log_dir)[0] is None
+    # Superseded with keepalive-only log falls back to max(created_ms, turn_ms)
+    (log_dir / "mc-00000005.jsonl").parent.mkdir(parents=True, exist_ok=True)
+    (log_dir / "mc-00000005.jsonl").write_text(json.dumps({"ts": int(now_ms - 1000), "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n")
+    age_ka, _ = sr._idle_age_minutes(_pane("mc-00000005", at=now_s - 1, created=now_s - 1800), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)
+    assert age_ka == 30.0
+    # Superseded without log uses turn_ms, then at_ms, else None
+    monkeypatch.setattr(sr, "_last_turn_ms", lambda _p: now_ms - 1200_000)
+    assert sr._idle_age_minutes(_pane("mc-00000006", at=now_s - 1, created=0), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)[0] == 20.0
+    monkeypatch.setattr(sr, "_last_turn_ms", lambda _p: None)
+    assert sr._idle_age_minutes(_pane("mc-00000007", at=now_s - 900, created=0), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)[0] == 15.0
+    assert sr._idle_age_minutes(_pane("mc-00000008", at=0, created=0), "agy", str(ws), "superseded", now_ms, log_dir=log_dir)[0] is None
+
+    # Disabled threshold and unknown worktree
+    assert sr._pane_category(_pane("mc-11111111", cwd=str(ws)), None, None, False, sr.opts({}))[2] == "not an agent pane in a known worktree"
+    assert "disabled" in sr._pane_category(
+        _pane("mc-11111111", cwd=str(ws)), str(ws), "agy", False, sr.opts({"orchestrator": {"reap_sessions": {"idle_minutes": None}}})
+    )[2]
+
+    # _toctou_recheck failure modes (exited, pane changed, multi-pane, sibling exited, new visible output, OSC working, bg task, screen)
+    base_row = {"session": "mc-11111111", "handle": "%1", "pid": 100, "owner": str(ws), "cwd": str(ws), "harness": "agy", "category": "superseded"}
+    monkeypatch.setattr(sr, "list_panes", list)
+    assert sr._toctou_recheck(base_row) == "session already exited"
+    p_live = _pane("mc-11111111", "%1", str(ws), pid=100)
+    monkeypatch.setattr(sr, "list_panes", lambda: [{**p_live, "pid": 999}])
+    assert sr._toctou_recheck(base_row) == "pane changed since scan"
+    monkeypatch.setattr(sr, "list_panes", lambda: [{**p_live, "panes": 2}])
+    assert "windows/panes" in (sr._toctou_recheck(base_row) or "")
+    monkeypatch.setattr(sr, "list_panes", lambda: [p_live])
+    assert "sibling" in (sr._toctou_recheck(base_row) or "")
+    p_sib = _pane("mc-22222222", "%2", str(ws), pid=200)
+    monkeypatch.setattr(sr, "list_panes", lambda: [p_live, p_sib])
+    _write_log(log_dir, "mc-11111111", int(now_ms + 5000))
+    assert "new visible output" in (sr._toctou_recheck(base_row, log_dir=log_dir, scan_now_ms=now_ms) or "")
+    _write_log(log_dir, "mc-11111111", int(now_ms - 5000))
+    osc.save_session_state("mc-11111111", {"status": {"state": "working", "app": "agy"}}, home=gl_home)
+    assert "OSC status became working" in (sr._toctou_recheck(base_row, log_dir=log_dir, scan_now_ms=now_ms) or "")
+    osc.remove_session_state("mc-11111111", home=gl_home)
+    monkeypatch.setattr(sr, "has_background_tasks", lambda *a, **kw: (True, "background process running (pytest)"))
+    assert "recheck" in (sr._toctou_recheck(base_row, log_dir=log_dir, scan_now_ms=now_ms) or "")
+    monkeypatch.setattr(sr, "has_background_tasks", lambda *a, **kw: (False, ""))
+    monkeypatch.setattr(sr, "screen_safe_to_close", lambda *a, **kw: (False, "unsent draft"))
+    assert "unsent draft" in (sr._toctou_recheck(base_row, log_dir=log_dir, scan_now_ms=now_ms) or "")
+
+    # _read_procs_ps & listening_pids parsing
+    class _CP:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout = rc, out
+
+    ps_out = iter([_CP(0, "  10 zsh -l\n  11 claude --resume\n"), _CP(0, "10 1 Ss /bin/zsh\n11 10 Sl+ claude\n")])
+    monkeypatch.setattr(sr.subprocess, "run", lambda *a, **kw: next(ps_out))
+    parsed = sr._read_procs_ps()
+    assert parsed[11]["ppid"] == 10 and parsed[11]["comm"] == "claude" and parsed[11]["argv"] == ["claude", "--resume"]
+
+    monkeypatch.setattr(sr.subprocess, "run", lambda *a, **kw: _CP(0, "p123\nn*:3000\np456\n"))
+    assert sr.listening_pids() == {123, 456}
+    monkeypatch.setattr(sr.subprocess, "run", lambda *a, **kw: _CP(2, ""))
+    assert sr.listening_pids() is None
+
+    # CLI human-readable output & threshold flags + cleanup precheck count
+    monkeypatch.setattr(sr, "scan", lambda _cfg=None: [
+        {"session": "mc-aaaaaaaa", "handle": "%1", "harness": "agy", "owner": str(ws), "cwd": str(ws), "verdict": "candidate", "reason": "idle 300m"},
+        {"session": "mc-bbbbbbbb", "handle": "%2", "harness": None, "owner": None, "cwd": "/tmp", "verdict": "keep", "reason": "attached"},
+    ])
+    monkeypatch.setattr(sys, "argv", ["session_reaper.py", "scan", "--superseded-minutes", "10", "--idle-minutes", "120", "--orphan-minutes", "5"])
+    sr.main()
+    out = capsys.readouterr().out
+    assert "WOULD CLOSE (1)" in out and "KEPT (1)" in out
+
+    # cleanup._reap_candidates_count honors opt-in and counts candidates
+    assert cleanup._reap_candidates_count() == 0
+    monkeypatch.setitem(greenlight.CONFIG, "orchestrator", {"reap_sessions": True})
+    assert cleanup._reap_candidates_count() == 1
+    monkeypatch.setattr(sr.ade, "is_native", lambda: False)
+    assert sr.apply_if_enabled() == [] and cleanup._reap_candidates_count() == 0
+
+
+def test_real_tmux_end_to_end_reap_and_protections(gl_home, tmp_path, monkeypatch):
+    """Exercise real tmux sessions, real /proc inspection, real TCP listener protection, and real kill-session."""
+    import os
+    import shutil
+    import subprocess
+    import time
+
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return
+    sock_name = f"gl-test-reaper-{os.getpid()}"
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(ws)], check=True)
+    gone_dir = tmp_path / "deleted-wt"
+    gone_dir.mkdir()
+    log_dir = gl_home / "pane-logs"
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock_name)
+    monkeypatch.setattr(ade_basement, "saved", lambda: [str(ws)])
+
+    def _tmux(*args):
+        return subprocess.run([tmux_bin, "-L", sock_name, *args], capture_output=True, text=True, check=True).stdout
+
+    try:
+        # 1) Orphan session whose cwd will be removed -> should be closed by real apply()
+        _tmux("new-session", "-d", "-s", "mc-dead0001", "-c", str(gone_dir), "sh")
+        # 2) Orphan session running a real child process (`sleep 60`) -> must be KEPT by real /proc check
+        _tmux("new-session", "-d", "-s", "mc-dead0002", "-c", str(gone_dir), "sh", "-c", "sleep 60")
+        # 3) User-named session in deleted dir -> must be KEPT (non-8hex)
+        _tmux("new-session", "-d", "-s", "mc-mxuser999999", "-c", str(gone_dir), "sh")
+        # 4) Session in real git repo holding a listening TCP port (if lsof available)
+        listener_script = tmp_path / "listen.py"
+        listener_script.write_text(
+            "import socket, time\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen(1)\ntime.sleep(60)\n"
+        )
+        _tmux("new-session", "-d", "-s", "mc-dead0003", "-c", str(gone_dir), sys.executable, str(listener_script))
+        gone_dir.rmdir()
+        time.sleep(0.3)
+
+        panes = sr.list_panes()
+        names = {p["session"] for p in panes}
+        assert {"mc-dead0001", "mc-dead0002", "mc-dead0003", "mc-mxuser999999"} <= names
+        assert str(ws) in sr._workspace_paths(panes)
+
+        # Backdate visible log timestamps so age threshold (15m) is exceeded
+        now_ms = time.time() * 1000
+        for s in ("mc-dead0001", "mc-dead0002", "mc-dead0003"):
+            _write_log(log_dir, s, int(now_ms - 60 * 60_000))
+
+        # Apply against the real isolated tmux server
+        rows = {r["session"]: r for r in sr.apply(now_ms=now_ms, log_dir=log_dir)}
+        assert rows["mc-dead0001"]["verdict"] == "candidate" and rows["mc-dead0001"]["closed"] is True
+        assert rows["mc-dead0002"]["verdict"] == "keep" and "background" in rows["mc-dead0002"]["reason"]
+        assert rows["mc-dead0003"]["verdict"] == "keep"
+        assert rows["mc-mxuser999999"]["verdict"] == "keep" and "Greenlight-launched" in rows["mc-mxuser999999"]["reason"]
+
+        remaining = {p["session"] for p in sr.list_panes()}
+        assert "mc-dead0001" not in remaining
+        assert {"mc-dead0002", "mc-dead0003", "mc-mxuser999999"} <= remaining
+
+        # Verify diag event recorded with zero dropped fields (privacy contract)
+        diag_path = gl_home / "diag" / "events.jsonl"
+        reap_events = [json.loads(line) for line in diag_path.read_text().splitlines() if json.loads(line).get("kind") == "reap"]
+        assert len(reap_events) == 1
+        assert reap_events[0].get("dropped") is None and reap_events[0]["did"] == "orphan" and reap_events[0]["ok"] is True
+        assert "sess_h" in reap_events[0] and "ws_h" in reap_events[0]
+    finally:
+        subprocess.run([tmux_bin, "-L", sock_name, "kill-server"], capture_output=True)

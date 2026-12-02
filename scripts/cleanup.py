@@ -467,6 +467,18 @@ def ask_chief(rows):
             greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
 
 
+def _reap_candidates_count():
+    """Count closeable open-workspace/orphan sessions when session_reaper is enabled; 0 when disabled or on failure."""
+    try:
+        import session_reaper  # noqa: PLC0415
+        if not ade.is_native() or not session_reaper.opts().get("enabled"):
+            return 0
+        return sum(r.get("verdict") == "candidate" for r in session_reaper.scan())
+    except Exception as e:  # noqa: BLE001 - session reaping never fails workspace cleanup
+        print(f"session reaper scan failed: {e}", file=sys.stderr)
+        return 0
+
+
 def _reap_open_sessions():
     """Run the opt-in open-workspace/orphan session reaper (session_reaper.py); failures only warn."""
     try:
@@ -510,7 +522,10 @@ def main():
 
     if a.cmd == "precheck":
         print(f"{len(cands)} workspace(s) to delete")
-        sys.exit(0 if cands else 1)
+        reap_n = 0 if cands else _reap_candidates_count()
+        if reap_n:
+            print(f"{reap_n} session(s) to close")
+        sys.exit(0 if (cands or reap_n) else 1)
 
     reaped = []
     if a.cmd == "apply":

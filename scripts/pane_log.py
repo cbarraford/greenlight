@@ -769,7 +769,7 @@ def _max_visible_ts(path: Path) -> tuple[int | None, bool]:
                 if not isinstance(obj, dict):
                     continue
                 ts, d = obj.get("ts"), obj.get("d")
-                if not isinstance(d, str) or not isinstance(ts, (int, float)):
+                if not isinstance(d, str) or isinstance(ts, bool) or not isinstance(ts, (int, float)):
                     continue
                 saw_data = True
                 if KEEPALIVE_ESC_RE.fullmatch(d):
