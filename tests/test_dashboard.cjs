@@ -3140,6 +3140,7 @@ test("classic scrollbars: a tall Agents strip, a board at its floor or a honeyco
         Element.prototype.replaceChildren = function(...a){ if (this.id === "main") window.__layouts++; return rc.apply(this, a) };
       });
       await p.goto(PAGE);
+      await p.addStyleTag({content: "::-webkit-scrollbar{width:15px;height:15px}"});  // a Mac without a mouse draws overlay (0px) bars even with --hide-scrollbars off; a styled bar is always classic
       await p.evaluate(() => { window.__layouts = 0 });
       const pucks = Array.from({length: c.n}, (_, k) => ({...puck(`c-${k}`, `Task ${k}`, c.agent), ...(c.sameStep ? {} : {step: `s-${k}`})}));
       await p.evaluate(s => window.mc.update(s), {...SNAP, pucks});
