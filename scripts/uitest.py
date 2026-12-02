@@ -37,6 +37,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN_CACHE = Path(tempfile.gettempdir()) / f"greenlight-uitest-bin-{os.getuid()}"
+XCODE_DEV = Path("/Applications/Xcode.app/Contents/Developer")
+CLT_DEV = "/Library/Developer/CommandLineTools"
+
+
+def swift_env(repo_dir: Path = ROOT) -> dict[str, str]:
+    """swiftc's env, as the Makefile and app/build.sh pick it: Xcode's toolchain when it has SwiftUI's macro plugin (the macOS 27
+    SDK's @State needs it, and only Xcode ships it), else the Command Line Tools with app/sdk.sh's SDKROOT."""
+    plugin = XCODE_DEV / "Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib"
+    if plugin.exists():
+        return {**os.environ, "DEVELOPER_DIR": str(XCODE_DEV)}
+    env = {**os.environ, "DEVELOPER_DIR": CLT_DEV}
+    picker = repo_dir / "app" / "sdk.sh"
+    if env.get("SDKROOT") or not picker.is_file():
+        return env
+    try:
+        p = subprocess.run(["bash", str(picker)], env=env, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return env
+    sdk = p.stdout.strip()
+    if p.returncode == 0 and sdk.startswith("/"):
+        env["SDKROOT"] = sdk
+    return env
 FIXTURES = (
     "default", "empty", "adversarial", "scale", "chaos", "corrupt", "projects",
     "dual-host", "rich-forge",
@@ -75,8 +97,7 @@ def build_test_binary():
     cmd = ["swiftc", "-Onone", "-DGREENLIGHT_TESTS", *[str(p) for p in srcs], "-o", str(tmp)]
     if platform.machine() == "arm64":
         cmd = ["arch", "-arm64", *cmd]
-    env = {**os.environ, "DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    p = subprocess.run(cmd, env=swift_env(), capture_output=True, text=True)
     if p.returncode != 0:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"swiftc failed:\n{p.stderr or p.stdout}")
