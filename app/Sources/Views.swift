@@ -1449,13 +1449,13 @@ struct SettingsView: View {
     }
 
     /// A device picker: System default, the connected devices, and a pick that's unplugged (kept, named, not connected). Saved at once;
-    /// dictation uses it from its next recording, voice mode from its next start (on a new engine: one pinned to a device stays pinned).
+    /// dictation uses it from its next recording, voice mode from its next start.
     func devicePicker(_ label: String, _ p: AudioPick, _ hint: String) -> some View {
         let list = audio.list(p), uid = p.uid, route = audioRoute(uid, list)
         return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
             Picker(label, selection: Binding(get: { p.uid }, set: { u in
                 guard u != p.uid else { return }
-                p.set(list.first { $0.uid == u }); c.voice.staleEngine = true; c.objectWillChange.send()
+                p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // every window's engine re-pins as it next starts
             })) {
                 Text("System default").tag("")
                 if route == .missing { Text("\(p.name) (not connected)").tag(uid) }

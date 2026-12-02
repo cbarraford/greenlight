@@ -2788,7 +2788,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func closeL1(_ l: L1) {
         l.c.queue = []; l.c.proc?.terminate(); l.c.run = nil  // its turn's late result writes nothing (onExit checks run)
         if !l.c.voice.idle { l.c.voice.stopAll() }
-        l.c.recorder?.stop(); l.c.recorder?.inputNode.removeTap(onBus: 0); l.c.recorder = nil; l.c.recordFile = nil; l.c.recording = nil
+        l.c.recorder?.stop(); l.c.recorder = nil; l.c.recording = nil
         l.c.cancelPlans()
         for work in l.c.launchWorks.values { work.cancel() }
         l.c.launchWorks.removeAll(); l.c.toastListeners.removeAll()

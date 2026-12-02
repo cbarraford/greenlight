@@ -65,7 +65,7 @@ func unitTest() {
     let c = Core(session: -9003)
     runGlanceRenderUnitTests(c, check: check)
     runInboxUnitTests(c, check: check)
-    runAudioDeviceUnitTests(c, check: check)
+    runAudioDeviceUnitTests(check: check)
     try? FileManager.default.removeItem(at: c.transcriptFile)
     try? FileManager.default.removeItem(at: c.questionsURL)
     runCoreUnitTests(check: check)

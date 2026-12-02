@@ -302,6 +302,7 @@ def verify_resize_rescan_and_settings(ui1: uitest.UITestSession, shot_dir: Path)
     assert r_pick["ok"] and r_pick["route"] == "missing", r_pick
     assert ui1.action("audioPick", to="output", text="test-usb")["route"] == "picked"
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]
+    assert ui1.action("scroll", window="settings", height=700)["ok"]  # the section sits below the Model box
     time.sleep(0.2)
     s_audio = shot_dir / "settings-chat-audio-unplugged.png"
     assert ui1.screenshot(s_audio, window="settings")["ok"]

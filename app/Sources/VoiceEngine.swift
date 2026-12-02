@@ -362,8 +362,10 @@ final class Voice: NSObject, ObservableObject {
     func startEngine() throws {
         engine.stop()
         let input = engine.inputNode
-        // Settings' mic and speakers, before voice processing builds its unit from the engine's devices (and on every restart: one
-        // that went away falls back to the system default)
+        // Settings' mic and speakers, on the plain I/O units before voice processing builds its own unit from them (a restart turns
+        // it off first: its unit has other elements), and again on every restart: one that went away falls back to the default.
+        // With nothing picked a restart is as before: voice processing stays on and nothing's pinned.
+        if vp && !(AudioPick.input.uid + AudioPick.output.uid).isEmpty { try? input.setVoiceProcessingEnabled(false); vp = false }
         input.pin(.input); engine.outputNode.pin(.output)
         vp = echoOn && (try? input.setVoiceProcessingEnabled(true)) != nil
         let echoes = !vp  // ponytail: gates on headphones too; read the output's transport type if talking over GPT-Live while recording matters
@@ -1530,14 +1532,21 @@ func systemAudioDevice(_ p: AudioPick) -> AudioObjectID? {
     return id.flatMap { $0 == 0 ? nil : $0 }
 }
 
-/// Points an engine's input or output unit at the picked device. With no pick it's left alone, so it keeps following the system
-/// default as before. A pick that isn't connected gets the system default's ID, so an engine pinned earlier (a restart after the
-/// device was unplugged) moves off the device that's gone. Returns the route it took, for the trail (never the device's name).
+/// Points an engine's input or output unit (a plain I/O unit: voice processing off) at the picked device. With no pick, a unit
+/// still on the default is left alone, so it keeps following the system default as before, and one pinned earlier (a pick since
+/// cleared, in this window or another) goes back to the default. A pick that isn't connected gets the system default's ID, so a
+/// restart after it was unplugged moves off the device that's gone. Returns the route it took (the tests read it).
 @discardableResult func pinAudio(_ unit: AudioUnit?, _ p: AudioPick) -> AudioRoute {
-    guard !p.uid.isEmpty else { return .system }
-    let picked = p.connected
+    let size = UInt32(MemoryLayout<AudioDeviceID>.size), picked = p.connected
+    if p.uid.isEmpty {
+        var cur = AudioDeviceID(0), n = size
+        guard let unit, var def = systemAudioDevice(p),
+              AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &cur, &n) == noErr, cur != def else { return .system }
+        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &def, size)
+        return .system
+    }
     guard let unit, var id = picked ?? systemAudioDevice(p) else { return .missing }
-    let ok = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr
+    let ok = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, size) == noErr
     if !ok { liveLog.error("voice: couldn't set the \(p.rawValue, privacy: .public) device") }
     return picked != nil && ok ? .picked : .missing
 }
@@ -1591,6 +1600,48 @@ final class AudioDevices: ObservableObject {
     }
     func refresh() { inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1); outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1) }
     func list(_ p: AudioPick) -> [AudioDevice] { p == .input ? inputs : outputs }
+}
+
+/// Dictation's recording: Settings' mic (else the default) into voiceFile as 16 kHz mono 16-bit WAV, each buffer's level to `meter`.
+/// An engine, not AVAudioRecorder: that one can't be pointed at a device. The engine stops itself when the devices change (the mic
+/// unplugged, AirPods in): `lost` says so, and what it heard until then is kept rather than the rest going silently nowhere.
+final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the rest is set up once on the main thread
+    let engine = AVAudioEngine()
+    private let lock = NSLock()
+    private var file: AVAudioFile?  // the tap writes only while it's here; stop() takes it away first
+    private var obs: NSObjectProtocol?
+
+    init?(meter: @escaping (Float) -> Void, lost: @escaping () -> Void) {
+        let input = engine.inputNode
+        input.pin(.input)
+        let inF = input.outputFormat(forBus: 0), wav: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
+        guard inF.sampleRate > 0, inF.channelCount > 0,  // no mic: a tap would raise, not throw
+              let f = try? AVAudioFile(forWriting: voiceFile, settings: wav, commonFormat: .pcmFormatFloat32, interleaved: false),
+              let conv = AVAudioConverter(from: inF, to: f.processingFormat) else { return nil }
+        if inF.channelCount > 1 { conv.channelMap = [0] }
+        file = f
+        let fmt = f.processingFormat
+        do {
+            try input.tap(onBus: 0, bufferSize: 1024, format: inF) { [weak self] b, _ in
+                guard let self, let m = convert(b, conv, fmt) else { return }
+                self.lock.lock(); try? self.file?.write(from: m); self.lock.unlock()
+                let l = level(m)
+                DispatchQueue.main.async { meter(l) }
+            }
+            engine.prepare(); try engine.start()
+        } catch { input.removeTap(onBus: 0); return nil }
+        obs = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in lost() }
+    }
+
+    /// Stops recording and finishes the WAV: close() writes its header (on macOS 14, dropping the last reference to it does).
+    func stop() {
+        if let obs { NotificationCenter.default.removeObserver(obs) }
+        obs = nil
+        engine.stop(); engine.inputNode.removeTap(onBus: 0)
+        lock.lock(); let f = file; file = nil; lock.unlock()
+        if #available(macOS 15, *) { f?.close() }
+    }
 }
 
 /// Picking a GPT-Live voice in Settings (or Test) says livePreviewLine in it. One preview at a time: a new pick, Stop, closing Settings,
