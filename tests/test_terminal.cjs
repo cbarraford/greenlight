@@ -1178,6 +1178,13 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", outside: "claude", session: {id: "33333333-4444", harness: "claude"}}));
   await open(); assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), true, "outside: disabled");
+  // trees can't say the outside agent quit: a poll 30 s on asks tree info again, once, not every poll while it's out
+  const infos = async () => (await posts(page, "tree")).filter(o => o.op === "info" && o.path === "/w/sidebar").length, i0 = await infos();
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  assert.equal(await infos(), i0, "fresh facts: no new info");
+  await page.evaluate(() => { facts.get("/w/sidebar").at -= 31e3 });
+  await page.evaluate(t => { term.workspaces({trees: [t]}); term.workspaces({trees: [t]}) }, tree({agent: "done"}));
+  assert.equal(await infos(), i0 + 1, "30 s on: one info asked");
   // the card stays open while trees polls: its agent starts (Connect waits, saying why), then stops (Connect comes back)
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "33333333-4444", harness: "claude"}}));
   assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), false);
@@ -1190,6 +1197,13 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   await page.evaluate(() => { window.connEl = document.querySelector("#card .acts .conn") });
   await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
   assert.equal(await page.evaluate(() => document.querySelector("#card .acts .conn") === window.connEl), true, "an unchanged poll leaves the button alone");
+  // the agent starts between polls: a click goes by what's known now, resumes nothing and says why
+  const ins0 = (await posts(page, "in")).length;
+  await page.evaluate(() => { wsInfo("/w/sidebar").agent = "working" });
+  await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "in")).length, ins0, "nothing resumed beside the agent that started");
+  assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), true, "the button now says why");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
   // the workspace leaves trees while the card is open: a partial listing (a host still out) keeps Connect, but a click
   // resumes nothing into the missing worktree; a complete listing takes it away
   const before = (await posts(page, "in")).length, nTabs = await page.evaluate(() => tabs.length);
@@ -1200,6 +1214,7 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   assert.equal(await page.$("#card .acts .conn"), null, "the click takes it away");
   await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
   await page.keyboard.press("Escape"); await open();
+  assert.ok(await page.$("#card .acts .conn"), "drawn before the listing drops it");
   await page.evaluate(() => term.workspaces({trees: []}));
   assert.equal(await page.$("#card .acts .conn"), null, "a complete listing without it: no Connect");
   await page.keyboard.press("Escape");
