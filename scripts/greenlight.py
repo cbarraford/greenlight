@@ -141,12 +141,13 @@ TRANSIENT_RE = re.compile(r"\b50[0234]\b|bad gateway|service unavailable|gateway
 RATE_LIMIT_RE = re.compile(r"too many requests|rate limit (?:exceeded|reached)|exceeded (?:a|the|your) (?:secondary )?rate limit|"
                            r"secondary rate limit|API rate limit|requested too many times|(?:^|\s):\s*429\b", re.I)
 # A URL up to (not including) the ": " go-gitlab puts before the status: `POST https://…/merge: 429 {message: …}`
-URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
+URL_RE = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://\S+?(?=:?(?:\s|$))", re.I)
 # Quoted repo/branch names ('acme/x', "fix-429": no spaces, so contractions and quoted messages stay) and !N / #N refs
 FORGE_NAME_RE = re.compile(r"(?<![A-Za-z])'[^'\s]*'|\"[^\"\s]*\"|[!#]\d+\b")
 # gh offline, and Go's dropped connection on the RAW stderr (`Get "https://…": EOF`, `Post https://…: read tcp …: EOF`):
 # a method and a URL before the EOF, so "could not prompt: EOF" or a config parser's EOF stay local failures
-REPO_PATH_RE = re.compile(r"[\w.-]+(?:/[\w.-]+)+")  # owner/repo (and group/sub/repo) paths
+REPO_PATH_RE = re.compile(r"(?<![\w.-])[\w.-]+(?:/[\w.-]+)+")  # owner/repo (and group/sub/repo) paths
+SCRUB_MAX_CHARS = 16384  # cap forge stderr inspected by scrub()/forge_class() so oversized error bodies stay bounded
 OFFLINE_RE = re.compile(r"error connecting to|check your internet connection|GOAWAY|stream error: stream ID|"
                         r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s+\"?https?://\S+?\"?:\s.*\bEOF\s*$", re.I | re.M)
 STATUS_CLASS = {401: "auth", 404: "not_found", 429: "rate_limit", 500: "transient", 502: "transient", 503: "transient",
@@ -210,7 +211,7 @@ def _spend_backoff(secs):
 def scrub(err):
     """stderr without the names a forge CLI echoes (URLs, quoted repos and branches, !N / #N): a repo called
     login-service or MR !429 mustn't decide a failure's class or whether it's retried."""
-    return FORGE_NAME_RE.sub(" ", URL_RE.sub(" ", err or ""))
+    return FORGE_NAME_RE.sub(" ", URL_RE.sub(" ", (err or "")[:SCRUB_MAX_CHARS]))
 
 
 def is_rate_limited(err):
@@ -222,7 +223,8 @@ def is_rate_limited(err):
 def forge_class(err):
     """A failure's class from scrub(stderr): its HTTP status when it prints one, else its wording (diag's classes,
     except that only is_rate_limited() says rate_limit: a repo called rate-limiter mustn't)."""
-    bare = scrub(err)
+    raw = (err or "")[:SCRUB_MAX_CHARS]
+    bare = scrub(raw)
     code = _http_status(bare)
     if code in STATUS_CLASS:
         return STATUS_CLASS[code]
@@ -232,13 +234,13 @@ def forge_class(err):
         return "timeout"
     if code and 400 <= code < 500 and code != 403:  # 400, 405, 410, 422...: the forge answered and said no (403: auth or rate)
         # an OAuth 400 ({"error":"invalid_grant"}: quoted, so judged with only URLs removed) is the login failing
-        return "auth" if re.search(r"invalid_grant|invalid_token|bad credentials", URL_RE.sub(" ", err or ""), re.I) \
+        return "auth" if re.search(r"invalid_grant|invalid_token|bad credentials", URL_RE.sub(" ", raw), re.I) \
             else "rejected"
     if re.search(r"could not resolve to an? ", bare, re.I):  # gh GraphQL: the repo/PR doesn't exist (not DNS)
         return "not_found"
-    if OFFLINE_RE.search(err or ""):  # gh offline prints only "error connecting to api.github.com"
+    if OFFLINE_RE.search(raw):  # gh offline prints only "error connecting to api.github.com"
         return "network"
-    if is_rate_limited(err):
+    if is_rate_limited(raw):
         return "rate_limit"
     words = REPO_PATH_RE.sub(" ", bare)  # unquoted names too (acme/token-svc): only the message's own words count
     return next((c for c, r in diag.CLASS_RES if c != "rate_limit" and r.search(words)), "other")

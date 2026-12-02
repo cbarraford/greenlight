@@ -203,6 +203,22 @@ with mock.patch.object(greenlight.diag, "span", capture_span), mock.patch.object
     greenlight.run(["glab", "mr", "merge", "3"])
 assert spans[-1]["msg_class"] == "rate_limit", spans[-1]
 greenlight._backoff["spent"] = 0.0
+# ReDoS regression: URL_RE, REPO_PATH_RE, scrub(), forge_class(), and is_rate_limited() stay linear on large
+# adversarial stderr bodies while still scrubbing real URLs and owner/repo paths accurately
+assert "gitlab.example" not in greenlight.scrub("POST https://gitlab.example/acme/login-service: 404 Not Found")
+assert "404 Not Found" in greenlight.scrub("POST https://gitlab.example/acme/login-service: 404 Not Found")
+assert "acme/token-svc" not in greenlight.REPO_PATH_RE.sub(" ", "ERROR: project acme/token-svc not found")
+assert "group/sub/repo.git" not in greenlight.REPO_PATH_RE.sub(" ", "missing (group/sub/repo.git)!")
+assert len(greenlight.scrub("x" * (greenlight.SCRUB_MAX_CHARS + 5000))) == greenlight.SCRUB_MAX_CHARS
+t0 = time.monotonic()
+for blob in ("a" * 20000, "a-" * 10000, "a." * 10000, "a" * 50000):
+    assert greenlight.URL_RE.sub(" ", blob) == blob
+    assert greenlight.REPO_PATH_RE.sub(" ", blob) == blob
+    assert len(greenlight.scrub(blob)) == greenlight.SCRUB_MAX_CHARS
+    assert greenlight.forge_class(blob) == "other"
+    assert not greenlight.is_rate_limited(blob)
+elapsed = time.monotonic() - t0
+assert elapsed < 0.2, f"ReDoS regression in scrub/forge_class/is_rate_limited: {elapsed:.3f}s"
 print("429 backoff ok")
 
 
