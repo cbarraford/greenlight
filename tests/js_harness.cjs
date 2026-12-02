@@ -92,4 +92,12 @@ async function launchBrowser() {
   return browser;
 }
 
-module.exports = { pw, chromium, webkit, ENGINE, browserPath, launchBrowser };
+// SHARD=k/n (scripts/run_js_tests.py): run only the k-th of n contiguous slices of a file's tests, so a long file runs in parallel
+function shard(tests) {
+  const m = /^(\d+)\/(\d+)$/.exec(process.env.SHARD || "");
+  if (!m) return tests;
+  const [k, n] = [+m[1], +m[2]], size = Math.ceil(tests.length / n);
+  return tests.slice(k * size, (k + 1) * size);
+}
+
+module.exports = { pw, chromium, webkit, ENGINE, browserPath, launchBrowser, shard };

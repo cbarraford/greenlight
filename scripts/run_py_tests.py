@@ -10,11 +10,15 @@ For every `tests/test_*.py` (excluding the app-launching `test_uitest*.py` suite
     `if __name__ == "__main__":` entrypoint).
   - Otherwise, execute it directly as a standalone script (`python3 <file>`).
   - Syntax errors or empty test files fail loudly without aborting the remaining suites.
+  - Every file is its own process, `--jobs` of them at a time (each with its own tmux socket), biggest first;
+    the whole run holds the host's test lock (`host_test_lock`), so a second `make test-py` here waits its turn.
   - Under `--coverage`, enables subprocess coverage (`COVERAGE_PROCESS_START` + temporary
     `sitecustomize.py`) so CLI subprocess invocations are measured automatically.
 """
 import argparse
 import ast
+import contextlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -22,7 +26,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 os.environ.setdefault("GREENLIGHT_USAGE", "off")  # usage.py: tests never call the agents' usage APIs with your sign-ins
@@ -85,8 +91,8 @@ def _cov_rc_args():
 def pytest_cmd(files, use_cov=False):
     prefix = _tool_prefix(needs_pytest=True, needs_cov=use_cov)
     if use_cov:
-        return [*prefix, "-m", "coverage", "run", *_cov_rc_args(), "--parallel-mode", "-m", "pytest", "-q", *[str(f) for f in files]]
-    return [*prefix, "-m", "pytest", "-q", *[str(f) for f in files]]
+        return [*prefix, "-m", "coverage", "run", *_cov_rc_args(), "--parallel-mode", "-m", "pytest", "-q", "-p", "no:cacheprovider", *[str(f) for f in files]]
+    return [*prefix, "-m", "pytest", "-q", "-p", "no:cacheprovider", *[str(f) for f in files]]  # no shared .pytest_cache: files run side by side
 
 
 def script_cmd(path, use_cov=False):
@@ -123,26 +129,76 @@ def _rel(path):
     return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
 
 
-def _run_grouped(label, cmd, gh, env=None):
-    if gh:
-        print(f"::group::{label}", flush=True)
+LOCK_ENV = "GREENLIGHT_TEST_LOCK"  # set: this process tree already holds the host's test lock
+
+
+@contextlib.contextmanager
+def host_test_lock(label):
+    """One full local test run at a time on this host; the others queue here. CI runners skip it (each job is its own run).
+
+    Try-out slots take it too: two parallel WebKit runs at once on mini (8 GB, 8 browsers) flaked and swapped.
+    """
+    if os.environ.get(LOCK_ENV) or os.environ.get("CI"):
+        yield
+        return
+    path = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "test-run.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as fh:  # flock: the kernel lets go when the holder dies, so a lock is never stale
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.seek(0)
+            print(f"waiting for another test run on this host ({fh.read().strip() or 'unknown'})", file=sys.stderr, flush=True)
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.truncate(0)
+        fh.write(f"pid {os.getpid()}: {label}\n")
+        fh.flush()
+        os.environ[LOCK_ENV] = "held"  # our children (a test that calls a runner) must not wait on us
+        try:
+            yield
+        finally:
+            os.environ.pop(LOCK_ENV, None)
+
+
+def default_jobs():
+    """`GREENLIGHT_TEST_JOBS`, else half the cores (2..4): CI hosts run four runners each, mini has 8 GB."""
+    with contextlib.suppress(ValueError):
+        return max(1, int(os.environ.get("GREENLIGHT_TEST_JOBS", "")))
+    return max(2, min(4, (os.cpu_count() or 2) // 2))
+
+
+def run_jobs(jobs, workers, gh):
+    """Run (label, cmd, env) jobs, `workers` at a time, each one's output printed whole when it ends. Returns failed labels."""
+    def one(job):
+        label, cmd, env = job
+        t0 = time.monotonic()
+        p = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        return label, p.returncode, p.stdout, time.monotonic() - t0
+
+    failed = []
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        for fut in as_completed([ex.submit(one, j) for j in jobs]):
+            label, rc, out, secs = fut.result()
+            print(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)", flush=True)
+            print(out, end="" if out.endswith("\n") or not out else "\n", flush=True)
+            if rc != 0:
+                print(f"::error::{label} failed" if gh else f"FAIL {label}", file=sys.stdout if gh else sys.stderr, flush=True)
+                failed.append(label)
+            if gh:
+                print("::endgroup::", flush=True)
+    return failed
+
+
+def _child_env(env, n):
     # as conftest.py does for pytest: without a username, `import greenlight` asks the host's glab/gh (network, 20 s each);
-    # and every test uses the native backend and an isolated tmux socket unless explicitly overridden via `env`.
+    # and every suite uses the native backend and its own tmux socket (suites run side by side) unless `env` says otherwise.
     child_env = dict(os.environ) if env is None else dict(env)
     child_env.setdefault("GREENLIGHT_ME", "octo")
     if env is None or "GREENLIGHT_ADE" not in env:
         child_env["GREENLIGHT_ADE"] = "native"
     if env is None or "GREENLIGHT_TMUX_SOCKET" not in env:
-        child_env["GREENLIGHT_TMUX_SOCKET"] = f"gl-pytests-{os.getpid()}"
-    p = subprocess.run(cmd, cwd=ROOT, env=child_env)
-    if p.returncode != 0:
-        if gh:
-            print(f"::error::{label} failed", flush=True)
-        else:
-            print(f"FAIL {label}", file=sys.stderr)
-    if gh:
-        print("::endgroup::", flush=True)
-    return p.returncode == 0
+        child_env["GREENLIGHT_TMUX_SOCKET"] = f"gl-pytests-{os.getpid()}-{n}"
+    return child_env
 
 
 def _collect_suites(tests_dir, include_ui):
@@ -223,6 +279,7 @@ def main(argv=None):
     ap.add_argument("--json", default=None, help="Write coverage summary JSON to this path (requires --coverage)")
     ap.add_argument("--fail-under", type=float, default=None, help="Fail if total line coverage is below this %%")
     ap.add_argument("--min-file", type=float, default=None, help="Fail if any tracked file is below this %%")
+    ap.add_argument("--jobs", type=int, default=default_jobs(), help="Suites run at once (default: $GREENLIGHT_TEST_JOBS or cores/2, 2..4)")
     args = ap.parse_args(argv)
 
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -235,16 +292,15 @@ def main(argv=None):
         failed.append(rel)
 
     cov_errs: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="gl-cov-") as cov_dir:
+    with tempfile.TemporaryDirectory(prefix="gl-cov-") as cov_dir, host_test_lock("make test-py"):
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
-        for path in scripts:
-            rel = _rel(path)
-            if not _run_grouped(rel, script_cmd(path, use_cov=use_cov), gh, env=env):
-                failed.append(rel)
-        if pytests:
-            rels = [_rel(p) for p in pytests]
-            if not _run_grouped(f"pytest ({', '.join(rels)})", pytest_cmd(pytests, use_cov=use_cov), gh, env=env):
-                failed.extend(rels)
+        jobs = [(_rel(p), script_cmd(p, use_cov=use_cov), p) for p in scripts]
+        jobs += [(f"pytest {_rel(p)}", pytest_cmd([p], use_cov=use_cov), p) for p in pytests]
+        jobs.sort(key=lambda j: -j[2].stat().st_size)  # ponytail: biggest file first, a stand-in for slowest
+        t0 = time.monotonic()
+        failed += [lbl.removeprefix("pytest ") for lbl in run_jobs(
+            [(lbl, cmd, _child_env(env, i)) for i, (lbl, cmd, _) in enumerate(jobs)], args.jobs, gh)]
+        print(f"ran {len(jobs)} suite(s), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)
 

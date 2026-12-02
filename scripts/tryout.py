@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import io
 import json
@@ -497,52 +496,31 @@ def _tar_bytes(root: Path, files: list[Path]) -> bytes:
     return buf.getvalue()
 
 
-@contextlib.contextmanager
-def _sync_lock(ws_path: Path):
-    lf = _ssh_dir() / f"sync-{workspace_slug(ws_path)}.lock"
-    with lf.open("a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+def sync_to_remote(host: str, ws_path: str | Path, remote_root: str = DEFAULT_REMOTE_ROOT, run_id: str = "") -> dict[str, Any]:
+    """Unpack a worktree snapshot into its own `<remote_root>/mirrors/<run_id>` on `host` (tar over SSH).
 
-
-def sync_to_remote(host: str, ws_path: str | Path, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str, Any]:
-    """Sync worktree snapshot to `<remote_root>/mirrors/<slug>` on `host` via rsync or tar-over-SSH."""
+    Every run gets a fresh tree and nothing else ever writes to it: a second run of the same workspace used to swap
+    a shared mirror out from under the first, and the first's `make` then spawned node in a deleted cwd (ENOENT uv_cwd).
+    """
     h = validate_host(host)
     root = Path(os.path.realpath(str(ws_path)))
     if not root.is_dir():
         raise RuntimeError(f"worktree directory does not exist: {root}")
-    mirror = f"{remote_root}/mirrors/{workspace_slug(root)}"
-    mirror_sh = _remote_shell_path(mirror)
+    tree_sh = _remote_shell_path(f"{remote_root}/mirrors/{run_id or _run_id(root)}")
     t0 = time.monotonic()
-    with _sync_lock(root), diag.span("tryout", op="sync"):
-        mk = _ssh_run(h, f"mkdir -p {mirror_sh} && cd {mirror_sh} && pwd", timeout=30)
-        lines = mk.stdout.decode(errors="replace").strip().splitlines()
-        if mk.returncode != 0 or not lines:
-            return {"ok": False, "error": (mk.stderr or mk.stdout).decode(errors="replace").strip()[:300] or "remote mkdir failed"}
-        resolved = lines[-1]
-        if shutil.which("rsync"):
-            sock = _control_path(h)
-            ssh_cmd = f"ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=120 -o ControlPath={shlex.quote(str(sock))}"
-            argv = ["rsync", "-az", "--delete", "--protect-args", "-e", ssh_cmd]
-            for ex in SYNC_EXCLUDES:
-                argv.extend(["--exclude", ex])
-            argv.extend([f"{root}/", f"{h}:{resolved}/"])
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=300)
-            if p.returncode == 0:
-                return {"ok": True, "method": "rsync", "remote_path": resolved, "secs": round(time.monotonic() - t0, 2)}
+    with diag.span("tryout", op="sync"):
         files = _collect_sync_files(root)
-        payload = _tar_bytes(root, files)
-        stage_sh = _remote_shell_path(f"{mirror}.stage.{os.getpid()}")
-        old_sh = _remote_shell_path(f"{mirror}.old.{os.getpid()}")
-        cmd = (f"rm -rf {stage_sh} {old_sh} && mkdir -p {stage_sh} && tar -xzf - -C {stage_sh} "
-               f"&& (mv {mirror_sh} {old_sh} 2>/dev/null || true) && mv {stage_sh} {mirror_sh} && rm -rf {old_sh}")
-        up = _ssh_run(h, cmd, timeout=300, input_bytes=payload)
-        if up.returncode != 0:
-            return {"ok": False, "error": (up.stderr or up.stdout).decode(errors="replace").strip()[:300]}
-        return {"ok": True, "method": "tar", "files": len(files), "remote_path": resolved, "secs": round(time.monotonic() - t0, 2)}
+        # ponytail: a full tar each run (~1 s on the LAN); rsync never ran (mini's openrsync rejects --protect-args)
+        up = _ssh_run(h, f"mkdir -p {tree_sh} && tar -xzf - -C {tree_sh} && cd {tree_sh} && pwd", timeout=300,
+                      input_bytes=_tar_bytes(root, files))
+        lines = up.stdout.decode(errors="replace").strip().splitlines()
+        if up.returncode != 0 or not lines:
+            return {"ok": False, "error": (up.stderr or up.stdout).decode(errors="replace").strip()[:300] or "remote unpack failed"}
+        return {"ok": True, "method": "tar", "files": len(files), "remote_path": lines[-1], "secs": round(time.monotonic() - t0, 2)}
+
+
+def _run_id(root: Path) -> str:
+    return f"{workspace_slug(root)}-{int(time.time())}-{os.getpid()}"
 
 
 def _pull_dir_tar(host: str, remote_dir: str, local_dir: Path) -> bool:
@@ -810,13 +788,13 @@ def _run_remote_tryout(
     host: str, root: Path, local_out: Path, gates: list[str], tier: str,
     remote_root: str, cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
 ) -> dict[str, Any]:
-    synced = sync_to_remote(host, root, remote_root=remote_root)
+    run_id = _run_id(root)
+    synced = sync_to_remote(host, root, remote_root=remote_root, run_id=run_id)
     if not synced.get("ok"):
         return {"ok": False, "tier": tier, "runner": host, "gates": [], "screenshots": [],
                 "defects": [], "unproven": [f"remote host {host} unreachable or sync failed: {synced.get('error', '')}"],
                 "telemetry": {"sync_ok": False}}
     r_path = synced["remote_path"]
-    run_id = f"{workspace_slug(root)}-{int(time.time())}"
     r_out = f"{remote_root}/runs/{run_id}"
     r_locks = f"{remote_root}/locks"
     r_out_sh, r_locks_sh = _remote_shell_path(r_out), _remote_shell_path(r_locks)
@@ -833,7 +811,10 @@ def _run_remote_tryout(
     if want_screenshots:
         flags.append("--screenshots")
     py_cmd = f"python3 {shlex.quote(r_path)}/scripts/tryout.py {' '.join(flags)}"
-    cmd = f"{REMOTE_PATH_EXPORT}(command -v caffeinate >/dev/null 2>&1 && caffeinate -dimsu -- {py_cmd} || {py_cmd})"
+    # The run removes its own tree when it ends, even if this side's SSH has given up waiting
+    # (`caffeinate … || py` ran every gate twice when one failed, and printed two JSON documents)
+    cmd = (f"{REMOTE_PATH_EXPORT}if command -v caffeinate >/dev/null 2>&1; then caffeinate -dimsu -- {py_cmd}; else {py_cmd}; fi; "
+           f"rc=$?; rm -rf {shlex.quote(r_path)}; exit $rc")
     p = _ssh_run(host, cmd, timeout=1200)
     raw = p.stdout.decode(errors="replace").strip()
     err = p.stderr.decode(errors="replace").strip()

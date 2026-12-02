@@ -1,7 +1,9 @@
 """Unit tests for test/coverage harness scripts: run_py_tests.py, js_coverage.py, swift_coverage.py, coverage_summary.py."""
 import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -89,7 +91,7 @@ def test_js_coverage_aggregation_lcov_and_cli(tmp_path, monkeypatch):
     out_lcov = tmp_path / "js2.info"
     with (
         mock.patch.object(js_coverage.shutil, "which", return_value="/usr/bin/node"),
-        mock.patch.object(js_coverage.subprocess, "run", return_value=subprocess.CompletedProcess(["node"], 0)),
+        mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["node"], 0, "")),
         mock.patch.object(js_coverage, "aggregate_v8_coverage", return_value=fake_summary),
     ):
         assert js_coverage.main(["--json", str(out_json), "--lcov", str(out_lcov), "--fail-under", "80", "--min-file", "80"]) == 0
@@ -163,3 +165,51 @@ def test_coverage_summary_cli(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "UNIFIED COVERAGE SUMMARY" in out
     assert "86.00% line" in out and "91.20% line" in out and "52.40% line" in out
+
+
+def test_host_test_lock_queues_a_second_run_and_lets_children_through(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.delenv(run_py_tests.LOCK_ENV, raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    holder = subprocess.Popen([sys.executable, "-c", (
+        f"import sys, time; sys.path.insert(0, {str(Path(run_py_tests.__file__).parent)!r}); import run_py_tests\n"
+        "with run_py_tests.host_test_lock('first run'):\n print('held', flush=True); time.sleep(1.5)\n")],
+        stdout=subprocess.PIPE, text=True, env={k: v for k, v in os.environ.items() if k != "CI"})
+    assert holder.stdout.readline().strip() == "held"
+    t0 = time.monotonic()
+    with run_py_tests.host_test_lock("second run"):
+        waited = time.monotonic() - t0
+        assert os.environ[run_py_tests.LOCK_ENV] == "held"
+        with run_py_tests.host_test_lock("a test that runs a runner"):  # inherits the marker: no deadlock on its parent
+            pass
+    holder.wait(5)
+    assert waited > 0.5, "the second run went ahead while the first held the lock"
+    assert "waiting for another test run on this host (pid" in capsys.readouterr().err
+    assert run_py_tests.LOCK_ENV not in os.environ
+    monkeypatch.setenv("CI", "true")
+    with run_py_tests.host_test_lock("ci"):
+        assert run_py_tests.LOCK_ENV not in os.environ  # CI jobs never queue on each other
+
+
+def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypatch, capsys):
+    import run_js_tests
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
+    (tmp_path / "test_dashboard.cjs").write_text("ok\n" * 50)
+    (tmp_path / "test_small.cjs").write_text("fail\n")
+    node = tmp_path / "node"
+    node.write_text(f"#!{sys.executable}\nimport os, sys\nprint('shard', os.environ.get('SHARD', '-'))\n"
+                    "sys.exit(1 if 'fail' in open(sys.argv[1]).read() else 0)\n")
+    node.chmod(0o755)
+    jobs = run_js_tests.js_jobs(str(node), tmp_path)
+    assert [j[0].removeprefix(f"{tmp_path}/") for j in jobs] == ["test_dashboard.cjs [1/3]", "test_dashboard.cjs [2/3]",
+                                                       "test_dashboard.cjs [3/3]", "test_small.cjs"]
+    assert [j[2].get("SHARD") for j in jobs] == ["0/3", "1/3", "2/3", None]
+    assert run_js_tests.main(["--jobs", "3", "--node", str(node), "--tests-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr()
+    assert "shard 2/3" in out.out and "FAIL " in out.err and "test_small.cjs" in out.err
+    (tmp_path / "test_small.cjs").write_text("ok\n")
+    assert run_js_tests.main(["--jobs", "2", "--node", str(node), "--tests-dir", str(tmp_path)]) == 0
+    monkeypatch.setenv("GREENLIGHT_TEST_JOBS", "7")
+    assert run_py_tests.default_jobs() == 7

@@ -130,13 +130,7 @@ jobs:
           if [ "$BROWSER" = "chromium" ]; then
             python3 scripts/js_coverage.py --fail-under 80 --min-file 80
           else
-            fail=0
-            for t in tests/test_*.cjs; do
-              echo "::group::$t ($BROWSER)"
-              node "$t" || { echo "::error::$t failed on $BROWSER"; fail=1; }
-              echo "::endgroup::"
-            done
-            exit $fail
+            python3 scripts/run_js_tests.py
           fi
 
   macos-swift:

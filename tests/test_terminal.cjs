@@ -4,7 +4,7 @@
 //
 // The browser is $CHROME, else Playwright's own. No ptys: the app's side is a stub that records what the page posts.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser } = require("./js_harness.cjs");
+const { launchBrowser, shard } = require("./js_harness.cjs");
 
 // the page loads ghostty-web.js beside it, as the app bundle has it
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "term-"));
@@ -2393,7 +2393,7 @@ test("nativePalette=1 forwards ⌘J, ⌘⇧P, and #jump to Swift while keeping �
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
-  for (const t of tests.filter(t => t.name.includes(process.env.ONLY || ""))) {
+  for (const t of shard(tests).filter(t => t.name.includes(process.env.ONLY || ""))) {
     const page = await boot(browser, null, t.query);
     try { await t.fn(page); assert.deepEqual(page._errs, []); console.log("ok  ", t.name) }
     catch (e) { failed++; console.log("FAIL", t.name, "\n     ", e.message, (e.stack.match(/test_terminal.cjs:\d+/) || [""])[0]) }
