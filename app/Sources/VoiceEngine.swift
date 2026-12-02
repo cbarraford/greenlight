@@ -398,7 +398,7 @@ final class Voice: NSObject, ObservableObject {
     /// output, else a private aggregate of the two.
     func pinDevices(_ input: AVAudioInputNode) {
         _ = AudioDevices.shared  // its listeners post defaultsChanged and listChanged, which keep the engine on the devices it should be on
-        // A pin that doesn't land is logged and left until the next start: a retry at each device change would loop, our own
+        // A pin that doesn't land is logged and left until the next restart: a retry at each device change would loop, our own
         // aggregate coming and going being one
         notePins()
         if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); dropDuplex(); return }  // an aggregate from a start without it
@@ -420,8 +420,12 @@ final class Voice: NSObject, ObservableObject {
     private var pinnedUIDs = ["", ""], pinnedPicks: [AudioObjectID?] = [nil, nil]  // the picks at the last pin, and where each was
     private static func connectedPicks() -> [AudioObjectID?] { [AudioPick.input.connected, AudioPick.output.connected] }
     func notePins() { pinnedUIDs = [AudioPick.input.uid, AudioPick.output.uid]; pinnedPicks = Self.connectedPicks() }
-    /// A pick plugged in or out since the last pin. A pick changed in Settings isn't a reason to restart; any restart takes it.
-    private var picksMoved: Bool { pinnedUIDs == [AudioPick.input.uid, AudioPick.output.uid] && pinnedPicks != Self.connectedPicks() }
+    /// A pick plugged in or out since the last pin, each side on its own. A pick changed in Settings isn't a reason to restart (any
+    /// restart takes it), and doesn't hide the other side's.
+    private var picksMoved: Bool {
+        let uids = [AudioPick.input.uid, AudioPick.output.uid], now = Self.connectedPicks()
+        return (0..<2).contains { pinnedUIDs[$0] == uids[$0] && pinnedPicks[$0] != now[$0] }
+    }
     func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micTail = 0; joined = false }
 
     func startEngine() throws {

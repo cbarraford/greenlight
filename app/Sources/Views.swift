@@ -1476,7 +1476,7 @@ struct SettingsView: View {
     /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
     static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
         let why = audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
-        return voiceOn ? why + " Voice mode switches when it next starts or the devices change." : why
+        return voiceOn ? why + " Voice mode switches when it next starts." : why
     }
 
     /// Under Engine: what the chosen engine will actually do, and whether it's ready.

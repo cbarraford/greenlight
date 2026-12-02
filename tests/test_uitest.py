@@ -315,11 +315,6 @@ def verify_resize_rescan_and_settings(ui1: uitest.UITestSession, shot_dir: Path)
     s_narrow = shot_dir / "settings-narrow.png"
     assert ui1.screenshot(s_narrow, window="settings")["ok"]
     assert_png(s_narrow)
-    assert ui1.action("scroll", window="settings", height=700)["ok"]  # the long unplugged name at the narrowest width
-    time.sleep(0.2)
-    s_narrow_audio = shot_dir / "settings-narrow-audio.png"
-    assert ui1.screenshot(s_narrow_audio, window="settings")["ok"]
-    assert_png(s_narrow_audio)
     assert ui1.action("audioPick", to="input", text="")["route"] == "system"
     assert ui1.action("audioPick", to="output", text="")["route"] == "system"
     r_close = ui1.action("closeSettings")

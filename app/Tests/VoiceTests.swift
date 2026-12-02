@@ -1388,7 +1388,7 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     check("audio devices: an unplugged pick stays saved but doesn't resolve", AudioPick.input.connected == nil && AudioPick.input.name == "USB Headset")
     check("audio devices: Settings names an unplugged pick and says the default stands in; a connected one gets its own hint",
           SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "What it hears. “USB Headset” isn't connected: the system default stands in until it's back."
-          && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts or the devices change.")
+          && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
     let long = SettingsView.pickName("Conference headset with a deliberately long name")
     check("audio devices: a long name is cut at the end to 28 characters, keeping the maker and model up front; a short one is left whole",
           long == "Conference headset with a d…" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
@@ -1410,8 +1410,13 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     let replugged = listChanged()
     v.notePins(); AudioPick.input.set(AudioDevice(uid: "test-mic", name: "Built-in Microphone"))
     let settingsEdit = listChanged()
+    // Unplugged again and pinned so; Speakers changed in Settings; the mic plugged back in: the other side's edit doesn't hide it
+    AudioPick.input.set(usb); AudioDevices.fake = lists.map { ($0.0.filter { $0.uid != "test-usb" }, $0.1) }; v.notePins()
+    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers")); AudioDevices.fake = lists
+    let otherSide = listChanged()
+    AudioPick.output.set(nil)
     check("audio devices: voice mode restarts when its pick is plugged back in, not when the list changes around it or the pick changes in Settings",
-          quiet && replugged && !settingsEdit)
+          quiet && replugged && !settingsEdit && otherSide)
     // A later reason to restart never drops an earlier one still waiting (a new default, then a device that came and went): the
     // queued restart asks both. Neither holds, so nothing restarts (no mic here).
     let w = Voice(); w.on = true
