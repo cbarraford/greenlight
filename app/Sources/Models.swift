@@ -100,6 +100,7 @@ struct Question: Codable, Identifiable {
     var ws: [String]? = nil  // workspaces it names (`greenlight.py ping --ws`): the dashboard lifts their hexes while it waits. Optional so old questions.json decodes
     var suggest: Suggest? = nil  // autonomy.py's tier 2: the option you'd likely pick, preselected with a badge
     var auto: String? = nil  // autonomy.py's tier 1: greenlight answered it for you; the audit id Undo sends back
+    var host: String? = nil  // the host whose outbox sent the ping: its reply goes to that host's Chief, wherever the chat is switched
 }
 
 /// autonomy.py's guess at a ping's answer: the option, how likely, and how many past answers of its kind (agree: picked it).

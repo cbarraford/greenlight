@@ -1116,6 +1116,28 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("core: reply, choose, submit, stale-backend, reset, DWIM error/retry, and stop/queue flows",
           validReplyAnswered && expiredRecorded && staleNoteHit && resetCleared && errToast?.failed == true && retryMsg && queuedWhileBusy && stoppedMsg)
 
+    // 9a. An inbox ping's reply goes to the Chief on the host that asked it, not the host the chat is switched to
+    var sends = [String]()
+    sshOverride = { remote, h, _, onLine, onExit in
+        if remote.contains("chat.py send") { sends.append(h); onLine(#"{"e":"done","ok":true,"text":"ok"}"#) }
+        onExit(0)
+        return Process()
+    }
+    _ = spin { mainC.clearing == 0 && mainC.run == nil }
+    mainC.chatHost = "local"
+    var remotePing = Question(text: "ws: verifier uncertain", options: ["proceed", "leave it"], ping: true, key: "ws"); remotePing.host = "srv"
+    let oldPing = Question(text: "old: merge?", options: ["merge now", "keep waiting"], ping: true, key: "old")  // saved before `host`
+    mainC.questions += [remotePing, oldPing]
+    mainC.answer(remotePing, "proceed")
+    let notedThere = mainC.msgs.contains { $0.text.hasPrefix("Answered on srv") }
+    _ = spin { mainC.run == nil }
+    mainC.answer(oldPing, "merge now")
+    _ = spin { mainC.run == nil }
+    mainC.send("plain chat")
+    _ = spin { mainC.run == nil }
+    check("core: a ping's reply runs on the host that asked (\(sends)); a ping without a host and plain chat stay on chatHost",
+          sends == ["srv", "local", "local"] && notedThere)
+
     // 9b. Turns that outlive the app: the "turn" id is kept until the reply, a dropped connection follows the turn again,
     // a relaunch picks it up (or notes it's gone), and quitting leaves it for the next launch
     let tid = String(repeating: "ab", count: 16)

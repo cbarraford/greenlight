@@ -100,7 +100,7 @@ final class Core: ObservableObject {
     @Published var queue: [Queued] = []
     /// spoken: a voice-mode turn. It takes the tray's files (and refusals) when said; waits: files were still being read then, so it takes
     /// the tray's files when it goes, and holds until they're read.
-    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var display: String { shown ?? text } }  // note: for Chief, not shown
+    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost
     @Published var files: [ChatFile] = []  // attached in the composer, sent with the next message
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
@@ -697,7 +697,8 @@ final class Core: ObservableObject {
             questions[i].answer = text
         }
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
-        if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text) }
+        // a ping's reply goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
+        if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text, on: q.ping ? q.host : nil) }
         if !doSend && text == "(dismissed)" && !selftest, let d = try? JSONSerialization.data(withJSONObject: dismissal(q)) {
             ssh("\(py)/decisions.py dismiss", stdin: String(decoding: d, as: UTF8.self))  // the ✕: autonomy.py's gate counts it against its kind
         }
@@ -954,15 +955,18 @@ final class Core: ObservableObject {
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
         if q.waits { files = []; refused = [] }
         let told = no.isEmpty ? "" : "(Greenlight, not said by the user: files they tried to attach weren't: \(no.joined(separator: " ")) Tell them briefly.)\n"
-        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken)  // send() adds voiceNote
+        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken, on: q.on)  // send() adds voiceNote
     }
 
-    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false) {
+    /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
+    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil) {
         active()
-        if run != nil || clearing > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken)); return }  // after Clear's `new`: it deletes attachments
+        if run != nil || clearing > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target)); return }  // after Clear's `new`: it deletes attachments
         expireApprovals(as: "expired_replaced", save: false)
+        let h = target ?? chatHost
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
         msgs.append(Msg(.you, you))
+        if h != chatHost { msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked.")) }
         var payload = voice.on ? voiceNote + text : text
         let new = attached.filter { !$0.sent }  // each docked hex goes over once; the chat session keeps it
         if !new.isEmpty {
@@ -974,11 +978,11 @@ final class Core: ObservableObject {
             payload = "(Greenlight, not typed by the user: they were last in \(focus). \"This\", \"here\" or \"it\" likely means that.)\n" + payload
             focusSent = focus
         }
-        if fs.isEmpty { let r = Run(shown ?? text, on: chatHost); r.spoken = spoken; return start(r, chatSend, stdin: payload) }  // spoken: began() draws its instant card
+        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
         // chat.py send --attach: the message and the files as one JSON object (attach.py)
         let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        let r = Run(you, on: chatHost); r.files = fs; r.text = shown ?? text; r.spoken = spoken
-        start(r, chatSend + " --attach", stdin: body)
+        let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken
+        start(r, chatSend(on: h) + " --attach", stdin: body)
     }
 
     // The idle check-in: at the Mac but nothing done in Greenlight (chat, a card's button, typing in a Basement terminal) for
@@ -1019,11 +1023,12 @@ final class Core: ObservableObject {
     // The projects every window shows (one pick for all of them) as JSON, while one is up: Chief's BOARD and the watch have only
     // these. nil: every project (none picked, or no window up: you're in the menubar alone). App.pickScope.
     var scope: () -> String? = { nil }
-    var chatSend: String {
+    var chatSend: String { chatSend(on: chatHost) }
+    func chatSend(on h: String) -> String {
         let only = scope().map { " --only \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(activeChatFallbacks, explicit: modelFallbacks != nil)
-        let peers = isLocalHost(chatHost) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
-        return "\(peers)\(chief) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
+        let peers = isLocalHost(h) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
+        return "\(peers)\(chief(on: h)) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
     }
     var pucks: [[String: Any]] = [], picks = 0  // the latest snapshot's workspaces; picks: the newest highlight asked for
     @Published var agents: [Agent] = []  // the agents in your workspaces: the activity feed is live while one works
@@ -1443,6 +1448,8 @@ final class Core: ObservableObject {
         }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil)
+        q.host = host  // tailOutbox reads the outbox on `host`
+        // ponytail: a ping saved before this field (host nil) still replies to chatHost, as before; it ages out of the inbox
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid
             questions.append(q)
