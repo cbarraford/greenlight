@@ -463,9 +463,11 @@ func forEar(_ s: String) -> String {
 /// is always removed, from its first characters on. A `blocked: `<call>`` line the base prompt asks for (when the model put it in
 /// the gist despite the voice note) is said as a pointer, never read out: matched once its backtick streams in, before which
 /// "blocked:" is no whole sentence, so `said` stays valid.
-/// ponytail: keys on the backtick, so an unquoted call still gets spoken; the voice note is the first line of defence.
+/// A ``` fence after it is left to plain(), which drops the fenced call whole.
+/// ponytail: a line-start `blocked:` (bullet or bold allowed) with a backticked call only; an unquoted or mid-sentence call is
+/// still spoken, and the voice note is the first line of defence.
 func spokenSoFar(_ gist: String) -> String {
-    plain(gist.replacingOccurrences(of: #"(?im)^[ \t]*blocked:[ \t]*`.*$"#, with: "That call is blocked; it's on your screen.",
+    plain(gist.replacingOccurrences(of: #"(?im)^[ \t]*(?:[-*+][ \t]+)?[*_]*blocked:[*_]*[ \t]*`(?!``)[^`\n]*`?"#, with: "That call is blocked and on your screen",
                                     options: .regularExpression))
         .replacingOccurrences(of: #"(?im)^[ \t]*options:.*$"#, with: "", options: .regularExpression)
 }
