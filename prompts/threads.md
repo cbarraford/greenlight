@@ -13,8 +13,8 @@ Open threads:
    - disagree: you think it's wrong; say why, with the line or test that shows it;
    - already handled: a later commit fixed it; name the commit.
 
-4. Fix the ones to fix as small commits, one per thread when that's natural. Don't touch code no thread asked about. Run the tests for what you touched.
+4. Fix the ones to fix as small commits, one per thread when that's natural. Don't touch code no thread asked about. Iterate with targeted tests for what you touched, run final lint/codegen/test checks concurrently, and do a quick self-review of your own `git diff` for regressions or dropped guards before pushing.
 
 5. Show me, per thread: the verdict, the diff, and the reply you'd post. If a real bug slipped past earlier verification, suggest one diff-triggered line for the repo's `## Checklist`.
 
-When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree; it pushes the audited commit. Write each reply as JSON with its live forge `thread_id` and body; run `python3 ~/.claude/skills/greenlight/scripts/audit.py gate post <file> --kind reply --execute`. The gate posts and resolves only the approved thread IDs; do not post or resolve them separately. Leave the rest open for the reviewer.
+When I say so: run `python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan --workspace .`, then `python3 ~/.claude/skills/greenlight/scripts/audit.py gate push --execute` from the clean worktree; it pushes the audited commit. Write all replies into one JSON array with each live forge `thread_id` and body, then run `python3 ~/.claude/skills/greenlight/scripts/audit.py gate post <file> --kind reply --execute` once. The gate posts and resolves only the approved thread IDs; do not post or resolve them separately. Leave the rest open for the reviewer. Once pushed and posted, stop and exit cleanly — do not poll or sleep waiting for CI or review bots.

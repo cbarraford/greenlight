@@ -3663,10 +3663,78 @@ def scan_cli(cmd, workspace=None, reuse=True):
     return res
 
 
+def _is_num(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _held_stuck_agent(row, card, records):
+    """True when an `agent` row already asked the user at this exact step@sha and no redispatch answer arrived."""
+    if not isinstance(card, dict) or card.get("steward") or card.get("steward_drift"):
+        return False
+    dispatches = card.get("dispatches")
+    if isinstance(dispatches, list) and any(isinstance(d, dict) and d.get("pending") for d in dispatches):
+        return False
+    import orchestrate  # noqa: PLC0415 - precheck only
+    import ws_state  # noqa: PLC0415 - precheck only
+    if ws_state.would_reset(card, row):
+        return False
+    forks = card.get("forks")
+    if not isinstance(forks, dict):
+        return False
+    cached = forks.get(orchestrate.sig(row))
+    if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
+        return False
+    pkey = cached.get("ping_key")
+    if not pkey:
+        return True
+    since = cached.get("ts", 0)
+    if not _is_num(since):
+        return False
+    answered = next(
+        (d for d in records if isinstance(d, dict) and d.get("key") == pkey
+         and _is_num(d.get("answered")) and d["answered"] and d["answered"] >= since),
+        None,
+    )
+    return not (answered and answered.get("choice") == 0)
+
+
+def _actionable_precheck_counts(rows):
+    """(actionable_rows, held_stuck_rows) excluding stale forge rows and unchanged stuck-agent forks awaiting the user."""
+    candidates = [r for r in rows if r["next"]["owner"] in ("greenlight", "agent") and not r.get("_stale_forge")]
+    agent_idx = [i for i, r in enumerate(rows) if r["next"]["owner"] == "agent" and not r.get("_stale_forge")]
+    if not agent_idx:
+        return len(candidates), 0
+    cards, records = {}, []
+    try:
+        import ws_state  # noqa: PLC0415 - precheck only
+        if any(not rows[i].get("card") for i in agent_idx):
+            keyed_rows = ws_state.keyed([dict(r) for r in rows], migrate=False)
+            agent_pairs = [(rows[i], keyed_rows[i].get("card")) for i in agent_idx]
+        else:
+            agent_pairs = [(rows[i], rows[i].get("card")) for i in agent_idx]
+        for _, key in agent_pairs:
+            if key and key not in cards and ws_state.path(key).exists():
+                cards[key] = ws_state.load(key)
+        if any(isinstance(c, dict) and isinstance(c.get("forks"), dict) and c["forks"] for c in cards.values()):
+            records = ws_state.decision_records()
+    except Exception:  # noqa: BLE001 - fail open: treat rows as actionable if card state is unreadable
+        return len(candidates), 0
+    held = 0
+    for row, key in agent_pairs:
+        if not key or key not in cards:
+            continue
+        try:
+            if _held_stuck_agent(row, cards[key], records):
+                held += 1
+        except Exception:  # noqa: BLE001 - fail open per row on corrupt card/git/decision state
+            continue
+    return len(candidates) - held, held
+
+
 def precheck_cli(res):
     """Exit 0 when a run has work: an actionable row, an MR to adopt, or a workspace cleanup.py would delete.
     One command for the automation's precheck: a shell `a || b` would turn a's exit 2 into b's verdict."""
-    n = sum(r["next"]["owner"] in ("greenlight", "agent") and not r.get("_stale_forge") for r in res["rows"])  # no paid tick on stale rows
+    n, held = _actionable_precheck_counts(res["rows"])
     try:  # MRs with no workspace yet: adopt.py creates them, so a run should follow
         import adopt
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
@@ -3674,7 +3742,8 @@ def precheck_cli(res):
         print(f"adopt plan failed: {e}", file=sys.stderr)
     if not n and keep(res):  # no run follows its scan, so this is the freshest snapshot the dashboard will get
         _mark_scan_done(res)
-    print(f"{n} actionable workspace(s) or adoption(s)")
+    suffix = f" ({held} held awaiting user)" if held else ""
+    print(f"{n} actionable workspace(s) or adoption(s){suffix}")
     if not n:
         try:  # finished workspaces: the run's cleanup.py apply deletes them
             import cleanup

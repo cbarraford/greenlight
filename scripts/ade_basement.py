@@ -527,7 +527,7 @@ def launch(path, agent, prompt, model=None, effort=None):
     (orchestrate's config `routing`, or a prompt's own pick) for the harness's --model/-m; None keeps harnesses.<agent>.model.
     effort: that pick's level (harness.model_args)."""
     import peers  # noqa: PLC0415 - here: it reads only its cache
-    if not os.path.isdir(path) and peers.locate(path):  # another host's workspace: tmux would fail on it less clearly
+    if not os.path.isdir(path):  # check before outside() and never let tmux -c fall back to $HOME
         raise RuntimeError(f"worktree not found: no native workspace at {path}{peers.hint(path)}")
     if out := outside(path):
         raise RuntimeError(f"{out} runs in {path} outside Greenlight: no second agent beside it")
@@ -540,7 +540,10 @@ def launch(path, agent, prompt, model=None, effort=None):
         prompt = f"Your brief is in {brief}. Read it and follow it."
     s = f"mc-{secrets.token_hex(4)}"
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
-    shell_cmd = "$SHELL -lic " + shlex.quote(shlex.join(harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))) + "; exec $SHELL -l"
+    # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
+    abs_path = os.path.abspath(path)
+    inner_cmd = f"cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))
+    shell_cmd = "$SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET}
     with contextlib.suppress(Exception):

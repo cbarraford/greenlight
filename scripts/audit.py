@@ -994,8 +994,25 @@ def live_thread_snapshot(project, iid, forge, tid):
 
 
 def live_threads(project, iid, forge, ids):
-    """Fetch only requested unresolved discussions and their full text."""
-    return {tid: live_thread_snapshot(project, iid, forge, tid)["text"] for tid in set(ids)}
+    """Fetch only requested unresolved discussions and their full text (in parallel for batches)."""
+    id_list = list(ids)
+    for tid in id_list:
+        if not isinstance(tid, str) or not tid:
+            raise ValueError("reply needs a nonempty thread_id")
+    unique = list(dict.fromkeys(id_list))
+    if len(unique) <= 1:
+        return {tid: live_thread_snapshot(project, iid, forge, tid)["text"] for tid in unique}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(unique))) as ex:
+        futs = {ex.submit(live_thread_snapshot, project, iid, forge, tid): tid for tid in unique}
+        results = {}
+        try:
+            for fut in concurrent.futures.as_completed(futs):
+                results[futs[fut]] = fut.result()["text"]
+        except BaseException:
+            for f in futs:
+                f.cancel()
+            raise
+    return {tid: results[tid] for tid in unique}
 
 
 def post_reply(project, iid, forge, thread_id, body, baseline_text):
