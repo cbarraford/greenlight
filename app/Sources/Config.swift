@@ -357,6 +357,9 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     out["listOk"] = primary != nil && primary?["listOk"] as? Bool != false && secondary?["listOk"] as? Bool != false
     return out
 }
+/// When the sidebar was last fresh: the last trees fetch's start, or the oldest stream frame among the hosts it lists (needsLocal:
+/// the Mac's too, when greenlight runs on a server).
+func treesFresh(fetch: Date, server: Date, local: Date, needsLocal: Bool) -> Date { max(fetch, needsLocal ? min(server, local) : server) }
 /// The trees payload to publish after one host's `dash.py trees` answered: both hosts' worktrees (merged when greenlight runs on
 /// a server), but each host's pane states only once, from the fetch that read them. Each fetch publishes on its own, so without
 /// this the other host's states from the last refresh ride along: a stale "working" after a turn's ping, then the fresh "done",

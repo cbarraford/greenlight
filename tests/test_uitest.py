@@ -989,6 +989,53 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
         assert ui1.action("floor", to="basement")["ok"]
         settle("going down refetches a list over 5 s old", lambda x: x["asks"] == n + 1)
         print("ok  trees: going down refetches a list over 5 s old, not a fresher one")
+
+        # one feed (the stream is quiet while held: these frames are the only ones). A frame's basement is the sidebar, and a fetch
+        # that started before it lands can't overwrite it, not even by failing
+        assert ui1.action("treesEnd")["ok"]
+        settle("no fetch in flight", lambda x: not x["inFlight"])
+        assert ui1.action("pushTrees")["ok"]
+        t = settle("a held fetch in flight", lambda x: x["inFlight"])
+        assert ui1.action("frame", server=True, mark="mid")["ok"]
+        settle("the frame's basement is the sidebar", lambda x: x["mark"] == "mid" and x["listOk"] and x["streamAge"] < 2)
+        assert ui1.action("treesEnd")["ok"]
+        t = settle("the held fetch ends", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        assert t["mark"] == "mid" and t["listOk"], f"a fetch older than the frame overwrote it: {t}"
+        assert ui1.action("pushTrees")["ok"]  # control: no frame since the fetch started: its failure marks the list stale
+        t = settle("a held fetch in flight", lambda x: x["inFlight"])
+        assert ui1.action("treesEnd")["ok"]
+        t = settle("the held fetch ends", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        assert not t["listOk"], f"a failed fetch left the list marked complete: {t}"
+        print("ok  one feed: a frame is the sidebar; a fetch that started before it can't overwrite it")
+
+        assert ui1.action("floor", to="center")["ok"]
+        assert ui1.action("ageTrees", secs=40)["ok"]
+        assert ui1.action("frame", server=True, mark="fresh")["ok"]
+        n = trees()["asks"]
+        assert ui1.action("floor", to="basement")["ok"]
+        time.sleep(2)
+        t = trees()
+        assert t["asks"] == n and t["mark"] == "fresh", f"a fetch while the frames are fresh: {t}"
+        print("ok  one feed: fresh frames keep the fetches away, going down and on the tick")
+
+        assert ui1.action("pushTrees")["ok"]
+        t = settle("a held fetch in flight", lambda x: x["inFlight"])
+        assert ui1.action("ageTrees", secs=61, stream=False)["ok"]
+        assert ui1.action("frame", server=True)["ok"]
+        settle("a fresh frame doesn't keep a hung fetch alive", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        print("ok  one feed: a fetch hung over 60 s is still killed while frames come")
+
+        assert ui1.action("frame", server=True)["ok"]
+        t = trees()
+        assert ui1.action("ageTrees", secs=31, stream=False)["ok"]
+        t2 = settle("the tick asks the bridges for metrics every 30 s", lambda x: x["metricsAsks"] > t["metricsAsks"])
+        assert t2["asks"] == t["asks"], f"the metrics ask came with a fetch: {t2}"
+        print("ok  one feed: the bridges' metrics are asked for on the tick, no trees fetch needed")
+
+        assert ui1.action("frame", server=False, mark="mac")["ok"]
+        t = settle("the Mac's frame lands", lambda x: x["localStreamAge"] < 2)
+        assert t["mark"] != "mac", f"a Mac frame replaced the sidebar on a host that lists only itself: {t}"
+        print("ok  one feed: the Mac's frames take their own path (takeTrees(server: false))")
     finally:
         ui1.action("treesHold", on=False)
         ui1.action("treesEnd")

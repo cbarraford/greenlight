@@ -641,6 +641,14 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("config: RulesStore validates stage done/options and parses payloads",
           badLabelStatus.contains("label") && badCheckStatus.contains("CI check") && badOptStatus.contains("backticks")
           && rs.autoOn["ci"] == 0 && rs.reviewOwn && rs.reviewVars.contains("{mr}") && rs.notes.count == 1 && rs.note.isEmpty)
+    do {
+        let t0 = Date(timeIntervalSince1970: 1000), old = t0, new = t0.addingTimeInterval(60)
+        check("treesFresh: the stream's frames keep the sidebar fresh only while every host it lists sends them; a fetch always does",
+              treesFresh(fetch: old, server: new, local: .distantPast, needsLocal: false) == new  // greenlight on this Mac: its frames
+              && treesFresh(fetch: old, server: new, local: old, needsLocal: true) == old  // the Mac's stream failing: stale, the tick fetches
+              && treesFresh(fetch: old, server: new, local: new, needsLocal: true) == new
+              && treesFresh(fetch: new, server: .distantPast, local: .distantPast, needsLocal: true) == new)  // no stream: the fetch's
+    }
     check("diag: classify and verb map stderr and scripts safely",
           Diag.classify("Permission denied (publickey)") == "auth"
           && Diag.classify("Connection timed out") == "timeout"
