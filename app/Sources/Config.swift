@@ -63,8 +63,11 @@ let uitestSocketPath: String? = {
 }()
 let ud: UserDefaults = uitestSuiteName.flatMap { UserDefaults(suiteName: $0) } ?? UserDefaults.standard
 let host = ProcessInfo.processInfo.environment["GREENLIGHT_HOST"] ?? ud.string(forKey: "host") ?? "local"
-let greenlightHome = ProcessInfo.processInfo.environment["GREENLIGHT_HOME"] ?? ud.string(forKey: "greenlightHome") ?? "~/.greenlight"
-let greenlightCode = ProcessInfo.processInfo.environment["GREENLIGHT_CODE"] ?? ud.string(forKey: "greenlightCode") ?? "~/.claude/skills/greenlight"
+/// "~/x" for a path under this Mac's home: a LaunchAgent's GREENLIGHT_HOME, absolute, sent to a Linux host as-is is a folder
+/// that can't exist there (decide.py read "local" and couldn't save). shellPath sends "~/" as "$HOME"/, the host's own.
+func homeRelative(_ p: String) -> String { (p as NSString).abbreviatingWithTildeInPath }
+let greenlightHome = homeRelative(ProcessInfo.processInfo.environment["GREENLIGHT_HOME"] ?? ud.string(forKey: "greenlightHome") ?? "~/.greenlight")
+let greenlightCode = homeRelative(ProcessInfo.processInfo.environment["GREENLIGHT_CODE"] ?? ud.string(forKey: "greenlightCode") ?? "~/.claude/skills/greenlight")
 let tmuxSocketName = ProcessInfo.processInfo.environment["GREENLIGHT_TMUX_SOCKET"] ?? (uitest ? "gl-uitest-\(ProcessInfo.processInfo.processIdentifier)" : "greenlight")
 /// Quotes a filesystem path for a POSIX shell while preserving leading `~` expansion on local or remote hosts.
 func shellPath(_ p: String) -> String {

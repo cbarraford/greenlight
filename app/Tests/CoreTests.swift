@@ -68,6 +68,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     let saveSecond = s1q.finished(), saveLast = s1q.finished()
     check("System One: rapid Settings saves run in selection order, then refresh",
           saveFirst == "provider" && saveEarly == nil && saveSecond == "fallback" && saveLast == nil && s1q.empty && !s1q.busy)
+    check("an inherited GREENLIGHT_HOME under this Mac's home goes to a host as its own $HOME, not this Mac's; other paths stay",
+          shellPath(homeRelative(NSHomeDirectory() + "/.greenlight")) == "\"$HOME\"/'.greenlight'"
+          && homeRelative("~/.greenlight") == "~/.greenlight" && homeRelative("/srv/gl") == "/srv/gl")
     check("System One: changing primary to its fallback swaps the old primary into fallback",
           fallbackAfterPrimaryChange(from: "jev", to: "haiku", fallback: "haiku") == "jev"
           && fallbackAfterPrimaryChange(from: "jev", to: "local", fallback: "haiku") == "haiku")
