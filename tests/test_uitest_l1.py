@@ -169,6 +169,26 @@ def main():
         down = l1(ui)["main"]["scope"]
         assert ui.action("floor", to="center")["ok"]
         assert up and down and up != down and l1(ui)["main"]["scope"] == up, ("Chief's scope follows the main window's floor that's up", up, down)
+        assert ui.action("fullScreen", window="dashboard")["ok"]  # full screen keeps the Center visible under its Basement: still the floor that's up
+        try:
+            wait(lambda: ui.state()["windows"]["dashboard"]["fullScreen"], timeout=10, what="Center full screen")
+            time.sleep(1.5)  # the Space's animation
+            assert ui.action("floor", to="basement")["ok"]
+            w = ui.state()["windows"]
+            assert w["dashboard"]["fullScreen"] and w["dashboard"]["visible"] and w["terminal"]["visible"], w
+            assert l1(ui)["main"]["scope"] == down, ("full screen: Chief's scope kept the Center's under its Basement", l1(ui)["main"])
+            assert ui.action("floor", to="center")["ok"] and l1(ui)["main"]["scope"] == up, l1(ui)["main"]
+            print("ok  full-screen Center: Chief's scope follows the floor that's up, not which window is visible")
+        except AssertionError as err:
+            if ui.state()["windows"]["dashboard"]["fullScreen"]:
+                raise
+            print(f"skip full-screen Chief scope: macOS didn't enter full screen (a locked screen or no GUI session): {err}")  # UNPROVEN
+        finally:
+            assert ui.action("floor", to="center")["ok"]
+            if ui.state()["windows"]["dashboard"]["fullScreen"]:
+                assert ui.action("fullScreen", window="dashboard")["ok"]
+                wait(lambda: not ui.state()["windows"]["dashboard"]["fullScreen"], timeout=10, what="Center out of full screen")
+                time.sleep(1.5)
         assert ui.action("paletteProject", window="terminal")["ok"]  # ⌘J's All projects in the Basement: Chief keeps the Center's scope (its conversation is keyed on having one)
         assert terms(ui)[0] is None, terms(ui)
         assert ui.action("floor", to="basement")["ok"]
@@ -231,7 +251,25 @@ def main():
             assert {k for k in got if got[k] != was[k]} == {key}, (floor, got, was)
             pal("settings", was[key])
             assert windows() == was, (floor, windows(), was)
+            before = set(terms(ui))  # ⌘N from Settings: a terminal window with the projects of the floor that's up
+            r = ui.action("newWindow", window="settings")
+            assert r["ok"] and r["newL1"] == [] and r["newTerminals"] == 1, r
+            n = (set(terms(ui)) - before).pop()
+            assert terms(ui)[n] == was[key] and was["main"] != was["terminal:0"], (floor, terms(ui), was)
         ui.action("closeSettings")
+        assert ui.action("popChat", out=True)["ok"]  # popped out, the chat serves both floors: ⌘J over it picks for the floor that's up
+        try:
+            for floor, key in (("basement", "terminal:0"), ("center", "main")):
+                assert ui.action("floor", to=floor)["ok"]
+                was = windows()
+                assert was["main"] and was["terminal:0"], was  # both narrowed: All, unlike both, shows a misrouted pick
+                pal("chat", None)
+                got = windows()
+                assert {k for k in got if got[k] != was[k]} == {key}, ("⌘J over the popped-out chat", floor, got, was)
+                pal("chat", was[key])
+                assert windows() == was, (floor, windows(), was)
+        finally:
+            assert ui.action("popChat", out=False)["ok"]
         assert ui.action("floor", to="basement")["ok"]  # the Center itself, while its Basement is the floor that's up: still the Center's
         was = windows()
         pal("dashboard", None if was["main"] else ["pmetrics"])  # All, unlike both floors (Metrics, Auth): a misrouted pick shows
@@ -241,7 +279,7 @@ def main():
         assert ui.action("floor", to="center")["ok"] and windows() == was, (windows(), was)
         assert shown(ui, f"l1:{a}") == ["fix-auth"] and shown(ui, "dashboard") == ["add-metrics"]
         print("ok  ⌘J's project items change only the window the palette opened over (an L1, a terminal window, the Basement, Center;"
-              " over Settings, the main window's floor that's up)")
+              " over Settings or the popped-out chat, the main window's floor that's up); ⌘N from Settings copies the floor that's up")
 
         # 4b. an L1 window on All projects: ⌘N keeps All, not the main window's pick (Metrics)
         f = ui.action("newL1", only=None)["id"]

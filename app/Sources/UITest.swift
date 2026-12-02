@@ -212,6 +212,7 @@ final class UITestServer {
         case "dashboard", "mc", "center": return app.window
         case "terminal", "term", "basement", "pipe": return app.termWindow
         case "settings": return app.settingsWindow
+        case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
         default: return l1(target, app: app)?.w ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
         }
@@ -379,6 +380,9 @@ final class UITestServer {
             case "toggleChat":
                 app.setChat(hidden: !app.chatHidden)
                 done(["ok": true, "chatShown": app.chatShown])
+            case "popChat":  // --out true|false: the chat pane's pop-out knob (its own window, or back on Center's right wall)
+                app.popChat(out: req["out"] as? Bool ?? true)
+                done(["ok": true, "chatOut": app.greenlight.chatOut, "visible": app.chatWindow.isVisible])
             case "openSettings":
                 if let tab = (req["tab"] ?? req["to"]) as? String, !tab.isEmpty { app.greenlight.settingsTab = tab }  // a pane by name, for screenshots
                 if let r = req["path"] as? String, !r.isEmpty { app.greenlight.settingsTab = "Repositories"; app.greenlight.settingsRepo = r }  // "repo" or "repo/kind": its Prompts tab

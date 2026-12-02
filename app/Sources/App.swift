@@ -914,6 +914,12 @@ func floatPanel(_ size: NSSize) -> NSPanel {
 func seedCenterPick(_ d: UserDefaults) {
     if d.object(forKey: "centerOnly") == nil { d.set(d.array(forKey: "termOnly0") ?? [], forKey: "centerOnly") }
 }
+/// pickScope's rule for a narrowed Basement (its pick on `basementHost`): Chief's scope is that pick, not its Center's, only while the
+/// Basement is the floor that's up (by `upstairs`, not visibility: full screen keeps the Center visible under it), its Center is narrowed
+/// too and the pick is on Chief's host. chat.py keys Chief's conversation on --only being there at all: no ride may flip it.
+func basementScopesChief(upstairs: Bool, basementShown: Bool, centerNarrowed: Bool, chiefHost: String, basementHost: @autoclosure () -> String) -> Bool {
+    !upstairs && basementShown && centerNarrowed && sameHost(basementHost(), chiefHost)
+}
 /// The projects a window shows (ids, "" No Man's Land); nil is all of them, the default. Never empty: none ticked, or none of the ticked
 /// still among `known` (the projects listed; nil: not listed yet, keep them all), is all again. A gone one drops out of a pick that keeps others.
 func livePick(_ only: [String]?, known: [String]?) -> [String]? {
@@ -2690,10 +2696,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// ponytail: Chief's host comes from the Center's pick; a Basement on All, a Center on All, or a Basement pick on another host keeps the
     /// Center's scope (no ride flips Chief's conversation, nor names paths its host doesn't have). A terminal New window has no Chief of its own (while only it is up, Chief sees every project)
     var pickScope: String? {
-        // The Basement's pick only when both floors are narrowed and it's on Chief's host, else the Center's: chat.py keys Chief's
-        // conversation, question and approvals on --only being there at all
-        if !upstairs, termWins[0]?.isVisible == true, l1Only != nil, let o = live(termOnly(0)),
-           sameHost(resolveProjectHost(only: o, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts), greenlight.chatHost) {
+        if let o = live(termOnly(0)), basementScopesChief(upstairs: upstairs, basementShown: termWins[0]?.isVisible == true, centerNarrowed: l1Only != nil,
+                                                          chiefHost: greenlight.chatHost, basementHost: resolveProjectHost(only: o, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts)) {
             return scope(o)
         }
         return windowScope(paths: l1Paths, repos: l1Repos, shown: window.isVisible || termWins[0]?.isVisible == true || viewWindows.values.contains(where: \.isVisible))
