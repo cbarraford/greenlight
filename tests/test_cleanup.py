@@ -3,6 +3,7 @@
 Fixtures replay misses from earlier runs: a merged MR kept, a rebased-then-deleted branch, and
 approved-by-me review checkouts (kept as "detached HEAD" / "no MR/PR").
 """
+import datetime
 import json
 import os
 import subprocess
@@ -108,6 +109,19 @@ def _scan(world, wts, busy=(), rp=None):
         mock.patch.object(cleanup.os.path, "isdir", return_value=True),
     ):
         return {r["path"]: (r["verdict"], r["reason"], r["id"]) for r in cleanup.scan()}
+
+
+def test_scan_marks_a_busy_shell(gl_home):
+    seen = {}
+    res = {("worktree", "list"): {"worktrees": [{"id": "a", "repoId": "r", "path": "/w/a"}, {"id": "b", "repoId": "r", "path": "/w/b"}]},
+           ("terminal", "list"): {"terminals": [{"worktreeId": "a", "lastOutputAt": cleanup.NOW_MS},
+                                                {"worktreeId": "b", "lastOutputAt": cleanup.NOW_MS, "agentIdentity": "claude"}]},
+           ("repo", "list"): {"repos": [{"id": "r", "path": "/r"}]}}
+    with (mock.patch.object(cleanup, "orca", side_effect=lambda *a: res[a[:2]]), mock.patch.object(cleanup, "Repo", return_value=_repo()),
+          mock.patch.object(cleanup, "git", return_value=""), mock.patch.object(cleanup.os.path, "isdir", return_value=False),
+          mock.patch.object(cleanup, "evaluate", lambda w, _r, b: (seen.setdefault(w["id"], (w["shell_busy"], w["id"] in b)), ("keep", "x"))[1])):
+        cleanup.scan()
+    assert seen == {"a": (True, True), "b": (False, True)}
 
 
 def test_duplicate_worktree_entries_and_stale_open_mr(gl_home):
@@ -446,8 +460,8 @@ def _git(cwd, *args):
 
 def _squashed_world(tmp_path, monkeypatch, conflict=False, body=False):
     """origin/main with a branch's one commit squash-merged as "Add b (#7)" and the branch deleted on the remote: the
-    checkout's tip is in no remote and no MR head. No subject matches (body: the squash lists it), so only the tree can clear it; conflict: main
-    then rewrote the file, so merge-tree conflicts and the squash body ("* add b", as GitHub writes it) must."""
+    checkout's tip is in no remote and no MR head. body: the squash lists "* add b", as GitHub writes it. conflict: main
+    then rewrote the file, so merge-tree conflicts and nothing proves the tip landed."""
     for k, v in {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                  "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}.items():
         monkeypatch.setenv(k, v)
@@ -462,7 +476,7 @@ def _squashed_world(tmp_path, monkeypatch, conflict=False, body=False):
     subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True, capture_output=True)
     (other / "b.txt").write_text("b\n")
     _git(other, "add", "."), _git(other, "commit", "-qm", "Add b (#7)", *(["-m", "* add b"] if conflict or body else []))
-    if conflict:  # main moved on over the same file: merge-tree can't prove it, the subjects still do
+    if conflict:  # main moved on over the same file
         (other / "b.txt").write_text("b, reworded\n")
         _git(other, "commit", "-qam", "reword b")
     _git(other, "push", "-q", "origin", "HEAD:main", ":feat")
@@ -482,8 +496,8 @@ def test_squash_merged_workspace_is_a_candidate(gl_home, tmp_path, monkeypatch):
     assert _git(wt, "rev-list", "HEAD", "--not", "--remotes")  # the old check's "not on any remote"
     assert cleanup.evaluate(w, rp, set()) == ("candidate", "MR #7 merged")  # merge-tree: tree equals origin/main's
 
-    wt2, rp2 = _squashed_world(tmp_path / "c", monkeypatch, conflict=True)
-    assert cleanup.evaluate({**w, "id": str(wt2), "path": str(wt2)}, rp2, set()) == ("candidate", "MR #7 merged")  # by subject
+    wt2, rp2 = _squashed_world(tmp_path / "c", monkeypatch, conflict=True)  # landed, but merge-tree can't show it: a human
+    assert cleanup.evaluate({**w, "id": str(wt2), "path": str(wt2)}, rp2, set())[0] == "skip"
 
 
 def test_real_unpushed_commit_after_a_squash_stays_skipped(gl_home, tmp_path, monkeypatch):
@@ -499,7 +513,7 @@ def test_real_unpushed_commit_after_a_squash_stays_skipped(gl_home, tmp_path, mo
 
     wt2, rp2 = _squashed_world(tmp_path / "c", monkeypatch, conflict=True)
     (wt2 / "c.txt").write_text("work nobody has\n")
-    _git(wt2, "add", "."), _git(wt2, "commit", "-qm", "add b")  # on a conflict, a reused subject is counted once
+    _git(wt2, "add", "."), _git(wt2, "commit", "-qm", "add b")  # a subject the squash body lists never clears new work
     assert cleanup.evaluate({**w, "id": str(wt2), "path": str(wt2)}, rp2, set())[0] == "skip"
 
 
@@ -520,8 +534,9 @@ def test_last_turn_is_the_newest_transcript_write(gl_home, tmp_path, monkeypatch
 
 
 def test_idle_prompt_after_merge_is_not_activity(gl_home, monkeypatch):
-    merged = "2026-12-02T10:00:00Z"
-    merged_ms = cleanup._ms(merged)
+    merged_ms = cleanup.NOW_MS - 7.2e6  # two hours ago
+    merged = datetime.datetime.fromtimestamp(merged_ms / 1000, datetime.UTC).isoformat()
+    assert abs(cleanup._ms(merged) - merged_ms) < 1 and cleanup._ms("2026-12-02T10:00:00Z") and cleanup._ms(None) is None
     world = World([{**_mr(308, "merged", "fix/x", sha="t308"), "merged_at": merged}])
     world.tree("/w/x", tip="t308", merge="fix/x")
     # what the engine reported for such a pane: "working" (a leftover "1 agent" row), output in the last minute
@@ -534,16 +549,26 @@ def test_idle_prompt_after_merge_is_not_activity(gl_home, monkeypatch):
     assert _evaluate(world, w, busy=["/w/x"]) == ("skip", f"MR !308 merged, but a terminal was active in the last {cleanup.ACTIVE_MINUTES}m")
     turn["at"] = None  # no transcript to read: the terminal rule stands
     assert _evaluate(world, w, busy=["/w/x"])[0] == "skip"
+    just = datetime.datetime.fromtimestamp((cleanup.NOW_MS - 1.8e5) / 1000, datetime.UTC).isoformat()  # merged 3 min ago
+    world_now = World([{**_mr(308, "merged", "fix/x", sha="t308"), "merged_at": just}])
+    world_now.tree("/w/x", tip="t308", merge="fix/x")
+    turn["at"] = cleanup.NOW_MS - 3e5  # a turn begun before that merge, last written 5 min ago (a long tool call): mid-turn
+    assert _evaluate(world_now, w, busy=["/w/x"])[0] == "skip"
     turn["at"] = merged_ms - 6e5
-    assert _evaluate(world, {**w, "agents": []}, busy=["/w/x"])[0] == "skip"  # a plain shell printing: still activity
+    assert _evaluate(world, {**w, "agents": []}, busy=["/w/x"])[0] == "skip"  # no agent: the terminal rule
+    assert _evaluate(world, {**w, "shell_busy": True}, busy=["/w/x"])[0] == "skip"  # a shell beside it printing: still activity
+    gemini = {**agent, "agentType": "gemini"}  # no session last_turn_ms can read: a stale Claude transcript can't clear it
+    assert _evaluate(world, {**w, "agents": [agent, gemini]}, busy=["/w/x"])[0] == "skip"
 
     # apply's re-check reads the live agents by the same rule
     r = {"id": "/w/x", "ids": ["/w/x"], "path": "/w/x", "merged_at": merged_ms}
-    live = {("terminal", "list"): {"terminals": [{"worktreeId": "/w/x", "lastOutputAt": time.time() * 1000}]},
+    live = {("terminal", "list"): {"terminals": [{"worktreeId": "/w/x", "lastOutputAt": time.time() * 1000, "agentIdentity": "claude"}]},
             ("worktree", "list"): {"worktrees": [w]}}
     monkeypatch.setattr(cleanup, "orca", lambda *a: live[a[:2]])
     assert cleanup.still_busy(r) is False
     assert cleanup.still_busy({**r, "merged_at": None}) is True
+    live[("terminal", "list")]["terminals"].append({"worktreeId": "/w/x", "lastOutputAt": time.time() * 1000})  # a shell
+    assert cleanup.still_busy(r) is True
 
 
 def test_chief_question_goes_through_the_real_outbox(gl_home):

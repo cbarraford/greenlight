@@ -21,7 +21,7 @@ Nothing is removed unless nothing can be lost. Never touched: the repo's main ch
 HEADs (e.g. cache trees), pinned workspaces, the default branch, and anything whose state
 can't be observed. A candidate is skipped (and reported) when it has uncommitted or untracked
 changes, a local tip that no MR/PR head, pushed MR version or remote contains (unless a squash or rebase merge
-already landed its changes: squash_landed), or a terminal that printed output in the last ACTIVE_MINUTES (after a
+already landed all of it: squash_landed), or a terminal that printed output in the last ACTIVE_MINUTES (after a
 merge, an agent idle at its prompt doesn't count: in_use). `apply` asks Chief once about the finished workspaces it
 still skips (ask_chief).
 
@@ -33,7 +33,6 @@ Stdlib only. Needs `glab` (gitlab.com) and `gh` (github.com) authenticated.
 """
 
 import argparse
-import collections
 import contextlib
 import datetime
 import fcntl
@@ -193,23 +192,11 @@ def _ms(iso):
 
 def squash_landed(path, tip, base):
     """True when a squash or rebase merge already put tip's changes on base, though tip's SHAs aren't there: merging tip
-    into base changes nothing (merge-tree's result is base's own tree), or every commit only this checkout has is named
-    on base since the fork, once each (a rebase keeps each subject; a squash commit's body lists them as "* subject",
-    its title takes " (#N)"). Subjects are only asked on a conflict: a clean merge that changes base's tree proves tip
-    has content base lacks, whatever its subjects say. Anything that fails to run is False: a human looks."""
+    into base cleanly changes nothing (merge-tree's result is base's own tree). A conflict, or a clean merge that changes
+    the tree, means tip may hold work base lacks: False, a human looks. Commit subjects are never proof: a generic one
+    ("fix lint") turns up in some squash body on base and would clear an unrelated unpushed commit (#311 review)."""
     p = run(["git", "-C", path, "merge-tree", "--write-tree", base, tip], check=False)
-    if p.returncode == 0:
-        return p.stdout.split()[:1] == [git(path, "rev-parse", f"{base}^{{tree}}", check=False)]
-    if p.returncode != 1:  # 1 = conflicts; anything else is an error
-        return False
-    local = git(path, "log", "--format=%s", tip, "--not", "--remotes", check=False).splitlines()
-    fork = git(path, "merge-base", tip, base, check=False)
-    if not local or not fork:
-        return False
-    landed = collections.Counter(re.sub(r"\s+\([#!]\d+\)$", "", line.strip().lstrip("*- ").strip())
-                                 for line in git(path, "log", "--format=%B", f"{fork}..{base}", check=False).splitlines())
-    landed.subtract(s.strip() for s in local)
-    return all(n >= 0 for n in landed.values())  # ponytail: subject match, a reworded squash falls back to a human
+    return p.returncode == 0 and p.stdout.split()[:1] == [git(path, "rev-parse", f"{base}^{{tree}}", check=False)]
 
 
 def last_turn_ms(path):
@@ -224,17 +211,30 @@ def last_turn_ms(path):
     return max(times, default=None)
 
 
+TRANSCRIPTS = ("claude", "codex", "agy")  # agents whose sessions last_turn_ms can read
+
+
+def busy_terminals():
+    """({worktree ids with a terminal that printed in the last ACTIVE_MINUTES}, {those where one wasn't an agent's})."""
+    cutoff = time.time() * 1000 - ACTIVE_MINUTES * 60_000
+    ts = [t for t in orca("terminal", "list", "--limit", "10000")["terminals"] if (t.get("lastOutputAt") or 0) > cutoff]
+    return {t["worktreeId"] for t in ts}, {t["worktreeId"] for t in ts if not t.get("agentIdentity")}
+
+
 def in_use(wt, busy, merged_ms=None):
     """A terminal of the workspace printed in the last ACTIVE_MINUTES. Once its MR merged, an agent's pane isn't activity
     unless the agent is mid-turn: an idle prompt still redraws (an unsent input line, a leftover "1 agent" row) and the
-    engine can read that as working. Mid-turn = its last turn (transcript write) is after the merge, and it's working
-    or wrote in the last ACTIVE_MINUTES. No agent there, or no transcript to read: the terminal rule stands."""
-    if not any(i in busy for i in wt.get("ids") or [wt["id"]]):
+    engine can read that as working. Mid-turn = its session wrote in the last ACTIVE_MINUTES (a turn begun before the
+    merge included), or it's working and wrote since the merge. The terminal rule stands when a busy terminal isn't an
+    agent's (wt's shell_busy: a dev server, an editor), an agent's sessions can't be read (TRANSCRIPTS), or none can be found."""
+    ids = wt.get("ids") or [wt["id"]]
+    if not any(i in busy for i in ids):
         return False
     ags = [a for a in wt.get("agents") or [] if not a.get("external")]  # outside_agent judges another ADE's
-    if not merged_ms or not ags or (last := last_turn_ms(wt["path"])) is None:
+    if (not merged_ms or not ags or wt.get("shell_busy") or any(a.get("agentType") not in TRANSCRIPTS for a in ags)
+            or (last := last_turn_ms(wt["path"])) is None):
         return True
-    return last > merged_ms and (any(a.get("state") == "working" for a in ags) or last > NOW_MS - ACTIVE_MINUTES * 60_000)
+    return last > NOW_MS - ACTIVE_MINUTES * 60_000 or (last > merged_ms and any(a.get("state") == "working" for a in ags))
 
 
 def post_merge_left(path, project):
@@ -393,9 +393,7 @@ def dedupe(wts):
 def scan():
     wts = dedupe(orca("worktree", "list", "--limit", "10000")["worktrees"])
     ALL_PATHS[:] = [w["path"] for w in wts if w.get("path")]
-    cutoff = time.time() * 1000 - ACTIVE_MINUTES * 60_000
-    busy = {t["worktreeId"] for t in orca("terminal", "list", "--limit", "10000")["terminals"]
-            if (t.get("lastOutputAt") or 0) > cutoff}
+    busy, shells = busy_terminals()
     # Group by repo; worktree list gives the repo id, the main checkout gives its path.
     roots = {w["repoId"]: w["path"] for w in wts if w.get("isMainWorktree")}
     for r in orca("repo", "list")["repos"]:
@@ -407,7 +405,7 @@ def scan():
         repo = repos.get(w["repoId"])
         tip = git(w["path"], "rev-parse", "HEAD", check=False) if os.path.isdir(w["path"]) else ""
         try:
-            verdict, reason = evaluate(w, repo, busy) if repo else ("skip", "unknown repo")
+            verdict, reason = evaluate(w | {"shell_busy": bool(shells & set(w.get("ids") or [w["id"]]))}, repo, busy) if repo else ("skip", "unknown repo")
         except Exception as e:
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
@@ -443,9 +441,8 @@ def _record_campaign_cleanup(r):
 
 def still_busy(r):
     """apply's re-check of a row's terminals, by in_use()'s rule: a merged workspace's idle prompt doesn't count."""
-    cutoff = time.time() * 1000 - ACTIVE_MINUTES * 60_000
-    busy = {t["worktreeId"] for t in orca("terminal", "list", "--limit", "10000")["terminals"] if (t.get("lastOutputAt") or 0) > cutoff}
-    wt = {"id": r["id"], "ids": r.get("ids"), "path": r["path"]}
+    busy, shells = busy_terminals()
+    wt = {"id": r["id"], "ids": r.get("ids"), "path": r["path"], "shell_busy": bool(shells & set(r.get("ids") or [r["id"]]))}
     if r.get("merged_at") and any(i in busy for i in r.get("ids") or [r["id"]]):  # its agents, live
         live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000")["worktrees"])
                 if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
