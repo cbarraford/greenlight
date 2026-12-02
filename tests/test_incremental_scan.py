@@ -606,12 +606,22 @@ assert greenlight._carry_forward(_down, "rate_limit") is _down
 # ... nor does an earlier lasting failure (a 404 error row) age the next blip
 _gone = greenlight.stale_forge_row(_row, None, "not_found", since=int(time.time()) - 7200)
 assert greenlight._alone_since(_gone) is None and _gone["_stale_lasting"]  # a 404 won't clear by itself: asked at once
-# hours with no scan at all (asleep, automation paused) aren't time spent failing: the clock restarts
+# normal scheduled cadences (30 min default, 60 min slowest preset) keep the clock running and trip stale_forge_max_secs
+for _cadence in (600, 1800, 3600):
+    _sched = _old | {"_stale_seen": int(time.time()) - _cadence}
+    assert greenlight._alone_since(_sched) == _old["_stale_since"], _cadence
+    assert greenlight._carry_forward(_sched, "timeout") is None, _cadence
+# hours with no scan at all (asleep, automation paused) restart an unescalated blip's clock
 assert greenlight._alone_since(_old | {"_stale_seen": int(time.time()) - 8 * 3600}) is None
 assert greenlight._carry_forward(_old | {"_stale_seen": int(time.time()) - 8 * 3600}, "timeout") is not None
-# pre-upgrade last.json rows without _stale_seen fall back to _stale_since safely
-_legacy = _prev | {"_stale_forge": True, "_stale_class": "timeout", "_stale_since": int(time.time()) - 120}
+# an already-lasting error row isn't downgraded back to non-lasting after sleep
+_slept_err = _err | {"_stale_seen": int(time.time()) - 8 * 3600}
+assert greenlight._alone_since(_slept_err) == _err["_stale_since"]
+assert greenlight.stale_forge_row(_row, None, "timeout", since=greenlight._alone_since(_slept_err)).get("_stale_lasting")
+# pre-upgrade last.json rows without _stale_seen keep their failure clock even when failing longer than the idle gap
+_legacy = _prev | {"_stale_forge": True, "_stale_class": "timeout", "_stale_since": int(time.time()) - 3600}
 assert greenlight._alone_since(_legacy) == _legacy["_stale_since"]
+assert greenlight._carry_forward(_legacy, "timeout") is None
 # a first blip with nothing to carry (a new workspace) is an error row, but nobody is asked until it lasts
 _first = greenlight.stale_forge_row(_row, None, "rate_limit")
 assert _first["next"]["step"] == "error" and not _first.get("_stale_lasting")

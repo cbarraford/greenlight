@@ -1377,6 +1377,55 @@ def me_ping_skipped(r):
     return bool(r.get("_card_error") or (r.get("_mr_inconclusive") or r.get("_stale_forge")) and not r.get("_stale_lasting"))
 
 
+def _me_live_ok(r, live_snapshot):
+    """True when the worktree and its MR still match the scan that produced `r`."""
+    try:
+        live = live_worktree(r, live_snapshot)
+        return not (live is None or branch_changed(r, live) or link_changed(r, live) or
+                    (live.get("comment") or "").strip() != (r.get("comment") or "").strip() or
+                    (r.get("mr") or {}).get("iid") and current_mr_state(r) != scanned_mr_state(r))
+    except Exception:
+        return False  # a transient forge/ADE error cannot authorize an old approval question
+
+
+def _me_question_text(r):
+    cause = f" (cause: {r['_stale_class']})" if r.get("_stale_lasting") and r.get("_stale_class") and \
+        f"({r['_stale_class']})" not in r["next"]["action"] else ""  # in the question only: a class flip isn't a new ask
+    return f"{r['name']}: {r['next']['action']}{cause} {(r.get('mr') or {}).get('web_url') or ''}"
+
+
+def _open_question_matches(r, question_text, generated_file, decisions):
+    """True when `r` already has an open decision matching this exact situation (manual or identical wording)."""
+    cur = next((q for q in reversed(decisions) if q.get("key") == r["id"] and greenlight.decisions.is_open(q)), None)
+    if not (cur and cur.get("worktree_id") == r["id"] and cur.get("mr") == (r.get("mr") or {}).get("ref") and
+            cur.get("step") == r["next"]["step"] and cur.get("goal") == r.get("goal") and
+            cur.get("sha") == (r.get("mr") or {}).get("sha") and
+            cur.get("target_branch") == (r.get("mr") or {}).get("target_branch")):
+        return False
+    old_generated = generated_file.read_text() if generated_file.exists() else None
+    return cur.get("question") == question_text.strip() or cur.get("question") != old_generated
+
+
+def _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions):
+    """Repos already claimed for a failing listing: by a row with a marker, or by a row whose open decision matches
+    (recording its marker so siblings see it whatever the sort order, even if another sibling has a superseded decision)."""
+    asked = set()
+    for r in rows:
+        if not (r.get("_stale_repo") and not r.get("_watchdog") and r["next"]["owner"] == "me" and not me_ping_skipped(r)):
+            continue
+        marker, marker_file, already_sent = _me_marker(r, cards)
+        if already_sent:
+            asked.add((r.get("forge"), r.get("project")))
+        elif r["id"] in open_keys and _me_live_ok(r, live_snapshot):
+            generated_file = marker_file.with_name(marker_file.name + ".generated")
+            if _open_question_matches(r, _me_question_text(r), generated_file, load_decisions()):
+                marker_file.parent.mkdir(parents=True, exist_ok=True)
+                with marker_file.open("a") as fh:
+                    fh.write(marker + "\n")
+                asked.add((r.get("forge"), r.get("project")))
+    return asked
+
+
 def phase_me(rows, cards):
     """Notify once for each new user-owned situation during an unattended tick."""
     sent = []
@@ -1386,12 +1435,14 @@ def phase_me(rows, cards):
     except Exception:
         return sent  # no live evidence: do not resolve or publish a question from an old scan
     all_decisions = None
-    # One question per repo whose listing keeps failing, not one per workspace on it: a repo is claimed by a row whose
-    # question is open already (seeded first, whatever the sort order) or by the row this tick actually asks. Visit
-    # _stale_repo rows with an open decision first so a matching open question claims its repo before siblings (and a
-    # superseded open question is resolved and re-asked instead of silencing the repo).
-    asked_repos = {(r.get("forge"), r.get("project")) for r in rows if r.get("_stale_repo") and r["next"]["owner"] == "me" and
-                   not me_ping_skipped(r) and _me_marker(r, cards)[2]}
+
+    def load_decisions():
+        nonlocal all_decisions
+        if all_decisions is None:
+            all_decisions = greenlight.decisions.load()
+        return all_decisions
+
+    asked_repos = _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions)
     ordered = [r for r in rows if r.get("_stale_repo") and r["id"] in open_keys] + \
         [r for r in rows if not (r.get("_stale_repo") and r["id"] in open_keys)]
     for r in ordered:
@@ -1408,40 +1459,23 @@ def phase_me(rows, cards):
         if already_sent:
             continue
         repo = (r.get("forge"), r.get("project")) if r.get("_stale_repo") else None
-        if repo in asked_repos:
+        if repo in asked_repos and r["id"] not in open_keys:
             continue
-        try:
-            live = live_worktree(r, live_snapshot)
-            if live is None or branch_changed(r, live) or link_changed(r, live) or \
-                    (live.get("comment") or "").strip() != (r.get("comment") or "").strip() or \
-                    (r.get("mr") or {}).get("iid") and current_mr_state(r) != scanned_mr_state(r):
-                continue
-        except Exception:
-            continue  # a transient forge/ADE error cannot authorize an old approval question
-        cause = f" (cause: {r['_stale_class']})" if r.get("_stale_lasting") and r.get("_stale_class") and \
-            f"({r['_stale_class']})" not in r["next"]["action"] else ""  # in the question only: a class flip isn't a new ask
-        question_text = f"{r['name']}: {r['next']['action']}{cause} {(r.get('mr') or {}).get('web_url') or ''}"
+        if not _me_live_ok(r, live_snapshot):
+            continue
+        question_text = _me_question_text(r)
         if r["id"] in open_keys:
-            if all_decisions is None:
-                all_decisions = greenlight.decisions.load()
-            current_question = next((q for q in reversed(all_decisions) if q.get("key") == r["id"] and
-                                     greenlight.decisions.is_open(q)), None)
-            if current_question and current_question.get("worktree_id") == r["id"] and \
-                    current_question.get("mr") == (r.get("mr") or {}).get("ref") and \
-                    current_question.get("step") == r["next"]["step"] and current_question.get("goal") == r.get("goal") and \
-                    current_question.get("sha") == (r.get("mr") or {}).get("sha") and \
-                    current_question.get("target_branch") == (r.get("mr") or {}).get("target_branch"):
-                old_generated = generated_file.read_text() if generated_file.exists() else None
-                if current_question.get("question") == question_text.strip() or \
-                        current_question.get("question") != old_generated:
-                    marker_file.parent.mkdir(parents=True, exist_ok=True)
-                    with marker_file.open("a") as fh:
-                        fh.write(marker + "\n")
-                    if repo:
-                        asked_repos.add(repo)  # its open question covers the repo's siblings too
-                    continue  # a more specific manual question already asks about this situation
+            if _open_question_matches(r, question_text, generated_file, load_decisions()):
+                marker_file.parent.mkdir(parents=True, exist_ok=True)
+                with marker_file.open("a") as fh:
+                    fh.write(marker + "\n")
+                if repo:
+                    asked_repos.add(repo)  # its open question covers the repo's siblings too
+                continue  # a more specific manual question already asks about this situation
             greenlight.resolve(r["id"], f"superseded by {r['next']['step']}/me")
             all_decisions = None
+            if repo in asked_repos:
+                continue  # a sibling already holds the repo's error question; don't ping a second time
         step = r["next"]["step"]
         kind = "merge-held" if step == "merge" else "keep-draft" if step == "ready" else step if step in ("goal", "milestone", "signoff") else "review-verdict"
         options = {"merge": "merge now | keep waiting", "ready": "mark ready | keep draft",

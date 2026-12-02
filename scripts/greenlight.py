@@ -2943,7 +2943,7 @@ class RowScanner:
                                        reason="greenlight couldn't evaluate this MR; it tries again on the next scan",
                                        since=_alone_since(prev))
             why = (getattr(e, "_gl_err", None) or "").strip() or str(e)  # stderr, not argv (gh's GraphQL query would fill it)
-            kind = cls or getattr(e, "_gl_class", None)
+            kind = getattr(e, "_gl_class", None)
             r["mr"], r["next"] = None, {"step": "error", "owner": "me",
                                         "action": f"greenlight couldn't evaluate{f' ({kind})' if kind else ''}: {why}"[:300]}
             r["_stale_lasting"] = True  # won't clear by itself: asked even when the card had an MR (_mr_inconclusive)
@@ -3001,16 +3001,20 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
 
 
 STALE_FORGE_MAX_SECS = 1800  # one repo failing alone this long (its forge fine) turns into an error row that says why
+STALE_IDLE_GAP_SECS = 7200  # a gap past the slowest schedule (1 h) means asleep/paused: restart an unescalated blip's clock
 
 
 def _alone_since(prev, forge_is_down=False):
     """When this repo started failing on its own with a blip: the previous row's `_stale_since`, but only if that row was
-    a carried blip too. Time its forge spent down, or a different (lasting) failure before, doesn't count."""
+    a carried blip too. Time its forge spent down, or a different (lasting) failure before, doesn't count. A long idle gap
+    (asleep, paused automation) restarts an unescalated blip's clock; already-lasting rows and pre-upgrade rows without
+    `_stale_seen` keep their clock."""
     p = prev or {}
     if forge_is_down or not p.get("_stale_forge") or p.get("_stale_down") or p.get("_stale_class") not in STALE_CLOCK_CLASSES:
         return None
-    gap = max(600.0, float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS)) / 3)
-    if time.time() - float(p.get("_stale_seen") or p.get("_stale_since") or 0) > gap:
+    seen = p.get("_stale_seen")
+    gap = max(float(STALE_IDLE_GAP_SECS), float(CONFIG.get("stale_forge_max_secs", STALE_FORGE_MAX_SECS)))
+    if seen and not p.get("_stale_lasting") and time.time() - float(seen) > gap:
         return None  # no scan saw it for a while (asleep, paused): that time isn't time spent failing
     return p.get("_stale_since")
 
