@@ -254,7 +254,7 @@ final class Voice: NSObject, ObservableObject {
 
     private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?, defaultsObs: NSObjectProtocol?, devicesObs: NSObjectProtocol?
     private(set) var pendingRestart: DispatchWorkItem?
-    private(set) var pendingWhy: ((Voice) -> Bool)?
+    private var pendingWhy: ((Voice) -> Bool)?
     /// A restart in 0.3 s if `still` (or a reason already waiting) holds then: a headset changes both defaults and the device list
     /// at once, so they come as one restart, and a later reason never drops an earlier one.
     func restartSoon(_ still: @escaping (Voice) -> Bool) {
@@ -398,21 +398,16 @@ final class Voice: NSObject, ObservableObject {
     /// output, else a private aggregate of the two.
     func pinDevices(_ input: AVAudioInputNode) {
         _ = AudioDevices.shared  // its listeners post defaultsChanged and listChanged, which keep the engine on the devices it should be on
-        notePins()  // pinnedPicks is nil again below if a pick didn't land: the next device change tries again
-        if vp {  // an aggregate from a start without it goes
-            let i = input.pin(.input, element: 1), o = input.pin(.output, element: 0)
-            if i == .missing && pinnedPicks?[0] != nil || o == .missing && pinnedPicks?[1] != nil { pinnedPicks = nil }
-            return dropDuplex()
-        }
-        guard let mic = AudioPick.input.connected ?? systemAudioDevice(.input), let out = AudioPick.output.connected ?? systemAudioDevice(.output) else {
-            pinnedPicks = nil; return
-        }
+        // A pin that doesn't land is logged and left until the next start: a retry at each device change would loop, our own
+        // aggregate coming and going being one
+        notePins()
+        if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); dropDuplex(); return }  // an aggregate from a start without it
+        guard let mic = AudioPick.input.connected ?? systemAudioDevice(.input), let out = AudioPick.output.connected ?? systemAudioDevice(.output) else { return }
         let old = duplex, dev = mic == out ? mic : duplexDevice(mic, out)
-        guard var id = dev else { pinnedPicks = nil; return liveLog.error("voice: couldn't join the mic and the output") }
+        guard var id = dev else { return liveLog.error("voice: couldn't join the mic and the output") }
         let set = input.withUnit { u in u.map { AudioUnitSetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) } }
         guard set == noErr else {  // still on the old device: keep it, and drop the new aggregate
             if mic != out { AudioHardwareDestroyAggregateDevice(id) }
-            pinnedPicks = nil
             return liveLog.error("voice: couldn't move to the mic and the output")
         }
         duplex = mic == out ? nil : id; joined = true
@@ -422,11 +417,10 @@ final class Voice: NSObject, ObservableObject {
     private var duplex: AudioObjectID?  // pinDevices' aggregate, while the engine is on it
     private var micTail = UInt32(0)  // on the aggregate, the mic's channels: the last of the engine's input
     private var joined = false  // the unit is on one device pinDevices chose (the aggregate, or the mic that's also the output)
-    private var pinnedUIDs = ["", ""], pinnedPicks: [AudioObjectID?]? = [nil, nil]  // the picks at the last pin, and where each was
+    private var pinnedUIDs = ["", ""], pinnedPicks: [AudioObjectID?] = [nil, nil]  // the picks at the last pin, and where each was
     private static func connectedPicks() -> [AudioObjectID?] { [AudioPick.input.connected, AudioPick.output.connected] }
     func notePins() { pinnedUIDs = [AudioPick.input.uid, AudioPick.output.uid]; pinnedPicks = Self.connectedPicks() }
-    /// A pick plugged in or out since the last pin (or one that didn't land then). A pick changed in Settings isn't: voice mode
-    /// takes that at its next start, as Settings says.
+    /// A pick plugged in or out since the last pin. A pick changed in Settings isn't a reason to restart; any restart takes it.
     private var picksMoved: Bool { pinnedUIDs == [AudioPick.input.uid, AudioPick.output.uid] && pinnedPicks != Self.connectedPicks() }
     func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micTail = 0; joined = false }
 

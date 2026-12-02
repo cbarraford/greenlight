@@ -1388,7 +1388,7 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     check("audio devices: an unplugged pick stays saved but doesn't resolve", AudioPick.input.connected == nil && AudioPick.input.name == "USB Headset")
     check("audio devices: Settings names an unplugged pick and says the default stands in; a connected one gets its own hint",
           SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "What it hears. “USB Headset” isn't connected: the system default stands in until it's back."
-          && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
+          && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts or the devices change.")
     let long = SettingsView.pickName("Conference headset with a deliberately long name")
     check("audio devices: a long name is cut at the end to 28 characters, keeping the maker and model up front; a short one is left whole",
           long == "Conference headset with a d…" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
@@ -1412,11 +1412,13 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     let settingsEdit = listChanged()
     check("audio devices: voice mode restarts when its pick is plugged back in, not when the list changes around it or the pick changes in Settings",
           quiet && replugged && !settingsEdit)
-    // A later reason to restart never drops an earlier one still waiting (a new default, then a device that came and went)
+    // A later reason to restart never drops an earlier one still waiting (a new default, then a device that came and went): the
+    // queued restart asks both. Neither holds, so nothing restarts (no mic here).
+    let w = Voice(); w.on = true
     var asked = [String]()
-    v.restartSoon { _ in asked.append("first"); return true }; v.restartSoon { _ in asked.append("second"); return false }
-    v.pendingRestart?.cancel(); v.on = false; AudioPick.input.set(nil)
-    check("audio devices: two reasons to restart within the debounce come as one, and either one holding is enough", v.pendingWhy?(v) == true && asked == ["first"])
+    w.restartSoon { _ in asked.append("first"); return false }; w.restartSoon { _ in asked.append("second"); return false }
+    w.pendingRestart?.perform(); w.pendingRestart?.cancel(); w.on = false; v.on = false; AudioPick.input.set(nil)
+    check("audio devices: two reasons to restart within the debounce come as one restart that asks both", asked == ["first", "second"])
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
     // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
