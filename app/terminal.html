@@ -333,7 +333,7 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 #card .acts{display:flex;flex-wrap:wrap;gap:4px} #card .acts button{display:flex;align-items:center;justify-content:center;gap:4px;height:28px;padding:0 8px;border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)}
 #card .acts button:hover:not(:disabled){background:var(--fill-h)} #card .acts button:active:not(:disabled){transform:scale(.97)}
 #card .acts button.pri{background:var(--accent);color:var(--on-accent)} #card .acts button.pri:hover:not(:disabled){background:var(--accent-h)} #card .acts button.pri .ic-claude,#card .acts button.pri .ic-agy{color:inherit}
-#card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri{background:var(--fill);color:var(--fg)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-claude{color:var(--ds-clay-9)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-agy{color:var(--b)}  /* the move is the primary */
+#card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled){background:var(--fill);color:var(--fg)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-claude{color:var(--ds-clay-9)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-agy{color:var(--b)}  /* the move is the primary */
 #card button:disabled{color:var(--faint)} #card .acts button:disabled :is(.ic-claude,.ic-agy){color:inherit} #card .acts button.pri:disabled{background:var(--fill);color:var(--faint)}
 #card .acts small{margin-left:2px;color:var(--dim);font:400 var(--fs-cap)/14px var(--font);font-variant-numeric:tabular-nums}
 #card .nx{display:flex;align-items:flex-start;gap:8px;width:100%;padding:8px 12px;border:0;border-radius:var(--r-md);background:var(--fill);color:var(--fg);font:inherit;text-align:left} #card .nx[hidden]{display:none}
@@ -1787,12 +1787,23 @@ function connBtn(ws, w, o){
   b.setAttribute("aria-label", `Connect to ${w.name || wsName(ws)}'s ${agentLabel(t.h)} session in a new tab`);
   b.disabled = t.busy;
   b.onclick = () => {  // again from what's known now: a trees poll while the card stayed open may have started its agent
-    const n = connTarget(wsInfo(ws) || w, facts.get(ws) || o);
-    if (!n || n.busy) { const f = connBtn(ws, wsInfo(ws) || w, facts.get(ws) || o); b.replaceWith(...f ? [f] : []); return }
+    const W = wsInfo(ws), n = W && connTarget(W, facts.get(ws));  // a workspace gone from trees: nothing to resume into
+    if (!n || n.busy) return connSync(ws, true);
     $("card").hidden = true;
     if (n.live) { newTab(ws, undefined, false, n.live); cur.focus.keep = true } else { newTab(ws, n.cmd); cur.focus.resumes = {id: n.id, at: Date.now()} }
   };
   return b;
+}
+// the open card's Connect redrawn from current trees and facts: a fresh info, a trees poll (an agent that started or
+// stopped), a stale click. A workspace a complete listing no longer has loses it; a partial one (a host still out) leaves it
+function connSync(ws, force){
+  const c = $("card"), acts = !c.hidden && cardWs === ws && c.querySelector(".acts"); if (!acts) return;
+  const w = wsInfo(ws); if (!w && !force && (!listOk || hostsPending)) return;
+  const old = acts.querySelector(".conn"), cb = w && connBtn(ws, w, facts.get(ws));
+  if (old && cb && old.outerHTML === cb.outerHTML) return;  // the 5 s poll: unchanged, untouched
+  const had = old && document.activeElement === old;
+  if (old) old.replaceWith(...cb ? [cb] : []); else if (cb) acts.append(cb);
+  if (had) (cb && !cb.disabled ? cb : c).focus();
 }
 function wsMenu(e, ws, w){
   clearTimeout(hoverT);
@@ -2093,10 +2104,7 @@ async function treeDone(o){
       mt.innerHTML = meta(w || {}, o); mt.hidden = !mt.innerHTML;
       const pr = c.querySelector(".ports"); if (pr) portsFill(pr, o.path, o);
       const ds = c.querySelector(".df small"); if (ds) ds.textContent = dfn(o);
-      const acts = c.querySelector(".acts"), old = acts?.querySelector(".conn"), cb = w && acts && connBtn(o.path, w, o);  // the fresh answer's, not the cached one's
-      const had = old && document.activeElement === old;
-      if (old) old.replaceWith(...cb ? [cb] : []); else if (cb) acts.append(cb);
-      if (had) (cb && !cb.disabled ? cb : c).focus();
+      connSync(o.path);  // the fresh answer's, not the cached one's
       c.style.top = Math.max(6, Math.min(parseFloat(c.style.top) || 6, innerHeight - c.offsetHeight - 6)) + "px";  // ports or Connect, late: still on screen
     }
   } else if (o.risks) {
@@ -3909,7 +3917,7 @@ window.term = {
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);
     applyPaneEvents(o?.pane_events);
-    setTitle(); render(); if (!$("pal").hidden) palRender(); autoRun() },
+    setTitle(); render(); if (!$("pal").hidden) palRender(); connSync(cardWs); autoRun() },
   setHostMetrics: m => applyHostMetrics(m, true),
   palette: open => restored && palette(open),
   paletteSnapshot: () => restored ? paletteSnapshot() : null,
