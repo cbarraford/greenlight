@@ -1401,6 +1401,34 @@ with tempfile.TemporaryDirectory() as _sd:
     assert "session_id" not in _uby["p-remote"] and "session_bin" not in _uby["p-remote"], "remote workspace must not get local disk session/bin"
 print("dash add_sessions ok")
 
+# dash.tree_session (the Basement card's Connect): the harness the Basement last ran there wins over a newer reviewer's
+# session of another harness; with no record, the newest of any; none found, no key (the card shows no Connect)
+with tempfile.TemporaryDirectory() as _td:
+    _tr = Path(_td)
+    _tw = str(_tr / "ws")
+    Path(_tw).mkdir()
+    _tproj = _tr / "home/.claude/projects" / dash.re.sub(r"[^A-Za-z0-9]", "-", _tw)
+    _tproj.mkdir(parents=True)
+    _tcl = _tproj / "abababab-abab-abab-abab-abababababab.jsonl"
+    _tcl.write_text("{}\n")
+    os.utime(_tcl, (time.time() - 100, time.time() - 100))
+    _tday = _tr / "codex/sessions/2026/12/02"
+    _tday.mkdir(parents=True)
+    (_tday / "rollout-2026-12-02T10-00-00-cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd", "cwd": _tw}}) + "\n")
+    _tla = _tr / "last_agent.json"
+    dash._CODEX_HEAD_CACHE.clear()
+    with mock.patch.object(Path, "home", return_value=_tr / "home"), mock.patch.object(dash.last_agent, "FILE", _tla), \
+         mock.patch.dict(os.environ, {"CODEX_HOME": str(_tr / "codex"), "AGY_HOME": str(_tr / "agy"), "OPENCODE_DATA_HOME": str(_tr / "oc")}), \
+         mock.patch.dict(dash.greenlight.CONFIG, {"harnesses": {"claude": {"bin": "/opt/local/claude"}}}):
+        assert dash.tree_session(_tw)["session"] == {"id": "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd", "harness": "codex", "bin": ""}, "no record: newest"
+        _tla.write_text(json.dumps({_tw: {"harness": "claude", "session": "mc-ws", "used": 1}}))
+        assert dash.tree_session(_tw)["session"] == {"id": "abababab-abab-abab-abab-abababababab", "harness": "claude", "bin": "/opt/local/claude"}, "recorded harness wins"
+        assert dash.tree_session(str(_tr / "nothing")) == {}
+        with mock.patch.object(dash, "add_sessions", side_effect=RuntimeError("boom")):
+            assert dash.tree_session(_tw) == {}, "a failing lookup hides Connect, never the card's facts"
+print("dash tree_session ok")
+
 # --- SEC-9, BUG-CORE-4, BUG-CORE-10, settings edge cases, TEST-ADD-7 (forge, facts, git_facts, ask_user) ---
 import contextlib
 import io

@@ -1594,7 +1594,18 @@ def tree_info(path):
     return {"dirty": len(lines), "unpushed": len(ahead), "commit": int(last) * 1000 if last.isdigit() else None, "ports": [p for p, _ in lp],
             "procs": {str(p): c for p, c in lp}, "untracked": sum(l[:2] == "??" for l in lines), "files": [[l[:2].strip(), l[3:]] for l in lines[:20]],
             "commits": ahead[:10], "teardown": cmd if isinstance(cmd, str) else "", "outside": outside_agent(path),
-            "added": n("insertion"), "removed": n("deletion")}
+            "added": n("insertion"), "removed": n("deletion"), **tree_session(path)}
+
+
+def tree_session(path):
+    """The Basement card's Connect: the worktree's agent session to resume in a new tab (add_sessions), of the harness the
+    Basement last ran there (last_agent), else the newest of any. Only when a card opens, never on the trees poll."""
+    ag = {"type": (last_agent.load().get(path) or {}).get("harness")}
+    try:
+        add_sessions([{"path": path, "agent": ag}], [(path, None)])
+    except Exception:  # noqa: BLE001 - an unreadable session store hides Connect, never the card's facts or Delete's check
+        return {}
+    return {"session": {"id": ag["session_id"], "harness": ag.get("session_harness") or "", "bin": ag.get("session_bin") or ""}} if ag.get("session_id") else {}
 
 
 def outside_agent(path):

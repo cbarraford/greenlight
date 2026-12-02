@@ -1127,6 +1127,35 @@ test("workspace card: the recommendation when it's on you, and the lifecycle bar
   assert.equal(await page.$("#card .rec"), null); assert.equal(await page.$("#card .sbar"), null);
 });
 
+test("workspace card Connect: a new tab resumes the agent's session ID, or attaches its live Basement session", async page => {
+  const row = n => page.locator(".ws", {hasText: n}).first(), open = async () => { await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
+  const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "term-sidebar", main: false, agent: "done", ...x});
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({}));
+  await open();
+  assert.equal(await page.$("#card .acts .conn"), null, "no session known yet: no Connect");
+  // tree info's session lands while the card is open: Connect joins the card's actions, untouched otherwise
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", dirty: 0, unpushed: 0, session: {id: "abababab-abab-abab-abab-abababababab", harness: "codex", bin: ""}}));
+  assert.equal(await page.$eval("#card .acts .conn", b => b.textContent.trim()), "Connect");
+  assert.match(await page.$eval("#card .acts .conn", b => b.title), /codex resume abababab-abab-abab-abab-abababababab$/);
+  const n0 = await page.evaluate(() => tabs.length);
+  await page.click("#card .acts .conn");
+  assert.equal(await page.$eval("#card", c => c.hidden), true, "the click closes the card");
+  assert.equal(await page.evaluate(() => tabs.length), n0 + 1, "a new tab");
+  assert.match((await posts(page, "in")).pop().d, /^codex resume abababab-abab-abab-abab-abababababab\r?$/);
+  // a reopen draws it from the last answer (a hover within 30 s asks for no new one); a bad ID or unknown harness draws none
+  await open(); assert.ok(await page.$("#card .acts .conn"), "from cached facts"); await page.keyboard.press("Escape");
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "--bad; rm -rf", harness: "claude"}}));
+  await open(); assert.equal(await page.$("#card .acts .conn"), null, "bad session ID"); await page.keyboard.press("Escape");
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "abc", harness: "bash"}}));
+  await open(); assert.equal(await page.$("#card .acts .conn"), null, "unknown harness"); await page.keyboard.press("Escape");
+  // its agent still runs in a Basement session: Connect attaches a new tab to it, nothing typed
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "claude", session: "mc-1a2b3c4d"}}));
+  const ins = (await posts(page, "in")).length;
+  await open(); await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "open")).filter(o => o.session === "mc-1a2b3c4d").length, 1, "attached");
+  assert.equal((await posts(page, "in")).length, ins, "no command typed into an attached session");
+});
+
 test("workspace card: facts, agent actions, inline goal, delete asks once (or never) and a refusal always asks", async page => {
   const row = n => page.locator(".ws", {hasText: n}).first();
   await page.evaluate(() => { const t = {trees: [{ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "term-sidebar", main: false,

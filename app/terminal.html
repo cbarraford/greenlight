@@ -1768,6 +1768,19 @@ function renameLocal(){
   dlgForm("Rename this Mac", inp, "Rename", () => { post({cmd: "localName", name: inp.value.trim()}); return true }, null, {sub: "Empty: its hostname"});
   inp.select();
 }
+// the card's Connect: a NEW tab on the workspace's agent, its live Basement session attached (trees' resume.session), else
+// its session ID resumed (o: tree info's session, dash.py tree_session). ponytail: an agent live outside our tmux is resumed
+// beside itself, as the dashboard's Connect does
+function connBtn(ws, w, o){
+  const live = SESSION_OK(w.resume?.session) ? w.resume.session : "", s = o?.session;
+  if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness))) return null;
+  const h = live ? w.resume.harness : s.harness, base = live ? "" : RESUME_ID[s.harness](s.id), cmd = BIN_OK(s?.bin) && base ? base.replace(/^\S+/, s.bin) : base;
+  const b = el("button", "conn", agentIcon(h, 16) + "Connect"); b.type = "button";
+  b.title = live ? `Open a new tab on ${agentLabel(h)}'s running session` : `Open a new tab and run: ${cmd}`;
+  b.setAttribute("aria-label", `Connect to ${w.name || wsName(ws)}'s ${agentLabel(h)} session in a new tab`);
+  b.onclick = () => { $("card").hidden = true; if (live) { newTab(ws, undefined, false, live); cur.focus.keep = true } else newTab(ws, cmd) };
+  return b;
+}
 function wsMenu(e, ws, w){
   clearTimeout(hoverT);
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
@@ -1809,6 +1822,7 @@ function wsMenu(e, ws, w){
   acts.append(asks ? btn("pri", I.shell(16) + "Answer", act(() => openWs(ws))) : btn("", I.shell(16) + "Terminal", act(() => newTab(ws))),
     btn(asks ? "" : "pri", agentIcon(defAgent, 16) + esc(agentLabel(defAgent)), act(() => newTab(ws, agentCmd(defAgent))), busy),
     btn("df", ico("diff", 16) + `Diff<small>${dfn(facts.get(ws))}</small>`, act(() => diffOpen(ws))), btn("", I.edit(16) + esc(EDITOR), act(() => post({cmd: "edit", ws}))));
+  const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
   const ft = el("div", "ft");
   if (m.web_url) ft.append(btn("", `Open ${esc(m.ref || "MR")} ` + IC.ext, act(() => post({cmd: "url", url: m.web_url}))));
   const cp = btn("", IC.copy + "Copy " + I.chev(10), () => { const r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
@@ -2066,6 +2080,9 @@ async function treeDone(o){
       mt.innerHTML = meta(w || {}, o); mt.hidden = !mt.innerHTML;
       const pr = c.querySelector(".ports"); if (pr) portsFill(pr, o.path, o);
       const ds = c.querySelector(".df small"); if (ds) ds.textContent = dfn(o);
+      const acts = c.querySelector(".acts"), cb = w && acts && !acts.querySelector(".conn") && connBtn(o.path, w, o);
+      if (cb) acts.append(cb);
+      c.style.top = Math.max(6, Math.min(parseFloat(c.style.top) || 6, innerHeight - c.offsetHeight - 6)) + "px";  // ports or Connect, late: still on screen
     }
   } else if (o.risks) {
     const rows = o.risks.map(s => /uncommitted/.test(s) ? ["r", s, "lost"] : /commit/.test(s) ? ["o", s.replace(/ \(.*\)/, ""), /keeps/.test(s) && "branch keeps it"] : ["dim", s[0].toUpperCase() + s.slice(1)]);
