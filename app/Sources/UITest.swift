@@ -11,6 +11,9 @@ final class UITestServer {
     let socketPath: String
     private var listenFD: Int32 = -1
     private var stopped = false
+    /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
+    final class Trees { var asks = 0, ends = 0, hold = false, held: Process? }
+    private let trees = Trees()
     private let q = DispatchQueue(label: "dev.greenlight.uitest.server", qos: .userInitiated)
 
     /// Injected into every WKWebView under `--uitest` to capture uncaught page errors, rejections & console.error.
@@ -295,6 +298,9 @@ final class UITestServer {
                     "ok": true,
                     "upstairs": app.upstairs,
                     "wantFloor": app.wantFloor ?? "",
+                    "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
+                              "age": Date().timeIntervalSince(app.treesAt)] as [String: Any],
+                    "riding": app.riding, "rideNext": app.rideNext.map { $0 ? "up" : "down" } ?? "",
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
@@ -366,7 +372,9 @@ final class UITestServer {
                 } else {
                     app.followDown()  // as ⌘⇧T: the Basement shows Center's workspace's tab, if it has one
                     app.wantFloor = to
-                    (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.opens", [to, !app.termWindow.isVisible])  // as the app's own floor switches
+                    (app.termWindow.contentView as? WKWebView)?.callJS("window.term && ((v, c) => (term.opens(v, c), 1))", [to, !app.termWindow.isVisible]) { r, _ in
+                        if r as? Int == 1 { app.wantFloor = nil }  // as the app's own floor switches: the page has it
+                    }
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
@@ -404,6 +412,32 @@ final class UITestServer {
             case "rescan":
                 app.rescan()
                 done(["ok": true])
+            case "treesHold":  // --on true|false: count dash.py trees fetches (state.trees); while on, each hangs (a sleep) until treesEnd or the app kills it
+                trees.hold = req["on"] as? Bool ?? true
+                sshOverride = { [trees] remote, _, _, _, onExit in
+                    guard remote.hasSuffix("dash.py trees") else { return nil }
+                    trees.asks += 1
+                    guard trees.hold else { return nil }  // the real fetch
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["600"]
+                    p.terminationHandler = { p in let rc = p.terminationStatus; DispatchQueue.main.async { trees.ends += 1; onExit(rc) } }
+                    guard (try? p.run()) != nil else { return nil }  // never hand back an unlaunched Process: terminate() on one throws
+                    trees.held = p
+                    return p
+                }
+                done(["ok": true])
+            case "treesEnd":  // the held fetch exits (a failure), as a dead link's would
+                trees.held?.terminate()
+                done(["ok": true])
+            case "pushTrees":  // a fetch asked for, as a tree op's refresh asks
+                app.pushTrees()
+                done(["ok": true, "again": app.treesAgain])
+            case "ageTrees":  // --secs N: the last fetch started N s ago (the 5 s refresh going down, the 60 s hung-fetch kill)
+                app.treesAt = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
+                done(["ok": true])
+            case "ride":  // --up [true, false, …]: app.ride for each in turn, at once; the ones after the first land mid-ride
+                for up in req["up"] as? [Bool] ?? [] { app.ride(up: up) }
+                done(["ok": true, "riding": app.riding, "rideNext": app.rideNext.map { $0 ? "up" : "down" } ?? ""])
             case "chatClear":
                 app.greenlight.clear()
                 done(["ok": true])

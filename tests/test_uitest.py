@@ -467,6 +467,69 @@ def verify_floor_handoff(ui1: uitest.UITestSession) -> None:
         print("skip no-tab handoff: every fixture workspace has a tab")
 
 
+def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
+    """The real App's queued and in-flight guards, each with a second request mid-flight: a trees fetch asked for while one
+    runs runs once after it (treesAgain), a hung one is killed after 60 s, going down refreshes a list over 5 s old, a
+    floor switch asked mid-ride runs when it lands (rideNext), and the floor action clears wantFloor."""
+    def trees() -> dict:
+        return ui1.state()["trees"]
+
+    def settle(desc: str, pred) -> dict:
+        return wait_state(ui1, lambda st: pred(st["trees"]), desc)["trees"]
+
+    assert ui1.action("floor", to="basement")["ok"]
+    wait_state(ui1, lambda st: st["wantFloor"] == "", "the floor action clears wantFloor once the page has it")
+    print("ok  floor action: wantFloor cleared once the page applied it")
+    try:
+        assert ui1.action("treesHold", on=True)["ok"]
+        settle("no fetch in flight", lambda t: not t["inFlight"])
+        assert ui1.action("pushTrees")["ok"]
+        t = settle("a held fetch in flight", lambda t: t["inFlight"])
+        assert ui1.action("pushTrees")["again"] is True, "a fetch asked mid-flight is queued"
+        time.sleep(0.5)
+        assert trees()["asks"] == t["asks"], "a fetch asked mid-flight ran at once"
+        assert ui1.action("treesEnd")["ok"]
+        t2 = settle("the queued fetch runs after the first", lambda x: x["ends"] > t["ends"] and x["asks"] == t["asks"] + 1)
+        assert not t2["again"] and t2["inFlight"], t2
+        assert ui1.action("treesEnd")["ok"]  # control: nothing queued, the list fresh: no fetch follows
+        t3 = settle("the held fetch ends", lambda x: x["ends"] > t2["ends"] and not x["inFlight"])
+        time.sleep(2.5)
+        assert trees()["asks"] == t3["asks"], "a fetch ran with nothing queued"
+        print("ok  trees: a fetch asked mid-flight runs once after it (treesAgain), never at once or twice")
+
+        assert ui1.action("pushTrees")["ok"]
+        t = settle("a held fetch in flight", lambda x: x["inFlight"])
+        assert ui1.action("ageTrees", secs=61)["ok"]
+        settle("the tick kills a fetch hung over 60 s", lambda x: x["ends"] > t["ends"])
+        print("ok  trees: a fetch hung over 60 s is killed on the tick")
+        assert ui1.action("treesEnd")["ok"]  # the tick asked again: let it go
+        settle("no fetch in flight", lambda x: not x["inFlight"])
+
+        assert ui1.action("floor", to="center")["ok"]
+        n = trees()["asks"]
+        assert ui1.action("floor", to="basement")["ok"]
+        time.sleep(1)
+        assert trees()["asks"] == n, "going down refetched a fresh list"
+        assert ui1.action("floor", to="center")["ok"]
+        assert ui1.action("ageTrees", secs=6)["ok"]
+        assert ui1.action("floor", to="basement")["ok"]
+        settle("going down refetches a list over 5 s old", lambda x: x["asks"] == n + 1)
+        print("ok  trees: going down refetches a list over 5 s old, not a fresher one")
+    finally:
+        ui1.action("treesHold", on=False)
+        ui1.action("treesEnd")
+
+    wait_state(ui1, lambda st: not st["upstairs"] and not st["riding"], "down, no ride")
+    r = ui1.action("ride", up=[True])
+    assert r["riding"] is True, f"no ride to test (a cut): {r}"
+    wait_state(ui1, lambda st: st["upstairs"] and not st["riding"], "a lone ride up lands upstairs")
+    r = ui1.action("ride", up=[False, False, True])
+    assert r["riding"] is True and r["rideNext"] == "up", r  # asked mid-ride: the last one is kept
+    wait_state(ui1, lambda st: not st["upstairs"], "the ride lands down")
+    wait_state(ui1, lambda st: st["upstairs"] and not st["riding"] and st["rideNext"] == "", "then rides up, as asked mid-ride")
+    print("ok  ride: a switch asked mid-ride runs when it lands, the last one asked (rideNext)")
+
+
 def main() -> None:
     if sys.platform != "darwin":
         print("skip test_uitest.py (macOS only)")
@@ -507,6 +570,7 @@ def main() -> None:
         print(f"ok  Greenlight Center rendered live dash.py pucks & captured screenshot ({r['width']}x{r['height']}, {r['bytes']} bytes)")
 
         verify_floor_handoff(ui1)
+        verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)
 
         # 3. Chat send -> stub reply -> clear -> toggleChat, plus Inbox ping -> confirm -> clear -> close
