@@ -2682,11 +2682,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncHostForActiveWindows(clearOnChange: false)
         ensureLocalDashIfNeeded()
     }
-    /// Chief's scope: the main Center's pick (the dashboard's mc.paths), while the main window (on either floor) or one of its views is up:
-    /// the pick its host comes from, so the two never disagree. Read straight from the pick: nothing to wait on, no answer from a window you've left.
-    /// ponytail: the Basement (terminal window 0) and terminal New windows have their own picks but no Chief of their own; Chief keeps the Center's
+    /// Chief's scope: the main window's floor that's up, by its own pick (the Center's mc.paths, or its Basement's term.only: terminal
+    /// window 0's), while that window (on either floor) or one of its views is up. By `upstairs`, not visibility: full screen keeps Center up
+    /// under its Basement. Read straight from the pick: nothing to wait on, and no answer from a window you've left.
+    /// ponytail: Chief's host comes from the Center's pick; a Basement pick on another host keeps the Center's scope rather than name paths
+    /// Chief's host doesn't have. A terminal New window has no Chief of its own (while only it is up, Chief sees every project)
     var pickScope: String? {
-        windowScope(paths: l1Paths, repos: l1Repos, shown: window.isVisible || termWins[0]?.isVisible == true || viewWindows.values.contains(where: \.isVisible))
+        if !upstairs, termWins[0]?.isVisible == true {
+            let raw = termOnly(0), o = live(raw)
+            let h = resolveProjectHost(only: o ?? raw, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts)
+            if sameHost(h, greenlight.chatHost) { return windowScope(paths: sel(o, "paths"), repos: sel(o, "repos"), shown: true) }
+        }
+        return windowScope(paths: l1Paths, repos: l1Repos, shown: window.isVisible || termWins[0]?.isVisible == true || viewWindows.values.contains(where: \.isVisible))
     }
     func l1Title(_ project: String) -> String { project.isEmpty ? greenlight.name : "\(greenlight.name) · \(project)" }
     func syncL1() {

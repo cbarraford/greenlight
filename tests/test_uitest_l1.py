@@ -164,6 +164,11 @@ def main():
         term_pick(ui, "terminal", ["pauth"])  # the main window's Basement: a pick of its own, apart from its Center's (Metrics)
         wait(lambda: terms(ui)[0] == ["pauth"], what="the main window's Basement's own pick")
         assert l1(ui)["main"]["only"] == ["pmetrics"] and shown(ui, "dashboard") == ["add-metrics"], "the Basement's pick changed its Center"
+        up = l1(ui)["main"]["scope"]
+        assert ui.action("floor", to="basement")["ok"]
+        down = l1(ui)["main"]["scope"]
+        assert ui.action("floor", to="center")["ok"]
+        assert up and down and up != down and l1(ui)["main"]["scope"] == up, ("Chief's scope follows the main window's floor that's up", up, down)
         before = set(terms(ui))
         r = ui.action("newWindow", window="terminal")
         assert r["ok"] and r["newL1"] == [] and r["newTerminals"] == 1, r

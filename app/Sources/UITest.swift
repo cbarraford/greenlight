@@ -272,7 +272,7 @@ final class UITestServer {
              "scope": app.scope(l) ?? NSNull(), "chatHost": l.c.chatHost]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
-                         "frame": frame(app.window), "chatHost": app.greenlight.chatHost] as [String: Any],
+                         "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull()] as [String: Any],
                 "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens,
                 "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull()] as [String: Any] }]
     }

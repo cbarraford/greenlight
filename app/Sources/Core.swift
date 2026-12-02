@@ -1074,7 +1074,7 @@ final class Core: ObservableObject {
     // The watch: a workspace that newly needs the user gets the chat a quiet turn, and it asks only if it's worth asking.
     @Published var watch = ud.object(forKey: "watch") as? Bool ?? true { didSet { ud.set(watch, forKey: "watch") } }
     var focus = "", focusSent = ""  // the window you were last in, described for Chief (noteFocus)
-    // The projects this Chief's window shows (its own pick; the main one's: its Center's) as JSON, while it's up: Chief's BOARD
+    // The projects this Chief's window shows (its own pick; the main one's: the floor that's up) as JSON, while it's up: Chief's BOARD
     // and the watch have only these. nil: every project (none picked, or no window up: you're in the menubar alone). App.pickScope.
     var scope: () -> String? = { nil }
     var chatSend: String { chatSend(on: chatHost) }
