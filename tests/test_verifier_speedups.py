@@ -421,9 +421,9 @@ def test_docs_fasttrack_and_prebake_orchestration(isolated, tmp_path, monkeypatc
     home, tryout, _, vg, orch, gl, microtick, _ = isolated
     import ws_state
 
-    # Pure docs diff classifier: docs only vs config/code/prompts/workflows/.github/.githooks/.rst.
-    assert vg.is_pure_docs_diff(["README.md", "docs/guide.md", "CHANGELOG.txt", "docs/api.rst"]) is True
-    assert vg.classify_diff(["docs/api.rst"])["tier"] == "docs"
+    # Pure docs diff classifier: docs only vs config/code/prompts/workflows/.github/.githooks/.rst/uppercase.
+    assert vg.is_pure_docs_diff(["README.md", "docs/guide.md", "CHANGELOG.txt", "docs/api.rst", "README.MD"]) is True
+    assert vg.classify_diff(["docs/api.rst", "README.MD"])["tier"] == "docs"
     assert vg.is_pure_docs_diff([]) is False
     assert vg.is_pure_docs_diff(["README.md", ".github/workflows/tests.yml"]) is False
     assert vg.is_pure_docs_diff([".github/PULL_REQUEST_TEMPLATE.md"]) is False
@@ -542,6 +542,35 @@ def test_docs_fasttrack_and_prebake_orchestration(isolated, tmp_path, monkeypatc
     verifier_prompt = launched[0][1]
     assert "pass-bundle.json" in verifier_prompt and "/tmp/shot-dark.png" in verifier_prompt
     assert "reused CI" in verifier_prompt and "Skip re-running hard gates" in verifier_prompt
+
+    # Budget-clipped timeout in pre-bake must NOT bounce a healthy PR to builder-fix (verifier runs instead).
+    launched.clear()
+    r_code3 = {**r_code, "id": "wt-code3", "name": "wt-code3", "card": "wt-code3", "linked_mr": 10, "mr": {**r_code["mr"], "iid": 10}}
+    ws_state.observe(r_code3)
+    live_code3 = {**live, "worktreeId": "wt-code3", "linkedPR": 10}
+    timeout_bundle = {
+        "ok": False, "tier": "python", "runner": "local", "sha": code_sha,
+        "gates": [{"name": "test-py", "ok": False, "rc": 124, "timed_out": True, "budget_clipped": True, "detail": "timed out after 30s"}],
+        "defects": ["hard gate `test-py` failed: timed out after 30s"], "unproven": [], "screenshots": [],
+        "telemetry": {"budget_exceeded": True}, "bundle_path": str(tmp_path / "to-bundle.json"),
+    }
+    with mock.patch.object(orch, "live_worktree", return_value=live_code3), \
+         mock.patch.object(orch, "current_mr_state", side_effect=orch.scanned_mr_state), \
+         mock.patch.object(gl, "orca", return_value={"worktrees": []}), \
+         mock.patch.object(gl, "note"), \
+         mock.patch.object(orch, "local_gate_failure", return_value=None), \
+         mock.patch.object(tryout, "run_tryout", return_value=timeout_bundle), \
+         mock.patch.object(orch, "launch", side_effect=lambda a, w, p, **kw: launched.append((a, p))):
+        out_to = orch.act_one(r_code3, "wt-code3", {"do": "dispatch", "sig": orch.sig(r_code3)}, {})
+    assert any(line.startswith("dispatched ") for line in out_to) and not any("fix tryout gate" in line for line in out_to)
+
+    # _probe_host_slot("local", ...) detects an active lock in tryout_root()/locks.
+    loc_lock = tryout.tryout_root() / "locks" / "slot-1.lock"
+    loc_lock.mkdir(parents=True)
+    (loc_lock / "meta.json").write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": "local-busy"}))
+    assert tryout._probe_host_slot("local", str(tmp_path / "other-root"), "", 1)["busy"] is True
+    (loc_lock / "meta.json").unlink()
+    loc_lock.rmdir()
 
 
 def test_verify_records_immediate_microtick_and_prompts_lifecycle_contract(isolated, tmp_path, monkeypatch):

@@ -121,15 +121,16 @@ def _norm_rel_path(rel: str) -> str:
 
 def _file_categories(rel: str) -> set[str]:
     p = _norm_rel_path(rel)
+    pl = p.lower()
     if p.startswith(("app/Sources/", "app/Tests/", "app/Tools/")) or p in ("app/build.sh", "app/bundle.sh", "app/release.sh"):
         return {"swift"}
-    if (p.startswith(("app/", "brand/")) and p.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and p.endswith(".cjs")):
+    if (p.startswith(("app/", "brand/")) and pl.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and pl.endswith(".cjs")):
         return {"web"}
-    if p.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
+    if pl.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
         return {"macos"}
-    if (p.startswith(("scripts/", "tests/")) and p.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or p.endswith(".sh"):
+    if (p.startswith(("scripts/", "tests/")) and pl.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or pl.endswith(".sh"):
         return {"python"}
-    if p.endswith((".md", ".txt", ".rst", ".json", ".toml", ".yml", ".yaml")):
+    if pl.endswith((".md", ".txt", ".rst", ".json", ".toml", ".yml", ".yaml")):
         return {"docs"}
     return {"python"}
 
