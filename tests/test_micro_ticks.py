@@ -455,7 +455,7 @@ def test_microtick_cli_watch_prune_and_timeout(gl_home, tmp_path, capsys):
     with mock.patch.object(microtick.subprocess, "Popen", return_value=fake_proc), \
             mock.patch.object(microtick.os, "killpg") as killpg:
         assert microtick.run_tick(ws, timeout=0.1) == 124
-        killpg.assert_called_once()
+        assert mock.call(999999, microtick.signal.SIGKILL) in killpg.call_args_list  # the tick's own group dies
 
 
 def test_microtick_requeue_merges_concurrent_triggers_and_preserves_last_run(gl_home, tmp_path):
@@ -572,3 +572,19 @@ def test_webhook_events_malformed_payloads_and_serve_cli(gl_home, secrets_env, t
         mk.assert_called_once_with("127.0.0.1", 0)
         fake_srv.server_close.assert_called_once()
     assert webhooks.main(["help"]) == 2
+
+
+def test_run_tick_timeout_kills_a_child_in_its_own_session(tmp_path, monkeypatch):
+    """A local gate runs in its own session (local_gates.execute): a timed-out tick must not leave it running."""
+    marker = tmp_path / "gate-survived"
+    child = f"import time, pathlib; time.sleep(3); pathlib.Path({str(marker)!r}).write_text('x')"
+    (tmp_path / "orchestrate.py").write_text(
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
+        "time.sleep(60)\n")
+    monkeypatch.setattr(microtick, "HERE", tmp_path)
+    t = time.monotonic()
+    assert microtick.run_tick(str(tmp_path), timeout=1) == 124
+    assert time.monotonic() - t < 10
+    time.sleep(3.5)
+    assert not marker.exists()

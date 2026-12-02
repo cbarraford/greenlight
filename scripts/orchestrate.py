@@ -72,6 +72,9 @@ LOG = greenlight.STATE / "log.jsonl"
 TICK_LOCK_FD = None  # inherited by each mutating child so a killed parent cannot release the tick lock early
 FIX_KIND = {"ci_green": "ci", "no_conflicts": "conflicts", "threads": "threads", "verified": "verify"}  # step → prompts/<kind>.md
 LOCK_BUSY = 75  # EX_TEMPFAIL: `tick --workspace` found another tick holding the lock; microtick.py retries it
+GATE_BUDGET = 360  # seconds one workspace's local gates may take in a tick; a gate that doesn't fit is skipped and the step runs
+TICK_GATE_BUDGET = 600  # seconds all of a tick's local gates may take (microtick kills a tick at 900, auto.py at 1800)
+_gate_deadline = None  # this tick's: set by the first local_gate_failure
 MAX_SAME_STEP = 3  # the third dispatch for one step is a fork, whatever the commit
 FORK = ["dispatch again", "hand it to the next agent", "ask the user"]
 BRIEF = """/goal {goal}
@@ -346,7 +349,11 @@ def _intake_context(r):
 
 def local_gate_failure(r, sha=None, phase="verify", target=None):
     """The lifecycle's local gates on this workspace's worktree (local_gates.py): the result when one failed, else None.
-    Only while the worktree holds the commit being judged; a gate that can't run at all never stops the step it guards."""
+    Only while the worktree holds the commit being judged with no uncommitted edits to tracked files. Untracked files
+    don't stop it (a gate's reports would switch the gates off for good); a failure names them for the builder. A gate that can't
+    run at all or doesn't fit the tick's budget never stops the step it guards; one that edited files goes to the builder,
+    who commits the edits (a formatter's) or reverts them, so the worktree is clean and gated again."""
+    global _gate_deadline
     path, mr = r.get("path"), r.get("mr") or {}
     sha = sha or mr.get("sha")
     if not path or not os.path.isdir(path):
@@ -355,10 +362,21 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
         import local_gates  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
             return None
-        res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD")
+        if local_gates.dirty(path) is not False:  # uncommitted edits: a result would judge them, not the commit
+            diag.event("local_gate", on=phase, result="dirty", ok=True)
+            return None
+        _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
+        budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
+        before = local_gates.untracked(path) or set()  # files already there: the gates can't have written them
+        res = local_gates.run(path, r.get("project"), phase, target or mr.get("target_branch"), sha or "HEAD", budget=budget)
     except Exception:  # noqa: BLE001 - the verifier or the audit still runs: they check everything a gate would
         return None
-    return None if res["ok"] else res
+    if res["ok"]:
+        return None
+    extra = sorted(before & (local_gates.untracked(path) or set()))
+    if extra:  # not in the commit, but the gate saw them: a scratch file can be what failed
+        res["failed"] = {**res["failed"], "untracked": extra[:10] + (["…"] if len(extra) > 10 else [])}
+    return res
 
 
 def as_builder_fix(r, res):
@@ -367,7 +385,8 @@ def as_builder_fix(r, res):
     mr = r.get("mr") or {}
     v = {"phase": "fix", "defects": [local_gates.failure_text(res)],
          "evidence": "deterministic local gate before the fresh verifier; no verifier ran"}
-    return {**r, "mr": {**mr, "verify": v}}
+    nxt = {**(r.get("next") or {}), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
+    return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
 def launch(agent, wid, prompt, model=None):
@@ -1783,6 +1802,8 @@ def target_rows(rows, workspace):
 def tick(workspace=None):
     """One orchestrator run. workspace=<path>: a micro-tick, acting on that workspace only (no adopt, no cleanup:
     those are fleet-wide and stay on the scheduled tick); the other rows still guard merges as peers."""
+    global _gate_deadline
+    _gate_deadline = None  # each tick gets its own TICK_GATE_BUDGET for local gates
     out: dict = {"phases": {}}
     if workspace:
         out["workspace"] = True
