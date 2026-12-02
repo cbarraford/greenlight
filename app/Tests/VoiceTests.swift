@@ -1,8 +1,10 @@
+import AppKit
 import AVFoundation
 import CoreAudio
 import Foundation
 import Network
 import Speech
+import SwiftUI
 
 // MARK: voice & GPT-Live unit tests
 
@@ -1372,4 +1374,51 @@ func runTranscriptTests(check: (String, Bool) -> Void) {
           heard([("Yes", false, false), ("Yes.", true, false), ("Yes", false, false), ("Yes.", true, true)]) == "Yes. Yes."
           && heard([("Hello there", false, false), ("", false, true)]) == "Hello there" && heard([("Hello", false, false), (" ", true, false)]) == "Hello")
     check("dictation: nothing heard is empty", heard([("", false, false), (" ", false, true)]).isEmpty)
+}
+
+/// Settings › Chat & voice › Microphone & speakers: the saved pick, its route as devices come and go, the pin's fallback on a real
+/// engine, and the pane drawing each state. The device list is AudioDevices.fake under --unittest.
+func runAudioDeviceUnitTests(_ c: Core, check: (String, Bool) -> Void) {
+    let keep = (AudioPick.input.uid, AudioPick.input.name, AudioPick.output.uid, AudioPick.output.name), keepTab = c.settingsTab
+    defer {
+        ud.set(keep.0, forKey: "audioIn"); ud.set(keep.1, forKey: "audioInName"); ud.set(keep.2, forKey: "audioOut"); ud.set(keep.3, forKey: "audioOutName")
+        c.settingsTab = keepTab
+    }
+    let usb = AudioDevice(uid: "test-usb", name: "USB Headset"), list = AudioDevices.shared.list(.input)
+    check("audio devices: the fake mics are listed, and outputs apart from inputs", list.map(\.uid) == ["test-mic", "test-usb"] && AudioDevices.shared.list(.output).first?.uid == "test-spk")
+    check("audio devices: no pick is the system default, a connected one is used, an unplugged one gives way",
+          audioRoute("", list) == .system && audioRoute("test-usb", list) == .picked && audioRoute("gone", list) == .missing)
+    AudioPick.input.set(usb)
+    check("audio devices: a pick keeps its UID and name, and resolves while connected",
+          AudioPick.input.uid == "test-usb" && AudioPick.input.name == "USB Headset" && AudioPick.input.connected == 9001)
+    ud.set("unplugged-uid", forKey: "audioIn")
+    check("audio devices: an unplugged pick stays saved but doesn't resolve", AudioPick.input.connected == nil && AudioPick.input.name == "USB Headset")
+    check("audio devices: Settings names an unplugged pick and says the default stands in; a connected one gets its own hint",
+          SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "“USB Headset” isn't connected, so the system default stands in until it's back."
+          && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
+    AudioPick.input.set(nil)
+    check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
+    // A real engine's output unit (output only: the mic would need a permission prompt): no pick leaves it alone; a pick that's gone,
+    // or one the unit refuses (the fake IDs aren't real devices), falls back to the system default instead of failing the start.
+    let e = AVAudioEngine()
+    AudioPick.output.set(nil)
+    let none = e.outputNode.pin(.output)
+    ud.set("unplugged-uid", forKey: "audioOut")
+    let gone = e.outputNode.pin(.output)
+    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+    let refused = e.outputNode.pin(.output)
+    check("audio devices: the pin leaves an unpicked engine alone and falls back for a pick that's gone or refused",
+          none == .system && gone == .missing && refused == .missing && pinAudio(nil, .output) == .missing)
+    // The pane draws every state: no pick, a connected pick, an unplugged one (its name, not connected)
+    c.settingsTab = "Chat & voice"
+    var drew = [Bool]()
+    for pick in [nil, "test-usb", "unplugged-uid"] as [String?] {
+        AudioPick.input.set(pick == nil ? nil : AudioDevice(uid: pick!, name: "USB Headset"))
+        let h = NSHostingView(rootView: SettingsView(c: c))
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: [.borderless], backing: .buffered, defer: false)
+        w.contentView = h; h.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date() + 0.2)
+        drew.append(h.fittingSize.height > 0)
+        w.contentView = nil
+    }
+    check("audio devices: Settings › Chat & voice draws with no pick, a connected pick and an unplugged one", drew == [true, true, true])
 }

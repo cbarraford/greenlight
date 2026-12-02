@@ -454,8 +454,7 @@ final class Core: ObservableObject {
     }
 
     var modelName: String { availableModels.first { $0.1 == model }?.0 ?? models.first { $0.1 == model }?.0 ?? model }
-    var recorder: AVAudioRecorder?
-    var meter: Timer?
+    var recorder: AVAudioEngine?, recordFile: AVAudioFile?  // dictation's (dictationEngine)
     var shortcut: String { shortcutName(voiceMods, voiceKey) }
     var popoverShown: () -> Bool = { false }  // the chat visible and in front
     @Published var chatOut = ud.bool(forKey: "chatOut") { didSet { ud.set(chatOut, forKey: "chatOut") } }  // in its own window, not the right pane
@@ -834,30 +833,40 @@ final class Core: ObservableObject {
             self.startingVoice = false
             guard self.recording == nil, !self.transcribing else { return }
             guard ok else { return self.msgs.append(Msg(.note, "Microphone access is off: System Settings → Privacy & Security → Microphone → Greenlight.")) }
-            let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1,
-                                           AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
-            guard let r = try? AVAudioRecorder(url: voiceFile, settings: settings), r.record() else {
-                return self.msgs.append(Msg(.note, "Couldn't start the microphone."))
-            }
-            r.isMeteringEnabled = true
-            self.recorder?.stop()
-            self.recorder = r
+            guard let (e, f) = self.dictationEngine() else { return self.msgs.append(Msg(.note, "Couldn't start the microphone.")) }
+            self.recorder = e; self.recordFile = f
             self.recording = Date()
-            self.meter?.invalidate()
-            self.meter = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self, weak r] _ in
-                guard let r else { return }
-                r.updateMeters()
-                self?.levels = Array((self?.levels ?? []).dropFirst()) + [max(0, min(1, (r.averagePower(forChannel: 0) + 50) / 45))]
-            }
         }}
+    }
+
+    /// Dictation's mic (Settings' pick, else the default) into voiceFile as 16 kHz mono 16-bit WAV, the levels into the meter.
+    /// An engine, not AVAudioRecorder: that one can't be pointed at a device.
+    func dictationEngine() -> (AVAudioEngine, AVAudioFile)? {
+        let e = AVAudioEngine(), input = e.inputNode
+        input.pin(.input)
+        let inF = input.outputFormat(forBus: 0), wavSettings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
+        guard inF.sampleRate > 0, inF.channelCount > 0,  // no mic: a tap would raise, not throw
+              let f = try? AVAudioFile(forWriting: voiceFile, settings: wavSettings, commonFormat: .pcmFormatFloat32, interleaved: false),
+              let conv = AVAudioConverter(from: inF, to: f.processingFormat) else { return nil }
+        if inF.channelCount > 1 { conv.channelMap = [0] }
+        do {
+            try input.tap(onBus: 0, bufferSize: 1024, format: inF) { [weak self] b, _ in
+                guard let m = convert(b, conv, f.processingFormat) else { return }
+                try? f.write(from: m)
+                let l = level(m)
+                DispatchQueue.main.async { guard let self, self.recorder === e else { return }; self.levels = Array(self.levels.dropFirst()) + [l] }
+            }
+            e.prepare(); try e.start()
+        } catch { input.removeTap(onBus: 0); return nil }
+        return (e, f)
     }
 
     func stopVoice() {
         startingVoice = false
-        recorder?.stop()
-        recorder = nil
-        meter?.invalidate()
-        meter = nil
+        recorder?.stop(); recorder?.inputNode.removeTap(onBus: 0)
+        recordFile?.close()  // the WAV's header is written: transcribe reads it whole
+        recorder = nil; recordFile = nil
         recording = nil
         levels = levels.map { _ in 0 }
         transcribing = true

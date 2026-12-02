@@ -297,6 +297,17 @@ def verify_resize_rescan_and_settings(ui1: uitest.UITestSession, shot_dir: Path)
         r_ts = ui1.action("textSize", to=to)
         assert r_ts["ok"] and r_ts["size"] == want, (to, r_ts)
     assert not ui1.action("textSize", to="abc")["ok"]
+    # Microphone & speakers: a mic that's unplugged keeps its name and gives way to the default; the fake device list is --uitest's
+    r_pick = ui1.action("audioPick", to="input", text="gone-uid\nUSB Headset")
+    assert r_pick["ok"] and r_pick["route"] == "missing", r_pick
+    assert ui1.action("audioPick", to="output", text="test-usb")["route"] == "picked"
+    assert ui1.action("openSettings", tab="Chat & voice")["ok"]
+    time.sleep(0.2)
+    s_audio = shot_dir / "settings-chat-audio-unplugged.png"
+    assert ui1.screenshot(s_audio, window="settings")["ok"]
+    assert_png(s_audio)
+    assert ui1.action("audioPick", to="input", text="")["route"] == "system"
+    assert ui1.action("audioPick", to="output", text="")["route"] == "system"
     r_narrow = ui1.action("resize", window="settings", width=560, height=460)
     assert r_narrow["ok"] and r_narrow["width"] == 620, r_narrow  # minSize 620x460
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]

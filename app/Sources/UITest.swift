@@ -377,6 +377,10 @@ final class UITestServer {
                 app.greenlight.settingsOpen = true
                 app.presentWindow(app.settingsWindow)
                 done(["ok": true, "settingsOpen": true, "tab": app.greenlight.settingsTab])
+            case "audioPick":  // --to input|output --text <uid>[\n<name>] ("" for System default): Settings' device pick, e.g. one unplugged
+                let p: AudioPick = req["to"] as? String == "output" ? .output : .input, t = (req["text"] as? String ?? "").components(separatedBy: "\n")
+                p.set(t[0].isEmpty ? nil : AudioDevice(uid: t[0], name: t.count > 1 ? t[1] : t[0])); app.greenlight.objectWillChange.send()
+                done(["ok": true, "uid": p.uid, "route": audioRoute(p.uid, AudioDevices.shared.list(p)).rawValue])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)

@@ -942,11 +942,12 @@ struct SettingsWindowView: View {
 struct SettingsView: View {
     @ObservedObject var c: Core
     @ObservedObject var preview = LivePreview.shared
+    @ObservedObject var audio = AudioDevices.shared  // the pickers follow devices plugged in or out while Settings is open
     @StateObject var rs = RulesStore()
     /// (pane, icon name, words the sidebar's search also matches). This Mac's panes, then greenlight's on its host.
     static let mac = [("General", "sliders", "startup opens dock icon assistant name"),
                       ("Appearance", "contrast", "theme dark light system accent color colour font size text chat look phosphor dashboard source custom"),
-                      ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut"),
+                      ("Chat & voice", "chat", "model effort dictation voice whisper engine shortcut microphone mic input output speakers headphones audio device"),
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
                       ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
                       ("Hosts", "server", "ssh host state code relaunch connection")]
@@ -1365,6 +1366,10 @@ struct SettingsView: View {
             toggleRow("Live activity", "Under the reply as \(c.name) works: the running tool call, time, tokens and speed, like Claude Code.", $c.liveLine)
             toggleRow("Verbose activity", "A live log above the message box: \(c.name)'s every command with its output, what your agents are doing, and each move Greenlight makes.", $c.verbose)
         }
+        box("Microphone & speakers", aside: "For dictation and voice mode. One that's unplugged gives way to the system default until it's back.") {
+            devicePicker("Microphone", .input, "What dictation and voice mode hear.")
+            devicePicker("Speakers", .output, "Where voice mode, its previews and Test play.")
+        }
         let status = engineStatus  // "Ready · …" or "Not ready · …": the hint says it, no dot
         box("Dictation") {
             row("Engine", status) {
@@ -1441,6 +1446,28 @@ struct SettingsView: View {
             note("Standing instructions for Greenlight have their own page:")
             Button("Instructions") { c.settingsTab = "Instructions" }.buttonStyle(.link).font(sys(size: DS.TypeRole.label.size))
         }.padding(.horizontal, 10)
+    }
+
+    /// A device picker: System default, the connected devices, and a pick that's unplugged (kept, named, not connected). Saved at once;
+    /// dictation uses it from its next recording, voice mode from its next start (on a new engine: one pinned to a device stays pinned).
+    func devicePicker(_ label: String, _ p: AudioPick, _ hint: String) -> some View {
+        let list = audio.list(p), uid = p.uid, route = audioRoute(uid, list)
+        return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
+            Picker(label, selection: Binding(get: { p.uid }, set: { u in
+                guard u != p.uid else { return }
+                p.set(list.first { $0.uid == u }); c.voice.staleEngine = true; c.objectWillChange.send()
+            })) {
+                Text("System default").tag("")
+                if route == .missing { Text("\(p.name) (not connected)").tag(uid) }
+                ForEach(list, id: \.uid) { Text($0.name).tag($0.uid) }
+            }.labelsHidden().fixedSize()
+        }
+    }
+
+    /// Under a device picker: what it's for, or that the pick is unplugged and the default stands in.
+    static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
+        let why = audioRoute(p.uid, list) == .missing ? "“\(p.name)” isn't connected, so the system default stands in until it's back." : hint
+        return voiceOn ? why + " Voice mode switches when it next starts." : why
     }
 
     /// Under Engine: what the chosen engine will actually do, and whether it's ready.

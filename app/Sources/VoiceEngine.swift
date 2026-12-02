@@ -362,6 +362,9 @@ final class Voice: NSObject, ObservableObject {
     func startEngine() throws {
         engine.stop()
         let input = engine.inputNode
+        // Settings' mic and speakers, before voice processing builds its unit from the engine's devices (and on every restart: one
+        // that went away falls back to the system default)
+        input.pin(.input); engine.outputNode.pin(.output)
         vp = echoOn && (try? input.setVoiceProcessingEnabled(true)) != nil
         let echoes = !vp  // ponytail: gates on headphones too; read the output's transport type if talking over GPT-Live while recording matters
         if !engine.attachedNodes.contains(player) { engine.attach(player) }
@@ -1005,6 +1008,7 @@ final class Speech {
             DispatchQueue.main.async {
                 guard let d else { return done(errStatus.isEmpty ? "No audio" : errStatus) }
                 self.tester = try? AVAudioPlayer(data: wav(d, rate: 24000))
+                if AudioPick.output.connected != nil { self.tester?.currentDevice = AudioPick.output.uid }  // Settings' speakers, while connected
                 done(self.tester?.play() == true ? nil : "Got audio but couldn't play it")
             }
         }
@@ -1471,14 +1475,122 @@ struct PreviewTrack {
     }
 }
 
-/// Whether the default output device is muted (then a preview isn't worth a session).
+/// Whether the output the voice plays on (the picked one, else the default) is muted (then a preview isn't worth a session).
 func outputMuted() -> Bool {
-    var dev = AudioObjectID(0), size = UInt32(MemoryLayout<AudioObjectID>.size)
-    var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &dev) == noErr else { return false }
-    var m = UInt32(0); size = UInt32(MemoryLayout<UInt32>.size)
-    a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+    guard let dev = AudioPick.output.connected ?? systemAudioDevice(.output) else { return false }
+    var m = UInt32(0), size = UInt32(MemoryLayout<UInt32>.size)
+    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
     return AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &m) == noErr && m != 0
+}
+
+// MARK: Audio devices (Settings › Chat & voice › Audio devices)
+
+/// A Core Audio device the voice can use: its UID (stable across unplugging; what's saved) and its name.
+struct AudioDevice: Hashable { let uid: String, name: String }
+
+/// The mic and the speakers picked in Settings: `ud` holds the device's UID ("" or unset: the system default) and the name it had,
+/// so a pick that's unplugged still reads as itself. Never the Mac's own default: that's left alone.
+enum AudioPick: String {
+    case input = "audioIn", output = "audioOut"
+    var scope: AudioObjectPropertyScope { self == .input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput }
+    var uid: String { ud.string(forKey: rawValue) ?? "" }
+    var name: String { ud.string(forKey: rawValue + "Name") ?? "" }
+    func set(_ d: AudioDevice?) { ud.set(d?.uid ?? "", forKey: rawValue); ud.set(d?.name ?? "", forKey: rawValue + "Name") }
+    /// The picked device's ID while it's connected; nil with no pick or when it's gone.
+    var connected: AudioObjectID? { uid.isEmpty ? nil : coreAudioDevices(scope).first { $0.1.uid == uid }?.0 }
+}
+
+/// What a pick comes to with these devices connected: the system default (no pick), the pick, or the default standing in for a
+/// pick that isn't connected.
+enum AudioRoute: String { case system, picked, missing }
+func audioRoute(_ uid: String, _ present: [AudioDevice]) -> AudioRoute { uid.isEmpty ? .system : present.contains { $0.uid == uid } ? .picked : .missing }
+
+/// The devices with channels in this scope, as Settings lists them. --unittest and --uitest get `AudioDevices.fake` instead: no
+/// real names in a screenshot, and a CI Mac with no audio hardware still has a list.
+func coreAudioDevices(_ scope: AudioObjectPropertyScope) -> [(AudioObjectID, AudioDevice)] {
+    if let fake = AudioDevices.fake { return (scope == kAudioDevicePropertyScopeInput ? fake.0 : fake.1).enumerated().map { (AudioObjectID(9000 + $0.offset), $0.element) } }
+    let sys = AudioObjectID(kAudioObjectSystemObject)
+    var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size = UInt32(0)
+    guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sys, &a, 0, nil, &size, &ids) == noErr else { return [] }
+    return ids.compactMap { id in
+        // Voice processing's own aggregate (VPAUAggregateAudioDevice) and other hidden devices aren't anything to pick
+        guard audioChannels(id, scope) > 0, audioUInt(id, kAudioDevicePropertyIsHidden) == 0,
+              let uid = audioString(id, kAudioDevicePropertyDeviceUID), !uid.hasPrefix("VPAUAggregate"), !uid.hasPrefix("CADefaultDeviceAggregate"),
+              let name = audioString(id, kAudioObjectPropertyName) else { return nil }
+        return (id, AudioDevice(uid: uid, name: name))
+    }
+}
+
+/// The Mac's default input or output device.
+func systemAudioDevice(_ p: AudioPick) -> AudioObjectID? {
+    let id = audioUInt(AudioObjectID(kAudioObjectSystemObject), p == .input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice)
+    return id.flatMap { $0 == 0 ? nil : $0 }
+}
+
+/// Points an engine's input or output unit at the picked device. With no pick it's left alone, so it keeps following the system
+/// default as before. A pick that isn't connected gets the system default's ID, so an engine pinned earlier (a restart after the
+/// device was unplugged) moves off the device that's gone. Returns the route it took, for the trail (never the device's name).
+@discardableResult func pinAudio(_ unit: AudioUnit?, _ p: AudioPick) -> AudioRoute {
+    guard !p.uid.isEmpty else { return .system }
+    let picked = p.connected
+    guard let unit, var id = picked ?? systemAudioDevice(p) else { return .missing }
+    let ok = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr
+    if !ok { liveLog.error("voice: couldn't set the \(p.rawValue, privacy: .public) device") }
+    return picked != nil && ok ? .picked : .missing
+}
+
+extension AVAudioIONode {
+    /// pinAudio on this node's unit. macOS 27 lends the unit through withAudioUnit and deprecated `audioUnit` (see `link`'s note).
+    @discardableResult func pin(_ p: AudioPick) -> AudioRoute {
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) { return withAudioUnit { u in pinAudio(u, p) } } else { return pinAudio(audioUnit, p) }
+        #else
+        return pinAudio(audioUnit, p)
+        #endif
+    }
+}
+
+private func audioUInt(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32? {
+    var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var v = UInt32(0), size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(id, &a, 0, nil, &size, &v) == noErr ? v : nil
+}
+private func audioString(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String? {
+    var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    var s: Unmanaged<CFString>?
+    let err = withUnsafeMutablePointer(to: &s) { AudioObjectGetPropertyData(id, &a, 0, nil, &size, $0) }
+    return err == noErr ? s?.takeRetainedValue() as String? : nil
+}
+private func audioChannels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Int {
+    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    var size = UInt32(0)
+    guard AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size) == noErr, size > 0 else { return 0 }
+    let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+    defer { raw.deallocate() }
+    guard AudioObjectGetPropertyData(id, &a, 0, nil, &size, raw) == noErr else { return 0 }
+    return UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self)).reduce(0) { $0 + Int($1.mNumberChannels) }
+}
+
+/// The connected mics and outputs for Settings' pickers, kept current as devices come and go.
+final class AudioDevices: ObservableObject {
+    static let shared = AudioDevices()
+    /// (inputs, outputs) under --unittest and --uitest, in place of the real ones.
+    static var fake: ([AudioDevice], [AudioDevice])? = unittest || uitest
+        ? ([AudioDevice(uid: "test-mic", name: "Built-in Microphone"), AudioDevice(uid: "test-usb", name: "USB Headset")],
+           [AudioDevice(uid: "test-spk", name: "Built-in Speakers"), AudioDevice(uid: "test-usb", name: "USB Headset")]) : nil
+    @Published private(set) var inputs = [AudioDevice]()
+    @Published private(set) var outputs = [AudioDevice]()
+    private init() {
+        refresh()
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, .main) { [weak self] _, _ in self?.refresh() }
+    }
+    func refresh() { inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1); outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1) }
+    func list(_ p: AudioPick) -> [AudioDevice] { p == .input ? inputs : outputs }
 }
 
 /// Picking a GPT-Live voice in Settings (or Test) says livePreviewLine in it. One preview at a time: a new pick, Stop, closing Settings,
@@ -1541,6 +1653,7 @@ final class LivePreview: ObservableObject {
         guard let k = key(), !k.isEmpty else { return fail(voice, "it needs an OpenAI key (Set key… above, or export OPENAI_API_KEY and relaunch), or the Keychain didn’t let Greenlight read it") }
         guard g == gen else { return }  // stopped while the Keychain asked
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
+        e.outputNode.pin(.output)
         e.attach(n)
         do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
         engine = e; node = n; track = PreviewTrack(); said = ""; scheduled = 0; played = 0; closed = false; opened += 1
