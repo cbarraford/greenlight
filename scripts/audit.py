@@ -1554,14 +1554,17 @@ def main(argv=None):
                 return 4
             try:
                 code = create_draft_pr(path, row["project"], row["forge"], branch, target, title, body)
-                if code == 0 and (remote_branch_sha(path, destination, branch) != sha or
-                                  remote_branch_sha(path, destination, target) != receipt["target_oid"]):
-                    print("AUDIT ERROR remote branch or target changed while opening the draft PR; inspect the new draft before proceeding")
-                    return 4
-                return code
+                drifted = code == 0 and (remote_branch_sha(path, destination, branch) != sha or
+                                         remote_branch_sha(path, destination, target) != receipt["target_oid"])
             except (OSError, subprocess.TimeoutExpired, ValueError) as e:
                 print(f"AUDIT ERROR PR creation failed: {type(e).__name__}: {redact_diff_pii(redact_secrets(str(e)))}")
                 return 4
+            if code == 0:
+                rescan(path)
+            if drifted:
+                print("AUDIT ERROR remote branch or target changed while opening the draft PR; inspect the new draft before proceeding")
+                return 4
+            return code
         return 0
     if args[:2] == ["gate", "push"]:
         row = refresh_stale_scan(path, execute)

@@ -718,11 +718,17 @@ assert dash.moves(_dep) == []  # a step moved before the merge isn't asked after
 _b = lambda n, o, st="freeform": {"id": n, "name": n, "project": "o/g", "path": "/w/" + n, "agent": {"state": "idle"}, "next": {"step": st, "owner": o, "action": n + " act"}}
 _w = lambda n, repo="g", **k: {"worktreeId": n, "displayName": n, "path": "/w/" + n, "repo": repo, "branch": "refs/heads/" + n, **k}
 _live = lambda *ns: {n: (_w(n), {}) for n in ns}
-_lj.write_text(json.dumps({"ts": 1, "rows": [_b("q", "agent"), _b("m", "me"), _b("d", "done", "done")]}))
+_lj.write_text(json.dumps({"ts": 1700000123, "rows": [_b("q", "agent"), _b("m", "me"), _b("d", "done", "done")]}))
 with mock.patch.object(dash, "live_agents", return_value=_live("q", "m", "d")):
     assert dash.board().splitlines() == ["- m (no MR, o/g): freeform · on me · m act", "- q (no MR, o/g): freeform · on agent · q act · do: No agent is running: start one on the goal.",
                                          "(1 more finished)"], dash.board()
-    assert {identity[0] for identity in dash.board(with_ids=True)[1].members} == {"q", "m", "d"}  # finished worktree remains in the window
+    _board_txt, _board_allow = dash.board(with_ids=True)
+    assert {identity[0] for identity in _board_allow.members} == {"q", "m", "d"}  # finished worktree remains in the window
+    assert _board_allow.scanned == 1700000123
+    for _bad_ts in (None, 0, -5, True, "bad", float("inf"), float("nan")):
+        _lj.write_text(json.dumps({"ts": _bad_ts, "rows": [_b("q", "agent")]}))
+        assert dash.board(with_ids=True)[1].scanned is None
+    _lj.write_text(json.dumps({"ts": 1, "rows": [_b("q", "agent"), _b("m", "me"), _b("d", "done", "done")]}))
     os.environ["GREENLIGHT_ONLY"] = '["/w/q"]'  # the focused window's workspaces only (an older app: a bare list of paths)
     assert dash.board().splitlines() == ["- q (no MR, o/g): freeform · on agent · q act · do: No agent is running: start one on the goal."], dash.board()
     assert dash.board(only=["/w/m", "/w/d"]).splitlines() == ["- m (no MR, o/g): freeform · on me · m act", "(1 more finished)"]
