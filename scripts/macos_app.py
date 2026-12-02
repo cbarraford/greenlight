@@ -288,16 +288,17 @@ def doctor(ws_path: str | Path = ".") -> dict[str, Any]:
 # ---- Remote Mac delegation helper
 
 
-LOCAL_HOSTS = frozenset({"local", "localhost", "127.0.0.1"})
+LOCAL_HOSTS = frozenset({"local", "localhost", "127.0.0.1", "::1"})
+_LOOPBACK_RE = re.compile(r"127(?:\.\d{1,3}){3}")
 
 
 def is_this_machine(host: str) -> bool:
     """True when `host` names this machine: `local`, localhost, or our own short hostname."""
-    h = (host or "").strip().lower()
-    if not h or h in LOCAL_HOSTS:
+    bare = (host or "").strip().lower().split("@")[-1]
+    if not bare or bare in LOCAL_HOSTS or _LOOPBACK_RE.fullmatch(bare):
         return True
     me = socket.gethostname().lower()
-    return h.split("@")[-1].split(".")[0] in (me, me.split(".")[0])
+    return bool(me) and bare.split(".")[0] in (me, me.split(".")[0])
 
 
 def resolve_mac_host(ws_path: str | Path, mac_host: str = "") -> str:
@@ -550,7 +551,7 @@ def run_app(
     if remote := _maybe_delegate_mac("run", ws_path, mac_host, extra):
         return remote
     root = Path(ios.canonical_ws_path(ws_path))
-    built = build_app(root, scheme=scheme, isolate_bundle=True)
+    built = build_app(root, scheme=scheme, isolate_bundle=True, mac_host="local")
     if not built["ok"]:
         return built
     if built.get("build_system") == "swiftpm":
@@ -569,7 +570,7 @@ def run_app(
         }
     home_dir = data_dir(root)
     home_dir.mkdir(parents=True, exist_ok=True)
-    stop_app(root)
+    stop_app(root, mac_host="local")
     env = {
         **os.environ,
         "GREENLIGHT_APP_HOME": str(home_dir),
@@ -870,8 +871,9 @@ def _wipe_isolated_prefs(bid: str) -> bool:
 def cleanup_workspace(ws_path: str | Path, mac_host: str = "") -> dict[str, Any]:
     """Stop isolated macOS app copy, unregister from LaunchServices, and wipe its isolated prefs/DerivedData/data."""
     root = ios.canonical_ws_path(ws_path)
+    env_host = (os.environ.get("GREENLIGHT_MACOS_HOST") or os.environ.get("GREENLIGHT_IOS_HOST") or "").strip()
     cfg = load_macos_config(root) if Path(root).is_dir() else (ios._load_json(ios.gl_home() / "config.json", {}).get("macos") or {})
-    host = mac_host.strip() or (str(cfg.get("mac_host") or "").strip() if isinstance(cfg, dict) else "")
+    host = mac_host.strip() or env_host or (str(cfg.get("mac_host") or "").strip() if isinstance(cfg, dict) else "")
     if host and not is_this_machine(host):
         with contextlib.suppress(Exception):
             import ios_bridge

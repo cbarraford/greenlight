@@ -650,6 +650,8 @@ def test_make_plan_offloads_mac_gates_from_a_mac(isolated_env, tmp_path, monkeyp
     monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
     monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc")
     monkeypatch.setattr(tryout.platform, "node", lambda: "laptop.local")
+    assert tryout._is_this_machine("alice@localhost") and tryout._is_this_machine("127.0.0.1")
+    assert not tryout._is_this_machine("127.example.com") and not tryout._is_this_machine("mini")
     with mock.patch.object(tryout.sys, "platform", "darwin"):
         assert tryout.make_plan(tmp_path)["host"] == "mini"
         monkeypatch.setattr(tryout.platform, "node", lambda: "mini.local")
@@ -657,3 +659,37 @@ def test_make_plan_offloads_mac_gates_from_a_mac(isolated_env, tmp_path, monkeyp
         monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["scripts/diag.py"])
         monkeypatch.setattr(tryout.platform, "node", lambda: "laptop")
         assert tryout.make_plan(tmp_path)["host"] == "local"
+
+
+def test_run_tryout_offloads_mac_gates_override_and_self_host(isolated_env, tmp_path, monkeypatch):
+    """Explicit Mac gates or --screenshots offload to tryout.host even when git diff has no app/ changes."""
+    home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
+    (home / "config.json").write_text(json.dumps({"tryout": {"host": "mini"}}))
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["scripts/diag.py"])
+    monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
+    monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc1234567")
+    monkeypatch.setattr(tryout.platform, "node", lambda: "laptop.local")
+    ok_res = {"ok": True, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}}
+
+    with mock.patch.object(tryout.sys, "platform", "darwin"), \
+         mock.patch.object(tryout, "exec_local", return_value=ok_res) as m_loc, \
+         mock.patch.object(tryout, "_run_remote_tryout", return_value=ok_res) as m_rem:
+        tryout.run_tryout(
+            cwd=tmp_path, gates_override=["test-ui", "test-webkit"],
+            want_screenshots=True, out_dir=str(tmp_path / "out1"),
+        )
+        assert m_rem.call_count == 1 and m_rem.call_args.args[0] == "mini" and not m_loc.called
+
+        # Screenshots alone on a non-app diff still offload to mini.
+        tryout.run_tryout(cwd=tmp_path, want_screenshots=True, out_dir=str(tmp_path / "out2"))
+        assert m_rem.call_count == 2 and not m_loc.called
+
+        # Non-Mac gates override stays local even on an app/ diff.
+        monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["app/Sources/Glance.swift"])
+        tryout.run_tryout(cwd=tmp_path, gates_override=["lint", "test-py"], out_dir=str(tmp_path / "out3"))
+        assert m_loc.call_count == 1 and m_rem.call_count == 2
+
+        # Passing this machine's own hostname runs locally instead of SSH-looping.
+        tryout.run_tryout(cwd=tmp_path, host="laptop", gates_override=["test-ui"], out_dir=str(tmp_path / "out4"))
+        assert m_loc.call_count == 2 and m_rem.call_count == 2

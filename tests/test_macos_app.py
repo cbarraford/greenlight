@@ -299,33 +299,55 @@ def test_audit_entitlements_verify_release_vm_test_and_cli(gl_home, git_repo, tm
 
 
 def test_configured_mac_host_wins_on_a_mac(gl_home, tmp_path, monkeypatch):
-    """A Mac with `macos.mac_host` set sends build/run/stop to that host instead of launching the app locally."""
+    """A Mac with `macos.mac_host` set sends build/run/stop/ui/snap/cleanup to that host instead of locally."""
     repo = tmp_path / "MacApp"
     repo.mkdir()
     (repo / ".greenlight.json").write_text(json.dumps({"macos": {"scheme": "MacApp", "mac_host": "mini"}}))
+    (gl_home / "config.json").write_text(json.dumps({"macos": {"mac_host": "mini"}}))
     monkeypatch.setattr(macos_app.sys, "platform", "darwin")
     monkeypatch.delenv("GREENLIGHT_MACOS_HOST", raising=False)
     monkeypatch.delenv("GREENLIGHT_IOS_HOST", raising=False)
     monkeypatch.setattr(macos_app.socket, "gethostname", lambda: "laptop.local")
     calls = []
     monkeypatch.setattr(ios_bridge, "run_remote", lambda host, ws, args, **kw: calls.append((host, args[0])) or {"ok": True, "remote": host})
+    monkeypatch.setattr(ios_bridge, "cleanup_mirror", lambda host, ws: {"ok": True})
     assert macos_app.resolve_mac_host(repo) == "mini"
     assert macos_app.run_app(repo)["remote"] == "mini"
     assert macos_app.build_app(repo)["remote"] == "mini"
     assert macos_app.stop_app(repo)["remote"] == "mini"
-    assert [c[1] for c in calls] == ["run", "build", "stop"]
+    assert macos_app.ui_action("tree", repo)["remote"] == "mini"
+    assert macos_app.snap_windows(repo)["remote"] == "mini"
+    assert macos_app.cleanup_workspace(repo)["ok"] is True
+    assert [c[1] for c in calls] == ["run", "build", "stop", "ui", "snap", "cleanup"]
 
-    # The remote side (and an explicit opt-out) runs locally: no ssh loop back to itself.
+    # Explicit mac_host="local" on run_app stays local for internal build_app/stop_app too (no remote leak).
+    local_builds = []
+    monkeypatch.setattr(macos_app, "build_app", lambda ws, **kw: local_builds.append(kw.get("mac_host")) or {"ok": False, "error": "stub"})
+    assert macos_app.run_app(repo, mac_host="local")["ok"] is False
+    assert local_builds == ["local"] and len(calls) == 6
+
+    # The remote side (and an explicit opt-out) runs locally: no ssh loop back to itself, even for missing dirs.
     monkeypatch.setenv("GREENLIGHT_MACOS_HOST", "local")
     assert macos_app.resolve_mac_host(repo) == ""
     assert macos_app.stop_app(repo) == {"ok": True, "stopped": [], "path": ios.canonical_ws_path(repo)}
+    assert macos_app.cleanup_workspace(tmp_path / "already-deleted")["ok"] is True
     monkeypatch.delenv("GREENLIGHT_MACOS_HOST")
     assert macos_app.resolve_mac_host(repo, "laptop") == ""
-    assert macos_app.is_this_machine("LAPTOP.lan") and not macos_app.is_this_machine("mini")
-    assert len(calls) == 3
+    assert macos_app.is_this_machine("LAPTOP.lan") and macos_app.is_this_machine("alice@localhost")
+    assert macos_app.is_this_machine("alice@127.0.0.1") and not macos_app.is_this_machine("127.example.com")
+    assert not macos_app.is_this_machine("mini")
+    assert len(calls) == 6
 
 
-def test_remote_macos_cmd_pins_local_host():
+def test_remote_macos_cmd_pins_local_host(monkeypatch):
     cmd = ios_bridge._build_remote_cmd("~/gl", "macos_app.py", ["run"], "/m/ws")
     assert "GREENLIGHT_MACOS_HOST=local python3 ~/gl/scripts/macos_app.py run --cwd /m/ws --json" in cmd
     assert "GREENLIGHT_MACOS_HOST" not in ios_bridge._build_remote_cmd("~/gl", "ios.py", ["run"], "/m/ws")
+
+    seen = []
+    monkeypatch.setattr(
+        ios_bridge, "_ssh_run",
+        lambda host, remote_cmd, **_kw: seen.append(remote_cmd) or subprocess.CompletedProcess(["ssh"], 0, b'Darwin\n{"ok":true}\n', b""),
+    )
+    assert ios_bridge.status("mini", script="macos_app.py")["ok"] is True
+    assert "GREENLIGHT_MACOS_HOST=local python3 " in seen[-1]

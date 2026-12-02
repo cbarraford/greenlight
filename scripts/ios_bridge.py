@@ -245,7 +245,8 @@ def status(mac_host: str, ws_path: str | Path = ".", script: str = "ios.py") -> 
         raise ValueError(f"unsupported bridge script: {script!r}")
     host = validate_host(mac_host)
     code_sh = _remote_shell_path(remote_code_dir(ws_path, script=script))
-    cmd = f"{REMOTE_PATH_EXPORT}uname -s && test -f {code_sh}/scripts/{script} && (python3 {code_sh}/scripts/{script} doctor --json || true)"
+    pin = "GREENLIGHT_MACOS_HOST=local " if script == "macos_app.py" else ""
+    cmd = f"{REMOTE_PATH_EXPORT}uname -s && test -f {code_sh}/scripts/{script} && ({pin}python3 {code_sh}/scripts/{script} doctor --json || true)"
     with diag.span("ios_bridge", op="status"):
         p = _ssh_run(host, cmd, timeout=30)
     stdout = p.stdout.decode(errors="replace")
