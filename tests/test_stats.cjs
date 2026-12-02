@@ -159,6 +159,25 @@ test("the active window control survives a click and its stats response", async 
   assert.equal(await page.evaluate(() => document.activeElement?.dataset?.window), "7d", "returning to 7 days lost focus");
 });
 
+test("Retry and blurred focus keep Tab trapped inside the Stats sheet", async page => {
+  await open(page, {window: "7d", error: "this Mac didn't answer (exit 255)"});
+  await page.click("#stats-retry-btn");
+  assert.ok(await page.evaluate(() => document.querySelector("#stats .sheet")?.contains(document.activeElement)), "Retry click dropped focus outside Stats");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.window), "7d", "Tab after Retry escaped Stats");
+  await page.evaluate(() => window.mc.stats({window: "7d", error: "still offline"}));
+  await page.evaluate(() => { document.activeElement?.blur(); document.getElementById("stats-retry-btn").click() });
+  assert.ok(await page.evaluate(() => document.querySelector("#stats .sheet")?.contains(document.activeElement)), "blurred Retry click left focus outside Stats");
+  await page.evaluate(d => window.mc.stats(d), DATA());
+  await page.evaluate(() => document.activeElement?.blur());
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "blur did not move focus to body");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.window), "7d", "Tab from body escaped Stats");
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Close", "Shift+Tab from body escaped Stats");
+});
+
 test("long repo names keep harness labels visible and narrow retry rows do not wrap counts", async page => {
   await page.setViewportSize({width: 480, height: 900});
   const d = DATA();
