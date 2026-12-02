@@ -129,12 +129,15 @@ def _rel(path):
     return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
 
 
-LOCK_ENV = "GREENLIGHT_TEST_LOCK"  # set: this process tree already holds the host's test lock (or opted out: tryout's slots)
+LOCK_ENV = "GREENLIGHT_TEST_LOCK"  # set: this process tree already holds the host's test lock
 
 
 @contextlib.contextmanager
 def host_test_lock(label):
-    """One full local test run at a time on this host; the others queue here. CI runners skip it (each job is its own run)."""
+    """One full local test run at a time on this host; the others queue here. CI runners skip it (each job is its own run).
+
+    Try-out slots take it too: two parallel WebKit runs at once on mini (8 GB, 8 browsers) flaked and swapped.
+    """
     if os.environ.get(LOCK_ENV) or os.environ.get("CI"):
         yield
         return

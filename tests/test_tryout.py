@@ -669,12 +669,15 @@ def test_second_sync_of_a_workspace_never_touches_a_running_tree(isolated_env, t
     def fake(host, remote_cmd, timeout=300, input_bytes=None):
         if "_exec-local" in remote_cmd:
             seen.append(remote_cmd)
-            return subprocess.run(["bash", "-c", remote_cmd.replace("python3 ", "true ")], capture_output=True)
+            # a run whose gates fail (exit 1) must run once: `caffeinate … || py` used to start it again
+            runner = f"sh -c 'echo ran >> {tmp_path}/runs.txt; exit 1' "
+            return subprocess.run(["bash", "-c", remote_cmd.replace("python3 ", runner)], capture_output=True)
         return _local_ssh(host, remote_cmd, timeout, input_bytes)
 
     with mock.patch.object(tryout, "_ssh_run", side_effect=fake), mock.patch.object(tryout, "_pull_dir_tar", return_value=False):
         tryout._run_remote_tryout("mini", repo, tmp_path / "out", ["typecheck"], "swift", remote_root, cfg, False, False)
     assert seen and "--max-slots 2" in seen[0]
+    assert (tmp_path / "runs.txt").read_text() == "ran\n", "the remote run started twice"
     assert sorted(p.name for p in (tmp_path / "remote" / "mirrors").iterdir()) == ["ws-1", "ws-2"], "only the finished run's tree goes"
 
 

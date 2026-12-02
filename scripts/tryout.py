@@ -812,7 +812,8 @@ def _run_remote_tryout(
         flags.append("--screenshots")
     py_cmd = f"python3 {shlex.quote(r_path)}/scripts/tryout.py {' '.join(flags)}"
     # The run removes its own tree when it ends, even if this side's SSH has given up waiting
-    cmd = (f"{REMOTE_PATH_EXPORT}(command -v caffeinate >/dev/null 2>&1 && caffeinate -dimsu -- {py_cmd} || {py_cmd}); "
+    # (`caffeinate … || py` ran every gate twice when one failed, and printed two JSON documents)
+    cmd = (f"{REMOTE_PATH_EXPORT}if command -v caffeinate >/dev/null 2>&1; then caffeinate -dimsu -- {py_cmd}; else {py_cmd}; fi; "
            f"rc=$?; rm -rf {shlex.quote(r_path)}; exit $rc")
     p = _ssh_run(host, cmd, timeout=1200)
     raw = p.stdout.decode(errors="replace").strip()
@@ -908,7 +909,6 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "plan":
             res = make_plan(a.cwd, base=a.base, host=a.host)
         elif a.cmd == "_exec-local":
-            os.environ.setdefault("GREENLIGHT_TEST_LOCK", "tryout")  # a try-out host's slots are its queue (max_slots)
             gates = [g.strip() for g in a.gates.split(",") if g.strip()]
             res = exec_local(
                 Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
