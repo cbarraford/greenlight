@@ -314,12 +314,11 @@ def test_local_gates_parallel_cached_failure_short_circuits(gl_home, tmp_path):
 def test_local_gates_parallel_budget_skips_queued_wave(gl_home, tmp_path, monkeypatch):
     repo = _make_git_branch(tmp_path)
     clock = [100.0]
-    barrier = threading.Barrier(4, timeout=5)
+    barrier = threading.Barrier(4, action=lambda: clock.__setitem__(0, 103.0), timeout=5)
     monkeypatch.setattr(local_gates.time, "monotonic", lambda: clock[0])
 
     def fake_exec(gate, path):
-        if barrier.wait() == 0:
-            clock[0] = 103.0  # wave 1 consumes 3s so remaining 3s < 5s timeout for wave 2
+        barrier.wait()  # action advances clock to 103.0 before any wave-1 worker returns (remaining 3s < 5s)
         return {"result": "pass", "rc": 0, "secs": 0.1, "tail": ""}
 
     monkeypatch.setattr(local_gates, "execute", fake_exec)
