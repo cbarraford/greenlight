@@ -369,7 +369,7 @@ final class Voice: NSObject, ObservableObject {
         let picks = !(AudioPick.input.uid + AudioPick.output.uid).isEmpty
         if vp && (picks || pinned) {
             if inputTapped { input.removeTap(onBus: 0); inputTapped = false }
-            try? input.setVoiceProcessingEnabled(false); vp = false
+            vp = (try? input.setVoiceProcessingEnabled(false)) == nil  // still on if that failed: then nothing's pinned onto its unit
         }
         if !vp { input.pin(.input); engine.outputNode.pin(.output); pinned = picks }
         vp = echoOn && (try? input.setVoiceProcessingEnabled(true)) != nil
