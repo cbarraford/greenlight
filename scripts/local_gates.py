@@ -2,7 +2,7 @@
 """local_gates: deterministic, diff-triggered local verification run before any LLM audit or fresh verifier.
 
     local_gates.py list [--path DIR] [--project OWNER/REPO]
-    local_gates.py run  [--path DIR] [--project OWNER/REPO] [--target BRANCH] [--on push|verify] [--json]
+    local_gates.py run  [--path DIR] [--project OWNER/REPO] [--target BRANCH] [--on push|verify] [--parallel] [--json]
                         exit 0 every matching gate passed (or none matched), 3 one failed or timed out
 
 A lifecycle declares its gates in a `## Local Checks` section, one bullet each:
@@ -407,44 +407,77 @@ def merge_base(path, target=None, sha="HEAD"):
     return (_git(path, "merge-base", base, sha) or "").strip() or None if base else None
 
 
+def _exec_parallel_batch(to_exec, path, tree, phase, end):
+    """Run up to 4 gates concurrently, checking remaining budget before starting each queued gate."""
+    executed: dict[str, dict] = {}
+    skipped: list[str] = []
+    if not to_exec:
+        return executed, skipped
+    max_workers = min(4, len(to_exec))
+    queue = list(to_exec)
+    pending: dict[concurrent.futures.Future, dict] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        while queue or pending:
+            while queue and len(pending) < max_workers:
+                g = queue.pop(0)
+                if end is not None and g["timeout"] > end - time.monotonic():
+                    skipped.append(g["name"])
+                    diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
+                    continue
+                pending[ex.submit(execute, g, path)] = g
+            if not pending:
+                break
+            done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                g = pending.pop(fut)
+                executed[g["name"]] = {"name": g["name"], "tree": tree} | fut.result()
+    return executed, skipped
+
+
+def _parallel_edited_note(names, before, after):
+    who = f"a parallel check batch ({', '.join(names)})" if len(names) > 1 else "the gate"
+    if before and after:
+        return f"{who} changed tracked files in the worktree: a local check must not edit files"
+    return f"{who} left a worktree git couldn't read, so it couldn't be checked for edits"
+
+
 def _run_parallel_gates(todo, path, tree, phase, base, end):
     """Run uncached gates concurrently while verifying tracked files remain untouched."""
-    hits = {g["name"]: lookup(path, g, tree, base, phase) for g in todo}
-    to_exec, skipped = [], []
+    active, hits, to_exec = [], {}, []
     for g in todo:
-        if end is not None and g["timeout"] > end - time.monotonic() and hits[g["name"]] is None:
-            skipped.append(g["name"])
-            diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result="budget", ok=True)
-        elif hits[g["name"]] is None:
+        hit = lookup(path, g, tree, base, phase)
+        hits[g["name"]] = hit
+        active.append(g)
+        if hit is None:
             to_exec.append(g)
+        elif hit["result"] != "pass":
+            break  # short-circuit on cached failure, matching sequential mode
     before = tracked_tree(path) if to_exec else None
-    executed = {}
-    if to_exec:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_exec))) as ex:
-            futs = {ex.submit(execute, g, path): g for g in to_exec}
-            for fut in concurrent.futures.as_completed(futs):
-                g = futs[fut]
-                executed[g["name"]] = {"name": g["name"], "tree": tree} | fut.result()
-    after = tracked_tree(path) if to_exec else before
-    edited = bool(to_exec) and (before is None or after != before)
+    executed, skipped = _exec_parallel_batch(to_exec, path, tree, phase, end)
+    after = tracked_tree(path) if executed else before
+    edited = bool(executed) and (before is None or after != before)
+    exec_names = [g["name"] for g in active if g["name"] in executed]
     ran, failed = [], None
-    for g in todo:
+    for g in active:
         if g["name"] in skipped:
             continue
         hit = hits[g["name"]]
         if hit is not None:
             rec = hit | {"name": g["name"], "cached": True}
             diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result=rec["result"],
-                       rc=rec.get("rc"), cached=True, gate_secs=rec.get("secs"), edited=bool(rec.get("edited")), ok=True)
+                       rc=rec.get("rc"), cached=True, secs=0.0, gate_secs=rec.get("secs"),
+                       edited=bool(rec.get("edited")), ok=True)
         else:
             rec = executed[g["name"]]
             if edited:
-                why = "changed tracked files in the worktree: a local check must not edit files" if before and after else \
-                    "left a worktree git couldn't read, so it couldn't be checked for edits"
-                rec |= {"result": "fail", "edited": True, "tail": (rec.get("tail") or "") + f"\n(the gate {why})"}
+                why = _parallel_edited_note(exec_names, before, after)
+                rec |= {"result": "fail", "edited": True, "tail": (rec.get("tail") or "") + f"\n({why})"}
+                if len(exec_names) > 1:
+                    rec["edited_batch"] = exec_names
             store(path, g, tree, rec, base)
             diag.event("local_gate", on=phase, name_h=diag.h(g["name"]), result=rec["result"],
-                       rc=rec.get("rc"), cached=False, gate_secs=rec.get("secs"), edited=bool(rec.get("edited")), ok=True)
+                       rc=rec.get("rc"), cached=False, secs=rec.get("secs"), gate_secs=rec.get("secs"),
+                       edited=bool(rec.get("edited")), ok=True)
             rec = rec | {"name": g["name"], "cached": False}
         ran.append(rec)
         if failed is None and rec["result"] != "pass":
@@ -473,7 +506,8 @@ def _run_sequential_gates(todo, path, tree, phase, base, end):
 
 def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, budget=None, parallel=False):
     """Every gate for this phase whose globs match the diff, in order, stopping at the first that doesn't pass.
-    With parallel=True and >1 matching gate, runs uncached gates concurrently and reports results in declared order.
+    With parallel=True and >1 matching gate, runs uncached gates concurrently and reports results in declared order;
+    assumes independent read-only gates (pre-batch cache lookup does not refresh tree_of between gates writing untracked files).
     budget: seconds all of them may take (a caller inside a timed tick); a gate whose timeout doesn't fit what's left
     is skipped unless the cache answers it, so nothing is started only to be cut short.
     -> {ok, ran: [result], failed: result|None, skipped: [name], tree, untrusted, invalid}."""
@@ -530,7 +564,9 @@ def failure_text(res, n=1200):
         return ""
     head = f"local gate `{f['name']}` {'timed out' if f['result'] == 'timeout' else 'failed with exit ' + str(f['rc'])}"
     if f.get("edited"):
-        head = (f"local gate `{f['name']}` changed files in the worktree (a check must not edit files): look at `git status`, "
+        batch = f.get("edited_batch") or []
+        who = f"a parallel check batch ({', '.join(batch)})" if len(batch) > 1 else f"local gate `{f['name']}`"
+        head = (f"{who} changed files in the worktree (a check must not edit files): look at `git status`, "
                 "commit the changes if they're right (a formatter's output) or revert them; if the check always edits, "
                 "its lifecycle command needs a check-only mode")
     if f.get("untracked"):

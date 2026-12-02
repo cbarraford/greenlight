@@ -1,6 +1,7 @@
 """ade.py: which backend is in use, its one contract, and the Orca-shaped dispatcher on top of it (#195)."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -437,18 +438,21 @@ def test_dash_under_native_writes_goals_and_creates_natively(home, repo, monkeyp
     assert ade_basement.ade_common.goals()[str(repo)] == "Both"  # nor its goal onto the unrelated local workspace
 
 
-def test_native_refuses_beside_an_outside_agent(home, monkeypatch):
+def test_native_refuses_beside_an_outside_agent(home, tmp_path, monkeypatch):
     import cleanup
+    wt = tmp_path / "x"
+    wt.mkdir()
+    wt_s, nested_s = str(wt), str(wt / ".wt" / "b")
     asked = []
     monkeypatch.setattr(cleanup, "outside_agent", lambda path, fresh=False, paths=None, quiet=None: asked.append((fresh, paths, quiet)) or "codex")
-    monkeypatch.setattr(ade_basement, "worktrees", lambda: [{"id": "/w/x", "path": "/w/x", "isMainWorktree": False},
-                                                            {"id": "/w/x/.wt/b", "path": "/w/x/.wt/b", "isMainWorktree": False}])
-    with pytest.raises(RuntimeError, match="codex runs in /w/x outside Greenlight"):
-        ade_basement.remove("/w/x")  # `greenlight.py ade worktree rm` never removes under it
+    monkeypatch.setattr(ade_basement, "worktrees", lambda: [{"id": wt_s, "path": wt_s, "isMainWorktree": False},
+                                                            {"id": nested_s, "path": nested_s, "isMainWorktree": False}])
+    with pytest.raises(RuntimeError, match=f"codex runs in {re.escape(wt_s)} outside Greenlight"):
+        ade_basement.remove(wt_s)  # `greenlight.py ade worktree rm` never removes under it
     with pytest.raises(RuntimeError, match="no second agent beside it"):
-        ade_basement.launch("/w/x", "claude", "go")  # nor starts a second agent beside it
+        ade_basement.launch(wt_s, "claude", "go")  # nor starts a second agent beside it
     # fresh, against every worktree (nested ones count); only a removal lets one idle for ACTIVE_MINUTES pass
-    assert asked == [(True, ["/w/x", "/w/x/.wt/b"], cleanup.ACTIVE_MINUTES * 60), (True, ["/w/x", "/w/x/.wt/b"], None)]
+    assert asked == [(True, [wt_s, nested_s], cleanup.ACTIVE_MINUTES * 60), (True, [wt_s, nested_s], None)]
 
 
 def test_native_listing_runs_the_first_run_import(home, monkeypatch):

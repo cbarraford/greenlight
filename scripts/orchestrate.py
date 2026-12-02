@@ -101,7 +101,7 @@ def _brief_rules(doc):
         lines.append("- keep drafts as drafts;")
     lines += ["- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running `audit.py gate push --execute`;",
               "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh worker when new events arrive)."]
-    return "\n".join(lines) or "- follow the lifecycle stages and rules below."
+    return "\n".join(lines)
 
 
 def _custom_hint(doc):

@@ -198,7 +198,8 @@ def test_basement_full_lifecycle(tmp_path):
         assert any(c[0] == "paste-buffer" for c in tmux_calls)
         assert any(c[:2] == ("send-keys", "-t") and "-l" in c for c in tmux_calls)
 
-        with mock.patch.object(ade_basement.os.path, "isdir", return_value=True):
+        real_isdir = os.path.isdir
+        with mock.patch.object(ade_basement.os.path, "isdir", side_effect=lambda p: p == "/w/feat-1" or real_isdir(p)):
             launched = ade_basement.call("agent", "launch", "--worktree", "/w/feat-1", "--agent", "claude", "--prompt", "a\nb")
             assert launched["terminal"]["handle"] == "%9" and launched["terminal"]["session"].startswith("mc-")
             assert len(list(briefs_dir.glob("*.md"))) == 1

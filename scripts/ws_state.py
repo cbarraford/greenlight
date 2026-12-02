@@ -658,6 +658,66 @@ def emit_step_move(row, transitions, old_stage, new_stage, now):
         pass
 
 
+def _situation_of(row):
+    mr = row.get("mr") or {}
+    sha = mr.get("sha") or ""
+    failed_jobs = sorted([str(j.get("stage") or ""), str(j.get("name") or "")] for j in mr.get("failed_jobs") or [])
+    return [row.get("next", {}).get("step"), failed_jobs, mr.get("threads"),
+            mr.get("iid"), sha, mr.get("threads_fingerprint"), mr.get("target_branch")]
+
+
+def _situation_differs(c, row, old_situation, new_situation, goal_changed):
+    if len(old_situation) < 3:
+        return True
+    old_target = old_situation[6] if len(old_situation) > 6 else c.get("target_branch")
+    new_target = new_situation[6]
+    new_key = f"{row.get('forge')}:{row.get('project')}:{new_situation[3]}:{new_target}"
+    archive = c.get("mr_archive") if isinstance(c.get("mr_archive"), dict) else {}
+    mr_changed = bool(len(old_situation) > 3 and (
+        old_situation[3] != new_situation[3] and
+        (old_situation[3] is not None or goal_changed or new_key in archive) or
+        old_situation[3] is not None and new_situation[3] is not None and old_target != new_target or
+        c.get("project") != row.get("project") or
+        c.get("forge") and c.get("forge") != row.get("forge")))
+    return bool(
+        old_situation[0] != new_situation[0] or
+        (new_situation[1] and old_situation[1] and old_situation[1] != new_situation[1]) or
+        (new_situation[2] is not None and old_situation[2] is not None and old_situation[2] != new_situation[2]) or
+        mr_changed or
+        len(old_situation) > 4 and old_situation[4] != new_situation[4] or
+        (old_situation[5] if len(old_situation) > 5 else None) != new_situation[5] or
+        old_target != new_target
+    )
+
+
+def would_reset(c, row):
+    """Read-only check: True when observe(row) would set _state_reset and clear card['forks']."""
+    if not isinstance(c, dict):
+        return True
+    stage = stage_of(row)
+    source = row.get("goal") or ""
+    last_stage = c.get("last_stage") or ""
+    step_changed = bool(last_stage and last_stage != stage and _step(last_stage) != _step(stage))
+    branch_changed = bool(c.get("branch") and c["branch"] != row.get("branch"))
+    goal_changed = bool(last_stage and c.get("goal_source", source) != source and not row.get("_goal_backfill"))
+    raw_old = c.get("situation_source")
+    try:
+        old_situation = json.loads(raw_old) if raw_old else None
+    except (TypeError, ValueError):
+        return True
+    if old_situation is not None and not isinstance(old_situation, list):
+        return True
+    new_situation = _situation_of(row)
+    if old_situation and len(old_situation) > 3 and old_situation[3] is not None and not new_situation[3] and \
+            row.get("next", {}).get("step") == "error":
+        return False
+    if step_changed or goal_changed or branch_changed:
+        return True
+    if not old_situation:
+        return False
+    return _situation_differs(c, row, old_situation, new_situation, goal_changed)
+
+
 def observe(row, contract=None, recs=None):
     """Refresh one card from a scan row. Returns (card, transition) where transition is (old stage, new stage) or None."""
     name = row["name"]
