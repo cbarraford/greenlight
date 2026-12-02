@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Prints the macOS SDK that Command Line Tools swiftc should build Greenlight with (build.sh, release.sh, the Makefile).
+# Prints the macOS SDK that Command Line Tools swiftc should build Greenlight with (build.sh, release.sh, the Makefile), when
+# they don't build with Xcode.
 # Some CLT SDKs declare SwiftUI's @State as a macro from SwiftUIMacros, a compiler plugin the CLT don't ship ("plugin for
 # module 'SwiftUIMacros' not found" on every @State). Then this picks the newest installed SDK that needs no such plugin.
 # SDKROOT set: that, unchanged. GREENLIGHT_CLT: the CLT folder (tests).
