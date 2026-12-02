@@ -192,7 +192,7 @@ def main():
         assert shown(ui, "dashboard") == ["add-metrics"]
         pick(ui, "dashboard", ["pauth"])
         wait(lambda: l1(ui)["main"]["only"] == ["pauth"], what="the main window's pick")
-        assert terms(ui)[t] == ["pmetrics"] and terms(ui)[0] == ["pauth"], ("a terminal window followed the main one", terms(ui))
+        assert terms(ui)[t] == ["pmetrics"], ("a terminal window followed the main one", terms(ui))
         pick(ui, "dashboard", ["pmetrics"])
         wait(lambda: l1(ui)["main"]["only"] == ["pmetrics"], what="the main window's pick, back")
         assert shown(ui, "dashboard") == ["add-metrics"]
@@ -232,6 +232,13 @@ def main():
             pal("settings", was[key])
             assert windows() == was, (floor, windows(), was)
         ui.action("closeSettings")
+        assert ui.action("floor", to="basement")["ok"]  # the Center itself, while its Basement is the floor that's up: still the Center's
+        was = windows()
+        pal("dashboard", ["pauth"])
+        got = windows()
+        assert {k for k in got if got[k] != was[k]} == {"main"}, ("⌘J over Center changed another window", got, was)
+        pal("dashboard", was["main"])
+        assert ui.action("floor", to="center")["ok"] and windows() == was, (windows(), was)
         assert shown(ui, f"l1:{a}") == ["fix-auth"] and shown(ui, "dashboard") == ["add-metrics"]
         print("ok  ⌘J's project items change only the window the palette opened over (an L1, a terminal window, the Basement, Center;"
               " over Settings, the main window's floor that's up)")

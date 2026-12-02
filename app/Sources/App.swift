@@ -2613,7 +2613,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// A pick made for window `k` (the palette's): a terminal window's, an L1's or the main Center's (its views, its chat). A window with
     /// no pick of its own (Settings, one closed under the palette): the main window's floor that's up.
     func setPick(_ only: [String]?, window k: NSWindow?) {
-        let k = k === chat.window ? nil : k  // the popped-out chat serves both floors: the one that's up
+        let k = greenlight.chatOut && k === chatWindow ? nil : k  // popped out, the chat serves both floors: ⌘J picks for the one that's up
+        // (⌘N from it still copies Center's). Docked, chat.window is the Center itself
         if let c = l1Of(k) { return setPick(only, in: c.l) }
         guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return setPick(only) }
         setTermOnly(wid, only)
@@ -2689,7 +2690,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// ponytail: Chief's host comes from the Center's pick; a Basement on All, a Center on All, or a Basement pick on another host keeps the
     /// Center's scope (no ride flips Chief's conversation, nor names paths its host doesn't have). A terminal New window has no Chief of its own (while only it is up, Chief sees every project)
     var pickScope: String? {
-        // Both floors narrowed, or the Center's: chat.py keys Chief's conversation, question and approvals on --only being there at all
+        // The Basement's pick only when both floors are narrowed and it's on Chief's host, else the Center's: chat.py keys Chief's
+        // conversation, question and approvals on --only being there at all
         if !upstairs, termWins[0]?.isVisible == true, l1Only != nil, let o = live(termOnly(0)),
            sameHost(resolveProjectHost(only: o, projList: effectiveProjList(), savedProjects: savedProjects, repoHosts: repoHosts), greenlight.chatHost) {
             return scope(o)
