@@ -176,6 +176,7 @@ test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the f
   assert.equal(await page.evaluate(() => document.activeElement.closest(".kdlg") !== null), true, "the focus isn't in the sheet");
   await page.keyboard.press("Tab"); await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => document.activeElement.closest(".kdlg") !== null), true, "Tab left the sheet");
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "Close", "Tab skipped the sheet's only control");
   await page.keyboard.press("?");
   assert.equal(await page.$(".kdlg"), null, "? didn't toggle the sheet closed"); assert.equal((await active(page)).id, "newtask");
   await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"));

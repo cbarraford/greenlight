@@ -3553,7 +3553,7 @@ function outFilesPanel(){
     h("span", {class:"aosp"}), h("button", {class:"btn ico sm", id:"aout-files-close", "aria-label":"Close files", onclick: () => { outFiles(false); document.getElementById("aout-files-btn").focus() }}, icon("close", 12)));
   if (!o.extras) return aside.replaceChildren(head, ...[70, 55, 80, 40].map(w => h("div", {class:"aofrow skel", "aria-hidden":"true"}, h("i", {style:`width:${w}%`}))));
   if (d && d.error) return aside.replaceChildren(head, h("div", {class:"aofe"}, h("b", {}, "Couldn't load the files"), h("span", {}, short(d.error, 140)),
-    h("button", {class:"btn sm", id:"aout-files-retry", onclick: () => { o.extras = null; aside.dataset.key = ""; outFilesPanel(); pollExtras() }}, "Retry")));
+    h("button", {class:"btn sm", id:"aout-files-retry", onclick: e => { e.currentTarget.focus(); o.extras = null; aside.dataset.key = ""; outFilesPanel(); pollExtras() }}, "Retry")));
   if (!files.length) return aside.replaceChildren(head, h("div", {class:"aofe"}, h("b", {}, "No files changed yet"), h("span", {}, "Files the agent edits show here, with their diff.")));
   if (!o.file || !files.some(f => f[0] === o.file)) o.file = files[0][0];
   const newPath = p => String(p).replace(/\{[^{}]* => ([^{}]*)\}/, "$1").replace(/^.* => /, "").replace(/\/\//g, "/");  // git's rename form: dir/{old => new}.py
@@ -4751,8 +4751,8 @@ function kdialog(label, body, foot, opts = {}){
     }
     if (e.key !== "Tab") return;
     const f = [...box.querySelectorAll("button:not([disabled]),textarea,input,[href]")]; if (!f.length) return;
-    const [a, z] = [f[0], f[f.length - 1]];
-    if (e.shiftKey && document.activeElement === a) { e.preventDefault(); z.focus() } else if (!e.shiftKey && document.activeElement === z) { e.preventDefault(); a.focus() }
+    const at = f.indexOf(document.activeElement);  // every Tab, not just the ends: macOS WebKit's own Tab skips buttons
+    e.preventDefault(); f[e.shiftKey ? (at <= 0 ? f.length - 1 : at - 1) : (at + 1) % f.length].focus();
   }}, box);
   bg._close = close; document.body.append(bg);
   (opts.first ? box.querySelector(opts.first) : box).focus();
