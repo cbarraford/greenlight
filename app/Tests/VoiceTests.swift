@@ -1028,12 +1028,17 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         let raw = "blocked: `git -C ~/w/api log -1` — needed to inspect history\nOptions: Run it | Skip"
         let streams = ["blocked:", "blocked: `", "blocked: `git -C ~/w", raw].map { spokenSoFar(staged($0).text) }
         let pointer = "That call is blocked and on your screen"
-        check("voice: a blocked: `call` line in the gist is never read out (its reason still is), as it streams or at its end",
+        check("voice: a blocked: `call` line in the gist is never read out (its reason still is), as it streams or at its end: \(streams)",
               streams[0] == "blocked:" && streams[1...].allSatisfy { $0.hasPrefix(pointer) && !$0.contains("git") }
-                && streams[3].trimmingCharacters(in: .whitespacesAndNewlines) == pointer + " — needed to inspect history"
-                && spokenSoFar("Blocked: I needed the log.") == "Blocked: I needed the log."
-                && ["**blocked:** `git log`", "- blocked: `git log`"].allSatisfy { spokenSoFar($0) == pointer }
-                && !spokenSoFar("Sorry.\nblocked: ```\ngit log -1\n```\nI needed the log.").contains("git"))
+                && streams[3].trimmingCharacters(in: .whitespacesAndNewlines) == pointer + " — needed to inspect history")
+        let blockedForms = ["**blocked:** `git log`", "**Blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> blocked: `git log`"]
+            .map(spokenSoFar)
+        let others = ["blocked: ``git -C ~/w/api log -1`` — needed history", "blocked: `git fetch` and `git log -1`", "blocked: `git fetch` and `git lo",
+                      "Sorry.\nblocked: ```\ngit log -1\n```\nI needed the log."].map(spokenSoFar)
+        check("voice: bold, listed and quoted blocked: lines are a pointer; double-backtick, several and fenced calls stay silent; "
+              + "a plain \"Blocked:\" gist is said: \(blockedForms) \(others)",
+              blockedForms.allSatisfy { $0 == pointer } && others.allSatisfy { $0.contains("lock") && !$0.contains("git") }
+                && others[0] == pointer + " — needed history" && spokenSoFar("Blocked: I needed the log.") == "Blocked: I needed the log.")
         func events(_ t: Int) -> [String] {
             Diag.q.sync {}
             return ((try? String(contentsOf: Diag.url, encoding: .utf8)) ?? "").split(separator: "\n")

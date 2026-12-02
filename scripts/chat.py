@@ -241,7 +241,7 @@ PROMPT = (
     "A tool call denied for lack of permission shows the user that exact call on a card in the app (Run once, Always allow, Deny); "
     "when they approve a command, Greenlight runs it exactly as shown and your next turn gets its output under APPROVED RUN. "
     "So when a call is denied, stop and reply `blocked: <the exact call>` and what you needed it for, in one line (in voice "
-    "mode, say only that it's blocked and why, and put that line after [screen]): never answer "
+    "mode, follow the voice note instead: say it's blocked and why, and the `blocked:` line goes after [screen]): never answer "
     "from inference or memory as if you had the data, and never retry it in another form (an env prefix, other flags, a split "
     "command, another tool) to get around the denial. "
     "Read a worktree's git with `git -C <worktree path> log|status|diff|show`, never `cd <path> && git …` (always denied). "
