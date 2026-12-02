@@ -49,6 +49,20 @@ def test_argv_bypass_and_interactive(harness_env):
     assert harness.interactive("pi", "") == ["pi"]
 
 
+def test_interactive_takes_a_prompts_own_model_and_effort(harness_env):
+    # Settings › Repositories › Prompts: a button's own model and effort, on the flags each CLI's --help names
+    assert harness.interactive("claude", "go", model="claude-opus-5-5", effort="high") == [
+        "claude", "--permission-mode", "acceptEdits", "--model", "claude-opus-5-5", "--effort", "high", "--", "go"]
+    assert harness.interactive("codex", "go", model="gpt-5.5", effort="low")[-6:] == [
+        "-m", "gpt-5.5", "-c", "model_reasoning_effort=low", "--", "go"]
+    assert harness.model_args("agy", "claude-opus-5-5-high", "max") == ["--model", "claude-opus-5-5-high"]  # effort baked into the id
+    assert harness.model_args("agy", "gemini-4-pro", "max") == ["--model", "gemini-4-pro", "--effort", "max"]
+    assert harness.model_args("gemini", "gemini-4-pro", "high") == ["-m", "gemini-4-pro"]  # no interactive effort flag
+    harness_env.update(claude={"model": "claude-sonnet-5-5"})
+    assert harness.model_args("claude") == ["--model", "claude-sonnet-5-5"]  # none asked for: config's own, as before
+    assert harness.model_args("claude", effort="bogus") == ["--model", "claude-sonnet-5-5"]
+
+
 def test_interactive_carries_headless_permissions(harness_env):
     # a terminal launch gets the same safe/bypass args as a headless run (agy once launched with neither and stopped on
     # every command); with bypass on, agy and codex also trust the worktree for that session so their trust dialogs can't stall it

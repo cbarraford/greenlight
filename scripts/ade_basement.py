@@ -521,10 +521,11 @@ def outside(path, paths=None, idle_ok=False):
                                  quiet=cleanup.ACTIVE_MINUTES * 60 if idle_ok else None)
 
 
-def launch(path, agent, prompt, model=None):
+def launch(path, agent, prompt, model=None, effort=None):
     """A detached tmux session in the worktree running the agent; the page attaches a tab to it (mc-… is the page's own naming).
     Never beside an agent another ADE or terminal runs there (a second agent would fight it). model: a routed model id
-    (orchestrate's config `routing`) for the harness's --model/-m; None keeps harnesses.<agent>.model."""
+    (orchestrate's config `routing`, or a prompt's own pick) for the harness's --model/-m; None keeps harnesses.<agent>.model.
+    effort: that pick's level (harness.model_args)."""
     import peers  # noqa: PLC0415 - here: it reads only its cache
     if not os.path.isdir(path) and peers.locate(path):  # another host's workspace: tmux would fail on it less clearly
         raise RuntimeError(f"worktree not found: no native workspace at {path}{peers.hint(path)}")
@@ -539,7 +540,7 @@ def launch(path, agent, prompt, model=None):
         prompt = f"Your brief is in {brief}. Read it and follow it."
     s = f"mc-{secrets.token_hex(4)}"
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
-    shell_cmd = "$SHELL -lic " + shlex.quote(shlex.join(harness.interactive(agent, prompt, cwd=path, model=model))) + "; exec $SHELL -l"
+    shell_cmd = "$SHELL -lic " + shlex.quote(shlex.join(harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET}
     with contextlib.suppress(Exception):

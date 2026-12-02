@@ -389,8 +389,20 @@ def as_builder_fix(r, res):
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
-def launch(agent, wid, prompt, model=None):
-    greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt, *(["--model", model] if model else []))
+def launch(agent, wid, prompt, model=None, effort=None):
+    greenlight.orca("agent", "launch", "--agent", agent, "--worktree", f"id:{wid}", "--prompt", prompt,
+                    *(["--model", model] if model else []), *(["--effort", effort] if effort else []))
+
+
+def prompt_pick(r):
+    """(harness, model or None, effort or None) the step's prompt picked in Settings › Repositories › Prompts, or None."""
+    kind = FIX_KIND.get(r["next"]["step"])
+    if not (kind and r.get("mr") and r.get("project")):
+        return None
+    if kind == "verify" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+        return None  # builder fix after verify fail / local-gate fail: never run the verifier's own pick
+    import dash  # noqa: PLC0415 - as brief(): the dashboard's own buttons' picks
+    return dash.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
 
 
 def _cross_model_verifier(r, card, agents):
@@ -408,13 +420,18 @@ def _cross_model_verifier(r, card, agents):
 
 
 def route_order(r, card, first=None, exhausted=()):
-    """[(agent, model)] a dispatch tries in order: an explicit or handed-off agent first, then the routed candidates
-    (config routing: repo, then step), else config agents. A lead outside the list keeps its harness's own model."""
+    """[(agent, model)] a dispatch tries in order: an explicit or handed-off agent first, then the step's prompt pick
+    (Settings › Repositories › Prompts), then the routed candidates (config routing: repo, then step), else config agents.
+    A lead outside the list keeps its harness's own model; the pick stands in for its harness's default one, leading or not."""
     routes, _ = guardrails.candidates(r)
     names = list(dict.fromkeys(a for a, _ in routes))
-    lead = first or r["next"].get("agent") or _cross_model_verifier(r, card, names) or (names[0] if names else None)
+    pick = prompt_pick(r)  # beats the cross-model verifier and routing's lead, not a handoff (first) or the scan's quota pick
+    lead = first or r["next"].get("agent") or (pick or (None,))[0] or _cross_model_verifier(r, card, names) or (names[0] if names else None)
     lead_pairs = [p for p in routes if p[0] == lead] or ([(lead, None)] if lead else [])
-    return [p for p in dict.fromkeys([*lead_pairs, *routes]) if p[0] not in exhausted]
+    seq = [*lead_pairs, *routes]
+    if pick:  # routing's own (harness, model) entries stay as they are
+        seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
+    return [p for p in dict.fromkeys(seq) if p[0] not in exhausted]
 
 
 def _label(pair):
@@ -425,6 +442,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
     """Launch an agent; on a usage limit the next routed candidate takes the task, with the card and a handoff note. A
     candidate over its quota_throttle_pct headroom is skipped. Returns (agent or None, error)."""
     order = route_order(r, card, first, exhausted)
+    pick = prompt_pick(r)
     if not order:
         return None, "rejected: all configured agents are exhausted"
     order, held_back = guardrails.split_throttled(order, OPTS.get("quota_throttle_pct"), r["next"].get("step"))
@@ -478,7 +496,9 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             except Exception as e:
                 return None, f"rejected: could not recheck workspace before quota fallback: {str(e)[:100]}"
         try:
-            launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}))
+            mine = bool(pick) and (a, model) == pick[:2]  # the prompt's own pick: its effort too, never a fallback's
+            effort = pick[2] if mine else None
+            launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
         except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
             err = str(e)[:300] or type(e).__name__
             why_fail = harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: "))
@@ -493,7 +513,7 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             why_text = "failed authentication" if why_fail == "auth" else "hit its usage limit"
             handoff = f"You take over from {a}, which {why_text} before starting. The card below is what's known."
             continue
-        if model:
+        if model and not mine:  # a prompt's pick isn't config routing
             diag.event("guard", guard="routing", did="launch", harness=a, model=guardrails.model_token(model),
                        **guardrails.step_fields(r["next"].get("step")))
         return a, ""

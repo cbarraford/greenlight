@@ -139,6 +139,67 @@ def prompt_of(repo, kind, project=None):
     return (f.read_text().strip().replace("{default}", d), True) if f.exists() else (d, False)
 
 
+def _agents_file(repo):
+    return greenlight.STATE / "prompts" / repo / "agents.json"  # {kind: {model, effort}}: the agent each button's prompt runs on
+
+
+def prompt_agents(repo):
+    """Settings › Repositories › Prompts' agent picks for repo: {kind: {"model": id, "effort": level}}, {} when none."""
+    try:
+        d = json.loads(_agents_file(repo).read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+MODEL_ID_RE = harness.MODEL_RE  # a model id harness.interactive() takes (it lands on a command line, argv-quoted)
+
+
+def pick_of(c):
+    """(harness, model or None, effort or None) for one saved pick, or None (unset or bad): the default agent runs it."""
+    spec = c.get("model") if isinstance(c, dict) else None
+    if not isinstance(spec, str) or not MODEL_ID_RE.fullmatch(spec):
+        return None
+    h, m = harness.route(spec)  # an id naming no harness runs on claude, as the app's routeModel shows it
+    if m and not MODEL_ID_RE.fullmatch(m):  # "claude:--flag": the part after the harness can't pose as an option either
+        return None
+    return harness.canonical(h), m, c.get("effort") if c.get("effort") in harness.EFFORTS else None
+
+
+def prompt_agent(repo, kind):
+    return pick_of(prompt_agents(repo).get(kind))
+
+
+def launch_flags(pick):
+    """`agent launch`'s --model/--effort for a pick (nothing for an unset part: the harness's own default)."""
+    _, m, e = pick or (None, None, None)
+    return [*(["--model", m] if m else []), *(["--effort", e] if e else [])]
+
+
+def _set_prompt_agent(repo, kind, raw):
+    """Save (or, with no model, clear) kind's agent pick for repo; an error string when stdin isn't {model, effort}."""
+    try:
+        o = json.loads(raw or "{}")
+    except ValueError:
+        return "bad agent pick"
+    if not isinstance(o, dict):
+        return "bad agent pick"
+    d = prompt_agents(repo)
+    if o.get("model"):
+        if not pick_of(o):
+            return "bad model id"
+        d[kind] = {"model": o["model"], **({"effort": o["effort"]} if o.get("effort") in harness.EFFORTS else {})}
+    else:
+        d.pop(kind, None)
+    f = _agents_file(repo)
+    if d:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(f, json.dumps(d, indent=1))
+    else:
+        f.unlink(missing_ok=True)
+    return None
+
+
 # Settings › Repositories › Auto-run: kind → (when, [(gate label, what the unattended run may do)]). Merge has no gate: greenlight merges.
 AUTO = {
     "ci": ("The pipeline failed on your MR", [("Stop before push", "Stop before pushing and wait for me."),
@@ -284,6 +345,7 @@ def moves(r, blk=None, card=None, attempts=None):
                 failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
                 goal=goal or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if on["ci"] else None)
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
+    picks = prompt_agents(repo)
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
             text, own = prompt_of(repo, kind, r["project"])
@@ -293,6 +355,8 @@ def moves(r, blk=None, card=None, attempts=None):
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
             out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": [j["name"] for j in mr.get("failed_jobs") or []]})
+            if pick := pick_of(picks.get(kind)):  # agent: the harness the Basement starts; flags: its model and effort args
+                out[-1].update(agent=pick[0], flags=harness.model_args(*pick))
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
     if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
         out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})
@@ -2237,12 +2301,14 @@ def run(name, prompt, worktree_id=None, kind="", source="center"):
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
             prompt = f"{prompt}\n\n{note}"
-    agent = (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]
+    pick = prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None
+    agent = (pick or (None,))[0] or (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]  # the prompt's own pick first
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     order = list(dict.fromkeys([agent, *greenlight.CONFIG["agents"]]))
     for a in order:
-        try:
-            greenlight.orca("agent", "launch", "--agent", a, "--worktree", f"id:{w['worktreeId']}", "--prompt", prompt + PUSH_RULE)
+        try:  # a usage-limit fallback gets its own default model: never another harness's model id
+            greenlight.orca("agent", "launch", "--agent", a, "--worktree", f"id:{w['worktreeId']}", "--prompt", prompt + PUSH_RULE,
+                            *(launch_flags(pick) if pick and a == pick[0] else []))
             break
         except RuntimeError as e:
             if a == order[-1] or not greenlight.LIMIT_RE.search(str(e)):
@@ -3246,6 +3312,10 @@ def _purge_repo_config(arg, stem, forge_path):
                     pf.unlink(missing_ok=True)
                     if "prompts" not in removed:
                         removed.append("prompts")
+            if (af := _agents_file(short)).exists():
+                af.unlink(missing_ok=True)
+                if "prompts" not in removed:
+                    removed.append("prompts")
             with contextlib.suppress(OSError):
                 pdir.rmdir()
     a = autorun()
@@ -3361,16 +3431,21 @@ def settings(op, arg, stdin):
         if kind not in KINDS or not re.fullmatch(r"[\w.-]{1,100}", repo) or repo.startswith("."):
             return {"error": "bad repo or kind"}
         f = own_prompt(repo, kind)
-        if op == "prompt-set" and stdin.strip():
+        if op == "prompt-agent-set":  # stdin {model, effort}; no model: back to the default agent
+            if err := _set_prompt_agent(repo, kind, stdin):
+                return {"error": err}
+        elif op == "prompt-set" and stdin.strip():
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(stdin.strip() + "\n")
         elif op == "prompt-set":
             f.unlink(missing_ok=True)
         elif op != "prompt-get":
             return {"error": f"no op {op}"}
+        c = prompt_agents(repo).get(kind)
+        c = c if isinstance(c, dict) else {}
         return {"kind": kind, "text": f.read_text() if f.exists() else "",
                 "default": greenlight.repo_prompt(repo, kind) or (PROMPTS / f"{kind}.md").read_text().strip(),
-                "own": f.exists(), "vars": COMMON + KINDS[kind]}
+                "own": f.exists(), "vars": COMMON + KINDS[kind], "model": str(c.get("model") or ""), "effort": str(c.get("effort") or "")}
     if op in ("autorun-get", "autorun-set"):  # arg <repo>; set's stdin {kind: gate index}, a kind left out is off
         if not re.fullmatch(r"[\w.-]{1,100}", arg) or arg.startswith("."):
             return {"error": "bad repo"}

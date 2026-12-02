@@ -184,7 +184,19 @@ def trust(name, cwd):
     return []
 
 
-def interactive(name, prompt, cwd=None, model=None):
+def model_args(name, model=None, effort=None):
+    """The model and effort args an interactive `name` takes (model: config's harnesses.<name>.model when none is asked for)."""
+    model = model or conf(name).get("model")
+    out = [{"codex": "-m", "opencode": "-m", "gemini": "-m"}.get(name, "--model"), model] if model else []
+    if effort in EFFORTS:  # ponytail: claude, codex, agy only (their --help checked); opencode, gemini, pi keep their own effort
+        if name == "codex":
+            out += ["-c", f"model_reasoning_effort={codex_effort(model, effort)}"]
+        elif name == "claude" or name == "agy" and not EFFORT_SUFFIX.search(model or ""):
+            out += ["--effort", effort]
+    return out
+
+
+def interactive(name, prompt, cwd=None, model=None, effort=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
     gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt).
     It carries the same permission args as a headless run, and trust(name, cwd). model (a routed one, e.g. config
@@ -195,10 +207,8 @@ def interactive(name, prompt, cwd=None, model=None):
     if model is not None and (not isinstance(model, str) or not MODEL_RE.fullmatch(model)):
         raise ValueError(f"invalid model {model!r}")
     b = binary(name)
-    model = model or conf(name).get("model")
-    mflag = {"codex": "-m", "opencode": "-m", "gemini": "-m"}.get(name, "--model")
     perms = permissions(name) or []  # pi has no gate: it runs as it always has, with you watching its terminal
-    base = [b, *perms, *trust(name, cwd), *([mflag, model] if model else [])]
+    base = [b, *perms, *trust(name, cwd), *model_args(name, model, effort)]
     if not prompt:
         return base
     flag = {"opencode": ["--prompt"], "gemini": ["-i"], "agy": ["-i"]}.get(name)
