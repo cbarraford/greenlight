@@ -1034,7 +1034,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         // each marked form ends on the pointer, its marks left to plain() as on any other line
         for input in ["**blocked:** `git log`", "**blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> - blocked: `git log`",
                       "🚫 blocked: `git log`", "⚠️ blocked: `git log`", "👩‍💻 blocked: `git log`", "### blocked: `git log`", "... blocked: `git log`",
-                      "blocked: **`git log`**", "blocked: _`git log`_", "blocked: (`git log`)", "blocked: \"`git log`\""] {
+                      "blocked: **`git log`**", "blocked: _`git log`_", "blocked: (`git log`)", "blocked: [`git log`]", "blocked: \"`git log`\""] {
             let out = spokenSoFar(input)
             check("voice: the marked blocked: line \(input.debugDescription) ends on the pointer, got \(out.debugDescription)",
                   out.hasSuffix(pointer) && !out.contains("git"))
@@ -1069,6 +1069,13 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
                 .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
                 .filter { $0["turn"] as? Int == t }.map { "\($0["draw"] ?? "")/\($0["by"] ?? "")" }
         }
+        // a blocked: line said as the pointer still shows its call on the stage as it streams, as on the screen it points to
+        let gb = Run("blocked?"); c.run = gb; v.on = true; v.isLive = false; v.hush(); v.began(gb)
+        gb.live = "blocked: `git log -1` needed for the history. More"; v.live(gb)
+        let blockedLead = v.streamNext?["lead"] as? String ?? ""
+        v.hush(); v.clearStatus(); c.run = nil
+        check("voice: the stage lead keeps a blocked call the voice doesn't say, got \(blockedLead.debugDescription)",
+              blockedLead.contains("git log -1") && blockedLead.contains("needed for the history."))
         let g1 = Run("gist?"); c.run = g1; v.on = true; v.isLive = false; v.hush(); v.began(g1)
         g1.live = "All three are gre"; v.live(g1); let noHalf = !v.streamed
         g1.live = "All three are green. The las"; v.live(g1)
