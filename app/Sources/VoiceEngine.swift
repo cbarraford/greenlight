@@ -253,6 +253,7 @@ final class Voice: NSObject, ObservableObject {
     }
 
     private var claimObs: NSObjectProtocol?, audioObs: NSObjectProtocol?, resignObs: NSObjectProtocol?, defaultsObs: NSObjectProtocol?
+    private var defaultsRestart: DispatchWorkItem?
     override init() {
         super.init()
         resignObs = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -271,9 +272,14 @@ final class Voice: NSObject, ObservableObject {
             self.restart()
         }
         // On pinDevices' aggregate the side left on System default no longer follows it by itself: a new default restarts onto it
-        defaultsObs = NotificationCenter.default.addObserver(forName: AudioDevices.defaultsChanged, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.on, self.duplex != nil else { return }
-            self.restart()
+        // (only for a side that isn't picked; a headset changes both defaults at once, so the two come as one restart)
+        defaultsObs = NotificationCenter.default.addObserver(forName: AudioDevices.defaultsChanged, object: nil, queue: .main) { [weak self] n in
+            let side: AudioPick = n.userInfo?["input"] as? Bool == true ? .input : .output
+            guard let self, self.on, self.duplex != nil, side.connected == nil else { return }
+            self.defaultsRestart?.cancel()
+            let w = DispatchWorkItem { [weak self] in if let self, self.on, self.duplex != nil { self.restart() } }
+            self.defaultsRestart = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
         }
     }
     deinit {
@@ -372,7 +378,7 @@ final class Voice: NSObject, ObservableObject {
     /// from the system's defaults). Without it the engine runs both on one unit and one device: the mic itself when it's also the
     /// output, else a private aggregate of the two.
     func pinDevices(_ input: AVAudioInputNode) {
-        if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); return }
+        if vp { input.pin(.input, element: 1); input.pin(.output, element: 0); dropDuplex(); return }  // an aggregate from a start without it
         guard let mic = AudioPick.input.connected ?? systemAudioDevice(.input), let out = AudioPick.output.connected ?? systemAudioDevice(.output) else { return }
         _ = AudioDevices.shared  // its listener posts defaultsChanged, which keeps the unpicked side on the default
         let old = duplex, dev = mic == out ? mic : duplexDevice(mic, out)
@@ -383,12 +389,12 @@ final class Voice: NSObject, ObservableObject {
             return liveLog.error("voice: couldn't move to the mic and the output")
         }
         duplex = mic == out ? nil : id
-        micChannel = mic == out ? 0 : UInt32(audioChannels(out, kAudioDevicePropertyScopeInput))  // the aggregate lists the output's inputs first
+        micTail = mic == out ? 0 : UInt32(audioChannels(mic, kAudioDevicePropertyScopeInput))  // the aggregate lists the output's inputs first
         if let old { AudioHardwareDestroyAggregateDevice(old) }
     }
     private var duplex: AudioObjectID?  // pinDevices' aggregate, while the engine is on it
-    private var micChannel = UInt32(0)  // where the mic's audio starts in the engine's input
-    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micChannel = 0 }
+    private var micTail = UInt32(0)  // on the aggregate, the mic's channels: the last of the engine's input
+    func dropDuplex() { if let duplex { AudioHardwareDestroyAggregateDevice(duplex) }; duplex = nil; micTail = 0 }
 
     func startEngine() throws {
         engine.stop()
@@ -413,7 +419,7 @@ final class Voice: NSObject, ObservableObject {
         }
         let conv = AVAudioConverter(from: inFormat, to: micFormat), lconv = isLive ? AVAudioConverter(from: inFormat, to: live.fmt) : nil
         // the mic's first channel: on pinDevices' aggregate the output device's own inputs (a headset's mic) come first
-        let ch = inFormat.channelCount > micChannel ? micChannel : 0
+        let ch = micTail > 0 && inFormat.channelCount > micTail ? inFormat.channelCount - micTail : 0
         if inFormat.channelCount > 1 { conv?.channelMap = [NSNumber(value: ch)]; lconv?.channelMap = [NSNumber(value: ch)] }
         input.removeTap(onBus: 0)
         try input.tap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] b, _ in
@@ -1640,7 +1646,7 @@ final class AudioDevices: ObservableObject {
            [AudioDevice(uid: "test-spk", name: "Built-in Speakers"), AudioDevice(uid: "test-usb", name: "USB Headset")]) : nil
     @Published private(set) var inputs = [AudioDevice]()
     @Published private(set) var outputs = [AudioDevice]()
-    /// Posted (on the main queue) when the Mac's default input or output changes.
+    /// Posted (on the main queue) when the Mac's default input or output changes; userInfo["input"] says which.
     static let defaultsChanged = Notification.Name("greenlightAudioDefaultsChanged")
     private init() {
         refresh()
@@ -1649,7 +1655,8 @@ final class AudioDevices: ObservableObject {
         AudioObjectAddPropertyListenerBlock(sys, &a, .main) { [weak self] _, _ in self?.refresh() }
         for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
             var d = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            AudioObjectAddPropertyListenerBlock(sys, &d, .main) { _, _ in NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil) }
+            let input = sel == kAudioHardwarePropertyDefaultInputDevice
+            AudioObjectAddPropertyListenerBlock(sys, &d, .main) { _, _ in NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil, userInfo: ["input": input]) }
         }
     }
     func refresh() { inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1); outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1) }
