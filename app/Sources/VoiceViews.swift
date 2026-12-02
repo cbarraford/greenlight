@@ -86,8 +86,15 @@ func openAIKeySource() -> String {
 /// read and Settings (peek) never does. A shell that didn't answer (a slow login right after boot) isn't an answer: the next caller
 /// reads again (envKeyUnanswered), so one timeout doesn't leave the app keyless until it's relaunched. The selftest sets both.
 var envKeyRead: (done: Bool, key: String?) = (false, nil), envKeyUnanswered = false
-private let envKeyLock = NSLock(), envKeyQueue = DispatchQueue(label: "env-key")
-private var envKeyStarted = false  // peek started the read: Settings redraws ask once, not on every render
+private let envKeyLock = NSLock()
+let envKeyQueue = DispatchQueue(label: "env-key")
+var envKeyStarted = false  // peek started the read: Settings redraws ask once, not on every render
+/// OpenAI key if already known without blocking on a shell read: .some(key or nil) if resolved, nil if a shell read is needed.
+func cachedOpenAIKey() -> String?? {
+    if let k = settingsOpenAIKey() { return .some(k) }
+    envKeyLock.lock(); let r = envKeyRead, u = envKeyUnanswered; envKeyLock.unlock()
+    return r.done && !u ? .some(r.key) : nil
+}
 func environmentOpenAIKey(_ env: [String: String] = ProcessInfo.processInfo.environment) -> String? { envKeyQueue.sync { readEnvironmentOpenAIKey(env) } }
 /// On envKeyQueue: the stored answer, else the read.
 private func readEnvironmentOpenAIKey(_ env: [String: String]) -> String? {
@@ -104,8 +111,12 @@ private func readEnvironmentOpenAIKey(_ env: [String: String]) -> String? {
 }
 /// The read's result without waiting: .some(key or nil) once read; before that nil, and the read starts (Settings redraws when it's in).
 func peekEnvironmentOpenAIKey() -> String?? {
-    envKeyLock.lock(); let r = envKeyRead, start = !r.done && !envKeyStarted; envKeyStarted = true; envKeyLock.unlock()
-    if r.done { return .some(r.key) }
+    envKeyLock.lock()
+    let r = envKeyRead, retry = r.done && envKeyUnanswered && !envKeyStarted
+    let start = (!r.done || retry) && !envKeyStarted
+    if start { envKeyStarted = true; if retry { envKeyRead = (false, nil) } }
+    envKeyLock.unlock()
+    if r.done && !retry { return .some(r.key) }
     guard start else { return nil }
     envKeyQueue.async { _ = readEnvironmentOpenAIKey(ProcessInfo.processInfo.environment); DispatchQueue.main.async { (NSApp.delegate as? App)?.greenlight.objectWillChange.send() } }
     return nil
@@ -147,7 +158,7 @@ func shellVariable(_ name: String, shell: String, timeout: Double = 5) -> String
 /// When `done` is provided, re-reads immediately on `envKeyQueue` and calls `done(hasKey)` on the main queue.
 func forgetEnvironmentOpenAIKey(_ done: (@Sendable (Bool) -> Void)? = nil) {
     envKeyQueue.async {
-        envKeyLock.lock(); envKeyRead = (false, nil); envKeyStarted = done != nil; envKeyLock.unlock()
+        envKeyLock.lock(); envKeyRead = (false, nil); envKeyUnanswered = false; envKeyStarted = done != nil; envKeyLock.unlock()
         let found = done != nil ? readEnvironmentOpenAIKey(ProcessInfo.processInfo.environment) != nil : false
         DispatchQueue.main.async {
             (NSApp.delegate as? App)?.greenlight.objectWillChange.send()

@@ -567,22 +567,37 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
         let leftover = { () -> String in let p = Process(), o = Pipe(); p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-axo", "args"]; p.standardOutput = o
             try? p.run(); let d = o.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit(); return String(decoding: d, as: UTF8.self) }()
         let killed = !leftover.contains(slow.path)
-        let saved = envKeyRead
+        let saved = envKeyRead, savedUnanswered = envKeyUnanswered, savedStarted = envKeyStarted
         keyLock.lock(); let savedChain = keys["openai"]; keys["openai"] = .some(nil); keyLock.unlock()
-        envKeyRead = (false, nil); let fromEnv = environmentOpenAIKey(["OPENAI_API_KEY": " sk-env\n", "SHELL": slow.path]), viaEnv = openAIKey()
-        envKeyRead = (false, nil); let viaShell = environmentOpenAIKey(["OPENAI_API_KEY": "", "SHELL": sh.path]), cached = environmentOpenAIKey(["OPENAI_API_KEY": "sk-later"])
-        envKeyRead = (false, nil); let none = environmentOpenAIKey(["SHELL": "/usr/bin/true"]), noKey = openAIKey(), noneSource = openAIKeySource()
-        envKeyRead = (false, nil); let unanswered = environmentOpenAIKey(["SHELL": dir.appendingPathComponent("missing").path])
+        envKeyRead = (false, nil); envKeyUnanswered = false; envKeyStarted = false
+        let fromEnv = environmentOpenAIKey(["OPENAI_API_KEY": " sk-env\n", "SHELL": slow.path]), viaEnv = openAIKey()
+        envKeyRead = (false, nil); envKeyUnanswered = false
+        let viaShell = environmentOpenAIKey(["OPENAI_API_KEY": "", "SHELL": sh.path]), cached = environmentOpenAIKey(["OPENAI_API_KEY": "sk-later"])
+        envKeyRead = (false, nil); envKeyUnanswered = false
+        let none = environmentOpenAIKey(["SHELL": "/usr/bin/true"]), noKey = openAIKey(), noneSource = openAIKeySource()
+        envKeyRead = (false, nil); envKeyUnanswered = false
+        let unanswered = environmentOpenAIKey(["SHELL": dir.appendingPathComponent("missing").path])
+        let cachedUnanswered = cachedOpenAIKey()
         let retried = environmentOpenAIKey(["SHELL": sh.path]), retryKept = environmentOpenAIKey(["SHELL": "/usr/bin/true"])
-        envKeyRead = (true, "sk-env")
+        envKeyRead = (true, nil); envKeyUnanswered = true; envKeyStarted = false
+        let peekRetry = peekEnvironmentOpenAIKey()  // timed-out boot read: triggers one async retry, returns .none while loading
+        envKeyQueue.sync {}
+        let peekSettled = peekEnvironmentOpenAIKey()  // once answered, returns .some(...)
+        envKeyRead = (true, nil); envKeyUnanswered = true; envKeyStarted = true
+        let peekNoLoop = peekEnvironmentOpenAIKey()  // already retried once: returns .some(nil) instead of looping
+        envKeyRead = (true, "sk-env"); envKeyUnanswered = false
+        let cachedResolved = cachedOpenAIKey()
         keyLock.lock(); keys["openai"] = .some(" sk-chain\n"); keyLock.unlock()
         let chainFirst = openAIKey(), chainSource = openAIKeySource()
         keyLock.lock(); keys["openai"] = .some(nil); keyLock.unlock()
         let envSource = openAIKeySource()
-        keyLock.lock(); keys["openai"] = savedChain; keyLock.unlock(); envKeyRead = saved; envKeyUnanswered = false
+        keyLock.lock(); keys["openai"] = savedChain; keyLock.unlock()
+        envKeyRead = saved; envKeyUnanswered = savedUnanswered; envKeyStarted = savedStarted
         try? FileManager.default.removeItem(at: dir)
         check("voice: the OpenAI key is Settings' first, else OPENAI_API_KEY (the app's environment, else the login shell's, read once; a hung shell is killed at the timeout and read again next time, a prompt helper holding the pipe doesn't hold up the read), trimmed (\(chainSource) / \(envSource) / \(noneSource))",
-              fromShell == "sk-shell" && hung == .none && hungFor < 3 && unanswered == nil && retried == "sk-shell" && retryKept == "sk-shell" && killed && fromHeld == "sk-held" && heldFor < 2 && fromEnv == "sk-env" && viaEnv == "sk-env" && viaShell == "sk-shell" && cached == "sk-shell"
+              fromShell == "sk-shell" && hung == .none && hungFor < 3 && unanswered == nil && cachedUnanswered == .none && retried == "sk-shell" && retryKept == "sk-shell"
+              && peekRetry == .none && peekSettled != .none && peekNoLoop == .some(nil) && cachedResolved == .some("sk-env")
+              && killed && fromHeld == "sk-held" && heldFor < 2 && fromEnv == "sk-env" && viaEnv == "sk-env" && viaShell == "sk-shell" && cached == "sk-shell"
               && none == nil && noKey == nil && noneSource.hasPrefix("No key") && chainFirst == "sk-chain" && chainSource.contains("Keychain") && envSource.contains("OPENAI_API_KEY"))
     }
     // Settings' voice preview: a session of its own that speaks first, played from the first speech to the quiet after it
@@ -850,7 +865,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         sp.test("Hi") { testErr = $0 }
         let te = Date() + 2; while testErr == nil && Date() < te { RunLoop.main.run(until: Date() + 0.02) }
         // Voice openLive with no key + onLive pre-up failure + close_requested + .other
-        let savedEnv = envKeyRead; envKeyRead = (true, nil)
+        let savedEnv = envKeyRead, savedU = envKeyUnanswered; envKeyRead = (true, nil); envKeyUnanswered = false
         keyLock.lock(); let savedK = keys["openai"]; keys["openai"] = .some(nil); keyLock.unlock()
         v.on = true; v.isLive = true; v.liveUp = false
         v.openLive()
@@ -861,7 +876,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         let preUpStopped = !v.on
         v.on = true; v.isLive = true
         v.onLive(.closed("close_requested"))
-        keyLock.lock(); keys["openai"] = savedK; keyLock.unlock(); envKeyRead = savedEnv
+        keyLock.lock(); keys["openai"] = savedK; keyLock.unlock(); envKeyRead = savedEnv; envKeyUnanswered = savedU
         // Voice.run(.cancel) with pending toast + .stop while chief running + toggle while starting
         c.toasts = [DwimToast(text: "Pending launch", pending: true)]
         v.run(.cancel)

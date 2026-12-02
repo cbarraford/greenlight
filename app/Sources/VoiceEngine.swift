@@ -336,8 +336,8 @@ final class Voice: NSObject, ObservableObject {
             self.claimedAt = Date().timeIntervalSince1970
             DistributedNotificationCenter.default().postNotificationName(voiceClaim, object: Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName,
                                                                          userInfo: ["at": self.claimedAt, "pid": Int(getpid())], deliverImmediately: true)
-            Speech.shared.warm()  // a fresh try at a voice that failed last time
             if live { return self.openLive() }
+            Speech.shared.warm()  // a fresh try at a voice that failed last time
             if self.ptt { self.setMicMuted(true) }  // push to talk: nothing's heard until you hold to talk
             self.listen()
             self.listening()
@@ -712,8 +712,20 @@ final class Voice: NSObject, ObservableObject {
     // GPT-Live
 
     func openLive() {
-        guard let key = openAIKey() else { return liveFailed("needs an OpenAI key: Settings → Chat & voice → OpenAI key, or export OPENAI_API_KEY and relaunch") }
         toldLive = []; newCaption = true; quietFor = 0
+        if let known = cachedOpenAIKey() { return finishOpenLive(known) }
+        let g = startGen
+        wait("Connecting", "Starting a GPT-Live session…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let key = openAIKey()
+            DispatchQueue.main.async {
+                guard let self, self.on, self.isLive, self.startGen == g else { return }
+                self.finishOpenLive(key)
+            }
+        }
+    }
+    private func finishOpenLive(_ key: String?) {
+        guard let key else { return liveFailed("needs an OpenAI key: Settings → Chat & voice → OpenAI key, or export OPENAI_API_KEY and relaunch") }
         wait("Connecting", "Starting a GPT-Live session…")
         live.open(key) { [weak self] e in self?.onLive(e) }
     }
