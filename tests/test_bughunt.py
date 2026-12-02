@@ -2552,10 +2552,34 @@ def test_swift_env_picks_xcode_with_the_plugin_else_clt_with_app_sdk_sh(tmp_path
         (repo / "app" / "sdk.sh").write_text("echo /fake/other.sdk\n")
         os.environ["SDKROOT"] = "/mine.sdk"
         assert bughunt.uitest.swift_env(repo)["SDKROOT"] == "/mine.sdk"
-        # Xcode with SwiftUI's macro plugin: its toolchain, and sdk.sh isn't consulted
-        os.environ.pop("SDKROOT", None)
+        # Xcode with SwiftUI's macro plugin + xcrun success: picks Xcode's SDKROOT, strips stale SDKROOT from probe
         plugin = xcode / "Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib"
         plugin.parent.mkdir(parents=True)
         plugin.write_bytes(b"")
-        env = bughunt.uitest.swift_env(repo)
-        assert env["DEVELOPER_DIR"] == str(xcode) and "SDKROOT" not in env
+        seen_probe_envs: list[dict[str, str]] = []
+        real_run = subprocess.run
+
+        def _fake_run(cmd, *a, **kw):
+            if cmd[:1] == ["xcrun"]:
+                seen_probe_envs.append(dict(kw.get("env") or {}))
+                return subprocess.CompletedProcess(cmd, 0, "/fake/Xcode/MacOSX27.0.sdk\n", "")
+            return real_run(cmd, *a, **kw)
+
+        os.environ["SDKROOT"] = "/stale/clt.sdk"
+        with mock.patch.object(bughunt.uitest.subprocess, "run", side_effect=_fake_run):
+            env = bughunt.uitest.swift_env(repo)
+        assert env["DEVELOPER_DIR"] == str(xcode) and env["SDKROOT"] == "/fake/Xcode/MacOSX27.0.sdk"
+        assert seen_probe_envs and "SDKROOT" not in seen_probe_envs[0] and seen_probe_envs[0]["DEVELOPER_DIR"] == str(xcode)
+
+        # Xcode plugin present but xcrun fails (e.g. unaccepted Xcode license): falls back to CLT + app/sdk.sh
+        os.environ.pop("SDKROOT", None)
+        (repo / "app" / "sdk.sh").write_text("echo /fake/SDKs/MacOSX26.5.sdk\n")
+
+        def _fake_run_fail(cmd, *a, **kw):
+            if cmd[:1] == ["xcrun"]:
+                return subprocess.CompletedProcess(cmd, 69, "", "Xcode license not accepted")
+            return real_run(cmd, *a, **kw)
+
+        with mock.patch.object(bughunt.uitest.subprocess, "run", side_effect=_fake_run_fail):
+            env = bughunt.uitest.swift_env(repo)
+        assert env["DEVELOPER_DIR"] == "/Library/Developer/CommandLineTools" and env["SDKROOT"] == "/fake/SDKs/MacOSX26.5.sdk"

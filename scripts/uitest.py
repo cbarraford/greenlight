@@ -43,10 +43,19 @@ CLT_DEV = "/Library/Developer/CommandLineTools"
 
 def swift_env(repo_dir: Path = ROOT) -> dict[str, str]:
     """swiftc's env, as the Makefile and app/build.sh pick it: Xcode's toolchain when it has SwiftUI's macro plugin (the macOS 27
-    SDK's @State needs it, and only Xcode ships it), else the Command Line Tools with app/sdk.sh's SDKROOT."""
+    SDK's @State needs it, and only Xcode ships it) and xcrun resolves its macOS SDK, else the Command Line Tools with app/sdk.sh."""
     plugin = XCODE_DEV / "Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib"
     if plugin.exists():
-        return {**os.environ, "DEVELOPER_DIR": str(XCODE_DEV)}
+        probe_env = {k: v for k, v in os.environ.items() if k != "SDKROOT"}
+        probe_env["DEVELOPER_DIR"] = str(XCODE_DEV)
+        p: subprocess.CompletedProcess[str] | None = None
+        try:
+            p = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], env=probe_env, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            p = None
+        sdk = p.stdout.strip() if p else ""
+        if p and p.returncode == 0 and sdk.startswith("/") and "\n" not in sdk:
+            return {**probe_env, "SDKROOT": sdk}
     env = {**os.environ, "DEVELOPER_DIR": CLT_DEV}
     picker = repo_dir / "app" / "sdk.sh"
     if env.get("SDKROOT") or not picker.is_file():
@@ -56,7 +65,7 @@ def swift_env(repo_dir: Path = ROOT) -> dict[str, str]:
     except (OSError, subprocess.SubprocessError):
         return env
     sdk = p.stdout.strip()
-    if p.returncode == 0 and sdk.startswith("/"):
+    if p.returncode == 0 and sdk.startswith("/") and "\n" not in sdk:
         env["SDKROOT"] = sdk
     return env
 FIXTURES = (
