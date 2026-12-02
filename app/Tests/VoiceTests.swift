@@ -1031,15 +1031,33 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         check("voice: a blocked: `call` line in the gist is never read out (its reason still is), as it streams or at its end: \(streams)",
               streams[0] == "blocked:" && streams[1...].allSatisfy { $0.hasPrefix(pointer) && !$0.contains("git") }
                 && streams[3].trimmingCharacters(in: .whitespacesAndNewlines) == pointer + " — needed to inspect history")
-        let blockedForms = ["**blocked:** `git log`", "**blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> - blocked: `git log`",
-                            "🚫 blocked: `git log`", "### blocked: `git log`"].map(spokenSoFar)
-        let others = ["blocked: ``git -C ~/w/api log -1`` — needed history", "blocked: `git fetch` and `git log -1`", "blocked: `git fetch` and `git lo",
-                      "Sorry.\nblocked: ```\ngit log -1\n```\nI needed the log.", "blocked: `git fetch` and ```\ngit log -1\n```\nI needed history."]
-            .map(spokenSoFar)
-        check("voice: marked blocked: lines (bold, list, quote, heading, emoji) are a pointer; double-backtick, several and fenced calls "
-              + "stay silent: \(blockedForms) \(others)",
-              blockedForms.allSatisfy { $0 == pointer } && others.allSatisfy { $0.lowercased().contains("blocked") && !$0.contains("git") }
-                && others[0] == pointer + " — needed history" && others[4].hasSuffix("I needed history."))
+        // each marked form ends on the pointer, its marks left to plain() as on any other line
+        for input in ["**blocked:** `git log`", "**blocked**: `git log`", "- blocked: `git log`", "1. blocked: `git log`", "> - blocked: `git log`",
+                      "🚫 blocked: `git log`", "⚠️ blocked: `git log`", "👩‍💻 blocked: `git log`", "### blocked: `git log`", "... blocked: `git log`"] {
+            let out = spokenSoFar(input)
+            check("voice: the marked blocked: line \(input.debugDescription) ends on the pointer, got \(out.debugDescription)",
+                  out.hasSuffix(pointer) && !out.contains("git"))
+        }
+        // streamed a character at a time, what live() has said never changes: a "1." said before the call came stays "1."
+        for input in ["> 1. blocked: `rm -rf x`. Needed it.", "- 1. blocked: `rm -rf x`. Needed it.", "... blocked: `x`. Needed it."] {
+            var to = 0, saidText = "", spoken = [String](), stable = true  // as live() keeps `said`, then finished() says the rest
+            for n in 1...input.count {
+                let now = spokenSoFar(String(input.prefix(n))), r = sentences(now, from: to)
+                stable = stable && now.hasPrefix(saidText); spoken += r.said; to = r.to; saidText = String(now.prefix(to))
+            }
+            spoken += sentences(spokenSoFar(input) + "\n", from: to).said
+            check("voice: streaming \(input.debugDescription) never changes what was said: \(spoken)",
+                  stable && !spoken.joined().contains("rm") && spoken.last == "Needed it." && spoken.contains { $0.hasPrefix("That call") })
+        }
+        // each call form stays silent, and the words around it are still said
+        for (input, want) in [("blocked: ``git -C ~/w/api log -1`` — needed history", pointer + " — needed history"),
+                              ("blocked: `git fetch` and `git log -1`", pointer + " and"),
+                              ("blocked: `git fetch` and `git lo", pointer + " and"),
+                              ("Sorry.\nblocked: ```\ngit log -1\n```\nI needed the log.", "Sorry.\nblocked:\nI needed the log."),
+                              ("blocked: `git fetch` and ```\ngit log -1\n```\nI needed history.", pointer + " and\nI needed history.")] {
+            let out = spokenSoFar(input).replacingOccurrences(of: #"[ \t]+(?=\n|$)"#, with: "", options: .regularExpression)
+            check("voice: the call in \(input.debugDescription) stays silent, got \(out.debugDescription)", out == want)
+        }
         // a capitalised status line or a plain "Blocked:" sentence is the reply's own words, said as written
         check("voice: a \"Blocked:\" status line or sentence is said, not taken for a denied call",
               spokenSoFar("- Blocked: `fix-auth` needs your review.") == "Blocked: fix-auth needs your review."
