@@ -2708,9 +2708,7 @@ struct HostMetricsPop: ViewModifier, Looked {
 /// quiet header collapses it, and collapsing is remembered (Settings-free: the last choice stands).
 struct CanvasPanel: View, Looked {
     @ObservedObject var cv: Canvas
-    @State private var copied = false
-    @State private var dragFrom: CGFloat?
-    @State private var hoveringGrip = false
+    @StateObject private var ui = CanvasUI()  // not @State: see Config.swift
     var body: some View {
         if cv.has {
             VStack(spacing: 0) {
@@ -2725,8 +2723,8 @@ struct CanvasPanel: View, Looked {
                     }
                     .buttonStyle(.plain).accessibilityLabel(cv.collapsed ? "Show the canvas" : "Hide the canvas")
                     if !cv.collapsed {
-                        tool(copied ? "check" : "copy", copied ? "Copied" : "Copy the latest card as Markdown", label: copied ? "Copied" : "Copy Markdown") {
-                            if cv.copyMarkdown() { copied = true; DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false } }
+                        tool(ui.copied ? "check" : "copy", ui.copied ? "Copied" : "Copy the latest card as Markdown", label: ui.copied ? "Copied" : "Copy Markdown") {
+                            if cv.copyMarkdown() { ui.copied = true; DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { ui.copied = false } }
                         }.disabled(cv.markdown.isEmpty)
                         tool("window", "Open the latest card in its own window", label: "Pop out") { cv.popOut() }
                     }
@@ -2749,16 +2747,23 @@ struct CanvasPanel: View, Looked {
     var grip: some View {
         ZStack {
             Color.clear
-            Capsule().fill(dragFrom == nil ? line : dim).frame(width: DS.Space.s32, height: DS.Space.s4)
+            Capsule().fill(ui.dragFrom == nil ? line : dim).frame(width: DS.Space.s32, height: DS.Space.s4)
         }.frame(height: DS.Space.s12).contentShape(Rectangle())
-            .onHover { inside in guard inside != hoveringGrip else { return }; hoveringGrip = inside; inside ? NSCursor.resizeUpDown.push() : NSCursor.pop() }
-            .onDisappear { if hoveringGrip { hoveringGrip = false; NSCursor.pop() } }
+            .onHover { inside in guard inside != ui.hoveringGrip else { return }; ui.hoveringGrip = inside; inside ? NSCursor.resizeUpDown.push() : NSCursor.pop() }
+            .onDisappear { if ui.hoveringGrip { ui.hoveringGrip = false; NSCursor.pop() } }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { g in let from = dragFrom ?? cv.height; dragFrom = from; cv.prefer(from + g.translation.height) }
-                .onEnded { _ in dragFrom = nil })
+                .onChanged { g in let from = ui.dragFrom ?? cv.height; ui.dragFrom = from; cv.prefer(from + g.translation.height) }
+                .onEnded { _ in ui.dragFrom = nil })
             .onTapGesture(count: 2) { cv.prefer(nil) }
             .help("Drag to resize the canvas; double-click to fit it to its card")
             .accessibilityElement().accessibilityLabel("Canvas height").accessibilityValue("\(Int(cv.height)) points")
             .accessibilityAdjustableAction { d in cv.prefer(cv.height + (d == .increment ? DS.Space.s24 : -DS.Space.s24)) }
     }
+}
+
+/// CanvasPanel's own view state (an object, not @State: see Config.swift).
+final class CanvasUI: ObservableObject {
+    @Published var copied = false
+    @Published var dragFrom: CGFloat?
+    @Published var hoveringGrip = false
 }
