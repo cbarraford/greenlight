@@ -247,6 +247,62 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     print(f"ok  Inbox ping -> openInbox -> inboxConfirm -> clearInbox -> closeInbox verified ({r_ishot['bytes']} bytes)")
 
 
+def verify_agent_resume(ui1: uitest.UITestSession) -> None:
+    """Chief's [console: …] on a waiting agent: the user's real keys in that worktree's pane, then the agent working again,
+    and Chief carries on by itself, once; held while voice mode hears the user (Core.carryOn)."""
+    ws_fix = str(ui1.root / "worktrees" / "fix-auth")
+    # a binary named claude (macOS names a script's interpreter, and kills a copied system binary): the board lists its session as the agent's
+    fake = ui1.root / "fake-agent" / "claude"
+    fake.parent.mkdir(exist_ok=True)
+    subprocess.run(["xcrun", "clang", "-x", "c", "-", "-o", str(fake)], input="#include <unistd.h>\nint main(void){for(;;)pause();}\n",
+                   text=True, check=True, capture_output=True)
+    ui1._seed_pane("mc-uitest-wait", ws_fix, "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
+
+    def agent(st: str) -> None:  # the seeded Claude's title glyph: ✳ with a menu waits, a braille spinner works
+        title = "✳ Claude" if st == "waiting" else "⠋ Claude"
+        subprocess.run(["tmux", "-L", ui1.tmux_socket, "select-pane", "-t", "mc-uitest-wait", "-T", title], check=True)
+        wait_state(ui1, lambda s: s.get("agentStates", {}).get("fix-auth") == st, f"fix-auth's agent {st} on the board", timeout=30)
+
+    def point(tag: str) -> None:  # Chief's reply says [console: fix-auth]; the user answers with real keys in the pane it opened
+        agent("waiting")
+        assert ui1.action("sendChat", text=f"uitest-console {tag}: walk me through what's blocked")["ok"]
+        wait_state(ui1, lambda s: s.get("pointed", {}).get("name") == "fix-auth" and not s["coreBusy"], f"{tag}: Chief pointed at fix-auth")
+        ui1.wait_for("terminal", f"window.term && term.focusInfo().path === {ws_fix!r}", timeout=10)
+        assert ui1.action("floor", to="basement")["ok"]
+        tagged = ui1.eval("terminal", "(() => { document.getElementById('uitest-pane')?.removeAttribute('id'); cur.focus.box.id = 'uitest-pane'; return true })()")
+        assert tagged["result"] is True, tagged
+        assert ui1.native_click("terminal", "#uitest-pane .t")["ok"]
+        assert ui1.key("terminal", "1")["ok"]
+        wait_state(ui1, lambda s: s.get("pointed", {}).get("typed") is True, f"{tag}: the keys in fix-auth's pane count as answering", timeout=5)
+
+    def carried(n0: int) -> dict:
+        s = wait_state(ui1, lambda s: s["chatMsgCount"] >= n0 + 2 and not s["coreBusy"], "Chief carried on", timeout=30)
+        assert s["lastChatText"] == "Stub Chief: it moved on. Nothing else is blocked.", s["lastChatText"]
+        assert not s.get("pointed"), s.get("pointed")
+        time.sleep(12)  # two more snapshots with the agent still working
+        again = ui1.state()
+        assert again["chatMsgCount"] == s["chatMsgCount"], "Chief carried on twice"
+        return again
+
+    point("plain")
+    n0 = ui1.state()["chatMsgCount"]
+    agent("working")
+    carried(n0)
+    print("ok  Chief carried on once after the user answered the waiting agent it pointed at")
+
+    point("held")
+    assert ui1.action("voiceDemo", to="stage", text="wait, one more thing\n")["ok"]  # voice mode, mid-sentence
+    n0 = ui1.state()["chatMsgCount"]
+    agent("working")
+    time.sleep(12)
+    s = ui1.state()
+    assert s["chatMsgCount"] == n0 and s.get("pointed", {}).get("moved") == "working", (s["chatMsgCount"], n0, s.get("pointed"))
+    assert ui1.action("voiceDemo", to="off")["ok"]
+    carried(n0)
+    print("ok  Chief held the carry-on while voice mode heard the user, then went once")
+    subprocess.run(["tmux", "-L", ui1.tmux_socket, "kill-session", "-t", "mc-uitest-wait"], capture_output=True)
+
+
 def verify_dashboard_min_width(ui1: uitest.UITestSession) -> None:
     """Dashboard keeps 801pt min-width with chat open, shrinks to 682pt with chat hidden, and widens again when chat reopens."""
     r = ui1.action("resize", window="dashboard", width=682, height=520)
@@ -900,6 +956,7 @@ def main() -> None:
 
         # 3. Chat send -> stub reply -> clear -> toggleChat, plus Inbox ping -> confirm -> clear -> close
         verify_chat_and_inbox(ui1, shot_dir)
+        verify_agent_resume(ui1)
         verify_dashboard_min_width(ui1)
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close

@@ -316,6 +316,8 @@ final class UITestServer {
                     "lastChatFailed": app.greenlight.msgs.last?.failed ?? false,
                     "lastChatCanvas": app.greenlight.msgs.last?.canvas ?? false,
                     "canvasShown": app.greenlight.canvas.has, "canvasCollapsed": app.greenlight.canvas.collapsed,
+                    "pointed": app.greenlight.pointed.map { ["name": $0.name, "typed": $0.typed, "moved": $0.moved ?? ""] } ?? [:],  // Core.point's agent
+                    "agentStates": Dictionary(app.greenlight.pucks.compactMap { p in (p["name"] as? String).map { ($0, agentState(p)) } }, uniquingKeysWith: { a, _ in a }),
                     "inboxOpen": app.greenlight.inboxOpen,
                     "inboxConfirm": app.greenlight.inboxConfirm,
                     "waitingCount": app.greenlight.waiting.count,

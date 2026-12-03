@@ -175,6 +175,8 @@ def _install_stub_harnesses(bindir: Path):
         "    BODY=$(cat 2>/dev/null || true)\n"
         "    case \"$BODY\" in\n"  # a prompt asking for a table gets one (the chat canvas, #208)
         "      *uitest-table*) R='Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !12 | passed |\\n| !13 | failed |' ;;\n"
+        "      *'no longer waiting on them'*) R='Stub Chief: it moved on. Nothing else is blocked.' ;;\n"  # Core.carryOn's turn
+        "      *uitest-console*) R='Type 1 in its terminal.\\n[console: mc-uitest-wait]' ;;\n"  # Chief points at a waiting agent
         "      *) R='Stub Chief reply (uitest offline).' ;;\n"
         "    esac\n"
         "    printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\\n' \"$R\"\n"
@@ -1403,8 +1405,8 @@ class UITestSession:
         self.harness_toggle = p
         return p
 
-    def _seed_pane(self, session: str, ws_path: str, title: str, body: str, wait_for: str | None = None) -> None:
-        cmd = f"printf '\\033]2;{title}\\007{body}'; exec sleep 600"
+    def _seed_pane(self, session: str, ws_path: str, title: str, body: str, wait_for: str | None = None, exe: str = "sleep") -> None:
+        cmd = f"printf '\\033]2;{title}\\007{body}'; exec {shlex.quote(exe)} 600"  # exe: a binary named claude reads as an agent's command
         subprocess.run([
             "tmux", "-f", "/dev/null", "-L", self.tmux_socket, "new-session", "-d", "-s", session, "-c", ws_path,
             "sh", "-c", cmd,
