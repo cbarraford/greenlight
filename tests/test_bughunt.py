@@ -624,7 +624,7 @@ def test_remote_schedule_run_nightly_and_cli():
          mock.patch.object(bughunt, "run_fuzz_matrix", return_value=([], {"soak": {}})), \
          mock.patch.object(bughunt, "run_llm_explorer", return_value=[]), \
          mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()), \
-         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--dry-run", "--base", "HEAD", "--fixtures", "default"]):
+         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-sanitizer", "--skip-diff-fuzz", "--dry-run", "--base", "HEAD", "--fixtures", "default"]):
         assert bughunt.main() == 0
 
 
@@ -895,7 +895,7 @@ def test_verification_gates_and_nightly_fault_isolation():
          mock.patch.object(bughunt, "run_fuzz_matrix", return_value=([], {"soak": {}})), \
          mock.patch.object(bughunt, "run_llm_explorer", return_value=[]), \
          mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()), \
-         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--dry-run", "--base", "HEAD", "--fixtures", "default"]):
+         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-sanitizer", "--skip-diff-fuzz", "--dry-run", "--base", "HEAD", "--fixtures", "default"]):
         assert bughunt.main() == 0
         latest = (bughunt.bughunt_home() / "latest.md").read_text()
         assert "`baseline`:** `error`" in latest and "Clean run" not in latest, latest
@@ -1104,7 +1104,7 @@ def test_sec7_and_infra_hardening_regressions(tmp_path):
         mock.patch.object(bughunt, "run_llm_explorer", return_value=[]),
         mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()),
         mock.patch.object(bughunt, "get_recent_commits", return_value=([], set())),
-        mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--dry-run", "--skip-llm", "--base", "origin/main", "--fixtures", "default"]),
+        mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-sanitizer", "--skip-diff-fuzz", "--dry-run", "--skip-llm", "--base", "origin/main", "--fixtures", "default"]),
     ):
         assert bughunt.main() == 0
 
@@ -1124,7 +1124,7 @@ def test_sec7_and_infra_hardening_regressions(tmp_path):
         mock.patch.object(bughunt, "run_llm_explorer", return_value=[]),
         mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()),
         mock.patch.object(bughunt, "get_recent_commits", return_value=([], set())),
-        mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--dry-run", "--skip-llm", "--pull", "--base", "origin/main", "--fixtures", "default"]),
+        mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-sanitizer", "--skip-diff-fuzz", "--dry-run", "--skip-llm", "--pull", "--base", "origin/main", "--fixtures", "default"]),
     ):
         assert bughunt.main() == 0
     assert seen_pull_bases == ["origin/main"], seen_pull_bases
@@ -1594,7 +1594,7 @@ def test_phase1_coverage_edge_cases(tmp_path, capsys):
 
     # 5. run_nightly skips when slot lock busy; low disk blocks fuzz_soak & patch cleanly; doctor CLI routes
     with mock.patch.object(bughunt, "_acquire_slot_lock", return_value=bughunt.contextlib.nullcontext(False)), \
-         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--dry-run", "--fixtures", "default"]):
+         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-sanitizer", "--skip-diff-fuzz", "--dry-run", "--fixtures", "default"]):
         assert bughunt.main() == 0
 
     with mock.patch.object(bughunt, "_check_disk_free_gb", return_value=(False, 1.5)), \
@@ -1604,7 +1604,7 @@ def test_phase1_coverage_edge_cases(tmp_path, capsys):
          mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()), \
          mock.patch.object(bughunt, "sync_closed_pr_suppressions", return_value=set()), \
          mock.patch.object(bughunt, "_notify_run_summary", return_value=True), \
-         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-llm", "--base", "HEAD", "--fixtures", "default"]):
+         mock.patch.object(bughunt.sys, "argv", ["bughunt.py", "run", "--skip-sanitizer", "--skip-diff-fuzz", "--skip-llm", "--base", "HEAD", "--fixtures", "default"]):
         assert bughunt.main() == 0
         latest = (bughunt.bughunt_home() / "latest.md").read_text()
         assert "low disk" in latest, latest
