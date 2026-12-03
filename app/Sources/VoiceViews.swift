@@ -1664,7 +1664,7 @@ struct StageQuickBar: View {
                 Image(ds: "chevron-up-down", size: iconSize(DS.TypeRole.label.size))
             }.padding(.horizontal, DS.Space.s8).frame(height: DS.Layout.controlHeightMd).contentShape(Rectangle())
         }.buttonStyle(.plain).foregroundColor(hx(l.dim)).disabled(v.isLive && v.on)
-            .help(v.isLive && v.on ? "GPT-Live takes turns on its own: open mic only" : v.pttOn ? "Switch to open mic: it hears you whenever you talk" : "Switch to push to talk: it hears you only while you hold to talk")
+            .help(v.isLive && v.on ? "\(v.live.api.name) takes turns on its own: open mic only" : v.pttOn ? "Switch to open mic: it hears you whenever you talk" : "Switch to push to talk: it hears you only while you hold to talk")
             .accessibilityLabel("Mic mode: \(v.pttOn ? "push to talk" : "open mic")").accessibilityHint("Switches the mic mode")
     }
     /// Held: the mic listens; let go: what it heard goes. Space (with no text field focused) does the same.

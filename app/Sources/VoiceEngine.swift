@@ -115,6 +115,9 @@ final class Voice: NSObject, ObservableObject {
     var liveDrop = false  // you said stop: what it was still saying isn't played
     var quietFor = 0.0, newCaption = true, liveOut: AVAudioConverter?, toldLive = Set<String>()
     var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // lines not yet handed over; the cue of the last batch it hasn't begun
+    /// Gemini Live: the hand-off is a call still open (its last lines close it); the reply is over, so the next batch is the last;
+    /// its audio so far (a turn's end waits for the newest); it warned the connection ends soon, so it moves once the call's closed.
+    var callOpen = false, liveFinal = false, liveAudioSeq = 0, liveMoving = false
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
         let rank = { (v: AVSpeechSynthesisVoice) in (v.quality.rawValue, v.language == "en-US" ? 1 : 0) }
@@ -336,7 +339,7 @@ final class Voice: NSObject, ObservableObject {
     func start(attempt: Int, gen g: Int) {
         guard g == startGen else { return }  // cancelled
         guard !on, core?.recording == nil else { starting = false; return }  // dictation has the mic
-        let live = Speech.shared.kind == "live"  // GPT-Live hears you itself: Speech Recognition isn't needed
+        let api = LiveAPI.of(Speech.shared.kind), live = api != nil  // GPT-Live and Gemini Live hear you themselves: Speech Recognition isn't needed
         let finishAuth: (Bool, Bool) -> Void = { ok, speechOk in DispatchQueue.main.async {
             guard g == self.startGen else { return }
             guard !self.on, self.core?.recording == nil else { self.starting = false; return }
@@ -345,7 +348,7 @@ final class Voice: NSObject, ObservableObject {
                 self.core?.msgs.append(Msg(.note, "Voice mode needs Microphone and Speech Recognition: System Settings → Privacy & Security → Greenlight."))
                 return
             }
-            self.isLive = live; self.echoOn = self.echoCancel
+            self.isLive = live; self.echoOn = self.echoCancel; if let api { self.live.api = api }
             LivePreview.shared.stop()  // a voice preview would talk over voice mode
             if self.staleEngine { self.freshEngine(); self.staleEngine = false }
             do { try self.startEngine() } catch {
@@ -674,6 +677,7 @@ final class Voice: NSObject, ObservableObject {
         let spoken = gist.isEmpty && detail != nil ? "It's on your screen." : gist, p = spokenSoFar(spoken) + "\n"  // as live() counted `said`
         sentences(p, from: min(said, p.count)).said.forEach { say(forEar($0)) }
         said = 0
+        liveReplyDone()
         if st.end && isLive {  // its goodbye was only just handed over: stop once it has said it (or soon, if it never does)
             ending = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in if let self, self.on, self.ending { self.stopAll() } }
@@ -697,6 +701,7 @@ final class Voice: NSObject, ObservableObject {
         wait("Listening", plain(text))
         pushVoiceFX(force: true, thinking: false)
         say(forEar(text))
+        liveReplyDone()
     }
     /// Chief's own ```stage block: a chart or a catalog card drawn natively, HTML as is, plain notes as markdown (#208: no second
     /// request), and JSON that doesn't parse as what can be read of it. It outranks the [screen] text and the instant card.
@@ -716,7 +721,7 @@ final class Voice: NSObject, ObservableObject {
         lastSpoken = String((lastSpoken + " " + t).suffix(600))
         if !filler { clearStatus() }  // the reply (or anything said) takes over from the status line; the wait word doesn't
         if isLive {  // GPT-Live acknowledges by itself (no filler); without a hand-off (a typed message) it can't speak, and Apple's voice doesn't stand in
-            guard !filler, delegation != nil else { return }
+            guard !filler, delegation != nil, callOpen || live.api.done == nil else { return }
             liveDrop = false
             liveBuf.append(t)
             return DispatchQueue.main.async { self.flushLive() }  // the lines of one burst (a finished reply) go as one
@@ -783,15 +788,16 @@ final class Voice: NSObject, ObservableObject {
         speaking = 0; lines = []
     }
 
-    // GPT-Live
+    // GPT-Live and Gemini Live
 
     func openLive() {
-        toldLive = []; newCaption = true; quietFor = 0
-        if let known = cachedOpenAIKey() { return finishOpenLive(known) }
+        toldLive = []; newCaption = true; quietFor = 0; callOpen = false; liveFinal = false; liveMoving = false
+        let api = live.api
+        if api.kind == "live", let known = cachedOpenAIKey() { return finishOpenLive(known) }
         let g = startGen
-        wait("Connecting", "Starting a GPT-Live session…")
+        wait("Connecting", "Starting a \(api.name) session…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let key = openAIKey()
+            let key = api.key()  // may wait on the login shell
             DispatchQueue.main.async {
                 guard let self, self.on, self.isLive, self.startGen == g else { return }
                 self.finishOpenLive(key)
@@ -799,15 +805,16 @@ final class Voice: NSObject, ObservableObject {
         }
     }
     private func finishOpenLive(_ key: String?) {
-        guard let key else { return liveFailed("needs an OpenAI key: Settings → Chat & voice → OpenAI key, or export OPENAI_API_KEY and relaunch") }
-        wait("Connecting", "Starting a GPT-Live session…")
+        let api = live.api
+        guard let key else { return liveFailed("needs \(api.company == "OpenAI" ? "an" : "a") \(api.company) key: Settings → Chat & voice → \(api.company) key, or export \(api.kind == "live" ? "OPENAI" : "GEMINI")_API_KEY and relaunch") }
+        wait("Connecting", "Starting a \(api.name) session…")
         live.open(key) { [weak self] e in self?.onLive(e) }
     }
     func onLive(_ e: LiveEvent) {
         guard on, isLive else { return }
         switch e {
-        case .started: liveUp = true; listening()
-        case .heard where micMuted: break  // GPT-Live still transcribing what it got before the mute: not your turn any more
+        case .started: if !liveUp { liveUp = true; listening() }  // a resumed connection is the same conversation
+        case .heard where micMuted: break  // still transcribing what it got before the mute: not your turn any more
         case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d
         case .said(let d):
             if let c = awaiting { liveSaid += d; if cueHeard(c, liveSaid) { awaiting = nil; flushLive() } }
@@ -815,40 +822,70 @@ final class Voice: NSObject, ObservableObject {
             if newCaption { caption = ""; newCaption = false }
             caption = String(liveCaption(caption.isEmpty ? String(d.drop { $0.isWhitespace }) : caption + d).suffix(240))
         case .audio(let d): liveAudio(d)
-        case .delegated(let id):  // its transcript of your turn can trail the hand-off a little
-            let g = startGen, m = mutes, wasMuted = micMuted
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in if let self, self.startGen == g { self.handOff(id, dropped: wasMuted || self.mutes != m) } }
+        case .delegated(let id): handOffSoon(id, nil)
+        case .asked(let id, let r): handOffSoon(id, r)
+        case .interrupted: if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
+        case .turnDone: liveTurnDone()
+        case .goAway: liveMoving = true; moveIfIdle()
         case .failed(let code, let m):
-            liveLog.error("GPT-Live: \(code, privacy: .public) \(m, privacy: .public)")
+            liveLog.error("\(self.live.api.name, privacy: .public): \(code, privacy: .public) \(m, privacy: .public)")
             guard liveUp else { return liveFailed("refused the session: \(m)") }  // e.g. a voice it doesn't have
-            if toldLive.insert(code).inserted { core?.msgs.append(Msg(.note, "GPT-Live: \(m)")) }
-        case .closed(let why): liveFailed(why == "close_requested" ? "closed the session" : why == "expired" ? "ended the session (it ran out of time)" : why)
-        case .other: break
+            if toldLive.insert(code).inserted { core?.msgs.append(Msg(.note, "\(live.api.name): \(m)")) }
+        case .closed(let why):
+            // ponytail: the connection ran out before the call closed: what Chief still had to say stays on the stage, unsaid
+            if liveMoving && live.resumable { liveMoving = false; callOpen = false; liveBuf = []; awaiting = nil; return live.resume() }
+            liveFailed(why == "close_requested" ? "closed the session" : why == "expired" ? "ended the session (it ran out of time)" : why)
+        case .resumable, .other: break
         }
     }
-    /// GPT-Live handed your turn off: Chief gets it (or voice mode does, for a command), and Chief's answer is read under this hand-off.
+    /// Its transcript of your turn can trail the hand-off a little.
+    private func handOffSoon(_ id: String, _ request: String?) {
+        let g = startGen, m = mutes, wasMuted = micMuted
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in if let self, self.startGen == g { self.handOff(id, request: request, dropped: wasMuted || self.mutes != m) } }
+    }
+    /// The voice handed your turn off: Chief gets it (or voice mode does, for a command), and Chief's answer is read under this hand-off.
     /// A hand-off while muted, or one that came while muted or before a mute (`dropped`), is the muted turn's: it changes nothing,
-    /// so what you've said since unmuting stays for your next turn's hand-off.
-    func handOff(_ id: String, dropped: Bool = false) {
-        guard on, isLive, !micMuted, !dropped, let c = core else { return }
-        let t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-        heard = ""; delegation = id; liveDrop = false
-        guard !t.isEmpty else { return }
-        if let cmd = voiceCommand(t) { return run(cmd) }
+    /// so what you've said since unmuting stays for your next turn's hand-off. Gemini Live's call says what it heard asked, for
+    /// when its transcript hasn't come; a call that won't get Chief's answer is closed with nothing said.
+    func handOff(_ id: String, request: String? = nil, dropped: Bool = false) {
+        guard on, isLive, let c = core else { return }
+        guard !micMuted, !dropped else { return endCall(id) }
+        var t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { t = request?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        if callOpen, let old = delegation, old != id { endCall(old) }  // the last request's call: its answer goes unsaid now
+        heard = ""; delegation = id; liveDrop = false; callOpen = false; liveFinal = false
+        guard !t.isEmpty else { return endCall(id) }
+        if let cmd = voiceCommand(t) { endCall(id); return run(cmd) }
+        callOpen = live.api.done != nil
         if c.run != nil { muted = true; liveBuf = [] }  // a new request mid-answer: the rest of the old one goes unsaid (spoken() queues the new one)
         lastHeard = t
         c.spoken(t)
     }
+    /// Gemini Live: closes a call nothing more will answer.
+    func endCall(_ id: String) {
+        guard let done = live.api.done else { return }
+        live.send(done(id))
+        if id == delegation { callOpen = false; moveIfIdle() }
+    }
+    /// The reply is over: Gemini Live's last lines close its call (or, with none left, an empty response does).
+    func liveReplyDone() {
+        guard isLive, callOpen else { return }
+        liveFinal = true
+        DispatchQueue.main.async { [weak self] in self?.flushLive() }  // after say()'s own flush of the reply's last lines
+    }
     /// Hand over the waiting lines, unless it hasn't begun the last ones (then once it has, or after 8 s).
     func flushLive() {
-        guard on, isLive, awaiting == nil, !liveBuf.isEmpty, let d = delegation else { return }
-        let text = liveBuf.joined(separator: " ")
+        guard on, isLive, awaiting == nil, let d = delegation, callOpen || live.api.done == nil else { return }
+        if liveBuf.isEmpty { if liveFinal { endCall(d) }; return }
+        let text = liveBuf.joined(separator: " "), last = liveFinal && live.api.done != nil
         liveBuf = []; awaiting = liveCue(text); liveSaid = ""; liveSeq += 1
-        live.send(liveRead(d, text))
+        live.send(live.api.read(d, text, last))
+        if last { callOpen = false }
         let n = liveSeq
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self, self.liveSeq == n, self.awaiting != nil { self.awaiting = nil; self.flushLive() } }
     }
-    /// Its audio streams all the time, silence between turns: play from the first loud piece until 0.8 s of quiet.
+    /// Its audio: GPT-Live's streams all the time, silence between turns; Gemini Live's only while it speaks.
+    /// Play from the first loud piece until 0.8 s of quiet or (Gemini Live) the turn's end has played.
     func liveAudio(_ d: Data) {
         quietFor = audible(d) ? 0 : quietFor + Double(d.count) / 48000
         guard !liveDrop, on, engine.attachedNodes.contains(player) else { if speaking > 0 { speaking = 0; newCaption = true }; return }
@@ -859,18 +896,39 @@ final class Voice: NSObject, ObservableObject {
             cushion.frameLength = 2646
             player.scheduleBuffer(cushion)
         }
-        if liveOut == nil { liveOut = AVAudioConverter(from: live.fmt, to: speechFormat) }
+        liveAudioSeq += 1
+        if liveOut == nil { liveOut = AVAudioConverter(from: Speech.shared.fmt, to: speechFormat) }  // both speak 24 kHz 16-bit mono
         if let b = Speech.shared.buffer(d), let c = liveOut, let out = convert(b, c, speechFormat) { player.scheduleBuffer(out) }
         if !player.isPlaying && engine.isRunning { try? player.start() }
-        if quietFor > 0.8 {
-            speaking = 0; newCaption = true
-            if ending && awaiting == nil && liveBuf.isEmpty { stopAll() }  // it has said the goodbye, not just its own "okay"
-        }
+        if quietFor > 0.8 { quiet() }
     }
-    /// GPT-Live can't go on: say why and end voice mode (no other voice takes over, so two never talk at once).
+    private func quiet() {
+        speaking = 0; newCaption = true
+        if ending && awaiting == nil && liveBuf.isEmpty { return stopAll() }  // it has said the goodbye, not just its own "okay"
+        moveIfIdle()
+    }
+    /// Gemini Live's turn is over: speaking ends once what it sent has played, unless more came meanwhile.
+    func liveTurnDone() {
+        guard speaking > 0, engine.attachedNodes.contains(player) else { return moveIfIdle() }
+        let n = liveAudioSeq, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
+        mark.frameLength = 1
+        player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in DispatchQueue.main.async {
+            guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
+            self.quiet()
+        }}
+    }
+    /// Gemini Live said its connection ends soon: move to a new one (the same conversation, by its handle) between turns, with no
+    /// call open (a session can't resume while one is).
+    func moveIfIdle() {
+        guard liveMoving, !callOpen, speaking == 0, live.resumable else { return }
+        liveMoving = false
+        live.resume()
+    }
+    /// The voice can't go on: say why and end voice mode (no other voice takes over, so two never talk at once).
     func liveFailed(_ why: String) {
         guard on else { return }
-        core?.msgs.append(Msg(.note, "Voice mode stopped: GPT-Live \(why). Settings → Chat & voice → GPT-Live voice → ▶ checks it."))
+        let n = live.api.name
+        core?.msgs.append(Msg(.note, "Voice mode stopped: \(n) \(why). Settings → Chat & voice → \(n) voice → ▶ checks it."))
         stopAll()
     }
 
@@ -942,7 +1000,7 @@ final class Voice: NSObject, ObservableObject {
         hush(); clearStatus(); endStream(); instantUp = false  // a send still on its way doesn't land on the next voice mode's stage
         voiceFxState = ""; voiceFxEnergy = -1
         if stageWebLoaded && stageNav?.ready == true { stageWeb.callJS("stage.voice", ["off", 0]) }
-        live.close(); liveUp = false; delegation = nil; liveOut = nil
+        live.close(); liveUp = false; delegation = nil; liveOut = nil; callOpen = false; liveFinal = false; liveMoving = false
         endTurn?.cancel()
         task?.cancel(); task = nil
         lock.lock(); request = nil; micOff = false; lock.unlock()
@@ -990,7 +1048,7 @@ func matchedVoiceOutputFormat(inputRate: Double, outputFormat: AVAudioFormat) ->
 /// pcm() blocks, on q; nil means Apple's voice says that line (not ready yet, no key, a failure).
 final class Speech {
     static let shared = Speech()
-    static let kinds = [("apple", "Apple"), ("kokoro", "Kokoro (on this Mac)"), ("eleven", "ElevenLabs Flash"), ("live", "OpenAI GPT-Live 1.1")]
+    static let kinds = [("apple", "Apple"), ("kokoro", "Kokoro (on this Mac)"), ("eleven", "ElevenLabs Flash"), ("live", "OpenAI GPT-Live 1.1"), ("gemini", "Google Gemini 4 Live")]
     init() { Speech.switchToLive(ud) }
     static let kokoroVoices = ["af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "am_michael", "am_fenrir", "am_puck", "bf_emma", "bm_george", "bm_fable"]
     let q = DispatchQueue(label: "speech"), fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: true)!
@@ -1009,7 +1067,7 @@ final class Speech {
         switch kind {
         case "kokoro": if ready { return kokoro(text) }; if status.isEmpty { status = "Kokoro is still loading" }; return nil
         case "eleven": return eleven(text)
-        case "live": status = "GPT-Live starts with voice mode: turn voice mode off and on"; return nil  // picked mid-conversation
+        case "live", "gemini": status = "\(LiveAPI.of(kind)!.name) starts with voice mode: turn voice mode off and on"; return nil  // picked mid-conversation
         default: return nil
         }
     }
@@ -1126,7 +1184,7 @@ final class Speech {
         q.async {
             if self.stuck != nil { self.stuck = nil; self.status = "" }
             let k = self.kind
-            if k == "live" { _ = openAIKey(); return }
+            if let a = LiveAPI.of(k) { _ = a.key(); return }
             if k == "eleven" { _ = keychain("elevenlabs"); return }  // any Keychain prompt at launch, not with the first line
             guard k == "kokoro", self.proc == nil else { return }
             let uv = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"].first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -1174,7 +1232,11 @@ final class Speech {
 // speaks queue in order, and its audio is a continuous 24 kHz stream with silence between turns (no "done speaking" event).
 
 /// What a GPT-Live server event means to voice mode.
-enum LiveEvent: Equatable { case started, heard(String), said(String), audio(Data), delegated(String), closed(String), failed(String, String), other }
+enum LiveEvent: Equatable {
+    case started, heard(String), said(String), audio(Data), delegated(String), closed(String), failed(String, String), other
+    /// Gemini Live's own: a hand-off with what it heard asked, its speech cut off, its turn over, a handle to resume with, a warning that the connection ends soon
+    case asked(String, String), interrupted, turnDone, resumable(String), goAway
+}
 func liveEvent(_ d: Data) -> LiveEvent {
     guard let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let t = j["type"] as? String else { return .other }
     switch t {
@@ -1229,11 +1291,11 @@ func audible(_ pcm: Data) -> Bool {
 // upgrade's body. Here TLS offers only http/1.1, and a refusal's status, message and request id are read off the reply.
 
 let liveALPN = ["http/1.1"]
-/// The upgrade request: plain HTTP/1.1, the key as a bearer token.
-func wsHandshake(host: String, path: String, key: String, nonce: String) -> Data {
+/// The upgrade request: plain HTTP/1.1, the key in `header` (GPT-Live's: a bearer token).
+func wsHandshake(host: String, path: String, key: String, nonce: String, header: String = "Authorization: Bearer ") -> Data {
     let clean = { (s: String) in s.replacingOccurrences(of: #"[\r\n\0]"#, with: "", options: .regularExpression) }
     return Data(("GET \(clean(path)) HTTP/1.1\r\nHost: \(clean(host))\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(clean(nonce))\r\n"
-        + "Sec-WebSocket-Version: 13\r\nAuthorization: Bearer \(clean(key))\r\nUser-Agent: Greenlight\r\n\r\n").utf8)
+        + "Sec-WebSocket-Version: 13\r\n\(clean(header))\(clean(key))\r\nUser-Agent: Greenlight\r\n\r\n").utf8)
 }
 /// What a server must answer to `nonce` in Sec-WebSocket-Accept.
 func wsAccept(_ nonce: String) -> String { Data(Insecure.SHA1.hash(data: Data((nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString() }
@@ -1348,48 +1410,64 @@ private let liveLog = Logger(subsystem: "dev.greenlight.app", category: "live")
 
 /// One GPT-Live session over a WebSocket. Events come to `on` on the main queue; `send` and `mic` are safe from any thread.
 final class LiveVoice {
-    static let model = "gpt-live-1.1", host = "api.openai.com", path = "/v1/live/sessions"
-    static let voices = ["marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon", "delta", "cinder",
-                         "nuri", "juni", "flitz", "brise", "sillage", "nira", "harema", "shida", "noeul"]
-    static var voice: String { ud.string(forKey: "liveVoice").flatMap { voices.contains($0) ? $0 : nil } ?? "marin" }
-    let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: true)!
+    static let model = LiveAPI.openAI.model, host = LiveAPI.openAI.host, path = LiveAPI.openAI.path
+    static let voices = LiveAPI.openAI.voices
+    static var voice: String { LiveAPI.openAI.voice }
+    /// Which voice it talks to: set before open() (and before the engine's mic tap reads `fmt`).
+    var api = LiveAPI.openAI { didSet { fmt = LiveVoice.pcm(api.micRate) } }
+    private(set) var fmt = LiveVoice.pcm(24000)  // what the mic goes as; both voices speak 24 kHz (Speech.fmt)
+    static func pcm(_ rate: Double) -> AVAudioFormat { AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true)! }
     let q = DispatchQueue(label: "live")
     /// One socket's state, touched only on q. Callbacks from a socket that isn't `sock` any more are ignored.
     private final class Sock {
-        let c: NWConnection, nonce: String, key: String, gen: Int
-        var waited: NWError?, up = false, dead = false, head = Data(), reply: (status: Int, headers: [String: String])?, body = Data(), reader = WSReader(), queued = [Data]()
-        init(_ c: NWConnection, _ key: String, _ gen: Int) { self.c = c; self.key = key; self.gen = gen; nonce = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString() }
+        let c: NWConnection, nonce: String, key: String, gen: Int, api: LiveAPI
+        var waited: NWError?, up = false, helloSent = false, started = false, dead = false, head = Data(), reply: (status: Int, headers: [String: String])?, body = Data(), reader = WSReader(), queued = [Data]()
+        var open: Bool { up && (started || !api.waitsForStart) }  // past the hello: anything may go
+        init(_ c: NWConnection, _ key: String, _ gen: Int, _ api: LiveAPI) { self.c = c; self.key = key; self.gen = gen; self.api = api; nonce = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString() }
     }
     private let genLock = NSLock()
     private var liveGen = 0
     private func isCurrent(_ g: Int) -> Bool { genLock.lock(); defer { genLock.unlock() }; return liveGen == g }
     private var sock: Sock?
     var pending = Data(), on: ((LiveEvent) -> Void)?
-    /// Where the socket goes: api.openai.com over TLS; the selftest's fake server is plain TCP on this Mac.
-    var endpoint = (host: LiveVoice.host, port: UInt16(443), tls: true)
+    /// Where the socket goes: the API's host over TLS; the selftest's fake server is plain TCP on this Mac.
+    var endpoint: (host: String, port: UInt16, tls: Bool)?
+    /// The last open's, to resume it (Gemini Live: a connection lasts about 10 minutes) with the newest handle.
+    private var last: (key: String, voice: String, instructions: String)?, handle: String?
+    var resumable: Bool { q.sync { handle != nil } && last != nil }
 
-    func open(_ key: String, voice: String = LiveVoice.voice, instructions: String = liveRule, _ on: @escaping (LiveEvent) -> Void) {
+    func open(_ key: String, voice: String? = nil, instructions: String? = nil, _ on: @escaping (LiveEvent) -> Void) {
+        q.sync { handle = nil }
+        start(key, voice ?? api.voice, instructions ?? (api.kind == "gemini" ? geminiRule : liveRule), nil, on)
+    }
+    /// The same session on a new connection, from where the last handle left it: voice mode hears no .started again.
+    func resume() {
+        guard let l = last, let on, let h = q.sync(execute: { handle }) else { return }
+        start(l.key, l.voice, l.instructions, h, on)
+    }
+    private func start(_ key: String, _ voice: String, _ instructions: String, _ h: String?, _ on: @escaping (LiveEvent) -> Void) {
         close()
+        last = (key, voice, instructions)
         let tls = NWProtocolTLS.Options()
         for p in liveALPN { sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, p) }
-        let e = endpoint
+        let e = endpoint ?? (api.host, 443, true)
         genLock.lock(); liveGen += 1; let g = liveGen; genLock.unlock()
-        let s = Sock(NWConnection(host: .init(e.host), port: .init(rawValue: e.port)!, using: e.tls ? NWParameters(tls: tls) : .tcp), key, g)
+        let s = Sock(NWConnection(host: .init(e.host), port: .init(rawValue: e.port)!, using: e.tls ? NWParameters(tls: tls) : .tcp), key, g, api)
         q.async { self.sock = s; self.pending = Data() }
         self.on = on
         s.c.stateUpdateHandler = { [weak self, weak s] st in if let s { self?.state(s, st) } }  // weak: the connection keeps its handler
         s.c.start(queue: q)
-        send(liveStart(voice: voice, instructions: instructions))  // goes out once the upgrade is through
-        q.asyncAfter(deadline: .now() + 10) { [weak self] in if let self, !s.up { self.end(s, s.waited.map { LiveVoice.why(0, "", $0) } ?? "didn't answer in time") } }
+        send(api.hello(voice, instructions, h))  // goes out once the upgrade is through
+        q.asyncAfter(deadline: .now() + 10) { [weak self] in if let self, !s.up { self.end(s, s.waited.map { LiveVoice.why(0, "", $0, api: s.api) } ?? "didn't answer in time") } }
     }
     private func state(_ s: Sock, _ st: NWConnection.State) {
         switch st {
         case .ready:
             s.waited = nil  // it got through: a later timeout is the server's
-            s.c.send(content: wsHandshake(host: LiveVoice.host, path: LiveVoice.path, key: s.key, nonce: s.nonce), completion: .contentProcessed { _ in })
+            s.c.send(content: wsHandshake(host: s.api.host, path: s.api.path, key: s.key, nonce: s.nonce, header: s.api.keyHeader), completion: .contentProcessed { _ in })
             read(s)
         case .waiting(let e): s.waited = e  // Network retries from here (a path that's down, a refused connection); the deadline says why
-        case .failed(let e): end(s, LiveVoice.why(0, "", e))
+        case .failed(let e): end(s, LiveVoice.why(0, "", e, api: s.api))
         default: break
         }
     }
@@ -1400,7 +1478,7 @@ final class LiveVoice {
             if s.dead { return }
             if done || err != nil {
                 if !s.up, let r = s.reply { return self.refused(s, r.status, r.headers) }
-                return self.end(s, err.map { LiveVoice.why(0, "", $0) } ?? (s.up ? "lost the connection" : "closed the connection before answering"))
+                return self.end(s, err.map { LiveVoice.why(0, "", $0, api: s.api) } ?? (s.up ? "lost the connection" : "closed the connection before answering"))
             }
             self.read(s)
         }
@@ -1423,8 +1501,7 @@ final class LiveVoice {
         }
         guard r.headers["sec-websocket-accept"] == wsAccept(s.nonce) else { return end(s, "answered the upgrade wrongly (a proxy in the way?)") }
         s.up = true
-        for f in s.queued { s.c.send(content: f, completion: .contentProcessed { _ in }) }
-        s.queued = []
+        flush(s)
         if !r.rest.isEmpty { frames(s, r.rest) }
     }
     private func refused(_ s: Sock, _ status: Int, _ h: [String: String]) {
@@ -1434,19 +1511,23 @@ final class LiveVoice {
         let shown = ["server", "content-type", "content-length", "transfer-encoding", "connection", "via", "cf-ray", "x-request-id"]
         let hdrs = shown.compactMap { k in h[k].map { "\(k): \($0)" } }.joined(separator: "; ")
         let refText = ref ?? "no request id"
-        liveLog.error("GPT-Live: upgrade refused, HTTP \(status, privacy: .public), \(refText, privacy: .public): \(m, privacy: .public) [\(hdrs, privacy: .public)]")
-        end(s, LiveVoice.why(status, m, ref: ref))
+        liveLog.error("\(s.api.name, privacy: .public): upgrade refused, HTTP \(status, privacy: .public), \(refText, privacy: .public): \(m, privacy: .public) [\(hdrs, privacy: .public)]")
+        end(s, LiveVoice.why(status, m, ref: ref, api: s.api))
     }
     private func frames(_ s: Sock, _ d: Data) {
         for m in s.reader.feed(d) {
             switch m {
             case .text(let p), .binary(let p):
-                let e = liveEvent(p)
-                if e != .other { DispatchQueue.main.async { if self.isCurrent(s.gen) { self.on?(e) } } }
+                let es = s.api.events(p)
+                for e in es {
+                    if case .resumable(let h) = e { handle = h }
+                    if e == .started, !s.started { s.started = true; flush(s) }
+                }
+                if !es.isEmpty { DispatchQueue.main.async { if self.isCurrent(s.gen) { es.forEach { self.on?($0) } } } }
             case .ping(let p): s.c.send(content: wsFrame(0xA, p), completion: .contentProcessed { _ in })
             case .pong: break
             case .close(let c, let why):
-                return end(s, c == 1000 || c == 1005 ? "closed the connection" : "closed the connection (\(c)\(why.isEmpty ? "" : ": \(why)"))",
+                return end(s, s.api.closed(c, why) ?? (c == 1000 || c == 1005 ? "closed the connection" : "closed the connection (\(c)\(why.isEmpty ? "" : ": \(why)"))"),
                            last: wsFrame(0x8, Data([0x03, 0xE8])))  // the close's answer, sent before the socket goes
             }
         }
@@ -1460,26 +1541,33 @@ final class LiveVoice {
         if let last { s.c.send(content: last, completion: .contentProcessed { _ in s.c.cancel() }) } else { s.c.cancel() }
         DispatchQueue.main.async { if self.isCurrent(s.gen) { self.on?(.closed(why)) } }
     }
-    /// On q: a text frame, now or once the upgrade is through.
+    /// On q: a text frame, now or once the upgrade (and, for Gemini Live, its setupComplete) is through.
     private func write(_ s: Sock, _ text: String) {
         let f = wsFrame(0x1, Data(text.utf8))
-        if s.up { s.c.send(content: f, completion: .contentProcessed { _ in }) } else { s.queued.append(f) }
+        if s.open { s.c.send(content: f, completion: .contentProcessed { _ in }) } else { s.queued.append(f) }
+    }
+    /// On q: what waited goes, the hello first; Gemini Live gets the rest once it has answered the hello.
+    private func flush(_ s: Sock) {
+        guard s.up else { return }
+        let n = s.open ? s.queued.count : s.helloSent ? 0 : min(1, s.queued.count)
+        s.queued.prefix(n).forEach { s.c.send(content: $0, completion: .contentProcessed { _ in }) }
+        s.queued.removeFirst(n); s.helloSent = true
     }
     func send(_ o: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: o), let s = String(data: d, encoding: .utf8) else { return }
         q.async { if let k = self.sock, !k.dead { self.write(k, s) } }
     }
-    /// Mic audio, already 24 kHz 16-bit mono, sent in 100 ms pieces once the WebSocket upgrade is up.
+    /// Mic audio, already in `fmt` (16-bit mono), sent in 100 ms pieces once the WebSocket upgrade (and Gemini Live's setup) is through.
     /// Dropped before upgrade so a slow TCP/TLS connect never flushes a >5 s burst that trips input_audio_rate_limit_exceeded.
     /// `silent`: voice mode is muted, so zeros of the same length go instead (as they do for any buffer reaching `q` after the mute).
     func mic(_ b: AVAudioPCMBuffer, silent: Bool = false) {
         guard let p = b.int16ChannelData, b.frameLength > 0 else { return }
         let n = Int(b.frameLength) * 2, d = silent ? Data(count: n) : Data(bytes: p[0], count: n)
         q.async {
-            guard let k = self.sock, !k.dead, k.up else { self.pending = Data(); return }
+            guard let k = self.sock, !k.dead, k.open else { self.pending = Data(); return }
             self.pending += self.muted ? Data(count: n) : d
-            guard self.pending.count >= 4800 else { return }
-            let o = ["type": "session.input_audio.append", "audio": self.pending.base64EncodedString()]
+            guard self.pending.count >= Int(k.api.micRate) / 5 else { return }  // 100 ms of 16-bit samples
+            let o = k.api.audio(self.pending.base64EncodedString())
             self.pending = Data()
             if let j = try? JSONSerialization.data(withJSONObject: o), let s = String(data: j, encoding: .utf8) { self.write(k, s) }
         }
@@ -1497,29 +1585,29 @@ final class LiveVoice {
             guard !s.dead else { return }
             s.dead = true
             guard s.up else { return s.c.cancel() }
-            s.c.send(content: wsFrame(0x1, Data(#"{"type":"session.close"}"#.utf8)), completion: .contentProcessed { _ in })
+            if let b = s.api.bye { s.c.send(content: wsFrame(0x1, Data(b.utf8)), completion: .contentProcessed { _ in }) }
             s.c.send(content: wsFrame(0x8, Data([0x03, 0xE8])), completion: .contentProcessed { _ in s.c.cancel() })
             self.q.asyncAfter(deadline: .now() + 2) { s.c.cancel() }
         }
     }
     /// Why the socket failed, in words: an HTTP status with the server's reason, or a network error.
     /// `ref` (a request id) goes on every refusal, so a screenshot of one is enough to look it up.
-    static func why(_ code: Int, _ detail: String = "", _ err: Error? = nil, ref: String? = nil) -> String {
+    static func why(_ code: Int, _ detail: String = "", _ err: Error? = nil, ref: String? = nil, api: LiveAPI = .openAI) -> String {
         let d = detail.hasPrefix("\(code) ") ? String(detail.dropFirst("\(code) ".count)) : detail  // Cloudflare's title has the code
         let r = d.hasSuffix(".") ? String(d.dropLast()) : d
         let more = (r.isEmpty ? "" : ": \(r)") + (ref.map { "; \($0)" } ?? "")
         switch code {
-        case 401: return "refused the OpenAI key (401\(ref.map { "; \($0)" } ?? ""))"
-        case 403, 404: return "isn't available to this OpenAI key's project (\(code)\(more)): it needs access to \(model)"
+        case 401: return "refused the \(api.company) key (401\(ref.map { "; \($0)" } ?? ""))"
+        case 403, 404: return "isn't available to this \(api.company) key's project (\(code)\(more)): it needs access to \(api.model)"
         case 429: return "is over its rate or concurrent-session limit (429\(more))"
         case 0: break
         default: return "refused the connection (\(code)\(more))"
         }
         if let e = err as? NWError {
             if case .posix(let c) = e, c == .ETIMEDOUT { return "didn't answer in time" }
-            if case .dns = e { return "couldn't look up api.openai.com (\(e.localizedDescription)); is this Mac online?" }
-            if case .tls = e { return "couldn't make a secure connection to api.openai.com (\(e.localizedDescription)); a proxy or security tool may be intercepting it" }
-            return "couldn't reach api.openai.com (\(e.localizedDescription)); a firewall like Little Snitch may be blocking it"
+            if case .dns = e { return "couldn't look up \(api.host) (\(e.localizedDescription)); is this Mac online?" }
+            if case .tls = e { return "couldn't make a secure connection to \(api.host) (\(e.localizedDescription)); a proxy or security tool may be intercepting it" }
+            return "couldn't reach \(api.host) (\(e.localizedDescription)); a firewall like Little Snitch may be blocking it"
         }
         return err.map { "lost the connection (\($0.localizedDescription))" } ?? "lost the connection"
     }
@@ -1774,7 +1862,7 @@ final class LivePreview: ObservableObject {
     var testVolume: Float? { engine?.mainMixerNode.outputVolume }  // nil until an engine's up
     private var live: LiveVoice?, engine: AVAudioEngine?, node: AVAudioPlayerNode?, conv: AVAudioConverter?, feed: Timer?
     private(set) var scheduled = 0, played = 0
-    private var track = PreviewTrack(), closed = false
+    private var track = PreviewTrack(), closed = false, name = LiveAPI.openAI.name
     private let out = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
     var busy: Bool { if case .loading = phase { return true }; if case .playing = phase { return true }; return false }
 
@@ -1791,14 +1879,14 @@ final class LivePreview: ObservableObject {
     }
 
     /// key is read only once a quick run through the menu settles (each pick would otherwise open a session).
-    func play(_ voice: String, voiceOn: Bool, muted: Bool = outputMuted(), settle: Double = 0.35, key: @escaping () -> String? = { openAIKey() }) {
+    func play(_ voice: String, voiceOn: Bool, muted: Bool = outputMuted(), settle: Double = 0.35, api: LiveAPI = .openAI, key: (() -> String?)? = nil) {
         stop()
         Speech.shared.tester?.stop()  // an earlier Test line in another voice
         if voiceOn { return phase = .skipped("\(LivePreview.voiceOnNote), so no preview (it would talk over it). \(voice.capitalized) takes over next time voice mode starts.") }
         if muted { return phase = .skipped("This Mac’s sound is muted: unmute it, then press ▶ to hear \(voice.capitalized).") }
         let g = gen
         phase = .loading(voice)
-        DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in self?.begin(voice, key, g) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in self?.begin(voice, api, key ?? api.key, g) }
     }
     func stop() {
         teardown()  // bumps gen: its timers and callbacks are void
@@ -1812,14 +1900,14 @@ final class LivePreview: ObservableObject {
     /// may fix a failure, so ▶ is worth another try, and a preview still starting on the old key is stopped (its refusal
     /// would land after the save). Removing a key with no fallback fixes nothing.
     func keyChanged(_ account: String, to v: String, hasFallback: Bool = false) {
-        guard account == "openai", !v.isEmpty || hasFallback else { return }
+        guard account == "openai" || account == "gemini", !v.isEmpty || hasFallback else { return }
         switch phase { case .loading: stop(); case .failed: phase = .idle; default: break }
     }
     static let voiceOnNote = "Voice mode is on"
 
-    private func begin(_ voice: String, _ key: () -> String?, _ g: Int) {
+    private func begin(_ voice: String, _ api: LiveAPI, _ key: () -> String?, _ g: Int) {
         guard g == gen else { return }
-        guard let k = key(), !k.isEmpty else { return fail(voice, "it needs an OpenAI key (Set key… above, or export OPENAI_API_KEY and relaunch), or the Keychain didn’t let Greenlight read it") }
+        guard let k = key(), !k.isEmpty else { return fail(voice, "it needs \(api.company == "OpenAI" ? "an" : "a") \(api.company) key (\(api.keyNote)), or the Keychain didn’t let Greenlight read it") }
         guard g == gen else { return }  // stopped while the Keychain asked
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
         if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
@@ -1828,16 +1916,18 @@ final class LivePreview: ObservableObject {
         do { try e.link(n, to: e.mainMixerNode, format: out); try e.start(); try n.start() } catch { return fail(voice, "the audio output didn’t start (\(error.localizedDescription))") }
         engine = e; node = n; track = PreviewTrack(); said = ""; scheduled = 0; played = 0; closed = false; opened += 1
         let l = LiveVoice()
+        l.api = api; name = api.name
         if let ep = testEndpoint { l.endpoint = ep }
         live = l
-        l.open(k, voice: voice, instructions: livePreviewRule) { [weak self] ev in self?.on(ev, voice, g) }
-        let silence = AVAudioPCMBuffer(pcmFormat: l.fmt, frameCapacity: 2400)!  // zeroed: 100 ms of quiet
-        silence.frameLength = 2400
+        l.open(k, voice: voice, instructions: api.previewRule) { [weak self] ev in self?.on(ev, voice, g) }
+        if let kick = api.previewKick { l.send(kick) }  // Gemini Live: once it has answered the setup
+        let tenth = AVAudioFrameCount(l.fmt.sampleRate / 10), silence = AVAudioPCMBuffer(pcmFormat: l.fmt, frameCapacity: tenth)!  // zeroed: 100 ms of quiet
+        silence.frameLength = tenth
         let t = Timer(timeInterval: 0.1, repeats: true) { _ in l.mic(silence) }
         RunLoop.main.add(t, forMode: .common)  // and while the voice menu is open
         feed = t
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-            if let self, self.gen == g, !self.track.spoke { self.fail(voice, "GPT-Live didn’t speak within 12 s") }
+            if let self, self.gen == g, !self.track.spoke { self.fail(voice, "\(api.name) didn’t speak within 12 s") }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in if let self, self.gen == g { self.finish(voice) } }  // a lost playback callback, or audio that stopped without the quiet
     }
@@ -1846,8 +1936,9 @@ final class LivePreview: ObservableObject {
         switch e {
         case .said(let d): said += d
         case .audio(let d): audio(d, voice, g)
-        case .failed(_, let m): if !track.spoke { fail(voice, "GPT-Live: \(m)") }  // e.g. "Voice session access denied." for a voice it lacks
-        case .closed(let why): if !track.spoke { fail(voice, "GPT-Live \(why)") } else { closeSession(voice) }
+        case .failed(_, let m): if !track.spoke { fail(voice, "\(name): \(m)") }  // e.g. "Voice session access denied." for a voice it lacks
+        case .closed(let why): if !track.spoke { fail(voice, "\(name) \(why)") } else { closeSession(voice) }
+        case .turnDone: if track.spoke { closeSession(voice) }  // Gemini Live sends no silence after it: its turn's end is the line's
         default: break
         }
     }
@@ -1877,7 +1968,7 @@ final class LivePreview: ObservableObject {
         if played >= scheduled { finish(voice) }
     }
     private func finish(_ voice: String) { teardown(); phase = .played(voice) }
-    private func fail(_ voice: String, _ why: String) { liveLog.error("GPT-Live preview: \(why, privacy: .public)"); teardown(); phase = .failed(voice, why) }
+    private func fail(_ voice: String, _ why: String) { liveLog.error("\(self.name, privacy: .public) preview: \(why, privacy: .public)"); teardown(); phase = .failed(voice, why) }
     private func teardown() {
         gen += 1  // its timers and late callbacks are void, so they can't replace how it ended
         feed?.invalidate(); feed = nil

@@ -4271,7 +4271,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func askKey(_ account: String, _ title: String, _ use: String) {
         let a = NSAlert()
         a.messageText = title
-        a.informativeText = "Stored in your login Keychain. Used only for \(use). Leave empty to remove it\(account == "openai" ? "; OPENAI_API_KEY is used then, if it’s set" : "")."
+        a.informativeText = "Stored in your login Keychain. Used only for \(use). Leave empty to remove it\(account == "openai" ? "; OPENAI_API_KEY is used then, if it’s set" : account == "gemini" ? "; GEMINI_API_KEY is used then, if it was set when Greenlight started" : "")."
         let f = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         a.accessoryView = f
         a.addButton(withTitle: "Save")
@@ -4292,7 +4292,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             LivePreview.shared.keyChanged(account, to: v)
             if account == "openai" { forgetEnvironmentOpenAIKey() }
         }
-        if account == "elevenlabs" { Speech.shared.warm(); greenlight.objectWillChange.send() }
+        if account == "elevenlabs" || account == "gemini" { Speech.shared.warm(); greenlight.objectWillChange.send() }
     }
 
     /// The next key press with a modifier, while the window is open, becomes the voice shortcut. Esc cancels.

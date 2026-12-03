@@ -72,6 +72,7 @@ func unitTest() {
     runVoiceEngineUnitTests(check: check)
     try? FileManager.default.removeItem(at: transcript)
     try? FileManager.default.removeItem(at: questionsFile)
+    runGeminiUnitTests(check: check)
     if let suite = uitestSuiteName { dropDomain(suite) }  // exit() skips applicationWillTerminate
     let elapsed = String(format: "%.2f", Date().timeIntervalSince(t0))
     if failed > 0 {
@@ -152,7 +153,7 @@ func selfTest() {
             case .audio(let d): got += d; if audible(d) && firstLoud == nil { firstLoud = Date().timeIntervalSince(t0) }
             case .failed(let c, let m): errs.append("\(c): \(m)")
             case .closed(let w): errs.append("closed: \(w)")
-            case .other: break
+            default: break
             }
         }
         let silence = AVAudioPCMBuffer(pcmFormat: l.fmt, frameCapacity: 2400)!; silence.frameLength = 2400  // zeroed: 100 ms of quiet
