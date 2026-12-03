@@ -1234,14 +1234,23 @@ def waivable(defects, unproven):
         return []
 
 
+def _note_line(x):
+    """A defect or gap as one line: a grade file may hold {severity, location, description} objects, not strings."""
+    if not isinstance(x, dict):
+        return str(x or "").strip()
+    body = x.get("description") or x.get("summary") or x.get("title") or json.dumps(x, sort_keys=True)
+    return " ".join(p for p in (x.get("severity") and f"{x['severity']}:", str(body).strip(),
+                                x.get("location") and f"({x['location']})") if p)
+
+
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                       required_gates=None, docs_fasttrack=False):
     """Build a normalized verification receipt. Every pass is graded (all required scores and gates, no blocking
     defect); only a fail or uncertain with no scores or gates is kept as given."""
     import verify_grade
-    defs = [d.strip() for d in defects if d and d.strip()]
-    unp = [u.strip() for u in unproven if u and u.strip()]
+    defs = [t for d in defects if (t := _note_line(d))]
+    unp = [t for u in unproven if (t := _note_line(u))]
     shots = [s.strip() for s in screenshots if s and s.strip()]
     graded = bool(scores or gates or verdict in ("auto", "pass"))
     grade = None
