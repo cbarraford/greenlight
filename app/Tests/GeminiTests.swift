@@ -523,6 +523,21 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     check("gemini: voice Clear drops a finished turn's waiting tail and closes its call (\(ids(n)))",
           ids(n).contains("call_Q5/SILENT/last") && !ids(n).contains("call_Q5/WHEN_IDLE/last") && !texts(n).contains("Bee two"))
 
+    // Google cancels a finished turn's call while its last batch waits on the cue, and the cue never comes: the next turn isn't held up
+    n = fake.seen.frames.count
+    ask("call_P6", "First?"); spin(3) { chief.count == 1 }
+    answer("Pee answer.")
+    spin(3) { responses(n).count == 1 }
+    let sentP6 = Date()
+    v.onLive(.cancelled("call_P6"))
+    ask("call_Q6", "Second?"); spin(3) { chief.count == 1 }
+    answer("Queue answer.")
+    spin(3) { ids(n).contains("call_Q6/WHEN_IDLE/last") }
+    let unstalled = Date().timeIntervalSince(sentP6)
+    check("gemini: a cancelled call's batch still waiting on its cue doesn't hold up the next turn (\(ids(n)) in \(Int(unstalled)) s)",
+          ids(n) == ["call_P6/WHEN_IDLE/last", "call_Q6/WHEN_IDLE/last"] && unstalled < 4)
+    v.onLive(.said("Queue answer.")); spin(0.3)
+
     // a mute and unmute while it waits for your words: the call is the muted turn's, and what you say next is your next turn's
     v.onLive(.said("Ess one.")); spin(0.3)
     n = fake.seen.frames.count

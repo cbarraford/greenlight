@@ -115,6 +115,7 @@ final class Voice: NSObject, ObservableObject {
     var liveDrop = false  // you said stop: what it was still saying isn't played
     var quietFor = 0.0, newCaption = true, liveOut: AVAudioConverter?, toldLive = Set<String>()
     var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // GPT-Live's lines not yet handed over; the cue of the last batch it hasn't begun
+    var awaitCall: String?  // the call that batch went under
     // Gemini Live: each hand-off is a call that stays open until something answers it.
     var calls = Set<String>()  // handed to Chief: each one's queued turn carries it (Run.handOff), and its lines are read under it
     var asking = Set<String>()  // just made, not yet handed off
@@ -833,7 +834,9 @@ final class Voice: NSObject, ObservableObject {
         case .asked(let id, _): asking.insert(id); handOffSoon(id)  // open from now: a move waits for it
         case .cancelled(let id):  // Google closed it: nothing more goes to it, and what you said for it isn't your next turn's
             if asking.remove(id) != nil, asking.isEmpty { heard = "" }  // a twin call for the same words still takes them
-            calls.remove(id); reads.removeAll { $0.call == id }; moveIfIdle()
+            calls.remove(id); reads.removeAll { $0.call == id }
+            if awaiting != nil, awaitCall == id { awaiting = nil; flushLive() }  // it won't say the batch it was waiting to begin
+            moveIfIdle()
         case .interrupted: if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
         case .turnDone: liveTurnDone()
         case .goAway:
@@ -961,7 +964,7 @@ final class Voice: NSObject, ObservableObject {
         }
     }
     private func send(_ text: String, under d: String, last: Bool) {
-        awaiting = liveCue(text) ?? (live.api.holdsCalls ? "" : nil); liveSaid = ""; liveSeq += 1; handleFresh = false  // Gemini Live: numbers only wait for any of its speech
+        awaiting = liveCue(text) ?? (live.api.holdsCalls ? "" : nil); awaitCall = d; liveSaid = ""; liveSeq += 1; handleFresh = false  // Gemini Live: numbers only wait for any of its speech
         live.send(live.api.read(d, text, last))
         if last { calls.remove(d) }
         let n = liveSeq
