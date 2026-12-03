@@ -759,7 +759,7 @@ test("after a restart, a restored tab whose workspace was listed before and is g
   assert.deepEqual(again._errs, []); await again.close();
 });
 test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–9 and the saved layout follow; other sets keep their places", async page => {
-  page = await boot(page.context().browser());
+  page = await boot(page.context().browser(), null, "?side=1");  // sidebar already open: no slide moving the strip while it's measured
   await page.evaluate(() => {  // fix-login's set: a1 a2 a3, with sidebar's tab between a1 and a2 in tabs
     newTab("/w/fix-login"); cur.name = "a1"; newTab("/w/sidebar"); cur.name = "b1"; newTab("/w/fix-login"); cur.name = "a2"; newTab(); cur.name = "a3"; render() });
   const names = () => page.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
@@ -815,23 +815,23 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   const [a1cx, a1cy] = await at("a1");
   await page.mouse.move(a1cx, a1cy); await page.mouse.down(); await page.mouse.move(a1cx + 6, a1cy + 24, {steps: 4});
   await page.keyboard.press("Meta+1");
-  const lift = await page.evaluate(() => { const d = $("tabs").querySelector(".tab.drag"), o = $("tabs").querySelector(".tab.on"), cs = getComputedStyle(d);
-    return {on: d.classList.contains("on"), bg: cs.backgroundColor === getComputedStyle(o).backgroundColor, shadow: cs.boxShadow !== "none"} });
+  const lift = await page.evaluate(() => { const d = $("tabs").querySelector(".tab.drag"), o = $("tabs").querySelector(".tab.on"), cs = d && getComputedStyle(d);
+    return !d ? "drag cancelled" : {on: d.classList.contains("on"), bg: cs.backgroundColor === getComputedStyle(o).backgroundColor, shadow: cs.boxShadow !== "none"} });
   await page.mouse.up();
   assert.deepEqual(lift, {on: false, bg: true, shadow: true}, "an inactive dragged tab still wears the surface fill and elevation 1");
   assert.deepEqual(await names(), ["a3", "a1", "a2"], "a drag that never passes a midpoint moves nothing");
-  await page.keyboard.press("Meta+3");
-  // overflowing strip: dragging a tab to the left edge auto-scrolls to the start and keeps it in view
-  const ov = await boot(page.context().browser(), null, "?side=1");
-  await ov.evaluate(() => { for (let i = 1; i <= 14; i++) { newTab("/w/fix-login"); cur.name = `t${i}` } render(); $("tabs").scrollLeft = $("tabs").scrollWidth });
+  await page.keyboard.press("Meta+3");  // a2 active again for the × check at the end
+  const ov = await boot(page.context().browser(), null, "?side=1");  // an overflowing strip
+  await ov.evaluate(() => { for (let i = 1; i <= 14; i++) { newTab("/w/fix-login"); cur.name = `t${i}` } render() });
   // a tab pressed inside the left edge zone of a scrolled strip and nudged right doesn't auto-scroll toward the left edge
   const ovNames = () => ov.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
-  const before = await ovNames(), nb = await ov.evaluate(() => { const bar = $("tabs"); bar.scrollLeft = 400; const r = bar.getBoundingClientRect();
+  const before = await ovNames(), nb = await ov.evaluate(() => { const bar = $("tabs"), t5 = bar.querySelectorAll(".tab")[4]; bar.scrollLeft += t5.getBoundingClientRect().left - bar.getBoundingClientRect().left; const r = bar.getBoundingClientRect();
     return {x: r.left + 12, y: r.top + r.height / 2, sl: bar.scrollLeft, hit: !!document.elementFromPoint(r.left + 12, r.top + r.height / 2)?.closest(".tab")} });
   assert.ok(nb.sl > 0 && nb.hit, "the strip is scrolled and the press lands on a tab");
   await ov.mouse.move(nb.x, nb.y); await ov.mouse.down(); await ov.mouse.move(nb.x + 6, nb.y, {steps: 3}); await ov.waitForTimeout(300); await ov.mouse.up();
   assert.deepEqual(await ovNames(), before, "a nudge away from the edge zone moves nothing");
   assert.equal(await ov.evaluate(() => $("tabs").scrollLeft), nb.sl, "and nothing scrolls");
+  // dragging a tab to the left edge auto-scrolls to the start and keeps it in view
   await ov.evaluate(() => { $("tabs").scrollLeft = $("tabs").scrollWidth });
   const t14b = await (await ov.$('#tabs .tab:has(.nm:text-is("t14"))')).boundingBox();
   const barB = await (await ov.$("#tabs")).boundingBox();
