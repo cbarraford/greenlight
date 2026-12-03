@@ -766,22 +766,40 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   const side = () => page.$$eval(".tm .wn", n => n.map(e => e.textContent).filter(t => /^[ab]\d$/.test(t)));
   const order = () => page.evaluate(() => tabs.map(t => t.name).filter(Boolean));
   const at = async name => { const b = await page.$(`#tabs .tab:has(.nm:text-is("${name}"))`), r = await b.boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2, r] };
-  const drag = async (from, x, mid) => { const [fx, fy] = await at(from); await page.mouse.move(fx, fy); await page.mouse.down(); await page.mouse.move(x, fy, {steps: 12});
+  const drag = async (from, x, mid, dy = 0) => { const [fx, fy] = await at(from); await page.mouse.move(fx, fy); await page.mouse.down(); await page.mouse.move(x, fy + dy, {steps: 12});
     if (mid) await mid(); await page.mouse.up() };
+  const inTerm = () => page.evaluate(() => new Promise(r => setTimeout(() => r(!!document.activeElement?.closest("#stage")), 0)));
   assert.deepEqual(await names(), ["a1", "a2", "a3"]);
   const [, , last] = await at("a3");
-  await drag("a1", last.x + last.width - 4, async () => assert.equal(await page.$eval("#tabs .tab.drag .nm", e => e.textContent), "a1", "the dragged tab is lifted (elevation 1)"));
-  assert.deepEqual(await names(), ["a2", "a3", "a1"], "a1 dropped at the end");
+  await drag("a1", last.x + last.width - 4, async () => {
+    assert.equal(await page.$eval("#tabs .tab.drag .nm", e => e.textContent), "a1", "the dragged tab is lifted (elevation 1)");
+    assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a1", "dragging an inactive tab activates it immediately");
+    assert.notEqual(await page.$eval("#tabs .tab.drag", e => getComputedStyle(e).backgroundColor), "rgba(0, 0, 0, 0)", "dragged tab keeps solid surface background");
+  }, 24);
+  assert.deepEqual(await names(), ["a2", "a3", "a1"], "a1 dropped at the end (even off-row)");
   assert.equal(await page.$$eval("#tabs .tab.drag", b => b.length), 0, "dropped: no tab stays lifted");
   assert.deepEqual(await side(), ["b1", "a2", "a3", "a1"], "the sidebar shows the same order");
   assert.deepEqual(await order(), ["a2", "b1", "a3", "a1"], "only the set's own slots in tabs move: b1 keeps its place");
   assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a1", "the dragged tab is the one you're on");
+  assert.equal(await inTerm(), true, "terminal keeps keyboard focus after L->R drop");
   assert.match(await page.$eval("#tabs .tab.on", b => b.title), /⌘3/, "⌘1–9 follow the strip");
   const [, , first] = await at("a2");
   await drag("a1", first.x + 4); assert.deepEqual(await names(), ["a1", "a2", "a3"], "and back to the front");
-  const [a3x, a3y] = await at("a3");  // a press that barely moves is a click: it selects, nothing moves
-  await page.mouse.move(a3x, a3y); await page.mouse.down(); await page.mouse.move(a3x + 2, a3y); await page.mouse.up();
-  assert.deepEqual(await names(), ["a1", "a2", "a3"]); assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a3");
+  assert.equal(await inTerm(), true, "terminal keeps keyboard focus after R->L drop");
+  // inactive tab dragged R->L (insertBefore moves the dragged node itself): still activates and focuses terminal
+  const [, , a1r] = await at("a1");
+  await drag("a3", a1r.x + 4);
+  assert.deepEqual(await names(), ["a3", "a1", "a2"], "inactive a3 dragged R->L to front");
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a3", "inactive R->L drag still activates the dragged tab");
+  assert.equal(await inTerm(), true, "terminal keeps keyboard focus after inactive R->L drag");
+  // drag a3 back to the end so final order matches saved-layout assertions below
+  const [, , a2r] = await at("a2");
+  await drag("a3", a2r.x + a2r.width - 4);
+  assert.deepEqual(await names(), ["a1", "a2", "a3"]);
+  const [a2x, a2y] = await at("a2");  // a press that barely moves is a click: it selects, nothing moves
+  await page.mouse.move(a2x, a2y); await page.mouse.down(); await page.mouse.move(a2x + 2, a2y); await page.mouse.up();
+  assert.deepEqual(await names(), ["a1", "a2", "a3"]); assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a2");
+  await page.click("#tabs .tab:has(.nm:text-is('a3'))");
   const st = await lastSave(page);
   assert.deepEqual(st.tabs.map(t => t.name).filter(Boolean), ["a1", "b1", "a2", "a3"], "the layout saves the new order");
   const again = await boot(page.context().browser(), st);
