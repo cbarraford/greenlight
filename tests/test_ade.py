@@ -163,6 +163,11 @@ def test_basement_claude_scrollback_prompt_does_not_hide_spinner():
         # BUSY_RE / esc to interrupt below an older ❯ prompt
         ["❯ ", "✶ Skedaddling… (3s · esc to interrupt)"],
         ["❯ ", "  esc to interrupt", "✶ Skedaddling…"],
+        # Real Claude spinner frames (`·`, `*`, skipped space, multi-word) below a rule
+        [rule, "❯ fix the bug", rule, "· Skedaddling…"],
+        [rule, "❯ fix the bug", rule, "✶Skedaddling…"],
+        [rule, "❯ fix the bug", rule, "✶ Running tests…"],
+        ["Pick one", "❯ 1. Yes", "  2. No", "User selected Yes.", rule, "· Skedaddling…"],
     ]
     for tail in working_cases:
         assert ade_basement.state(title, tail, "claude") == "working", tail
@@ -189,6 +194,7 @@ def test_basement_claude_menu_footers_stay_waiting():
         ["  ? for shortc…"],
         ["  [Opus 5.5 ⚡h…"],
         ["  [Opus 5.5 ⚡high] █░░░░░░░░░ 14%", "  | 📁 greenlight-…"],
+        ["  ✔ Update installed · /restart to …"],
     ):
         tail = ["Pick one", "❯ 1. Yes", "  2. No", rule, *footer_rows]
         assert ade_basement.state(title, tail, "claude") == "waiting", footer_rows
@@ -272,3 +278,15 @@ def test_basement_claude_layout_and_ansi_edge_cases():
     ):
         ansi_idle = ["✻ Cooked", rule, prompt_row, rule, "  ★ custom-status · greenlight-…"]
         assert ade_basement.state(title, ansi_idle, "claude") == "done", repr(prompt_row)
+
+    # Indented ✔ / ● status rows in footer do not trip col-0 output rejection
+    assert ade_basement.state(
+        title,
+        ["✻ Cooked for 26s", rule, "❯ ", rule, "  [Opus 5.5] ░░░ 9%", "  ✔ Update installed · /restart to …"],
+        "claude",
+    ) == "done"
+    assert ade_basement.state(
+        title,
+        ["✻ Cooked for 26s", rule, "❯ ", rule, "  ● 1 MCP server · …"],
+        "claude",
+    ) == "done"

@@ -94,7 +94,7 @@ _SPIN_WINDOW = 15  # rows inspected for active spinners / menu items
 _INTERRUPT_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)", re.I)
 _OUTPUT_LEAD_RE = re.compile(r"^[⏺●✻⎿✔]")  # Claude agent response/tool/completion rows at column 0
 _SUBAGENT_RE = re.compile(r"^◯\s+\S")  # Claude subagent tray row (e.g. "◯ general-purpose  waiting on 1 shell · …")
-_CLAUDE_SPIN_GLYPH_RE = re.compile(r"^[✢✳✶✻✽⠀-⣿] [A-Za-z][A-Za-z-]*…(?:\s|$)")  # real Claude spinner at col 0
+_CLAUDE_SPIN_GLYPH_RE = re.compile(r"^[·✢✳✶✻✽∗*⠀-⣿] ?[A-Za-z][A-Za-z -]*…(?:\s|$)")  # real Claude spinner at col 0
 _CLAUDE_FOOTER_RE = re.compile(
     r"^(?:--\s*(?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE)\s*--"
     r"|(?:⏵\ufe0f?){2}"
@@ -145,13 +145,11 @@ def _is_valid_footer(raw_lines, *, require_known=False):
         return False
     for raw in raw_lines:
         s = raw.strip()
+        col0 = not raw[:1].isspace()
         if (
-            (not raw[:1].isspace() and raw.startswith("❯"))
+            (col0 and (raw.startswith("❯") or _OUTPUT_LEAD_RE.match(s) or ade_common.OUTPUT_RE.match(s) or _CLAUDE_SPIN_GLYPH_RE.match(s)))
             or _is_busy_line(s)
-            or _OUTPUT_LEAD_RE.match(s)
-            or ade_common.OUTPUT_RE.match(s)
             or _SUBAGENT_RE.match(s)
-            or (not raw[:1].isspace() and _CLAUDE_SPIN_GLYPH_RE.match(s))
         ):
             return False
         if require_known and not _is_known_footer(s):
