@@ -619,6 +619,40 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
     print("ok  ⌘⇧U out of the composer: the queue opens with the page's keys")
 
 
+def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
+    """A refresh (rescan) re-rings the ringed hex only while Center's page has the keys: with them in the chat composer
+    it never focuses a hex (which would take them back natively), and with them in the page the ring stays and j moves it."""
+    names, a, b = two_tabbed(ui1)
+    be_on(ui1, True, "up")
+
+    def refreshed() -> None:  # #main rebuilt, not just asked to be
+        ui1.eval("dashboard", "document.querySelectorAll('#main .cell').forEach(e => e.__old = 1)")
+        assert ui1.action("rescan")["ok"]
+        ui1.wait_for("dashboard", "[...document.querySelectorAll('#main .cell')].some(e => !e.__old)", timeout=10)
+        time.sleep(0.5)
+
+    assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
+    composer_keys(ui1)
+    refreshed()
+    for settle in ("at once", "settled"):
+        assert ui1.state()["keys"] == "text", f"a refresh took the keys out of the composer ({settle})"
+        time.sleep(0.5)
+    assert ringed(ui1) != names[a], "a refresh focused the ringed hex with the keys in the composer"
+    print("ok  refresh with the keys in the composer: they stay there, no hex focused")
+    assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True  # the page takes them (focus())
+    wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
+    refreshed()
+    assert ringed(ui1) == names[a] and ui1.state()["keys"] == "page", "a refresh with the page's keys lost the ring"
+    order = ui1.eval("dashboard", "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name)")["result"]
+    press(ui1, "key:" + ("k" if order.index(names[a]) == len(order) - 1 else "j") + "@dashboard")
+    ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {names[a]!r}", timeout=5)
+    print("ok  refresh with the page's keys: the ring stays, and j moves it")
+
+
+def ringed(ui1: uitest.UITestSession) -> str | None:
+    return ui1.eval("dashboard", "document.activeElement?.dataset?.name")["result"]
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -811,6 +845,7 @@ def main() -> None:
         verify_floor_ways(ui1)
         verify_real_clicks(ui1)
         verify_native_keys(ui1)
+        verify_refresh_keys(ui1)
         verify_queue_mid_ride(ui1)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)

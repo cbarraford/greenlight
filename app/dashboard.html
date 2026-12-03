@@ -3840,11 +3840,15 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
     none ? h("button", {class:"btn primary", onclick: taskSheet}, PLUS.cloneNode(true), "New task")
       : h("button", {class:"btn primary", onclick: () => { ui.paths = ui.repos = null; post({cmd: "project", only: null}); ui.showParked = true; render() }}, "Clear filters")));
 }
+// The page's keys went to the window's other controls (the chat composer) or another window, and came back: hasFocus()
+// can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
+let keysAway = false;
+addEventListener("blur", () => { keysAway = true }); addEventListener("focus", () => { keysAway = false });
 function renderMain(){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
-  const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
+  const fname = !fid && !keysAway && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up), unless the keys went elsewhere: focus() would take them back
   main.replaceChildren(); main.classList.remove("ov"); main.style.overflowY = ""; ui.dk = {};
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
