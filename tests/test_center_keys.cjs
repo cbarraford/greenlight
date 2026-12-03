@@ -86,6 +86,17 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   // something else took the focus meanwhile (the search field): the waiting ring never takes it over
   await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u); document.getElementById("q").focus(); dispatchEvent(new Event("focus")) }, moved(SNAP, 7));
   assert.equal(await page.evaluate(() => document.activeElement.id), "q", "the waiting ring took the focus from the search field");
+  // ... even when it has let go of it again before the keys come back
+  await page.evaluate(u => { mc.ringPath("/w/billing"); dispatchEvent(new Event("blur")); mc.update(u); document.getElementById("q").focus(); document.getElementById("q").blur(); dispatchEvent(new Event("focus")) }, moved(SNAP, 8));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "the waiting ring came back after the search field had the focus");
+  // a page or the queue opened while it waits goes back to it; its hex gone from the window ends the wait
+  await page.evaluate(u => { mc.ringPath("/w/billing"); dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 9));
+  assert.deepEqual(await page.evaluate(() => { mc.queue(); const b = ui.dq.backName; dqClose(true); return [b, document.activeElement.dataset.name] }), ["billing", "billing"], "the queue's way back lost the waiting ring");
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 10));
+  assert.equal(await page.evaluate(() => { mc.openPage("auth-login"); const b = ui.page.back; closePage(); return b }), "billing", "a page's way back lost the waiting ring");
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u); mc.paths(["/w/auth-login", "/w/search-box"], []) }, moved(SNAP, 11));
+  assert.equal(await page.evaluate(() => mc.focus().path), "", "a waiting ring outlived its hex (filtered out of view)");
+  await page.evaluate(() => { mc.paths(null); dispatchEvent(new Event("focus")) });
   assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
   await page.keyboard.press("Enter"); await page.waitForFunction(() => ui.page?.name === "billing");
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "an open page is the focus");

@@ -3849,7 +3849,7 @@ addEventListener("blur", () => { keysAway = true });
 addEventListener("focusin", () => { ringLater = "" });  // something else took the focus: the ring isn't waiting any more
 addEventListener("focus", () => {
   const n = ringLater; keysAway = false; ringLater = "";
-  if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n);
+  if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false);  // never scrolled: a click may be landing
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 function renderMain(){
@@ -3882,6 +3882,7 @@ function renderMain(){
   if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   const fn = fname && main.querySelector(`:is(${NAV})[data-name="${CSS.escape(fname)}"]`);
   if (fn && keysAway) ringLater = fname;  // the keys are elsewhere: rung once they're back
+  else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
   else if (fn) { ui.cardBack = true; fn.focus({preventScroll: true}); ui.cardBack = false }  // no card replayed: it's the same hex
 }
 function sheetSpec(){
@@ -4792,12 +4793,13 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   ui.dq.idx = i; ui.dq.sel = items[i].key;
   return items[i];
 }
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, armed: null, reply: false, back: navEl(ringNow()) || document.activeElement}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }
+function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
 function dqClose(fromToggle){
   if (!ui.dq.open) return;
-  clearTimeout(ui.dq.armT); const back = ui.dq.back;
+  clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
   ui.dq = {...ui.dq, open: false, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
-  if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+  if (backName) ringBack(backName);  // the ring, by name: a render may have rebuilt its hex
+  else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
 }
 function dqToggle(force){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
@@ -4946,9 +4948,9 @@ function pickProjects(list, only, here = true){
 const NAV = ".lrow[data-name],.cell[data-name],.fp[data-name]";  // a row, a hex, or a stack's member (focusing it fans the stack out)
 const navName = el => el && el.closest && el.closest("#main") && el.closest(NAV)?.dataset.name || null;
 const navEl = name => name && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(name)}"]`) || null;
-function ringBack(name){  // put j/k's ring back on a workspace after a sheet or its page closes (no hover card replayed)
+function ringBack(name, scroll = true){  // put j/k's ring back on a workspace after a sheet or its page closes (no hover card replayed)
   const el = navEl(name);
-  if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false; el.scrollIntoView({block: "nearest"}) }
+  if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false; if (scroll) el.scrollIntoView({block: "nearest"}) }
 }
 function focusedWs(){ return ui.page ? ui.page.name : ringNow() }  // the workspace the keys act on: its page, or the hex or row with the ring
 function answerFor(name){
