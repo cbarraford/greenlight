@@ -327,6 +327,10 @@ def footer_start(rows):
     return rule + 1
 
 
+CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")  # its status text may hold a ( before the …
+TRAY_RE = re.compile(r"^●\s+\[\d{2}:\d{2}:\d{2}\]")  # agy's background-task row: under its spinner, not its output
+
+
 def spinner_above(lines):
     """A running turn's spinner above the input box: scanning up to the agent's last output row (⏺ ● • ✦ at the left
     edge), a row BUSY_RE matches at the left edge (Claude's ✻ …, Codex's • Working …), or a braille spinner at any indent.
@@ -334,9 +338,11 @@ def spinner_above(lines):
     for x in reversed(lines):
         if not x.strip() or (x[:1].isspace() and not re.match(r"\s*[⠀-⣿]\s", x)):
             continue
+        if TRAY_RE.match(x):
+            continue
         if x[:1] in "⏺●":  # Claude's and agy's output is never their spinner, whatever it quotes
             return False
-        if BUSY_RE.search(x):
+        if BUSY_RE.search(x) or CLAUDE_SPIN_RE.match(x):
             return True
         if x[:1] in "•✦":  # Codex's and Gemini's output, which may also be how their spinner row starts
             return False

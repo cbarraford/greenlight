@@ -569,7 +569,10 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
     running += [["• Ran make lint", "◦ Working (12s • esc to interrupt)", "  ↳ also bump the version", "› Ask Codex to do anything", "  ? for shortcuts"],
                 ["✦ Reading the code", "⠼ Reading files (esc to cancel, 3s)", "Using: 1 GEMINI.md file", "╭" + "─" * 40 + "╮",
                  "│ > Type your message or @path/to/file │", "╰" + "─" * 40 + "╯"],
-                ["● Ran (git grep foo)", "  ⣾  Running command...", "● [00:01:23] pytest -q", RULE, ">", RULE]]
+                ["● Ran (git grep foo)", "  ⣾  Running command...", "● [00:01:23] pytest -q", RULE, ">", RULE],
+                ["● Ran (git grep foo)", "  ⣾  Running command...", "● [00:01:23] uv run pytest tests/test_ade_common.py tests/test_greenl",
+                 "ight.py -q", RULE, ">", RULE],  # a wrapped tray row: only the layout check sees the spinner
+                ["⏺ Running tests", "✽ Running tests (make test-py)… (3m 12s · ↓ 8.2k tokens)", RULE, "❯ ", *CLAUDE_FOOTER]]
     for screen in running:
         seen, ws = _claude_overlay(screen)
         assert not seen.get("idle_prompt") and ws["next"]["owner"] == "working", (screen, seen, ws)
