@@ -4351,6 +4351,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// Greenlight Center, straight up (a page link, Settings, a notification): the Basement steps aside, no ride.
     /// `from`: the window you switched up from, whose frame Center takes (default: the Basement it replaces).
+    var keysShown = 0  // how often show() handed Center the keys followUp left it (keysOnShow); --uitest's state reads it
     func show(from: NSWindow? = nil) {
         hand(window, from: from ?? (!upstairs && termWindow.isVisible ? termWindow : nil))
         if !upstairs, termWindow.isVisible { stepAside(termWindow); hideFloaters() }
@@ -4360,7 +4361,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         revealOnPaint(window, fluid)
         presentWindow(window)
         placeChat()
-        if keysOnShow { keysOnShow = false; DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) } }  // followUp rang a workspace: j/k act on it
+        if keysOnShow { keysOnShow = false; keysShown += 1; DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) } }  // followUp rang a workspace: j/k act on it
     }
 
     /// The menubar icon and ⌃⌥M: hide the window when it's in front, else bring it up.

@@ -302,7 +302,7 @@ final class UITestServer {
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
                               "age": Date().timeIntervalSince(app.treesAt)] as [String: Any],
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
-                    "keys": UITestServer.responder(app.window, app.fluid), "keysOnShowSeen": UITestServer.keysOnShowSeen, "active": NSApp.isActive,  // who has Center's keys (natively)
+                    "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
@@ -711,7 +711,6 @@ extension UITestServer {
     /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents, the orb's
     /// click, a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
     func press(_ step: String, app: App) -> String? {
-        UITestServer.watchKeys(app)
         func key(_ c: String, _ code: UInt16) {
             guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: 0,
                                            context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code) else { return }
@@ -785,7 +784,7 @@ extension UITestServer {
             guard String(describing: type(of: v)).contains(name) else { todo += v.subviews; continue }
             guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
             let keys = v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }
-            return n < keys.count ? keys[n].convert(keys[n].bounds, to: nil) : nil
+            return keys.indices.contains(n) ? keys[n].convert(keys[n].bounds, to: nil) : nil
         }
         return nil
     }
@@ -795,25 +794,13 @@ extension UITestServer {
     private func openGlance(_ app: App) {
         UITestServer.glanceWin?.orderOut(nil)
         app.glance.update(asked: app.askedWorkspaces)
-        let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in app?.glanceDid(a) })
+        let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in
+            if a != .quiet && a != .answered { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
+            app?.glanceDid(a)
+        })
         let p = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.contentView = host; p.isReleasedWhenClosed = false; p.orderBack(nil)
+        p.contentView = host; p.isReleasedWhenClosed = false; p.ignoresMouseEvents = true; p.orderBack(nil)  // as presentWindow's --uitest windows
         UITestServer.glanceWin = p
-    }
-
-    /// How many times a way up left Center to take the keys on its show (keysOnShow seen raised between two run-loop turns):
-    /// the ring landed mid-ride, before show(); otherwise followUp handed them over at once.
-    static var keysOnShowSeen = 0
-    private static var keysWatch: CFRunLoopObserver?
-    static func watchKeys(_ app: App) {
-        guard keysWatch == nil else { return }
-        var was = false
-        keysWatch = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue | CFRunLoopActivity.beforeTimers.rawValue, true, 0) { [weak app] _, _ in
-            let now = app?.keysOnShow ?? false
-            if now && !was { keysOnShowSeen += 1 }
-            was = now
-        }
-        CFRunLoopAddObserver(CFRunLoopGetMain(), keysWatch, .commonModes)
     }
 
     /// Who has a window's keys: its page (`web` or inside it), a text field or view (the chat composer), the window itself, none.
