@@ -197,13 +197,16 @@ def _try_acquire_any_slot(n_slots: int, browser: bool = False):
 def _open_lock(path):
     # O_APPEND: after the holder's truncate, its line lands at the start, not after a run of NULs
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    st = os.fstat(fd)
-    # never another user's file, nor a hard link someone planted to one of ours (the holder truncates it)
-    if st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+    try:
+        st = os.fstat(fd)
+        # never another user's file, nor a hard link someone planted to one of ours (the holder truncates it)
+        if st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise PermissionError(f"{path} is not this account's own lock file")
+        os.fchmod(fd, 0o600)  # an older one was 0644: another user could open it and hold the lock forever
+        return os.fdopen(fd, "a+")
+    except BaseException:
         os.close(fd)
-        raise PermissionError(f"{path} is not this account's own lock file")
-    os.fchmod(fd, 0o600)  # an older one was 0644: another user could open it and hold the lock forever
-    return os.fdopen(fd, "a+")
+        raise
 
 
 @contextlib.contextmanager
@@ -218,21 +221,21 @@ def host_test_lock(label, slots: int = 1):
         return
     n_slots = max(1, int(slots))
     browser_lock = _is_browser_label(label) and default_lock_slots("make test-py") > 1
-    try:
+    try:  # waiting included: a lock file swapped (or fds run out) mid-queue runs unqueued, never crashes the run
         fh, holder = _try_acquire_any_slot(n_slots, browser=browser_lock)
+        if fh is None:
+            print(f"waiting for another test run on this host ({holder})", file=sys.stderr, flush=True)
+            if n_slots == 1:
+                fh = _open_lock(_lock_path(0, browser=browser_lock))
+                fcntl.flock(fh, fcntl.LOCK_EX)
+            else:
+                while fh is None:
+                    time.sleep(0.25)
+                    fh, _ = _try_acquire_any_slot(n_slots, browser=browser_lock)
     except OSError as e:  # nowhere to keep it: run, unqueued, rather than not at all
         print(f"warning: no host test lock ({e}); running without a queue", file=sys.stderr, flush=True)
         yield
         return
-    if fh is None:
-        print(f"waiting for another test run on this host ({holder})", file=sys.stderr, flush=True)
-        if n_slots == 1:
-            fh = _open_lock(_lock_path(0, browser=browser_lock))
-            fcntl.flock(fh, fcntl.LOCK_EX)
-        else:
-            while fh is None:
-                time.sleep(0.25)
-                fh, _ = _try_acquire_any_slot(n_slots, browser=browser_lock)
     with fh:  # flock: the kernel lets go when the holder dies, so a lock is never stale
         fh.truncate(0)
         fh.write(f"pid {os.getpid()}: {label}\n")
@@ -376,7 +379,7 @@ def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
     return f"pytest [{idx}/{total}] ({preview}{more})"
 
 
-JOB_TIMEOUT = 780  # a hang guard: one shard or pytest batch (up to a quarter of test-py; ~450 s on mini) fits; fires before CI's 15 min
+JOB_TIMEOUT = 780  # a hang guard: one shard or pytest batch (a third or more of test-py; ~450 s on mini) fits; fires before CI's 15 min
 
 
 def run_jobs(jobs, workers, gh):

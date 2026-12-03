@@ -524,8 +524,8 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     assert _gone(int(pidf.read_text())), "the gate's grandchild outlived its timeout"
     assert tryout._run_gate_cmd(repo, "os", ["/nonexistent/gate-binary"])["rc"] == 127
 
-    # the verifier's case: a gate running the real Python runner times out; its jobs live in sessions of their own,
-    # which the gate's group kill can't reach, so the runner must take them down on the gate's SIGTERM
+    # the verifier's case: a gate running the real Python runner times out; the runner and its job both go, and the
+    # detail names the file that hung (the runner's last line on the gate's SIGTERM)
     slow = tmp_path / "slow-tests"
     slow.mkdir()
     jobpid = tmp_path / "job.pid"
@@ -535,6 +535,15 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         nested = tryout._run_gate_cmd(repo, "nested", runner, timeout=8)
     assert nested["rc"] == 124 and jobpid.read_text().strip().isdigit()
     assert _gone(int(jobpid.read_text())), "the runner's test job outlived the gate's timeout"
+    assert "stopped while running:" in nested["detail"] and "test_slow.py" in nested["detail"], nested["detail"]
+    # the same through the cancellable path (several gates at once, fail-fast): SIGTERM first there too
+    import threading
+
+    jobpid.unlink()
+    with mock.patch.dict(os.environ, {"GREENLIGHT_TEST_LOCK": "held"}):
+        par = tryout._run_gate_cmd(repo, "nested-par", runner, timeout=8, cancel_event=threading.Event())
+    assert par["rc"] == 124 and par["timed_out"] and _gone(int(jobpid.read_text()))
+    assert "stopped while running:" in par["detail"] and "test_slow.py" in par["detail"], par["detail"]
     # output that isn't valid UTF-8 (a cut-off character) is a failure with its tail, not a crash
     bad = tryout._run_gate_cmd(repo, "bad-utf8", [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'ok \\xe2\\x9c'); sys.exit(1)"])
     assert bad["rc"] == 1 and bad["detail"].startswith("ok ")

@@ -26,7 +26,6 @@ import re
 import shlex
 import secrets
 import shutil
-import signal
 import subprocess
 import sys
 import tarfile
@@ -396,11 +395,6 @@ def local_gc(root_dir: Path | None = None, max_age_hours: float = DEFAULT_GC_HOU
     return {"ok": True, "removed": removed, "reclaimed_locks": reclaimed_dead, "free_gb": round(usage.free / (1 << 30), 2)}
 
 
-def _kill_proc_group(pid: int) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, signal.SIGKILL)
-
-
 def _read_tail_file(fh: Any, max_bytes: int = 65536) -> str:
     try:
         size = fh.seek(0, os.SEEK_END)
@@ -408,6 +402,14 @@ def _read_tail_file(fh: Any, max_bytes: int = 65536) -> str:
         return fh.read().decode("utf-8", errors="replace")
     except (OSError, ValueError):
         return ""
+
+
+def _stop_group(p: subprocess.Popen) -> None:
+    # SIGTERM first: the runner stops its jobs and says where each was, node closes its browsers (Playwright runs
+    # them in groups of their own, which a SIGKILL of this group never reaches); SIGKILL what's left after 5 s
+    from run_py_tests import _stop_group as stop
+
+    stop(p)
 
 
 def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, str],
@@ -426,11 +428,11 @@ def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, 
         while p.poll() is None:
             if cancel_event.is_set():
                 aborted = True
-                _kill_proc_group(p.pid)
+                _stop_group(p)
                 break
             if time.monotonic() >= deadline:
                 timed_out = True
-                _kill_proc_group(p.pid)
+                _stop_group(p)
                 break
             cancel_event.wait(0.05)
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -438,12 +440,13 @@ def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, 
         secs = round(time.monotonic() - t0, 2)
         if aborted:
             return {"name": name, "ok": False, "rc": 130, "secs": secs, "aborted": True, "detail": "aborted (fail-fast)"}
-        if timed_out:
-            return {"name": name, "ok": False, "rc": 124, "secs": secs, "timed_out": True, "detail": f"timed out after {timeout}s"}
         err_txt, out_txt = _read_tail_file(err_f), _read_tail_file(out_f)
         tail = "\n".join((err_txt or out_txt).strip().splitlines()[-8:])
+        if timed_out:  # the runner's "stopped while running: ..." line is last: which file hung
+            return {"name": name, "ok": False, "rc": 124, "secs": secs, "timed_out": True,
+                    "detail": f"timed out after {timeout}s\n{tail[-200:]}"}
         return {"name": name, "ok": p.returncode == 0, "rc": p.returncode, "secs": secs,
-                "detail": "ok" if p.returncode == 0 else (tail[:240] or f"exit {p.returncode}")}
+                "detail": "ok" if p.returncode == 0 else (tail[-240:] or f"exit {p.returncode}")}
 
 
 def _run_gate_cmd(

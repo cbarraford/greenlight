@@ -314,6 +314,10 @@ def test_lock_refuses_a_planted_hard_link(tmp_path, monkeypatch, capsys):
     with run_py_tests.host_test_lock("t"):
         pass
     assert "no host test lock" in capsys.readouterr().err and mine.read_text() == "keep me\n"
+    fds = len(os.listdir("/dev/fd"))
+    with pytest.raises(PermissionError):  # and the refused file's descriptor is closed
+        run_py_tests._open_lock(tmp_path / "test-run.lock")
+    assert len(os.listdir("/dev/fd")) == fds
 
 
 def test_sigterm_to_the_runner_alone_exits_promptly(tmp_path):
@@ -375,3 +379,28 @@ def test_lock_file_is_private_and_holds_one_line(tmp_path, monkeypatch, capsys):
             pass
     assert lock.stat().st_mode & 0o777 == 0o600
     assert lock.read_bytes() == f"pid {os.getpid()}: two\n".encode()  # no NULs from a truncate without O_APPEND
+
+
+def test_lock_trouble_while_queued_runs_unqueued(tmp_path, monkeypatch, capsys):
+    """The slot is busy; reopening it to wait fails (a planted link, no fds left): run unqueued, don't crash."""
+    import fcntl
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv(run_py_tests.LOCK_ENV, raising=False)
+    monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(tmp_path / "test-run.lock"))
+    holder = run_py_tests._open_lock(tmp_path / "test-run.lock")
+    fcntl.flock(holder, fcntl.LOCK_EX)  # another run holds the only slot
+    real_open, calls = run_py_tests._open_lock, []
+
+    def flaky(path):
+        calls.append(path)
+        if len(calls) > 1:
+            raise PermissionError("swapped while waiting")
+        return real_open(path)
+
+    monkeypatch.setattr(run_py_tests, "_open_lock", flaky)
+    ran = []
+    with run_py_tests.host_test_lock("t"):
+        ran.append(1)
+    holder.close()
+    assert ran and "no host test lock" in capsys.readouterr().err
