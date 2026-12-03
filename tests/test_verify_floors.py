@@ -1,0 +1,162 @@
+"""The verify grade's floors, so a verifier can record its own verdict: a pass needs every required score, every
+required gate run and green, and no defect not marked minor; there is no ungraded pass. Through the real
+verify_grade.evaluate_grade and `greenlight.py verify` paths."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import greenlight
+import verify_grade as vg
+
+ROOT = Path(__file__).resolve().parents[1]
+DIMS = ("goal_fit", "surface_realism", "ergonomics", "proof_completeness")
+SCORES = {d: 4.5 for d in DIMS}
+PY_GATES = [{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}]
+
+
+def grade(**kw):
+    return vg.evaluate_grade(**{"scores": SCORES, "gates": PY_GATES, "tier": "python", **kw})
+
+
+def test_a_full_grade_passes_and_names_its_required_gates():
+    g = grade()
+    assert g["verdict"] == "pass" and g["required_gates"] == ["lint", "test-py"] and g["missing_gates"] == []
+
+
+def test_scores_without_the_tiers_gates_are_uncertain():
+    assert grade(gates=None)["verdict"] == "uncertain"  # every score, nothing run
+    g = grade(gates=[{"name": "lint", "ok": True}])  # python needs test-py too
+    assert g["verdict"] == "uncertain" and g["missing_gates"] == ["test-py"] and "test-py" in g["reason"]
+    full = grade(tier="full", scores={**SCORES, "ux_craft": 4.5})
+    assert full["verdict"] == "uncertain" and {"test-ui", "typecheck", "test-webkit"} <= set(full["missing_gates"])
+    # an unrelated gate doesn't stand in for a required one
+    assert grade(gates=[*PY_GATES[:1], {"name": "bughunt-fuzz", "ok": True}])["verdict"] == "uncertain"
+
+
+def test_no_tier_and_no_declared_gates_is_uncertain():
+    g = grade(tier="")
+    assert g["verdict"] == "uncertain" and "no tier" in g["reason"]
+    assert grade(tier="bogus")["verdict"] == "uncertain"
+
+
+def test_a_producer_declares_its_own_required_gates():
+    web = [{"name": n, "ok": True} for n in ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures")]
+    ux = {**SCORES, "ux_craft": 4.5}
+    names = [g["name"] for g in web]
+    assert grade(tier="web", scores=ux, gates=web, required_gates=names)["verdict"] == "pass"  # web_env's checks, not make targets
+    g = grade(tier="web", scores=ux, gates=web[:1], required_gates=names)
+    assert g["verdict"] == "uncertain" and g["missing_gates"] == names[1:]
+    assert grade(tier="web", scores=ux, gates=web)["verdict"] == "uncertain"  # undeclared: the tier's own (lint, test-js, ...)
+
+
+def test_gates_without_scores_are_not_a_pass():
+    g = grade(scores=None)
+    assert g["verdict"] == "uncertain" and g["missing_dims"] == list(DIMS) and "incomplete rubric" in g["reason"]
+    assert grade(scores=None, tier="docs", gates=[{"name": "lint", "ok": True}])["verdict"] == "uncertain"
+    assert grade(scores=None, requested_verdict="pass")["verdict"] == "uncertain"
+
+
+def test_any_defect_not_marked_minor_fails():
+    for d in ("major: Save loses the draft", "blocker: crash on open", "Save loses the draft"):
+        g = grade(defects=[d])
+        assert g["verdict"] == "fail" and g["blocking_defects"] == 1 and "defect" in g["reason"], d
+    assert grade(defects=["major: x"], requested_verdict="pass")["verdict"] == "fail"
+    for d in ("minor: label is 1px off", "Minor - spacing", "nit: wording", "(minor) copy"):
+        assert grade(defects=[d])["verdict"] == "pass", d
+    assert grade(defects=["minor: a", "major: b"])["blocking_defects"] == 1
+
+
+def test_no_ungraded_pass_but_fail_and_uncertain_may_be_ungraded():
+    assert vg.evaluate_grade(requested_verdict="pass")["verdict"] == "uncertain"
+    assert vg.evaluate_grade(requested_verdict="pass", unproven=["x"])["verdict"] == "uncertain"
+    assert vg.evaluate_grade(requested_verdict="fail")["verdict"] == "fail"
+    assert vg.evaluate_grade(requested_verdict="uncertain")["verdict"] == "uncertain"
+    assert grade(requested_verdict="uncertain")["verdict"] == "uncertain"  # a verifier may hold back a pass
+
+
+def test_the_docs_fasttrack_is_for_code_callers_only(gl_home):
+    lint = [{"name": "lint", "ok": True}]
+    assert vg.evaluate_grade(gates=lint, tier="docs", docs_fasttrack=True)["verdict"] == "pass"
+    assert vg.evaluate_grade(gates=lint, tier="python", docs_fasttrack=True)["verdict"] == "uncertain"  # docs tier only
+    rec = greenlight.verify_record("acme/docs", 1, "auto", sha="abcdef1", gates=lint, tier="docs", provider="docs-fasttrack",
+                                   docs_fasttrack=True, trigger_microtick=False)
+    assert rec["verdict"] == "pass"
+    gf = gl_home / "grade.json"  # the CLI never sets it: a grade file claiming the fast-track is graded like any other
+    gf.write_text(json.dumps({"tier": "docs", "provider": "docs-fasttrack", "gates": lint, "docs_fasttrack": True}))
+    greenlight.verify_cli(["acme/docs", "2", "auto", "--sha", "abcdef1", "--grade-file", str(gf)])
+    assert greenlight.verifications()["acme/docs#2"]["verdict"] == "uncertain"
+
+
+def test_verify_record_grades_a_pass(gl_home):
+    assert greenlight.verify_record("acme/r", 1, "pass", sha="abcdef1", trigger_microtick=False)["verdict"] == "uncertain"
+    rec = greenlight.verify_record("acme/r", 2, "pass", sha="abcdef1", scores=SCORES, tier="python", trigger_microtick=False)
+    assert rec["verdict"] == "uncertain" and rec["grade"]["missing_gates"] == ["lint", "test-py"]
+    rec = greenlight.verify_record("acme/r", 3, "pass", sha="abcdef1", scores=SCORES, gates=PY_GATES, tier="python",
+                                   defects=["major: cancel keeps state"], trigger_microtick=False)
+    assert rec["verdict"] == "fail"
+    rec = greenlight.verify_record("acme/r", 4, "uncertain", sha="abcdef1", summary="needs a prod key", trigger_microtick=False)
+    assert rec["verdict"] == "uncertain" and "grade" not in rec  # an ungraded uncertain stays as given
+
+
+def _cli(home, *args):
+    env = {**os.environ, "GREENLIGHT_HOME": str(home), "GREENLIGHT_NO_MICROTICK": "1"}
+    return subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), "verify", *args],
+                          capture_output=True, text=True, env=env, timeout=60)
+
+
+def test_greenlight_py_verify_refuses_a_bare_pass_and_records_a_graded_one(gl_home):
+    p = _cli(gl_home, "acme/cli", "5", "pass", "--sha", "abcdef1", "--summary", "looks good")
+    assert p.returncode == 2 and "a pass is graded" in p.stderr
+    p = _cli(gl_home, "acme/cli", "5", "pass", "--sha", "abcdef1", *(f"--score={d}=5" for d in DIMS))
+    assert p.returncode == 2  # scores but no grade file: still refused
+    assert not (gl_home / "verify.json").exists()
+
+    p = _cli(gl_home, "acme/cli", "5", "auto", "--sha", "abcdef1", *(f"--score={d}=5" for d in DIMS))
+    assert p.returncode == 0 and json.loads(p.stdout)["verdict"] == "uncertain"  # scores, nothing run
+
+    gf = gl_home / "bundle.json"
+    gf.write_text(json.dumps({"tier": "python", "gates": PY_GATES, "required_gates": ["lint", "test-py"]}))
+    p = _cli(gl_home, "acme/cli", "5", "auto", "--sha", "abcdef1", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS))
+    assert p.returncode == 0 and json.loads(p.stdout)["verdict"] == "pass"
+    p = _cli(gl_home, "acme/cli", "5", "auto", "--sha", "abcdef1", "--grade-file", str(gf), "--defect", "Save loses the draft",
+             *(f"--score={d}=5" for d in DIMS))
+    assert json.loads(p.stdout)["verdict"] == "fail"
+    gf.write_text(json.dumps({"tier": "python", "gates": PY_GATES, "required_gates": ["lint", "test-py", "test-js"]}))
+    p = _cli(gl_home, "acme/cli", "5", "auto", "--sha", "abcdef1", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS))
+    out = json.loads(p.stdout)
+    assert out["verdict"] == "uncertain" and out["grade"]["missing_gates"] == ["test-js"]
+
+
+def test_receipts_recorded_before_the_floors_still_load(gl_home):
+    old = {"acme/old#1": {"sha": "abcdef1", "verdict": "pass", "round": 0, "ts": 1, "summary": "ok", "evidence": "",
+                          "defects": [], "unproven": []},
+           "acme/old#2": {"sha": "abcdef2", "verdict": "pass", "round": 0, "ts": 1, "summary": "graded", "evidence": "",
+                          "defects": [], "unproven": [], "grade": {"average": 4.4, "reason": "all hard gates green",
+                                                                   "computed_verdict": "pass", "missing_dims": []}}}
+    (gl_home / "verify.json").write_text(json.dumps(old))
+    assert greenlight.verify_status("acme/old", 1, "abcdef1")["phase"] == "pass"  # never regraded on read
+    assert greenlight.verify_status("acme/old", 2, "abcdef2")["phase"] == "pass"
+    assert greenlight._check_verify("acme/old", {"iid": 2, "sha": "abcdef2"}) is None
+    greenlight.verify_record("acme/new", 1, "fail", sha="abcdef3", summary="x", trigger_microtick=False)
+    assert set(greenlight.verifications()) == {"acme/old#1", "acme/old#2", "acme/new#1"}  # recording keeps them
+
+
+def test_web_env_and_tryout_bundles_declare_their_required_gates():
+    import web_env
+    ev = web_env.build_evidence({"routes": ["/"], "ports": {}}, "http://x", {"ok": True, "secs": 0.1},
+                                {"ok": True, "shots": [], "console_errors": [], "page_errors": [], "failed_requests": []})
+    assert ev["required_gates"] == list(web_env.WEB_GATES) and {g["name"] for g in ev["gates"]} == set(web_env.WEB_GATES)
+
+
+@pytest.mark.parametrize("tier,gates", [("docs", ["lint"]), ("python", ["lint", "test-py"]),
+                                        ("swift", ["lint", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"]),
+                                        ("macos", ["lint", "macos-test", "macos-snap"]), ("", [])])
+def test_tier_gates_match_the_diff_classifier(tier, gates):
+    assert vg.tier_gates(tier) == gates
+    if tier:  # a one-file diff at that tier asks for at least these
+        f = {"docs": "README.md", "python": "scripts/x.py", "swift": "app/Sources/X.swift", "macos": "Pkg/X.swift"}[tier]
+        assert set(gates) <= set(vg.classify_diff([f])["required_gates"])

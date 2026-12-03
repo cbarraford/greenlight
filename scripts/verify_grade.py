@@ -90,6 +90,8 @@ DIMENSIONS: tuple[dict[str, Any], ...] = (
 DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
+TIERS = frozenset({"docs", "python", *UI_TIERS})
+_MINOR_RE = re.compile(r"\W*(?:minor|nit)\b", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
@@ -144,6 +146,30 @@ def _pick_tier(cats: set[str]) -> str:
     return "docs"
 
 
+def _gates_for(cats: set[str], tier: str) -> list[str]:
+    """The hard gates (make targets) a diff in these categories, at this tier, must run."""
+    gates: list[str] = ["lint"]
+    if "python" in cats or tier == "full":
+        gates.append("test-py")
+    if cats & {"web", "swift"} or tier == "full":
+        gates.extend(["test-js", "test-webkit"])
+    if "swift" in cats or tier == "full":
+        gates.extend(["typecheck", "test-swift", "test-ui"])
+    if "macos" in cats:
+        gates.extend(["macos-test", "macos-snap"])
+    return list(dict.fromkeys(gates))
+
+
+def tier_gates(tier: str) -> list[str]:
+    """The least set of hard gates any diff at `tier` requires ([] for an unknown or empty tier)."""
+    return _gates_for({tier}, tier) if tier in TIERS else []
+
+
+def blocking_defects(defects: Any) -> list[str]:
+    """Defects that block a pass: every one not explicitly marked `minor` or `nit` (untagged ones count as major)."""
+    return [d for d in (str(x).strip() for x in (defects or ())) if d and not _MINOR_RE.match(d)]
+
+
 def classify_diff(files: list[str]) -> dict[str, Any]:
     """Classify changed file paths into a verification tier, required gates, and required rubric dimensions."""
     cats: set[str] = set()
@@ -152,17 +178,8 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
             cats.update(_file_categories(f.strip()))
     cats = cats or {"docs"}
     tier = _pick_tier(cats)
-    has_swift, has_web, has_py, has_macos = "swift" in cats, "web" in cats, "python" in cats, "macos" in cats
-    gates: list[str] = ["lint"]
-    if has_py or tier == "full":
-        gates.append("test-py")
-    if has_web or has_swift or tier == "full":
-        gates.extend(["test-js", "test-webkit"])
-    if has_swift or tier == "full":
-        gates.extend(["typecheck", "test-swift", "test-ui"])
-    if has_macos:
-        gates.extend(["macos-test", "macos-snap"])
-    dedup_gates = list(dict.fromkeys(gates))
+    has_swift, has_web, has_macos = "swift" in cats, "web" in cats, "macos" in cats
+    dedup_gates = _gates_for(cats, tier)
     ux_required = tier in UI_TIERS
     req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (ux_required and d["key"] == "ux_craft")]
     return {
@@ -268,6 +285,28 @@ def normalize_gates(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
+                      req_gates, missing_gates, th, fasttrack):
+    """(verdict, reason) from the grade's parts, worst first. A pass needs every required score and every required gate."""
+    if failed_gates:
+        return "fail", f"hard gate failed: {', '.join(failed_gates[:4])}"
+    if below_floor:
+        return "fail", f"below floor ({th['floor']:g}): " + ", ".join(f"{k}={s:g}" for k, s in below_floor)
+    if blocking:
+        return "fail", f"defect blocks pass ({len(blocking)} not marked minor)"
+    if unp and strict_unproven:
+        return "uncertain", f"unproven gap blocks automerge ({len(unp)} item{'s' if len(unp) != 1 else ''})"
+    if avg is not None and avg < th["pass_avg"]:
+        return "uncertain", f"borderline grade {avg:.2f}/5 (< {th['pass_avg']:g} ship bar)"
+    if missing_dims and not fasttrack:
+        return "uncertain", f"incomplete rubric: missing {', '.join(missing_dims)}"
+    if not req_gates:
+        return "uncertain", "no tier and no required gates: can't tell which hard gates had to run"
+    if missing_gates:
+        return "uncertain", f"required gates not run: {', '.join(missing_gates[:6])}"
+    return "pass", (f"grade {avg:.2f}/5 (all gates green)" if avg is not None else "all hard gates green (docs fast-track)")
+
+
 def evaluate_grade(
     scores: Any = None,
     gates: Any = None,
@@ -277,51 +316,36 @@ def evaluate_grade(
     requested_verdict: str = "auto",
     config: dict[str, Any] | None = None,
     strict_unproven: bool = True,
+    required_gates: Any = None,
+    docs_fasttrack: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate hard gates + rubric scores + unproven gaps into an enforced verdict and scorecard."""
+    """Evaluate hard gates + rubric scores + defects + unproven gaps into an enforced verdict and scorecard.
+    `required_gates` is the evidence producer's own list (tryout's plan, web_env's checks); else the tier's.
+    `docs_fasttrack` (code callers only, never the CLI) lets a docs-tier diff with green gates pass without scores."""
+    req = (requested_verdict or "auto").strip().lower()
+    if req not in ("auto", "pass", "fail", "uncertain"):
+        raise ValueError(f"bad requested verdict {requested_verdict!r}")
     th = thresholds(config)
     norm_scores = normalize_scores(scores)
     norm_gates = normalize_gates(gates)
     unp = [str(u).strip() for u in (unproven or ()) if str(u).strip()]
     defs = [str(d).strip() for d in (defects or ()) if str(d).strip()]
+    blocking = blocking_defects(defs)
     failed_gates = [g["name"] for g in norm_gates if not g["ok"]]
     vals = [(k, v["score"]) for k, v in norm_scores.items()]
     avg = round(sum(s for _, s in vals) / len(vals), 2) if vals else None
     min_dim, min_score = min(vals, key=lambda x: x[1]) if vals else (None, None)
     below_floor = [(k, s) for k, s in vals if s < th["floor"]]
     req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (tier in UI_TIERS and d["key"] == "ux_craft")]
-    missing_dims = [k for k in req_dims if k not in norm_scores] if norm_scores else []
-
-    if failed_gates:
-        computed, reason = "fail", f"hard gate failed: {', '.join(failed_gates[:4])}"
-    elif below_floor:
-        bad = ", ".join(f"{k}={s:g}" for k, s in below_floor)
-        computed, reason = "fail", f"below floor ({th['floor']:g}): {bad}"
-    elif unp and strict_unproven:
-        computed, reason = "uncertain", f"unproven gap blocks automerge ({len(unp)} item{'s' if len(unp) != 1 else ''})"
-    elif avg is not None and avg < th["pass_avg"]:
-        computed, reason = "uncertain", f"borderline grade {avg:.2f}/5 (< {th['pass_avg']:g} ship bar)"
-    elif missing_dims:
-        computed, reason = "uncertain", f"incomplete rubric: missing {', '.join(missing_dims)}"
-    elif avg is not None or norm_gates:
-        computed = "pass"
-        reason = f"grade {avg:.2f}/5 (all gates green)" if avg is not None else "all hard gates green"
-    else:
-        computed = requested_verdict if requested_verdict in ("pass", "fail", "uncertain") else "uncertain"
-        reason = "ungraded verdict"
-
-    req = (requested_verdict or "auto").strip().lower()
-    if req == "auto":
-        verdict = computed
-    elif req == "fail":
-        verdict = "fail"
-    elif req == "uncertain":
-        verdict = "fail" if computed == "fail" else "uncertain"
-    elif req == "pass":
-        # Never allow an agent to rubber-stamp a failed hard gate, sub-floor score, borderline average, or strict unproven gap.
-        verdict = computed if (norm_scores or failed_gates or (unp and strict_unproven and bool(tier))) else "pass"
-    else:
-        raise ValueError(f"bad requested verdict {requested_verdict!r}")
+    missing_dims = [k for k in req_dims if k not in norm_scores]
+    declared = [str(g).strip() for g in (required_gates or ()) if str(g).strip()]
+    req_gates = list(dict.fromkeys(declared)) or tier_gates(tier)
+    ran = {g["name"] for g in norm_gates}
+    missing_gates = [g for g in req_gates if g not in ran]
+    computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
+                                         req_gates, missing_gates, th, docs_fasttrack and tier == "docs" and not vals)
+    # auto and pass both take the computed verdict: nobody rubber-stamps a pass the grade doesn't reach.
+    verdict = "fail" if req == "fail" or computed == "fail" else "uncertain" if req == "uncertain" else computed
 
     return {
         "verdict": verdict,
@@ -334,8 +358,11 @@ def evaluate_grade(
         "failed_gates": failed_gates,
         "below_floor": [{"dim": k, "score": s} for k, s in below_floor],
         "missing_dims": missing_dims,
+        "required_gates": req_gates,
+        "missing_gates": missing_gates,
         "unproven_count": len(unp),
         "defect_count": len(defs),
+        "blocking_defects": len(blocking),
         "thresholds": th,
         "reason": reason,
     }
@@ -415,6 +442,8 @@ def grade_bundle(
         requested_verdict="auto",
         config=config,
         strict_unproven=True,
+        required_gates=bundle.get("required_gates") or info.get("required_gates"),
+        docs_fasttrack=docs_fasttrack,
     )
     if uncalibrated and ev["verdict"] == "pass":
         ev["verdict"] = "uncertain"

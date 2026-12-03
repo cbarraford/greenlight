@@ -1386,7 +1386,7 @@ def _record_tryout_result(record_target: str, sha: str, tier: str, chosen_host: 
         gates=src.get("gates"), tier=tier, runner=bundle.get("runner") or chosen_host,
         scenarios=src.get("scenarios") or (), telemetry=src.get("telemetry"),
         comparisons=src.get("comparisons") or (), provider=str(src.get("provider") or ""),
-        workspace=workspace,
+        workspace=workspace, required_gates=src.get("required_gates") or bundle.get("required_gates"),
     )
 
 
@@ -1556,6 +1556,7 @@ def run_tryout(
             if isinstance(res, dict):
                 gate_cache_store(tree_hash, base_sha, res)
     bundle = _merge_cached_into_bundle(bundle, gates, cached_map)
+    bundle["required_gates"] = list(plan["required_gates"])  # the diff's own, never --gates': a verdict must cover these
 
     bundle["goal"] = goal
     bundle["sha"] = sha

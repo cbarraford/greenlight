@@ -827,6 +827,7 @@ def review_and_grade_patch(
         "diff_files": touched,
         "scores": vg_scores,
         "gates": gates,
+        "required_gates": ["audit_contracts"],  # a patch review's one gate, not the repo's make targets
         "defects": defects,
         "summary": str(payload.get("summary") or ""),
         "grader_provider": actual_reviewer,

@@ -1210,27 +1210,27 @@ def waivable(defects, unproven):
 
 
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
-                      scores, gates, tier, runner, scenarios, telemetry, comparisons, provider):
-    """Build a normalized verification receipt, enforcing rubric thresholds when scores/gates are supplied."""
+                      scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
+                      required_gates=None, docs_fasttrack=False):
+    """Build a normalized verification receipt. Every pass is graded (all required scores and gates, no blocking
+    defect); only a fail or uncertain with no scores or gates is kept as given."""
     import verify_grade
     defs = [d.strip() for d in defects if d and d.strip()]
     unp = [u.strip() for u in unproven if u and u.strip()]
     shots = [s.strip() for s in screenshots if s and s.strip()]
-    graded = bool(scores or gates or verdict == "auto")
+    graded = bool(scores or gates or verdict in ("auto", "pass"))
     grade = None
     final_verdict = verdict
+    grading = {"scores": scores, "gates": gates, "defects": defs, "tier": tier, "config": CONFIG, "strict_unproven": True,
+               "required_gates": required_gates, "docs_fasttrack": docs_fasttrack}
     if graded:
-        grade = verify_grade.evaluate_grade(
-            scores=scores, gates=gates, unproven=unp, defects=defs, tier=tier,
-            requested_verdict=verdict, config=CONFIG, strict_unproven=True,
-        )
+        grade = verify_grade.evaluate_grade(unproven=unp, requested_verdict=verdict, **grading)
         if provider:
             grade["provider"] = str(provider)
         final_verdict = grade["verdict"]
     waived = waivable(defs, unp) if final_verdict == "uncertain" else []
-    if waived and (not graded or verify_grade.evaluate_grade(
-            scores=scores, gates=gates, unproven=(), defects=defs, tier=tier, requested_verdict="auto", config=CONFIG,
-            strict_unproven=True)["verdict"] == "pass"):
+    # a waiver only lifts the gaps off a verdict that is otherwise a graded pass: never an ungraded one
+    if waived and verify_grade.evaluate_grade(unproven=(), requested_verdict="auto", **grading)["verdict"] == "pass":
         final_verdict = "pass"  # its only gaps are ones you waived (config verify.waivers); the receipt keeps them
         if grade:
             grade["reason"] = "pass: every unproven gap matches a waiver (config verify.waivers)"
@@ -1247,7 +1247,7 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         rec["waived"] = waived
     if grade:
         rec["grade"] = {k: grade[k] for k in ("average", "min_score", "lowest_dim", "computed_verdict",
-                                              "failed_gates", "below_floor", "missing_dims", "thresholds", "reason")
+                                              "failed_gates", "below_floor", "missing_dims", "missing_gates", "thresholds", "reason")
                         if k in grade}
         if grade.get("provider"):
             rec["grade"]["provider"] = grade["provider"]
@@ -1316,10 +1316,11 @@ def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
 
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False):
     """Record a verifier's verdict on project#iid at sha (reset: forget it; auto: compute from rubric grade).
     A fail or uncertain after one counts a round; a pass starts over; a verdict on the commit the last one checked
-    replaces it in the same round. Without --evidence, an HTML dossier is written for it. Returns the stored record (None on reset)."""
+    replaces it in the same round. Without --evidence, an HTML dossier is written for it. Returns the stored record (None on reset).
+    A pass is graded like auto (verify_grade.evaluate_grade): short of every required score and gate it files as uncertain."""
     if verdict not in ("pass", "fail", "uncertain", "auto", "reset"):
         raise ValueError(f"bad verdict {verdict!r}: expected pass, fail, uncertain, auto or reset")
     key, f = f"{project}#{iid}", STATE / "verify.json"
@@ -1332,7 +1333,8 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
         prev, rec = vs.pop(key, None) or {}, None
         if verdict != "reset":
             rec = _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
-                                    scores, gates, tier, runner, scenarios, telemetry, comparisons, provider)
+                                    scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
+                                    required_gates=required_gates, docs_fasttrack=docs_fasttrack)
             rec["evidence"] = rec["evidence"] or verify_html(project, iid, rec)
             vs[key] = rec
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -1377,6 +1379,9 @@ def verify_cli(args):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
     gf = _load_grade_file(a.grade_file)
     scores = a.score if a.score else gf.get("scores")
+    if a.verdict == "pass" and not (scores and gf.get("gates")):
+        ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "
+                 "(tryout.py run or web_env.py verify writes one); without them it would only file as uncertain")
     rec = verify_record(
         a.project, a.iid, a.verdict, sha=a.sha,
         summary=a.summary or str(gf.get("summary") or ""),
@@ -1392,6 +1397,7 @@ def verify_cli(args):
         comparisons=gf.get("comparisons") or (),
         provider=str(gf.get("provider") or ""),
         workspace=a.workspace,
+        required_gates=gf.get("required_gates"),
     )
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))
 

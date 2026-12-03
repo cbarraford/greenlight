@@ -515,7 +515,7 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
         summary="docs-only fast-track: all hard gates green",
         gates=bundle.get("gates"), tier="docs", runner=bundle.get("runner") or "local",
         telemetry=bundle.get("telemetry"), provider="docs-fasttrack",
-        workspace=r.get("path") or "",
+        workspace=r.get("path") or "", required_gates=bundle.get("required_gates"), docs_fasttrack=True,
     )
     if not rec or rec.get("verdict") != "pass":
         return None

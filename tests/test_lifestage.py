@@ -192,7 +192,8 @@ def test_builtin_verify_step_places_in_verify_author_check(lifestage_env):
     greenlight.verify_record("acme/checked", 7, "uncertain", sha="def", summary="needs a prod key")
     r = _row(_mr(sha="def"), project="acme/checked")
     assert (r["life"]["at"], r["life"]["suggestion"]["label"]) == ("3.4", "Look at the verification") and "needs a prod key" in r["life"]["do"]
-    greenlight.verify_record("acme/checked", 7, "pass", sha="def")
+    greenlight.verify_record("acme/checked", 7, "pass", sha="def", tier="docs", gates=[{"name": "lint", "ok": True}],
+                             scores={d: 4.5 for d in ("goal_fit", "surface_realism", "ergonomics", "proof_completeness")})
     assert life(_mr(sha="def"))[0] == "5.1"  # passed: on to the merge gate
 
 

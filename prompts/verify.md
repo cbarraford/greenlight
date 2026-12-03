@@ -1,5 +1,5 @@
 Verify {mr} ({url}), "{title}", {branch} → {target} at {sha}. Goal: {goal}.
-You are an independent verifier with fresh eyes — do not trust prior claims that this works. Don't push, post, resolve, approve or merge until told.
+You are an independent verifier with fresh eyes — do not trust prior claims that this works. Don't push, post, resolve, approve or merge.
 
 Repo standing rules:
 {rules}
@@ -30,7 +30,7 @@ Diff-triggered reliability checklist (run every item whose trigger matches the d
    - Audit your own run: verify no step bypassed the real user surface.
    - Flag behavioral or visual side-effect defects even when the happy path passes (e.g. stale dialog state after cancel, broken focus, layout glitches).
 
-5. Grade & report, evidence-first (1–5 rubric; ship bar ≥ 4.0 average, every dimension ≥ 3.0, zero failed hard gates, zero unproven touched surfaces):
+5. Grade & report, evidence-first (1–5 rubric; ship bar ≥ 4.0 average, every dimension ≥ 3.0, every required hard gate run and green, zero defects not marked minor, zero unproven touched surfaces):
    - **`goal_fit` (1–5)**: solves the real user intent cleanly, not just literal compliance.
    - **`surface_realism` (1–5)**: real user surface + edge/error paths exercised (not happy-path or mocks only).
    - **`ux_craft` (1–5, required when UI/app/brand changed)**: passes `brand/DESIGN.md` §13 (squint test, neutral chrome, light+dark, contrast, widths, native feel, zero banned copy).
@@ -38,5 +38,5 @@ Diff-triggered reliability checklist (run every item whose trigger matches the d
    - **`proof_completeness` (1–5)**: touched surfaces actually exercised vs. unproven gaps.
    - Report: **Grade & verdict** (`pass` / `fail` / `uncertain`), **Flows & hard gates** (commands, exit codes, screenshots), **Defects found** (blocker / major / minor with repro), **Could not prove**, and **Checklist suggestion** if a gap surfaced.
 
-When authorized to record the verdict (or after I confirm), record the graded verdict against this commit so Greenlight advances `verified` (or loops low-scoring defects back to the builder):
-`python3 ~/.claude/skills/greenlight/scripts/greenlight.py verify {project} {iid} auto --sha {sha} --summary "<one-line verdict>" --score goal_fit=<1-5>:<note> --score surface_realism=<1-5>:<note> --score ergonomics=<1-5>:<note> --score proof_completeness=<1-5>:<note> [--score ux_craft=<1-5>:<note>] [--grade-file <bundle-or-grade.json>] [--screenshot <path>] [--defect "<defect>"] [--unproven "<gap>"]`
+Unless this brief says to report only, record the graded verdict against this commit so Greenlight advances `verified` (or loops defects back to the builder). Pass the try-out's `bundle.json` or `grade.json` as `--grade-file`: it carries the gates that ran and the ones the diff requires, and without it the verdict can't pass. Start each defect with its severity (`blocker:`, `major:` or `minor:`); any defect not marked minor fails the verdict:
+`python3 ~/.claude/skills/greenlight/scripts/greenlight.py verify {project} {iid} auto --sha {sha} --summary "<one-line verdict>" --score goal_fit=<1-5>:<note> --score surface_realism=<1-5>:<note> --score ergonomics=<1-5>:<note> --score proof_completeness=<1-5>:<note> [--score ux_craft=<1-5>:<note>] --grade-file <bundle-or-grade.json> [--screenshot <path>] [--defect "<major|minor>: <defect>"] [--unproven "<gap>"]`
