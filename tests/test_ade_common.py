@@ -474,6 +474,13 @@ def test_claude_prompt_suggestion_is_not_an_unsent_draft():
     # Claude's footer under the box's bottom rule (permission mode, status line) is never part of a draft
     assert ade_common.draft(["Done.", "─" * 20, "❯ ", "─" * 20, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]) == ""
     assert ade_common.draft(["Done.", "─" * 20, "❯ fix it", "  and the tests", "─" * 20, "  [Opus 5.5] ░░░"]) == "fix it\nand the tests"
+    # a draft's indented continuation that looks like a prompt (an empty quote, ❯, ›) is the draft's own line, not a newer box
+    for mark in (">", "❯", "›"):
+        assert ade_common.draft(["⏺ Done.", "─" * 20, "❯ Please update the tests:", f"  {mark} ", "─" * 20]) == f"Please update the tests:\n{mark}"
+    assert ade_common.draft(["│ > fix tests │", "│   > quoted │", "╰" + "─" * 20 + "╯"]) == "fix tests\n> quoted"
+    # only rows right under the prompt row: after a rule or newer output, an indented prompt is a new box (a picker, a draft)
+    assert ade_common.draft(["❯ /model", "─" * 20, " ❯ 1. Opus", "   2. Sonnet"]) == ""
+    assert ade_common.draft(["❯ sent", "⏺ Done.", "─" * 20, " ❯ real text", "─" * 20]) == "real text"
 
 
 def test_screen_state_agy_working_with_tip_checklist_and_status_bar():
@@ -566,6 +573,10 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
     with mock.patch.object(ade_common, "agent_state", return_value={"state": "finished", "prob": 0.9, "provider": "test"}):
         for quote in (["⏺ Done.", RULE, "❯ Please update the tests:", "  > ", *CLAUDE_FOOTER], ["• Done.", "› Please update the tests:", "  > ", "  ? for shortcuts"]):
             assert _claude_overlay(quote)[0]["idle_prompt"] is False, quote
+    # the same drafts with only the classifier faulted to finished: the real draft read holds the merge for the user
+    for mark in (">", "❯", "›"):
+        seen, ws = _claude_overlay(["⏺ Done.", RULE, "❯ Please update the tests:", f"  {mark} ", *CLAUDE_FOOTER])
+        assert seen["state"] == "unsent_draft" and ws["next"]["owner"] == "me", (mark, seen, ws)
     # a picker row above the footer is a prompt, not an empty box, even when the classifier calls the screen finished
     picker = ["⏺ Which branch should I rebase on?", RULE, "❯ 1. main", "  2. release", *CLAUDE_FOOTER]
     assert not _claude_overlay(picker)[0].get("idle_prompt")
