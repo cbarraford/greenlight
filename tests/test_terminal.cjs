@@ -827,10 +827,11 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   // a tab pressed inside the left edge zone of a scrolled strip and nudged right doesn't auto-scroll toward the left edge
   const ovNames = () => ov.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
   const before = await ovNames(), nb = await ov.evaluate(() => { const bar = $("tabs"); bar.scrollLeft = 400; const r = bar.getBoundingClientRect();
-    return {x: r.left + 12, y: r.top + r.height / 2, sl: bar.scrollLeft} });
-  assert.ok(nb.sl > 0, "the strip is scrolled");
+    return {x: r.left + 12, y: r.top + r.height / 2, sl: bar.scrollLeft, hit: !!document.elementFromPoint(r.left + 12, r.top + r.height / 2)?.closest(".tab")} });
+  assert.ok(nb.sl > 0 && nb.hit, "the strip is scrolled and the press lands on a tab");
   await ov.mouse.move(nb.x, nb.y); await ov.mouse.down(); await ov.mouse.move(nb.x + 6, nb.y, {steps: 3}); await ov.waitForTimeout(300); await ov.mouse.up();
   assert.deepEqual(await ovNames(), before, "a nudge away from the edge zone moves nothing");
+  assert.equal(await ov.evaluate(() => $("tabs").scrollLeft), nb.sl, "and nothing scrolls");
   await ov.evaluate(() => { $("tabs").scrollLeft = $("tabs").scrollWidth });
   const t14b = await (await ov.$('#tabs .tab:has(.nm:text-is("t14"))')).boundingBox();
   const barB = await (await ov.$("#tabs")).boundingBox();
