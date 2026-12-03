@@ -110,6 +110,48 @@ with mock.patch.object(dash, "transcript_files", return_value=[(Path(d, "s.jsonl
     assert dash.pending_questions("/w")[0]["question"] == "Which?"
     Path(d, "s.jsonl").write_text(json.dumps(Q) + "\n" + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "q1"}]}}) + "\n")
     assert dash.pending_questions("/w") is None
+# a pending question is read from the transcript's tail; a line cut by the seek is skipped
+with mock.patch.object(dash, "PENDING_TAIL", 64):
+    big = Path(d, "big.jsonl")
+    big.write_text("x" * 200 + "\n" + json.dumps(Q) + "\n")
+    with mock.patch.object(dash, "transcript_files", return_value=[(big, "claude")]):
+        assert dash.pending_questions("/w") is None  # the question's own line is longer than the tail: cut, never half-parsed
+    big.write_text(json.dumps({"pad": "y" * 200}) + "\n" + json.dumps({"type": "x"}) + "\n")
+    with big.open("rb") as fh:
+        assert dash._tail_lines(fh) == ['{"type": "x"}']
+# answering every question of a picker at once (#answer-sheet)
+B = [{"header": "Backoff", "question": "How?", "keys": ["1"], "labels": ["Exponential"]},
+     {"header": "Tests", "question": "Which?", "keys": ["1", "2"], "labels": ["Unit", "Integration"], "multi": True},
+     {"header": "Other", "question": "Anything else?", "keys": [], "labels": [], "text": "Ship\nit"}]
+assert dash.clean_batch([]) is None and dash.clean_batch("x") is None and dash.clean_batch([{"keys": ["1"]}]) is None  # an answer needs a label or text
+assert dash.clean_batch([{"keys": ["0", "x", "3"], "labels": ["A"]}])[0]["keys"] == ["3"]
+assert dash.batch_text(dash.clean_batch(B)) == "Answers to your questions. Backoff: Exponential. Tests: Unit, Integration. Other: Ship it."
+assert dash._answered_tabs(["x", "←  ☒ Repo  ☐ Mechanism  ✔ Submit  →"]) == 1 and dash._answered_tabs(["❯ 1. a"]) is None
+TAB0 = ["←  ☐ Repo  ☐ Mechanism  ✔ Submit  →", "│ Which repo?", "❯ 1. api", "  2. greenlight"]
+TAB1 = ["←  ☒ Repo  ☐ Mechanism  ✔ Submit  →", "│ How?", "❯ 1. Hook", "  2. Settings"]
+REVIEW = ["←  ☒ Repo  ☒ Mechanism  ✔ Submit  →", "Review your answers", "❯ 1. Submit answers", "  2. Cancel"]
+two = [{"header": "Repo", "keys": ["2"], "labels": ["greenlight"]}, {"header": "Mechanism", "keys": ["1"], "labels": ["Hook"]}]
+with mock.patch.object(dash, "waiting_term", return_value=({}, {"stateStartedAt": 4}, "t1", {"draft": "", "tail": TAB0})), \
+        mock.patch.object(dash.greenlight, "history_file", return_value=hist), mock.patch.object(dash.time, "sleep"), \
+        mock.patch.object(dash, "_tail", side_effect=[TAB0, TAB1, REVIEW, ["❯"]]), mock.patch.object(dash.greenlight, "orca") as o:
+    assert dash.answer_batch("ws", two) == {"ok": True, "since": 4, "via": "keys"}
+    assert [c.args[-1] for c in o.call_args_list] == ["2", "1", "1"]  # each pick, then Submit answers
+    assert "Repo: greenlight. Mechanism: Hook." in hist.read_text()
+# Submit went but the picker didn't close: an error, never a second answer by text
+with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": TAB0})), \
+        mock.patch.object(dash.time, "sleep"), mock.patch.object(dash, "_tail", side_effect=[TAB0, TAB1, REVIEW]), \
+        mock.patch.object(dash, "_picker_closed", return_value=False), mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca"):
+    assert "didn't close" in dash.answer_batch("ws", two)["error"] and not an.called
+# a picker that doesn't move as expected, or a multi-select answer: Esc, then every answer as one line
+with mock.patch.object(dash, "waiting_term", return_value=({}, {"stateStartedAt": 4}, "t1", {"draft": "", "tail": TAB0})), \
+        mock.patch.object(dash.time, "sleep"), mock.patch.object(dash, "_tail", return_value=TAB0), \
+        mock.patch.object(dash, "answer", return_value={"ok": True, "since": 4}) as an, mock.patch.object(dash.greenlight, "orca"):
+    assert dash.answer_batch("ws", two)["via"] == "text" and an.call_args.args[1].startswith("Answers to your questions. Repo: greenlight.")
+    an.reset_mock()
+    assert dash.answer_batch("ws", B)["via"] == "text" and "Tests: Unit, Integration." in an.call_args.args[1]
+with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "half", "tail": TAB0})):
+    assert "unsent" in dash.answer_batch("ws", two)["error"]
+assert dash.answer_batch("ws", [{"keys": ["1"]}]) == {"error": "no answers to send"}
 # console run: never a second agent on a busy tree, never over an unanswered question
 from unittest import mock
 for st, word in (("working", "working"), ("waiting", "waiting")):
@@ -990,6 +1032,25 @@ with mock.patch.object(sys, "argv", ["dash.py", "turn", "bad;session"]), mock.pa
         pass
 print("turn ok")
 
+# `dash.py ask --suggest` / `answer --batch`: the flags reach ask_user and answer_batch; a bad batch is an error, never a crash
+def _cli(argv, stdin=""):
+    out = _io.StringIO()
+    with mock.patch.object(sys, "argv", ["dash.py", *argv]), mock.patch.object(sys, "stdin", _io.StringIO(stdin)), mock.patch.object(sys, "stdout", out):
+        dash.main()
+    return json.loads(out.getvalue())
+with mock.patch.object(dash, "ask_user", return_value={"name": "ws", "kind": "prompt", "options": []}) as _au:
+    assert _cli(["ask", "ws", "--suggest"])["kind"] == "prompt" and _au.call_args.kwargs["suggest"] is True
+    _cli(["ask", "ws"]); assert _au.call_args.kwargs["suggest"] is False
+with mock.patch.object(dash, "answer_batch", return_value={"ok": True, "via": "keys"}) as _ab:
+    assert _cli(["answer", "ws", "--batch"], json.dumps({"answers": [{"keys": ["1"], "labels": ["A"]}]})) == {"name": "ws", "ok": True, "via": "keys"}
+    assert _ab.call_args.args == ("ws", [{"keys": ["1"], "labels": ["A"]}])
+    assert _cli(["answer", "ws", "--batch"], "not json") == {"name": "ws", "error": "no answers to send"}
+    assert _cli(["answer", "ws", "--batch"], "[1]") == {"name": "ws", "error": "no answers to send"}
+    assert _cli(["answer", "ws", "--batch"], "") == {"name": "ws", "error": "empty answer"}
+with mock.patch.object(dash, "answer", return_value={"ok": True}) as _an:
+    assert _cli(["answer", "ws", "--chat"], "why?") == {"name": "ws", "ok": True} and _an.call_args.kwargs["chat"] is True
+print("ask/answer cli ok")
+
 # `dash.py trees` includes live Basement tmux agent pane states (`panes`) and configured agents, tolerating tmux failures
 with mock.patch.object(ade_basement, "pane_states", return_value={"mc-a": {"state": "done", "title": "✳ Done"}}):
     assert dash.basement_panes() == {"mc-a": {"state": "done", "title": "✳ Done"}}
@@ -1440,8 +1501,9 @@ with mock.patch.object(dash, "waiting_term", return_value="no waiting agent"):
 with mock.patch.object(dash, "waiting_term", return_value=({"path": "/tmp"}, {"state": "done", "lastAssistantMessage": "All set!"}, None, {})):
     assert dash.ask_user("ws1") == {"name": "ws1", "question": "All set!", "kind": "prompt", "options": []}
 with mock.patch.object(dash, "waiting_term", return_value=({"path": "/tmp"}, {"state": "waiting", "lastAssistantMessage": "Deploy now?"}, None, {"tail": []})), \
-     mock.patch.object(dash, "ask", return_value='["Yes, deploy", "Hold off"]'):
-    _au = dash.ask_user("ws1")
+     mock.patch.object(dash, "ask", return_value='["Yes, deploy", "Hold off"]') as _m:
+    assert dash.ask_user("ws1") == {"name": "ws1", "question": "Deploy now?", "kind": "prompt", "options": [], "suggest": True} and not _m.called  # never waits on the model
+    _au = dash.ask_user("ws1", suggest=True)
     assert _au["kind"] == "prompt" and [o["label"] for o in _au["options"]] == ["Yes, deploy", "Hold off"]
 
 # Folded from #258: task repos + repo-remove in settings

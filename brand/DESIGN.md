@@ -779,6 +779,9 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - A status shows once per row: under "Needs you" there is no pill. The preview sits on the results' plane behind a hairline and shows only what the row lacks: its kind, a few facts (a value wraps to two lines), then the last lines in a `bg.sunken` well that hugs them.
   - **No animation on open:** it's frequent and keyboard-driven, so it appears instantly.
   - Empty state: "No matches for "…"", plus one suggestion.
+- **Answer sheet** (an agent waiting on you): the header counts who else is waiting, with a next button (J).
+  - Options are 44-tall rows, each with its keycap (§10.5); a digit picks. One question: a pick sends it. Several, or one multi-select: a tab per question and Review, a one-of pick opens the next, and one primary, Send answers (⌘↵), when all have an answer.
+  - Sending moves straight on to the next agent waiting; a line on top says sending, sent, or not delivered with Retry. Options load as skeleton rows under the question, which shows at once.
 - **Ask, New workspace, Projects, Colours, Diff, Delete** are all this recipe.
   - The Colours dialog edits theme inputs (§2.5): neutral hue slider, accent picker, contrast. A live mini-preview shows the dashboard and sidebar in light and dark side by side.
   - Delete lists what will be lost, then a two-step danger confirm.

@@ -781,10 +781,10 @@ svg[data-icon="working"]{animation:spin .9s linear infinite}
 .abox .afq{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
 .aq{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;white-space:pre-wrap;max-height:40vh;overflow:auto;max-width:68ch}
 .afull summary{display:flex;align-items:center;gap:var(--sp-1);list-style:none;font-size:var(--fs-2);color:var(--text2)}.afull summary::-webkit-details-marker{display:none}.afull[open] summary .ic{transform:rotate(90deg)} .afull .aq{margin-top:var(--sp-2);font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
-.aopts{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:var(--sp-2)}
+.aopts{display:flex;flex-direction:column;gap:var(--sp-1)}
 .ahint{font-size:var(--fs-2);line-height:var(--lh-2);font-weight:500;color:var(--text2);margin-bottom:calc(-1 * var(--sp-1))}
 .aopts .ot{display:flex;flex-direction:column;gap:2px;flex-grow:1;min-width:0} .aopts .osend{display:flex;align-items:center;gap:var(--sp-1);flex-shrink:0;font-size:var(--fs-2);font-weight:600;color:var(--accent-fg)}
-.aopts button{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--card);border:1px solid var(--line);color:var(--text);text-align:left;font:inherit;font-size:var(--fs-3);line-height:var(--lh-3);max-width:100%;transition:transform var(--t-press) var(--ease)}
+.aopts button{display:flex;align-items:center;gap:var(--sp-3);min-height:44px;padding:var(--sp-2) var(--sp-3);border-radius:var(--ds-radius-sm);background:transparent;border:1px solid var(--ds-border-subtle);color:var(--text);text-align:left;font:inherit;font-size:var(--fs-3);line-height:var(--lh-3);max-width:100%;transition:transform var(--t-press) var(--ease)}
 .aopts button:hover:not(:disabled){border-color:var(--line-hover);background:var(--fill)}
 .aopts button:active:not(:disabled){background:var(--fill-active);transform:scale(.98)}
 .aopts button.on{border-color:var(--accent);background:var(--accent-subtle)}
@@ -808,6 +808,45 @@ svg[data-icon="working"]{animation:spin .9s linear infinite}
 .areply .btn{height:40px;font-weight:600}
 .areply .btn.primary{height:40px} .areply textarea::placeholder,.areply input::placeholder,.pclar input::placeholder{color:var(--faint);opacity:1}
 .ast{font-size:var(--fs-2);color:var(--text3)} .ast.err{color:var(--red-ink)}
+/* the answer sheet, DESIGN.md §10.15: keycaps on every option (§10.5 kbd), a tab per question, Review, one Send answers */
+.abox kbd,.sheet .awaitn kbd{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 var(--ds-space-4);box-sizing:border-box;border-radius:var(--ds-radius-xs);border:1px solid var(--ds-border-default);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+#main .abox kbd{display:none}  /* the digits are the sheet's keys: on the workspace page they'd promise nothing */
+.abox .btn.primary kbd{border-color:currentColor;color:inherit;opacity:.8}
+.aopts button:disabled kbd{color:var(--ds-fg-faint);border-color:var(--ds-border-subtle)}
+.aopts .osend{color:var(--ds-fg-muted);font-weight:500} .aopts button:hover:not(:disabled) .osend,.aopts button:focus-visible .osend{color:var(--ds-fg-default)}
+.aopts.chips{flex-direction:row;flex-wrap:wrap;gap:var(--sp-2)} .aopts.chips button{min-height:28px;padding:0 var(--sp-3);gap:var(--sp-2)} .aopts.chips .osend{display:none}
+.aopts .lt{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
+.aopts .tag{flex-shrink:0;height:18px;padding:0 6px;border-radius:var(--ds-radius-xs);border:1px solid var(--ds-border-subtle);display:inline-flex;align-items:center;font:var(--ds-type-label-sm);color:var(--ds-fg-muted)}
+.aopts .mark{flex-shrink:0;width:16px;height:16px;box-sizing:border-box;border-radius:var(--ds-radius-full);border:1.5px solid var(--ds-border-hover);display:flex;align-items:center;justify-content:center;color:var(--ds-accent-on-solid)}
+.aopts .mark.box{border-radius:var(--ds-radius-xs)} .aopts .mark i{width:6px;height:6px;border-radius:var(--ds-radius-full);background:var(--ds-accent-on-solid)}
+.aopts button.on .mark{background:var(--ds-accent-solid);border-color:var(--ds-accent-solid)}
+.aopts.pick button.on{background:var(--ds-accent-subtle);border-color:var(--ds-accent-ring)}
+.atabs{display:flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap}
+.atab{height:28px;padding:0 var(--sp-2);border-radius:var(--ds-radius-sm);border:0;background:transparent;color:var(--ds-fg-muted);display:inline-flex;align-items:center;gap:6px;font:var(--ds-type-label);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.atab:hover{color:var(--ds-fg-default)} .atab.on{background:var(--ds-element-active);color:var(--ds-fg-default)}
+.atab .n{color:var(--ds-fg-faint);font-variant-numeric:tabular-nums} .atab .ck{color:var(--ds-accent-fg)}
+.atabs .akeys{margin:0 0 0 auto;display:inline-flex;align-items:center;gap:var(--sp-1);font:var(--ds-type-caption)}
+.abq{display:flex;flex-direction:column;gap:var(--sp-2)}
+.aother{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-1) var(--sp-1) var(--sp-1) 13px}
+.aother input{flex-grow:1;min-width:0;height:32px;padding:0 var(--sp-3);border-radius:var(--ds-radius-sm);border:1px solid var(--ds-border-default);background:var(--ds-bg-surface);color:var(--ds-fg-default);font:var(--ds-type-body)}
+.aother input:hover{border-color:var(--ds-border-hover)} .aother input:focus{border-color:var(--ds-accent-ring)} .aother input::placeholder{color:var(--ds-fg-faint);opacity:1}
+.arev{display:flex;flex-direction:column;gap:var(--sp-1)}
+.arow{display:grid;grid-template-columns:96px minmax(0,1fr) auto;align-items:start;column-gap:var(--sp-3);padding:var(--sp-2);border-radius:var(--ds-radius-sm)}
+.arow:hover{background:light-dark(var(--ds-element-rest),var(--ds-element-hover))} .arow .ah{font:var(--ds-type-label);line-height:19px;color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arow .aval{display:flex;flex-direction:column;gap:2px;min-width:0} .arow .aqq{font:var(--ds-type-label);font-weight:400;color:var(--ds-fg-muted)}
+.arow b{font:var(--ds-type-body-copy);font-weight:600;color:var(--ds-fg-default);overflow-wrap:anywhere} .arow b.miss{font-weight:400;color:var(--ds-fg-muted)}
+.afoot2{display:flex;align-items:center;gap:var(--sp-2);padding-top:var(--sp-3);border-top:1px solid var(--ds-border-subtle)}
+.afoot2 .acount{margin-left:auto;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.sheet #ahead:focus-visible{box-shadow:none}  /* where the sheet's keys wait (tabindex -1, never tabbed to): no ring round the title */
+.sheet .awaitn{font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.anote{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);border-radius:var(--ds-radius-md);background:light-dark(var(--ds-element-rest),var(--ds-element-hover));font:var(--ds-type-body);color:var(--ds-fg-default)}  /* dark: element.rest is the sheet's own grey */
+.anote .ic{flex-shrink:0;color:var(--ds-fg-muted)} .anote .ic.spin{color:var(--ds-status-working-fg);animation:spin 1s linear infinite}
+.anote .anm{flex-grow:1;min-width:0} .anote.bad{background:var(--ds-status-crashed-bg)} .anote.bad .ic{color:var(--ds-status-crashed-fg)}
+.askel{display:flex;gap:var(--sp-2)} .askel i{display:block;height:28px;width:120px;border-radius:var(--ds-radius-sm);background:light-dark(var(--ds-element-rest),var(--ds-element-hover))}
+.askel.rows{flex-direction:column;gap:var(--sp-1)} .askel.rows i{width:auto;height:44px}
+.askel.chips i:nth-child(2){width:156px} .askel.chips i:nth-child(3){width:96px}
+.asug{display:flex;flex-direction:column;gap:var(--sp-2)} .asug .ahint{display:inline-flex;align-items:center;gap:var(--sp-1);margin:0}
+@media (prefers-reduced-motion: reduce){.anote .ic.spin{animation:none}}
 /* "Chat about this" (DESIGN.md §10.17): you, a right-aligned element.rest bubble; the agent, full width; both body-copy */
 .athread{display:flex;flex-direction:column-reverse;gap:var(--sp-2);max-height:40vh;overflow:auto;padding-bottom:var(--sp-2);border-bottom:1px solid var(--hair)}
 .athread p{margin:0;font:var(--ds-type-body-copy);letter-spacing:var(--ds-type-body-copy-track);white-space:pre-wrap;overflow-wrap:anywhere;max-width:var(--ds-layout-measure);color:var(--text2)}
@@ -2553,7 +2592,7 @@ function askState(p){
   const a = p.agent, st = ui.ask[p.name], key = [a.state, a.since, a.last].join("|");  // since: an agent can ask again with no text in between
   if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending))) {  // never mid-send: the reply keeps its place in the chat
+  if ((a.state === "waiting" || reply) && (!st || (st.key !== key && (!st.loading || st.pre) && !st.sending))) {  // pre: a prefetch for an older question gives way  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
     ui.ask[p.name] = {key, loading: true, resp: null, draft: st ? st.draft : "", chat};
     post({cmd: "ask", name: p.name});  // a reply too: the stream cuts the agent's message to 400 characters
@@ -2567,14 +2606,135 @@ function askState(p){
    "done" as well as "waiting" (chatOn). You answer by choosing an option when the agent asks again, or by just saying it.
    Choosing an option, End chat, a permission prompt, the agent crashing, or a long stretch of work (CHAT_KEEP) ends the chat. */
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
-function sendAnswer(name, text, said){  // said: in a chat, the agent's messages this one replies to
+function sendAnswer(name, text, said, batch, shown){  // said: in a chat, the agent's messages this one replies to; batch: every question of a picker at once; shown: what to call it (an option's label, not its key)
   const st = ui.ask[name];
   if (!st || st.sending || !String(text).trim()) return;
-  st.sending = true; st.err = null; st.failed = false; st.sentText = text; st.pend = said ? [...said, {who: "you", text}] : null;
+  st.sending = true; st.err = null; st.failed = false; st.sentText = text; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
-  post({cmd: "answer", name, text, ...(said && {chat: true})}); render();
+  post({cmd: "answer", name, text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true})});
+  if (p && !said) moveOn(name, batch ? `${batch.length} answers` : `“${short(shown || text, 60)}”`);
+  render();
+}
+/* After an answer goes, the sheet moves straight on to the next agent that needs you, and a line on top says where the answer
+   is: sending, sent, or not delivered (Retry). The last one waiting stays to show "Sent" and closes as before. */
+function waitingQueue(){ return arr(ui.snap && ui.snap.pucks).filter(p => asking(p) && !ui.acting[p.name]).sort((a, b) => (waitMins(b) ?? 0) - (waitMins(a) ?? 0)) }  // oldest question first
+function nextWaiting(name){
+  const all = waitingQueue(), i = all.findIndex(p => p.name === name);
+  return (i < 0 ? all : all.slice(i + 1).concat(all.slice(0, i))).find(p => p.name !== name) || null;
+}
+function moveOn(name, what){
+  const next = nextWaiting(name); if (!next) return;
+  ui.answerNote = {name, what, state: "sending"}; ui.answering = next.name; ui.afull = false; ui.answerAt = Date.now();
+}
+const NOTE_ICON = {sending: "working", sent: "done", failed: "crashed"};
+function answerNoteEl(){
+  const n = ui.answerNote; if (!n || n.name === ui.answering) return null;
+  const bad = n.state === "failed";
+  return h("div", {class: "anote" + (bad ? " bad" : ""), role: "status"},
+    icon(NOTE_ICON[n.state] || "done", 16, "ic" + (n.state === "sending" ? " spin" : "")),
+    h("span", {class: "anm"}, bad ? `${n.name} didn't get ${n.what}: ${short(String(n.err || ""), 160).replace(/\.$/, "")}.` : n.state === "sending" ? `Sending ${n.what} to ${n.name}…` : `Sent ${n.what} to ${n.name}.`),
+    bad ? h("button", {type: "button", class: "btn sm", onclick: () => { const st = ui.ask[n.name]; if (!st) return; ui.answerNote = {...n, state: "sending", err: null}; sendAnswer(n.name, st.sentText, null, st.batch); document.getElementById("ahead")?.focus() }}, "Retry") : null);
+}
+/* Several questions in one picker (Claude Code's AskUserQuestion, agy's ask_question; or one multi-select): a tab each, then
+   Review and one Send answers (dash.py answer --batch). A pick on a one-of question opens the next. Digits pick, ←/→ move, ⌘↵ sends. */
+function qOpts(q){ return arr(q.options).map(o => typeof o === "string" ? {label: o, detail: ""} : {label: String((o && o.label) || ""), detail: String((o && o.description) || "")}).filter(o => o.label) }
+function batchQs(st){
+  const rs = st.resp || {}, qs = arr(rs.questions).filter(q => q && q.question && qOpts(q).length).slice(0, 4);
+  return rs.kind === "menu" && !st.chat && (qs.length > 1 || (qs.length === 1 && !!qs[0].multiSelect)) ? qs : null;
+}
+const bState = st => st.b ||= {step: 0, picks: {}, other: {}};
+const bOther = (b, i) => String(b.other[i] || "").trim();
+const bDone = (b, i) => arr(b.picks[i]).length > 0 || !!bOther(b, i);
+const qHead = (q, i) => String(q.header || `Question ${i + 1}`);
+const REC = /\s*\(Recommended\)$/;  // Claude Code's mark on its default: a tag on the row, not part of the answer's name
+function bPick(st, qs, i, j){
+  const b = bState(st), had = arr(b.picks[i]);
+  if (st.sending) return;
+  if (qs[i].multiSelect) b.picks[i] = had.includes(j) ? had.filter(x => x !== j) : [...had, j].sort((x, y) => x - y);
+  else { b.picks[i] = [j]; b.other[i] = ""; b.step = i + 1 }  // one pick opens the next question, or Review
+  bNext();
+}
+function bNext(){  // the keys stay the sheet's: never in the next question's Something else…, nor on the body (WebKit's click takes no focus)
+  render(); const ae = document.activeElement;
+  if (!ae || ae.id === "aother" || !ae.closest(".sheet")) document.getElementById("ahead")?.focus({preventScroll: true});
+}
+function bSend(p, st, qs){
+  const b = bState(st);
+  if (st.sending || (st.sent && asking(p)) || !qs.every((q, i) => bDone(b, i))) return;
+  sendAnswer(p.name, `${qs.length} answers`, null, qs.map((q, i) => { const os = qOpts(q), ps = arr(b.picks[i]).filter(j => os[j]);
+    return {header: String(q.header || ""), question: String(q.question), keys: ps.map(j => String(j + 1)), labels: ps.map(j => os[j].label.replace(REC, "")), text: bOther(b, i), multi: !!q.multiSelect} }));
+}
+function chatButton(st, busy){
+  return h("button", {type:"button", class:"btn sm", id:"achat", disabled: busy, title:"Talk the question over with the agent before you answer it",
+    onclick: () => { st.chat = {thread: [], at: Date.now()}; render(); const t = document.getElementById("areply"); if (t) t.focus() }}, icon("chat", 13), "Chat about this");
+}
+function batchBox(p, st, qs, onPage){
+  const b = bState(st), a = p.agent, n = qs.length, step = Math.min(b.step, n), busy = !!st.sending || (!!st.sent && asking(p));
+  const done = qs.filter((q, i) => bDone(b, i)).length, mins = a.since ? Math.round((Date.now() - since(a.since)) / 60000) : null;
+  const tab = (label, i, lead) => h("button", {type: "button", role: "tab", class: "atab" + (i === step ? " on" : "") + (i < n && bDone(b, i) ? " done" : ""), "aria-selected": String(i === step),
+    onclick: () => { b.step = i; render() }}, lead, label);
+  return h("div", {class: "abox batch"},
+    h("div", {class: "shd"}, onPage ? null : statusPill("wait", "Needs you"), agentAv(a.type, 12, "av sm"),
+      h("small", {style: "flex-grow:1"}, `${agentMeta(a.type).name} asked ${n === 1 ? "a question" : n + " questions"}`, mins != null ? h("span", {class: "el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
+    h("div", {class: "atabs", role: "tablist", "aria-label": "Questions"},
+      qs.map((q, i) => tab(qHead(q, i), i, bDone(b, i) ? icon("check", 12, "ic ck") : h("span", {class: "n"}, String(i + 1)))),
+      tab("Review", n, null),
+      onPage ? null : h("span", {class: "ahint akeys"}, h("kbd", {}, "←"), h("kbd", {}, "→"), " to move")),
+    step < n ? batchQuestion(st, qs, step) : batchReview(st, qs),
+    h("div", {class: "afoot2"},
+      st.resp.chat ? chatButton(st, busy) : null,
+      h("span", {class: "acount"}, `${done} of ${n} answered`),
+      h("button", {type: "button", class: "btn primary", id: "asend", disabled: busy || done < n, onclick: () => bSend(p, st, qs)},
+        st.sending ? "Sending…" : "Send answers", onPage ? null : h("kbd", {}, "⌘↵"))),
+    st.err ? h("div", {class: "ast err"}, st.err) : st.sent && asking(p) ? h("div", {class: "ast"}, `Sent ${n} answers. Waiting for the agent to pick them up…`) : null);
+}
+function batchQuestion(st, qs, i){
+  const b = bState(st), q = qs[i], os = qOpts(q), mine = arr(b.picks[i]), multi = !!q.multiSelect, busy = !!st.sending;
+  return h("div", {class: "abq", role: "tabpanel"},
+    h("p", {class: "aq", id: "aq"}, String(q.question)),
+    h("span", {class: "ahint", id: "ahint"}, multi ? "Pick any that apply" : i < qs.length - 1 ? "Pick one, and the next question opens" : "Pick one, then send"),
+    h("div", {class: "aopts pick", role: "group", "aria-describedby": "ahint"}, os.map((o, j) => { const on = mine.includes(j);
+      return h("button", {type: "button", class: on ? "on" : null, "aria-pressed": String(on), disabled: busy, onclick: () => bPick(st, qs, i, j)},
+        h("kbd", {}, String(j + 1)),
+        h("span", {class: "ot"}, h("span", {class: "lt"}, h("b", {class: "lbl"}, o.label.replace(REC, "")), REC.test(o.label) ? h("span", {class: "tag"}, "Recommended") : null),
+          o.detail ? h("span", {class: "det"}, o.detail) : null),
+        h("span", {class: "mark" + (multi ? " box" : ""), "aria-hidden": "true"}, on ? (multi ? icon("check", 12) : h("i")) : null)) })),
+    h("label", {class: "aother"}, h("kbd", {}, String(os.length + 1)),
+      h("input", {id: "aother", type: "text", placeholder: "Something else…", "aria-label": `${qHead(q, i)}: something else`, value: b.other[i] || "", disabled: busy,
+        oninput: e => { const was = !!bOther(b, i); b.other[i] = e.target.value; if (!multi && e.target.value.trim()) b.picks[i] = []; if (was !== !!bOther(b, i)) render() },
+        onkeydown: e => { if (e.key === "Enter" && !e.isComposing && !e.metaKey && !e.ctrlKey && bDone(b, i)) { e.preventDefault(); b.step = i + 1; bNext() } }})));
+}
+function batchReview(st, qs){
+  const b = bState(st);
+  return h("div", {class: "abq", role: "tabpanel"},
+    h("p", {class: "aq", id: "aq"}, "Check your answers"),
+    h("div", {class: "arev"}, qs.map((q, i) => { const os = qOpts(q), ok = bDone(b, i);
+      const val = [...arr(b.picks[i]).filter(j => os[j]).map(j => os[j].label.replace(REC, "")), ...(bOther(b, i) ? [bOther(b, i)] : [])].join(", ");
+      return h("div", {class: "arow"}, h("span", {class: "ah"}, qHead(q, i)),
+        h("span", {class: "aval"}, h("span", {class: "aqq"}, String(q.question)), h("b", {class: ok ? null : "miss"}, ok ? val : "Not answered yet")),
+        h("button", {type: "button", class: "btn sm", onclick: () => { b.step = i; render() }}, ok ? "Change" : "Answer")) })));
+}
+/* the sheet's keys, on the sheet itself (never the window): digits pick (a one-question picker or a reply sends at once, as a
+   click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
+function answerKeys(e){
+  const p = ui.answering && puckOf(ui.answering); if (!p || e.altKey) return;
+  const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) ? batchQs(st) : null, b = qs && bState(st);
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
+  if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
+  if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return render() }
+  if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
+  if (!/^[1-9]$/.test(e.key) || e.repeat || Date.now() - (ui.answerAt || 0) < 400) return;  // a held key or a double tap never answers the agent that just came up
+  const d = +e.key;
+  if (qs) {
+    if (b.step >= qs.length) return;
+    const os = qOpts(qs[b.step]); e.preventDefault();
+    if (d <= os.length) bPick(st, qs, b.step, d - 1); else if (d === os.length + 1) document.getElementById("aother")?.focus();
+    return;
+  }
+  const btn = document.querySelectorAll(".sheet .abox .aopts button")[d - 1];
+  if (btn && !btn.disabled) { e.preventDefault(); btn.click() }
 }
 function endChat(st){ st.chat = null; render() }
 function chatThread(st, more){  // the chat so far, newest at the bottom (column-reverse keeps the scroll there); the agent's latest message follows it
@@ -2589,6 +2749,7 @@ function answerBox(p, onPage){
       : h("div", {class:"ast"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}), st.sending ? "Sending…" : "The agent is replying…"));
   if (!open) return h("div", {class:"ast"}, st.sent ? "Sent. The agent is back to work." : p.state === "needs" && (p.action || p.why)  // a request with no question: say what it is
     ? `Nothing to answer: ${short(p.action || p.why, 200).replace(/\.$/, "")}. Open the workspace to act on it.` : "The agent isn't waiting on you any more.");
+  const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const q = String(rs.question || a.last || "").trim(), ag = agentMeta(a.type);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
   const said = talking && !fresh && menu && String(rs.said || "").trim(), heard = arr(st.chat && st.chat.thread).filter(e => e.who === "agent").map(e => e.text);
@@ -2607,14 +2768,14 @@ function answerBox(p, onPage){
       folds ? h("button", {type:"button", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
     chatThread(st, more),
     folds && ui.afull ? h("p", {class:"aq afq", id:"aq"}, full) : h("p", {class:"aq", id:"aq"}, (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
-    !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, "Choose an option to send it immediately") : null,
-    st.loading ? h("div", {class:"ast"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}), "Finding the answers…")
-      : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : ""), role:"group", "aria-describedby":"ahint"}, opts.map(o => { const mine = (st.sending || sent) && st.sentText === val(o);
+    !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
+    st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
+      : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o);
           return h("button", {class: mine ? "on" : null, disabled: st.sending || sent,  // ponytail: no .first highlight, the data marks no default
-            onclick: () => sendAnswer(p.name, val(o))}, h("span", {class:"ot"}, h("b", {class:"lbl"}, o.label), o.detail ? h("span", {class:"det"}, o.detail) : null),
-            h("span", {class:"osend"}, mine && st.sending ? "Sending…" : mine ? "Sent" : ["Send", svg(UP)])) })) : null,
-    canChat ? h("div", {class:"achat"}, h("button", {type:"button", class:"btn sm", id:"achat", disabled: busy, title:"Talk the question over with the agent before you answer it",
-      onclick: () => { st.chat = {thread: [], at: Date.now()}; render(); const t = document.getElementById("areply"); if (t) t.focus() }}, icon("chat", 13), "Chat about this")) : null,
+            onclick: () => sendAnswer(p.name, val(o), null, null, o.label)}, i < 9 ? h("kbd", {}, String(i + 1)) : null, h("span", {class:"ot"}, h("b", {class:"lbl"}, o.label), o.detail ? h("span", {class:"det"}, o.detail) : null),
+            h("span", {class:"osend"}, mine && st.sending ? "Sending…" : mine ? "Sent" : ["Send", svg(UP)])) }))
+      : st.suggesting && !talking ? h("div", {class:"asug", role:"status"}, h("span", {class:"ahint"}, icon("sparkles", 12), "Suggesting replies…"), h("div", {class:"askel chips", "aria-hidden":"true"}, h("i"), h("i"), h("i"))) : null,
+    canChat ? h("div", {class:"achat"}, chatButton(st, busy)) : null,
     fresh && menu ? h("div", {class:"achat"}, h("span", {class:"ahint"}, "Ask about it or say what's unclear. The agent replies here, and you answer when you're ready."),
       h("button", {type:"button", class:"afull", id:"aback", disabled: st.sending, onclick: () => endChat(st)}, icon("chevron-left", 12), "Back to the options")) : null,
     menu && !(talking && rs.chat) ? null : h("form", {class:"areply", onsubmit: e => { e.preventDefault(); reply() }},  // a picker takes text only through its "Chat about this"
@@ -2654,15 +2815,20 @@ function openAnswer(name){ ui.answering = name; render(); const i = document.que
 function answerSheet(){
   const p = ui.answering && puckOf(ui.answering);
   if (!p || ui.page) { ui.answering = null; return null }
+  const nx = nextWaiting(p.name), waiting = waitingQueue().length;
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
-    h("div", {class:"sheet", role:"dialog", "aria-label":`Answer the agent on ${mrTitle(p)}`},
+    h("div", {class:"sheet", role:"dialog", "aria-label":`Answer the agent on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
+        waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
+        nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
+          onclick: () => { ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() }}, icon("chevron-down", 14)) : null,
         h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace"),
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
+      answerNoteEl(),
       answerBox(p)));
 }
 function closeAnswer(){
-  const back = ui.answerBack; ui.answering = ui.answerBack = null; render();
+  const back = ui.answerBack; ui.answering = ui.answerBack = ui.answerNote = null; render();
   ringBack(back);  // a (from j/k): back where it was
 }
 
@@ -3709,7 +3875,8 @@ function sheetSpec(){
       const chat = st.chat ? [st.chat.thread.length, !!st.chat.tried, st.chat.thread[st.chat.thread.length - 1]?.text || ""] : null;
       return {key: "ans:" + p.name, sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         a.type, a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
-        st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull])};
+        st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
+        ui.answerNote ? [ui.answerNote.name, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(x => x.name)])};
     }
   }
   const sh = ui.task.sheet;
@@ -3722,6 +3889,7 @@ function sheetSpec(){
 function syncSheet(){  // keep the open sheet mounted across renders so .sheet's open animation doesn't replay or drop hover/clicks
   const spec = sheetSpec(), oldBg = document.querySelector("body > .sheetbg:not(#stats)");
   if (!spec) { if (oldBg) oldBg.remove(); return false }
+  const ae = document.activeElement, inside = !!oldBg && !!ae && oldBg.contains(ae) && ae.id;  // focus in the sheet stays in it: its keys still reach it
   if (oldBg && oldBg.dataset.sheetKey === spec.key) {
     if (oldBg._sheetSig === spec.sig) return false;
     const fresh = answerSheet() || taskSheetEl();
@@ -3734,12 +3902,13 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       if (newSh && sTop) newSh.scrollTop = sTop;
       const aq = fresh.querySelector(".aq"); if (aq && qTop) aq.scrollTop = qTop;
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
+      if (inside !== false && !fresh.contains(document.activeElement)) (fresh.querySelector("#" + CSS.escape(inside || "ahead")) || fresh.querySelector("#ahead"))?.focus({preventScroll: true});  // a pick rebuilt it: the keys still reach the sheet
       return true;
     }
   }
   if (oldBg) oldBg.remove();
   const sh = answerSheet() || taskSheetEl();
-  if (sh) { sh.dataset.sheetKey = spec.key; sh._sheetSig = spec.sig; document.body.append(sh) }
+  if (sh) { sh.dataset.sheetKey = spec.key; sh._sheetSig = spec.sig; document.body.append(sh); if (inside !== false) sh.querySelector("#ahead")?.focus({preventScroll: true}) }  // moved on to the next agent
   return true;
 }
 function syncToast(){
@@ -3752,8 +3921,13 @@ function syncToast(){
   if (old) t.style.animation = "none";
   t._toastKey = key; place(t); document.body.append(t);  // floats at the map's foot
 }
+function kickSuggest(name){
+  const st = name && ui.ask[name];
+  if (st && st.wantSug && !st.suggesting) { st.wantSug = false; st.suggesting = true; post({cmd: "ask", name, suggest: true}) }
+}
 function render(){
-  const ae = document.activeElement, q = document.hasFocus() && ae && (["q", "areply", "preply"].includes(ae.id) || /^ps-/.test(ae.id)) && ae.id;
+  kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
+  const ae = document.activeElement, q = document.hasFocus() && ae && (["q", "areply", "preply", "aother"].includes(ae.id) || /^ps-/.test(ae.id)) && ae.id;
   const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
   topBar(); renderDock(true); renderPark(true); renderMain(); footer();  // the dock first: it sets the gutter the field is laid out in
   syncToast();
@@ -4972,6 +5146,9 @@ window.mc = {
     }
     if (ui.rescanErr && ((snap.scan_error && snap.scan_error.ts >= ui.rescanErr.ts) || snap.scanned > ui.rescanErr.prevScanned)) ui.rescanErr = null;
     settle(snap);
+    for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
+      askState(p); if (ui.ask[p.name]) ui.ask[p.name].pre = true;
+    }
     const nextSig = JSON.stringify({...snap, ts: 0, usage: null, halves: null});  // halves: a ts per frame, read by the footer only
     const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
       || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark
@@ -4994,7 +5171,13 @@ window.mc = {
   },
   asked(r){
     const st = ui.ask[r.name]; if (!st) return;
+    if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
+      st.suggesting = false;
+      if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
+      return render();
+    }
     st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null;
+    st.wantSug = !!r.suggest && !r.error;  // a model call: only once it's on screen (render), never for a prefetch
     if (r.kind === "menu" && !r.chat) st.chat = null;  // a permission prompt, not its question asked again: the chat is over
     render();
     const t = st.chat && ui.answering === r.name && document.getElementById("areply"); if (t && !t.disabled) t.focus();  // the reply came: back to the composer
@@ -5002,7 +5185,9 @@ window.mc = {
   answered(r){
     const st = ui.ask[r.name]; if (!st) return;
     st.sending = false;
-    const shownInline = ui.answering === r.name || ui.page?.name === r.name;
+    const nt = ui.answerNote && ui.answerNote.name === r.name ? ui.answerNote : null;
+    if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
+    const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering);  // moved on: the sheet's top line says it
     if (r.error) { delete ui.dq.done["w:" + r.name]; if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now
@@ -5010,7 +5195,7 @@ window.mc = {
       st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
       st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
     }
-    else { st.sent = true; st.draft = ""; st.chat = null; setTimeout(() => { if (ui.answering === r.name) closeAnswer() }, 1800) }
+    else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { if (ui.answering === r.name) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet
     render();
   },
   transcript(r){ gotOut(r) },  // All output's pages

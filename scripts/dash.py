@@ -2426,7 +2426,9 @@ def picker(tail):
     return " ".join(q), details
 
 
-def ask_user(name, model=None, effort="low", fallbacks=None):
+def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
+    """The waiting agent's question for the answer sheet. A reply suggestion needs a model call, so it never comes with the
+    first answer: that says "suggest": True and the sheet asks again with suggest=True, already showing the message."""
     t = waiting_term(name, done_ok=True)  # "done": the page asks only in a chat, for its reply in full (the stream cuts it to 400)
     if isinstance(t, str):
         return {"name": name, "error": t}
@@ -2453,6 +2455,8 @@ def ask_user(name, model=None, effort="low", fallbacks=None):
     except (OSError, ValueError):
         pass
     out = {"name": name, "question": (q or ask_q)[-4000:], "kind": "prompt", "options": []}
+    if not suggest:
+        return {**out, "suggest": bool(q)}
     try:
         raw = ask("A coding agent ended its turn with this message to the developer. If it asks the developer to choose or confirm "
                   "something, list up to 3 short replies (each under 12 words, in the developer's voice) that answer it. "
@@ -2466,11 +2470,22 @@ def ask_user(name, model=None, effort="low", fallbacks=None):
     return out
 
 
+PENDING_TAIL = 4 << 20  # bytes of a transcript read for its pending question: it's the latest tool call, so it sits at the end
+
+
+def _tail_lines(fh):
+    """The lines in the last PENDING_TAIL bytes of an open file; a line cut by the seek is dropped."""
+    size = fh.seek(0, os.SEEK_END)
+    fh.seek(max(0, size - PENDING_TAIL))
+    lines = fh.read().decode("utf-8", "replace").splitlines()
+    return lines[1:] if size > PENDING_TAIL else lines
+
+
 def _claude_pending_questions(f):
     pend = None
     try:
-        with f.open(errors="replace") as fh:
-            for line in fh:  # ponytail: rescans the whole transcript per ask; tail-read if screenshot-heavy ones get slow
+        with f.open("rb") as fh:
+            for line in _tail_lines(fh):
                 try:
                     d = json.loads(line)
                     content = (d.get("message") or {}).get("content") if isinstance(d, dict) else None
@@ -2492,8 +2507,8 @@ def _claude_pending_questions(f):
 def _agy_pending_questions(f):
     pend = None
     try:
-        with f.open(errors="replace") as fh:
-            for line in fh:
+        with f.open("rb") as fh:
+            for line in _tail_lines(fh):
                 try:
                     d = json.loads(line)
                 except ValueError:
@@ -2562,6 +2577,95 @@ def _turn_ended(name, before, secs=90):
     return "busy"
 
 
+TABS_RE = re.compile(r"^\s*←.*(?:☐|☒)")  # Claude Code's picker for several questions: "←  ☒ Repo  ☐ Mechanism  ✔ Submit  →"
+
+
+def _answered_tabs(tail):
+    """How many questions the tab bar on screen marks answered, or None with no tab bar."""
+    bar = next((x for x in tail if TABS_RE.match(str(x))), None)
+    return None if bar is None else str(bar).count("☒")
+
+
+def clean_batch(answers):
+    """The sheet's answers, checked: [{header, question, keys: digits, labels, text, multi}] for 1 to 4 questions, else None."""
+    if not isinstance(answers, list) or not 1 <= len(answers) <= 4:
+        return None
+    out = []
+    for a in answers:
+        if not isinstance(a, dict):
+            return None
+        keys = [str(k) for k in a.get("keys") or [] if re.fullmatch(r"[1-9]", str(k))]
+        labels = [" ".join(_strip_ctrl(str(x)).split())[:200] for x in a.get("labels") or [] if str(x).strip()]
+        text = " ".join(_strip_ctrl(str(a.get("text") or "")).split())[:1000]
+        if not (labels or text):
+            return None
+        out.append({"header": " ".join(_strip_ctrl(str(a.get("header") or "")).split())[:60],
+                    "question": " ".join(_strip_ctrl(str(a.get("question") or "")).split())[:400],
+                    "keys": keys, "labels": labels, "text": text, "multi": bool(a.get("multi"))})
+    return out
+
+
+def batch_text(answers):
+    """Every answer as one line for the agent: "Answers to your questions. Backoff: Exponential backoff. Tests: A, B."."""
+    def one(a):
+        val = ", ".join([*a["labels"], *([a["text"]] if a["text"] else [])])
+        return f"{(a['header'] or a['question'] or 'Answer').rstrip('?:. ')}: {val.rstrip('.')}."
+    return "Answers to your questions. " + " ".join(one(a) for a in answers)
+
+
+def _press_picker(h, keys):
+    """Pick one option per question in Claude Code's tabbed picker, then Submit answers. Each key is checked on screen
+    (the tab bar marks one more question answered) before the next goes. None the moment the screen doesn't agree (nothing
+    submitted: Esc takes the picks back); once Submit has gone, whether the picker closed."""
+    if len(keys) < 2 or _answered_tabs(_tail(h)) != 0:
+        return None
+    for i, k in enumerate(keys):
+        greenlight.orca("terminal", "send", "--terminal", h, "--text", k)
+        for _ in range(15):  # ponytail: polls ~3s per key for the tab bar to catch up
+            time.sleep(0.2)
+            tail = _tail(h)
+            if (_answered_tabs(tail) or 0) > i:
+                break
+        else:
+            return None
+    sub = next((d for d, label in menu(tail) if label.strip() == "Submit answers"), None)
+    if not sub:
+        return None
+    greenlight.orca("terminal", "send", "--terminal", h, "--text", sub)
+    return _picker_closed(h)
+
+
+def answer_batch(name, answers):
+    """Answer every question of one picker. Single picks are pressed in the picker itself, checked key by key; multi-select,
+    typed answers, a one-question picker or a screen that doesn't agree go as one message (Esc, then the line), the way a
+    typed reply always has. via: "keys" or "text"."""
+    answers = clean_batch(answers)
+    if not answers:
+        return {"error": "no answers to send"}
+    t = waiting_term(name)
+    if isinstance(t, str):
+        return {"error": t}
+    w, ag, h, rd = t
+    if (rd.get("draft") or "").strip():
+        return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
+    keys = [a["keys"][0] if len(a["keys"]) == 1 and not a["text"] and not a["multi"] else None for a in answers]
+    pressed = _press_picker(h, keys) if all(keys) and menu(rd.get("tail") or []) else None
+    if pressed is not None:  # submitted: never a second answer by text on top
+        if not pressed:
+            return {"error": "the answers went in, but the agent's picker didn't close; check it in its workspace"}
+        _note_answer(name, "answered the agent", batch_text(answers))
+        return {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
+    r = answer(name, batch_text(answers))
+    return {**r, "via": "text"} if r.get("ok") else r
+
+
+def _note_answer(name, what, text):
+    hf = greenlight.history_file(name)
+    hf.parent.mkdir(parents=True, exist_ok=True)
+    with hf.open("a") as f:
+        f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
+
+
 def answer(name, text, chat=False):
     """Answer the waiting agent. Never types over text the user left unsent in that terminal.
     chat: the text talks its question over instead of answering it. Over a picker that offers "Chat about this", that
@@ -2593,10 +2697,7 @@ def answer(name, text, chat=False):
         greenlight.orca("terminal", "send", "--terminal", h, "--text", text, "--enter")
     else:
         greenlight.orca("terminal", "send", "--terminal", h, "--text", text, "--enter")
-    hf = greenlight.history_file(name)
-    hf.parent.mkdir(parents=True, exist_ok=True)
-    with hf.open("a") as f:
-        f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {'asked the agent about its question' if chat else 'answered the agent'}: {' '.join(text.split())[:300]}\n")
+    _note_answer(name, "asked the agent about its question" if chat else "answered the agent", text)
     return {"ok": True, "since": ag.get("stateStartedAt")}
 
 
@@ -3662,10 +3763,26 @@ def main():
         opt = _model_opts(a)
         try:
             if a[0] == "ask":
-                print(json.dumps(ask_user(a[1], **opt)))
+                sug = "--suggest" in a[2:]
+                with diag.span("ask") as sp:
+                    r = ask_user(a[1], suggest=sug, **opt)
+                    sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
+                print(json.dumps(r))
             else:
-                text = sys.stdin.read().strip()[:4000]
-                print(json.dumps({"name": a[1], **(answer(a[1], text, chat="--chat" in a[2:]) if text else {"error": "empty answer"})}))
+                batch, chat = "--batch" in a[2:], "--chat" in a[2:]
+                text = sys.stdin.read().strip()[:20000 if batch else 4000]
+                with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
+                    if not text:
+                        r = {"error": "empty answer"}
+                    elif batch:
+                        try:
+                            r = answer_batch(a[1], (json.loads(text) or {}).get("answers"))
+                        except (ValueError, AttributeError):
+                            r = {"error": "no answers to send"}
+                    else:
+                        r = answer(a[1], text, chat=chat)
+                    sp["result"] = "fail" if r.get("error") else r.get("via") or "pass"
+                print(json.dumps({"name": a[1], **r}))
         except Exception as e:
             oops(a, e)
             print(json.dumps({"name": a[1], "error": str(e)[:200]}))
