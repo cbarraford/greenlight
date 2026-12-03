@@ -1199,7 +1199,8 @@ def waivable(defects, unproven):
     """The unproven gaps, when there's no defect and every gap matches a regex in config.json's verify.waivers (default
     none: an environment gap you accept, like "no macOS VM"); else []."""
     v = CONFIG.get("verify") if isinstance(CONFIG.get("verify"), dict) else {}
-    pats = [p for p in (v.get("waivers") or []) if isinstance(p, str) and p]
+    w = v.get("waivers")
+    pats = [p for p in w if isinstance(p, str) and p] if isinstance(w, list) else []  # a bare string waives nothing
     if defects or not unproven or not pats:
         return []
     try:
@@ -1231,6 +1232,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
             scores=scores, gates=gates, unproven=(), defects=defs, tier=tier, requested_verdict="auto", config=CONFIG,
             strict_unproven=True)["verdict"] == "pass"):
         final_verdict = "pass"  # its only gaps are ones you waived (config verify.waivers); the receipt keeps them
+        if grade:
+            grade["reason"] = "pass: every unproven gap matches a waiver (config verify.waivers)"
     else:
         waived = []
     last = int(prev.get("round") or 0) if prev.get("verdict") in ("fail", "uncertain") else 0

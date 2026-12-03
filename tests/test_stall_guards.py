@@ -23,6 +23,15 @@ def test_waivers_are_opt_in_and_only_for_uncertain_with_waived_gaps_alone(monkey
     assert rec("fail", unproven=gap)["verdict"] == "fail"
     monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": ["("]})  # a broken regex waives nothing
     assert rec("uncertain", unproven=gap)["verdict"] == "uncertain"
+    monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": "no macos vm"})  # a bare string: never char by char
+    assert rec("uncertain", unproven=["Never exercised the merge path"])["verdict"] == "uncertain"
+
+
+def test_a_graded_waived_pass_says_why(monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": ["no macos vm"]})
+    five = {d: 5 for d in ("goal_fit", "surface_realism", "ux_craft", "ergonomics", "proof_completeness")}
+    r = rec("auto", unproven=["no macOS VM"], scores=five)
+    assert r["verdict"] == "pass" and "waiver" in r["grade"]["reason"] and "blocks" not in r["grade"]["reason"]
 
 
 def test_waiver_never_passes_a_failed_hard_gate(monkeypatch):

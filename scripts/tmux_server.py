@@ -7,14 +7,14 @@ gets a coalition of its own, so the server outlives any app. No KeepAlive: `tmux
 and launchd would respawn it forever; `ensure` kickstarts it on demand instead (never `-k`, which kills it).
 
     tmux_server.py ensure    # start it if it isn't running (a no-op off the Mac, on other sockets and in tests)
-    tmux_server.py status    # {"running", "pid", "launchd"}: launchd is false when the server shares an app's coalition
+    tmux_server.py status    # {"running", "pid", "launchd"}: launchd is false when anything but the job started it
 """
 import contextlib
-import ctypes
 import fcntl
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -60,7 +60,7 @@ def start(tmux, socket, env=None, agents=None, wait=3.0):
     dom = f"gui/{os.getuid()}"
     body = plistlib.dumps(plist(tmux, socket, env))
     try:
-        if "pid = " in _run("launchctl", "print", f"{dom}/{LABEL}").stdout:
+        if launchd_pid():
             return None  # its server runs, only slow to answer: never bootout (or rewrite) under it
         if not f.exists() or f.read_bytes() != body:
             _run("launchctl", "bootout", f"{dom}/{LABEL}")  # an older definition: launchd keeps the loaded copy
@@ -101,15 +101,14 @@ def _lock():
         yield
 
 
-def responsible(pid):
-    """The pid macOS holds responsible for pid (its app, for a process an app spawned); None off the Mac."""
+def launchd_pid():
+    """The pid launchd runs dev.greenlight.tmux as, or None (not loaded, not running, off the Mac)."""
     try:
-        f = ctypes.CDLL("/usr/lib/libSystem.B.dylib").responsibility_get_pid_responsible_for_pid
-    except (OSError, AttributeError):
+        out = _run("launchctl", "print", f"gui/{os.getuid()}/{LABEL}").stdout
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    f.restype, f.argtypes = ctypes.c_int, [ctypes.c_int]
-    r = f(pid)
-    return r if r > 0 else None
+    m = re.search(r"^\s*pid = (\d+)", out, re.M)
+    return int(m.group(1)) if m else None
 
 
 def status(socket=None, tmux=None):
@@ -117,8 +116,7 @@ def status(socket=None, tmux=None):
     pid = server_pid(tmux or shutil.which("tmux") or "tmux", socket)
     if not pid:
         return {"running": False}
-    r = responsible(pid)
-    return {"running": True, "pid": pid, "launchd": None if r is None else r == pid}
+    return {"running": True, "pid": pid, "launchd": pid == launchd_pid()}  # else an app (or a shell) started it
 
 
 if __name__ == "__main__":

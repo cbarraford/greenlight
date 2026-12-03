@@ -60,11 +60,11 @@ def test_start_gives_up_when_launchctl_fails(monkeypatch, tmp_path):
     assert ts.start("/bin/tmux", "greenlight", {}, agents=tmp_path) is None
 
 
-def test_status_reports_whether_the_server_is_its_own_responsible_process(monkeypatch):
+def test_status_says_launchd_only_for_the_jobs_own_pid(monkeypatch):
     monkeypatch.setattr(ts, "server_pid", lambda t, s: 50)
-    monkeypatch.setattr(ts, "responsible", lambda pid: 50)
+    monkeypatch.setattr(ts, "launchd_pid", lambda: 50)
     assert ts.status("greenlight", "/bin/tmux") == {"running": True, "pid": 50, "launchd": True}
-    monkeypatch.setattr(ts, "responsible", lambda pid: 9)  # an app is responsible: a Force Quit of it ends the server
+    monkeypatch.setattr(ts, "launchd_pid", lambda: None)  # an app's pane started it (its parent gone or not): not launchd
     assert ts.status("greenlight", "/bin/tmux")["launchd"] is False
     monkeypatch.setattr(ts, "server_pid", lambda t, s: None)
     assert ts.status("greenlight", "/bin/tmux") == {"running": False}
@@ -92,3 +92,52 @@ def test_start_never_boots_out_a_running_job_whose_server_is_only_slow(monkeypat
 def test_the_lock_is_one_path_whatever_tmpdir_says():
     lock = f"/tmp/greenlight-tmux-server-{os.getuid()}.lock"
     assert lock == ts.LOCK
+
+
+def test_launchd_pid_reads_the_jobs_running_pid(monkeypatch):
+    out = {"v": "gui/501/dev.greenlight.tmux = {\n\tstate = running\n\tpid = 4242\n\tparent pid = 1\n}\n"}
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out["v"], ""))
+    assert ts.launchd_pid() == 4242  # never `parent pid`
+    out["v"] = "gui/501/dev.greenlight.tmux = {\n\tstate = not running\n}\n"
+    assert ts.launchd_pid() is None
+
+    def boom(*a, **k):
+        raise FileNotFoundError("launchctl")
+    monkeypatch.setattr(ts, "_run", boom)
+    assert ts.launchd_pid() is None
+
+
+
+def test_server_pid_reads_display_and_fails_closed(monkeypatch, tmp_path):
+    assert ts._run("true").returncode == 0
+    res = {"v": subprocess.CompletedProcess([], 0, "123\n", "")}
+
+    def run(*a, **k):
+        if isinstance(res["v"], Exception):
+            raise res["v"]
+        return res["v"]
+    monkeypatch.setattr(ts, "_run", run)
+    assert ts.server_pid("/bin/tmux", "gl-x") == 123
+    res["v"] = subprocess.CompletedProcess([], 1, "", "no server running")
+    assert ts.server_pid("/bin/tmux", "gl-x") is None
+    res["v"] = subprocess.TimeoutExpired("tmux", 5)
+    assert ts.server_pid("/bin/tmux", "gl-x") is None
+    assert ts.start("/bin/tmux", "gl-x", {}, agents=tmp_path) is None  # launchctl itself failing: as before, no server
+
+
+def test_ensure_starts_one_and_says_so(monkeypatch, tmp_path):
+    monkeypatch.setattr(ts, "wanted", lambda s: True)
+    monkeypatch.setattr(ts, "LOCK", str(tmp_path / "lock"))
+    monkeypatch.setattr(ts, "server_pid", lambda t, s: None)
+    events = []
+    monkeypatch.setattr(ts.diag, "event", lambda kind, **kw: events.append(kw))
+    monkeypatch.setattr(ts, "start", lambda t, s, e: 77)
+    assert ts.ensure("greenlight", "/bin/tmux") is True and events == [{"did": "start"}]
+    monkeypatch.setattr(ts, "start", lambda t, s, e: None)
+    assert ts.ensure("greenlight", "/bin/tmux") is False and events[-1] == {"did": "fail"}
+
+
+def test_start_gives_up_when_no_server_answers_in_time(monkeypatch, tmp_path):
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(ts, "server_pid", lambda t, s: None)
+    assert ts.start("/bin/tmux", "gl-x", {}, agents=tmp_path, wait=0) is None
