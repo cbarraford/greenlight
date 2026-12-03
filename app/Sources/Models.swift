@@ -177,11 +177,11 @@ func pointedStep(_ pt: Pointed, _ pucks: [[String: Any]], now: Date = Date()) ->
     return out
 }
 /// Whether a terminal pane's input ("in") is the user typing or pasting: not the wheel or copy mode's exit (SGR mouse reports),
-/// nor a focus report, terminal reply or arrow key alone (an arrow picks an option; the Enter after it answers).
+/// nor a focus report, terminal reply or arrow key alone, CSI or SS3 (an arrow picks an option; the Enter after it answers).
 func typedKeys(_ d: String) -> Bool {
     let k = d.replacingOccurrences(of: "\u{1b}\\[<[0-9;]*[Mm]", with: "", options: .regularExpression)
     guard !k.trimmingCharacters(in: CharacterSet(charactersIn: "\u{7f}\u{8}")).isEmpty else { return false }  // Backspace alone answers nothing
-    return !k.hasPrefix("\u{1b}[") || k.hasPrefix("\u{1b}[200~")  // a bracketed paste is an answer
+    return !(k.hasPrefix("\u{1b}[") || k.hasPrefix("\u{1b}O")) || k.hasPrefix("\u{1b}[200~")  // a bracketed paste is an answer
 }
 
 /// One dashboard button for Chief (Core.acted): what, on which workspace, the MR and head commit (dash.py's answer, else the

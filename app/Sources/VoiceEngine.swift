@@ -525,8 +525,8 @@ final class Voice: NSObject, ObservableObject {
         let t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         if pttOn && !holding { heard = "" } else { listen() }  // push to talk on release: setMicMuted(true) follows, don't start a doomed recognizer
         guard !t.isEmpty, let c = core else { return }
+        if let cmd = voiceCommand(t) { return run(cmd) }  // "stop" cuts Chief off; it isn't a newer message
         c.pointed = nil  // a newer message (Core.carryOn), even one dwim answers itself
-        if let cmd = voiceCommand(t) { return run(cmd) }
         lastHeard = t
         caption = ""
         if c.files.isEmpty && c.refused.isEmpty && c.reading == 0 && dwimCandidate(t) { return c.dwim(t, source: "voice") { note in c.spoken(t, note: note) } }  // files go to Chief
