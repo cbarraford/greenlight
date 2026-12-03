@@ -882,3 +882,69 @@ def test_basement_panes_carry_their_session_start():
         got = {p["handle"]: p for p in ade_basement.panes()}
     assert got["%9"]["created"] == "1600000" and got["%9"]["at"] == "1700009"
     assert got["%1"]["created"] == "" and got["%1"]["cmd"] == ""
+
+
+def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_home):
+    """A turn that ended on running background shells ("· 2 shells" under the box) is working everywhere: worktree ps,
+    the scan row and its primary pane (over a newer idle agent in the same worktree), the step's owner, the merge block,
+    and cleanup. Once the shells end, the scrollback's "2 shells still running" row doesn't keep it working."""
+    import datetime
+
+    import cleanup
+    import decide
+    import greenlight
+    import orchestrate
+
+    ade_basement.ade_common.set_goal("/w/widgets-fix", "Fix widgets")
+    rule, done = "─" * 100, datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
+    shells = "\n".join(["⏺ Waiting on the test loop and the coverage rerun.", f"✻ Cooked for 14s · done {done} · 2 shells still running",
+                        rule, "❯ ", rule, "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 dev-host1 | 📁 widgets-fix | ✏️ +3 -0",
+                        "  -- INSERT -- ⏵⏵ bypass permissions on · PR #12 · 2 shells · ← 1 agent"]) + "\n"
+    ended = shells.replace(" · 2 shells · ", " · ")
+    screens = {"%8": shells, "%9": "✻ Churned for 3s · done 9:01 AM\n" + rule + "\n❯ \n" + rule + "\n"}
+    panes = [  # the idle one printed last
+        {"handle": "%8", "session": "mc-shells", "cwd": "/w/widgets-fix", "title": "✳ Widgets fix", "at": "1700001", "cmd": "claude"},
+        {"handle": "%9", "session": "mc-idle", "cwd": "/w/widgets-fix", "title": "✳ Review", "at": "1700009", "cmd": "claude"},
+    ]
+    calls = []
+
+    def basement(*args, **kw):
+        calls.append(args)
+        if args[:2] in (("agent", "launch"), ("terminal", "send")):
+            raise AssertionError("never types into or dispatches over an agent waiting on its shells")
+        return ade_basement.call(*args)
+
+    def git_info(path):
+        return {"path": path, "repo": "widgets", "repoId": "/w", "projectId": "github:acme/widgets", "branch": "widgets-fix",
+                "isMainWorktree": False}
+
+    finished = {"choice": "finished", "confidence": 0.92, "probs": {"finished": 0.92}, "provider": "test"}
+    with (
+        mock.patch.object(greenlight, "orca", side_effect=basement),
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]),
+        mock.patch.object(greenlight, "gh", return_value=[]),
+        mock.patch.object(greenlight, "upstream_gone", return_value=False),
+        mock.patch.object(ade_basement, "saved", return_value=["/w"]),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets-fix\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=git_info),
+        mock.patch.object(ade_basement, "panes", return_value=panes),
+        mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else ""),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+        mock.patch.object(decide, "choice", return_value=finished),  # a model that reads the idle prompt as finished
+    ):
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells"), ags["%9"]["state"], ags["%9"].get("shells")) == ("working", True, "done", None)
+        row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+        assert (row["agent"]["state"], row["agent"]["pane_key"], row["next"]["owner"]) == ("working", "basement:%8", "working")
+        live = orchestrate.live_worktree(row)
+        assert orchestrate.merge_agent_blocks(live, row) is True
+        wt = {"id": "/w/widgets-fix", "agents": list(ags.values())}
+        assert any(a.get("shells") for a in wt["agents"])  # cleanup.evaluate's skip (tests/test_cleanup.py drives it)
+        assert cleanup.in_use(wt, set()) is False  # why cleanup needs it: the pane is quiet
+
+        screens["%8"] = ended  # the shells ended: the "2 shells still running" row stays in the scrollback
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)
+        row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+        assert row["agent"]["state"] == "done" and row["agent"]["pane_key"] == "basement:%9"
+    assert not any(c[:2] in (("agent", "launch"), ("terminal", "send")) for c in calls)

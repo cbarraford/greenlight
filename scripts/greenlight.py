@@ -2695,7 +2695,7 @@ def agent_overlay(ws, terminals):
     if isinstance(seen, dict) and seen.get("state") == "finished":
         remember_ask(ws.get("id"), None)  # idle at its prompt: whatever it asked was answered
     if seen["state"] == "working":
-        nxt["owner"] = "working"
+        ag["state"] = nxt["owner"] = "working"  # the ADE said done (a turn ended on running background shells): its card shows
         remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
     elif seen["state"] == "logged_out":
         nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")

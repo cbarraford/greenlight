@@ -339,6 +339,8 @@ def evaluate(wt, repo, busy):
     # reply. Another ADE's "waiting" is its own prompt signal: kept.
     if any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or []):
         return "skip", f"{reason}, but its agent is stopped on a prompt waiting for you"  # quiet, so the busy check misses it
+    if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
+        return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
     wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
     if in_use(wt, busy, wt["merged_at"]):
         return "skip", f"{reason}, but a terminal was active in the last {ACTIVE_MINUTES}m"

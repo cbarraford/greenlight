@@ -2,6 +2,7 @@
 (agent_state: one System One choice over its last lines, for any harness; draft: text typed but not sent), and goal
 storage for ADEs with no comment/description field."""
 import contextlib
+import datetime
 import fcntl
 import json
 import os
@@ -483,12 +484,43 @@ def screen_state(lines, _ask_checked=False):
     return _state_result(label, HEURISTIC_P if label != "finished" else 0.5)
 
 
+BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work this long after its turn, then done; the
+# shells' own pids would tell a server from a slow test run if 2h proves wrong
+_SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
+_TURN_END_RE = re.compile(r"^\S\s+\S.* for \d.*·\s*done (\d{1,2}):(\d{2})\s*([AP]M)?")  # "✻ Cooked for 14s · done 11:52 AM · …"
+
+
+def bg_shells(lines, now=None):
+    """Claude ended its turn but its own background shells still run: the mode line under the input box shows "· 2 shells"
+    only while they do. The turn's "· 2 shells still running" row above the box stays in the scrollback after they end, so
+    it's never read, and a mode line cut short before the chip (a narrow pane) reads as no shells. It counts for
+    BG_SHELLS_MAX_H after the turn's "done H:MM" (local time, as Claude prints it), so a dev server left running doesn't
+    read as work forever; with no such row on screen there's no clock to start, and the chip alone counts."""
+    rows = [t for x in lines if (t := plain(str(x)).strip())]
+    rule = max((i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╰╯]{3,}", t.replace(" ", ""))), default=-1)
+    if rule < 0 or len(rows) - rule > 10 or not any(_SHELLS_CHIP_RE.search(t) for t in rows[rule + 1:]):
+        return False
+    if not (end := next((m for t in reversed(rows[:rule]) if (m := _TURN_END_RE.match(t))), None)):
+        return True
+    now = now or datetime.datetime.now()
+    hour = int(end[1]) % 12 + (12 if end[3] == "PM" else 0) if end[3] else int(end[1])
+    try:
+        done = now.replace(hour=hour, minute=int(end[2]), second=0, microsecond=0)
+    except ValueError:  # "done 99:99": no clock
+        return True
+    if done > now + datetime.timedelta(minutes=1):
+        done -= datetime.timedelta(days=1)  # yesterday's
+    return now - done < datetime.timedelta(hours=BG_SHELLS_MAX_H)
+
+
 def agent_state(lines, agent=""):
     """The agent's state from its terminal's last ~60 lines, any harness: one System One choice over STATES
     ({state, prob, probs, provider}; `draft` too when it's unsent_draft). With no model set up (provider local), the patterns decide."""
     import decide  # here, not at the top: decide's haiku path imports harness → greenlight → the adapters → us
     ls = _trim_tail(lines)
     h = screen_state(ls)
+    if h["state"] == "finished" and bg_shells(ls):  # its turn ended, its background shells didn't: still at it
+        h = _state_result("working", HEURISTIC_P)
     if ls and h["state"] not in ("unsent_draft", "waiting_for_user", "working", "logged_out", "rate_limited", "stuck_looping"):  # observable gates cannot be released by a model
         r = decide.choice("\n".join(ls), QUESTION, STATES, context=f"The agent is {agent}." if agent else "")
         invented = r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
