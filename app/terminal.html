@@ -1673,8 +1673,9 @@ function tabDrag(e, x){
     const bar = $("tabs");
     if (bar.scrollWidth <= bar.clientWidth) return;
     const br = bar.getBoundingClientRect(), edge = 28;
-    const dx = lastX < br.left + edge ? -Math.min(18, Math.max(4, (br.left + edge - lastX) / 2))
-      : lastX > br.right - edge ? Math.min(18, Math.max(4, (lastX - (br.right - edge)) / 2)) : 0;
+    // only toward the edge the pointer moved to: a tab pressed inside the zone and nudged away from it stays put
+    const dx = lastX < br.left + edge && lastX < x0 ? -Math.min(18, Math.max(4, (br.left + edge - lastX) / 2))
+      : lastX > br.right - edge && lastX > x0 ? Math.min(18, Math.max(4, (lastX - (br.right - edge)) / 2)) : 0;
     if (!dx) return;
     const prev = bar.scrollLeft;
     bar.scrollLeft += dx;

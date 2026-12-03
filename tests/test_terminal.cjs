@@ -824,6 +824,14 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   // overflowing strip: dragging a tab to the left edge auto-scrolls to the start and keeps it in view
   const ov = await boot(page.context().browser(), null, "?side=1");
   await ov.evaluate(() => { for (let i = 1; i <= 14; i++) { newTab("/w/fix-login"); cur.name = `t${i}` } render(); $("tabs").scrollLeft = $("tabs").scrollWidth });
+  // a tab pressed inside the left edge zone of a scrolled strip and nudged right doesn't auto-scroll toward the left edge
+  const ovNames = () => ov.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
+  const before = await ovNames(), nb = await ov.evaluate(() => { const bar = $("tabs"); bar.scrollLeft = 400; const r = bar.getBoundingClientRect();
+    return {x: r.left + 12, y: r.top + r.height / 2, sl: bar.scrollLeft} });
+  assert.ok(nb.sl > 0, "the strip is scrolled");
+  await ov.mouse.move(nb.x, nb.y); await ov.mouse.down(); await ov.mouse.move(nb.x + 6, nb.y, {steps: 3}); await ov.waitForTimeout(300); await ov.mouse.up();
+  assert.deepEqual(await ovNames(), before, "a nudge away from the edge zone moves nothing");
+  await ov.evaluate(() => { $("tabs").scrollLeft = $("tabs").scrollWidth });
   const t14b = await (await ov.$('#tabs .tab:has(.nm:text-is("t14"))')).boundingBox();
   const barB = await (await ov.$("#tabs")).boundingBox();
   await ov.mouse.move(t14b.x + t14b.width / 2, t14b.y + t14b.height / 2); await ov.mouse.down();
