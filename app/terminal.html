@@ -1653,8 +1653,9 @@ function tabDrag(e, x){
   if (e.button || e.ctrlKey || editing || e.target.closest(".ib, input")) return;
   const x0 = e.clientX;
   let lastX = x0, raf = 0;
+  const live = () => tabs.includes(x) && !editing && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
   const place = cx => {
-    if (!tabs.includes(x) || editing || !$("dlg").hidden || !$("pal").hidden || !$("menu").hidden) return up();
+    if (!live()) return up();
     const bar = $("tabs"), all = [...bar.querySelectorAll(".tab")], st = setTabs(x), i = st.indexOf(x);
     if (x.set !== cur?.set || all.length !== st.length) return;  // the strip isn't this set's (mid-switch): wait for a render
     if (!dragTab) { dragTab = x; if (x !== cur) show(x); else all[i].classList.add("drag") }
@@ -1668,7 +1669,8 @@ function tabDrag(e, x){
   };
   const edgeScroll = () => {
     raf = 0;
-    if (!dragTab) return;
+    if (dragTab !== x || !live()) return up();
+    if (x.set !== cur?.set) return;
     const bar = $("tabs");
     if (bar.scrollWidth <= bar.clientWidth) return;
     const br = bar.getBoundingClientRect(), edge = 28;
@@ -1677,14 +1679,14 @@ function tabDrag(e, x){
     if (!dx) return;
     const prev = bar.scrollLeft;
     bar.scrollLeft += dx;
-    if (bar.scrollLeft !== prev) { place(lastX); raf = requestAnimationFrame(edgeScroll) }
+    if (bar.scrollLeft !== prev) { place(lastX); if (dragTab === x) raf = requestAnimationFrame(edgeScroll) }
   };
   const move = m => {
     lastX = m.clientX;
-    if (!tabs.includes(x) || editing || !$("dlg").hidden || !$("pal").hidden || !$("menu").hidden) return up();  // closed or an overlay opened mid-drag
+    if (!live()) return up();  // closed or an overlay opened mid-drag
     if (!dragTab && Math.abs(lastX - x0) < 4) return;  // under 4 px it's a click
     place(lastX);
-    if (dragTab && !raf) raf = requestAnimationFrame(edgeScroll);
+    if (dragTab === x && !raf) raf = requestAnimationFrame(edgeScroll);
   };
   const up = ev => { if (raf) { cancelAnimationFrame(raf); raf = 0 }
     removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up);
