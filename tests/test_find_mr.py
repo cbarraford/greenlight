@@ -146,6 +146,12 @@ p2 = workspace("mc2")  # and one with work of its own after that merge
 PRS.update({"mc2": 12, 12: ("merged", git(m, "rev-parse", "HEAD"))})
 assert scanner().find_mr(row("mc2", p2)) is None
 
+# ... while the workspace whose PR that merge commit merged, committing a follow-up, keeps it: the tip forks from main at
+# the PR's head.
+PRS.update({"mc-old": 17, 17: ("merged", git(m, "rev-parse", "HEAD"))})
+commit(m, "follow-up after the merge")
+assert scanner().find_mr(row("mc-old", m))["iid"] == 17
+
 # 8. Pushed under another name (branch.<b>.merge names it): looked up by that name, trusted as before.
 p = workspace("local-name", track="pushed-name")
 PRS.update({"pushed-name": 13, 13: ("merged", "f" * 40)})
@@ -173,6 +179,27 @@ p = workspace("no-head")
 PRS.update({"no-head": 15, 15: ("merged", git(p, "rev-parse", "HEAD"))})
 assert scanner().find_mr(row("no-head", p) | {"_base_branch": ""})["iid"] == 15 and heads() == ["no-head"]
 assert greenlight.lookup_branch(row("no-head", p) | {"path": "/missing"}) == ("no-head", True)
+
+# The verifier's repro (no origin/HEAD, no _base_branch): a fresh branch at an older main commit that an old squash-merged
+# PR of its name was built on (the tip is an ancestor of that head) is still not that PR's. main is found by name.
+old_base = git(main, "rev-parse", "HEAD")
+o = workspace("stale-old")
+git(main, "commit", "-q", "--allow-empty", "-m", "squash of stale-old")
+git(main, "push", "-q", "origin", "main")
+git(main, "fetch", "-q", "origin")
+PRS.update({"stale": 18, 18: ("merged", git(o, "rev-parse", "HEAD"))})
+p = f"{T}/stale"
+git(main, "worktree", "add", "-q", "-b", "stale", p, old_base)
+git(p, "config", "branch.stale.merge", "refs/heads/main")
+assert scanner().find_mr(row("stale", p) | {"_base_branch": ""}) is None
+# No default branch on the remote at all: only the exact tip counts, so the same row still isn't adopted, and an exact
+# match still is.
+main_sha = git(main, "rev-parse", "refs/remotes/origin/main")
+git(main, "update-ref", "-d", "refs/remotes/origin/main")
+assert scanner().find_mr(row("stale", p) | {"_base_branch": ""}) is None
+assert scanner().find_mr(row("no-head", f"{T}/no-head") | {"_base_branch": ""})["iid"] == 15
+git(main, "update-ref", "refs/remotes/origin/main", main_sha)
+heads()
 
 # 11. orchestrate's "did a PR open since the scan?" never asks for main either.
 orchestrate.greenlight.gh = lambda *a: calls.append(("gh", a)) or []

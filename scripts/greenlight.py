@@ -2240,12 +2240,16 @@ def lookup_branch(r):
 def holds_tip(r, mr):
     """The MR/PR is this branch's work: its head (or, on GitLab, any head it was pushed with: GitLab rebases before merging)
     is the local tip, or one holds the other (pushed from elsewhere since, or committed after) with that commit not on the
-    default branch. A fresh branch whose name an old PR used has neither."""
+    default branch, or the tip forks from the default branch at the head (committed after a merge-commit merge). A fresh
+    branch whose name an old PR used has none of these. No default branch to compare with: the tip itself only."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
-    default = f"refs/remotes/origin/{r.get('_base_branch') or _repo_default_branch(path) or 'HEAD'}"
+    default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b and
+                    ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/origin/{b}")), None)
     anc = lambda a, b: subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", a, b],
                                       capture_output=True).returncode == 0
-    ours = lambda sha: sha and (tip == sha or any(anc(a, b) and not anc(a, default) for a, b in ((tip, sha), (sha, tip))))
+    ours = lambda sha: sha and (tip == sha or bool(default) and (
+        anc(tip, sha) and not anc(tip, default) or
+        anc(sha, tip) and (not anc(sha, default) or ade_common.git(path, "merge-base", tip, default) == sha)))
     if not tip or ours(mr.get("sha")):
         return bool(tip)
     return r["forge"] == "gitlab" and any(ours(v.get("head_commit_sha")) for v in
