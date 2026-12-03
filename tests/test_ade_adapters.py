@@ -947,4 +947,16 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
         assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)
         row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
         assert row["agent"]["state"] == "done" and row["agent"]["pane_key"] == "basement:%9"
+
+        # a 40-column pane (Claude v2.1.336, captured): the mode line is cut before its chip, the turn's row wraps
+        narrow = ["⏺ Waiting.", f"✻ Baked for 4s · done {done} · 1 shell", "  still running", "─" * 40, "❯\xa0", "─" * 40,
+                  "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…", "  -- INSERT -- ⏵⏵ bypass permissions"]
+        screens["%8"] = "\n".join(narrow) + "\n"
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("working", True)
+        row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+        assert (row["agent"]["state"], row["agent"]["pane_key"], row["next"]["owner"]) == ("working", "basement:%8", "working")
+        screens["%8"] = "\n".join([narrow[0], f"✻ Baked for 4s · done {done}", *narrow[3:]]) + "\n"  # ended: the row redrawn bare
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)
     assert not any(c[:2] in (("agent", "launch"), ("terminal", "send")) for c in calls)

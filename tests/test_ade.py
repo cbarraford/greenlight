@@ -302,14 +302,40 @@ def _bg_screen(done, chip=" · 2 shells", mode="  -- INSERT -- ⏵⏵ bypass per
             mode.format(chip=chip)]
 
 
+# Claude v2.1.336 after "sleep 600" in the background, tmux resized under it (captured 2026-12-03, host scrubbed): the
+# mode line is cut at a word, chip and all, and the turn's "1 shell still running" row wraps.
+_NARROW_40 = ["⏺ Waiting.", "✻ Baked for 4s · done 4:29 PM · 1 shell", "  still running", "  tmux focus-events off · add 'set -g…",
+              "─" * 40, "❯\xa0", "─" * 40, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…", "  -- INSERT -- ⏵⏵ bypass permissions"]
+_NARROW_32 = ["  Ran 1 shell command", "⏺ Waiting.", "✻ Baked for 4s · done 4:29 PM ·", "  1 shell still running",
+              "─" * 32, "❯\xa0", "─" * 32, "  [Opus 5.5 ⚡high] ░░░░░░░░░…", "  -- INSERT -- ⏵⏵ bypass"]
+_NARROW_AUTO_40 = ["⏺ Waiting for the background shell.", "✻ Cooked for 5s · done 3:03 PM · 1 shell", "  still running",
+                   "─" * 40, "❯\xa0", "─" * 40, "  -- INSERT -- ⏵⏵ auto mode on · 1 she"]  # a verifier's capture, auto mode
+# the same pane at 40 columns once the shell ended: Claude redrew the turn's row without "· 1 shell still running"
+_NARROW_ENDED_40 = ["⏺ Background command \"Sleep for 10", "  minutes\" failed with exit code 143", "⏺ The sleep 600 didn't finish.",
+                    "✻ Sautéed for 2s · done 4:30 PM", "─" * 40, "❯\xa0", "─" * 40, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…",
+                    "  -- INSERT -- ⏵⏵ bypass permissions"]
+
+
+def test_claude_in_a_narrow_pane_waiting_on_its_background_shells_is_working(gl_home):
+    assert ade_common.bg_shells(_NARROW_40, 0) and not ade_common.bg_shells(_NARROW_40, 2 * 3_600_000)  # capped at 2h here too
+    for live in (_NARROW_32, _NARROW_AUTO_40):  # the real clock from here on
+        assert ade_common.bg_shells(live), live[-1]
+        assert ade_basement.state("✳ Sleep", live, "claude") == "working"
+        assert ade_common.agent_state(live, "claude")["state"] == "working"
+    assert not ade_common.bg_shells(_NARROW_ENDED_40, 0)
+    assert ade_basement.state("✳ Sleep", _NARROW_ENDED_40, "claude") == "done"
+    with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.9, "probs": {}, "provider": "local"}):
+        assert ade_common.agent_state(_NARROW_ENDED_40, "claude")["state"] == "finished"
+
+
 def test_claude_waiting_on_its_background_shells_is_working(gl_home):
     h = 3_600_000
     live, stale = _bg_screen("11:52 AM"), _bg_screen("11:52 AM", chip="")
     assert ade_common.bg_shells(live, 0) and not ade_common.bg_shells(stale, 0)
     # singular, an 80-col mode line
     assert ade_common.bg_shells(_bg_screen("11:53 AM", mode="  -- INSERT -- ⏵⏵ bypass permissions on{chip} · ← 1 agent", chip=" · 1 shell"), 0)
-    # a mode line cut before the chip reads as no shells: the "still running" row is scrollback, never the signal
-    assert not ade_common.bg_shells(_bg_screen("11:54 AM", mode="  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #12 · 2 sh…"), 0)
+    # a mode line cut at the chip: the turn's "2 shells still running" row decides (a whole mode line with no chip, `stale`, doesn't)
+    assert ade_common.bg_shells(_bg_screen("11:54 AM", mode="  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #12 · 2 sh…"), 0)
     # a dev server left running: work for BG_SHELLS_MAX_H from the turn's first sighting, then done, and an unchanged
     # screen stays done a day or two later (no time-of-day clock to wrap)
     for t in (h, 2 * h - 1):
