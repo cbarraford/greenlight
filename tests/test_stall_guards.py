@@ -22,11 +22,14 @@ def test_verify_cli_takes_a_grade_file_whose_defects_are_objects(tmp_path, capsy
     gf = tmp_path / "report.json"
     gf.write_text(json.dumps({"scores": {"goal_fit": 5, "surface_realism": 4, "ergonomics": 4, "proof_completeness": 4},
                               "defects": [{"severity": "minor", "location": "scripts/x.py:9", "description": "a draft reads working",
-                                           "repro": "type while shells run"}, {"note": "no description"}, "plain string", ""],
+                                           "repro": "type while shells run"}, {"note": "no description"},
+                                          {"description": "  ", "summary": "blank description"}, "plain string", ""],
                               "unproven": ["Native app view", {"description": "live merge"}]}))
     greenlight.verify_cli(["acme/graded", "3", "auto", "--sha", "abc1234", "--grade-file", str(gf), "--defect", "  cli one  "])
     r = greenlight.verifications()["acme/graded#3"]
-    assert r["defects"] == ["minor: a draft reads working (scripts/x.py:9)", '{"note": "no description"}', "plain string", "cli one"]
+    assert r["defects"] == ["minor: a draft reads working (scripts/x.py:9) — repro: type while shells run",
+                            '{"note": "no description"}', '{"description": "  ", "summary": "blank description"}',
+                            "plain string", "cli one"]
     assert r["unproven"] == ["Native app view", "live merge"] and r["grade"]["average"] == 4.25
     assert json.loads(capsys.readouterr().out)["sha"] == "abc1234"
 

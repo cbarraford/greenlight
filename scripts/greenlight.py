@@ -1235,12 +1235,13 @@ def waivable(defects, unproven):
 
 
 def _note_line(x):
-    """A defect or gap as one line: a grade file may hold {severity, location, description} objects, not strings."""
+    """A defect or gap as one line: a grade file may hold {severity, location, description, repro} objects, not strings."""
     if not isinstance(x, dict):
         return str(x or "").strip()
-    body = x.get("description") or x.get("summary") or x.get("title") or json.dumps(x, sort_keys=True)
-    return " ".join(p for p in (x.get("severity") and f"{x['severity']}:", str(body).strip(),
-                                x.get("location") and f"({x['location']})") if p)
+    body = str(x.get("description") or "").strip() or json.dumps(x, sort_keys=True)
+    return " ".join(p for p in (x.get("severity") and f"{x['severity']}:", body,
+                                x.get("location") and f"({x['location']})",
+                                x.get("repro") and f"— repro: {x['repro']}") if p)
 
 
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
