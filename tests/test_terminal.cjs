@@ -758,6 +758,40 @@ test("after a restart, a restored tab whose workspace was listed before and is g
   assert.equal(JSON.parse(await again.evaluate(() => snap())).tabs[0].listed, true, "a listed tab's flag saves with the layout");
   assert.deepEqual(again._errs, []); await again.close();
 });
+test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–9 and the saved layout follow; other sets keep their places", async page => {
+  page = await boot(page.context().browser());
+  await page.evaluate(() => {  // fix-login's set: a1 a2 a3, with sidebar's tab between a1 and a2 in tabs
+    newTab("/w/fix-login"); cur.name = "a1"; newTab("/w/sidebar"); cur.name = "b1"; newTab("/w/fix-login"); cur.name = "a2"; newTab(); cur.name = "a3"; render() });
+  const names = () => page.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
+  const side = () => page.$$eval(".tm .wn", n => n.map(e => e.textContent).filter(t => /^[ab]\d$/.test(t)));
+  const order = () => page.evaluate(() => tabs.map(t => t.name).filter(Boolean));
+  const at = async name => { const b = await page.$(`#tabs .tab:has(.nm:text-is("${name}"))`), r = await b.boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2, r] };
+  const drag = async (from, x, mid) => { const [fx, fy] = await at(from); await page.mouse.move(fx, fy); await page.mouse.down(); await page.mouse.move(x, fy, {steps: 12});
+    if (mid) await mid(); await page.mouse.up() };
+  assert.deepEqual(await names(), ["a1", "a2", "a3"]);
+  const [, , last] = await at("a3");
+  await drag("a1", last.x + last.width - 4, async () => assert.equal(await page.$eval("#tabs .tab.drag .nm", e => e.textContent), "a1", "the dragged tab is lifted (elevation 1)"));
+  assert.deepEqual(await names(), ["a2", "a3", "a1"], "a1 dropped at the end");
+  assert.equal(await page.$$eval("#tabs .tab.drag", b => b.length), 0, "dropped: no tab stays lifted");
+  assert.deepEqual(await side(), ["b1", "a2", "a3", "a1"], "the sidebar shows the same order");
+  assert.deepEqual(await order(), ["a2", "b1", "a3", "a1"], "only the set's own slots in tabs move: b1 keeps its place");
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a1", "the dragged tab is the one you're on");
+  assert.match(await page.$eval("#tabs .tab.on", b => b.title), /⌘3/, "⌘1–9 follow the strip");
+  const [, , first] = await at("a2");
+  await drag("a1", first.x + 4); assert.deepEqual(await names(), ["a1", "a2", "a3"], "and back to the front");
+  const [a3x, a3y] = await at("a3");  // a press that barely moves is a click: it selects, nothing moves
+  await page.mouse.move(a3x, a3y); await page.mouse.down(); await page.mouse.move(a3x + 2, a3y); await page.mouse.up();
+  assert.deepEqual(await names(), ["a1", "a2", "a3"]); assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a3");
+  const st = await lastSave(page);
+  assert.deepEqual(st.tabs.map(t => t.name).filter(Boolean), ["a1", "b1", "a2", "a3"], "the layout saves the new order");
+  const again = await boot(page.context().browser(), st);
+  await again.evaluate(() => show(tabs.find(t => t.name === "a3")));
+  assert.deepEqual(await again.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent)), ["a1", "a2", "a3"], "restored in the same order");
+  await page.click("#tabs .tab.on .x"); assert.deepEqual(await names(), ["a1", "a2"], "× still closes");
+  assert.deepEqual(page._errs, []); assert.deepEqual(again._errs, []);
+  await again.close(); await page.close();
+});
+
 test("the layout saves (splits by session) and a fresh page restores the same sessions", async page => {
   await page.click("#tree .ws:has-text('sidebar')");
   await page.keyboard.press("Meta+d");
