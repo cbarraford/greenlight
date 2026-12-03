@@ -1152,6 +1152,10 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   await page.evaluate(() => tabs.forEach(t => paneOf(t).forEach(p => { if (p.resumes) p.resumes.at -= 61e3 })));
   await open(); await page.click("#card .acts .conn");
   assert.match((await posts(page, "in")).pop().d, /^codex resume abababab/, "resumed again after the mark lapses");
+  // trees list the first pane's session (no resume record): it attaches, still named by what Connect resumed in it
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agentSessions: [resumedIn]}));
+  await open(); assert.match(await page.$eval("#card .acts .conn", b => b.getAttribute("aria-label")), /'s Codex session/, "the pane's own harness, past the minute");
+  await page.keyboard.press("Escape"); await page.evaluate(t => term.workspaces({trees: [t]}), tree({}));
   // a reopen draws it from the last answer (a hover within 30 s asks for no new one); a bad ID or unknown harness draws none
   await open(); assert.ok(await page.$("#card .acts .conn"), "from cached facts"); await page.keyboard.press("Escape");
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "--bad; rm -rf", harness: "claude"}}));
@@ -1226,14 +1230,14 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   await open();
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", dirty: 0, unpushed: 0, session: {id: "claude-sid-1", harness: "claude", bin: ""}}));
   assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.getAttribute("aria-label").replace(/^.*'s /, ""), b.title, b.textContent.trim(),
-    b.querySelector("svg").dataset.icon]), ["agent session in a new tab", "Open a new tab on its agent's running session", "Connect to agent", "terminal"],
+    b.querySelector("svg")]), ["agent session in a new tab", "Open a new tab on its agent's running session", "Connect to agent", null],
   "an agentSessions-only session: no harness named or marked");
   await page.keyboard.press("Escape");
   // the verifier's repro: no resume record and no tree info answer at all (a fresh worktree, nothing cached)
   await page.evaluate(t => term.workspaces({trees: [t]}), tree({name: "fresh", path: "/w/fresh", agent: "working", agentSessions: ["mc-11223344"]}));
   await row("fresh").click({button: "right"}); await page.waitForSelector("#card:not([hidden])");
-  assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.title, b.getAttribute("aria-label"), b.querySelector("svg").dataset.icon]),
-    ["Open a new tab on its agent's running session", "Connect to fresh's agent session in a new tab", "terminal"], "no harness known: never Claude");
+  assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.title, b.getAttribute("aria-label"), b.querySelector("svg")]),
+    ["Open a new tab on its agent's running session", "Connect to fresh's agent session in a new tab", null], "no harness known: never Claude, no mark");
   await page.click("#card .acts .conn");
   assert.equal((await posts(page, "open")).filter(o => o.session === "mc-11223344").length, 1, "attached the agentSessions one");
   await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex", session: "mc-5e6f7a8b"}, agentSessions: ["mc-5e6f7a8b"]}));

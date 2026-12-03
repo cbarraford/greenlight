@@ -190,7 +190,7 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
             assert rc == 0 and json.loads(out)["ok"] is True
         assert m_rpc.call_count >= 11
         sent = [c.args[1] for c in m_rpc.call_args_list]
-        assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#btn"} in sent
+        assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#btn", "right": False} in sent
         assert {"cmd": "nativeClick", "target": "terminal", "selector": ".ws", "right": True} in sent
         assert {"cmd": "nativeKey", "target": "dashboard", "key": "tab", "shift": True} in sent
 
@@ -242,7 +242,7 @@ def test_session_native_click_and_key_record_their_steps():
         sess.key("dashboard", "escape")
         sess.native_click("terminal", ".ws", right=True)
     assert [c.args[1]["cmd"] for c in m_rpc.call_args_list] == ["nativeClick", "nativeKey", "nativeClick"]
-    assert "right" not in m_rpc.call_args_list[0].args[1] and m_rpc.call_args_list[2].args[1]["right"] is True
+    assert m_rpc.call_args_list[0].args[1]["right"] is False and m_rpc.call_args_list[2].args[1]["right"] is True
     assert [t["op"] for t in sess.trace] == ["nclick", "key", "nclick"]
 
 

@@ -1556,9 +1556,8 @@ class UITestSession:
     def native_click(self, target, selector, right=False):
         """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click(); right: a right click."""
         t0 = time.monotonic()
-        req = {"cmd": "nativeClick", "target": target, "selector": selector, **({"right": True} if right else {})}
-        res = rpc(self.socket_path, req)
-        self._record("nclick", {"target": target, "selector": selector, **({"right": True} if right else {})}, res, time.monotonic() - t0)
+        res = rpc(self.socket_path, {"cmd": "nativeClick", "target": target, "selector": selector, "right": right})
+        self._record("nclick", {"target": target, "selector": selector, "right": right}, res, time.monotonic() - t0)
         return res
 
     def key(self, target, key, shift=False):
@@ -1728,7 +1727,7 @@ def main():
         print(json.dumps(rpc(a.socket, {"cmd": "eval", "target": a.target, "js": js})))
         return 0
     if a.cmd == "nclick":
-        print(json.dumps(rpc(a.socket, {"cmd": "nativeClick", "target": a.target, "selector": a.selector, **({"right": True} if a.right else {})})))
+        print(json.dumps(rpc(a.socket, {"cmd": "nativeClick", "target": a.target, "selector": a.selector, "right": a.right})))
         return 0
     if a.cmd == "key":
         print(json.dumps(rpc(a.socket, {"cmd": "nativeKey", "target": a.target, "key": a.key, "shift": a.shift})))
