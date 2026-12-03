@@ -363,6 +363,30 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
           closedOnClear && fake.seen.requests.count > reqsW && !v.liveMoving)
     spin(0.5)
 
+    // nothing read since its last handle (a voice command's call closed with nothing said): told the connection ends, it moves at once
+    n = fake.seen.frames.count
+    let reqsC = fake.seen.requests.count
+    ask("call_cap2", "captions on"); spin(3) { ids(n) == ["call_cap2/SILENT/last"] }
+    v.onLive(.goAway)
+    spin(3) { fake.seen.requests.count > reqsC }
+    check("gemini: with nothing read since its handle, a move needs no new one (\(ids(n)), moved \(fake.seen.requests.count > reqsC))",
+          fake.seen.requests.count > reqsC && !v.liveMoving)
+    spin(0.5)
+
+    // Clear while a turn's later lines wait on the cue of its first: they're its last, and close its call
+    n = fake.seen.frames.count
+    ask("call_O1", "Two lines?"); spin(3) { chief.count == 1 }
+    stream("Oh one. Oh")
+    spin(3) { responses(n).count == 1 }
+    stream(" two. Oh")
+    spin(0.3)
+    c.clear(); chief = []
+    v.onLive(.said("Oh one."))
+    spin(3) { responses(n).count == 2 }
+    v.onLive(.said("Oh two."))
+    check("gemini: a cleared turn's waiting lines close its call (\(ids(n)), open \(v.calls))",
+          ids(n) == ["call_O1/WHEN_IDLE/more", "call_O1/WHEN_IDLE/last"] && v.calls.isEmpty)
+
     // a finished turn's last lines, still waiting on its earlier batch's cue when the next queued turn's lines come: read first, in order
     v.onLive(.said("Review 46.")); v.onLive(.said("47 merged.")); v.onLive(.said("Not yet."))
     n = fake.seen.frames.count

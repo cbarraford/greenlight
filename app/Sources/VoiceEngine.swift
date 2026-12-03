@@ -118,10 +118,10 @@ final class Voice: NSObject, ObservableObject {
     // Gemini Live: each hand-off is a call that stays open until something answers it.
     var calls = Set<String>()  // handed to Chief: each one's queued turn carries it (Run.handOff), and its lines are read under it
     var asking = Set<String>()  // just made, not yet handed off
-    var reads = [(call: String, lines: [String], over: Bool)]()  // Chief's lines to read, in order, each under its call; `over`: its reply is
+    var reads = [(call: String, lines: [String], over: Bool)]()  // Chief's lines to read, in order, each under its call; `over`: its reply ends here
     var liveAudioSeq = 0  // its audio so far: a turn's end waits for the newest
     var liveMoving = false  // it warned the connection ends soon: it moves once no call is open
-    var handleFresh = true  // its resume handle came after the last call closed (one from before goes back to before the call)
+    var handleFresh = true  // no reading since its last resume handle (one from before a reading goes back to before it)
     var lastResume = Date.distantPast  // when a close last sent it to a new connection: another close within a minute ends voice mode
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
@@ -549,7 +549,6 @@ final class Voice: NSObject, ObservableObject {
         case .stop, .cancel: core?.cancelPlans()  // a plan may be pending while Chief has a different turn running
             if voiceStopsPending(cmd, chiefRunning: core?.run != nil, pending: core?.toasts.contains(where: { $0.pending }) == true),
                let pending = core?.toasts.last(where: { $0.pending }) { return core!.undoToast(pending.id) }
-            if core?.run != nil { hush(); core?.stop(); return turnsGone() }
             hush(); if core?.run == nil { core?.queue.removeAll { $0.spoken } }; core?.stop()  // the answer, or a turn waiting on its file; never what was said during the answer
             turnsGone()
         case .captions(let b): captions = b
@@ -830,7 +829,7 @@ final class Voice: NSObject, ObservableObject {
             caption = String(liveCaption(caption.isEmpty ? String(d.drop { $0.isWhitespace }) : caption + d).suffix(240))
         case .audio(let d): liveAudio(d)
         case .delegated(let id): handOffSoon(id)
-        case .asked(let id, _): asking.insert(id); handleFresh = false; handOffSoon(id)  // open from now: a move waits for it, and for a handle after it
+        case .asked(let id, _): asking.insert(id); handOffSoon(id)  // open from now: a move waits for it
         case .cancelled(let id):  // Google closed it: nothing more goes to it, and what you said for it isn't your next turn's
             if asking.remove(id) != nil, asking.isEmpty { heard = "" }  // a twin call for the same words still takes them
             calls.remove(id); reads.removeAll { $0.call == id }; moveIfIdle()
@@ -880,8 +879,9 @@ final class Voice: NSObject, ObservableObject {
         heard = ""; delegation = id; liveDrop = false
         guard !t.isEmpty else { return endCall(id) }
         // Gemini Live: "undo" with nothing of ours to undo is Chief's, read under this call (GPT-Live's run(.undo) asks Chief itself)
-        if let cmd = voiceCommand(t), cmd != .undo || c.latestUndoableToast != nil || !holds { endCall(id); return run(cmd) }
-        if c.run != nil, voiceCommand(t) != .undo || !holds {  // a new request mid-answer: the rest of the old one goes unsaid (spoken() queues the new one), and its call closes ("undo" waits its turn, as GPT-Live's does)
+        let cmd = voiceCommand(t)
+        if let cmd, cmd != .undo || c.latestUndoableToast != nil || !holds { endCall(id); return run(cmd) }
+        if c.run != nil, cmd == nil {  // a new request mid-answer: the rest of the old one goes unsaid (spoken() queues the new one), and its call closes ("undo" waits its turn, as GPT-Live's does)
             muted = true
             if holds { dropReads() } else { liveBuf = [] }
             if let old = c.run?.handOff { endCall(old) }
@@ -916,7 +916,11 @@ final class Voice: NSObject, ObservableObject {
         if move { moveIfIdle() }
     }
     /// Turns went without an answer (Clear, a project switch, "stop"): their calls close now, and a move that waited on them can go.
-    func turnsGone() { sweepCalls(); moveIfIdle() }
+    /// A cleared turn's lines still waiting are its last: they close its call.
+    func turnsGone() {
+        if let r = reads.last, !r.over, r.call != core?.run?.handOff { reads[reads.count - 1].over = true }
+        sweepCalls(); flushLive(); moveIfIdle()
+    }
     /// Gemini Live: calls whose turn is gone (cleared from the queue, or its run ended without a reply) are closed: nothing will answer them.
     func sweepCalls() {
         guard live.api.holdsCalls, let c = core else { return }
@@ -950,7 +954,7 @@ final class Voice: NSObject, ObservableObject {
         }
     }
     private func send(_ text: String, under d: String, last: Bool) {
-        awaiting = liveCue(text); liveSaid = ""; liveSeq += 1
+        awaiting = liveCue(text); liveSaid = ""; liveSeq += 1; handleFresh = false
         live.send(live.api.read(d, text, last))
         if last { calls.remove(d) }
         let n = liveSeq
@@ -991,7 +995,8 @@ final class Voice: NSObject, ObservableObject {
         }}
     }
     /// Gemini Live said its connection ends soon: move to a new one (the same conversation, by its handle) between turns, with no
-    /// call open (a session can't resume while one is: it would go back to before the call).
+    /// call open and, once something was read, a handle from after it (a session can't resume while a call is open: it would go back
+    /// to before the call).
     func moveIfIdle() {
         guard liveMoving else { return }
         sweepCalls()
