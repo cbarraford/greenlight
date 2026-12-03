@@ -311,12 +311,15 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     spin(0.6)
     let readFirst = fake.seen.requests.count == reqs0
     v.onLive(.said("Not yet.")); v.onLive(.turnDone)
+    spin(1)
+    let waitedForHandle = fake.seen.requests.count == reqs0  // the handle it has is from before the call
+    fake.push(frame(#"{"sessionResumptionUpdate":{"newHandle":"h-10","resumable":true}}"#))
     spin(5) { fake.seen.requests.count > reqs0 && fake.seen.frames.last?["setup"] != nil }
     let resumed = ((fake.seen.frames.last { $0["setup"] != nil }?["setup"] as? [String: Any])?["sessionResumption"] as? [String: Any])?["handle"] as? String
     spin(0.5)  // its setupComplete
     v.speaking = 1; v.onLive(.interrupted)
-    check("gemini: told the connection ends, voice mode waits for an open call and its answer, then resumes the conversation by its handle (\(resumed ?? "-")); cutting in stops its audio (waited \(waitedForCall), read first \(readFirst), speaking \(v.speaking))",
-          waitedForCall && readFirst && !v.liveMoving && resumed == "h-9" && v.on && v.speaking == 0)
+    check("gemini: told the connection ends, voice mode waits for an open call and its answer, then for a handle from after the call, and resumes the conversation by it (\(resumed ?? "-")); cutting in stops its audio (waited \(waitedForCall), read first \(readFirst), new handle \(waitedForHandle), speaking \(v.speaking))",
+          waitedForCall && readFirst && waitedForHandle && !v.liveMoving && resumed == "h-10" && v.on && v.speaking == 0)
 
     // Clear while a turn is answered, part of it already read: its call has no turn any more; it's closed before the connection
     // moves, and the next request is answered
@@ -330,6 +333,7 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     v.say("A notice after Clear.")
     v.onLive(.said("Kay one."))
     v.onLive(.goAway)
+    fake.push(frame(#"{"sessionResumptionUpdate":{"newHandle":"h-11","resumable":true}}"#))
     spin(5) { fake.seen.requests.count > reqs1 }
     let cleared = ids(n), clearedSaid = texts(n)
     spin(0.5)
@@ -342,6 +346,22 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     check("gemini: a call whose turn was cleared is closed, nothing more is read under it, the connection can move, and the next request is read (\(cleared); \(afterClear))",
           cleared == ["call_K/WHEN_IDLE/more", "call_K/SILENT/last"] && !clearedSaid.contains("notice") && fake.seen.requests.count > reqs1
           && afterClear.last == "call_Z/WHEN_IDLE/last")
+
+    // told the connection ends, then Clear with nothing else from it: the cleared turn's call closes and, with a handle from after
+    // it, the connection moves
+    spin(0.5)
+    n = fake.seen.frames.count
+    let reqsW = fake.seen.requests.count
+    ask("call_W1", "Wait?"); spin(3) { chief.count == 1 }
+    v.onLive(.goAway)
+    c.clear(); chief = []
+    spin(0.3)
+    let closedOnClear = ids(n) == ["call_W1/SILENT/last"]
+    fake.push(frame(#"{"sessionResumptionUpdate":{"newHandle":"h-12","resumable":true}}"#))
+    spin(5) { fake.seen.requests.count > reqsW }
+    check("gemini: Clear after it's told the connection ends closes the cleared turn's call, and the connection moves (\(ids(n)), moved \(fake.seen.requests.count > reqsW))",
+          closedOnClear && fake.seen.requests.count > reqsW && !v.liveMoving)
+    spin(0.5)
 
     // a finished turn's last lines, still waiting on its earlier batch's cue when the next queued turn's lines come: read first, in order
     v.onLive(.said("Review 46.")); v.onLive(.said("47 merged.")); v.onLive(.said("Not yet."))
@@ -474,6 +494,23 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     let mutedTurn = ids(n) == ["call_M/SILENT/last"] && chief.isEmpty && v.heard == "New words?"
     check("gemini: a mute while it waits for your words leaves the call to the muted turn (\(ids(n)), heard \(v.heard))", mutedTurn)
     v.heard = ""
+
+    // "undo" with nothing to undo, asked mid-answer: queued under its call while the answer plays out, as GPT-Live's is
+    n = fake.seen.frames.count
+    ask("call_V1", "Status?"); spin(3) { chief.count == 1 }
+    stream("Vee one. Vee")
+    spin(3) { responses(n).count == 1 }
+    ask("call_V2", "undo"); spin(3) { c.queue.count == 1 }
+    answer("Vee one. Vee two.")
+    spin(3) { c.run?.handOff == "call_V2" }
+    v.onLive(.said("Vee one."))
+    spin(3) { responses(n).count == 2 }
+    answer("Nothing to undo.")
+    v.onLive(.said("Vee two."))
+    spin(3) { responses(n).count == 3 }
+    v.onLive(.said("Nothing to undo."))
+    check("gemini: \"undo\" mid-answer with nothing to undo waits its turn; the answer plays out (\(ids(n)))",
+          ids(n) == ["call_V1/WHEN_IDLE/more", "call_V1/WHEN_IDLE/last", "call_V2/WHEN_IDLE/last"])
 
     // two calls for the same words, one cancelled: the other still takes them to Chief
     n = fake.seen.frames.count

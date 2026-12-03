@@ -1155,7 +1155,7 @@ final class Core: ObservableObject {
         msgs = [Msg(.note, note)]
         focusSent = ""  // the new conversation hasn't heard where you are
         picks += 1; light([], false)  // nor lit anything
-        if voice.on { voice.wait("Listening", note) }
+        if voice.on { voice.wait("Listening", note); voice.turnsGone() }
         questions.removeAll { !$0.ping && $0.answer == nil }  // their conversation is gone
         context = 0; window = 0  // the next harness reports its own window
     }
