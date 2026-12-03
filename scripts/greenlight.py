@@ -2244,19 +2244,20 @@ def screen(ws, terminals):
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
     seen = ade_common.agent_state(lines, ws["agent"].get("type") or terms[0].get("agentIdentity") or "")
     shown = [ade_common.screen_line(str(x)) for x in lines]  # a dim prompt suggestion in the box isn't a draft
-    rows = [t for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]
-    visible = [t for t in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
-               if t == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
+    rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
+    visible = [x for x in rows[:ade_common.footer_start(rows)]  # the input box, not the status line under it
+               if (t := x.strip()) == "┃" and agent_type == "opencode" or not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t)]
     if seen["state"] == "finished" and visible:
-        prompt = visible[-1]
+        prompt = visible[-1].strip()
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
-        idle_prompt = not ade_common.spinner_above(shown) and (  # the turn still runs; a picker's row isn't an empty box
+        idle_prompt = not ade_common.spinner_above(shown) and not visible[-1][:1].isspace() and (  # running; a draft's
+            # indented "  > " line; a picker's row: none of them is an empty box
             (prompt == "┃" and agent_type == "opencode") or
             (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
         seen["idle_prompt"] = bool(idle_prompt)
         if len(visible) >= 2:
             completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"
-                                 r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", visible[-2], re.I)
+                                 r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", visible[-2].strip(), re.I)
             seen["idle_complete"] = bool(idle_prompt and completed)
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
     if seen.get("ask"):

@@ -547,6 +547,10 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
         seen, ws = _claude_overlay([*CLAUDE_IDLE[:5], *box, *CLAUDE_FOOTER])
         assert seen["state"] == "unsent_draft" and not seen.get("idle_prompt"), seen
         assert ws["next"]["owner"] == "me" and "draft" in ws["next"]["action"], ws
+    # a draft whose last line is an indented empty quote ("  > ") isn't an empty box, even when the classifier says finished
+    with mock.patch.object(ade_common, "agent_state", return_value={"state": "finished", "prob": 0.9, "provider": "test"}):
+        for quote in (["⏺ Done.", RULE, "❯ Please update the tests:", "  > ", *CLAUDE_FOOTER], ["• Done.", "› Please update the tests:", "  > ", "  ? for shortcuts"]):
+            assert _claude_overlay(quote)[0]["idle_prompt"] is False, quote
     # a picker row above the footer is a prompt, not an empty box, even when the classifier calls the screen finished
     picker = ["⏺ Which branch should I rebase on?", RULE, "❯ 1. main", "  2. release", *CLAUDE_FOOTER]
     assert not _claude_overlay(picker)[0].get("idle_prompt")
