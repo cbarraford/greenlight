@@ -180,6 +180,7 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
             ("click", "--socket", str(sock), "#btn"),
             ("type", "--socket", str(sock), "#inp", "hello"),
             ("nclick", "--socket", str(sock), "#btn"),
+            ("nclick", "--socket", str(sock), "--target", "terminal", "--right", ".ws"),
             ("key", "--socket", str(sock), "tab", "--shift"),
             ("screenshot", "--socket", str(sock), "--out", str(tmp_path / "s.png")),
             ("wait", "--socket", str(sock), "true", "--timeout", "1"),
@@ -190,6 +191,7 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
         assert m_rpc.call_count >= 11
         sent = [c.args[1] for c in m_rpc.call_args_list]
         assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#btn"} in sent
+        assert {"cmd": "nativeClick", "target": "terminal", "selector": ".ws", "right": True} in sent
         assert {"cmd": "nativeKey", "target": "dashboard", "key": "tab", "shift": True} in sent
 
     # wait timeout returns 1
@@ -238,8 +240,10 @@ def test_session_native_click_and_key_record_their_steps():
     with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
         sess.native_click("dashboard", "#go")
         sess.key("dashboard", "escape")
-    assert [c.args[1]["cmd"] for c in m_rpc.call_args_list] == ["nativeClick", "nativeKey"]
-    assert [t["op"] for t in sess.trace] == ["nclick", "key"]
+        sess.native_click("terminal", ".ws", right=True)
+    assert [c.args[1]["cmd"] for c in m_rpc.call_args_list] == ["nativeClick", "nativeKey", "nativeClick"]
+    assert "right" not in m_rpc.call_args_list[0].args[1] and m_rpc.call_args_list[2].args[1]["right"] is True
+    assert [t["op"] for t in sess.trace] == ["nclick", "key", "nclick"]
 
 
 def test_make_fixture_resolves_symlinked_root_for_native_worktrees(tmp_path):

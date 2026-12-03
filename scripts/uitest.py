@@ -13,7 +13,7 @@ CLI usage:
     python3 scripts/uitest.py eval       --socket SOCK --target dashboard|terminal|stage "<js>"
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
-    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>"   (a real AppKit click)
+    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right]   (a real AppKit click)
     python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift]
     python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active|titlebar:<window> --out FILE.png
     python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
@@ -1553,11 +1553,12 @@ class UITestSession:
         self._record("type", {"target": target, "selector": selector, "text": text}, res, time.monotonic() - t0)
         return res
 
-    def native_click(self, target, selector):
-        """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click()."""
+    def native_click(self, target, selector, right=False):
+        """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click(); right: a right click."""
         t0 = time.monotonic()
-        res = rpc(self.socket_path, {"cmd": "nativeClick", "target": target, "selector": selector})
-        self._record("nclick", {"target": target, "selector": selector}, res, time.monotonic() - t0)
+        req = {"cmd": "nativeClick", "target": target, "selector": selector, **({"right": True} if right else {})}
+        res = rpc(self.socket_path, req)
+        self._record("nclick", {"target": target, "selector": selector, **({"right": True} if right else {})}, res, time.monotonic() - t0)
         return res
 
     def key(self, target, key, shift=False):
@@ -1664,6 +1665,7 @@ def main():
     nc = sub.add_parser("nclick")
     nc.add_argument("--socket", required=True)
     nc.add_argument("--target", default="dashboard")
+    nc.add_argument("--right", action="store_true", help="a right click (the page's contextmenu)")
     nc.add_argument("selector")
 
     ky = sub.add_parser("key")
@@ -1726,7 +1728,7 @@ def main():
         print(json.dumps(rpc(a.socket, {"cmd": "eval", "target": a.target, "js": js})))
         return 0
     if a.cmd == "nclick":
-        print(json.dumps(rpc(a.socket, {"cmd": "nativeClick", "target": a.target, "selector": a.selector})))
+        print(json.dumps(rpc(a.socket, {"cmd": "nativeClick", "target": a.target, "selector": a.selector, **({"right": True} if a.right else {})})))
         return 0
     if a.cmd == "key":
         print(json.dumps(rpc(a.socket, {"cmd": "nativeKey", "target": a.target, "key": a.key, "shift": a.shift})))
