@@ -55,8 +55,9 @@ COMMITS = {}  # PR number -> its commits (GitHub)
 
 
 def fake_gh(*a):
-    if a[:2] == ("pr", "view"):
-        return {"commits": [{"oid": c} for c in COMMITS.get(int(a[2]), [])]}
+    if a[:3] == ("api", "--paginate", "--slurp"):  # a PR's commits, 100 a page
+        cs = [{"sha": c} for c in COMMITS.get(int(a[3].split("/")[-2]), [])]
+        return [cs[i:i + 100] for i in range(0, len(cs), 100)] or [[]]
     calls.append(("gh", a))
     head = a[a.index("--head") + 1]
     return [{"number": PRS[head]}] if head in PRS else []
@@ -151,12 +152,12 @@ p2 = workspace("mc2")  # and one with work of its own after that merge
 PRS.update({"mc2": 12, 12: ("merged", git(m, "rev-parse", "HEAD"))})
 assert scanner().find_mr(row("mc2", p2)) is None
 
-# ... and so does the workspace whose PR that merge commit merged, once it commits a follow-up: in git that reads exactly
-# like a reused name (deliberate: never adopt an old PR; holds_tip's ponytail note).
+# ... while the workspace whose PR that merge commit merged keeps it after committing a follow-up: its own reflog has the
+# PR's head (it committed it), where mc's has main's commit only as the entry it was made from. Fetched or not, the same.
 PRS.update({"mc-old": 17, 17: ("merged", git(m, "rev-parse", "HEAD"))})
 assert scanner().find_mr(row("mc-old", m))["iid"] == 17
 commit(m, "follow-up after the merge")
-assert scanner().find_mr(row("mc-old", m)) is None
+assert scanner().find_mr(row("mc-old", m))["iid"] == 17
 
 # Review (#345): an old PR fast-forwarded onto main, then a fresh branch of its name made from main at its head with new
 # work of its own: not that PR's.
@@ -167,6 +168,9 @@ git(main, "fetch", "-q", "origin")
 PRS.update({"ff": 20, 20: ("merged", git(f, "rev-parse", "HEAD"))})
 p = workspace("ff")
 assert scanner().find_mr(row("ff", p)) is None
+commit(f, "follow-up after the fast-forward")  # the PR's own workspace, though, keeps it
+PRS.update({"ff-old": 20})
+assert scanner().find_mr(row("ff-old", f))["iid"] == 20
 
 # Review (#345): GitHub, a commit made on the forge (a suggestion, "Update branch") is the PR's head and was never fetched:
 # the local tip is one of the PR's commits, so it's this work. A reused name's tip isn't among the old PR's commits.
@@ -177,6 +181,27 @@ COMMITS[21] = [git(p, "rev-parse", "HEAD"), "c" * 40]
 assert scanner().find_mr(row("forge-commit", p))["iid"] == 21
 COMMITS[9] = [git(old, "rev-parse", "HEAD")]
 assert scanner().find_mr(row("reused", f"{T}/reused")) is None
+
+# Review (#345, 3820bad3): an old PR A -> B squash-merged, its name reused for A -> C (built on its first commit): A is
+# behind the tip and off main, but a listed commit behind the tip proves nothing. The tip behind a listed commit does.
+a = workspace("shared-old")
+b = commit(a, "B")
+PRS.update({"shared": 23, 23: ("merged", "a" * 40)})
+COMMITS[23] = [git(a, "rev-parse", "HEAD~1"), b]
+p = f"{T}/shared"
+git(main, "worktree", "add", "-q", "-b", "shared", p, git(a, "rev-parse", "HEAD~1"))
+git(p, "config", "branch.shared.merge", "refs/heads/main")
+commit(p, "C")
+assert scanner().find_mr(row("shared", p)) is None
+git(p, "reset", "-q", "--hard", "HEAD~1")  # the tip is A, behind B, the only commit listed (B was pushed from elsewhere)
+COMMITS[23] = [b]
+assert scanner().find_mr(row("shared", p))["iid"] == 23
+
+# ... and the tip is found past GitHub's first page of 100 commits.
+p = workspace("long-pr")
+PRS.update({"long-pr": 24, 24: ("merged", "9" * 40)})
+COMMITS[24] = [f"{i:040x}" for i in range(150)] + [git(p, "rev-parse", "HEAD")]
+assert scanner().find_mr(row("long-pr", p))["iid"] == 24
 
 # Review (#345): an open PR the listing missed (opened mid-scan), pushed from elsewhere: taken without the commit check.
 p = workspace("open-late")

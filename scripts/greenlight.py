@@ -2239,25 +2239,30 @@ def lookup_branch(r):
 
 
 def holds_tip(r, mr):
-    """The MR/PR is this branch's work: its head, or any commit it was pushed with (GitLab's versions: it rebases before
-    merging; GitHub's commits: a suggestion or "Update branch" made on the forge), is the local tip, or one holds the other
-    with that commit not on the default branch. A fresh branch whose name an old PR used has none of these. ponytail: a
-    follow-up committed after a merge-commit or fast-forward merge reads like a reused name (git can't tell them apart),
-    so it isn't matched; no default branch to compare with: the tip itself only."""
+    """The MR/PR is this branch's work: its head is the local tip, or one holds the other with that commit not on the
+    default branch, or the head is behind the tip and the branch itself was once at it (a follow-up after a merge-commit
+    or fast-forward merge: its reflog has the head past its first entry, where a reused name made from main at that head
+    has it only as that first entry); else the tip is, or is behind, a commit it was pushed with (GitLab's versions: it
+    rebases before merging; GitHub's commits: a suggestion or "Update branch" made on the forge) that isn't on the
+    default branch. Never "a listed commit is behind the tip": a reused name built on an old PR's first commit would
+    match. ponytail: no default branch: the tip only; reflogs expire (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
     default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b and
                     ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/origin/{b}")), None)
     anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
                                       capture_output=True, timeout=30).returncode == 0
-    ours = lambda sha: sha and (tip == sha or bool(default) and any(
-        anc(a, b) and not anc(a, default) for a, b in ((tip, sha), (sha, tip))))
-    if not tip or ours(mr.get("sha")):
+    off_default = lambda a, b: bool(default) and anc(a, b) and not anc(a, default)
+    was_at = lambda h: h in ade_common.git(path, "reflog", "--format=%H", f"refs/heads/{r['branch']}").split()[:-1]
+    sha = mr.get("sha")
+    if not tip or sha and (tip == sha or off_default(tip, sha) or off_default(sha, tip) or
+                           bool(default) and anc(sha, tip) and was_at(sha)):
         return bool(tip)
     if r["forge"] == "gitlab":
         heads = [v.get("head_commit_sha") for v in gl(f"projects/{pid(r['project'])}/merge_requests/{mr['iid']}/versions?per_page=100")]
     else:
-        heads = [c.get("oid") for c in gh("pr", "view", str(mr["iid"]), "-R", r["project"], "--json", "commits")["commits"]]
-    return any(ours(h) for h in heads)
+        heads = [c["sha"] for page in gh("api", "--paginate", "--slurp", f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
+                 for c in page]
+    return any(h and (tip == h or off_default(tip, h)) for h in heads)
 
 
 def screen(ws, terminals):
