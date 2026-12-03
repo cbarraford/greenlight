@@ -1654,8 +1654,7 @@ function tabDrag(e, x){
   const x0 = e.clientX;
   let lastX = x0, raf = 0;
   const live = () => tabs.includes(x) && !editing && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
-  const place = cx => {
-    if (!live()) return up();
+  const place = cx => {  // callers check live() first
     const bar = $("tabs"), all = [...bar.querySelectorAll(".tab")], st = setTabs(x), i = st.indexOf(x);
     if (x.set !== cur?.set || all.length !== st.length) return;  // the strip isn't this set's (mid-switch): wait for a render
     if (!dragTab) { dragTab = x; if (x !== cur) show(x); else all[i].classList.add("drag") }
@@ -1679,7 +1678,7 @@ function tabDrag(e, x){
     if (!dx) return;
     const prev = bar.scrollLeft;
     bar.scrollLeft += dx;
-    if (bar.scrollLeft !== prev) { place(lastX); if (dragTab === x) raf = requestAnimationFrame(edgeScroll) }
+    if (bar.scrollLeft !== prev) { place(lastX); raf = requestAnimationFrame(edgeScroll) }
   };
   const move = m => {
     lastX = m.clientX;
@@ -1692,7 +1691,7 @@ function tabDrag(e, x){
     removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up);
     if (!dragTab) return;
     dragTab = null; $("tabs").querySelector(".tab.drag")?.classList.remove("drag");
-    if (ev?.type === "mouseup" && !editing && cur && $("dlg").hidden && $("pal").hidden && $("menu").hidden && $("find").hidden) cur.focus?.t?.focus();
+    if (ev?.type === "mouseup" && live() && $("find").hidden) cur.focus?.t?.focus();  // find stays outside live(): ⌘F mustn't cancel a drag, but a drop mustn't steal its focus
   };
   addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up);
 }

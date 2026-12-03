@@ -811,6 +811,16 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   await again.evaluate(() => show(tabs.find(t => t.name === "a2")));
   assert.deepEqual(await again.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent)), ["a3", "a1", "a2"], "restored in the reordered order");
   assert.deepEqual(await again.$$eval(".tm .wn", n => n.map(e => e.textContent).filter(t => /^[ab]\d$/.test(t))), ["b1", "a3", "a1", "a2"], "restored sidebar keeps the reordered order");
+  // a tab switch mid-drag (⌘1) keeps the drag going: the dragged tab is no longer .on but keeps its own lift (.tab.drag's surface + e1)
+  const [a1cx, a1cy] = await at("a1");
+  await page.mouse.move(a1cx, a1cy); await page.mouse.down(); await page.mouse.move(a1cx + 6, a1cy + 24, {steps: 4});
+  await page.keyboard.press("Meta+1");
+  const lift = await page.evaluate(() => { const d = $("tabs").querySelector(".tab.drag"), o = $("tabs").querySelector(".tab.on"), cs = getComputedStyle(d);
+    return {on: d.classList.contains("on"), bg: cs.backgroundColor === getComputedStyle(o).backgroundColor, shadow: cs.boxShadow !== "none"} });
+  await page.mouse.up();
+  assert.deepEqual(lift, {on: false, bg: true, shadow: true}, "an inactive dragged tab still wears the surface fill and elevation 1");
+  assert.deepEqual(await names(), ["a3", "a1", "a2"], "a drag that never passes a midpoint moves nothing");
+  await page.keyboard.press("Meta+3");
   // overflowing strip: dragging a tab to the left edge auto-scrolls to the start and keeps it in view
   const ov = await boot(page.context().browser(), null, "?side=1");
   await ov.evaluate(() => { for (let i = 1; i <= 14; i++) { newTab("/w/fix-login"); cur.name = `t${i}` } render(); $("tabs").scrollLeft = $("tabs").scrollWidth });
