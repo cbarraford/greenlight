@@ -831,6 +831,56 @@ test("alerts: Claude's spinner line going away in a tab you're not on pings once
   assert.equal((await posts(page, "badge")).pop().n, 1);
 });
 
+test("working: 80-col truncated Claude footers below ❯ stay idle while real spinners and subagent trays above stay work", async page => {
+  const id = (await posts(page, "open"))[0].id;
+  const feed = s => page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [id, s]);
+  const paneState = () => page.evaluate(() => [...panes.values()][0].st);
+  const clearAndFeed = async lines => {
+    await feed("\x1b[2J\x1b[H\x1b[3J" + lines.join("\r\n") + "\r\n");
+    await page.waitForTimeout(700);
+  };
+  await page.evaluate(() => { newTab(); TURN_QUIET = 250 }); await page.waitForTimeout(200);
+  await feed("\x1b]0;✳ Center basement sync brief\x07");
+
+  const rule = "─".repeat(80);
+  const idleCutStatus = [
+    "✻ Cooked for 26s · done 3:22 PM",
+    "  new task? /clear to save 145.9k to… · ✔ Update installed · /restart to apply",
+    rule,
+    "❯ ",
+    rule,
+    "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 9% | 🖥 dev-host1 | 📁 greenlight-…",
+    "  -- INSERT -- ⏵⏵ bypass permi…",
+    "  ✔ Update installed · /restart to …",
+  ];
+  await clearAndFeed(idleCutStatus);
+  assert.equal(await paneState(), "idle", "80-col cut status/mode/update footer below ❯ must read idle");
+
+  // Real spinner above the ❯ box with the same cut footer reads work, then clearing back to idle triggers turn check
+  await clearAndFeed(["✢ Bootstrapping… (3m 30s · ↓ 18.3k tokens)", ...idleCutStatus.slice(2)]);
+  assert.equal(await paneState(), "work", "real spinner above ❯ box reads work");
+  await clearAndFeed(idleCutStatus);
+  await page.waitForTimeout(450);
+  assert.equal(await paneState(), "idle", "clearing spinner above cut footer transitions back to idle");
+  assert.ok((await posts(page, "turn")).length >= 1, "transitioning from work to idle with 80-col footer asks turn");
+
+  // Subagent tray row above the box keeps work behaviour unchanged
+  await clearAndFeed([idleCutStatus[0], "◯ general-purpose  waiting on 1 shell · …", ...idleCutStatus.slice(2)]);
+  assert.equal(await paneState(), "work", "subagent tray above ❯ box reads work");
+
+  // Non-empty framed ❯ box (prompt suggestion / draft) with custom/cut footer reads idle
+  await clearAndFeed([idleCutStatus[0], rule, "❯ run greenlight", rule, "  ★ custom-status · greenlight-…", "  -- INSERT -- ⏵⏵ bypass permi…"]);
+  assert.equal(await paneState(), "idle", "framed non-empty ❯ box with custom/cut footer reads idle");
+
+  // Menu picker with custom/cut footer below its rule stays idle (not work)
+  await clearAndFeed(["Pick one", "❯ 1. Yes", "  2. No", rule, "  ★ custom-status · greenlight-…", "  -- VISUAL LINE -- ⏵⏵ bypass permi…"]);
+  assert.equal(await paneState(), "idle", "menu picker with custom/cut footer does not flip to work");
+
+  // Scrollback ❯ above a live timerless spinner + lower queued ❯ box still reads work
+  await clearAndFeed(["❯ ", "✶ Skedaddling…", rule, "❯ next run lint", rule, idleCutStatus[5]]);
+  assert.equal(await paneState(), "work", "scrollback ❯ must not shadow live timerless spinner above lower box");
+});
+
 test("alerts: a spinner that blinks out between tool calls isn't a turn's end", async page => {
   const id = (await posts(page, "open"))[0].id, feed = s => page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [id, s]);
   await page.evaluate(() => { newTab(); TURN_QUIET = 1500 }); await page.waitForTimeout(200);
