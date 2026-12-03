@@ -176,10 +176,10 @@ def test_basement_state_never_done_on_a_prompt():
 def test_basement_listing_carries_the_prompt():
     pane = {"handle": "%7", "session": "mc-a", "cwd": "/w/a", "title": "[ ! ] Action Required", "at": "0", "cmd": "codex"}
     with mock.patch.object(ade_basement, "screen", return_value=CODEX_RUN):
-        kind, s, ask = ade_basement._pane_agent(pane)
+        kind, s, ask, _ = ade_basement._pane_agent(pane)
     assert (kind, s, ask["cmd"]) == ("codex", "waiting", "make lint")
     with mock.patch.object(ade_basement, "screen", return_value=CODEX_ANSWERED):
-        assert ade_basement._pane_agent(pane) == ("codex", "done", None)
+        assert ade_basement._pane_agent(pane) == ("codex", "done", None, False)
 
 
 def _ws(state, owner="agent"):

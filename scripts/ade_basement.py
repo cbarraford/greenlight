@@ -26,7 +26,7 @@ import ade
 import ade_common
 import bins
 import worktrunk
-from ade_common import MENU_ITEM_RE, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
+from ade_common import MENU_ITEM_RE, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
 HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 REPOS, BRIEFS = HOME / "repos.json", HOME / "briefs"
@@ -266,14 +266,14 @@ def state(title, tail=None, cmd="", _ask_checked=False):
         raw_lines = [s for x in (tail or []) if (s := _claude_line(x))][-_SCAN_TAIL:]
         if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in _claude_spin_lines(raw_lines))):
             return "working"
+        if g == "✳" and any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_SPIN_WINDOW:]):
+            return "waiting"
         if g == "✳":
-            return "waiting" if any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_SPIN_WINDOW:]) else "done"
+            return "working" if bg_shells(raw_lines) else "done"  # an ended turn whose background shells still run
     seen = screen_state(tail or [], _ask_checked=True)["state"]
-    if seen == "working":
-        return "working"
     if seen == "waiting_for_user":
         return "waiting"
-    return "done"
+    return "working" if seen == "working" or bg_shells(tail or []) else "done"
 
 
 def screen(handle):
@@ -307,7 +307,7 @@ def pane_states():
     osc_states = osc.load_all_states(HOME)
     for p in panes():
         owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
-        detected, det_s, _ask = _pane_agent(p, owner, recs, now_ms)
+        detected, det_s, _ask, _shells = _pane_agent(p, owner, recs, now_ms)
         osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
         kind = detected or osc_app
         s = osc_st or det_s
@@ -635,7 +635,7 @@ def worktrees():
         mine = owned.get(path, [])
         ags = []
         for p in mine:
-            detected, det_s, ask = _pane_agent(p, path, recs, now_ms)
+            detected, det_s, ask, shells = _pane_agent(p, path, recs, now_ms)
             osc_st, osc_app, _ = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
             # Never promote a bare interactive shell into worktrees()["agents"] via a stale/spoofed OSC 7501 sidecar
             kind = detected or (osc_app if osc_app in ("claude", "codex", "agy", "gemini", "opencode", "pi") else None)
@@ -647,7 +647,7 @@ def worktrees():
                       "stateStartedAt": _since(before, kept, key, s, at_ms),
                       "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                       "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
-                      **({"asking": ask} if ask else {})}
+                      **({"asking": ask} if ask else {}), **({"shells": True} if shells else {})}
                 ags.append(ag)
                 seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
                 if s == "working":
@@ -737,25 +737,26 @@ def _pane_kind(p, owner=None, recs=None, now_ms=None):
 
 
 def _pane_agent(p, owner=None, recs=None, now_ms=None):
-    """Identify (kind, state, prompt) for a Basement tmux pane, falling back to last_agent for starting or wrapped harnesses;
-    prompt: the known prompt it's stopped on (ade_common.prompt_ask), else None."""
+    """Identify (kind, state, prompt, shells) for a Basement tmux pane, falling back to last_agent for starting or wrapped
+    harnesses; prompt: the known prompt it's stopped on (ade_common.prompt_ask), else None; shells: its turn ended and
+    only its own background shells keep it working (quiet, so cleanup's busy-terminal check misses it)."""
     title, cmd = p["title"], p.get("cmd", "")
     direct = agent_type(title, cmd)
     rec = _pane_rec(p, owner, recs)
     fresh_rec = _is_fresh_rec(rec, now_ms)
     kind = direct or _pane_kind(p, owner, recs, now_ms)
     if not kind:
-        return None, None, None
+        return None, None, None, False
     if not direct and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ()):
-        return kind, "working", None
+        return kind, "working", None, False
     needs_tail = kind != "claude" or not ("⠀" <= title[:1] <= "⣿")
     tail = screen(p["handle"]) if needs_tail else None
     if ask := prompt_ask(tail or []):
-        return kind, "waiting", ask
+        return kind, "waiting", ask, False
     s = state(title, tail, kind, _ask_checked=True)
     if s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()):
         s = "working"
-    return kind, s, None
+    return kind, s, None, s == "working" and bool(tail) and bg_shells(tail)
 
 
 def outside(path, paths=None, idle_ok=False):

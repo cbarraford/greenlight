@@ -290,3 +290,41 @@ def test_basement_claude_layout_and_ansi_edge_cases():
         ["✻ Cooked for 26s", rule, "❯ ", rule, "  ● 1 MCP server · …"],
         "claude",
     ) == "done"
+
+
+def _bg_screen(done, chip=" · 2 shells", mode="  -- INSERT -- ⏵⏵ bypass permissions on · PR #12{chip} · ← 1 agent"):
+    """Claude's screen after a turn that ended with background shells running (captured 2026-12-03, names scrubbed)."""
+    rule = "─" * 100
+    return ["⏺ Waiting on the test loop and the coverage rerun.",
+            f"✻ Cooked for 14s · done {done} · 2 shells still running",
+            rule, "❯ ", rule,
+            "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 dev-host1 | 📁 widgets-fix (widgets-fix) | ✏️ +3 -0 | 🚀 110.0 tok/s",
+            mode.format(chip=chip)]
+
+
+def test_claude_waiting_on_its_background_shells_is_working():
+    import datetime
+    now = datetime.datetime(2026, 12, 3, 11, 54)
+    live, stale = _bg_screen("11:52 AM"), _bg_screen("11:52 AM", chip="")
+    assert ade_common.bg_shells(live, now) and not ade_common.bg_shells(stale, now)
+    # singular, an 80-col mode line, and a 24-hour clock
+    assert ade_common.bg_shells(_bg_screen("11:52", mode="  -- INSERT -- ⏵⏵ bypass permissions on{chip} · ← 1 agent", chip=" · 1 shell"), now)
+    # a mode line cut before the chip reads as no shells: the "still running" row is scrollback, never read
+    assert not ade_common.bg_shells(_bg_screen("11:52 AM", mode="  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #12 · 2 sh…"), now)
+    # a dev server left running: work for BG_SHELLS_MAX_H after the turn ended, then done; yesterday's turn too
+    assert ade_common.bg_shells(_bg_screen("9:55 AM"), now) and not ade_common.bg_shells(_bg_screen("9:52 AM"), now)
+    assert not ade_common.bg_shells(_bg_screen("11:58 PM"), now)
+    assert ade_common.bg_shells(_bg_screen("11:58 PM"), datetime.datetime(2026, 12, 4, 0, 30))
+    assert ade_common.bg_shells(_bg_screen("99:99"), now)  # no clock to read: the chip alone
+    # the chip only counts under the box, and a subagent tray's "waiting on 1 shell" isn't it
+    assert not ade_common.bg_shells(["❯ ask about · 2 shells · please", "─" * 40, "  ? for shortcuts"], now)
+    assert not ade_common.bg_shells(["─" * 40, "  ◯ general-purpose  waiting on 1 shell · …"], now)
+
+    t = datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
+    assert ade_basement.state("✳ Widgets fix", _bg_screen(t), "claude") == "working"
+    assert ade_basement.state("✳ Widgets fix", _bg_screen(t, chip=""), "claude") == "done"
+    assert ade_basement.state("widgets", _bg_screen(t), "claude") == "working"  # a wrapped pane's own title
+    seen = ade_common.agent_state(_bg_screen(t), "claude")
+    assert (seen["state"], seen["provider"]) == ("working", "local") and seen["prob"] >= 0.7
+    with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.9, "probs": {}, "provider": "local"}):
+        assert ade_common.agent_state(_bg_screen(t, chip=""), "claude")["state"] == "finished"
