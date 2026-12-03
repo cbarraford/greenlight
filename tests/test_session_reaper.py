@@ -472,6 +472,7 @@ def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tm
     monkeypatch.setattr(sr.subprocess, "run", _fake_net)
     assert sr.listening_pids() == {123, 456}
     assert "-b" in lsof_cmds[0] and "-w" in lsof_cmds[0]
+    monkeypatch.setattr(sr.platform, "system", lambda: "Linux")  # the ss / /proc fallbacks are Linux-only
     monkeypatch.setattr(sr.subprocess, "run", lambda cmd, **_kw: _CP(2, "") if cmd[0].endswith("lsof") else _CP(0, 'users:(("node",pid=789,fd=9))\n'))
     assert sr.listening_pids() == {789}
     monkeypatch.setattr(sr, "_listening_pids_proc", lambda: None)
