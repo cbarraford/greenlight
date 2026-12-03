@@ -473,3 +473,13 @@ def test_cli_show_json_and_missing_snapshot(repo, gl_home, capsys, monkeypatch):
     cr.main()
     data = json.loads(capsys.readouterr().out)
     assert data["id-cli-one"][0]["ws"] == "cli-two" and data["id-cli-one"][0]["severity"] == cr.HUNK
+
+
+def test_a_stacked_pr_waits_while_an_agent_still_changes_its_base():
+    base = row("single-feed", "/n", 318, owner="agent")
+    child = row("floor-followups", "/n", 319, mrx={"target_branch": "single-feed"})
+    d = cr.deferrals([base, child])
+    assert set(d) == {"id-floor-followups"} and "stacked on single-feed (#318)" in d["id-floor-followups"]
+    assert cr.deferrals([{**base, "next": {**base["next"], "owner": "me"}}, child]) == {}  # base settled: the child moves
+    merged = {**base, "mr": {**base["mr"], "state": "merged"}}
+    assert cr.deferrals([merged, child]) == {}  # a merged base is the cascade's job, not a wait

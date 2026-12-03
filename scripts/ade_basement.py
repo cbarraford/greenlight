@@ -53,6 +53,11 @@ def tmux_bin():
 def tmux(*args):
     exe = tmux_bin()
     override = bins.configured("tmux")
+    if args and args[0] == "new-session":
+        with contextlib.suppress(Exception):
+            import tmux_server
+
+            tmux_server.ensure(TMUX_SOCKET, exe)  # from launchd, out of any app's coalition (the Mac only)
     try:
         p = subprocess.run([exe, "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20)
     except FileNotFoundError:  # no tmux: nothing of ours runs (a listing goes on); starting an agent can't

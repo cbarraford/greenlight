@@ -374,7 +374,22 @@ def deferrals(rows, config=None, held_ids=None):
                 out[r["id"]] = (f"deferred: hunk conflict with sibling {sib.get('name')}{f' ({ref})' if ref else ''} while it is "
                                 f"{how}; dispatching now would invalidate its verification or force a second rebase")
                 break
+    for r, base in stacked(rows):
+        ref = (base.get("mr") or {}).get("ref")
+        out.setdefault(r["id"], f"deferred: stacked on {base.get('name')}{f' ({ref})' if ref else ''}, which an agent is still "
+                                f"changing; rebasing or re-verifying now would only be redone after it")
     return out
+
+
+def stacked(rows):
+    """(row, base row) for each open MR whose target branch is another open MR's branch (a stack: #319 on #318 on
+    #317) while an agent still works the base: the base goes first, so its child isn't rebased and verified twice."""
+    open_mr = lambda r: (r.get("mr") or {}) and (r.get("mr") or {}).get("state") not in ("merged", "closed")  # noqa: E731
+    by_branch = {r.get("branch"): r for r in rows if r.get("branch") and open_mr(r)}
+    for r in rows:
+        base = by_branch.get((r.get("mr") or {}).get("target_branch")) if open_mr(r) and r.get("id") else None
+        if base is not None and base is not r and (base.get("next") or {}).get("owner") in ("agent", "working"):
+            yield r, base
 
 
 def order_rows(rows):

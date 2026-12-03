@@ -162,6 +162,8 @@ assert "(1 unresolved)" in greenlight.check("threads", both, ws(), None)[1]  # c
 pushed = {"notes": bot_only["notes"] + [{"author": U(greenlight.ME), "system": True}]}
 assert nxt(mr(_discussions=[pushed])) == ("threads", "reviewers")  # GitLab's "changed this line" note for my push: as before, mine
 assert nxt(None, ws("nightly loop (automation)")) == ("freeform", "working")
+assert nxt(None, ws("Goal met: agy bypass already on")) == ("done", "done")  # its agent found nothing to ship
+assert nxt(None, ws("build x; goal met: later")) == ("freeform", "agent")  # only the marker at the start counts
 assert nxt(mr(), ws("Merge !5131 (parked)")) == ("parked", "parked")
 assert nxt(mr(state="merged"), ws("Merge !5131 (parked)")) != ("parked", "parked")  # a finished MR still gets cleaned up
 print("ok")
