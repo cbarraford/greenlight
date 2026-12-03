@@ -206,13 +206,7 @@ def scanned_mr_state(r):
 
 def branch_has_open_mr(r):
     """A free-form dispatch needs a fresh scan when a request opened after its scan."""
-    branches = {r["branch"]}
-    if os.path.isdir(r.get("path") or ""):
-        upstream = subprocess.run(["git", "-C", r["path"], "config", f"branch.{r['branch']}.merge"],
-                                  capture_output=True, text=True).stdout.strip().removeprefix("refs/heads/")
-        if upstream:
-            branches.add(upstream)
-    for branch in branches:
+    for branch in {r["branch"], greenlight.lookup_branch(r)[0]}:  # never the default branch: a fork's open main isn't ours
         if r["forge"] == "github":
             hits = greenlight.gh("pr", "list", "-R", r["project"], "--head", branch, "--state", "open", "--json", "number")
         else:
