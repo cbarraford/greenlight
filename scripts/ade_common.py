@@ -79,6 +79,7 @@ def flags(args):
 
 
 BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borders (Gemini, opencode)
+CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+")$', re.I)  # exact known placeholders only
 
 
@@ -100,7 +101,7 @@ def draft(lines):
         t = x.strip()
         if t.lower() == "? for shortcuts":
             continue  # Codex's passive footer is below its editor
-        if re.fullmatch(r"[─━═╰╯]{3,}", t.replace(" ", "")):
+        if CLOSE_RE.fullmatch(t.replace(" ", "")):
             break  # the box's bottom rule: Claude's footer (permission mode, status line) sits below it, not in the draft
         if not t or re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t):
             continue
@@ -310,6 +311,44 @@ def prompt_ask(lines):
     return {"agent": agent, "kind": kind, "text": text, "cmd": cmd}
 
 
+FOOTER_MAX = 6  # rows a harness draws under its input box's bottom rule (Claude: a status line, its mode line)
+
+
+def footer_start(rows):
+    """Where the footer under the agent's input box starts in a screen's non-blank plain rows; len(rows) when it has none.
+    Claude draws a custom status line and its `-- INSERT -- ⏵⏵ auto mode on` line below the box's bottom rule, so the
+    input box isn't the last row. A tail that could be anything else (a prompt row, a spinner, an auth or quota error,
+    more rows than a footer) is no footer."""
+    rule = max((i for i, t in enumerate(rows) if CLOSE_RE.fullmatch(t.strip().replace(" ", ""))), default=-1)
+    tail = rows[rule + 1:]
+    if rule < 0 or len(tail) > FOOTER_MAX or any(t.strip()[:1] in "❯›>" or BUSY_RE.search(t) or LIMIT_RE.search(t) or DEAD_RE.match(t)
+                                                 for t in tail):
+        return len(rows)
+    return rule + 1
+
+
+CLAUDE_SPIN_RE = re.compile(r"^[·✢✳✶✻✽*]\s\S.*…\s*\(\d+[hms]\b")  # its status text may hold a ( before the …
+TRAY_RE = re.compile(r"^●\s+\[\d{2}:\d{2}:\d{2}\]")  # agy's background-task row: under its spinner, not its output
+
+
+def spinner_above(lines):
+    """A running turn's spinner above the input box: scanning up to the agent's last output row (⏺ ● • ✦ at the left
+    edge), a row BUSY_RE matches at the left edge (Claude's ✻ …, Codex's • Working …), or a braille spinner at any indent.
+    Indented rows are a reply's prose, a task list, a tip or queued text: never the spinner, and never the stop."""
+    for x in reversed(lines):
+        if not x.strip() or (x[:1].isspace() and not re.match(r"\s*[⠀-⣿]\s", x)):
+            continue
+        if TRAY_RE.match(x):
+            continue
+        if x[:1] in "⏺●":  # Claude's and agy's output is never their spinner, whatever it quotes
+            return False
+        if BUSY_RE.search(x) or CLAUDE_SPIN_RE.match(x):
+            return True
+        if x[:1] in "•✦":  # Codex's and Gemini's output, which may also be how their spinner row starts
+            return False
+    return False
+
+
 def _empty_prompt(x):
     t = x.strip()
     if t in ("┃", "│", "|"):
@@ -355,6 +394,7 @@ def screen_state(lines, _ask_checked=False):
     if not _ask_checked and (ask := prompt_ask(ls)):  # a known harness prompt: stopped on the user, whatever else the screen shows
         return _state_result("waiting_for_user", PROMPT_P, ask=ask)
     nonblank = [x for x in ls if x.strip()]
+    nonblank = nonblank[:footer_start(nonblank)]  # what's under the input box (a status line) is neither output nor the box
     at = lambda rx: max((i for i, x in enumerate(nonblank) if rx.search(x)), default=-1)
     busy = at(BUSY_RE)
     # A loop is current only if the repeated output is the latest substantive output.
