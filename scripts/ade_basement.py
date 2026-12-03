@@ -86,6 +86,38 @@ def panes(cmd=False):
 
 
 SPIN = re.compile(r"^[^\w\s❯>] ?\S[^(]*…(?: \(\d+[smh]\b|$)")  # Claude's "✶ Skedaddling… (3s · …)" line: inside tmux it doesn't animate its title
+_BOX_RULE_RE = re.compile(r"[─━═╰╯]{3,}")  # Claude's input box horizontal rules
+_CLAUDE_MODE_RE = re.compile(r"^(?:--\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*--|⏵⏵|⏸\s+plan mode)")
+
+
+def _is_box_rule(line):
+    return bool(_BOX_RULE_RE.fullmatch(line.replace(" ", "")))
+
+
+def _is_empty_claude_prompt(line):
+    return line.startswith("❯") and (not line[1:].strip() or bool(ade_common.PLACEHOLDER_RE.match(line[1:].strip())))
+
+
+def _claude_prompt_index(lines):
+    """Index of Claude's bottom ❯ input box in stripped tail lines, or -1 when absent."""
+    empty = max((i for i, x in enumerate(lines) if _is_empty_claude_prompt(x)), default=-1)
+    if empty >= 0 and len(lines) - 1 - empty <= 7 and not any(ade_common.BUSY_RE.search(x) for x in lines[empty + 1:]):
+        return empty
+    for i in range(len(lines) - 1, 0, -1):
+        if lines[i].startswith("❯") and not MENU_ITEM_RE.match(lines[i]) and _is_box_rule(lines[i - 1]):
+            below = next((j for j in range(i + 1, len(lines)) if _is_box_rule(lines[j])), -1)
+            if below >= 0 and len(lines) - 1 - below <= 6 and not any(
+                x.startswith("❯") or ade_common.BUSY_RE.search(x) for x in lines[below + 1:]
+            ):
+                return i
+    return -1
+
+
+def _claude_spin_lines(lines):
+    """Rows above Claude's ❯ input box (never its footer below the box), for spinner matching."""
+    prompt = _claude_prompt_index(lines)
+    above = lines[:prompt] if prompt >= 0 else lines
+    return [x for x in above if not ade_common.STATUS_BAR_RE.match(x) and not _CLAUDE_MODE_RE.match(x)]
 
 
 def agent_type(title, cmd=""):
@@ -121,8 +153,8 @@ def state(title, tail=None, cmd="", _ask_checked=False):
     if not _ask_checked and tail and prompt_ask(tail):  # a known permission/trust/approval prompt (ade_common.PROMPTS): stopped on the user
         return "waiting"
     if kind == "claude":
-        g, lines = (title or "")[:1], [x.strip() for x in (tail or [])[-15:]]
-        if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in lines)):
+        g, lines = (title or "")[:1], [screen_line(x).strip() for x in (tail or [])[-15:]]
+        if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in _claude_spin_lines(lines))):
             return "working"
         if g == "✳":
             return "waiting" if any(MENU_ITEM_RE.search(x) for x in lines) else "done"

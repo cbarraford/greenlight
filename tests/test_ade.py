@@ -75,3 +75,77 @@ def test_basement_state():
     assert ade_common.DEAD_RE.search("Run agy login to continue")
     assert ade_common.BUSY_RE.search("Working (esc to cancel, 2s)")
     assert not ade_common.BUSY_RE.search("Esc to cancel")
+
+
+def test_basement_claude_80col_footer_not_spinner():
+    rule = "─" * 80
+    idle_80col = [
+        "✻ Cooked for 26s · done 3:22 PM",
+        "  new task? /clear to save 145.9k to… · ✔ Update installed · /restart to apply",
+        rule,
+        "❯ ",
+        rule,
+        "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 cb-mbp-m2 | 📁 center-basement-sync (c…",
+        "  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #317 · ← 1 …",
+    ]
+    assert ade_basement.state("✳ Center basement sync brief", idle_80col, "claude", _ask_checked=True) == "done"
+
+    # 80-col status line cut before "(" (matched SPIN before the fix)
+    cut_status = [
+        *idle_80col[:5],
+        "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 9% | 🖥 cb-mbp-m2 | 📁 greenlight-…",
+        idle_80col[6],
+    ]
+    assert ade_basement.state("✳ Center basement sync brief", cut_status, "claude", _ask_checked=True) == "done"
+
+    # Real spinner above the input box still reads working
+    working_80col = [
+        "✢ Bootstrapping… (3m 30s · ↓ 18.3k tokens)",
+        *idle_80col[2:],
+    ]
+    assert ade_basement.state("✳ Center basement sync brief", working_80col, "claude", _ask_checked=True) == "working"
+
+    # Mode line cut before its "(" as the last row reads done
+    cut_mode = [
+        *idle_80col[:5],
+        "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 9% | 🖥 cb-mbp-m2 | 📁 greenlight-…",
+        "  -- INSERT -- ⏵⏵ bypass permi…",
+    ]
+    assert ade_basement.state("✳ Center basement sync brief", cut_mode, "claude", _ask_checked=True) == "done"
+
+    # Wide, uncut status line still reads done
+    wide_idle = [
+        *idle_80col[:5],
+        "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 cb-mbp-m2 | 📁 center-basement-sync (center-basement-sync) | ✏️ +0 -0",
+        "  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #317",
+    ]
+    assert ade_basement.state("✳ Center basement sync brief", wide_idle, "claude", _ask_checked=True) == "done"
+
+    # Subagent tray row above the box keeps working behaviour unchanged
+    subagent_tray = [
+        idle_80col[0],
+        "◯ general-purpose  waiting on 1 shell · …",
+        *idle_80col[2:],
+    ]
+    assert ade_basement.state("✳ Center basement sync brief", subagent_tray, "claude", _ask_checked=True) == "working"
+
+    # Non-empty ❯ box (prompt suggestion or draft) with cut-short or custom footer reads done
+    for footer_row in (
+        "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 9% | 🖥 cb-mbp-m2 | 📁 greenlight-…",
+        "  -- INSERT -- ⏵⏵ bypass permi…",
+        "  ★ custom-status · greenlight-…",
+    ):
+        suggested = [idle_80col[0], rule, "❯ run greenlight", rule, footer_row]
+        assert ade_basement.state("✳ Center basement sync brief", suggested, "claude", _ask_checked=True) == "done"
+
+    # Spinner above a framed non-empty ❯ box (queued message) still reads working
+    queued_working = ["✢ Bootstrapping… (3m 30s · ↓ 18.3k tokens)", rule, "❯ next run lint", rule, cut_status[5]]
+    assert ade_basement.state("✳ Center basement sync brief", queued_working, "claude", _ask_checked=True) == "working"
+
+    # Menu screen with cut-short footer (no empty ❯ composer) stays waiting, not working
+    menu_with_footer = ["Pick one", "❯ 1. Yes", "  2. No", rule, cut_status[5], "  -- INSERT -- ⏵⏵ bypass permi…"]
+    assert ade_basement.state("✳ Center basement sync brief", menu_with_footer, "claude", _ask_checked=True) == "waiting"
+
+    # Old sent prompt in scrollback followed by a rule and timerless spinner (no bottom box) stays working
+    no_box_working = ["❯ fix the bug", "⏺ Output:", rule, "✶ Skedaddling…"]
+    assert ade_basement.state("✳ Center basement sync brief", no_box_working, "claude", _ask_checked=True) == "working"
