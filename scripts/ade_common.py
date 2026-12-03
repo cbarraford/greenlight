@@ -135,7 +135,12 @@ LIMIT_RE = re.compile(r"^\s*\W{0,3}\s*(?:(?:API )?Error:?\s*)?(?:(?:You've hit y
                       r"|exceeded your current quota|insufficient_quota"
                       r"|(?:You have )?exhausted your daily quota|(?:Your )?quota will reset after)", re.I | re.M)  # a bare RESOURCE_EXHAUSTED is any gRPC error
 BUSY_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)|"
-                     r"^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^[⠀-⣿]\s|\bWorking\s*\(\d+s\b", re.I | re.M)  # spinners and timers
+                     r"^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^\s*[⠀-⣿]\s|\bWorking\s*\(\d+s\b", re.I | re.M)  # spinners and timers
+STATUS_BAR_RE = re.compile(
+    r"^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok/s))"
+)  # agy/Claude/TUI bottom status bar
+TIP_RE = re.compile(r"^\s*[└╰]\s*Tip:", re.I)  # single-line tip chrome beneath a spinner
+BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘]\s+\S|^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+\S")  # indented step list or bg-task tray below spinner
 ASK_RE = re.compile(r"^\s*(?:[❯›●▸]\s*\d\.\s+\S|Do you want to|Allow (?:execution|command|this)|"
                     r"Waiting for (?:your )?(?:approval|confirmation|input))|(?:\(y/n\)|\[Y/n\]|\[y/N\])\s*$", re.I | re.M)
 HEURISTIC_P = 0.75  # a pattern hit: above the 0.7 that greenlight acts on, as the regexes it replaces were acted on
@@ -353,7 +358,7 @@ def screen_state(lines, _ask_checked=False):
     at = lambda rx: max((i for i, x in enumerate(nonblank) if rx.search(x)), default=-1)
     busy = at(BUSY_RE)
     # A loop is current only if the repeated output is the latest substantive output.
-    footer = lambda x: x.strip().lower() == "? for shortcuts"
+    footer = lambda x: x.strip().lower() == "? for shortcuts" or bool(STATUS_BAR_RE.match(x)) or bool(TIP_RE.match(x))
     output = [x.strip() for x in nonblank if not _empty_prompt(x) and not footer(x)
               and not re.search(r"\S+://\S+", x)
               and not re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", x.strip())]
@@ -362,6 +367,7 @@ def screen_state(lines, _ask_checked=False):
 
     border = lambda x: bool(re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", x.strip()))
     passive = lambda x: _empty_prompt(x) or border(x) or footer(x)
+    busy_tail = lambda x: passive(x) or bool(BUSY_TAIL_RE.match(x))
     prompt = max((i for i, x in enumerate(nonblank) if _empty_prompt(x)), default=-1)
     idle = prompt >= 0 and prompt >= len(nonblank) - 3 and all(border(x) or footer(x) for x in nonblank[prompt + 1:])
     recovered = at(re.compile(r"login successful|successfully logged in|logged in as|authentication successful|"
@@ -385,7 +391,7 @@ def screen_state(lines, _ask_checked=False):
                     (x.strip()[:1] in "❯›>" or (BOX_RE.search(x.strip()) and BOX_RE.sub("", x.strip()).strip().startswith(">")))), default=-1)
     menu_tail = lambda x: bool(passive(x) or re.match(r"^\s*\d+\.\s+\S", x) or re.fullmatch(r"Esc to cancel", x.strip(), re.I))
     ask_live = ask >= 0 and ask > answered and ask >= len(nonblank) - 15 and all(menu_tail(x) for x in nonblank[ask + 1:])
-    if busy >= 0 and all(passive(x) for x in nonblank[busy + 1:]) and busy > max(dead, limited):
+    if busy >= 0 and all(busy_tail(x) for x in nonblank[busy + 1:]) and busy > max(dead, limited):
         label = "working"
     elif error_live(dead) and dead > max(recovered, ask, typed_at, limited):
         label = "logged_out"

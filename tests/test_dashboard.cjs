@@ -3209,6 +3209,254 @@ test("Center command palette trigger (#pal-btn), ⌘J / ⌘⇧P forwarding, and 
   assert.equal(await page.evaluate(() => window.mc.paletteAction("unknown")), false);
 });
 
+test("Agents view clock uses run_since across waiting redraws, applies host clock skew, and hides clock on idle crashed cards", async page => {
+  const { waitEl, localEl, crashText, crashSince, waitEl2 } = await page.evaluate(base => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const skewedHostSec = nowSec - 7200; // remote host 2 hours behind local Mac
+    const pWait = {...base.pucks[0], name: "clk-wait", path: "/w/clk-wait", _runHost: "devbox",
+      agent: {...base.pucks[0].agent, state: "waiting", since: (skewedHostSec - 2) * 1000, run_since: (skewedHostSec - 125) * 1000}};
+    const pLocal = {...base.pucks[1], name: "clk-local", path: "/w/clk-local", _runHost: "local",
+      agent: {...base.pucks[1].agent, state: "working", since: (nowSec - 65) * 1000, run_since: (nowSec - 65) * 1000}};
+    const pCrash = {...base.pucks[1], name: "clk-crash", path: "/w/clk-crash", state: "crashed", _runHost: "devbox",
+      agent: {...base.pucks[1].agent, state: "done", since: (skewedHostSec - 1) * 1000, run_since: null}};
+    const snap = {
+      ts: nowSec, scanned: nowSec, pucks: [pWait, pLocal, pCrash],
+      halves: [{host: "devbox", label: "devbox", ts: skewedHostSec, scanned: skewedHostSec},
+               {host: "local", label: "Mac", ts: nowSec, scanned: nowSec}],
+    };
+    ui.only = "agents"; ui.agentsFolded = false; window.mc.update(snap);
+    const waitEl = document.querySelector(".acard[data-name='clk-wait'] .el").textContent;
+    const localEl = document.querySelector(".acard[data-name='clk-local'] .el").textContent;
+    const crashNode = document.querySelector(".acard[data-name='clk-crash'] .el");
+    const crashText = crashNode.textContent, crashSince = crashNode.getAttribute("data-since");
+
+    // Even when a.since advances (agy status-bar redraw while waiting) on a fresh host frame, run_since keeps the clock from resetting to 0:00
+    const snap2 = JSON.parse(JSON.stringify(snap));
+    snap2.halves[0].ts = skewedHostSec + 1;
+    snap2.pucks[0].agent.since = (skewedHostSec + 1) * 1000;
+    window.mc.update(snap2);
+    const waitEl2 = document.querySelector(".acard[data-name='clk-wait'] .el").textContent;
+    return { waitEl, localEl, crashText, crashSince, waitEl2 };
+  }, SNAP);
+
+  assert.match(waitEl, /^2:0[3-8]$/, `expected ~2:05 using skewed run_since (not 0:02 from redrawing since), got ${waitEl}`);
+  assert.match(localEl, /^1:0[3-8]$/, `expected ~1:05 for local host card, got ${localEl}`);
+  assert.equal(crashText, "", "idle crashed card does not show a ticking clock");
+  assert.equal(crashSince, null, "idle crashed card omits data-since so the 1s timer skips it");
+  assert.match(waitEl2, /^2:0[3-8]$/, `waiting card must not reset to 0:00 when since moves, got ${waitEl2}`);
+});
+
+test("hostSkewMs ignores stale halves on local ticks, handles deadband/single-host/pruning, and agentSince falls back on falsy run_since", async page => {
+  const res = await page.evaluate(base => {
+    const realNow = Date.now;
+    let fakeNow = 1760000000000;
+    Date.now = () => fakeNow;
+    try {
+      const t0 = Math.floor(fakeNow / 1000);
+      const mk = (name, host, agent) => ({...base.pucks[1], name, path: "/w/" + name, _runHost: host,
+        agent: {...base.pucks[1].agent, state: "working", ...agent}});
+      const pRem = mk("skew-rem", "devbox", {since: (t0 - 60) * 1000, run_since: (t0 - 60) * 1000});
+      const pLoc = mk("skew-loc", "local", {since: (t0 - 30) * 1000, run_since: (t0 - 30) * 1000});
+      const pProto = mk("skew-proto", "toString", {since: (t0 - 30) * 1000, run_since: (t0 - 30) * 1000});
+
+      // Initial dual-host frame: both hosts in sync (0s skew)
+      window.mc.update({
+        ts: t0, scanned: t0, pucks: [pRem, pLoc, pProto],
+        halves: [{host: "devbox", label: "devbox", ts: t0, scanned: t0}, {host: "local", label: "Mac", ts: t0, scanned: t0}],
+      });
+      const skewInit = hostSkewMs(puckOf("skew-rem"));
+      const skewProto = hostSkewMs(puckOf("skew-proto"));
+
+      // 8s later local emits a tick while devbox half is cached with the same hf.ts: devbox skew must NOT become +8s
+      fakeNow += 8000;
+      const t1 = Math.floor(fakeNow / 1000);
+      window.mc.update({
+        ts: t1, scanned: t1, pucks: [pRem, pLoc, pProto],
+        halves: [{host: "devbox", label: "devbox", ts: t0, scanned: t0}, {host: "local", label: "Mac", ts: t1, scanned: t1}],
+      });
+      const skewAfterLocalTick = hostSkewMs(puckOf("skew-rem"));
+      const elapsedAfterLocalTick = clock(agentSince(puckOf("skew-rem")));
+
+      // Prune absent host when devbox leaves halves, and clear when !snap.halves
+      window.mc.update({
+        ts: t1, scanned: t1, pucks: [pLoc],
+        halves: [{host: "local", label: "Mac", ts: t1, scanned: t1}],
+      });
+      const hasDevboxAfterDrop = Object.hasOwn(ui.hostSkew, "devbox");
+
+      // Single-host mode: <3s deadband returns 0; >=3s applies skew; multi-host maps cleared
+      window.mc.update({ts: t1 - 2, scanned: t1 - 2, pucks: [{...pRem, _runHost: undefined}]});
+      const singleDeadband = hostSkewMs(puckOf("skew-rem"));
+      const clearedMulti = Object.keys(ui.hostSkew).length;
+      window.mc.update({ts: t1 - 7200, scanned: t1 - 7200, pucks: [{...pRem, _runHost: undefined,
+        agent: {...pRem.agent, since: (t1 - 7200 - 90) * 1000, run_since: (t1 - 7200 - 90) * 1000}}]});
+      const singleSkewed = hostSkewMs(puckOf("skew-rem"));
+      const singleClock = clock(agentSince(puckOf("skew-rem")));
+
+      // agentSince fallback for run_since: 0, "", invalid string, and missing/null both
+      const pZero = {...pLoc, _runHost: undefined, agent: {...pLoc.agent, run_since: 0, since: (t1 - 7200 - 90) * 1000}};
+      const pEmpty = {...pLoc, _runHost: undefined, agent: {...pLoc.agent, run_since: "", since: (t1 - 7200 - 90) * 1000}};
+      const pBad = {...pLoc, _runHost: undefined, agent: {...pLoc.agent, run_since: "invalid", since: (t1 - 7200 - 90) * 1000}};
+      const pNone = {...pLoc, _runHost: undefined, agent: {...pLoc.agent, run_since: 0, since: null}};
+      return {
+        skewInit, skewProto, skewAfterLocalTick, elapsedAfterLocalTick,
+        hasDevboxAfterDrop, singleDeadband, clearedMulti, singleSkewed, singleClock,
+        fbZero: clock(agentSince(pZero)), fbEmpty: clock(agentSince(pEmpty)),
+        fbBad: clock(agentSince(pBad)), fbNone: agentSince(pNone),
+      };
+    } finally { Date.now = realNow }
+  }, SNAP);
+
+  assert.equal(res.skewInit, 0);
+  assert.equal(res.skewProto, 0, "prototype property name as _runHost must not leak skew");
+  assert.equal(res.skewAfterLocalTick, 0, "stale remote half on local tick must not poison hostSkew");
+  assert.equal(res.elapsedAfterLocalTick, "1:08", "remote clock keeps advancing instead of freezing/reversing");
+  assert.equal(res.hasDevboxAfterDrop, false, "absent host is pruned from ui.hostSkew");
+  assert.equal(res.singleDeadband, 0, "single-host skew under 3s deadband returns 0");
+  assert.equal(res.clearedMulti, 0, "single-host update clears ui.hostSkew");
+  assert.equal(res.singleSkewed, 7200000);
+  assert.equal(res.singleClock, "1:30");
+  assert.equal(res.fbZero, "1:30", "run_since: 0 falls back to since");
+  assert.equal(res.fbEmpty, "1:30", "run_since: '' falls back to since");
+  assert.equal(res.fbBad, "1:30", "invalid run_since string falls back to since");
+  assert.equal(res.fbNone, null, "both invalid/null returns null");
+});
+
+test("agentPanel ticks while working and omits data-since when idle", async page => {
+  await page.evaluate(base => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const p = {...base.pucks[1], name: "panel-ws", path: "/w/panel-ws",
+      agent: {...base.pucks[1].agent, state: "working", since: (nowSec - 75) * 1000, run_since: (nowSec - 75) * 1000, last: "Running checks"}};
+    window.mc.update({...base, ts: nowSec, scanned: nowSec, pucks: [p]});
+    openPage("panel-ws");
+  }, SNAP);
+  const workEl = await page.$eval(".panel .shd .el", el => ({text: el.textContent, since: el.getAttribute("data-since")}));
+  assert.match(workEl.text, /^1:1[3-8]$/, `working agentPanel shows elapsed time, got ${workEl.text}`);
+  assert.ok(workEl.since, "working agentPanel sets data-since");
+
+  await page.evaluate(base => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const p = {...base.pucks[1], name: "panel-ws", path: "/w/panel-ws", state: "quiet",
+      agent: {...base.pucks[1].agent, state: "done", since: (nowSec - 75) * 1000, run_since: null, last: "All done"}};
+    window.mc.update({...base, ts: nowSec, scanned: nowSec, pucks: [p]});
+  }, SNAP);
+  const idleEl = await page.$eval(".panel .shd .el", el => ({text: el.textContent, since: el.getAttribute("data-since")}));
+  assert.equal(idleEl.text, "", "idle agentPanel hides clock text");
+  assert.equal(idleEl.since, null, "idle agentPanel omits data-since");
+});
+
+test("skewed host: outWarn avoids post-waiting false stuck and survives skew jitter; outStrip and answerBox stay skew-consistent", async page => {
+  const res = await page.evaluate(base => {
+    const realNow = Date.now;
+    let fakeNow = 1760000000200; // +200ms fractional local clock
+    Date.now = () => fakeNow;
+    try {
+      const localSec = Math.floor(fakeNow / 1000);
+      const hostSec = localSec - 7200; // devbox 2h behind local Mac
+      const mkSnap = (agent, extra = {}) => ({
+        ts: localSec, scanned: localSec,
+        pucks: [{...base.pucks[1], name: "skew-ws", path: "/w/skew-ws", _runHost: "devbox", ...extra,
+          agent: {...base.pucks[1].agent, ...agent}}],
+        halves: [{host: "devbox", label: "devbox", ts: hostSec, scanned: hostSec},
+                 {host: "local", label: "Mac", ts: localSec, scanned: localSec}],
+      });
+
+      // 1. Post-waiting resume: run_since and last output are 15-20m old, but agent just resumed (a.since = 5s ago) -> NOT stuck
+      window.mc.update(mkSnap({state: "working", run_since: (hostSec - 1200) * 1000, since: (hostSec - 5) * 1000}));
+      openOut("skew-ws");
+      mc.transcript({name: "skew-ws", before: null, more: null, source: "pane", last_output_ts: (hostSec - 900) * 1000,
+        entries: [{id: "mc-s1.g0:1", role: "line", text: "Waiting on user", ts: (hostSec - 900) * 1000, kind: "pane"}]});
+      const resumeHidden = document.getElementById("aout-warn").hidden;
+
+      // 2. Genuinely stuck (a.since = 15m ago): banner shows with unskewed wid, and survives ±500ms skew jitter after dismiss and for focus
+      const rawOutTs = (hostSec - 900) * 1000;
+      window.mc.update(mkSnap({state: "working", run_since: (hostSec - 1200) * 1000, since: (hostSec - 900) * 1000}));
+      const warnEl = document.getElementById("aout-warn");
+      const stuckVisible = !warnEl.hidden;
+      const stuckText = warnEl.textContent;
+      const stuckWid1 = warnEl.dataset.wid;
+      const btn = warnEl.querySelector("button");
+      btn.focus();
+
+      // Next host tick 65.5s later (+500ms fractional shift jitters hostSkewMs by ~500ms AND updates 15m -> 16m): wid & focus must stay intact
+      fakeNow += 65500;
+      const localSec2 = Math.floor(fakeNow / 1000), hostSec2 = localSec2 - 7200;
+      window.mc.update({
+        ts: localSec2, scanned: localSec2,
+        pucks: [{...base.pucks[1], name: "skew-ws", path: "/w/skew-ws", _runHost: "devbox",
+          agent: {...base.pucks[1].agent, state: "working", run_since: (hostSec - 1200) * 1000, since: (hostSec - 900) * 1000}}],
+        halves: [{host: "devbox", label: "devbox", ts: hostSec2, scanned: hostSec2},
+                 {host: "local", label: "Mac", ts: localSec2, scanned: localSec2}],
+      });
+      const stuckWid2 = warnEl.dataset.wid;
+      const focusKept = warnEl.contains(document.activeElement);
+
+      // Dismiss and tick again with different fractional jitter: banner must stay dismissed
+      warnEl.querySelector("[aria-label=Dismiss]").click();
+      const hiddenAfterDismiss = warnEl.hidden;
+      fakeNow += 4700;
+      const localSec3 = Math.floor(fakeNow / 1000), hostSec3 = localSec3 - 7200;
+      window.mc.update({
+        ts: localSec3, scanned: localSec3,
+        pucks: [{...base.pucks[1], name: "skew-ws", path: "/w/skew-ws", _runHost: "devbox",
+          agent: {...base.pucks[1].agent, state: "working", run_since: (hostSec - 1200) * 1000, since: (hostSec - 900) * 1000}}],
+        halves: [{host: "devbox", label: "devbox", ts: hostSec3, scanned: hostSec3},
+                 {host: "local", label: "Mac", ts: localSec3, scanned: localSec3}],
+      });
+      const staysDismissed = warnEl.hidden;
+
+      // 3. outStrip applies hostSkewMs to last_output_ts (3m ago, not 2h ago) and uses Date.now() for duration idle_h (30m ago)
+      closeOut(false);
+      openOut("skew-ws");
+      mc.transcript({name: "skew-ws", before: null, more: null, source: "pane", last_output_ts: (hostSec3 - 180) * 1000,
+        entries: [{id: "mc-s1.g0:2", role: "line", text: "Fresh output", ts: (hostSec3 - 180) * 1000, kind: "pane"}]});
+      const stripSkewed = document.getElementById("aout-strip").textContent;
+      closeOut(false);
+      window.mc.update({
+        ts: localSec3, scanned: localSec3,
+        pucks: [{...base.pucks[1], name: "skew-ws", path: "/w/skew-ws", _runHost: "devbox",
+          agent: {...base.pucks[1].agent, state: "idle", idle_h: 0.5, since: null, run_since: null}}],
+        halves: [{host: "devbox", label: "devbox", ts: hostSec3, scanned: hostSec3},
+                 {host: "local", label: "Mac", ts: localSec3, scanned: localSec3}],
+      });
+      openOut("skew-ws");
+      mc.transcript({name: "skew-ws", before: null, more: null, source: "pane", entries: []});
+      const stripIdleH = document.getElementById("aout-strip").textContent;
+      closeOut(false);
+
+      // 4. answerBox & sheetSpec apply hostSkewMs to a.since (4m ago, not 2h ago)
+      window.mc.update({
+        ts: localSec3, scanned: localSec3,
+        pucks: [{...base.pucks[0], name: "skew-ws", path: "/w/skew-ws", state: "needs", _runHost: "devbox",
+          agent: {...base.pucks[0].agent, state: "waiting", since: (hostSec3 - 240) * 1000, run_since: (hostSec3 - 600) * 1000, last: "Pick one?"}}],
+        halves: [{host: "devbox", label: "devbox", ts: hostSec3, scanned: hostSec3},
+                 {host: "local", label: "Mac", ts: localSec3, scanned: localSec3}],
+      });
+      openAnswer("skew-ws");
+      const answerEl = document.querySelector(".abox .shd .el")?.textContent || "";
+      const spec = sheetSpec();
+      return {
+        rawOutTs, resumeHidden, stuckVisible, stuckText, stuckWid1, stuckWid2, focusKept,
+        hiddenAfterDismiss, staysDismissed, stripSkewed, stripIdleH, answerEl,
+        specMins: spec ? JSON.parse(spec.sig)[7] : null,
+      };
+    } finally { Date.now = realNow }
+  }, SNAP);
+
+  assert.equal(res.resumeHidden, true, "resuming after a long wait must not trigger a false stuck banner");
+  assert.equal(res.stuckVisible, true);
+  assert.match(res.stuckText, /No output for 15m while the agent is working/);
+  assert.equal(res.stuckWid1, "stuck:" + res.rawOutTs, "stuck warning id uses unskewed rawLast");
+  assert.equal(res.stuckWid2, res.stuckWid1, "stuck warning id stays stable across skew jitter");
+  assert.equal(res.focusKept, true, "skew jitter does not tear down #aout-warn or steal focus");
+  assert.equal(res.hiddenAfterDismiss, true);
+  assert.equal(res.staysDismissed, true, "dismissed stuck banner stays away across skew jitter");
+  assert.match(res.stripSkewed, /Last output 3m ago/, `outStrip adjusts host timestamps for skew, got: ${res.stripSkewed}`);
+  assert.match(res.stripIdleH, /Last output 30m ago/, `outStrip computes idle_h from local Date.now(), got: ${res.stripIdleH}`);
+  assert.equal(res.answerEl, " · 4m ago", `answerBox adjusts waiting duration for host skew, got: ${res.answerEl}`);
+  assert.equal(res.specMins, 4, "sheetSpec uses skew-adjusted waiting minutes");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

@@ -135,9 +135,15 @@ def test_screen_safety_blocks_working_background_tasks_drafts_and_questions(monk
     screens["%1"] = "Done.\n─" * 1 + "\n❯ wait also check tests\n"
     assert sr.screen_safe_to_close("%1", "✳ Claude", "claude")[0] is False
 
-    # Trailing question with ? and confirmation prompt without ? above agy status bar
+    # Direct question above agy status bar is now caught immediately by ade_common.screen_state -> waiting_for_user
     screens["%1"] = "\n".join([
         "Should I reset the branch before rebasing?",
+        "─" * 40, ">", "─" * 40, "[Gemini 4 Neon] 3% | 📁 ws",
+    ])
+    assert sr.screen_safe_to_close("%1", "devbox", "agy") == (False, "agent state not done")
+    # Non-interrogative trailing question with ? and confirmation prompts without ? above agy status bar
+    screens["%1"] = "\n".join([
+        "Ready to reset the branch before rebasing?",
         "─" * 40, ">", "─" * 40, "[Gemini 4 Neon] 3% | 📁 ws",
     ])
     assert sr.screen_safe_to_close("%1", "devbox", "agy") == (False, "waiting on question")

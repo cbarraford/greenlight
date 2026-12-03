@@ -459,3 +459,50 @@ def test_claude_prompt_suggestion_is_not_an_unsent_draft():
     # Claude's footer under the box's bottom rule (permission mode, status line) is never part of a draft
     assert ade_common.draft(["Done.", "─" * 20, "❯ ", "─" * 20, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]) == ""
     assert ade_common.draft(["Done.", "─" * 20, "❯ fix it", "  and the tests", "─" * 20, "  [Opus 5.5] ░░░"]) == "fix it\nand the tests"
+
+
+def test_screen_state_agy_working_with_tip_checklist_and_status_bar():
+    """Live agy TUI places tip lines, indented step checklists, and a bottom status bar under the spinner."""
+    rule = "─" * 40
+    bar = "[Gemini 4 Neon ⚡high] █░░░░░░░░░ 10% | 🖥 devbox | 📁 widgets (main) | ✏️  +0 -0 | 🚀 51.4 tok/s"
+    working_tip = [
+        "○ Running (pytest -q)",
+        "⣾  Running command...",
+        "└ Tip: Use /context to see what files are in the conversation.",
+        rule, ">", rule, bar,
+    ]
+    assert ade_common.screen_state(working_tip)["state"] == "working"
+
+    working_steps = [
+        "● Ran (git grep foo)",
+        "⡿  0/5 steps · Running command...",
+        "  ⎿  ● Investigate issue",
+        "     ○ Implement fix",
+        "     ○ Run tests",
+        rule, ">", rule, bar,
+    ]
+    assert ade_common.screen_state(working_steps)["state"] == "working"
+
+    finished = [
+        "Updated the handoff card with findings.",
+        rule, ">", rule, bar,
+    ]
+    assert ade_common.screen_state(finished)["state"] == "finished"
+
+    # Error / rate-limit printed after a spinner still overrides working
+    limited = ["⣾  Running command...", "You've hit your usage limit", rule, ">", rule, bar]
+    assert ade_common.screen_state(limited)["state"] == "rate_limited"
+
+    # Indented spinner + background-task tray below spinner stays working
+    bg_tray = ["  ⣾  Running command...", "● [00:01:23] pytest -q", rule, ">", rule, bar]
+    assert ade_common.screen_state(bg_tray)["state"] == "working"
+
+    # Claude's `[Opus 5.5] ░░░` bar (no `%`, no `|`) is recognized as a status bar
+    claude_bar = ["⣾  Running command...", rule, "❯", rule, "  [Opus 5.5] ░░░"]
+    assert ade_common.STATUS_BAR_RE.match("  [Opus 5.5] ░░░")
+    assert ade_common.screen_state(claude_bar)["state"] == "working"
+
+    # STATUS_BAR_RE must not match ordinary bracketed log/test lines containing ` | `
+    assert not ade_common.STATUS_BAR_RE.match("[pytest] 3 failed | 12 passed")
+    assert ade_common.screen_state(["⣾ Running pytest...", "[pytest] 3 failed | 12 passed", rule, ">", rule])["state"] == "finished"
+    assert ade_common.screen_state(["[ERROR] dial tcp timeout | retrying"] * 6)["state"] == "stuck_looping"
