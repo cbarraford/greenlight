@@ -2443,8 +2443,9 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         pq, det = picker(tail)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
+        qs = pending_questions(w.get("path") or "", ag.get("agentType"))
         return {"name": name, "question": (pq or q or ask_q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
-                "questions": pending_questions(w.get("path") or "", ag.get("agentType")),
+                "questions": qs if _on_screen(qs, tail) else [],
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if l != "Type something." and k != key]}
     cache = DASH / "ask" / f"{safe(name)}.json"
     key = hashlib.sha1(q.encode()).hexdigest()[:12]
@@ -2477,8 +2478,9 @@ def _tail_lines(fh):
     """The lines in the last PENDING_TAIL bytes of an open file; a line cut by the seek is dropped."""
     size = fh.seek(0, os.SEEK_END)
     fh.seek(max(0, size - PENDING_TAIL))
-    lines = fh.read().decode("utf-8", "replace").splitlines()
-    return lines[1:] if size > PENDING_TAIL else lines
+    lines = [x.decode("utf-8", "replace").rstrip("\r") for x in fh.read().split(b"\n")]  # \n only: JSON leaves U+2028 and NEL unescaped
+    lines = lines[1:] if size > PENDING_TAIL else lines
+    return [x for x in lines if x]
 
 
 def _claude_pending_questions(f):
@@ -2580,10 +2582,25 @@ def _turn_ended(name, before, secs=90):
 TABS_RE = re.compile(r"^\s*←.*(?:☐|☒)")  # Claude Code's picker for several questions: "←  ☒ Repo  ☐ Mechanism  ✔ Submit  →"
 
 
+def _tab_bar(tail):
+    return next((str(x) for x in tail if TABS_RE.match(str(x))), None)
+
+
 def _answered_tabs(tail):
     """How many questions the tab bar on screen marks answered, or None with no tab bar."""
-    bar = next((x for x in tail if TABS_RE.match(str(x))), None)
-    return None if bar is None else str(bar).count("☒")
+    bar = _tab_bar(tail)
+    return None if bar is None else bar.count("☒")
+
+
+def _on_screen(questions, tail):
+    """Whether these (transcript) questions are the picker on screen: its tab bar, or one question's own words, show.
+    A stale question from a session that died waiting must never stand in for a permission prompt."""
+    if not questions:
+        return False
+    if _tab_bar(tail) is not None:
+        return True
+    screen = " ".join(" ".join(str(x).lstrip("│ ") for x in tail).split())
+    return any((w := " ".join(str(q.get("question") or "").split())[:40]) and w in screen for q in questions)
 
 
 def clean_batch(answers):
@@ -2615,9 +2632,10 @@ def batch_text(answers):
 
 def _press_picker(h, keys):
     """Pick one option per question in Claude Code's tabbed picker, then Submit answers. Each key is checked on screen
-    (the tab bar marks one more question answered) before the next goes. None the moment the screen doesn't agree (nothing
-    submitted: Esc takes the picks back); once Submit has gone, whether the picker closed."""
-    if len(keys) < 2 or _answered_tabs(_tail(h)) != 0:
+    (the tab bar marks one more question answered) before the next goes. None when the picker on screen isn't these
+    questions (nothing pressed); once a key has gone, whether Submit went and the picker closed."""
+    bar = _tab_bar(_tail(h))
+    if len(keys) < 2 or bar is None or "☒" in bar or bar.count("☐") != len(keys):  # the sheet's questions are this picker's
         return None
     for i, k in enumerate(keys):
         greenlight.orca("terminal", "send", "--terminal", h, "--text", k)
@@ -2627,10 +2645,10 @@ def _press_picker(h, keys):
             if (_answered_tabs(tail) or 0) > i:
                 break
         else:
-            return None
+            return False  # a key went in: Esc and a typed answer on top could answer twice
     sub = next((d for d, label in menu(tail) if label.strip() == "Submit answers"), None)
     if not sub:
-        return None
+        return False
     greenlight.orca("terminal", "send", "--terminal", h, "--text", sub)
     return _picker_closed(h)
 
@@ -2650,11 +2668,13 @@ def answer_batch(name, answers):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     keys = [a["keys"][0] if len(a["keys"]) == 1 and not a["text"] and not a["multi"] else None for a in answers]
     pressed = _press_picker(h, keys) if all(keys) and menu(rd.get("tail") or []) else None
-    if pressed is not None:  # submitted: never a second answer by text on top
+    if pressed is not None:  # a key went in: never a second answer by text on top
         if not pressed:
-            return {"error": "the answers went in, but the agent's picker didn't close; check it in its workspace"}
+            return {"error": "the agent's picker didn't take every answer; check it in its workspace"}
         _note_answer(name, "answered the agent", batch_text(answers))
         return {"ok": True, "since": ag.get("stateStartedAt"), "via": "keys"}
+    if not _on_screen(answers, rd.get("tail") or []):  # Esc and a line would turn down whatever it's asking now
+        return {"error": "the agent is asking something else now; open it again to answer that"}
     r = answer(name, batch_text(answers))
     return {**r, "via": "text"} if r.get("ok") else r
 
@@ -3770,7 +3790,7 @@ def main():
                 print(json.dumps(r))
             else:
                 batch, chat = "--batch" in a[2:], "--chat" in a[2:]
-                text = sys.stdin.read().strip()[:20000 if batch else 4000]
+                text = sys.stdin.read().strip()[:200000 if batch else 4000]  # a cut batch is broken JSON: clean_batch caps each field
                 with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
                     if not text:
                         r = {"error": "empty answer"}

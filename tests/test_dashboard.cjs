@@ -851,6 +851,9 @@ test("answer: sending moves the sheet on to the next agent that needs you; its t
   assert.deepEqual((await posts(page, "ask")).filter(m => m.suggest).map(m => m.name), ["plan-b"], "on screen now: its suggestions are asked for");
   await page.keyboard.press("1");
   assert.equal((await posts(page, "answer")).length, 1, "a second tap right after the move never answers the next agent");
+  await page.evaluate(() => mc.asked({name: "plan-b", kind: "menu", question: "Ship it?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+  await page.evaluate(() => { ui.answerAt = Date.now(); document.querySelector(".sheet .aopts button").click() });
+  assert.equal((await posts(page, "answer")).length, 1, "nor a second click");
   assert.match(await page.textContent(".anote"), /Sending “Right” to plan-a…/);
   await page.evaluate(() => window.mc.answered({name: "plan-a", error: "the agent's menu didn't close; answer it in its workspace"}));
   assert.match(await page.textContent(".anote.bad"), /plan-a didn't get “Right”: the agent's menu didn't close; answer it in its workspace\./);
@@ -864,6 +867,25 @@ test("answer: sending moves the sheet on to the next agent that needs you; its t
   assert.equal(await page.textContent(".sheet h2"), "Beta", "the sent one's close timer leaves the next agent's sheet be");
   await page.keyboard.press("j");
   assert.equal(await page.textContent(".sheet h2"), "Alpha", "J: the next agent that needs you");
+  await page.evaluate(() => { closeAnswer(); openAnswer("plan-b") });
+  assert.equal(await page.$(".anote"), null, "a sheet opened afresh carries no old line");
+});
+
+test("answer: Retry is gone once the agent has moved on to another question; one multi-select question says 1 answer", async page => {
+  const s = JSON.parse(JSON.stringify(SNAP)); Object.assign(s.pucks[1], {state: "needs"}); Object.assign(s.pucks[1].agent, {state: "waiting", last: "Ship it?"});
+  await page.evaluate(s => mc.update(s), s);
+  await page.evaluate(() => { openAnswer("plan-a"); mc.asked({name: "plan-a", kind: "menu", question: "Which tests?", options: [{key: "1", label: "Unit"}],
+    questions: [{header: "Tests", question: "Which tests?", multiSelect: true, options: [{label: "Unit"}, {label: "Load"}]}]}) });
+  assert.match(await page.textContent(".abox small"), /^Claude asked a question/);
+  await page.focus("#ahead"); await page.keyboard.press("1"); await page.keyboard.press("Meta+Enter");
+  assert.match(await page.textContent(".anote"), /Sending 1 answer to plan-a…/);
+  await page.evaluate(() => mc.answered({name: "plan-a", error: "picker gone"}));
+  s.pucks[0].agent.since = 1700000999999; s.pucks[0].agent.last = "Something new?";
+  await page.evaluate(s => { mc.update(s); ui.answering = "plan-a"; render(); ui.answering = "plan-b"; render() }, s);  // it asked again, and its sheet read the new question
+  const before = (await posts(page, "answer")).length;
+  await page.click(".anote button:has-text('Retry')");
+  assert.equal((await posts(page, "answer")).length, before, "nothing resent to a question that's gone");
+  assert.equal(await page.$(".anote"), null);
 });
 
 test("answer: an end-of-turn message shows at once; its suggested replies come from a second ask and hold their place meanwhile", async page => {
@@ -2742,6 +2764,7 @@ test("issue 236: 5s stream updates do not tear down or flicker the answer sheet 
   snap.pucks[0].agent = {type: "claude", state: "waiting", since: new Date(Date.now() - 5 * 60000).toISOString(), last: "Which approach should we take?"};
   await page.evaluate(s => window.mc.update({...s, ts: Math.floor(Date.now() / 1000)}), snap);
   await page.evaluate(() => openAnswer("plan-a"));
+  await page.evaluate(() => window.mc.asked({name: "plan-a", kind: "menu", question: "Which one?", options: []}));  // the prefetch's reply, for the older question: it asks again
   await page.evaluate(() => window.mc.asked({name: "plan-a", kind: "menu", question: "Which approach should we take?",
     options: [{key: "1", label: "Option A"}, {key: "2", label: "Option B"}]}));
   await page.evaluate(() => {

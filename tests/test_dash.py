@@ -119,6 +119,10 @@ with mock.patch.object(dash, "PENDING_TAIL", 64):
     big.write_text(json.dumps({"pad": "y" * 200}) + "\n" + json.dumps({"type": "x"}) + "\n")
     with big.open("rb") as fh:
         assert dash._tail_lines(fh) == ['{"type": "x"}']
+sep = Path(d, "sep.jsonl")  # JSON.stringify leaves U+2028 and NEL raw: only \n ends a line
+sep.write_text(json.dumps({"t": "a\u2028b\u0085c"}, ensure_ascii=False) + "\n", encoding="utf-8")
+with sep.open("rb") as fh:
+    assert [json.loads(x)["t"] for x in dash._tail_lines(fh)] == ["a\u2028b\u0085c"]
 # answering every question of a picker at once (#answer-sheet)
 B = [{"header": "Backoff", "question": "How?", "keys": ["1"], "labels": ["Exponential"]},
      {"header": "Tests", "question": "Which?", "keys": ["1", "2"], "labels": ["Unit", "Integration"], "multi": True},
@@ -141,13 +145,31 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"stateStartedAt"
 with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": TAB0})), \
         mock.patch.object(dash.time, "sleep"), mock.patch.object(dash, "_tail", side_effect=[TAB0, TAB1, REVIEW]), \
         mock.patch.object(dash, "_picker_closed", return_value=False), mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca"):
-    assert "didn't close" in dash.answer_batch("ws", two)["error"] and not an.called
-# a picker that doesn't move as expected, or a multi-select answer: Esc, then every answer as one line
+    assert "didn't take" in dash.answer_batch("ws", two)["error"] and not an.called
+# a key went in but the tab bar didn't move: an error, never Esc and a line on top of a half-answered picker
+with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": TAB0})), \
+        mock.patch.object(dash.time, "sleep"), mock.patch.object(dash, "_tail", return_value=TAB0), \
+        mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca") as o:
+    assert "didn't take" in dash.answer_batch("ws", two)["error"] and not an.called and len(o.call_args_list) == 1
+# the picker on screen has a different number of questions: nothing pressed, the text answer instead
+TAB3 = ["←  ☐ A  ☐ B  ☐ C  ✔ Submit  →", "│ Which?", "❯ 1. x", "  2. y"]
+with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": TAB3})), \
+        mock.patch.object(dash, "_tail", return_value=TAB3), mock.patch.object(dash, "answer", return_value={"ok": True}) as an, \
+        mock.patch.object(dash.greenlight, "orca") as o:
+    assert dash.answer_batch("ws", two)["via"] == "text" and not [c for c in o.call_args_list if "send" in c.args]
+    assert an.call_args.args[1].startswith("Answers to your questions. Repo: greenlight.")
+# stale questions (a session that died waiting) over a permission prompt: never Esc it away
+PERM = ["Do you want to proceed?", "❯ 1. Yes", "  2. No"]
+with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "", "tail": PERM})), \
+        mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca") as o:
+    assert "something else" in dash.answer_batch("ws", two)["error"] and not an.called
+    assert not [c for c in o.call_args_list if "send" in c.args]  # it read the screen, sent nothing
+assert dash._on_screen([{"question": "Which repo should it go in?"}], ["│ Which repo should it go in?", "❯ 1. a"])
+assert not dash._on_screen([{"question": "Which repo?"}], PERM) and not dash._on_screen([], TAB0) and dash._on_screen([{"question": "x"}], TAB0)
+# a multi-select answer: Esc, then every answer as one line
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"stateStartedAt": 4}, "t1", {"draft": "", "tail": TAB0})), \
         mock.patch.object(dash.time, "sleep"), mock.patch.object(dash, "_tail", return_value=TAB0), \
         mock.patch.object(dash, "answer", return_value={"ok": True, "since": 4}) as an, mock.patch.object(dash.greenlight, "orca"):
-    assert dash.answer_batch("ws", two)["via"] == "text" and an.call_args.args[1].startswith("Answers to your questions. Repo: greenlight.")
-    an.reset_mock()
     assert dash.answer_batch("ws", B)["via"] == "text" and "Tests: Unit, Integration." in an.call_args.args[1]
 with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "half", "tail": TAB0})):
     assert "unsent" in dash.answer_batch("ws", two)["error"]
