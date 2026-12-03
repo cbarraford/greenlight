@@ -5,6 +5,8 @@
     cleanup.py precheck           # Orca precheck: exit 0 = candidates exist (start the agent), 1 = skip
     cleanup.py apply [--json]     # remove every candidate via `orca worktree rm` (the repo's approved
                                   # .greenlight.json teardown runs first: trust.py; a failed one only warns)
+    cleanup.py apply --rescan     # the same, from the app's refresh (fired beside `greenlight.py scan`, not awaited);
+                                  # skipped while an orchestrate.py tick holds orchestrate.lock (the tick cleans up itself)
 
 A workspace is a candidate when its MR/PR is merged or closed, or is someone else's MR that I've
 approved (or, for a review checkout, one GitLab won't let me approve), or (no MR/PR at all) when the branch tip is already contained in origin/<default branch>.
@@ -499,11 +501,31 @@ def _print_reaped(reaped):
         print(f"- {mark}{r['session']} ({r['harness'] or 'shell'}) — {r['reason']}{err}")
 
 
+def rescan_lock():
+    """apply --rescan's hold on orchestrate.lock, so it never deletes mid-tick (nor a tick starts mid-delete): the open file
+    while held, None when a tick has it. Taken before cleanup.lock is opened, whose mtime cleanup_ran_lately reads."""
+    greenlight.STATE.mkdir(parents=True, exist_ok=True)
+    lock = (greenlight.STATE / "orchestrate.lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return None
+    return lock
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["scan", "precheck", "apply"])
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--rescan", action="store_true", help="apply from the app's refresh: skip while a tick runs")
     a = ap.parse_args()
+    if a.rescan and a.cmd != "apply":
+        ap.error("--rescan goes with apply")
+    tick_lock = rescan_lock() if a.rescan else None  # held until exit
+    if a.rescan and not tick_lock:
+        print("an orchestrate.py tick is running: it does the cleanup")
+        return
 
     if a.cmd == "apply":  # one at a time: a micro-tick's apply and the scheduled tick's would remove the same tree
         lock = (greenlight.STATE / "cleanup.lock").open("w")

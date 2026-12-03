@@ -451,6 +451,62 @@ def test_scan_log_and_cli_toctou_fail_closed(gl_home, tmp_path, monkeypatch, cap
     assert all(chk is True for _, _, chk in seen_checks)
 
 
+def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path, monkeypatch, capsys):
+    """The app's refresh runs `cleanup.py apply --rescan`: never while a tick holds orchestrate.lock (real flock), and a tick
+    can't start mid-delete; the TOCTOU re-checks still run before the removal."""
+    import fcntl
+    import sys
+
+    import pytest
+
+    assert gl_home == cleanup.greenlight.STATE
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    removed, tick_blocked = [], []
+
+    def tick_can_lock():
+        with open(gl_home / "orchestrate.lock", "w") as lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                return False
+
+    def fake_orca(*args):
+        if args[:2] == ("worktree", "rm"):
+            tick_blocked.append(not tick_can_lock())
+            removed.append(args[-1])
+        return {}
+
+    checked = []
+    monkeypatch.setattr(cleanup, "scan", lambda: [{"id": "w1", "ids": ["w1"], "name": "done", "path": str(wt), "tip": "t1",
+                                                   "branch": "b", "verdict": "candidate", "reason": "MR !1 merged"}])
+    monkeypatch.setattr(cleanup, "git", lambda path, *a, check=True: checked.append(a[0]) or ("t1" if a[0] == "rev-parse" else ""))
+    monkeypatch.setattr(cleanup, "orca", fake_orca)
+    monkeypatch.setattr(cleanup, "still_busy", lambda r: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **kw: False)
+    monkeypatch.setattr(cleanup, "ask_chief", lambda rows: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--rescan"])
+
+    with open(gl_home / "orchestrate.lock", "w") as tick:  # a tick is running
+        fcntl.flock(tick, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cleanup.main()
+    assert "tick is running" in capsys.readouterr().out
+    assert removed == [] and checked == []
+    assert not (gl_home / "cleanup.lock").exists()  # untouched: its mtime would mute micro-tick cleanup (cleanup_ran_lately)
+
+    cleanup.main()  # no tick: the candidate goes, with orchestrate.lock held throughout
+    assert removed == ["id:w1"] and tick_blocked == [True]
+    assert checked == ["rev-parse", "status"] and "DELETED (1)" in capsys.readouterr().out
+    assert tick_can_lock()  # released once it's done
+
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "scan", "--rescan"])
+    with pytest.raises(SystemExit) as ex:
+        cleanup.main()
+    assert ex.value.code == 2
+
+
 # ---- squash/rebase merges, idle prompts after a merge, the Chief question (real git where it matters)
 
 
