@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 import WebKit
 
 /// Background `--uitest` JSON-RPC control server over an owner-only (`0600`) AF_UNIX stream socket.
@@ -301,6 +302,7 @@ final class UITestServer {
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
                               "age": Date().timeIntervalSince(app.treesAt)] as [String: Any],
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
+                    "keys": UITestServer.responder(app.window, app.fluid), "keysOnShowSeen": UITestServer.keysOnShowSeen, "active": NSApp.isActive,  // who has Center's keys (natively)
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
@@ -435,8 +437,8 @@ final class UITestServer {
                 for up in req["up"] as? [Bool] ?? [] { app.ride(up: up) }
                 done(["ok": true, "riding": app.riding, "rideNext": app.rideNextName])
             case "press":  // --steps [..]: the user's own ways between floors, in turn at once (the ones after the first land mid-ride)
-                for step in req["steps"] as? [String] ?? [] { press(step, app: app) }
-                done(["ok": true, "riding": app.riding, "rideNext": app.rideNextName])
+                let errs = (req["steps"] as? [String] ?? []).compactMap { press($0, app: app) }
+                done(["ok": errs.isEmpty, "errors": errs, "riding": app.riding, "rideNext": app.rideNextName])
             case "chatClear":
                 app.greenlight.clear()
                 done(["ok": true])
@@ -708,7 +710,8 @@ final class UITestServer {
 extension UITestServer {
     /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents, the orb's
     /// click, a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
-    func press(_ step: String, app: App) {
+    func press(_ step: String, app: App) -> String? {
+        UITestServer.watchKeys(app)
         func key(_ c: String, _ code: UInt16) {
             guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: 0,
                                            context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code) else { return }
@@ -724,8 +727,101 @@ extension UITestServer {
         case "glance:center": app.glanceDid(.center)
         case "palette:basement": app.executePaletteAction(.appAction(id: "goBasement"))
         case "palette:center": app.executePaletteAction(.appAction(id: "goCenter"))
-        default: break
+        case "queue": key("U", 32)  // ⌘⇧U: Window › Decision Queue
+        case "glance": openGlance(app)
+        default: return pressMore(step, app: app)
         }
+        return nil
+    }
+
+    /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, or `glance`): "click:<control>@<window>"
+    /// (a mouse click on it, viewFrame; none: the window's middle, the orb) and "key:<c>@<window>" (one key to whatever has
+    /// that window's keys). An error string when it can't be taken.
+    private func pressMore(_ step: String, app: App) -> String? {
+        guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }
+        let what = String(step[..<at]), target = String(step[step.index(after: at)...])
+        guard let win = target == "glance" ? UITestServer.glanceWin : window(for: target, app: app) else { return "no window: \(target)" }
+        if what.hasPrefix("click:") {
+            return click(win, String(what.dropFirst(6)))
+        } else if what.hasPrefix("key:"), what.count == 5 {
+            let c = String(what.suffix(1))
+            func ev(_ t: NSEvent.EventType) -> NSEvent? {
+                NSEvent.keyEvent(with: t, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                                 context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: 0)
+            }
+            guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
+            win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here
+        } else { return "unknown step: \(step)" }
+        return nil
+    }
+
+    /// A left click delivered as AppKit delivers the window server's: NSWindow.sendEvent hit-tests it to the view under the
+    /// point (no Accessibility grant: the events never leave the process). The mouse-up is queued first, so a control that
+    /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle (the orb).
+    private func click(_ win: NSWindow, _ spec: String) -> String? {
+        guard win.isVisible else { return "window not visible" }  // nobody clicks a hidden one
+        let f = spec.isEmpty ? win.contentView?.frame : UITestServer.viewFrame(win, spec)
+        guard let f else { return "no control: \(spec)" }
+        let p = NSPoint(x: f.midX, y: f.midY), t = ProcessInfo.processInfo.systemUptime
+        func ev(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+        }
+        guard let down = ev(.leftMouseDown), let up = ev(.leftMouseUp) else { return "no event" }
+        NSApp.postEvent(up, atStart: true)
+        win.sendEvent(down)
+        if let e = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) { win.sendEvent(e) }  // no tracking loop took it
+        return nil
+    }
+
+    /// A control's frame in window coordinates, found by its view (SwiftUI builds no accessibility tree without a client):
+    /// "<Class>" the first view whose class name contains it, "<Class>#n" the n-th keyboard-focusable control in that
+    /// view (SwiftUI's KeyViewProxy, in layout order): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
+    static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
+        let parts = spec.split(separator: "#"), name = String(parts.first ?? "")
+        var todo = [win.contentView?.superview ?? win.contentView].compactMap { $0 }
+        while !todo.isEmpty {
+            let v = todo.removeFirst()
+            guard String(describing: type(of: v)).contains(name) else { todo += v.subviews; continue }
+            guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
+            let keys = v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }
+            return n < keys.count ? keys[n].convert(keys[n].bounds, to: nil) : nil
+        }
+        return nil
+    }
+
+    /// The glance as its popover shows it (GlanceView, the app's glanceDid), in a panel ordered back: --uitest has no status item.
+    static var glanceWin: NSPanel?
+    private func openGlance(_ app: App) {
+        UITestServer.glanceWin?.orderOut(nil)
+        app.glance.update(asked: app.askedWorkspaces)
+        let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in app?.glanceDid(a) })
+        let p = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.contentView = host; p.isReleasedWhenClosed = false; p.orderBack(nil)
+        UITestServer.glanceWin = p
+    }
+
+    /// How many times a way up left Center to take the keys on its show (keysOnShow seen raised between two run-loop turns):
+    /// the ring landed mid-ride, before show(); otherwise followUp handed them over at once.
+    static var keysOnShowSeen = 0
+    private static var keysWatch: CFRunLoopObserver?
+    static func watchKeys(_ app: App) {
+        guard keysWatch == nil else { return }
+        var was = false
+        keysWatch = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue | CFRunLoopActivity.beforeTimers.rawValue, true, 0) { [weak app] _, _ in
+            let now = app?.keysOnShow ?? false
+            if now && !was { keysOnShowSeen += 1 }
+            was = now
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), keysWatch, .commonModes)
+    }
+
+    /// Who has a window's keys: its page (`web` or inside it), a text field or view (the chat composer), the window itself, none.
+    static func responder(_ w: NSWindow, _ web: NSView) -> String {
+        guard let r = w.firstResponder else { return "none" }
+        if let v = r as? NSView, v === web || v.isDescendant(of: web) { return "page" }
+        if r is NSText || r is NSTextField { return "text" }
+        return r === w ? "window" : "other"
     }
 }
 
