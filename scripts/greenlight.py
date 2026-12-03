@@ -2340,6 +2340,8 @@ def agent_overlay(ws, terminals):
     which: logged out, out of usage, looping, a draft left in the box, or a stale "waiting" (a background task's
     or a restored session's alert, while the screen shows it working or done)."""
     nxt, ag, seen = ws["next"], ws["agent"], False  # False: not read yet
+    if ag.get("state") == "working":
+        remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
     if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):  # its terminal isn't ours to read or type into
         # the outside agent's own kind (the shown one may be Greenlight's); none: by_worktree_safe's "the check failed"
         who, h = ag.get("ext_type") or "an agent", (NOW_MS - ag["since"]) / 3.6e6 if ag.get("since") else 0
@@ -2367,13 +2369,14 @@ def agent_overlay(ws, terminals):
         if seen and seen["prob"] >= SURE and seen["state"] in ("finished", "rate_limited") and nxt["owner"] == "agent":
             if seen["state"] == "finished":
                 ag["state"] = "done"  # only to dispatch again: a stale "waiting" never lets greenlight merge or mark ready
+                remember_ask(ws.get("id"), None)  # idle at its prompt again: whatever it asked was answered
         elif seen and seen["prob"] >= SURE and seen["state"] == "logged_out":
             nxt.update(owner="me", action=f"agent logged out: /login in {ag['terminal']}, then greenlight re-dispatches")
             return
         else:
             where = f" in {ag['terminal']}" if ag.get("terminal") else ""
             nxt.update(owner="me", action=waiting_action(ag, where) if ag.get("asking") else f"agent is waiting on you: {ag['last'][:200]}")
-            remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+            remember_ask(ws.get("id"), prompt_text(ag))  # a proven prompt only: `last` may be its final reply
             return
     if nxt["owner"] == "greenlight" and ag["state"] == "working":
         seen = screen(ws, terminals) if seen is False else seen
@@ -2405,6 +2408,8 @@ def agent_overlay(ws, terminals):
     if not seen or seen["prob"] < SURE:
         return
     h = ag["terminal"]
+    if isinstance(seen, dict) and seen.get("state") == "finished":
+        remember_ask(ws.get("id"), None)  # idle at its prompt: whatever it asked was answered
     if seen["state"] == "working":
         nxt["owner"] = "working"
         remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over

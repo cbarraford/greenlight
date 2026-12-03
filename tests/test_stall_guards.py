@@ -68,3 +68,28 @@ def test_baseline_fix_commits_touching_only_tests_widen_the_scope_check(git_repo
     assert audit.baseline_fixes(str(src), "main", sha) == ["tests/test_a.py"]
     assert "tests/test_a.py" in audit.baseline_note(str(src), "main", sha)
     assert audit.baseline_note(str(src), None, sha) == ""
+
+
+def test_a_question_is_forgotten_once_its_agent_works_again(monkeypatch):
+    greenlight.remember_ask("wt-2", "which port?")
+    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: None)
+    ws = {"id": "wt-2", "next": {"step": "freeform", "owner": "agent", "action": "x"},
+          "agent": {"state": "working", "type": "claude", "terminal": "%1", "last": ""}}
+    greenlight.agent_overlay(ws, {})
+    assert "wt-2" not in greenlight.asked()
+
+
+def test_a_question_is_forgotten_once_its_agent_sits_idle_and_only_rides_a_brief_with_no_agent(monkeypatch):
+    greenlight.remember_ask("wt-3", "which port?")
+    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: {"state": "finished", "prob": 0.9, "idle_prompt": True})
+    ws = {"id": "wt-3", "next": {"step": "freeform", "owner": "agent", "action": "x"},
+          "agent": {"state": "waiting", "type": "claude", "terminal": "%1", "last": ""}}
+    greenlight.agent_overlay(ws, {})
+    assert "wt-3" not in greenlight.asked()  # answered: the agent went back to its idle prompt
+    greenlight.remember_ask("wt-4", "which port?")
+    r = {"id": "wt-4", "name": "w", "project": None, "goal": "g", "agent": {"state": "done"},
+         "next": {"step": "freeform", "owner": "agent", "action": "x"}}
+    monkeypatch.setattr(orchestrate.conflict_radar, "brief_warning", lambda o: "")
+    monkeypatch.setattr(orchestrate.ws_state, "brief", lambda card: "")
+    assert "which port?" not in orchestrate.brief(r, {"dispatches": []})  # its session lives: it asks there itself
+    assert "which port?" in orchestrate.brief(r | {"agent": {"state": "none"}}, {"dispatches": []})

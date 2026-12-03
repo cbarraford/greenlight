@@ -366,8 +366,8 @@ def deferrals(rows, config=None, held_ids=None):
     for r in rows:
         for o in r.get("overlaps") or []:
             sib = by_id.get(o.get("id")) if isinstance(o, dict) and o.get("severity") == HUNK else None
-            if sib is None or sib.get("id") in held:
-                continue
+            if sib is None or sib.get("id") in held or _stacked_on(sib, r):
+                continue  # a child verifying on top of this base never holds the base: the stack rule holds the child
             how = landing(sib)
             if how and _ahead(sib, r):
                 ref = (sib.get("mr") or {}).get("ref")
@@ -381,14 +381,20 @@ def deferrals(rows, config=None, held_ids=None):
     return out
 
 
+def _stacked_on(child, base):
+    mr = child.get("mr") or {}
+    return bool(base.get("branch")) and child.get("project") == base.get("project") and mr.get("target_branch") == base.get("branch")
+
+
 def stacked(rows):
     """(row, base row) for each open MR whose target branch is another open MR's branch (a stack: #319 on #318 on
     #317) while an agent still works the base: the base goes first, so its child isn't rebased and verified twice."""
     open_mr = lambda r: (r.get("mr") or {}) and (r.get("mr") or {}).get("state") not in ("merged", "closed")  # noqa: E731
-    by_branch = {r.get("branch"): r for r in rows if r.get("branch") and open_mr(r)}
+    by_branch = {(r.get("project"), r.get("branch")): r for r in rows if r.get("branch") and open_mr(r)}
     for r in rows:
-        base = by_branch.get((r.get("mr") or {}).get("target_branch")) if open_mr(r) and r.get("id") else None
-        if base is not None and base is not r and (base.get("next") or {}).get("owner") in ("agent", "working"):
+        base = by_branch.get((r.get("project"), (r.get("mr") or {}).get("target_branch"))) if open_mr(r) and r.get("id") else None
+        if (base is not None and base is not r and not _stacked_on(base, r)  # a cycle (each targets the other): no wait
+                and (base.get("next") or {}).get("owner") in ("agent", "working")):
             yield r, base
 
 

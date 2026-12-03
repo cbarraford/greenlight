@@ -483,3 +483,20 @@ def test_a_stacked_pr_waits_while_an_agent_still_changes_its_base():
     assert cr.deferrals([{**base, "next": {**base["next"], "owner": "me"}}, child]) == {}  # base settled: the child moves
     merged = {**base, "mr": {**base["mr"], "state": "merged"}}
     assert cr.deferrals([merged, child]) == {}  # a merged base is the cascade's job, not a wait
+
+
+def test_a_stack_is_matched_within_one_repo():
+    base = row("feature", "/n", 10, owner="agent") | {"project": "octo/other"}
+    child = row("child", "/n", 11, mrx={"target_branch": "feature"})
+    assert cr.deferrals([base, child]) == {}  # another repo's `feature` isn't this PR's base
+
+
+def test_a_stack_and_a_hunk_conflict_never_hold_each_other():
+    base = row("base", "/n", 20, owner="agent")
+    child = row("child", "/n", 21, step="verified", mrx={"target_branch": "base"}, overlaps=[overlap("base")])
+    base["overlaps"] = [overlap("child")]
+    d = cr.deferrals([base, child])
+    assert set(d) == {"id-child"} and "stacked on base" in d["id-child"]  # the base moves; its child waits
+    a = row("a", "/n", 30, owner="agent", mrx={"target_branch": "b"})
+    b = row("b", "/n", 31, owner="agent", mrx={"target_branch": "a"})
+    assert cr.deferrals([a, b]) == {}  # a cycle holds neither

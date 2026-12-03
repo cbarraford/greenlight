@@ -9,8 +9,11 @@ and launchd would respawn it forever; `ensure` kickstarts it on demand instead (
     tmux_server.py ensure    # start it if it isn't running (a no-op off the Mac, on other sockets and in tests)
     tmux_server.py status    # {"running", "pid", "launchd"}: launchd is false when the server shares an app's coalition
 """
+import contextlib
 import ctypes
+import fcntl
 import json
+import tempfile
 import os
 import plistlib
 import shutil
@@ -23,7 +26,7 @@ import diag
 
 LABEL = "dev.greenlight.tmux"
 SOCKET = "greenlight"
-ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL")  # what panes inherit from the server: launchd's own PATH is bare
+ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "GREENLIGHT_HOME")  # what panes inherit from the server: launchd's is bare
 
 
 def _run(*argv, timeout=10):
@@ -57,6 +60,8 @@ def start(tmux, socket, env=None, agents=None, wait=3.0):
     dom = f"gui/{os.getuid()}"
     body = plistlib.dumps(plist(tmux, socket, env))
     try:
+        if "pid = " in _run("launchctl", "print", f"{dom}/{LABEL}").stdout:
+            return None  # its server runs, only slow to answer: never bootout (or rewrite) under it
         if not f.exists() or f.read_bytes() != body:
             _run("launchctl", "bootout", f"{dom}/{LABEL}")  # an older definition: launchd keeps the loaded copy
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -81,9 +86,19 @@ def ensure(socket=None, tmux=None, env=None):
     tmux = tmux or shutil.which("tmux")
     if not tmux or not wanted(socket) or server_pid(tmux, socket):
         return False
-    pid = start(tmux, socket, env)
+    with _lock():  # the app and a tick may both find no server: one starts it, the other then finds it live
+        if server_pid(tmux, socket):  # never bootout (start's rewrite) under a server another caller just started
+            return False
+        pid = start(tmux, socket, env)
     diag.event("tmux_server", did="start" if pid else "fail")
     return bool(pid)
+
+
+@contextlib.contextmanager
+def _lock():
+    with open(Path(tempfile.gettempdir()) / f"greenlight-tmux-server-{os.getuid()}.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def responsible(pid):

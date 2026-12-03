@@ -597,8 +597,9 @@ def _doctor_driver(add, autos, now=None, quick=False):
         if not quick and (exe := shutil.which("ps")):  # quick: no commands at all (update.py's smoke test)
             ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
     watch = any("microtick.py watch" in ln for ln in ps.splitlines())
-    timed = any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values())
-    add("tick_driver", timed or watch, state="timer" if timed else "watch" if watch else "none")
+    timed = any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values())  # ponytail: any automation
+    if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
+        add("tick_driver", timed or watch, state="timer" if timed else "watch" if watch else "none")
     late = 0
     for f in (home() / "microticks").glob("*.json"):
         with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
@@ -610,7 +611,8 @@ def _doctor_driver(add, autos, now=None, quick=False):
         with contextlib.suppress(ValueError):
             _pid, etime, cmd = ln.split(None, 2)
             stray += "greenlight-uitest-bin-" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600
-    add("stray_uitest_apps", stray == 0, n=stray)
+    if ps:
+        add("stray_uitest_apps", stray == 0, n=stray)
     if sys.platform == "darwin" and not quick:
         with contextlib.suppress(Exception):
             import tmux_server  # noqa: PLC0415

@@ -342,7 +342,7 @@ def brief(r, card, handoff=""):
         body += ("\n\nIf the goal is already met and needs no change, say why in one line and record it, so greenlight retires "
                  f"the workspace instead of sending another agent: `python3 {shlex.quote(str(Path(greenlight.__file__).resolve()))} "
                  f"ade worktree set --worktree id:{r.get('id')} --comment \"Goal met: <why>\"`.")
-    if q := (greenlight.asked().get(r.get("id")) or {}).get("q"):
+    if (r.get("agent") or {}).get("state") in (None, "", "none") and (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
         body += ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
                  f"> {q}\nIf the user's answer isn't in this brief, ask it again and stop; don't guess.")
     return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
