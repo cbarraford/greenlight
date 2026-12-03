@@ -327,11 +327,12 @@ def footer_start(rows):
     return rule + 1
 
 
-def since_output(rows, cap=30):
+def since_output(rows):
     """The rows above the input box back to the agent's last output row (⏺ Claude, • Codex, ✦ Gemini), that row included:
-    where a running turn's spinner and its task list sit, however long the list."""
+    where a running turn's spinner and its task list sit, however long the list. No output row in view: every row (a
+    spinner scrolled out of the capture can't be seen at all)."""
     out = []
-    for t in reversed(rows[-cap:]):
+    for t in reversed(rows):
         out.append(t)
         if t.strip()[:1] in "⏺•✦":
             break

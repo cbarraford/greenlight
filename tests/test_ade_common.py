@@ -566,10 +566,11 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
     seen, ws = _claude_overlay(todo)
     assert seen["state"] == "finished" and seen["idle_prompt"] is False and ws["next"]["owner"] == "working", (seen, ws)
     # however long the task list under the spinner (the verifier's 7 rows, and more)
-    for n in (7, 20):
+    for n in (7, 20, 28, 29, 30, 45):
         long = [*running[:3], *[f"     ☐ Validate component {i}" for i in range(n)], RULE, "❯ ", *CLAUDE_FOOTER]
         seen, ws = _claude_overlay(long)
         assert seen["idle_prompt"] is False and ws["next"]["owner"] == "working", (n, seen, ws)
+        assert _claude_overlay([f"     ☐ Validate component {i}" for i in range(n)] + long[-5:])[0]["idle_prompt"]  # no spinner: idle
     # Codex: its spinner row is its own output marker
     assert ade_common.since_output(["• Ran make test", "• Working (5s • esc to interrupt)", "›"])[-1].startswith("• Working")
     # a finished turn's last message bounds the look-back: an older spinner-like row above it doesn't count
