@@ -2226,15 +2226,16 @@ def upstream_gone(r):
 
 
 def lookup_branch(r):
-    """(head branch to find r's MR/PR by, whether the checkout tracks that name). The branch it pushes to
+    """(head branch to find r's MR/PR by, whether a finished one found by that name is trusted). The branch it pushes to
     (branch.<b>.merge) unless that's the default branch: a worktree made from origin/main tracks main, and a PR whose head
-    is main is never this workspace's (a fork's main could be one), so its own name, unconfirmed. Not local: its name."""
+    is main is never this workspace's (a fork's main could be one), so its own name, untrusted (holds_tip checks the
+    commits). No upstream, or not local: its own name, trusted as always."""
     if not os.path.isdir(r.get("path") or ""):
         return r["branch"], True
     upstream = ade_common.git(r["path"], "config", f"branch.{r['branch']}.merge").removeprefix("refs/heads/")
-    if upstream and upstream not in (r.get("_base_branch") or _repo_default_branch(r["path"]), "main", "master"):
-        return upstream, True
-    return r["branch"], upstream == r["branch"]
+    if upstream and upstream in (r.get("_base_branch") or _repo_default_branch(r["path"]), "main", "master"):
+        return r["branch"], upstream == r["branch"]
+    return upstream or r["branch"], True  # no upstream (or not a checkout git can read): its own name, as always
 
 
 def holds_tip(r, mr):

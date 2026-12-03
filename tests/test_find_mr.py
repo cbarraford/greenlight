@@ -163,14 +163,23 @@ PRS.update({"gl-merged": 14, 14: ("merged", git(p, "rev-parse", "HEAD"))})
 assert scanner().find_mr(row("gl-merged", p, forge="gitlab"))["iid"] == 14
 assert heads() == ["gl-merged"]
 
-# GitLab rebased the MR before merging: its final sha is new, but a pushed version is the local tip. An untracked
-# branch (no branch.<b>.merge) gets the same check.
+# GitLab rebased the MR before merging: its final sha is new, but a pushed version is the local tip.
 p = workspace("gl-rebased")
-git(p, "config", "--unset", "branch.gl-rebased.merge")
 PRS.update({"gl-rebased": 16, 16: ("merged", "e" * 40)})
 assert scanner().find_mr(row("gl-rebased", p, forge="gitlab")) is None  # no version holds the tip: not this work
 VERSIONS[16] = ["e" * 40, git(p, "rev-parse", "HEAD")]
 assert scanner().find_mr(row("gl-rebased", p, forge="gitlab"))["iid"] == 16
+heads()
+
+# No upstream at all, or a path git can't read (uitest's rich-forge fixture is a plain folder): its own name, trusted as
+# before, with no commit check.
+p = workspace("untracked")
+git(p, "config", "--unset", "branch.untracked.merge")
+PRS.update({"untracked": 19, 19: ("merged", "d" * 40)})
+assert scanner().find_mr(row("untracked", p))["iid"] == 19
+os.makedirs(f"{T}/plain")
+assert scanner().find_mr(row("untracked", f"{T}/plain"))["iid"] == 19
+assert greenlight.lookup_branch(row("untracked", f"{T}/plain")) == ("untracked", True)
 heads()
 
 # 10. origin/HEAD unset and no _base_branch: main is still never a lookup head.
