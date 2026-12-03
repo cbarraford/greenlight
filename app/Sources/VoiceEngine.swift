@@ -907,12 +907,13 @@ final class Voice: NSObject, ObservableObject {
         if ending && awaiting == nil && liveBuf.isEmpty { return stopAll() }  // it has said the goodbye, not just its own "okay"
         moveIfIdle()
     }
-    /// Gemini Live's turn is over: speaking ends once what it sent has played, unless more came meanwhile.
+    /// Gemini Live's turn is over: speaking ends 0.5 s after what it sent has played (the room's echo, for the mic's gate without
+    /// echo cancellation, as GPT-Live's 0.8 s of quiet covers it), unless more came meanwhile.
     func liveTurnDone() {
         guard speaking > 0, engine.attachedNodes.contains(player) else { return moveIfIdle() }
         let n = liveAudioSeq, mark = AVAudioPCMBuffer(pcmFormat: speechFormat, frameCapacity: 1)!
         mark.frameLength = 1
-        player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in DispatchQueue.main.async {
+        player.scheduleBuffer(mark, completionCallbackType: .dataPlayedBack) { [weak self] _ in DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             guard let self, self.on, self.liveAudioSeq == n, self.speaking > 0 else { return }
             self.quiet()
         }}

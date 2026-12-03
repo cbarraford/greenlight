@@ -124,22 +124,22 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
     let sent = { (from: Int) -> [[String: Any]] in Array(fake.seen.frames.dropFirst(from)).compactMap { ($0["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]] }.compactMap(\.first) }
     let n0 = fake.seen.frames.count
     v.onLive(.asked("call_cmd", "stop"))  // a voice command: voice mode's, not Chief's, and the call is closed
-    spin(1) { sent(n0).count == 1 }
+    spin(3) { sent(n0).count == 1 }
     let cmd = sent(n0)
     v.delegation = "call_1"; v.callOpen = true; v.liveFinal = false; v.muted = false
     let n1 = fake.seen.frames.count
     v.say("Merge request 42 is green.")
-    spin(0.5) { sent(n1).count == 1 }
+    spin(3) { sent(n1).count == 1 }
     v.liveReplyDone()  // the reply's over, but its last batch is still unsaid: the call closes once it's begun
     spin(0.3)
     let beforeCue = sent(n1).count
     v.onLive(.said("Merge request"))
-    spin(0.5) { sent(n1).count == 2 }
+    spin(3) { sent(n1).count == 2 }
     let read = sent(n1)
     v.delegation = "call_2"; v.callOpen = true; v.liveFinal = false; v.awaiting = nil
     let n2 = fake.seen.frames.count
     v.say("Two pipelines failed."); v.liveReplyDone()  // the reply's last lines in one burst: they close it themselves
-    spin(0.5) { sent(n2).count == 1 }
+    spin(3) { sent(n2).count == 1 }
     let oneBurst = sent(n2)
     v.awaiting = nil
     let n3 = fake.seen.frames.count
@@ -158,8 +158,8 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
     spin(0.4)
     let waited = fake.seen.requests.count == reqs0 && v.liveMoving
     v.endCall("call_3")
-    spin(2) { fake.seen.requests.count > reqs0 }
-    spin(1) { (fake.seen.frames.last?["setup"]) != nil }
+    spin(5) { fake.seen.requests.count > reqs0 }
+    spin(3) { (fake.seen.frames.last?["setup"]) != nil }
     let resumed = (fake.seen.frames.last(where: { $0["setup"] != nil })?["setup"] as? [String: Any])?["sessionResumption"] as? [String: Any]
     v.speaking = 1; v.onLive(.interrupted)
     let cutOff = v.speaking == 0
@@ -191,11 +191,11 @@ func runGeminiLiveTests(_ key: String, check: (String, Bool) -> Void) {
     let qu = Date() + 15
     while !qdone && Date() < qu { RunLoop.main.run(until: Date() + 0.05) }
     let lines = ["Merge request 42 is green and waiting on one review.", "The pipeline took 14 minutes."]
-    var started = false, call: String?, asked = "", heard = "", said = "", got = Data(), errs = [String](), sent = 0
+    var started = false, starts = 0, call: String?, asked = "", heard = "", said = "", got = Data(), errs = [String](), sent = 0, calls = 0
     l.open(key, voice: "Kore") { e in
         switch e {
-        case .started: started = true
-        case .asked(let id, let r): if call == nil { call = id; asked = r }
+        case .started: started = true; starts += 1
+        case .asked(let id, let r): calls += 1; if call == nil { call = id; asked = r }
         case .heard(let d): heard += d
         case .said(let d): said += d
         case .audio(let d): got += d
@@ -215,6 +215,13 @@ func runGeminiLiveTests(_ key: String, check: (String, Bool) -> Void) {
         pump(15) { said.lowercased().contains("minutes") }
         pump(1.5) { false }
     }
+    // the move to a new connection, as voice mode makes it when Google says this one ends: the same session by its handle, and
+    // the next question still goes to ask_chief
+    let resumable = l.resumable, callsBefore = calls
+    l.resume()
+    pump(10) { starts == 2 }
+    for b in q { l.mic(b); RunLoop.main.run(until: Date() + Double(b.frameLength) / l.fmt.sampleRate) }
+    pump(15) { calls > callsBefore }
     l.close()
     let words = { (s: String) in s.lowercased().components(separatedBy: CharacterSet.letters.union(.decimalDigits).inverted).filter { !$0.isEmpty } }
     check("gemini live: it hands your turn to Chief through ask_chief (heard “\(heard.trimmingCharacters(in: .whitespaces))”, asked “\(asked)”\(errs.isEmpty ? "" : ", \(errs)"))",
@@ -223,4 +230,11 @@ func runGeminiLiveTests(_ key: String, check: (String, Bool) -> Void) {
           sent == 2 && words(said) == words(lines.joined(separator: " ")))
     let loud = stride(from: 0, to: max(0, got.count - 4800), by: 4800).filter { audible(got.subdata(in: $0..<$0 + 4800)) }.count
     check("gemini live: its audio is speech: \(loud * 100) ms audible of \(got.count / 48) ms", loud >= 30)
+    check("gemini live: resumed on a new connection by its handle, the next question still goes to ask_chief (\(starts) starts, \(calls) calls\(errs.isEmpty ? "" : ", \(errs)"))",
+          resumable && starts == 2 && calls > callsBefore)
+    // a bad key costs nothing: Google takes the upgrade, then closes the socket; the preview says why
+    let bad = LivePreview(), b0 = Date()
+    bad.play("Kore", voiceOn: false, muted: false, api: .gemini, key: { "AIza-not-a-key" })
+    while Date() < b0 + 15 && (bad.busy || bad.phase == .idle) { RunLoop.main.run(until: Date() + 0.05) }
+    check("gemini live: a preview with a bad key says Google refused it (\(bad.hint ?? "-"))", { if case .failed(_, let w) = bad.phase { return w.contains("refused the Gemini key") }; return false }())
 }

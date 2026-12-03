@@ -8,11 +8,15 @@ import Foundation
 // responses, to be read exactly. Measured 2026-12-02 against gemini-4-live (a raw socket, a `say`-made question):
 // - it called ask_chief for the question with the user's words as `request`, and its input transcript came in the same batch;
 // - each response's <say> text was read word for word, in order, 3 of 3, when the next waited until it was saying the last
-//   (sent sooner, one run read the first twice); text sent outside a call (clientContent, realtimeInput.text) isn't read:
-//   it hands it back to ask_chief, so a turn with no call (a typed one) isn't spoken, as with GPT-Live;
+//   (sent sooner, one run read the first twice); text sent outside a call (clientContent, realtimeInput.text) isn't read (it
+//   hands it back to ask_chief), and a response to a call already closed was read 2 of 3 times (the third re-read the last
+//   answer), so lines with no call open (a typed turn's reply) aren't spoken: unlike GPT-Live, which reads them under the last;
 // - talking while a call is pending, or over its reading (`interrupted` within ~0.2 s), cancels nothing: the call stays open;
 // - asked the same question again it repeated its last answer without calling, until told never to answer from an earlier result;
-// - an empty SILENT final response closes a call with nothing said; its audio comes only while it speaks (no silence between
+// - an empty SILENT final response closes a call with nothing said, even sent as it begins the last batch (read whole, once, 3 of 3);
+// - a connection idle 12 minutes got no goAway; resuming by its handle kept the session, and the next question still went to
+//   ask_chief. While a call is open no new handle comes, so a resume then goes back to before that call;
+// - its audio comes only while it speaks (no silence between
 //   turns), 24 kHz, about real time, so a turn's end is `turnComplete`, not a stretch of quiet;
 // - the key in an `x-goog-api-key` header works (the docs show only `?key=`, which would put it in the request line).
 
