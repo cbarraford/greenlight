@@ -486,9 +486,14 @@ def test_a_stacked_pr_waits_while_an_agent_still_changes_its_base():
 
 
 def test_a_stack_is_matched_within_one_repo():
-    base = row("feature", "/n", 10, owner="agent") | {"project": "octo/other"}
+    base = row("feature", "/n", 10, owner="agent") | {"project": "octo/other", "repo_id": "repo-2"}
     child = row("child", "/n", 11, mrx={"target_branch": "feature"})
     assert cr.deferrals([base, child]) == {}  # another repo's `feature` isn't this PR's base
+    base |= {"project": "octo/app", "repo_id": None, "forge": "gitlab"}
+    child |= {"repo_id": None}
+    assert cr.deferrals([base, child]) == {}  # nor is the same path's on another forge
+    base |= {"forge": "github"}
+    assert set(cr.deferrals([base, child])) == {"id-child"}
 
 
 def test_a_stack_and_a_hunk_conflict_never_hold_each_other():

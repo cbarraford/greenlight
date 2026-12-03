@@ -70,12 +70,17 @@ def test_baseline_fix_commits_touching_only_tests_widen_the_scope_check(git_repo
     assert audit.baseline_note(str(src), None, sha) == ""
 
 
-def test_a_question_is_forgotten_once_its_agent_works_again(monkeypatch):
+def test_a_question_is_forgotten_once_its_agent_works_again_or_finishes_a_turn(monkeypatch):
     greenlight.remember_ask("wt-2", "which port?")
-    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: None)
+    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: {"state": "working", "prob": 0.9})
     ws = {"id": "wt-2", "next": {"step": "freeform", "owner": "agent", "action": "x"},
           "agent": {"state": "working", "type": "claude", "terminal": "%1", "last": ""}}
     greenlight.agent_overlay(ws, {})
+    assert "wt-2" not in greenlight.asked()
+    greenlight.remember_ask("wt-2", "which port?")  # answered, worked and done between two ticks; the step moved on
+    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: None)
+    greenlight.agent_overlay(ws | {"next": {"step": "verified", "owner": "greenlight", "action": "x"},
+                                   "agent": {"state": "done", "type": "claude", "terminal": "%1", "last": ""}}, {})
     assert "wt-2" not in greenlight.asked()
 
 
@@ -93,3 +98,29 @@ def test_a_question_is_forgotten_once_its_agent_sits_idle_and_only_rides_a_brief
     monkeypatch.setattr(orchestrate.ws_state, "brief", lambda card: "")
     assert "which port?" not in orchestrate.brief(r, {"dispatches": []})  # its session lives: it asks there itself
     assert "which port?" in orchestrate.brief(r | {"agent": {"state": "none"}}, {"dispatches": []})
+
+
+def test_a_question_is_forgotten_when_a_waiting_agent_is_seen_working(monkeypatch):
+    greenlight.remember_ask("wt-5", "which port?")
+    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: {"state": "working", "prob": 0.9})
+    ws = {"id": "wt-5", "next": {"step": "freeform", "owner": "me", "action": "x"},
+          "agent": {"state": "waiting", "type": "claude", "terminal": "%1", "last": ""}}
+    greenlight.agent_overlay(ws, {})
+    assert ws["agent"]["state"] == "working" and "wt-5" not in greenlight.asked()
+
+
+def test_an_agents_last_reply_is_never_remembered_as_its_question(monkeypatch):
+    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: None)
+    ws = {"id": "wt-6", "next": {"step": "freeform", "owner": "agent", "action": "x"},
+          "agent": {"state": "waiting", "type": "claude", "terminal": "%1", "last": "All done: tests pass."}}
+    greenlight.agent_overlay(ws, {})
+    assert ws["next"]["owner"] == "me" and "wt-6" not in greenlight.asked()
+
+
+def test_orcas_working_flag_alone_never_forgets_a_question(monkeypatch):
+    greenlight.remember_ask("wt-7", "which port?")
+    monkeypatch.setattr(greenlight, "screen", lambda ws, terminals: {"state": "waiting_for_user", "prob": 0.9})
+    ws = {"id": "wt-7", "next": {"step": "freeform", "owner": "me", "action": "x"},
+          "agent": {"state": "working", "type": "claude", "terminal": "%1", "last": ""}}
+    greenlight.agent_overlay(ws, {})
+    assert greenlight.asked()["wt-7"]["q"]

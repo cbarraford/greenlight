@@ -1,6 +1,7 @@
 """Tests for scripts/tmux_server.py: the guard (only the Mac's real socket, never in tests), the LaunchAgent it writes,
 and that ensure() never touches a live server. launchctl is faked: nothing here loads a real job."""
 import plistlib
+import os
 import subprocess
 from unittest import mock
 
@@ -69,8 +70,9 @@ def test_status_reports_whether_the_server_is_its_own_responsible_process(monkey
     assert ts.status("greenlight", "/bin/tmux") == {"running": False}
 
 
-def test_ensure_rechecks_under_the_lock_so_a_racing_caller_never_restarts_the_server(monkeypatch):
+def test_ensure_rechecks_under_the_lock_so_a_racing_caller_never_restarts_the_server(monkeypatch, tmp_path):
     monkeypatch.setattr(ts, "wanted", lambda s: True)
+    monkeypatch.setattr(ts, "LOCK", str(tmp_path / "lock"))
     pids = iter([None, 4242])  # none before the lock; the other caller's server by the time it's held
     monkeypatch.setattr(ts, "server_pid", lambda t, s: next(pids))
     with mock.patch.object(ts, "start") as start:
@@ -85,3 +87,8 @@ def test_start_never_boots_out_a_running_job_whose_server_is_only_slow(monkeypat
     assert ts.start("/bin/tmux", "greenlight", {"PATH": "/other"}, agents=tmp_path) is None
     assert [c[1] for c in calls] == ["print"]  # no bootout, no rewrite, no kickstart
     assert not (tmp_path / f"{ts.LABEL}.plist").exists()
+
+
+def test_the_lock_is_one_path_whatever_tmpdir_says():
+    lock = f"/tmp/greenlight-tmux-server-{os.getuid()}.lock"
+    assert lock == ts.LOCK

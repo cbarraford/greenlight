@@ -2340,8 +2340,8 @@ def agent_overlay(ws, terminals):
     which: logged out, out of usage, looping, a draft left in the box, or a stale "waiting" (a background task's
     or a restored session's alert, while the screen shows it working or done)."""
     nxt, ag, seen = ws["next"], ws["agent"], False  # False: not read yet
-    if ag.get("state") == "working":
-        remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
+    if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
+        remember_ask(ws.get("id"), None)
     if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):  # its terminal isn't ours to read or type into
         # the outside agent's own kind (the shown one may be Greenlight's); none: by_worktree_safe's "the check failed"
         who, h = ag.get("ext_type") or "an agent", (NOW_MS - ag["since"]) / 3.6e6 if ag.get("since") else 0
@@ -2360,6 +2360,7 @@ def agent_overlay(ws, terminals):
         seen = screen(ws, terminals)
         if seen and seen["prob"] >= SURE and seen["state"] == "working":  # still at it: nobody acts on the workspace meanwhile
             ag["state"] = "working"
+            remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
             if nxt["owner"] in ("agent", "greenlight"):
                 nxt["owner"] = "working"
             return
@@ -2403,6 +2404,8 @@ def agent_overlay(ws, terminals):
             ag["state"] = "done"
         elif not seen or seen["prob"] < SURE or seen["state"] in ("working", "finished"):
             nxt["owner"] = "working"
+            if isinstance(seen, dict) and seen.get("prob", 0) >= SURE and seen.get("state") == "working":  # the screen, not Orca's flag, proves it
+                remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
             return
     seen = screen(ws, terminals) if seen is False else seen
     if not seen or seen["prob"] < SURE:

@@ -13,7 +13,6 @@ import contextlib
 import ctypes
 import fcntl
 import json
-import tempfile
 import os
 import plistlib
 import shutil
@@ -26,6 +25,7 @@ import diag
 
 LABEL = "dev.greenlight.tmux"
 SOCKET = "greenlight"
+LOCK = f"/tmp/greenlight-tmux-server-{os.getuid()}.lock"  # noqa: S108 - never TMPDIR: the app, SSH and agents differ on it
 ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "GREENLIGHT_HOME")  # what panes inherit from the server: launchd's is bare
 
 
@@ -96,7 +96,7 @@ def ensure(socket=None, tmux=None, env=None):
 
 @contextlib.contextmanager
 def _lock():
-    with open(Path(tempfile.gettempdir()) / f"greenlight-tmux-server-{os.getuid()}.lock", "a") as f:
+    with open(LOCK, "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
