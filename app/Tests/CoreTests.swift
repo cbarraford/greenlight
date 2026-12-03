@@ -2264,3 +2264,30 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
         check("glance render: open in \(from), flipped to \(to), it draws as one opened in \(to) (\(n) pixels differ)", n == 0)
     }
 }
+
+/// The app's refresh deletes finished workspaces: App.rescan() runs `cleanup.py apply --rescan` once its scan has exited 0,
+/// never beside it (they'd race on a worktree) and never after a failed scan. Stubbed ssh only: nothing real runs.
+func runRescanCleanupUnitTests(check: (String, Bool) -> Void) {
+    let prev = sshOverride
+    defer { sshOverride = prev }
+    var cmds = [String](), scanExit: ((Int32) -> Void)?
+    sshOverride = { remote, _, _, _, onExit in
+        cmds.append(remote)
+        if remote.contains("greenlight.py scan") { scanExit = onExit } else { onExit(0) }
+        return Process()
+    }
+    let cleanups = { cmds.filter { $0.contains("cleanup.py apply --rescan") }.count }
+    delegate.rescan()
+    let scanned = cmds.contains { $0.contains("greenlight.py scan") }, notBeside = cleanups() == 0
+    scanExit?(0)
+    spin { cleanups() == 1 }
+    let ranAfter = cleanups() == 1 && cmds.last { $0.contains("cleanup.py") }?.hasSuffix(">/dev/null 2>&1") == true
+    spin { !delegate.rescanning }
+    cmds.removeAll(); scanExit = nil
+    delegate.rescan()
+    scanExit?(2)
+    spin(until: { !delegate.rescanning }, secs: 2)
+    spin(until: { false }, secs: 0.2)  // a cleanup would be queued on the main queue: give it the chance
+    check("rescan: cleanup.py apply --rescan runs after a successful scan (not beside it: \(notBeside)), never after a failed one",
+          scanned && notBeside && ranAfter && cleanups() == 0)
+}
