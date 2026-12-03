@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 import WebKit
 
 /// Background `--uitest` JSON-RPC control server over an owner-only (`0600`) AF_UNIX stream socket.
@@ -11,6 +12,9 @@ final class UITestServer {
     let socketPath: String
     private var listenFD: Int32 = -1
     private var stopped = false
+    /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
+    final class Trees { var asks = 0, ends = 0, hold = false, held: Process? }
+    private let trees = Trees()
     private let q = DispatchQueue(label: "dev.greenlight.uitest.server", qos: .userInitiated)
 
     /// Injected into every WKWebView under `--uitest` to capture uncaught page errors, rejections & console.error.
@@ -295,6 +299,10 @@ final class UITestServer {
                     "ok": true,
                     "upstairs": app.upstairs,
                     "wantFloor": app.wantFloor ?? "",
+                    "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
+                              "age": Date().timeIntervalSince(app.treesAt)] as [String: Any],
+                    "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
+                    "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
@@ -361,10 +369,10 @@ final class UITestServer {
             case "floor":
                 let to = req["to"] as? String ?? "basement"
                 if to == "center" || to == "greenlight" {
+                    if !app.upstairs { app.followUp() }  // as the app's own switches up: Center rings the tab's workspace
                     app.show()
                 } else {
-                    app.wantFloor = to
-                    (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.opens", [to, !app.termWindow.isVisible])  // as the app's own floor switches
+                    app.floorDown(to)  // the floor bar's way down, as a cut
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
@@ -402,6 +410,35 @@ final class UITestServer {
             case "rescan":
                 app.rescan()
                 done(["ok": true])
+            case "treesHold":  // --on true|false: count dash.py trees fetches (state.trees); while on, each hangs (a sleep) until treesEnd or the app kills it
+                trees.hold = req["on"] as? Bool ?? true
+                sshOverride = { [trees] remote, _, _, _, onExit in
+                    guard remote.hasSuffix("dash.py trees") else { return nil }
+                    trees.asks += 1
+                    guard trees.hold else { return nil }  // the real fetch
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["600"]
+                    p.terminationHandler = { p in let rc = p.terminationStatus; DispatchQueue.main.async { trees.ends += 1; onExit(rc) } }
+                    guard (try? p.run()) != nil else { return nil }  // never hand back an unlaunched Process: terminate() on one throws
+                    trees.held = p
+                    return p
+                }
+                done(["ok": true])
+            case "treesEnd":  // the held fetch exits (a failure), as a dead link's would
+                trees.held?.terminate()
+                done(["ok": true])
+            case "pushTrees":  // a fetch asked for, as a tree op's refresh asks
+                app.pushTrees()
+                done(["ok": true, "again": app.treesAgain])
+            case "ageTrees":  // --secs N: the last fetch started N s ago (the 5 s refresh going down, the 60 s hung-fetch kill)
+                app.treesAt = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
+                done(["ok": true])
+            case "ride":  // --up [true, false, …]: app.ride for each in turn, at once; the ones after the first land mid-ride
+                for up in req["up"] as? [Bool] ?? [] { app.ride(up: up) }
+                done(["ok": true, "riding": app.riding, "rideNext": app.rideNextName])
+            case "press":  // --steps [..]: the user's own ways between floors, in turn at once (the ones after the first land mid-ride)
+                let errs = (req["steps"] as? [String] ?? []).compactMap { press($0, app: app) }
+                done(["ok": errs.isEmpty, "errors": errs, "riding": app.riding, "rideNext": app.rideNextName])
             case "chatClear":
                 app.greenlight.clear()
                 done(["ok": true])
@@ -668,4 +705,114 @@ final class UITestServer {
             }
         }
     }
+}
+
+extension UITestServer {
+    /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents, the orb's
+    /// click, a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
+    func press(_ step: String, app: App) -> String? {
+        func key(_ c: String, _ code: UInt16) {
+            guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: 0,
+                                           context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code) else { return }
+            _ = NSApp.mainMenu?.performKeyEquivalent(with: e)
+        }
+        switch step {
+        case "toggle": key("T", 17)  // ⌘⇧T: Window › Basement (Terminal)
+        case "up": key("G", 5)  // ⌘⇧G: Window › Up to Greenlight Center
+        case "orb": app.orbState.tap()
+        case "floorBar:basement": app.floorGo[ObjectIdentifier(app.window)]?.1("basement")
+        case "floorBar:center": app.floorGo[ObjectIdentifier(app.termWindow)]?.1("greenlight")
+        case "glance:basement": app.glanceDid(.basement)
+        case "glance:center": app.glanceDid(.center)
+        case "palette:basement": app.executePaletteAction(.appAction(id: "goBasement"))
+        case "palette:center": app.executePaletteAction(.appAction(id: "goCenter"))
+        case "queue": key("U", 32)  // ⌘⇧U: Window › Decision Queue
+        case "glance": openGlance(app)
+        case "keys": app.window.makeFirstResponder(app.fluid)  // Center's page takes the keys back natively, as show() hands them over
+        default: return pressMore(step, app: app)
+        }
+        return nil
+    }
+
+    /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, or `glance`): "click:<control>@<window>"
+    /// (a mouse click on it, viewFrame; none: the window's middle, the orb) and "key:<c>@<window>" (one key to whatever has
+    /// that window's keys). An error string when it can't be taken.
+    private func pressMore(_ step: String, app: App) -> String? {
+        guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }
+        let what = String(step[..<at]), target = String(step[step.index(after: at)...])
+        guard let win = target == "glance" ? UITestServer.glanceWin : window(for: target, app: app) else { return "no window: \(target)" }
+        if what.hasPrefix("click:") {
+            return click(win, String(what.dropFirst(6)))
+        } else if what.hasPrefix("key:"), what.count == 5 {
+            let c = String(what.suffix(1))
+            func ev(_ t: NSEvent.EventType) -> NSEvent? {
+                NSEvent.keyEvent(with: t, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                                 context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: 0)
+            }
+            guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
+            win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here
+        } else { return "unknown step: \(step)" }
+        return nil
+    }
+
+    /// A left click delivered as AppKit delivers the window server's: NSWindow.sendEvent hit-tests it to the view under the
+    /// point (no Accessibility grant: the events never leave the process). The mouse-up is queued first, so a control that
+    /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle (the orb).
+    private func click(_ win: NSWindow, _ spec: String) -> String? {
+        guard win.isVisible else { return "window not visible" }  // nobody clicks a hidden one
+        let f = spec.isEmpty ? win.contentView?.frame : UITestServer.viewFrame(win, spec)
+        guard let f else { return "no control: \(spec)" }
+        let p = NSPoint(x: f.midX, y: f.midY), t = ProcessInfo.processInfo.systemUptime
+        func ev(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+        }
+        guard let down = ev(.leftMouseDown), let up = ev(.leftMouseUp) else { return "no event" }
+        NSApp.postEvent(up, atStart: true)
+        win.sendEvent(down)
+        if let e = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) { win.sendEvent(e) }  // no tracking loop took it
+        return nil
+    }
+
+    /// A control's frame in window coordinates, found by its view (SwiftUI builds no accessibility tree without a client):
+    /// "<Class>" the first view whose class name contains it, "<Class>#n" the n-th keyboard-focusable control in that
+    /// view (SwiftUI's KeyViewProxy, in layout order): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
+    static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
+        let parts = spec.split(separator: "#"), name = String(parts.first ?? "")
+        var todo = [win.contentView?.superview ?? win.contentView].compactMap { $0 }
+        while !todo.isEmpty {
+            let v = todo.removeFirst()
+            guard String(describing: type(of: v)).contains(name) else { todo += v.subviews; continue }
+            guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
+            let keys = v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }
+            return keys.indices.contains(n) ? keys[n].convert(keys[n].bounds, to: nil) : nil
+        }
+        return nil
+    }
+
+    /// The glance as its popover shows it (GlanceView, the app's glanceDid), in a panel ordered back: --uitest has no status item.
+    static var glanceWin: NSPanel?
+    private func openGlance(_ app: App) {
+        UITestServer.glanceWin?.orderOut(nil)
+        app.glance.update(asked: app.askedWorkspaces)
+        let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in
+            if a != .quiet && a != .answered { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
+            app?.glanceDid(a)
+        })
+        let p = NSPanel(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.contentView = host; p.isReleasedWhenClosed = false; p.ignoresMouseEvents = true; p.orderBack(nil)  // as presentWindow's --uitest windows
+        UITestServer.glanceWin = p
+    }
+
+    /// Who has a window's keys: its page (`web` or inside it), a text field or view (the chat composer), the window itself, none.
+    static func responder(_ w: NSWindow, _ web: NSView) -> String {
+        guard let r = w.firstResponder else { return "none" }
+        if let v = r as? NSView, v === web || v.isDescendant(of: web) { return "page" }
+        if r is NSText || r is NSTextField { return "text" }
+        return r === w ? "window" : "other"
+    }
+}
+
+extension App {
+    var rideNextName: String { rideNext.map { $0 ? "up" : "down" } ?? "" }
 }

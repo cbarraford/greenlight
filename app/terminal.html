@@ -1865,7 +1865,9 @@ function wsMenu(e, ws, w){
   if (!e.hover || !(Date.now() - (facts.get(ws)?.at || 0) < 30e3)) post({cmd: "tree", op: "info", path: ws});  // hovering along the list doesn't ssh for every row
 }
 // the lifecycle (dash.py progress) as a bar that opens into a checklist, and when it's on you what to do (dash.py advice; null: the suggestion's advice line)
-// ponytail: the step names and owner words are dashboard.html's too (STEP_DONE, OWNER_SAY); keep them in step
+// ponytail: the step names and owner words are dashboard.html's too (STEP_NAMES, STEP_DONE, OWNER_SAY); keep them in step (tests/test_terminal.cjs checks)
+const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conflicts", verified:"Verify", review_bot:"Add review bot", milestone:"Set milestone",
+  ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
 const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conflicts: "No conflicts", verified: "Verified end to end", review_bot: "Review bot assigned", milestone: "Milestone set",
   ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
@@ -1878,7 +1880,8 @@ function lifeEls(w){
     if (w.advice === null && !sugg.has(r.dataset.pk) && /^[\w.@+/-]{1,200}$/.test(r.dataset.pk)) post({cmd: "suggest", name: r.dataset.pk});
   }
   const st = w.steps || [], n = st.length; if (!n) return out;  // a goal-only tree has no lifecycle
-  const i = w.state === "done" ? n : w.step_index ?? 0, after = st.indexOf("merge"), here = w.state === "done" ? "Done" : stepName(w.step || "");
+  const i = w.state === "done" ? n : w.step_index ?? 0, after = st.indexOf("merge"), here = w.state === "done" ? "Done"  // the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the checklist says what each one is once done
+    : w.step === "ci_green" && w.mr?.pipeline === "failed" ? "Fix CI" : STEP_NAMES[w.step] || stepName(w.step || "");
   const bar = el("button", "sbar", `<span class="trk">${st.map((_, k) => `<i${k < i ? ' class="ok"' : k === i ? ' class="cur"' : ""}></i>`).join("")}</span>`
     + `<span class="sl">Step ${Math.min(i + 1, n)} of ${n} · <b>${esc(here)}</b>${w.life?.stage_name ? `<span class="lf">${esc(w.life.stage_name + (w.life.sub_name ? ` › ${w.life.sub_name}` : ""))}</span>` : ""}</span>`);
   bar.type = "button"; bar.onclick = () => {
@@ -2362,14 +2365,14 @@ const pillHTML = (b, cls = "badge") => `<span class="${cls} k-${b[1]}">${g16(FIL
 // the one most urgent thing about a workspace: [label, colour, glyph]
 function badge(w){
   const m = w.mr?.state === "opened" ? w.mr : {};
-  if (w.agent === "waiting") return ["Question", "o", G.needs];
+  // Center's words and order (dashboard.html STATE): needs you, crashed, your move, then what's red on the MR, then working
+  if (w.agent === "waiting" || w.state === "needs") return ["Needs you", "o", G.needs];
   if (w.external) return ["Elsewhere", "b", G.run];  // an agent another ADE or terminal runs here (issue 195): greenlight keeps off it
-  if (w.state === "crashed") return ["Error", "r", G.bad];
+  if (w.state === "crashed") return ["Crashed", "r", G.bad];
+  if (w.state === "raised") return ["Your move", "y", G.move];
   if (m.pipeline === "failed") return ["CI failed", "r", G.bad];
   if (m.conflicts) return ["Conflicts", "r", G.conflict];
-  if (w.state === "needs") return ["Blocking", "o", G.needs];
-  if (w.state === "raised") return ["Your move", "y", G.move];
-  if (w.agent === "working") return ["Working", "b", G.run];
+  if (w.agent === "working" || w.state === "working") return ["Working", "b", G.run];
   if (m.mergeable && !m.draft) return ["Ready", "g", G.ok];
 }
 const CI = {success: ["g", G.ok, "CI passed"], failed: ["r", G.bad, "CI failed"], running: ["b", G.run, "CI running"], pending: ["b", "queued", "CI pending"], created: ["b", "queued", "CI queued"]};
@@ -2931,7 +2934,7 @@ function build(tab, n, mounts){
   a.style.flex = n.flex?.[0] || ""; b.style.flex = n.flex?.[1] || "";
   wrap.append(a, divider(n.col), b); return wrap;
 }
-let firstWait = false, pendingWs = null, onScreen = false;
+let firstWait = false, pendingWs = null, pendingFollow = null, onScreen = false;
 // the window shows only once its restored layout has drawn (issue 196): the app keeps it at alpha 0 until "painted" (2 s at most)
 function drawn(){ const go = () => { if (!onScreen) { onScreen = true; post({cmd: "painted"}) } }; setTimeout(() => requestAnimationFrame(go), 100); setTimeout(go, 250) }  // after refit's 80 ms fit, then its frame; 250 ms if frames are held back
 const firstShell = () => { if (waitTrees.length) return; if (firstWait && !tabs.length) newTab(acctHome()); firstWait = false };  // a waiting request opens the first tab
@@ -2963,11 +2966,12 @@ function restore(st){
     }
   } catch (e) { post({cmd: "error", text: "restore: " + e}) }
   restored = true;
+  const follow = pendingFollow; pendingFollow = null;  // a plain switch down before the layout came: its tab, if it has one, over the saved one
   // a Basement button's worktree (the app sends it before the layout): the restored layout is what's saved, so its tab saves;
   // a name that matches nothing (Chief's [console: …]) falls through to the usual first tab
   if (pendingWs) { const [w, r] = pendingWs; pendingWs = null; lastSaved = snap(); openWs(w, r, true); if (waitTrees.length && !tabs.length) { firstWait = true; return } if (cur) { if (lastPanes) { syncPanes(lastPanes); render() } return } }
   if (!tabs.length) { firstWait = true; return treesIn || ONLY?.length !== 1 || Object.keys(acctCfg).length || acct()?.dir ? firstShell() : setTimeout(firstShell, 5000) }  // a new project window waits (a bit) for its host
-  show(tabs[st.cur] || tabs[0]); tabs.forEach(refit);
+  const saved = tabs[st.cur] || tabs[0]; show(!follow || saved.ws === follow ? saved : latestTab(t => t.ws === follow) || saved); tabs.forEach(refit);
   lastSaved = snap();  // what was just restored is what's saved
   if (lastPanes) { syncPanes(lastPanes); render() }
   if (pendingPaneEvents.length) { const evs = pendingPaneEvents; pendingPaneEvents = []; applyPaneEvents(evs) }
@@ -3806,6 +3810,13 @@ window.term = {
   localName: v => { LOCALNAME = v || "Local"; render() },
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
   ws: (path, r) => { if (typeof path !== "string") return; if (restored) openWs(path, r, true); else pendingWs = [path, r] },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
+  follow: path => {  // a plain switch down (⌘⇧T, the orb, the floor bar): Center's workspace, only if it has a tab here; never a new one
+    if (typeof path !== "string" || !path) return false;
+    if (!restored) { pendingFollow = path; return false }  // the layout isn't in yet: restore shows its tab
+    if (cur?.ws === path) return true;
+    const t = latestTab(t => t.ws === path); if (!t) return false;
+    if (reveal(path)) save();
+    show(t); render(); return true },
   suggest: o => { sugg.set(o.name, {...o, at: Date.now()}); drawNext(); drawRec() },
   feed: (id, b64) => { const p = panes.get(id); if (!p) return; const b = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)); p.t.write(b); p.out = Date.now(); sniff(p, p.dec.decode(b, {stream: true})); if (!p.tab.manual) settle(p.tab) },
   exited: (id, code) => {
@@ -3857,7 +3868,7 @@ window.term = {
   projects: o => { projects = Array.isArray(o) ? o.filter(p => p && typeof p.id === "string" && p.id && Array.isArray(p.repos) && Array.isArray(p.dirs)) : [];
     merge(); setTitle(); render(); if (!$("pal").hidden) palRender() },
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
-  closeAll: () => { restored = false; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
+  closeAll: () => { restored = false; pendingFollow = null; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; lastScrollTab = lastScrollWs = null; return out },
   workspaces: o => { basementFoot(o?.usage); if (o?.hostMetrics) applyHostMetrics(o.hostMetrics, false); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();

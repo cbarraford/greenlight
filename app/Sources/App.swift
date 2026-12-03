@@ -1388,7 +1388,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
         l1Floor.at = "greenlight"; syncL1()
         let go: (String) -> Void = { [unowned self] f in  // down from Greenlight: the Basement or the Pipe
-            wantFloor = f; (termWindow.contentView as? WKWebView)?.callJS("window.term && term.opens", [f, !termWindow.isVisible]); ride(up: false) }
+            floorDown(f); ride(up: false) }
         floorGo[ObjectIdentifier(w)] = (l1Floor, go)
         floorBar(w, Floors(s: l1Floor, c: greenlight, pick: { [unowned self] in l1Pick() }, go: go))
         let root = NSView()  // the dashboard and its overlays, left of the chat
@@ -2433,7 +2433,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case let .appAction(id):
             switch id {
             case "goCenter": appGoUp()
-            case "goBasement": basement()
+            case "goBasement": followDown(); basement()
             case "toggleChat": appToggleChat()
             case "toggleLive": appLive()
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
@@ -2737,7 +2737,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         l.floor.at = "greenlight"
         let go: (String) -> Void = { [unowned self] f in  // ponytail: down to the Basement or the Pipe is a cut; the ride is the main window's
-            wantFloor = f; (termWindow.contentView as? WKWebView)?.callJS("window.term && term.opens", [f, !termWindow.isVisible]); basement(from: l1s[id]?.w) }
+            floorDown(f, from: l1s[id]?.web); basement(from: l1s[id]?.w) }
         floorGo[ObjectIdentifier(w)] = (l.floor, go)
         floorBar(w, Floors(s: l.floor, c: greenlight, pick: { [weak self, weak l] in if let l { self?.l1Pick(in: l) } }, go: go))
         l1s[id] = l; syncL1()
@@ -2818,7 +2818,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let h = FloatHost(rootView: OrbFace(s: orbState))
         h.onPress = { [weak self] in self?.orbState.pressed = $0 }
         h.draggable = true
-        h.onClick = { [weak self] in self.map { $0.ride(up: !$0.upstairs) } }
+        h.onClick = { [weak self] in self?.flipFloors() }
         orbState.tap = h.onClick
         h.onMoved = { [weak self] in self?.saveOrb(self?.termOrb, "termOrbOff") }
         h.inside = { [weak self] in self?.orbArea }
@@ -2902,7 +2902,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         termWins[id] = w
         let fs = FloorState(); floors[id] = fs
         let go: (String) -> Void = { [unowned self, weak web] f in
-            if f != "greenlight" { web?.callJS("window.term && term.opens", [f]) } else if id == 0 { appGoUp() } else { show(from: termWins[id]) }
+            if f != "greenlight" { web?.callJS("window.term && term.opens", [f]) } else if id == 0 { goUp(from: web) } else { followUp(web); show(from: termWins[id]) }
         }
         floorGo[ObjectIdentifier(w)] = (fs, go)
         floorBar(w, Floors(s: fs, c: greenlight, pick: { [weak web] in web?.evaluateJavaScript("window.pickProjects && pickProjects(true)") }, go: go))
@@ -3034,7 +3034,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var opensBasement: Bool { (wantFloor ?? (greenlight.termOpens == "basement" ? "basement" : "pipe")) == "basement" }
     /// ⌘⇧T: down to the Basement from Greenlight; in the Basement, hides or shows the terminal.
     func toggleTerm() {
-        if upstairs { return ride(up: false) }
+        if riding || upstairs { return flipFloors() }
         if termWindow.isVisible && termWindow.isKeyWindow { hideLevel(termWindow); return }
         basement()
     }
@@ -3061,9 +3061,42 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         upstairs ? ride(up: false) : basement()
     }
+    /// A plain switch down (⌘⇧T, the orb, the floor bar, the glance, the palette): the Basement shows the tab of the workspace
+    /// Center's keys act on (its page or the ring), if it has one there; never a new tab (term.follow). `web`: the Center it leaves.
+    func followDown(_ web: WKWebView? = nil) {
+        guard web != nil || upstairs else { return }  // already down: the Basement keeps its tab
+        let term = termWindow.contentView as? WKWebView
+        (web ?? fluid).callJS("window.mc && mc.focus") { r, _ in
+            guard let p = (r as? [String: Any])?["path"] as? String, !p.isEmpty else { return }
+            term?.callJS("window.term && term.follow", [p])
+        }
+    }
+    /// The floor bar's way down from a Center (`web`; default the main one) to the floor `f` (the Basement or the Pipe):
+    /// the Basement shows Center's workspace's tab (followDown); wantFloor holds `f` until the page has it.
+    func floorDown(_ f: String, from web: WKWebView? = nil) {
+        wantFloor = f; followDown(web)
+        (termWindow.contentView as? WKWebView)?.callJS("window.term && ((v, c) => (term.opens(v, c), 1))", [f, !termWindow.isVisible]) { [weak self] r, _ in
+            if r as? Int == 1 { self?.wantFloor = nil }  // the page has it: a later load opens as Settings says
+        }
+    }
+    /// Up from the Basement: Center rings the workspace of the tab you were on (mc.ringPath; a page or a dialog open there stays),
+    /// and takes the keys so j/k, b, a and g act on it at once. `web`: the terminal page it leaves (default: the main window's).
+    func followUp(_ web: WKWebView? = nil) {
+        (web ?? termWindow.contentView as? WKWebView)?.callJS("window.term && term.focusInfo") { [weak self] r, _ in
+            guard let self, let p = (r as? [String: Any])?["path"] as? String, !p.isEmpty else { return }
+            fluid.callJS("window.mc && mc.ringPath", [p]) { [weak self] r, _ in
+                guard let self, r as? Bool == true else { return }
+                if upstairs && window.isVisible { window.makeFirstResponder(fluid) } else if headedUp { keysOnShow = true }  // the ride may still be on: show() hands them over (not one turned back)
+            }
+        }
+    }
+    var keysOnShow = false
     /// The Basement in front. `from`: the window it replaces (default: Center when it's up), whose frame it takes.
     func basement(from: NSWindow? = nil) {
-        hand(termWindow, from: from ?? (upstairs && window.isVisible ? window : nil))
+        let center = upstairs && window.isVisible ? window : nil
+        hand(termWindow, from: from ?? center)
+        if from == nil, let center { stepAside(center); hideFloaters() }  // as show() steps the Basement aside: one floor in front (a ride has already)
+        if Date().timeIntervalSince(treesAt) > 5 { pushTrees() }  // the sidebar as Center has it, 2–5 s on (dash.py trees); the last list until then
         upstairs = false
         if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
         presentWindow(termWindow)
@@ -3394,7 +3427,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
-    var termLoaded = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
+    var termLoaded = false, treesAgain = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
     /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (the page names its buttons after it).
     func editorApp() -> (bid: String, url: URL, name: String)? {
         [("dev.zed.Zed", "Zed"), ("com.todesktop.230313mzl4w4u92", "Cursor"), ("com.microsoft.VSCode", "VS Code")].lazy
@@ -3454,7 +3487,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// Every installed ADE's worktrees (dash.py trees), where greenlight lives (and local Mac when a remote server is configured).
     func pushTrees() {
-        guard treesProc == nil else { return }
+        guard treesProc == nil else { treesAgain = true; return }  // one in flight: another when it's done (a tree op's refresh is never lost; ponytail: the server's only, a Mac fetch still running then is skipped and has no watchdog)
         treesAt = Date(); paneReplay.start()
         termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
         var out = ""
@@ -3470,6 +3503,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.serverTreesObj?["listOk"] = false  // this fetch failed: the last trees are stale, its sessions unknown
             }
             self.publishTrees()
+            if self.treesAgain { self.treesAgain = false; self.pushTrees() }
         })
         if !isLocalHost(host) && localTreesProc == nil && !uitest && !selftest {
             var localOut = ""
@@ -3638,7 +3672,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 let k = b["kind"] as? String ?? "", kind = RulesStore.kinds.contains { $0.0 == k } ? "/" + k : ""
                 greenlight.settingsTab = "Repositories"; greenlight.settingsRepo = r + kind; appSettings()
             } else { if b["tab"] as? String == "Projects" { greenlight.settingsTab = "Projects" }; appSettings() }  // Jump › Settings; Edit projects… (Settings › Projects)
-        case "up": appGoUp()  // Jump › Greenlight Center
+        case "up": goUp(from: web)  // Jump › Greenlight Center
         case "localName":  // the sidebar's Rename on this Mac
             let n = String((b["name"] as? String ?? "").trimmingCharacters(in: .whitespaces).prefix(60)); greenlight.localName = n == localDefault ? "" : n
         case "notify":  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
@@ -3848,14 +3882,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if Date().timeIntervalSince(lastQueue) < 0.3 { return }  // the menu and the page can both catch one ⌘⇧U: count it once
         lastQueue = Date(); greenlight.inboxOpen = false
         let away = !upstairs || !window.isVisible || !NSApp.isActive  // brought up for it: open it, never toggle it shut
-        if !upstairs { ride(up: true) } else { show() }
+        if !headedUp { ride(up: true) } else if !riding { show() }
         DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) }  // pull focus out of the native chat composer so j/k/1-9/Esc hit the queue
         fluid.callJS("window.mc && mc.queue", [away])
     }
     var lastQueue = Date.distantPast
-    @objc func appGoUp() { if !upstairs { ride(up: true) } else { show() } }
+    @objc func appGoUp() { goUp() }
+    /// Up to Center, the tab you were on ringed there (followUp). `from`: the terminal page asking (default: the main window's).
+    func goUp(from web: WKWebView? = nil) {
+        if headedUp { if !riding { show() }; return }
+        if !riding { followUp(web) }  // mid-ride Center is as you left it: the Basement's tab may not have followed it yet
+        ride(up: true)
+    }
+    /// A toggle (the orb, ⌘⇧T): the other floor, or mid-ride back where it came from, neither floor following the other
+    /// (the one you return to is as you left it).
+    func flipFloors() {
+        if riding { return ride(up: !headedUp) }
+        if upstairs { followDown(); ride(up: false) } else { goUp() }
+    }
+    var rideNext: Bool?  // a switch asked for mid-ride: the last one runs when it lands, never dropped
+    /// Where the floors are headed: mid-ride, the switch queued after it or the ride's own end (`upstairs` flips only once
+    /// its snapshot is taken); else where they are. A toggle (⌘⇧T, the orb) reverses this, not the stale `upstairs`.
+    var headedUp: Bool { riding ? rideNext ?? (rideTo === window) : upstairs }
     func ride(up: Bool) {
-        guard !riding, up != upstairs else { return }
+        if riding { rideNext = up; return }
+        guard up != upstairs else { return }
         Diag.event("floor", ["to": up ? "upstairs" : "basement"])
         let from = orbHost, to = up ? window : termWindow
         guard from.isVisible, let scr = from.screen ?? NSScreen.main else { return up ? show() : basement() }
@@ -3906,6 +3957,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     later(reduce ? 0.22 : 0.5) { [self] in
                         rideWin?.orderOut(nil); rideWin = nil; riding = false; rideTo = nil
                         keepAt = c; syncOrbs()  // the orb lands where you clicked it
+                        if let n = rideNext { rideNext = nil; ride(up: n) }  // a no-op when it's where you already are
                     }
                 } }
             }
@@ -3995,6 +4047,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if greenlight.run != nil { greenlight.now = Date() }
         greenlight.checkIn()
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
+        if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
         if lastTreesObj == nil && Date().timeIntervalSince(treesAt) > 10 { pushTrees() }
         else if termLoaded, Date().timeIntervalSince(treesAt) > (termWins.values.contains(where: \.isVisible) ? 30 : devDir == nil ? 60 : .infinity) { pushTrees() }  // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts)
         syncOrbs()
@@ -4144,8 +4197,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case .task:
             greenlight.inboxOpen = false; greenlight.settingsOpen = false
             show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
-        case .center: show()
-        case .basement: basement()
+        case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
+        case .basement: followDown(); basement()
         case .voice: appLive()
         case .inbox: greenlight.settingsOpen = false; greenlight.inboxOpen = true; show()
         case .open(let name): greenlight.openPage(name)
@@ -4298,6 +4351,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { upstairs ? show() : basement(); return false }
 
+    var keysShown = 0  // how often show() handed Center the keys followUp left it (keysOnShow); --uitest's state reads it
     /// Greenlight Center, straight up (a page link, Settings, a notification): the Basement steps aside, no ride.
     /// `from`: the window you switched up from, whose frame Center takes (default: the Basement it replaces).
     func show(from: NSWindow? = nil) {
@@ -4309,6 +4363,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         revealOnPaint(window, fluid)
         presentWindow(window)
         placeChat()
+        if keysOnShow { keysOnShow = false; keysShown += 1; DispatchQueue.main.async { self.window.makeFirstResponder(self.fluid) } }  // followUp rang a workspace: j/k act on it
     }
 
     /// The menubar icon and ⌃⌥M: hide the window when it's in front, else bring it up.

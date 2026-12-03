@@ -57,6 +57,53 @@ test("⌘J and ⌘⇧P stay #269's native palette; ⌘K is not Center's (the Bas
   assert.equal((await active(page)).name, "auth-login", "a ⌘ key moved the ring");
 });
 
+const moved = (s, ts) => ({...s, ts, pucks: s.pucks.map(p => ({...p, sig: p.sig + ts, why: "moved " + ts}))});  // a refresh: every hex rebuilt
+
+test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath rings one by path, never over a page or a dialog", async page => {
+  await list(page);
+  assert.equal(await page.evaluate(() => mc.focus().path), "", "nothing ringed: no path");
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
+  assert.equal((await active(page)).name, "billing");
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing");
+  // rung while Center is still behind the ride (the page without focus), then a refresh: the ring stays
+  await page.evaluate(u => { document.hasFocus = () => false; mc.update(u); delete document.hasFocus }, moved(SNAP, 2));
+  assert.equal((await active(page)).name, "billing", "a refresh without focus lost the ring");
+  assert.equal(await page.evaluate(() => [mc.ringPath("/w/nope"), mc.ringPath(""), mc.ringPath(null)].join()), "false,false,false");
+  assert.equal((await active(page)).name, "billing", "an unknown path leaves the ring");
+  // the keys went to the chat composer or another window (the window's blur): a refresh never focus()es a hex, which would
+  // take the native keys back from the composer; the ring comes back once the page has them again (focus)
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 3));
+  assert.notEqual((await active(page)).name, "billing", "a refresh with the keys in the composer focused the ringed hex");
+  await page.evaluate(u => mc.update(u), moved(SNAP, 4));  // another refresh meanwhile keeps it waiting
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "the waiting ring isn't what the floor bar's way down follows");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  assert.equal((await active(page)).name, "billing", "the ring didn't come back with the keys");
+  await page.evaluate(u => mc.update(u), moved(SNAP, 5));
+  assert.equal((await active(page)).name, "billing", "a refresh with the keys back lost the ring");
+  // followUp rings one while the keys are away (Center behind the ride), then a refresh before show(): it waits, then comes back
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.ringPath("/w/search-box"); mc.update(u); dispatchEvent(new Event("focus")) }, moved(SNAP, 6));
+  assert.equal((await active(page)).name, "search-box", "a ring made while the keys were away was lost to a refresh");
+  // something else took the focus meanwhile (the search field): the waiting ring never takes it over
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u); document.getElementById("q").focus(); dispatchEvent(new Event("focus")) }, moved(SNAP, 7));
+  assert.equal(await page.evaluate(() => document.activeElement.id), "q", "the waiting ring took the focus from the search field");
+  // ... even when it has let go of it again before the keys come back
+  await page.evaluate(u => { mc.ringPath("/w/billing"); dispatchEvent(new Event("blur")); mc.update(u); document.getElementById("q").focus(); document.getElementById("q").blur(); dispatchEvent(new Event("focus")) }, moved(SNAP, 8));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "the waiting ring came back after the search field had the focus");
+  // a page or the queue opened while it waits goes back to it; its hex gone from the window ends the wait
+  await page.evaluate(u => { mc.ringPath("/w/billing"); dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 9));
+  assert.deepEqual(await page.evaluate(() => { mc.queue(); const b = ui.dq.backName; dqClose(true); return [b, document.activeElement.dataset.name] }), ["billing", "billing"], "the queue's way back lost the waiting ring");
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 10));
+  assert.deepEqual(await page.evaluate(() => { mc.openPage("auth-login"); const b = ui.page.back; closePage(); return [b, document.activeElement.dataset.name] }), ["billing", "billing"], "a page's way back lost the waiting ring");
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u); mc.paths(["/w/auth-login", "/w/search-box"], []) }, moved(SNAP, 11));
+  assert.equal(await page.evaluate(() => mc.focus().path), "", "a waiting ring outlived its hex (filtered out of view)");
+  await page.evaluate(() => { mc.paths(null); dispatchEvent(new Event("focus")) });
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
+  await page.keyboard.press("Enter"); await page.waitForFunction(() => ui.page?.name === "billing");
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "an open page is the focus");
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/search-box")), false, "an open page stays");
+  assert.equal(await page.evaluate(() => ui.page.name), "billing");
+});
+
 test("j/k move a focus ring through the list and the hive; ↵ opens the page; Esc clears it; the ring survives a refresh", async page => {
   await list(page);
   await page.keyboard.press("j"); assert.equal((await active(page)).name, "auth-login");
