@@ -596,7 +596,8 @@ def test_doctor_driver_flags_no_driver_overdue_microticks_and_stray_uitest_apps(
     diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {"t": {"enabled": True}}, now=1400.0)
     assert {c["check"]: c for c in out}["tick_driver"]["state"] == "timer"
     monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
-        a, 0, "  9 01:00 /opt/homebrew/bin/python3.13 /h/scripts/microtick.py watch\n", ""))
+        a, 0, "  9 01:00 /opt/homebrew/Cellar/python@3.13/3.13.1/Frameworks/Python.framework/Versions/3.13/Resources/"
+              "Python.app/Contents/MacOS/Python /h/scripts/microtick.py watch\n", ""))
     out.clear()
     diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {}, now=1400.0)
     assert {c["check"]: c for c in out}["tick_driver"]["state"] == "watch"

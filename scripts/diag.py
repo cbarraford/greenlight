@@ -596,7 +596,7 @@ def _doctor_driver(add, autos, now=None, quick=False):
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         if not quick and (exe := shutil.which("ps")):  # quick: no commands at all (update.py's smoke test)
             ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
-    watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps))  # the watcher itself, not a grep for it
+    watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
     timed = any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values())  # ponytail: any automation
     if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
         add("tick_driver", timed or watch, state="timer" if timed else "watch" if watch else "none")
