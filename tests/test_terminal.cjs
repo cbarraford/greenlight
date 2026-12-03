@@ -32,6 +32,7 @@ async function boot(browser, saved = null, query = "", trees = TREES){  // windo
   await page.evaluate(s => term.restore(s), saved);
   await page.evaluate(t => { window.__T = t; term.workspaces(t) }, trees);
   if (await page.evaluate(() => document.body.classList.contains("noside"))) await page.evaluate(() => toggleSide());  // it starts hidden (the Pipe)
+  await page.waitForFunction(() => !document.body.classList.contains("sliding"));  // the stage moves until the slide ends: a test that measures a pane must not start mid-slide
   return page;
 }
 const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
