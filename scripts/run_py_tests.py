@@ -23,9 +23,12 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -167,22 +170,19 @@ def default_lock_slots(label: str = "") -> int:
 
 
 def _lock_path(slot: int = 0, browser: bool = False) -> Path:
+    """One set of paths per account and host, whatever HOME, TMPDIR or GREENLIGHT_HOME a caller has (a terminal, an SSH
+    try-out, the app, an agent's sandbox that writes only its workspace and /tmp): different ones never queue together."""
     suffix_name = "browser" if browser else (str(slot) if slot > 0 else "")
-    raw = os.environ.get("GREENLIGHT_TEST_LOCK_FILE", "").strip()
-    if raw:
-        base = Path(raw)
-        return base if not suffix_name else base.with_name(f"{base.stem}-{suffix_name}{base.suffix}")
-    root = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-    return root / (f"test-run-{suffix_name}.lock" if suffix_name else "test-run.lock")
+    raw = os.environ.get("GREENLIGHT_TEST_LOCK_FILE", "").strip()  # tests
+    base = Path(raw) if raw else Path(f"/tmp/greenlight-test-run-{os.getuid()}.lock")  # noqa: S108
+    return base if not suffix_name else base.with_name(f"{base.stem}-{suffix_name}{base.suffix}")
 
 
 def _try_acquire_any_slot(n_slots: int, browser: bool = False):
     """Try non-blocking flock across slots 0..n_slots-1; return (fh, None) on win or (None, holder_desc)."""
     holder = ""
     for slot in range(n_slots):
-        path = _lock_path(slot, browser=browser)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fh = path.open("a+")
+        fh = _open_lock(_lock_path(slot, browser=browser))
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fh, None
@@ -192,6 +192,18 @@ def _try_acquire_any_slot(n_slots: int, browser: bool = False):
                 holder = fh.read().strip() or "unknown"
             fh.close()
     return None, holder or "unknown"
+
+
+def _open_lock(path):
+    # O_APPEND: after the holder's truncate, its line lands at the start, not after a run of NULs
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    st = os.fstat(fd)
+    # never another user's file, nor a hard link someone planted to one of ours (the holder truncates it)
+    if st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise PermissionError(f"{path} is not this account's own lock file")
+    os.fchmod(fd, 0o600)  # an older one was 0644: another user could open it and hold the lock forever
+    return os.fdopen(fd, "a+")
 
 
 @contextlib.contextmanager
@@ -208,15 +220,14 @@ def host_test_lock(label, slots: int = 1):
     browser_lock = _is_browser_label(label) and default_lock_slots("make test-py") > 1
     try:
         fh, holder = _try_acquire_any_slot(n_slots, browser=browser_lock)
-    except OSError as e:
+    except OSError as e:  # nowhere to keep it: run, unqueued, rather than not at all
         print(f"warning: no host test lock ({e}); running without a queue", file=sys.stderr, flush=True)
         yield
         return
     if fh is None:
         print(f"waiting for another test run on this host ({holder})", file=sys.stderr, flush=True)
         if n_slots == 1:
-            path = _lock_path(0, browser=browser_lock)
-            fh = path.open("a+")
+            fh = _open_lock(_lock_path(0, browser=browser_lock))
             fcntl.flock(fh, fcntl.LOCK_EX)
         else:
             while fh is None:
@@ -231,6 +242,84 @@ def host_test_lock(label, slots: int = 1):
             yield
         finally:
             os.environ.pop(LOCK_ENV, None)
+
+
+def run_in_group(cmd, timeout=None, **kw):
+    """`subprocess.run` for a try-out gate, in a session of its own: on a timeout or an interrupt the whole tree goes
+    (make, the runner, its jobs, node), so nothing orphaned keeps the host test lock or runs in a deleted tree.
+    Output goes to temp files, so no grandchild holding a pipe can keep it waiting. Returns (rc, out, err, timed_out)."""
+    with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
+        with subprocess.Popen(cmd, start_new_session=True, stdout=fo, stderr=fe, **kw) as p:
+            try:
+                p.wait(timeout)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                _stop_group(p)
+                timed_out = True
+            except BaseException:
+                _stop_group(p)
+                raise
+        fo.seek(0)
+        fe.seek(0)
+        return p.returncode, fo.read().decode(errors="replace"), fe.read().decode(errors="replace"), timed_out
+
+
+def _stop_group(p, grace=5):
+    """SIGTERM the process group first (node closes its browsers, a runner stops its jobs), SIGKILL it after `grace` s."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(p.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        p.wait(grace)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+
+
+def _tree(pid):
+    """`pid` and every process under it. Taken before a signal: a child's link to a dead parent is gone."""
+    try:
+        rows = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return [pid]
+    kids: dict[int, list[int]] = {}
+    for row in rows.splitlines():
+        if len(cols := row.split()) == 2:
+            kids.setdefault(int(cols[1]), []).append(int(cols[0]))
+    tree = [pid]
+    for q in tree:  # grows as it goes: breadth-first
+        tree.extend(kids.get(q, ()))
+    return tree
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):  # gone, or the pid is someone else's now
+        return False
+    return True
+
+
+def _stop_trees(procs, grace=2):
+    """Stop jobs that share the runner's process group, each with everything it started: SIGTERM, then SIGKILL."""
+    trees = [_tree(p.pid) for p in procs]
+    for pids in trees:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    for p in procs:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(max(0.0, deadline - time.monotonic()))
+    rest = [q for pids in trees for q in pids[1:]]
+    while time.monotonic() < deadline and any(_alive(q) for q in rest):  # the job's children get the grace too
+        time.sleep(0.05)
+    reaped = {p.pid for p in procs if p.returncode is not None}  # a reaped pid may already be someone else's
+    # ponytail: one snapshot: a process started during the grace (a SIGTERM handler that forks) escapes; rare
+    for pid in (q for pids in trees for q in pids if q not in reaped):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    for p in procs:
+        p.wait()
 
 
 def default_jobs():
@@ -287,26 +376,94 @@ def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
     return f"pytest [{idx}/{total}] ({preview}{more})"
 
 
+JOB_TIMEOUT = 780  # a hang guard: one shard or pytest batch (up to a quarter of test-py; ~450 s on mini) fits; fires before CI's 15 min
+
+
 def run_jobs(jobs, workers, gh):
-    """Run (label, cmd, env) jobs, `workers` at a time, each one's output printed whole when it ends. Returns failed labels."""
+    """Run (label, cmd, env) jobs, `workers` at a time, each one's output printed whole when it ends. Returns failed labels.
+
+    Jobs stay in the runner's process group, so a signal to the group (a gate's timeout, Ctrl-C, a closed terminal)
+    reaches them all directly; the runner also stops its own on SIGTERM or an interrupt."""
+    live: dict[subprocess.Popen, str] = {}
+    stop = threading.Event()
+    tell = threading.Event()  # stopped by SIGTERM (a gate's timeout): say where it was; Ctrl-C stays one line
+
     def one(job):
+        if stop.is_set():
+            return None
         label, cmd, env = job
         t0 = time.monotonic()
-        p = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        return label, p.returncode, p.stdout, time.monotonic() - t0
+        # output to a file, not a pipe: waiting on a job is waiting on its process, never on a grandchild that holds a pipe
+        with tempfile.TemporaryFile() as log, subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT) as p:
+            live[p] = label
+            try:
+                if stop.is_set():  # it started as the run was stopping
+                    _stop_trees([p])
+                    return None
+                p.wait(JOB_TIMEOUT)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                _stop_trees([p])
+                timed_out = True
+            finally:
+                live.pop(p, None)
+            log.seek(0)
+            out = log.read().decode(errors="replace") + (f"\ntimed out after {JOB_TIMEOUT}s\n" if timed_out else "")
+        if stop.is_set():  # stopped with the run: stderr (all a gate keeps) gets where it was, maybe the test that hung
+            if not tell.is_set():
+                return None
+            print("\n".join([f"STOPPED {label}:", *out.rstrip().splitlines()[-6:]]), file=sys.stderr, flush=True)
+            return None
+        return label, 124 if timed_out else p.returncode, out, time.monotonic() - t0
 
-    failed = []
-    with ThreadPoolExecutor(max(1, workers)) as ex:
-        for fut in as_completed([ex.submit(one, j) for j in jobs]):
-            label, rc, out, secs = fut.result()
-            print(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)", flush=True)
-            print(out, end="" if out.endswith("\n") or not out else "\n", flush=True)
-            if rc != 0:
-                print(f"::error::{label} failed" if gh else f"FAIL {label}", file=sys.stdout if gh else sys.stderr, flush=True)
-                failed.append(label)
-            if gh:
-                print("::endgroup::", flush=True)
+    failed: list[str] = []
+    on_main = threading.current_thread() is threading.main_thread()
+    if on_main:  # a gate's timeout sends SIGTERM: take the BaseException path below, which stops every job
+        prev = signal.signal(signal.SIGTERM, _raise_exit)
+    try:
+        _drain(jobs, one, workers, gh, failed, live, stop, tell)
+    finally:
+        if on_main:
+            signal.signal(signal.SIGTERM, prev)
     return failed
+
+
+def _raise_exit(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def _drain(jobs, one, workers, gh, failed, live, stop, tell):
+    ex = ThreadPoolExecutor(max(1, workers))
+    try:
+        for fut in as_completed([ex.submit(one, j) for j in jobs]):
+            if (res := fut.result()) is not None:
+                label, rc, out, secs = res
+                _report(label, rc, out, secs, gh, failed)
+    except BaseException as e:  # Ctrl-C or SIGTERM: queued jobs never start, running ones get SIGTERM, then SIGKILL
+        if isinstance(e, SystemExit):
+            tell.set()
+        stop.set()
+        ex.shutdown(wait=False, cancel_futures=True)
+        running = dict(live)
+        _stop_trees(list(running))
+        ex.shutdown(wait=True)  # each stopped job's worker prints its tail (output is in files: nothing holds it up)
+        if running and tell.is_set():  # last, so it survives a gate's cut to its last lines: which files were still running
+            print(f"stopped while running: {', '.join(running.values())}", file=sys.stderr, flush=True)
+        raise
+    ex.shutdown(wait=True)
+
+
+def _report(label, rc, out, secs, gh, failed):
+    print(f"::group::{label} ({secs:.0f}s)" if gh else f"--- {label} ({secs:.0f}s)", flush=True)
+    print(out, end="" if out.endswith("\n") or not out else "\n", flush=True)
+    if rc != 0:
+        failed.append(label)
+        if gh:
+            print(f"::error::{label} failed", flush=True)
+        else:  # stderr is all a try-out gate keeps: the end of the failure, not just its name
+            print("\n".join([f"FAIL {label}:", *out.rstrip().splitlines()[-6:]]), file=sys.stderr, flush=True)
+    if gh:
+        print("::endgroup::", flush=True)
 
 
 def _child_env(env, n):
@@ -440,5 +597,14 @@ def main(argv=None):
     return 0
 
 
+def cli(main_fn):
+    """Exit 130 on Ctrl-C with one line, not a traceback (the jobs are already gone: run_jobs)."""
+    try:
+        return main_fn()
+    except KeyboardInterrupt:
+        print("interrupted: queued test files not run", file=sys.stderr)
+        return 130
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli(main))

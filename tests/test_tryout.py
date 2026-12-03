@@ -516,10 +516,28 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     assert ok_g["ok"] and ok_g["rc"] == 0
     bad_g = tryout._run_gate_cmd(repo, "bad", [sys.executable, "-c", "import sys; sys.exit(2)"])
     assert not bad_g["ok"] and bad_g["rc"] == 2
-    with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["x"], 1)):
-        assert tryout._run_gate_cmd(repo, "to", ["x"], timeout=1)["rc"] == 124
-    with mock.patch("subprocess.run", side_effect=OSError("no exec")):
-        assert tryout._run_gate_cmd(repo, "os", ["x"])["rc"] == 127
+    # a timed-out gate takes its whole tree: a grandchild (the runner's browser) must not outlive it
+    pidf = tmp_path / "grandchild.pid"
+    hung = f"import subprocess, time; p = subprocess.Popen(['sleep', '60']); open({str(pidf)!r}, 'w').write(str(p.pid)); time.sleep(60)"
+    to_g = tryout._run_gate_cmd(repo, "to", [sys.executable, "-c", hung], timeout=6)
+    assert to_g["rc"] == 124 and "timed out after 6s" in to_g["detail"]
+    assert _gone(int(pidf.read_text())), "the gate's grandchild outlived its timeout"
+    assert tryout._run_gate_cmd(repo, "os", ["/nonexistent/gate-binary"])["rc"] == 127
+
+    # the verifier's case: a gate running the real Python runner times out; its jobs live in sessions of their own,
+    # which the gate's group kill can't reach, so the runner must take them down on the gate's SIGTERM
+    slow = tmp_path / "slow-tests"
+    slow.mkdir()
+    jobpid = tmp_path / "job.pid"
+    (slow / "test_slow.py").write_text(f"import os, time\nopen({str(jobpid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    runner = [sys.executable, str(SCRIPTS / "run_py_tests.py"), "--tests-dir", str(slow), "--jobs", "1"]
+    with mock.patch.dict(os.environ, {"GREENLIGHT_TEST_LOCK": "held"}):
+        nested = tryout._run_gate_cmd(repo, "nested", runner, timeout=8)
+    assert nested["rc"] == 124 and jobpid.read_text().strip().isdigit()
+    assert _gone(int(jobpid.read_text())), "the runner's test job outlived the gate's timeout"
+    # output that isn't valid UTF-8 (a cut-off character) is a failure with its tail, not a crash
+    bad = tryout._run_gate_cmd(repo, "bad-utf8", [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'ok \\xe2\\x9c'); sys.exit(1)"])
+    assert bad["rc"] == 1 and bad["detail"].startswith("ok ")
 
     # _capture_uitest_shots on mocked Linux & mocked Darwin
     with mock.patch.object(tryout.sys, "platform", "linux"):
@@ -636,6 +654,17 @@ def _host_is(monkeypatch, name):
     monkeypatch.setattr(macos_app.socket, "gethostname", lambda: name)
     monkeypatch.setattr(macos_app.socket, "getaddrinfo", lambda *_a, **_k: [(2, 1, 6, "", ("10.0.0.5", 0))])
     monkeypatch.setattr(macos_app, "_ssh_hostname", lambda alias: "")
+
+
+def _gone(pid, wait=5.0):
+    """The process has exited (a zombie counts: nothing reaps an orphan's zombie at once in some containers)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        if not st or st.startswith("Z"):
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def _local_ssh(host, remote_cmd, timeout=300, input_bytes=None):

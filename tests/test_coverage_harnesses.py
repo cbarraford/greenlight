@@ -1,4 +1,5 @@
 """Unit tests for test/coverage harness scripts: run_py_tests.py, js_coverage.py, swift_coverage.py, coverage_summary.py."""
+import contextlib
 import json
 import os
 import subprocess
@@ -7,11 +8,14 @@ import time
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import coverage_summary  # noqa: E402
 import js_coverage  # noqa: E402
+import run_js_tests  # noqa: E402
 import run_py_tests  # noqa: E402
 import swift_coverage  # noqa: E402
 
@@ -91,7 +95,7 @@ def test_js_coverage_aggregation_lcov_and_cli(tmp_path, monkeypatch):
     out_lcov = tmp_path / "js2.info"
     with (
         mock.patch.object(js_coverage.shutil, "which", return_value="/usr/bin/node"),
-        mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["node"], 0, "")),
+        mock.patch.object(run_js_tests, "run_jobs", return_value=[]),
         mock.patch.object(js_coverage, "aggregate_v8_coverage", return_value=fake_summary),
     ):
         assert js_coverage.main(["--json", str(out_json), "--lcov", str(out_lcov), "--fail-under", "80", "--min-file", "80"]) == 0
@@ -168,7 +172,7 @@ def test_coverage_summary_cli(tmp_path, monkeypatch, capsys):
 
 
 def test_host_test_lock_queues_a_second_run_and_lets_children_through(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(tmp_path / "test-run.lock"))
     monkeypatch.delenv(run_py_tests.LOCK_ENV, raising=False)
     monkeypatch.delenv("CI", raising=False)
     holder = subprocess.Popen([sys.executable, "-c", (
@@ -192,8 +196,6 @@ def test_host_test_lock_queues_a_second_run_and_lets_children_through(tmp_path, 
 
 
 def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypatch, capsys):
-    import run_js_tests
-
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
     (tmp_path / "test_dashboard.cjs").write_text("ok\n" * 50)
@@ -213,3 +215,163 @@ def test_run_js_tests_shards_long_files_and_reports_failures(tmp_path, monkeypat
     assert run_js_tests.main(["--jobs", "2", "--node", str(node), "--tests-dir", str(tmp_path)]) == 0
     monkeypatch.setenv("GREENLIGHT_TEST_JOBS", "7")
     assert run_py_tests.default_jobs() == 7
+
+
+def test_host_test_lock_runs_unqueued_when_it_cannot_open_the_lock(tmp_path, monkeypatch, capsys):
+    (tmp_path / "a-file").write_text("")  # its "folder" is a file: no lock can be made there
+    monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(tmp_path / "a-file" / "test-run.lock"))
+    monkeypatch.delenv(run_py_tests.LOCK_ENV, raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    with run_py_tests.host_test_lock("sandboxed"):
+        pass
+    assert "no host test lock" in capsys.readouterr().err
+
+
+def _gone(pid, wait=5.0):
+    """The process has exited (a zombie counts: nothing reaps an orphan's zombie at once in some containers)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        if not st or st.startswith("Z"):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _pid_in(path, wait=20.0):
+    """The pid a job wrote to `path`, once it's there in full."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        with contextlib.suppress(OSError):
+            if (text := path.read_text().strip()).isdigit():
+                return int(text)
+        time.sleep(0.1)
+    raise AssertionError(f"no pid in {path}")
+
+
+def test_run_jobs_ctrl_c_starts_no_queued_job_and_failures_show_their_tail(tmp_path, monkeypatch, capsys):
+    def job(marks, n, code=""):  # each job records its pid as it starts
+        mark = marks / str(n)
+        write = f"open({str(mark) + '.tmp'!r}, 'w').write(str(os.getpid())); os.replace({str(mark) + '.tmp'!r}, {str(mark)!r})"
+        return f"job{n}", [sys.executable, "-c", f"import os; {write}; {code}"], dict(os.environ)
+
+    tmp_path.joinpath("first").mkdir()
+    assert run_py_tests.run_jobs([job(tmp_path / "first", 1, "print('boom detail'); raise SystemExit(3)")], 1, False) == ["job1"]
+    err = capsys.readouterr().err
+    assert "FAIL job1:" in err and "boom detail" in err
+    real_report = run_py_tests._report
+    # at once: job3 starts just as the run stops (the start race); running: job3 is mid-run (Ctrl-C must stay one line)
+    for when in ("at once", "running"):
+        marks = tmp_path / when.replace(" ", "-")
+        marks.mkdir()
+
+        t0 = []
+
+        def interrupt(*a, marks=marks, when=when, t0=t0):
+            real_report(*a)
+            if when == "running":
+                _pid_in(marks / "3")
+            t0.append(time.monotonic())  # from the interrupt: job3's start on a slow host doesn't count
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(run_py_tests, "_report", interrupt)
+        with pytest.raises(KeyboardInterrupt):  # job2 is quick; the rest would sleep 8 s each
+            run_py_tests.run_jobs([job(marks, 2)] + [job(marks, n, "import time; time.sleep(8)") for n in range(3, 8)], 1, False)
+        assert time.monotonic() - t0[0] < 5, f"{when}: the run waited out a job"
+        assert capsys.readouterr().err == "", when  # Ctrl-C: no tails, no summary; cli() prints its one line
+        time.sleep(0.5)
+        started = sorted(p.name for p in marks.iterdir() if not p.name.endswith(".tmp"))
+        assert len(started) <= 2, (when, started)  # job2, and job3 at most: nothing queued starts
+        for name in started:  # and none of them is still running: not even one that slipped in at the stop
+            assert _gone(int((marks / name).read_text())), f"{when}: job{name} outlived the stop"
+
+
+def test_a_group_kill_of_the_runner_takes_its_jobs(tmp_path):
+    """local_gates' kill, a closed terminal, kill -9 of the group: the jobs share the runner's group, so they go too."""
+    slow = tmp_path / "slow"
+    slow.mkdir()
+    jobpid = tmp_path / "job.pid"
+    (slow / "test_slow.py").write_text(f"import os, time\nopen({str(jobpid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    env = {**os.environ, run_py_tests.LOCK_ENV: "held"}
+    runner = subprocess.Popen([sys.executable, str(Path(run_py_tests.__file__)), "--tests-dir", str(slow), "--jobs", "1"],
+                              env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pid = _pid_in(jobpid)
+    os.killpg(runner.pid, 9)
+    runner.wait(10)
+    if not _gone(pid):
+        os.kill(pid, 9)
+        raise AssertionError("the job outlived a SIGKILL of its runner's group")
+
+
+def test_lock_refuses_a_planted_hard_link(tmp_path, monkeypatch, capsys):
+    """Someone links one of your files at the lock's path: the holder would truncate it. It runs unqueued instead."""
+    mine = tmp_path / "zshrc"
+    mine.write_text("keep me\n")
+    os.link(mine, tmp_path / "test-run.lock")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv(run_py_tests.LOCK_ENV, raising=False)
+    monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(tmp_path / "test-run.lock"))
+    with run_py_tests.host_test_lock("t"):
+        pass
+    assert "no host test lock" in capsys.readouterr().err and mine.read_text() == "keep me\n"
+
+
+def test_sigterm_to_the_runner_alone_exits_promptly(tmp_path):
+    """kill -TERM <runner pid> alone: the runner stops its job and what the job started, says where it was, and exits."""
+    slow = tmp_path / "slow"
+    slow.mkdir()
+    jobpid = tmp_path / "job.pid"
+    (slow / "test_slow.py").write_text(
+        f"import os, subprocess, time\nsubprocess.Popen(['sleep', '25'])\nopen({str(jobpid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    runner = subprocess.Popen([sys.executable, str(Path(run_py_tests.__file__)), "--tests-dir", str(slow), "--jobs", "1"],
+                              env={**os.environ, run_py_tests.LOCK_ENV: "held"}, start_new_session=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        job = _pid_in(jobpid)
+        t0 = time.monotonic()
+        runner.send_signal(15)
+        _, err = runner.communicate(timeout=15)
+        assert runner.returncode == 143 and time.monotonic() - t0 < 10, (runner.returncode, err)
+        assert "STOPPED " in err and "test_slow.py:" in err
+        assert err.rstrip().splitlines()[-1].startswith("stopped while running:")  # last: a gate's detail keeps it
+        assert _gone(job), "the job outlived the runner's SIGTERM"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(runner.pid, 9)  # the orphaned `sleep 25`
+
+
+def test_a_timed_out_job_takes_what_it_started(tmp_path, monkeypatch):
+    kid = tmp_path / "kid.pid"
+    code = (f"import subprocess, time; p = subprocess.Popen(['sleep', '30']); open({str(kid)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(30)")
+    monkeypatch.setattr(run_py_tests, "JOB_TIMEOUT", 6)  # time enough to start python and its child on a loaded host
+    assert run_py_tests.run_jobs([("hang", [sys.executable, "-c", code], dict(os.environ))], 1, False) == ["hang"]
+    assert _gone(_pid_in(kid)), "the hung job's child outlived its timeout"
+
+
+def test_a_stopped_jobs_children_get_the_grace_too(tmp_path):
+    """The job exits on SIGTERM at once; its child needs 0.4 s to clean up, and must get it before any SIGKILL."""
+    mark = tmp_path / "cleaned"
+    kid = (f"import signal, sys, time\ndef h(*a):\n time.sleep(0.4); open({str(mark)!r}, 'w').write('ok'); sys.exit(0)\n"
+           "signal.signal(signal.SIGTERM, h)\nprint('ready', flush=True)\ntime.sleep(30)")
+    job = subprocess.Popen([sys.executable, "-c", f"import subprocess, sys, time; k = subprocess.Popen([sys.executable, '-c', {kid!r}], "
+                            "stdout=subprocess.PIPE); k.stdout.readline(); print('up', flush=True); time.sleep(30)"],
+                           stdout=subprocess.PIPE)
+    assert job.stdout.readline().strip() == b"up"  # the child's handler is in place
+    run_py_tests._stop_trees([job])
+    time.sleep(0.2)
+    assert mark.is_file(), "the child was killed before its cleanup ran"
+
+
+def test_lock_file_is_private_and_holds_one_line(tmp_path, monkeypatch, capsys):
+    lock = tmp_path / "test-run.lock"
+    lock.write_text("pid 1: an old run\n")
+    lock.chmod(0o644)  # as an older version left it: another user could open it and hold it
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv(run_py_tests.LOCK_ENV, raising=False)
+    monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(lock))
+    for label in ("one", "two"):
+        with run_py_tests.host_test_lock(label):
+            pass
+    assert lock.stat().st_mode & 0o777 == 0o600
+    assert lock.read_bytes() == f"pid {os.getpid()}: two\n".encode()  # no NULs from a truncate without O_APPEND

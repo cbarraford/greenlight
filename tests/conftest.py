@@ -35,6 +35,7 @@ os.environ["GREENLIGHT_ADE"] = "native"
 os.environ["GREENLIGHT_TMUX_SOCKET"] = f"gl-pytest-{os.getpid()}"  # dash.snapshot lists the app's tmux panes: never the real Basement's
 os.environ.pop("GREENLIGHT_RUN", None)
 os.environ["GREENLIGHT_USAGE"] = "off"  # usage.py: never the agents' usage APIs with your real sign-ins
+os.environ["GREENLIGHT_TEST_LOCK"] = "held"  # a runner a test starts never waits on the host's real test lock
 
 
 def _patch_loaded_modules(monkeypatch, home: Path) -> None:
