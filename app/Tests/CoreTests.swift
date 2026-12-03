@@ -38,10 +38,14 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("console: [console: …] finds its workspace by session, path or its last part, or name; typed keys aren't the wheel, a focus report or an arrow",
           ["mc-r1", "/w/widgets/fix-ci", "fix-ci", "acme/fix-ci"].allSatisfy { consolePuck($0, cp)?["path"] as? String == "/w/widgets/fix-ci/" }
           && consolePuck("ci", cp) == nil && consolePuck(" ", cp) == nil
-          && typedKeys("y") && typedKeys("\r") && typedKeys("\u{1b}[<93;1;1My") && !typedKeys("\u{1b}[<65;10;5M\u{1b}[<65;10;5M")
+          && consolePuck("fix-ci", cp + [["name": "b", "path": "/w/gadgets/fix-ci"]]) == nil  // two worktrees end in fix-ci: no guess
+          && typedKeys("y") && typedKeys("\r") && typedKeys("\u{1b}[<93;1;1My") && typedKeys("\u{1b}[200~yes\u{1b}[201~") && !typedKeys("\u{1b}[<65;10;5M\u{1b}[<65;10;5M")
           && !typedKeys("\u{1b}[I") && !typedKeys("\u{1b}[B") && !typedKeys("")
-          && pointedStep(Pointed(path: "/w/x", name: "x", at: Date(timeIntervalSinceNow: -601), typed: true), [["path": "/w/x", "agent": ["state": "working"]]]) == nil)
-    check("watch: launch isn't news, a newly-needing workspace is",w0.new.isEmpty && w1.new == ["b": "ci"] && w1.now.count == 2)
+          && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", at: Date(timeIntervalSinceNow: -601), typed: Date()), [["path": "/w/x", "agent": ["state": "working"]]]) == nil
+          && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", typed: Date(timeIntervalSinceNow: -61)), [["path": "/w/x", "agent": ["state": "working"]]]) == nil  // typed a while ago: a timeout, not their answer
+          && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", typed: Date(timeIntervalSinceNow: -5)), [["path": "/w/x", "agent": ["state": "working"]]])?.moved == "working"
+          && !typedKeys("\u{7f}\u{7f}"))
+    check("watch: launch isn't news, a newly-needing workspace is", w0.new.isEmpty && w1.new == ["b": "ci"] && w1.now.count == 2)
     let wp: [[String: Any]] = [["name": "ana/rsi-loop", "path": "/w/ledger/rsi-loop", "repo": "ledger", "state": "needs"],
                                ["name": "chat-scope", "path": "/w/greenlight/chat-scope", "repo": "greenlight", "state": "needs"],
                                ["name": "made-since", "path": "/w/greenlight/made-since", "repo": "greenlight", "state": "needs"],
@@ -989,7 +993,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let noClaim = carryOns == 0 && mainC.pointed == nil
     snap("waiting"); mainC.send("[point] again")
     mainC.typed(in: "/w/ws-wait/"); snap("waiting")
-    let typedWaiting = carryOns == 0 && mainC.pointed?.typed == true
+    let typedWaiting = carryOns == 0 && mainC.pointed?.typed != nil
     snap("working")
     let fired = carryOns == 1 && mainC.pointed == nil && mainC.msgs.contains { $0.text == "ws-wait's agent is working again: carrying on." }
         && sshLog.last { $0.stdin.contains("no longer waiting") }?.stdin.contains("they typed in ws-wait's terminal, and its agent is now working") == true
@@ -998,13 +1002,24 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     snap("waiting"); mainC.send("[point] newer"); mainC.typed(in: "/w/ws-wait"); mainC.send("never mind, next one")
     snap("working")
     let newerDrops = carryOns == 1 && mainC.pointed == nil
+    snap("waiting"); mainC.send("[point] typed one"); mainC.typed(in: "/w/ws-wait")
+    mainC.input = "hold on"; mainC.submit()  // the composer: dropped at once, even before dwim hands it to Chief
+    let submitDrops = mainC.pointed == nil
+    snap("working")
+    let submitNoFire = carryOns == 1
+    snap("waiting"); mainC.send("[point] asked on the server", on: "devbox"); mainC.typed(in: "/w/ws-wait")  // an inbox answer to another host's Chief
+    let armedThere = mainC.pointed?.host == "devbox"
+    snap("working")
+    let carriedThere = carryOns == 2 && sshLog.last { $0.stdin.contains("no longer waiting") }?.host == "devbox"
     // held: voice mode speaking, then a watch turn in flight; each goes once it's free
     snap("waiting"); mainC.send("[point] voice"); mainC.typed(in: "/w/ws-wait")
     mainC.voice.on = true; mainC.voice.isLive = false; mainC.voice.speaking = 1
     snap("working")
-    let heldSpeaking = carryOns == 1 && mainC.pointed?.moved == "working"
-    mainC.voice.speaking = 0; snap("working")
-    let afterSpeaking = carryOns == 2 && sshLog.last { $0.stdin.contains("no longer waiting") }?.stdin.hasPrefix(voiceNote) == true
+    let heldSpeaking = carryOns == 2 && mainC.pointed?.moved == "working"
+    mainC.voice.speaking = 0; mainC.voice.lines = ["The question it just asked, not yet playing"]; snap("working")
+    let heldLines = carryOns == 2  // a reply queued to be said holds it too, before `speaking` counts it
+    mainC.voice.lines = []; snap("working")
+    let afterSpeaking = carryOns == 3 && sshLog.last { $0.stdin.contains("no longer waiting") }?.stdin.hasPrefix(voiceNote) == true
     mainC.voice.on = false
     var parked: ((String) -> Void)?
     let plain = sshOverride
@@ -1017,13 +1032,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.watched(agentAt("waiting").map { var p = $0; p["state"] = "needs"; return p })
     let watching = parked != nil && mainC.run?.watch == true
     snap("working")
-    let heldTurn = carryOns == 2 && mainC.pointed?.moved == "working"
+    let heldTurn = carryOns == 3 && mainC.pointed?.moved == "working"
     parked?(#"{"e":"done","ok":true,"text":"(nothing)"}"#)
     sshOverride = plain
-    let afterTurn = carryOns == 3 && mainC.pointed == nil
+    let afterTurn = carryOns == 4 && mainC.pointed == nil
     check("core: [console:] on a waiting agent carries on once the user answers it there (not on its own, another worktree, or after a newer message), once, held while speaking or a turn runs: "
-          + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(heldSpeaking) \(afterSpeaking) \(watching) \(heldTurn) \(afterTurn)",
-          notWaiting && armed && noClaim && typedWaiting && fired && once && newerDrops && heldSpeaking && afterSpeaking && watching && heldTurn && afterTurn)
+          + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(submitDrops) \(submitNoFire) \(armedThere) \(carriedThere) \(heldSpeaking) \(heldLines) \(afterSpeaking) \(watching) \(heldTurn) \(afterTurn)",
+          notWaiting && armed && noClaim && typedWaiting && fired && once && newerDrops && submitDrops && submitNoFire && armedThere && carriedThere && heldSpeaking && heldLines && afterSpeaking && watching && heldTurn && afterTurn)
 
     // 6. Watch turn & ping auto/suggest/start
     mainC.pucks = [["name": "ws-watch", "state": "needs", "why": "ci"]]

@@ -525,6 +525,7 @@ final class Voice: NSObject, ObservableObject {
         let t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         if pttOn && !holding { heard = "" } else { listen() }  // push to talk on release: setMicMuted(true) follows, don't start a doomed recognizer
         guard !t.isEmpty, let c = core else { return }
+        c.pointed = nil  // a newer message (Core.carryOn), even one dwim answers itself
         if let cmd = voiceCommand(t) { return run(cmd) }
         lastHeard = t
         caption = ""
@@ -725,6 +726,8 @@ final class Voice: NSObject, ObservableObject {
 
     /// One line to the player: the voice's own audio if there is one, else Apple's.
     /// A filler line (the wait word) is dropped rather than said in Apple's voice when the chosen voice can't make it: one voice per turn.
+    /// Voice mode has the floor: Chief saying something (queued lines count before they play) or you mid-sentence; Core.carryOn waits.
+    var holdsFloor: Bool { on && (speaking > 0 || !lines.isEmpty || !heard.isEmpty || awaiting != nil || !liveBuf.isEmpty) }
     func say(_ text: String, filler: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard on, !muted, !t.isEmpty, t.rangeOfCharacter(from: .alphanumerics) != nil else { return }

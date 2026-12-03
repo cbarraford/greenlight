@@ -339,28 +339,29 @@ final class Core: ObservableObject {
     // Chief's [console: …] on an agent waiting on the user: once they answer it there (type in that workspace's terminal) and the
     // board sees it work again, Chief carries on by itself, once: no "I did that". Never typed for them; a newer message drops it.
     var pointed: Pointed?
-    func point(_ w: String) {
+    func point(_ w: String, on h: String) {
         pointed = consolePuck(w, pucks).flatMap { p in
-            agentState(p) == "waiting" ? Pointed(path: wsPath(p["path"] as? String ?? ""), name: p["name"] as? String ?? w) : nil
+            agentState(p) == "waiting" ? Pointed(path: wsPath(p["path"] as? String ?? ""), name: p["name"] as? String ?? w, host: h) : nil
         }
     }
     /// Keys typed in a Basement pane on this worktree (App's "in", typedKeys).
     /// ponytail: any tab on that worktree counts, a shell beside the agent too; match the pane's session if that misfires
-    func typed(in cwd: String) { if pointed?.path == wsPath(cwd) { pointed?.typed = true } }
-    /// Each board snapshot (fed) and each turn's end (next): held while a turn runs, something waits to be sent, or voice mode is
-    /// speaking or hearing you; the next snapshot tries again.
+    func typed(in cwd: String) { if pointed?.path == wsPath(cwd) { pointed?.typed = Date() } }
+    /// Each board snapshot (fed) and each turn's end (next): held while a turn runs, something waits to be sent, or voice mode
+    /// has the floor (Voice.holdsFloor); the next snapshot tries again.
     func carryOn() {
         guard let pt = pointed else { return }
         guard let p = pointedStep(pt, pucks) else { pointed = nil; return }
         pointed = p
-        guard let st = p.moved, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval,
-              !(voice.on && (voice.speaking > 0 || !voice.heard.isEmpty)) else { return }
+        guard let st = p.moved, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval, !voice.holdsFloor else { return }
         pointed = nil
         msgs.append(Msg(.note, "\(p.name)'s agent is \(st == "done" ? "done" : "working") again: carrying on."))
         let body = "(Greenlight, not typed by the user: after your [console: …] they typed in \(p.name)'s terminal, and its agent is now "
             + "\(st), no longer waiting on them.) Read its screen and confirm in a line that it moved on (if it's asking again, say what). "
             + "Then carry on to the next workspace blocked on the user, as you were; if none is left, say so."
-        start(Run("Carry on: \(p.name) resumed", on: chatHost), chatSend, stdin: voice.on ? voiceNote + body : body)
+        let onChat = sameHost(p.host, chatHost), r = Run("Carry on: \(p.name) resumed", on: p.host)  // the Chief that pointed: it has the walk-through
+        if !onChat { r.meterStale = true }
+        start(r, chatSend(on: p.host, scoped: onChat), tellDone: onChat, stdin: onChat && voice.on ? voiceNote + body : body)
     }
     @Published var lastTps = 0.0
     @Published var connected = false
@@ -941,6 +942,7 @@ final class Core: ObservableObject {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
         guard !t.isEmpty || !fs.isEmpty else { return }  // files alone are a message
         if reading > 0 { return fileSays("Still reading your files: send in a moment.") }
+        pointed = nil  // a newer message, even one dwim answers itself or sends a moment later
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
@@ -1474,7 +1476,7 @@ final class Core: ObservableObject {
         run = nil
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
-            if let w = st.console { openConsole(w); point(w) }
+            if let w = st.console { openConsole(w); point(w, on: r.runHost) }
             if let u = st.open ?? r.open { browse(u) }  // the reply's own [open: URL], else one from a block before it
         }
         let doReset = ok && st.reset && onChat

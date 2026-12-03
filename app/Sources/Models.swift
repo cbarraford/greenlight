@@ -147,38 +147,41 @@ func newNeeds(_ old: [String: String]?, _ pucks: [[String: Any]]) -> (now: [Stri
     return (now, old.map { o in now.filter { o[$0.key] == nil } } ?? [:])
 }
 
-/// Chief's [console: …] on an agent waiting on the user (Core.point): `typed` once they type in that workspace's terminal,
-/// `moved` (the agent's state) once the board sees it working or done after that.
-struct Pointed: Equatable { let path: String, name: String; var at = Date(), typed = false, moved: String? = nil }
+/// Chief's [console: …] on an agent waiting on the user (Core.point), by the host whose Chief said it: `typed`, when they last
+/// typed in that workspace's terminal; `moved` (the agent's state) once the board sees it working or done soon after.
+struct Pointed { let path: String, name: String, host: String; var at = Date(), typed: Date? = nil, moved: String? = nil }
 func wsPath(_ p: String) -> String { p.count > 1 && p.hasSuffix("/") ? String(p.dropLast()) : p }
 func agentState(_ p: [String: Any]) -> String { (p["agent"] as? [String: Any])?["state"] as? String ?? "none" }
 /// The board's workspace a [console: …] names, as terminal.html's term.ws finds its tab: an agent's tmux session, the worktree's
-/// path or its last part, or the workspace's name.
+/// path or its last part, or the workspace's name. Two that match: none (term.ws won't guess either).
 func consolePuck(_ w: String, _ pucks: [[String: Any]]) -> [String: Any]? {
     let k = wsPath(w.trimmingCharacters(in: .whitespaces))
     guard !k.isEmpty else { return nil }
-    return pucks.first { p in
+    let hits = pucks.filter { p in
         let path = wsPath(p["path"] as? String ?? "")
         return (p["agentSessions"] as? [String] ?? []).contains(k) || (p["resume"] as? [String: Any])?["session"] as? String == k
             || (!path.isEmpty && (path == k || path.hasSuffix("/" + k))) || p["name"] as? String == k
     }
+    return hits.count == 1 ? hits[0] : nil
 }
 /// The pointed agent after a board snapshot: nil lets it go (off the board, 10 minutes old, or out of waiting without the user
-/// typing there: a prompt that timed out isn't their answer); else it, `moved` once it works or is done after they typed.
-/// ponytail: a 5 s snapshot can miss a quick answer-and-ask-again (waiting both times); Chief's next look at the board covers it
+/// typing there in the last minute: a prompt that timed out isn't their answer); else it, `moved` once it works or is done.
+/// ponytail: the worktree's agent, as the board shows it: a second agent started there within that minute could stand in for it;
+/// a 5 s snapshot can miss a quick answer-and-ask-again (waiting both times). Chief reads the agent's screen before it says so.
 func pointedStep(_ pt: Pointed, _ pucks: [[String: Any]], now: Date = Date()) -> Pointed? {
     guard now.timeIntervalSince(pt.at) < 600, let p = pucks.first(where: { wsPath($0["path"] as? String ?? "") == pt.path }) else { return nil }
     let st = agentState(p)
     if pt.moved != nil || st == "waiting" { return pt }
-    guard pt.typed, ["working", "done"].contains(st) else { return nil }
+    guard let t = pt.typed, now.timeIntervalSince(t) < 60, ["working", "done"].contains(st) else { return nil }
     var out = pt; out.moved = st
     return out
 }
-/// Whether a terminal pane's input ("in") is the user typing: not the wheel or copy mode's exit (SGR mouse reports), nor a
-/// focus report, terminal reply or arrow key alone (an arrow picks an option; the Enter after it answers).
+/// Whether a terminal pane's input ("in") is the user typing or pasting: not the wheel or copy mode's exit (SGR mouse reports),
+/// nor a focus report, terminal reply or arrow key alone (an arrow picks an option; the Enter after it answers).
 func typedKeys(_ d: String) -> Bool {
     let k = d.replacingOccurrences(of: "\u{1b}\\[<[0-9;]*[Mm]", with: "", options: .regularExpression)
-    return !k.isEmpty && !k.hasPrefix("\u{1b}[")
+    guard !k.trimmingCharacters(in: CharacterSet(charactersIn: "\u{7f}\u{8}")).isEmpty else { return false }  // Backspace alone answers nothing
+    return !k.hasPrefix("\u{1b}[") || k.hasPrefix("\u{1b}[200~")  // a bracketed paste is an answer
 }
 
 /// One dashboard button for Chief (Core.acted): what, on which workspace, the MR and head commit (dash.py's answer, else the

@@ -272,6 +272,8 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
         tagged = ui1.eval("terminal", "(() => { document.getElementById('uitest-pane')?.removeAttribute('id'); cur.focus.box.id = 'uitest-pane'; return true })()")
         assert tagged["result"] is True, tagged
         assert ui1.native_click("terminal", "#uitest-pane .t")["ok"]
+        time.sleep(1)  # the attach's terminal replies and the click's focus report are in: none of them is the user answering
+        assert ui1.state().get("pointed", {}).get("typed") is False, f"{tag}: typed before any key"
         assert ui1.key("terminal", "1")["ok"]
         wait_state(ui1, lambda s: s.get("pointed", {}).get("typed") is True, f"{tag}: the keys in fix-auth's pane count as answering", timeout=5)
 
@@ -301,6 +303,7 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     carried(n0)
     print("ok  Chief held the carry-on while voice mode heard the user, then went once")
     subprocess.run(["tmux", "-L", ui1.tmux_socket, "kill-session", "-t", "mc-uitest-wait"], capture_output=True)
+    assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
 
 
 def verify_dashboard_min_width(ui1: uitest.UITestSession) -> None:
