@@ -315,8 +315,15 @@ def test_lock_refuses_a_planted_hard_link(tmp_path, monkeypatch, capsys):
         pass
     assert "no host test lock" in capsys.readouterr().err and mine.read_text() == "keep me\n"
     fds = len(os.listdir("/dev/fd"))
-    with pytest.raises(PermissionError):  # and the refused file's descriptor is closed
+    with pytest.raises(PermissionError):  # a refused file's descriptor is closed
         run_py_tests._open_lock(tmp_path / "test-run.lock")
+
+    def denied(*a):  # a sandbox that lets it open the file but not change its mode
+        raise PermissionError("fchmod denied")
+
+    monkeypatch.setattr(run_py_tests.os, "fchmod", denied)
+    with pytest.raises(PermissionError):  # and so is one that fails after the checks
+        run_py_tests._open_lock(tmp_path / "clean.lock")
     assert len(os.listdir("/dev/fd")) == fds
 
 
