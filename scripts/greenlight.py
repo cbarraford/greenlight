@@ -2244,8 +2244,9 @@ def holds_tip(r, mr):
     or fast-forward merge: _own_reflog has the head, where a reused name made from main at that head has it only as its
     creation); else the tip is, or is behind, a commit it was pushed with (GitLab's versions: it rebases before merging;
     GitHub's commits: a suggestion or "Update branch" made on the forge) that isn't on the default branch. A listed commit
-    behind the tip counts only when _own_reflog has it too (a follow-up after GitLab rebased the head): a reused name
-    built on an old PR's first commit would otherwise match. ponytail: no default branch: the tip only; reflogs expire
+    behind the tip counts only when _own_reflog has it too, on the default branch or not (a follow-up after GitLab
+    rebased the head, or after "Update branch" and a merge commit): a reused name built on an old PR's first commit
+    would otherwise match. ponytail: no default branch: the tip only; reflogs expire
     (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
     default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b and
@@ -2263,21 +2264,32 @@ def holds_tip(r, mr):
     else:
         heads = [c["sha"] for page in gh("api", "--paginate", "--slurp", f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
                  for c in page]
-    return any(h and (tip == h or off_default(tip, h) or off_default(h, tip) and was_at(h)) for h in heads)
+    return any(h and (tip == h or off_default(tip, h) or bool(default) and anc(h, tip) and was_at(h)) for h in heads)
 
 
-NOT_OWN_REFLOG = ("branch:", "Branch:", "reset:")  # its creation, a rename, a reset: none put it at a commit it made
+def _made_commit(gs):
+    """A reflog subject for a commit this branch made: a commit (amend, merge, initial), revert, am, cherry-pick, a rebase
+    or `pull --rebase` that finished, or a merge or pull that made a merge commit. Never a fast-forward, fetch, push,
+    update-ref, reset or rename: those move it to a commit made elsewhere (main's head, for a reused name)."""
+    return (gs.startswith(("commit", "revert:", "am:")) or gs.startswith("cherry-pick:") and gs != "cherry-pick: fast-forward"
+            or gs.startswith(("rebase", "pull")) and "(finish)" in gs or gs.startswith(("merge ", "pull")) and "Merge made" in gs)
 
 
 def _own_reflog(path, branch):
-    """Commits this branch was at because of its own work, from its reflog: every entry but its creation, a rename, a
-    reset and a fast-forward (a pull or merge that only moved it to main's head). Those put it at a commit it didn't
-    make, so a reused name built from main would otherwise "own" an old PR's head. Listing what isn't its work, not what
-    is: a commit, amend, merge commit, revert, am, cherry-pick or rebase all count. ponytail: a rebase or `pull --rebase`
-    with nothing of its own lands on main's head and counts (an old PR fast-forward merged at exactly that head)."""
+    """Commits this branch made, from its reflog since it was last (re)made: `git checkout -B`, `branch -f`, `worktree add
+    -B` and `reset` keep an old branch's entries, so a name reused that way would otherwise own its last PR's head.
+    ponytail: a forge-made head (GitHub's "Update branch") fast-forwarded into and then merged with a merge commit isn't
+    found once a follow-up is committed; a `git rebase` with nothing of its own onto an old PR's fast-forward-merged head
+    is."""
     out = ade_common.git(path, "reflog", "--format=%H%x09%gs", f"refs/heads/{branch}") or ""
-    return {h for ln in out.splitlines() if (h := ln.partition("\t")[0])
-            and not (gs := ln.partition("\t")[2]).startswith(NOT_OWN_REFLOG) and not gs.endswith(": Fast-forward")}
+    own = set()
+    for ln in out.splitlines():  # newest first
+        h, _, gs = ln.partition("\t")
+        if gs.startswith(("branch: Created", "branch: Reset", "reset:")):
+            break
+        if h and _made_commit(gs):
+            own.add(h)
+    return own
 
 
 def screen(ws, terminals):

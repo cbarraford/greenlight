@@ -347,5 +347,57 @@ git(w, "fetch", "-q", "origin")
 PRS.update({"reverted": 34, 34: ("merged", H)})
 commit(w, "follow-up")
 assert scanner().find_mr(row("reverted", w))["iid"] == 34
+
+# 17. A commit whose own message ends in ": Fast-forward" is still the branch's work (only a merge or pull's is a fast-forward).
+w = workspace("ffmsg", commits=0)
+H = commit(w, "Fix merge mode: Fast-forward")
+assert H in greenlight._own_reflog(w, "ffmsg")
+
+# 18. Moves that make no commit never count: a fetch into the branch, a lowercase fast-forward, a push into it.
+assert not greenlight._made_commit("fetch origin main:foo: storing head") and not greenlight._made_commit("fetch: fast-forward")
+assert not greenlight._made_commit("push") and not greenlight._made_commit("")
+assert not greenlight._made_commit("merge origin/main: Fast-forward (no commit created; -m option ignored)")
+assert not greenlight._made_commit("cherry-pick: fast-forward") and not greenlight._made_commit("pull --rebase origin main: Fast-forward")
+assert greenlight._made_commit("pull --rebase (finish): refs/heads/x onto abc") and greenlight._made_commit("am: fix")
+
+# 19. A name reused with `checkout -B` keeps the old branch's reflog: only entries since it was reset count, so its last
+# PR (merged with a merge commit) isn't adopted.
+w = workspace("resetreuse", commits=0)
+H = commit(w, "old work")
+git(main, "fetch", "-q", f"{T}/resetreuse", "resetreuse")
+git(main, "merge", "-q", "--no-ff", "--no-edit", "FETCH_HEAD")
+git(main, "push", "-q", "origin", "main")
+git(w, "fetch", "-q", "origin")
+PRS.update({"resetreuse": 35, 35: ("merged", H)})
+git(w, "checkout", "-q", "-B", "resetreuse", "origin/main")
+commit(w, "new work")
+assert scanner().find_mr(row("resetreuse", w)) is None
+
+# 20. The same with `git reset --hard origin/main`: entries before the reset aren't this branch's work any more.
+w = workspace("hardreuse", commits=0)
+H = commit(w, "old work")
+git(main, "fetch", "-q", f"{T}/hardreuse", "hardreuse")
+git(main, "merge", "-q", "--no-ff", "--no-edit", "FETCH_HEAD")
+git(main, "push", "-q", "origin", "main")
+git(w, "fetch", "-q", "origin")
+PRS.update({"hardreuse": 36, 36: ("merged", H)})
+git(w, "reset", "-q", "--hard", "origin/main")
+commit(w, "new work")
+assert scanner().find_mr(row("hardreuse", w)) is None
+
+# 21. GitHub: the branch pushed H1, "Update branch" made H2 on the forge (never fetched), and it merged with a merge
+# commit; a follow-up on H1 keeps the PR: H1 is a listed commit the branch made, now on main.
+w = workspace("updbranch", commits=0)
+H1 = commit(w, "work")
+commit(main, "main moves")
+git(main, "fetch", "-q", f"{T}/updbranch", "updbranch")
+git(main, "merge", "-q", "--no-ff", "--no-edit", "FETCH_HEAD")
+H2 = git(main, "rev-parse", "HEAD")  # stands in for the forge's head, which this checkout never fetched
+git(main, "push", "-q", "origin", "main")
+git(w, "fetch", "-q", "origin")
+PRS.update({"updbranch": 37, 37: ("merged", "f" * 40)})
+COMMITS[37] = [H1, "e" * 40]
+commit(w, "follow-up")
+assert scanner().find_mr(row("updbranch", w))["iid"] == 37
 calls.clear()
 print("ok")
