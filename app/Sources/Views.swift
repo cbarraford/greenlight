@@ -1363,7 +1363,7 @@ struct SettingsView: View {
     var speakingHint: String {
         switch Speech.shared.kind {
         case "live": return "OpenAI's GPT-Live 1.1 holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. About $0.05 a minute while voice mode is on; if it fails, voice mode stops and says why (no Apple voice standing in)."
-        case "gemini": return "Google's Gemini 4 Live (preview) holds the conversation the same way, except that replies to what you type aren't spoken. Google lists about $0.005 a minute listening and $0.02 speaking, plus each turn re-reads the conversation so far; on Google's free tier what you say may be used to improve its products. If it fails, voice mode stops and says why."
+        case "gemini": return "Google's Gemini 4 Live (preview) holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. It only speaks answers to what you say: replies to typed messages, check-ins and voice mode's own notes stay on screen. About $0.005 a minute listening and $0.02 speaking, plus each turn re-reads the conversation so far; on Google's free tier what you say may be used to improve its products. If it fails, voice mode stops and says why."
         default: return "Kokoro runs on this Mac. ElevenLabs is paid and is sent each line. Either falls back to Apple's voice."
         }
     }

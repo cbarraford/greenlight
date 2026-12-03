@@ -44,7 +44,8 @@ func geminiSetup(voice: String, instructions: String = geminiRule, tools: Bool =
 }
 /// Chief's lines as a response to the hand-off they answer, read once it's quiet; `last` closes the call.
 func geminiRead(_ call: String, _ text: String, last: Bool) -> [String: Any] {
-    let t = text.replacingOccurrences(of: "</say>", with: "", options: .caseInsensitive)
+    var t = text  // no say tag of its own, even one a strip would make (</s</say>ay>), so the block ends only where it should
+    while let r = t.range(of: #"<\s*/?\s*say\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) { t.replaceSubrange(r, with: "") }
     return geminiResponse(call, "Say the following aloud exactly as written, word for word, without an introduction or explanation. "
                             + "Punctuation and symbols are for phrasing; never read them out: <say>\(t)</say>", scheduling: "WHEN_IDLE", more: !last)
 }
@@ -72,6 +73,7 @@ func geminiEvents(_ d: Data) -> [LiveEvent] {
         guard let id = c["id"] as? String else { continue }
         out.append(.asked(id, (c["args"] as? [String: Any])?["request"] as? String ?? ""))
     }
+    for id in (j["toolCallCancellation"] as? [String: Any])?["ids"] as? [String] ?? [] { out.append(.cancelled(id)) }
     if let r = j["sessionResumptionUpdate"] as? [String: Any], r["resumable"] as? Bool == true, let h = r["newHandle"] as? String, !h.isEmpty { out.append(.resumable(h)) }
     if j["goAway"] != nil { out.append(.goAway) }
     return out
@@ -79,39 +81,24 @@ func geminiEvents(_ d: Data) -> [LiveEvent] {
 /// A close's reason in words: Google closes the socket (it doesn't refuse the upgrade) when the key is wrong.
 func geminiClosed(_ code: Int, _ why: String) -> String? {
     guard code == 1007 || code == 1008, why.range(of: "API key|permission denied", options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
-    return "refused the Gemini key (\(code): \(why.hasSuffix(".") ? String(why.dropLast()) : why))"
+    return "refused the Gemini key (\(code))"  // as GPT-Live's 401: Google's own words (its "Please…") stay in the log
 }
 
-/// The Gemini key: Settings' (Keychain) first, else GEMINI_API_KEY from the app's environment, else the login shell's (read once
-/// per launch: an app opened from the Dock has launchd's environment). Blocks on the shell the first time: call it off the main thread.
-func geminiKey() -> String? { keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? geminiEnvKey }
-private let geminiEnvKey: String? = {  // ponytail: read once; an export made since launch needs a relaunch (Settings says so)
-    let env = ProcessInfo.processInfo.environment
-    var k = env["GEMINI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-    if k == nil, !unittest {  // never the developer's own key in a test
-        k = (shellVariable("GEMINI_API_KEY", shell: env["SHELL"] ?? loginShell()) ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-    }
-    geminiEnvLock.lock(); geminiEnvSeen = .some(k); geminiEnvLock.unlock()
-    return k
-}()
-private let geminiEnvLock = NSLock()
-nonisolated(unsafe) private var geminiEnvSeen: String??  // geminiEnvKey once read (Speech.warm reads it as the voice is picked), under the lock
+/// The Gemini key: Settings' (Keychain) first, else GEMINI_API_KEY from the app's environment or the login shell's (EnvKey).
+/// It may wait on the shell: call it off the main thread.
+func geminiKey() -> String? { settingsGeminiKey() ?? geminiEnv.get() }
+func settingsGeminiKey() -> String? { keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
 /// Where geminiKey() finds its key, for Settings. Never waits on the shell.
-func geminiKeySource() -> String {
-    if keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty != nil { return "Stored in your Keychain." }
-    geminiEnvLock.lock(); let seen = geminiEnvSeen; geminiEnvLock.unlock()
-    guard let env = seen else { return "Looking for GEMINI_API_KEY in your shell…" }
-    return env == nil ? "No key: set one here, or export GEMINI_API_KEY in your shell and relaunch Greenlight." : "Using GEMINI_API_KEY; a key set here comes first."
-}
+func geminiKeySource() -> String { keySource(settingsGeminiKey() != nil, geminiEnv) }
 
 /// What differs between the two voices that can hold voice mode's conversation: where the socket goes, what it says, how its
 /// events read. Chosen as voice mode starts (Speech kind "live" or "gemini").
 struct LiveAPI {
-    let kind: String, name: String, company: String, model: String, host: String, path: String
+    let kind: String, name: String, keyName: String, model: String, host: String, path: String
     let keyHeader: String  // the upgrade's auth header, up to the key
     let micRate: Double
     let voices: [String], voiceKey: String, defaultVoice: String
-    let hello: (_ voice: String, _ instructions: String, _ handle: String?) -> [String: Any]
+    let hello: (_ voice: String, _ preview: Bool, _ handle: String?) -> [String: Any]  // preview: Settings' ▶, which says one line
     let audio: (_ base64: String) -> [String: Any]
     let read: (_ call: String, _ text: String, _ last: Bool) -> [String: Any]
     let done: ((String) -> [String: Any])?  // closes a hand-off with nothing said; nil: they need no closing
@@ -119,32 +106,33 @@ struct LiveAPI {
     let closed: (Int, String) -> String?  // a close's reason in its own words, else nil
     let bye: String?  // sent before the close frame
     let waitsForStart: Bool  // nothing but the hello goes before .started
-    let previewRule: String, previewKick: [String: Any]?  // Settings' preview: its rule, and what makes it speak
+    let previewKick: [String: Any]?  // what makes Settings' preview speak
     let key: () -> String?, keyNote: String  // the key, and where to set it
     var voice: String { ud.string(forKey: voiceKey).flatMap { voices.contains($0) ? $0 : nil } ?? defaultVoice }
+    var aKey: String { ("AEIOU".contains(keyName.first ?? "x") ? "an " : "a ") + keyName + " key" }
     static func of(_ kind: String) -> LiveAPI? { [openAI, gemini].first { $0.kind == kind } }
 
     static let openAI = LiveAPI(
-        kind: "live", name: "GPT-Live", company: "OpenAI", model: "gpt-live-1.1", host: "api.openai.com", path: "/v1/live/sessions",
+        kind: "live", name: "GPT-Live", keyName: "OpenAI", model: "gpt-live-1.1", host: "api.openai.com", path: "/v1/live/sessions",
         keyHeader: "Authorization: Bearer ", micRate: 24000,
         voices: ["marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam", "meridian", "bossa", "tempo", "beacon", "delta", "cinder",
                  "nuri", "juni", "flitz", "brise", "sillage", "nira", "harema", "shida", "noeul"], voiceKey: "liveVoice", defaultVoice: "marin",
-        hello: { v, i, _ in liveStart(voice: v, instructions: i) }, audio: { ["type": "session.input_audio.append", "audio": $0] },
+        hello: { v, p, _ in liveStart(voice: v, instructions: p ? livePreviewRule : liveRule) }, audio: { ["type": "session.input_audio.append", "audio": $0] },
         read: { d, t, _ in liveRead(d, t) }, done: nil, events: { [liveEvent($0)].filter { $0 != .other } }, closed: { _, _ in nil },
-        bye: #"{"type":"session.close"}"#, waitsForStart: false, previewRule: livePreviewRule, previewKick: nil,
+        bye: #"{"type":"session.close"}"#, waitsForStart: false, previewKick: nil,
         key: { openAIKey() }, keyNote: "Set key… above, or export OPENAI_API_KEY and relaunch")
     /// Voices: Google's 30 named presets, every one in the Live API's voice list (GET /v1beta/voices, 2,150 in all) on 2026-12-02.
     static let gemini = LiveAPI(
-        kind: "gemini", name: "Gemini Live", company: "Gemini", model: "gemini-4-live", host: "generativelanguage.googleapis.com",
+        kind: "gemini", name: "Gemini Live", keyName: "Gemini", model: "gemini-4-live", host: "generativelanguage.googleapis.com",
         path: "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", keyHeader: "x-goog-api-key: ", micRate: 16000,
         voices: ["Puck", "Zephyr", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina",
                  "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi",
                  "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"],
         voiceKey: "geminiVoice", defaultVoice: "Puck",
-        hello: { v, i, h in geminiSetup(voice: v, instructions: i, tools: i != geminiPreviewRule, handle: h) },
+        hello: { v, p, h in geminiSetup(voice: v, instructions: p ? geminiPreviewRule : geminiRule, tools: !p, handle: h) },
         audio: { ["realtimeInput": ["audio": ["data": $0, "mimeType": "audio/pcm;rate=16000"]]] },
         read: { geminiRead($0, $1, last: $2) }, done: geminiDone, events: geminiEvents, closed: geminiClosed,
-        bye: nil, waitsForStart: true, previewRule: geminiPreviewRule,
+        bye: nil, waitsForStart: true,
         previewKick: ["clientContent": ["turns": [["role": "user", "parts": [["text": "Say exactly: \(livePreviewLine)"]]]], "turnComplete": true]],
         key: { geminiKey() }, keyNote: "Set key… above, or export GEMINI_API_KEY and relaunch")
 }

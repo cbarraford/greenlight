@@ -102,7 +102,7 @@ final class Core: ObservableObject {
     @Published var queue: [Queued] = []
     /// spoken: a voice-mode turn. It takes the tray's files (and refusals) when said; waits: files were still being read then, so it takes
     /// the tray's files when it goes, and holds until they're read.
-    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost
+    struct Queued { let text: String; var shown: String? = nil; var files: [ChatFile] = []; var spoken = false, waits = false; var refused: [String] = []; var note = ""; var on: String? = nil; var call: String? = nil; var display: String { shown ?? text } }  // note: for Chief, not shown; on: a host other than chatHost; call: Run.handOff
     @Published var files: [ChatFile] = []  // attached in the composer, sent with the next message
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
@@ -985,9 +985,9 @@ final class Core: ObservableObject {
     /// (dropped, pasted or picked on the stage) as a typed message does. Files still being read hold it until they land or fail
     /// (a promised file gives up after 30 s); then it takes the tray as it goes. Clear cancels it like any queued message, and so do
     /// "stop" and "bye" while it waits on a file (during an answer, "stop" stops the answer and what was said after still goes).
-    func spoken(_ text: String, note: String = "") {
-        if reading > 0 { queue.append(Queued(text: text, spoken: true, waits: true, note: note)) }
-        else { queue.append(Queued(text: text, files: files, spoken: true, refused: refused, note: note)); files = []; refused = [] }  // a later drop is for a later turn
+    func spoken(_ text: String, note: String = "", call: String? = nil) {
+        if reading > 0 { queue.append(Queued(text: text, spoken: true, waits: true, note: note, call: call)) }
+        else { queue.append(Queued(text: text, files: files, spoken: true, refused: refused, note: note, call: call)); files = []; refused = [] }  // a later drop is for a later turn
         if reading > 0 && run == nil && clearing == 0 { voice.wait("Reading your file", "It goes with what you said, once it's read.") }
         next()
     }
@@ -1005,20 +1005,20 @@ final class Core: ObservableObject {
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
         if q.waits { files = []; refused = [] }
         let told = no.isEmpty ? "" : "(Greenlight, not said by the user: files they tried to attach weren't: \(no.joined(separator: " ")) Tell them briefly.)\n"
-        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken, on: q.on)  // send() adds voiceNote
+        send(told + q.note + q.text, shown: q.display, files: fs, spoken: q.spoken, on: q.on, call: q.call)  // send() adds voiceNote
     }
 
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
-    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil) {
+    func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil) {
         active()
         let h = target ?? chatHost
-        if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target)); return }  // after Clear's `new`: it deletes attachments
+        if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call)); return }  // after Clear's `new`: it deletes attachments
         expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, h) })
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
         msgs.append(Msg(.you, you))
         if !sameHost(h, chatHost) {  // the asking host's Chief gets the bare reply decisions.heard matches: not this chat's hexes, focus, --done or --only
             msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked."))
-            let r = Run(shown ?? text, on: h); r.spoken = spoken; r.meterStale = true
+            let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.meterStale = true
             return start(r, chatSend(on: h, scoped: false), tellDone: false, stdin: text)
         }
         var payload = voice.on ? voiceNote + text : text
@@ -1032,10 +1032,10 @@ final class Core: ObservableObject {
             payload = "(Greenlight, not typed by the user: they were last in \(focus). \"This\", \"here\" or \"it\" likely means that.)\n" + payload
             focusSent = focus
         }
-        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
+        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
         // chat.py send --attach: the message and the files as one JSON object (attach.py)
         let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken
+        let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken; r.handOff = call
         start(r, chatSend(on: h) + " --attach", stdin: body)
     }
 
