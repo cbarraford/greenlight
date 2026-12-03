@@ -809,6 +809,101 @@ test("answer: the chosen option says Sending… until the agent picks it up", as
   assert.match(await page.textContent(".aopts button.on"), /Sending…/);
 });
 
+const QS = [{header: "Backoff", question: "How should deliveries retry?", options: [{label: "Exponential (Recommended)", description: "Doubling from 1m"}, {label: "Fixed"}]},
+  {header: "Migration", question: "Add the column here?", options: [{label: "Yes"}, {label: "Split it out"}]},
+  {header: "Tests", question: "Which tests?", multiSelect: true, options: [{label: "Unit"}, {label: "Integration"}, {label: "Load"}]}];
+const BATCH = {name: "plan-a", kind: "menu", chat: "4", question: "How should deliveries retry?", options: [{key: "1", label: "Exponential (Recommended)"}, {key: "2", label: "Fixed"}], questions: QS};
+test("answer: several questions get a tab each; a pick opens the next, digits pick, Review lists them, ⌘↵ sends them as one batch", async page => {
+  await page.evaluate(m => { openAnswer("plan-a"); window.mc.asked(m) }, BATCH);
+  assert.deepEqual(await page.$$eval(".atab", es => es.map(e => e.textContent)), ["1Backoff", "2Migration", "3Tests", "Review"]);
+  assert.match(await page.textContent(".aopts.pick button:first-child"), /^1Exponential\s*Recommended\s*Doubling from 1m$/, "a keycap, the label, its Recommended tag and its detail");
+  assert.ok(await page.$("#achat"), "Chat about this stays on offer");
+  assert.equal(await page.isDisabled("#asend"), true, "nothing sends until every question has an answer");
+  await page.fill("#aother", "Every 10m"); await page.press("#aother", "Enter");
+  assert.equal(await page.textContent(".abq .aq"), "Add the column here?", "a typed answer moves on with Enter");
+  await page.click(".aopts.pick button:has-text('Split it out')");
+  assert.equal(await page.textContent(".abq .aq"), "Which tests?", "a one-of pick opens the next question");
+  await page.keyboard.press("1"); await page.keyboard.press("2");
+  assert.deepEqual(await page.$$eval(".aopts.pick button.on .lbl", es => es.map(e => e.textContent)), ["Unit", "Integration"], "a multi-select toggles and stays");
+  await page.keyboard.press("ArrowRight");
+  assert.match(await page.textContent(".arev"), /Backoff.*Every 10m.*Migration.*Split it out.*Tests.*Unit, Integration/);
+  assert.equal(await page.textContent(".acount"), "3 of 3 answered");
+  await page.keyboard.press("Meta+Enter");
+  const sent = (await posts(page, "answer")).pop();
+  assert.equal(sent.batch, true);
+  assert.deepEqual(JSON.parse(sent.text).answers.map(a => [a.header, a.keys.join(), a.labels.join(), a.text, a.multi]),
+    [["Backoff", "", "", "Every 10m", false], ["Migration", "2", "Split it out", "", false], ["Tests", "1,2", "Unit,Integration", "", true]]);
+  assert.equal(await page.isDisabled("#asend"), true, "no second send while it goes");
+});
+
+test("answer: sending moves the sheet on to the next agent that needs you; its top line says sending, then failed with Retry, then sent", async page => {
+  const s = JSON.parse(JSON.stringify(SNAP)); Object.assign(s.pucks[1], {state: "needs"}); Object.assign(s.pucks[1].agent, {state: "waiting", last: "Ship it?"});
+  await page.evaluate(s => mc.update(s), s);
+  assert.ok((await posts(page, "ask")).some(m => m.name === "plan-b"), "its question is fetched as it starts waiting, before any sheet opens");
+  await page.evaluate(() => window.mc.asked({name: "plan-b", kind: "prompt", question: "Ship it?", options: [], suggest: true}));
+  assert.ok(!(await posts(page, "ask")).some(m => m.suggest), "a prefetch never makes the model call for suggestions");
+  await page.evaluate(() => { openAnswer("plan-a"); window.mc.asked({name: "plan-a", kind: "menu", question: "Which one?", options: [{key: "1", label: "Left"}, {key: "2", label: "Right"}]}) });
+  assert.equal(await page.textContent(".sheet .awaitn"), "2 waiting");
+  await page.focus("#ahead"); await page.keyboard.press("2");  // one question: the digit sends, as a click does
+  assert.equal((await posts(page, "answer")).pop().text, "2");
+  assert.equal(await page.textContent(".sheet h2"), "Beta", "on to the next one at once");
+  assert.ok(await page.evaluate(() => !!document.activeElement.closest(".sheet")), "the keys still reach the sheet");
+  assert.deepEqual((await posts(page, "ask")).filter(m => m.suggest).map(m => m.name), ["plan-b"], "on screen now: its suggestions are asked for");
+  await page.keyboard.press("1");
+  assert.equal((await posts(page, "answer")).length, 1, "a second tap right after the move never answers the next agent");
+  await page.evaluate(() => mc.asked({name: "plan-b", kind: "menu", question: "Ship it?", options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}));
+  await page.evaluate(() => { ui.answerAt = Date.now(); document.querySelector(".sheet .aopts button").click() });
+  assert.equal((await posts(page, "answer")).length, 1, "nor a second click");
+  assert.match(await page.textContent(".anote"), /Sending “Right” to plan-a…/);
+  await page.evaluate(() => window.mc.answered({name: "plan-a", error: "the agent's menu didn't close; answer it in its workspace"}));
+  assert.match(await page.textContent(".anote.bad"), /plan-a didn't get “Right”: the agent's menu didn't close; answer it in its workspace\./);
+  assert.equal(await page.$(".toast"), null, "the sheet's line says it: no toast as well");
+  await page.click(".anote button:has-text('Retry')");
+  const again = (await posts(page, "answer")).pop();
+  assert.deepEqual([again.name, again.text], ["plan-a", "2"]);
+  await page.evaluate(() => window.mc.answered({name: "plan-a", ok: true}));
+  assert.match(await page.textContent(".anote"), /Sent “Right” to plan-a\./);
+  await page.waitForTimeout(2000);
+  assert.equal(await page.textContent(".sheet h2"), "Beta", "the sent one's close timer leaves the next agent's sheet be");
+  await page.keyboard.press("j");
+  assert.equal(await page.textContent(".sheet h2"), "Alpha", "J: the next agent that needs you");
+  await page.evaluate(() => { closeAnswer(); openAnswer("plan-b") });
+  assert.equal(await page.$(".anote"), null, "a sheet opened afresh carries no old line");
+});
+
+test("answer: Retry is gone once the agent has moved on to another question; one multi-select question says 1 answer", async page => {
+  const s = JSON.parse(JSON.stringify(SNAP)); Object.assign(s.pucks[1], {state: "needs"}); Object.assign(s.pucks[1].agent, {state: "waiting", last: "Ship it?"});
+  await page.evaluate(s => mc.update(s), s);
+  await page.evaluate(() => { openAnswer("plan-a"); mc.asked({name: "plan-a", kind: "menu", question: "Which tests?", options: [{key: "1", label: "Unit"}],
+    questions: [{header: "Tests", question: "Which tests?", multiSelect: true, options: [{label: "Unit"}, {label: "Load"}]}]}) });
+  assert.match(await page.textContent(".abox small"), /^Claude asked a question/);
+  await page.focus("#ahead"); await page.keyboard.press("1"); await page.keyboard.press("Meta+Enter");
+  assert.match(await page.textContent(".anote"), /Sending 1 answer to plan-a…/);
+  await page.evaluate(() => mc.answered({name: "plan-a", error: "picker gone"}));
+  s.pucks[0].agent.since = 1700000999999; s.pucks[0].agent.last = "Something new?";
+  await page.evaluate(s => { mc.update(s); ui.answering = "plan-a"; render(); ui.answering = "plan-b"; render() }, s);  // it asked again, and its sheet read the new question
+  const before = (await posts(page, "answer")).length;
+  await page.click(".anote button:has-text('Retry')");
+  assert.equal((await posts(page, "answer")).length, before, "nothing resent to a question that's gone");
+  assert.equal(await page.$(".anote"), null);
+});
+
+test("answer: an end-of-turn message shows at once; its suggested replies come from a second ask and hold their place meanwhile", async page => {
+  await page.evaluate(() => { openAnswer("plan-a"); window.mc.asked({name: "plan-a", kind: "prompt", question: "Mark it ready?", options: [], suggest: true}) });
+  assert.equal((await posts(page, "ask")).pop().suggest, true);
+  assert.match(await page.textContent(".asug"), /Suggesting replies…/);
+  assert.equal(await page.isDisabled("#areply"), false, "the reply box works meanwhile");
+  await page.evaluate(() => window.mc.asked({name: "plan-a", error: "model timed out"}));
+  assert.equal(await page.textContent(".aq"), "Mark it ready?", "a failed suggestion call keeps the message");
+  assert.equal(await page.$(".asug"), null);
+  await page.evaluate(() => { ui.ask["plan-a"].suggesting = true; render() });
+  await page.evaluate(() => window.mc.asked({name: "plan-a", kind: "prompt", question: "Mark it ready?", options: [{key: "", label: "Mark it ready"}, {key: "", label: "I'll read the diff"}]}));
+  assert.equal(await page.$(".asug"), null);
+  assert.deepEqual(await page.$$eval(".aopts.chips .lbl", es => es.map(e => e.textContent)), ["Mark it ready", "I'll read the diff"]);
+  await page.focus("#ahead"); await page.keyboard.press("2");
+  assert.equal((await posts(page, "answer")).pop().text, "I'll read the diff");
+});
+
 test("answer: Chat about this opens a chat in the answer box, keeps the sheet open, and the thread carries on until an option is chosen (#173)", async page => {
   const MENU = {name: "plan-a", question: "Which way?", kind: "menu", chat: "3", options: [{key: "1", label: "Keep it"}, {key: "2", label: "Port it"}]};
   await page.evaluate(m => { openAnswer("plan-a"); window.mc.asked(m) }, MENU);
@@ -2669,6 +2764,7 @@ test("issue 236: 5s stream updates do not tear down or flicker the answer sheet 
   snap.pucks[0].agent = {type: "claude", state: "waiting", since: new Date(Date.now() - 5 * 60000).toISOString(), last: "Which approach should we take?"};
   await page.evaluate(s => window.mc.update({...s, ts: Math.floor(Date.now() / 1000)}), snap);
   await page.evaluate(() => openAnswer("plan-a"));
+  await page.evaluate(() => window.mc.asked({name: "plan-a", kind: "menu", question: "Which one?", options: []}));  // the prefetch's reply, for the older question: it asks again
   await page.evaluate(() => window.mc.asked({name: "plan-a", kind: "menu", question: "Which approach should we take?",
     options: [{key: "1", label: "Option A"}, {key: "2", label: "Option B"}]}));
   await page.evaluate(() => {

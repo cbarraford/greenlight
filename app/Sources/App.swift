@@ -1931,11 +1931,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
             let chat = b["chat"] as? Bool == true  // "Chat about this": talk the question over, don't answer it
+            let batch = b["batch"] as? Bool == true  // every question of a picker at once: text is {"answers": [...]}
+            let suggest = b["suggest"] as? Bool == true  // the second ask for an end-of-turn message: its reply suggestions (a model call)
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
-            let remote = cmd == "answer" ? "\(pyH)/dash.py answer '\(name)'\(chat ? " --chat" : "")"
-                : "\(pyH)/dash.py ask '\(name)' --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
+            let remote = cmd == "answer" ? "\(pyH)/dash.py answer '\(name)'\(chat ? " --chat" : "")\(batch ? " --batch" : "")"
+                : "\(pyH)/dash.py ask '\(name)'\(suggest ? " --suggest" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
             var out = ""
-            if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(text)") }
+            if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)") }
             ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
                 if cmd == "answer" { chief.acted(name, "answer its agent", code, out) }
                 let js = safeJSON(out, fallback: ["name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])

@@ -45,6 +45,8 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - `run` is a correlation id: one tick's `auto` → `orchestrate` → `adopt` / `greenlight` / `cleanup` share it. `tail --run ID` follows one.
 - Spans (`cmd`, `scan`, `audit`, `chat_turn`, `decide`) carry `secs` and either `ok: true` or `err` (exception type),
   `msg_class` (`auth`, `rate_limit`, `timeout`, `network`, `not_found`, …) and `where` (`file.py:line:func`, our frames only).
+- The answer sheet's `dash.py` calls are spans too: `ask` (`op`: the question's kind, `suggest` for the reply suggestions'
+  second call, or `error`) and `answer` (`op`: `answer`/`chat`/`batch`; `result`: `keys` or `text` for how a batch went, else `pass`/`fail`).
 - `local_gate` (local_gates.py, a lifecycle's `## Local Checks` run before any LLM audit or fresh verifier): `on` (`push`/`verify`),
   `result` (`pass`/`fail`/`timeout`/`skipped`/`budget`, `invalid` with `n` unparsable lines, `dirty` when orchestrate
   skips a dirty worktree), `rc`, `cached`, `edited` and `name_h`; never the command or its output.
