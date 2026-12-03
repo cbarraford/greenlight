@@ -51,7 +51,12 @@ calls = []
 PRS = {}  # head branch -> newest PR number of any state; number -> (state, sha)
 
 
+COMMITS = {}  # PR number -> its commits (GitHub)
+
+
 def fake_gh(*a):
+    if a[:2] == ("pr", "view"):
+        return {"commits": [{"oid": c} for c in COMMITS.get(int(a[2]), [])]}
     calls.append(("gh", a))
     head = a[a.index("--head") + 1]
     return [{"number": PRS[head]}] if head in PRS else []
@@ -146,11 +151,38 @@ p2 = workspace("mc2")  # and one with work of its own after that merge
 PRS.update({"mc2": 12, 12: ("merged", git(m, "rev-parse", "HEAD"))})
 assert scanner().find_mr(row("mc2", p2)) is None
 
-# ... while the workspace whose PR that merge commit merged, committing a follow-up, keeps it: the tip forks from main at
-# the PR's head.
+# ... and so does the workspace whose PR that merge commit merged, once it commits a follow-up: in git that reads exactly
+# like a reused name (deliberate: never adopt an old PR; holds_tip's ponytail note).
 PRS.update({"mc-old": 17, 17: ("merged", git(m, "rev-parse", "HEAD"))})
-commit(m, "follow-up after the merge")
 assert scanner().find_mr(row("mc-old", m))["iid"] == 17
+commit(m, "follow-up after the merge")
+assert scanner().find_mr(row("mc-old", m)) is None
+
+# Review (#345): an old PR fast-forwarded onto main, then a fresh branch of its name made from main at its head with new
+# work of its own: not that PR's.
+f = workspace("ff-old")
+git(main, "merge", "-q", "--ff-only", "ff-old")
+git(main, "push", "-q", "origin", "main")
+git(main, "fetch", "-q", "origin")
+PRS.update({"ff": 20, 20: ("merged", git(f, "rev-parse", "HEAD"))})
+p = workspace("ff")
+assert scanner().find_mr(row("ff", p)) is None
+
+# Review (#345): GitHub, a commit made on the forge (a suggestion, "Update branch") is the PR's head and was never fetched:
+# the local tip is one of the PR's commits, so it's this work. A reused name's tip isn't among the old PR's commits.
+p = workspace("forge-commit")
+PRS.update({"forge-commit": 21, 21: ("merged", "c" * 40)})
+assert scanner().find_mr(row("forge-commit", p)) is None
+COMMITS[21] = [git(p, "rev-parse", "HEAD"), "c" * 40]
+assert scanner().find_mr(row("forge-commit", p))["iid"] == 21
+COMMITS[9] = [git(old, "rev-parse", "HEAD")]
+assert scanner().find_mr(row("reused", f"{T}/reused")) is None
+
+# Review (#345): an open PR the listing missed (opened mid-scan), pushed from elsewhere: taken without the commit check.
+p = workspace("open-late")
+PRS.update({"open-late": 22, 22: ("opened", "b" * 40)})
+assert scanner().find_mr(row("open-late", p))["iid"] == 22
+heads()
 
 # 8. Pushed under another name (branch.<b>.merge names it): looked up by that name, trusted as before.
 p = workspace("local-name", track="pushed-name")
