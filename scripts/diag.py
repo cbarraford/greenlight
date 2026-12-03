@@ -572,9 +572,54 @@ def doctor(quick=False):
             except PermissionError:
                 pass
     add("stale_pids", dead == 0, n=dead)
+    _doctor_driver(add, autos, quick=quick)
     _doctor_ade(add)
     _doctor_ios(add, quick=quick)
     return {"ok": all(c.get("ok") is not False for c in out), "checks": out}
+
+
+def _etime_secs(t):
+    """ps's etime ([[dd-]hh:]mm:ss) in seconds."""
+    days, _, hms = t.strip().rpartition("-")
+    secs = 0
+    for part in hms.split(":"):
+        secs = secs * 60 + int(part)
+    return secs + int(days or 0) * 86400
+
+
+def _doctor_driver(add, autos, now=None, quick=False):
+    """What moves work along with nobody at the keyboard, and what can stop it: a tick driver (an automation's timer
+    or `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
+    Force Quit of that app ends every agent: tmux_server.py) and --uitest apps left running (each a Dock icon to quit)."""
+    now = time.time() if now is None else now
+    ps = ""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        if not quick and (exe := shutil.which("ps")):  # quick: no commands at all (update.py's smoke test)
+            ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
+    watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
+    timed = any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values())  # ponytail: any automation
+    if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
+        add("tick_driver", timed or watch, state="timer" if timed else "watch" if watch else "none")
+    late = 0
+    for f in (home() / "microticks").glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            rec = json.loads(f.read_text())
+            late += bool(rec.get("pending") and now - float(rec.get("due") or now) > 300)
+    add("microticks_overdue", late == 0, n=late)
+    stray = 0
+    for ln in ps.splitlines():
+        with contextlib.suppress(ValueError):
+            _pid, etime, cmd = ln.split(None, 2)
+            stray += "--uitest" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600  # uitest.py's or macos_app's
+    if ps:
+        add("stray_uitest_apps", stray == 0, n=stray)
+    if sys.platform == "darwin" and not quick:
+        with contextlib.suppress(Exception):
+            import tmux_server  # noqa: PLC0415
+
+            st = tmux_server.status()
+            if st.get("running") and st.get("launchd") is not None:
+                add("tmux_server", st["launchd"], state="launchd" if st["launchd"] else "app_coalition")
 
 
 def _doctor_ios(add, quick=False):

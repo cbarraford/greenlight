@@ -791,6 +791,27 @@ def advance_source_tracking(path, branch, sha, before):
     return (git(path, "rev-parse", "--verify", "-q", ref) or "").strip() == sha
 
 
+def baseline_fixes(path, target, sha):
+    """Test files a branch fixes for main's own sake: its commits with a `Baseline-fix:` trailer that change only tests/.
+    -> sorted paths. Agents are told to fix a failing baseline where they hit it; the scope check would block that."""
+    log = git(path, "log", "--format=%H%x09%(trailers:key=Baseline-fix,valueonly,separator=%x20)", f"origin/{target}..{sha}") \
+        if path and target and sha and os.path.isdir(path) else None
+    out: set[str] = set()
+    for ln in (log or "").splitlines():
+        h, _, why = ln.partition("\t")
+        files = (git(path, "diff-tree", "--no-commit-id", "--name-only", "-r", h) or "").split() if why.strip() else []
+        if files and all(f.startswith("tests/") for f in files):
+            out.update(files)
+    return sorted(out)
+
+
+def baseline_note(path, target, sha):
+    """The goal's addendum for baseline_fixes(): those files' fixes are in scope (tests_not_weakened still reads them)."""
+    files = baseline_fixes(path, target, sha)
+    return ("\n\nAlso in scope: fixes to tests that fail on the target branch itself, made in commits marked `Baseline-fix:` "
+            "that touch only tests/: " + ", ".join(files[:20])) if files else ""
+
+
 def goal_of(row, mr=None):
     """The principal's goal (the workspace's), then the agent's own MR text, labelled as context: an agent can't widen its scope
     by describing its extra work in the MR."""
@@ -1369,7 +1390,7 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
             raise RuntimeError(f"no diff for {sha[:12]}: the forge didn't answer and it isn't in {path}")
         if not diff.strip():
             raise RuntimeError(f"empty diff for {sha[:12]}: nothing to audit")
-        res = contracts({"cwd": path, "action": "merge", "sha": sha}, MERGE_CHECKS, goal=goal, diff=diff,
+        res = contracts({"cwd": path, "action": "merge", "sha": sha}, MERGE_CHECKS, goal=goal + baseline_note(path, target, sha), diff=diff,
                         outbound="\n".join((messages, history)) if scoped else "")
         if refs:
             res["target_oid"] = refs[2]
@@ -1632,7 +1653,7 @@ def main(argv=None):
             if messages is None or history is None:
                 raise RuntimeError("cannot read the branch's commit history")
             source_branch = mr.get("source_branch") or (row.get("branch") if not mr else None)
-            res = contracts({"cwd": path, "action": "push"}, MERGE_CHECKS, goal=goal_of(row), diff=diff,
+            res = contracts({"cwd": path, "action": "push"}, MERGE_CHECKS, goal=goal_of(row) + baseline_note(path, target, sha), diff=diff,
                             outbound="\n".join((messages, history, source_branch or "", target)))
             if scoped and forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
                 raise RuntimeError("the MR target changed while the push was audited")

@@ -130,6 +130,7 @@ INTENTS = {
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 ISSUE_GOAL_RE = re.compile(r"^Merge MR for #(\d+)")  # issue-linked goal: resolves to the MR/PR that closes issue N
+GOAL_MET_RE = re.compile(r"^Goal met:", re.I)  # an agent found a free-form goal already true: nothing to ship, retire it
 PLAN_RE = re.compile(r"^Plan:")  # planning-only workspace goal: never driven automatically by greenlight
 # Old /workspaces status lines ("Rebase !42 — dispatched 2026-01-13") aren't goals.
 STATUS_LINE_RE = re.compile(r"dispatched \d{4}-\d\d-\d\d")
@@ -1194,6 +1195,20 @@ def _emit_verify_diag(project, iid, rec):
     diag.event("verify", **fields)
 
 
+def waivable(defects, unproven):
+    """The unproven gaps, when there's no defect and every gap matches a regex in config.json's verify.waivers (default
+    none: an environment gap you accept, like "no macOS VM"); else []."""
+    v = CONFIG.get("verify") if isinstance(CONFIG.get("verify"), dict) else {}
+    w = v.get("waivers")
+    pats = [p for p in w if isinstance(p, str) and p] if isinstance(w, list) else []  # a bare string waives nothing
+    if defects or not unproven or not pats:
+        return []
+    try:
+        return list(unproven) if all(any(re.search(p, u, re.I) for p in pats) for u in unproven) else []
+    except re.error:
+        return []
+
+
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider):
     """Build a normalized verification receipt, enforcing rubric thresholds when scores/gates are supplied."""
@@ -1212,6 +1227,15 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         if provider:
             grade["provider"] = str(provider)
         final_verdict = grade["verdict"]
+    waived = waivable(defs, unp) if final_verdict == "uncertain" else []
+    if waived and (not graded or verify_grade.evaluate_grade(
+            scores=scores, gates=gates, unproven=(), defects=defs, tier=tier, requested_verdict="auto", config=CONFIG,
+            strict_unproven=True)["verdict"] == "pass"):
+        final_verdict = "pass"  # its only gaps are ones you waived (config verify.waivers); the receipt keeps them
+        if grade:
+            grade["reason"] = "pass: every unproven gap matches a waiver (config verify.waivers)"
+    else:
+        waived = []
     last = int(prev.get("round") or 0) if prev.get("verdict") in ("fail", "uncertain") else 0
     rnd = 0 if final_verdict == "pass" else last if last and prev.get("sha") == (sha or "") else last + 1
     sum_text = summary.strip() or (grade["reason"] if grade else "")
@@ -1219,6 +1243,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
            "evidence": evidence.strip(), "defects": defs, "unproven": unp}
     if shots:
         rec["screenshots"] = shots
+    if waived:
+        rec["waived"] = waived
     if grade:
         rec["grade"] = {k: grade[k] for k in ("average", "min_score", "lowest_dim", "computed_verdict",
                                               "failed_gates", "below_floor", "missing_dims", "thresholds", "reason")
@@ -1271,17 +1297,18 @@ def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
         rec = microtick.enqueue(ws_path, reason="verify", blocking=False, immediate=True)
         if not rec:
             return False
-        if (
-            spawn
-            and not os.environ.get("GREENLIGHT_NO_MICROTICK")
-            and not os.environ.get("PYTEST_CURRENT_TEST")
-            and not microtick.orchestrator_busy()
-        ):
+        if not spawn or os.environ.get("GREENLIGHT_NO_MICROTICK") or os.environ.get("PYTEST_CURRENT_TEST"):
+            status = "off"
+        elif microtick.orchestrator_busy():
+            status = "busy"  # the running tick doesn't drain it: a timer or `microtick.py watch` must (diag.py doctor)
+        else:
             subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve().with_name("microtick.py")), "drain"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            status = "started"
+        diag.event("microtick", op="spawn", reason="verify", status=status)  # whether a drain was started at all
         return True
     except Exception:  # noqa: BLE001 - microtick is best-effort and never blocks verify_record
         return False
@@ -2183,6 +2210,8 @@ def evaluate(ws, mr, milestone):
             return {"step": "goal", "owner": "me", "action": "no MR and no goal: what's this workspace for?"}
         if AUTOMATION_RE.search(ws["goal"]):
             return {"step": "freeform", "owner": "working", "action": "run by an Orca automation"}
+        if GOAL_MET_RE.match(ws["goal"]):
+            return {"step": "done", "owner": "done", "action": f"{ws['goal'][:200]}: cleanup.py removes it once nothing on it can be lost"}
         if "mr_open" in steps:
             for step in steps[:steps.index("mr_open")]:
                 if step not in BUILTIN and (hit := check(step, None, ws, milestone)):
@@ -2345,6 +2374,32 @@ def waiting_action(ag, where=""):
     return f"agent is waiting on you{where}: {what[:300]}" if what else f"agent is waiting on you{where}"
 
 
+def asked():
+    """{workspace id: {q, ts}}: the last question each workspace's agent stopped on. ~/.greenlight/asked.json"""
+    try:
+        d = json.loads((STATE / "asked.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def remember_ask(ws_id, text):
+    """Keep what an agent asked you (text; None: forget it) past its session: a dispatch after the session ended (a
+    crash, a kill) carries the question in its brief (orchestrate.brief), so it's asked again, not silently dropped."""
+    if not ws_id or (text is not None and not text.strip()):
+        return
+    _ensure_state_dir()
+    with (STATE / "asked.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cur = asked()
+        if (text is None and ws_id not in cur) or (text is not None and (cur.get(ws_id) or {}).get("q") == text[:600]):
+            return
+        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": text[:600], "ts": int(time.time())}})
+        tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp.write_text(json.dumps(cur, indent=1))
+        os.replace(tmp, STATE / "asked.json")
+
+
 EXTERNAL_STALE_H = 6  # an agent outside Greenlight running this long (since its process started: idle can't be seen)
                       # is the user's to close, not "working"
 SURE = 0.7  # how sure the screen reading must be before it overrides Orca's state or the step's owner
@@ -2355,6 +2410,8 @@ def agent_overlay(ws, terminals):
     which: logged out, out of usage, looping, a draft left in the box, or a stale "waiting" (a background task's
     or a restored session's alert, while the screen shows it working or done)."""
     nxt, ag, seen = ws["next"], ws["agent"], False  # False: not read yet
+    if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
+        remember_ask(ws.get("id"), None)
     if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):  # its terminal isn't ours to read or type into
         # the outside agent's own kind (the shown one may be Greenlight's); none: by_worktree_safe's "the check failed"
         who, h = ag.get("ext_type") or "an agent", (NOW_MS - ag["since"]) / 3.6e6 if ag.get("since") else 0
@@ -2373,6 +2430,7 @@ def agent_overlay(ws, terminals):
         seen = screen(ws, terminals)
         if seen and seen["prob"] >= SURE and seen["state"] == "working":  # still at it: nobody acts on the workspace meanwhile
             ag["state"] = "working"
+            remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
             if nxt["owner"] in ("agent", "greenlight"):
                 nxt["owner"] = "working"
             return
@@ -2382,12 +2440,14 @@ def agent_overlay(ws, terminals):
         if seen and seen["prob"] >= SURE and seen["state"] in ("finished", "rate_limited") and nxt["owner"] == "agent":
             if seen["state"] == "finished":
                 ag["state"] = "done"  # only to dispatch again: a stale "waiting" never lets greenlight merge or mark ready
+                remember_ask(ws.get("id"), None)  # idle at its prompt again: whatever it asked was answered
         elif seen and seen["prob"] >= SURE and seen["state"] == "logged_out":
             nxt.update(owner="me", action=f"agent logged out: /login in {ag['terminal']}, then greenlight re-dispatches")
             return
         else:
             where = f" in {ag['terminal']}" if ag.get("terminal") else ""
             nxt.update(owner="me", action=waiting_action(ag, where) if ag.get("asking") else f"agent is waiting on you: {ag['last'][:200]}")
+            remember_ask(ws.get("id"), prompt_text(ag))  # a proven prompt only: `last` may be its final reply
             return
     if nxt["owner"] == "greenlight" and ag["state"] == "working":
         seen = screen(ws, terminals) if seen is False else seen
@@ -2400,6 +2460,8 @@ def agent_overlay(ws, terminals):
                       "waiting_for_user": f"agent is waiting on you in {ag['terminal']} before greenlight continues{asks}",
                       "stuck_looping": f"agent looks stuck in a loop in {ag['terminal']}: inspect before greenlight continues"}[seen["state"]]
             nxt.update(owner="me", action=action)
+            if isinstance(seen, dict) and seen.get("state") == "waiting_for_user":
+                remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
             return
         if not seen or seen["state"] != "finished" or not seen.get("idle_prompt") or (seen["prob"] < SURE and not seen.get("idle_complete")):
             nxt["owner"] = "working"  # a mechanical step cannot run while an agent is editing
@@ -2412,13 +2474,18 @@ def agent_overlay(ws, terminals):
             ag["state"] = "done"
         elif not seen or seen["prob"] < SURE or seen["state"] in ("working", "finished"):
             nxt["owner"] = "working"
+            if isinstance(seen, dict) and seen.get("prob", 0) >= SURE and seen.get("state") == "working":  # the screen, not Orca's flag, proves it
+                remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
             return
     seen = screen(ws, terminals) if seen is False else seen
     if not seen or seen["prob"] < SURE:
         return
     h = ag["terminal"]
+    if isinstance(seen, dict) and seen.get("state") == "finished":
+        remember_ask(ws.get("id"), None)  # idle at its prompt: whatever it asked was answered
     if seen["state"] == "working":
         nxt["owner"] = "working"
+        remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
     elif seen["state"] == "logged_out":
         nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
     elif seen["state"] == "rate_limited":
@@ -2437,6 +2504,7 @@ def agent_overlay(ws, terminals):
     elif seen["state"] == "waiting_for_user":
         ag["state"] = "waiting"  # stopped on a prompt: never idle, so nothing dispatches over it or cleans it up
         nxt.update(owner="me", action=waiting_action(ag, f" in {h}"))
+        remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
 
 
 def backfills_load():

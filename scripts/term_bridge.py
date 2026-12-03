@@ -87,6 +87,15 @@ def valid_pane_id(pane_id: Any) -> str | None:
     return pane_id if isinstance(pane_id, str) and PANE_ID_RE.fullmatch(pane_id) else None
 
 
+def ensure_server(socket: str, tmux_bin: str | None, env: dict) -> None:
+    """The Mac's `greenlight` server starts from launchd, outside the app's coalition (tmux_server.py); else as before."""
+    if tmux_bin:
+        with contextlib.suppress(Exception):
+            import tmux_server
+
+            tmux_server.ensure(socket, tmux_bin, env)
+
+
 def valid_socket(name: str) -> str:
     if not name or name[0] in ".-" or ".." in name or not SOCKET_RE.fullmatch(name):
         raise ValueError(f"invalid tmux socket: {name!r}")
@@ -346,6 +355,7 @@ class StandbyPool:
         if not self.tmux_bin:
             return
         target = resolve_cwd(cwd)
+        ensure_server(self.socket, self.tmux_bin, self.env)
         self.tick()
         if self.warm_name and self.warm_cwd == target:
             if self.warm_proc is not None or self.has_session(self.warm_name):
@@ -614,6 +624,7 @@ class TermBridge:
             )
 
         marks.append(self.tmux_mark.encode("utf-8", errors="replace"))
+        ensure_server(self.socket, self.tmux_bin, self.env)
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         argv = [*base, "start-server", *self.pool.opts_argv, ";", "new-session", "-A", "-s", session, "-c", cwd]
         if run_cmd:

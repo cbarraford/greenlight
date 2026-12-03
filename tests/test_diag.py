@@ -573,3 +573,36 @@ def test_diag_cli_subcommands_step_privacy_and_malformed_configs(diag_env, monke
     assert diag.config_shape() == {}
     doc = diag.doctor(quick=True)
     assert isinstance(doc["checks"], list)
+
+
+def test_doctor_driver_flags_no_driver_overdue_microticks_and_stray_uitest_apps(diag_env, monkeypatch):
+    ps = ("  101 1-02:00:00 /var/folders/x/T/greenlight-uitest-bin-501/Greenlight-c014bf9a --uitest\n"
+          "  102      05:00 /var/folders/x/T/greenlight-uitest-bin-501/Greenlight-aa --uitest\n"
+          "  103   02:00:00 /bin/zsh\n"
+          "  104   03:00:00 pgrep -fl microtick.py watch\n"  # a search for the watcher isn't one
+          "  105   04:00:00 /Applications/Greenlight.app/Contents/MacOS/Greenlight --uitest\n")  # macos_app.py's
+    monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, ps, ""))
+    monkeypatch.setattr(diag.sys, "platform", "linux")  # no tmux_server check here: tests/test_tmux_server.py has it
+    (diag_env / "microticks").mkdir()
+    (diag_env / "microticks" / "a.json").write_text(json.dumps({"path": "/w", "pending": True, "due": 1000.0}))
+    (diag_env / "microticks" / "b.json").write_text(json.dumps({"path": "/v", "pending": True, "due": 1290.0}))
+    out = []
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {}, now=1400.0)
+    d = {c["check"]: c for c in out}
+    assert d["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}
+    assert d["microticks_overdue"]["n"] == 1  # 400 s late; the other is 110 s late
+    assert d["stray_uitest_apps"]["n"] == 2  # only those over an hour old
+    out.clear()
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {"t": {"enabled": True}}, now=1400.0)
+    assert {c["check"]: c for c in out}["tick_driver"]["state"] == "timer"
+    monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, "  9 01:00 /opt/homebrew/Cellar/python@3.13/3.13.1/Frameworks/Python.framework/Versions/3.13/Resources/"
+              "Python.app/Contents/MacOS/Python /h/scripts/microtick.py watch\n", ""))
+    out.clear()
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {}, now=1400.0)
+    assert {c["check"]: c for c in out}["tick_driver"]["state"] == "watch"
+    assert diag._etime_secs("1-02:03:04") == 93784 and diag._etime_secs("05:00") == 300
+    monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", ""))
+    out.clear()
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {}, now=1400.0)
+    assert not {"tick_driver", "stray_uitest_apps"} & {c["check"] for c in out}  # no process list: no verdict
