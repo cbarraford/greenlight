@@ -93,7 +93,7 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   await page.evaluate(u => { mc.ringPath("/w/billing"); dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 9));
   assert.deepEqual(await page.evaluate(() => { mc.queue(); const b = ui.dq.backName; dqClose(true); return [b, document.activeElement.dataset.name] }), ["billing", "billing"], "the queue's way back lost the waiting ring");
   await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 10));
-  assert.equal(await page.evaluate(() => { mc.openPage("auth-login"); const b = ui.page.back; closePage(); return b }), "billing", "a page's way back lost the waiting ring");
+  assert.deepEqual(await page.evaluate(() => { mc.openPage("auth-login"); const b = ui.page.back; closePage(); return [b, document.activeElement.dataset.name] }), ["billing", "billing"], "a page's way back lost the waiting ring");
   await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u); mc.paths(["/w/auth-login", "/w/search-box"], []) }, moved(SNAP, 11));
   assert.equal(await page.evaluate(() => mc.focus().path), "", "a waiting ring outlived its hex (filtered out of view)");
   await page.evaluate(() => { mc.paths(null); dispatchEvent(new Event("focus")) });

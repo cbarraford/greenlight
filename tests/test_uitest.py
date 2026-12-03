@@ -662,6 +662,7 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
     composer_keys(ui1)
     refreshed()  # the ring waits for the keys; the floor bar's way down still follows it
+    assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True  # the Basement on another workspace first
     press(ui1, "click:Floors#1@dashboard")
     landed(ui1, False, "the floor bar goes down")
     ui1.wait_for("terminal", f"{BASEMENT} && window.term.focusInfo().path === {a!r}", timeout=10)

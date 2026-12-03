@@ -3880,10 +3880,9 @@ function renderMain(){
   main.querySelectorAll(".w-log").forEach((e, i) => { if (inner[i]) e.scrollTop = inner[i] });  // ponytail: matched by order; key them if a layout ever reorders logs
   const fi = fid && document.getElementById(fid);
   if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
-  const fn = fname && main.querySelector(`:is(${NAV})[data-name="${CSS.escape(fname)}"]`);
-  if (fn && keysAway) ringLater = fname;  // the keys are elsewhere: rung once they're back
+  if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
-  else if (fn) { ui.cardBack = true; fn.focus({preventScroll: true}); ui.cardBack = false }  // no card replayed: it's the same hex
+  else if (fname) ringBack(fname, false);  // the same hex (no card replayed), never scrolled
 }
 function sheetSpec(){
   if (ui.answering && !ui.page) {
@@ -4798,7 +4797,7 @@ function dqClose(fromToggle){
   if (!ui.dq.open) return;
   clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
   ui.dq = {...ui.dq, open: false, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
-  if (backName) ringBack(backName);  // the ring, by name: a render may have rebuilt its hex
+  if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
 }
 function dqToggle(force){
