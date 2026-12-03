@@ -505,15 +505,22 @@ def _shells_first_seen(turn, now_ms):
 
 def bg_shells(lines, now_ms=None):
     """Claude ended its turn but its own background shells still run: the mode line under the input box shows "· 2 shells"
-    only while they do. The turn's "· 2 shells still running" row above the box stays in the scrollback after they end, so
-    it's never the signal, and a mode line cut short before the chip (a narrow pane) reads as no shells. It counts for
-    BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev server left running
-    doesn't read as work forever."""
+    only while they do. A narrow pane cuts that line at a word, chip and all, so when it's cut (an ellipsis, or within
+    12 columns of the rule's width) the turn's own "✻ … · 2 shells still running" row above the box decides, its
+    wrapped rows joined: Claude redraws it without the suffix once they end. A whole mode line with no chip is no shells.
+    It counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev
+    server left running doesn't read as work forever. ponytail: the turn's rows rewrap on a resize, which restarts it."""
     rows = [t for x in lines if (t := plain(str(x)).strip())]
     rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", t.replace(" ", ""))]
-    if not rules or len(rows) - rules[-1] > 10 or not any(_SHELLS_CHIP_RE.search(t) for t in rows[rules[-1] + 1:]):
+    if not rules or len(rows) - rules[-1] > 10:
         return False
     top = rules[-2] if len(rules) > 1 else rules[-1]  # the box's top rule: a draft in the box isn't the turn
+    foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
+    if not any(_SHELLS_CHIP_RE.search(t) for t in foot):
+        cut = bool(foot) and (foot[-1].endswith("…") or len(foot[-1]) > width - 12)  # the mode line: a status line runs wide anyway
+        turn = max((i for i in range(top) if rows[i].startswith("✻")), default=top)
+        if not cut or not re.search(r"·\s*\d+ shells? still running\b", " ".join(rows[turn:top])):
+            return False
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     return now_ms - _shells_first_seen("\n".join(rows[max(0, top - 8):top]), now_ms) < BG_SHELLS_MAX_H * 3_600_000
 
