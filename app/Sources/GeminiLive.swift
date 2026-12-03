@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: Gemini Live: Google's full-duplex voice model, the other voice that can hold voice mode's conversation (#333)
 //
-// gemini-4-live over the Live API's WebSocket (BidiGenerateContent), on the same socket as GPT-Live. It hears the mic (16 kHz), takes
+// gemini-4-live over the Live API's WebSocket (BidiGenerateContent), on the same socket code as GPT-Live (LiveVoice). It hears the mic (16 kHz), takes
 // the turns and hands each request to Chief through a NON_BLOCKING tool call (ask_chief); Chief's lines go back as that call's
 // responses, to be read exactly. Measured 2026-12-02 against gemini-4-live (a raw socket, a `say`-made question):
 // - it called ask_chief for the question with the user's words as `request`, and its input transcript came in the same batch;
@@ -44,10 +44,7 @@ func geminiSetup(voice: String, instructions: String = geminiRule, tools: Bool =
 }
 /// Chief's lines as a response to the hand-off they answer, read once it's quiet; `last` closes the call.
 func geminiRead(_ call: String, _ text: String, last: Bool) -> [String: Any] {
-    var t = text  // no say tag of its own, even one a strip would make (</s</say>ay>), so the block ends only where it should
-    while let r = t.range(of: #"<\s*/?\s*say\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) { t.replaceSubrange(r, with: "") }
-    return geminiResponse(call, "Say the following aloud exactly as written, word for word, without an introduction or explanation. "
-                            + "Punctuation and symbols are for phrasing; never read them out: <say>\(t)</say>", scheduling: "WHEN_IDLE", more: !last)
+    geminiResponse(call, sayExactly(text), scheduling: "WHEN_IDLE", more: !last)
 }
 /// Closes a hand-off nothing will answer (a voice command, a muted turn, a reply already read): nothing is said.
 func geminiDone(_ call: String) -> [String: Any] { geminiResponse(call, "", scheduling: "SILENT", more: false) }
@@ -108,7 +105,7 @@ struct LiveAPI {
     let bye: String?  // sent before the close frame
     let waitsForStart: Bool  // nothing but the hello goes before .started
     let previewKick: [String: Any]?  // what makes Settings' preview speak
-    let key: () -> String?, keyNote: String, env: EnvKey  // the key, where to set it, and the variable it comes from without one
+    let key: () -> String?, env: EnvKey  // the key, and the variable it comes from without one
     var voice: String { ud.string(forKey: voiceKey).flatMap { voices.contains($0) ? $0 : nil } ?? defaultVoice }
     var aKey: String { ("AEIOU".contains(keyName.first ?? "x") ? "an " : "a ") + keyName + " key" }
     static func of(_ kind: String) -> LiveAPI? { [openAI, gemini].first { $0.kind == kind } }
@@ -121,7 +118,7 @@ struct LiveAPI {
         hello: { v, p, _ in liveStart(voice: v, instructions: p ? livePreviewRule : liveRule) }, audio: { ["type": "session.input_audio.append", "audio": $0] },
         read: { d, t, _ in liveRead(d, t) }, done: nil, events: { [liveEvent($0)].filter { $0 != .other } }, closed: { _, _ in nil },
         bye: #"{"type":"session.close"}"#, waitsForStart: false, previewKick: nil,
-        key: { openAIKey() }, keyNote: "Set key… above, or export OPENAI_API_KEY and relaunch", env: openAIEnv)
+        key: { openAIKey() }, env: openAIEnv)
     /// Voices: Google's 30 named presets, every one in the Live API's voice list (GET /v1beta/voices, 2,150 in all) on 2026-12-02.
     static let gemini = LiveAPI(
         kind: "gemini", name: "Gemini Live", keyName: "Gemini", model: "gemini-4-live", host: "generativelanguage.googleapis.com",
@@ -135,6 +132,6 @@ struct LiveAPI {
         read: { geminiRead($0, $1, last: $2) }, done: geminiDone, events: geminiEvents, closed: geminiClosed,
         bye: nil, waitsForStart: true,
         previewKick: ["clientContent": ["turns": [["role": "user", "parts": [["text": "Say exactly: \(livePreviewLine)"]]]], "turnComplete": true]],
-        key: { geminiKey() }, keyNote: "Set key… above, or export GEMINI_API_KEY and relaunch", env: geminiEnv)
+        key: { geminiKey() }, env: geminiEnv)
 }
 let geminiPreviewRule = "You are a voice preview. When asked to say a line, say exactly that line, nothing else, then stay silent."

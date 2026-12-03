@@ -247,10 +247,13 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     answer("The build is green.")
     spin(3) { c.run?.handOff == "call_C" && responses(n).count >= 3 }
     answer("43 merged.")
+    spin(0.3)
+    let heldForCue = responses(n).count == 3  // C's answer waits until it has begun B's
+    v.onLive(.said("The build is green."))
     spin(3) { responses(n).count >= 4 }
     let flow = ids(n), said = texts(n)
     check("gemini: each spoken turn is queued with its own call; one asked mid-answer closes the answer's call, and each queued turn is read under its own, in order (\(queued); \(flow))",
-          callAQueued && queued == ["And the build?@call_B", "And 43?@call_C"]
+          callAQueued && heldForCue && queued == ["And the build?@call_B", "And 43?@call_C"]
           && flow == ["call_A/WHEN_IDLE/more", "call_A/SILENT/last", "call_B/WHEN_IDLE/last", "call_C/WHEN_IDLE/last"])
     check("gemini: what's read is each turn's own answer, wrapped to be said word for word (\(said))",
           said.contains("<say>Merge request 42 is green.</say>") && said.contains("<say>The build is green.</say>") && said.contains("<say>43 merged.</say>") && !said.contains("waits on one review"))
@@ -320,7 +323,7 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     let reqs1 = fake.seen.requests.count
     ask("call_K", "Long question?")
     spin(3) { chief.count == 1 }
-    c.run = nil; c.queue = []; chief = []  // as Clear leaves Core: the turn's late events are dropped
+    c.clear(); chief = []  // Clear: the turn's late events are dropped
     v.say("A notice after Clear.")
     v.onLive(.goAway)
     spin(5) { fake.seen.requests.count > reqs1 }
@@ -373,8 +376,7 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     v.onLive(.said("Nothing to undo."))
     v.onLive(.heard(" Cancel me?")); v.onLive(.asked("call_X", "Cancel me?")); v.onLive(.cancelled("call_X"))
     spin(1.5)
-    let cancelled = chief.isEmpty && c.queue.isEmpty && ids(n) == undo
-    v.heard = ""
+    let cancelled = chief.isEmpty && c.queue.isEmpty && ids(n) == undo && v.heard.isEmpty  // its words aren't your next turn's
     v.onLive(.asked("call_L", "Late?"))
     spin(0.6)
     v.onLive(.heard(" Late words?"))
@@ -385,14 +387,93 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     check("gemini: \"undo\" with nothing to undo goes to Chief under its call (\(undo)); a cancelled call goes nowhere (\(cancelled)); words heard after the call still make it (\(late))",
           undoToChief && undo == ["call_U/WHEN_IDLE/last"] && cancelled && late)
 
-    // dropped with no warning: the same conversation on a new connection; dropped again within a minute, voice mode stops and says why
     v.onLive(.said("On time."))
-    v.lastResume = .distantPast
+
+    // three turns back to back, the middle one answered in one batch: the third's lines wait until it has begun the second's
+    n = fake.seen.frames.count
+    ask("call_P1", "First?"); spin(3) { chief.count == 1 }
+    ask("call_Q1", "Second?"); spin(3) { c.queue.count == 1 }
+    ask("call_R1", "Third?"); spin(3) { c.queue.count == 2 }
+    answer("First answer.")
+    spin(3) { c.run?.handOff == "call_Q1" }
+    answer("Queue two done.")
+    spin(3) { c.run?.handOff == "call_R1" && responses(n).count == 2 }
+    stream("Arr one. Arr")
+    spin(0.5)
+    let heldR = ids(n)
+    v.onLive(.said("Queue two done."))
+    spin(3) { responses(n).count == 3 }
+    v.onLive(.said("Arr one."))
+    answer("Arr one. Arr two.")
+    spin(3) { responses(n).count == 4 }
+    v.onLive(.said("Arr two."))
+    check("gemini: a turn's first lines wait until it has begun the last batch of the turn before (\(heldR); \(ids(n)))",
+          heldR == ["call_P1/SILENT/last", "call_Q1/WHEN_IDLE/last"] && ids(n).suffix(2) == ["call_R1/WHEN_IDLE/more", "call_R1/WHEN_IDLE/last"])
+
+    // a tail whose call Google cancelled meanwhile isn't sent; a new request drops what's still to be read, as GPT-Live does (a finished
+    // turn's tail too: its call closes); "stop" with a finished turn's tail waiting closes its call, so a move isn't held up
+    n = fake.seen.frames.count
+    ask("call_P3", "First?"); spin(3) { chief.count == 1 }
+    ask("call_Q3", "Second?"); spin(3) { c.queue.count == 1 }
+    answer("First answer.")
+    spin(3) { c.run?.handOff == "call_Q3" }
+    stream("Bee one. Bee")
+    spin(3) { responses(n).count == 2 }
+    answer("Bee one. Bee two.")
+    spin(0.3)
+    v.onLive(.cancelled("call_Q3"))
+    v.onLive(.said("Bee one."))
+    spin(0.5)
+    let cancelledTail = !ids(n).contains("call_Q3/WHEN_IDLE/last")
+    n = fake.seen.frames.count
+    ask("call_P4", "First?"); spin(3) { chief.count == 1 }
+    ask("call_Q4", "Second?"); spin(3) { c.queue.count == 1 }
+    ask("call_R4", "Third?"); spin(3) { c.queue.count == 2 }
+    answer("First answer.")
+    spin(3) { c.run?.handOff == "call_Q4" }
+    stream("Bee one. Bee")
+    spin(3) { responses(n).count == 2 }
+    answer("Bee one. Bee two.")
+    spin(3) { c.run?.handOff == "call_R4" }
+    ask("call_S4", "Fourth?"); spin(3) { c.queue.count == 1 }
+    v.onLive(.said("Bee one."))
+    spin(0.5)
+    let droppedTail = ids(n).contains("call_Q4/SILENT/last") && !ids(n).contains("call_Q4/WHEN_IDLE/last") && ids(n).contains("call_R4/SILENT/last")
+    answer("Arr.")
+    spin(3) { c.run?.handOff == "call_S4" }
+    stream("Ess one. Ess")
+    spin(3) { ids(n).contains("call_S4/WHEN_IDLE/more") }
+    answer("Ess one. Ess two.")
+    spin(0.3)
+    ask("call_stop", "stop")
+    spin(3) { !v.calls.contains("call_S4") }
+    let stopClosed = !v.calls.contains("call_S4") && v.reads.isEmpty && !ids(n).contains("call_S4/WHEN_IDLE/last")
+    check("gemini: a cancelled call's tail goes nowhere (\(cancelledTail)); a new request drops the last one's tail and closes its call (\(droppedTail)); \"stop\" closes a finished turn's waiting call (\(stopClosed); \(ids(n)))",
+          cancelledTail && droppedTail && stopClosed)
+
+    // a mute and unmute while it waits for your words: the call is the muted turn's, and what you say next is your next turn's
+    v.onLive(.said("Ess one.")); spin(0.3)
+    n = fake.seen.frames.count
+    v.onLive(.asked("call_M", "Muted?"))
+    spin(0.1)
+    v.setMicMuted(true); v.setMicMuted(false)
+    spin(0.5)
+    v.onLive(.heard(" New words?"))
+    spin(1.5)
+    let mutedTurn = ids(n) == ["call_M/SILENT/last"] && chief.isEmpty && v.heard == "New words?"
+    check("gemini: a mute while it waits for your words leaves the call to the muted turn (\(ids(n)), heard \(v.heard))", mutedTurn)
+    v.heard = ""
+
+    // dropped with no warning (a minute after its last unplanned move; planned ones don't count): the same conversation on a new
+    // connection, and answers to what you asked before stay on screen; dropped again within a minute, voice mode stops and says why
+    ask("call_N", "Pending?"); spin(3) { chief.count == 1 }
     let reqs2 = fake.seen.requests.count
+    ask("call_lost", "Lost question?")  // its connection drops before its hand-off: its words aren't the next request's
     fake.push(wsFrame(0x8, Data([0x03, 0xF3]) + Data("Internal error.".utf8), mask: nil))
     spin(5) { fake.seen.requests.count > reqs2 }
     spin(0.5)
-    let survived = v.on
+    answer("Late answer.")
+    let survived = v.on && c.msgs.contains { $0.text.hasPrefix("Gemini Live reconnected: answers still coming") } && v.heard.isEmpty && c.queue.isEmpty
     fake.push(wsFrame(0x8, Data([0x03, 0xF3]) + Data("You exceeded your current quota.".utf8), mask: nil))
     spin(5) { !v.on }
     let why = c.msgs.last { $0.text.hasPrefix("Voice mode stopped") }?.text ?? "-"
