@@ -268,14 +268,12 @@ def run_in_group(cmd, timeout=None, **kw):
 
 
 def _stop_group(p, grace=5):
-    """SIGTERM the process group first (node closes its browsers, a runner stops its jobs), SIGKILL it after `grace` s."""
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(p.pid, signal.SIGTERM)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        p.wait(grace)
+    """Stop a gate's whole tree: SIGTERM first (node closes its browsers, a runner stops its jobs), SIGKILL after `grace`.
+    The tree is taken before any signal: a descendant in a session of its own (Playwright's browsers) is outside the
+    group, and once its parent dies nothing links it to the gate any more. The group's SIGKILL catches what came later."""
+    _stop_trees([p], grace)
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(p.pid, signal.SIGKILL)
-    p.wait()
 
 
 def _tree(pid):

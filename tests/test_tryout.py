@@ -529,20 +529,28 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     slow = tmp_path / "slow-tests"
     slow.mkdir()
     jobpid = tmp_path / "job.pid"
-    (slow / "test_slow.py").write_text(f"import os, time\nopen({str(jobpid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    detpid = tmp_path / "detached.pid"  # the job's child in a session of its own, as Playwright starts its browsers
+    (slow / "test_slow.py").write_text(
+        f"import os, subprocess, time\nopen({str(jobpid)!r}, 'w').write(str(os.getpid()))\n"
+        f"c = subprocess.Popen(['sleep', '60'], start_new_session=True)\nopen({str(detpid)!r}, 'w').write(str(c.pid))\n"
+        "time.sleep(60)\n")
     runner = [sys.executable, str(SCRIPTS / "run_py_tests.py"), "--tests-dir", str(slow), "--jobs", "1"]
     with mock.patch.dict(os.environ, {"GREENLIGHT_TEST_LOCK": "held"}):
         nested = tryout._run_gate_cmd(repo, "nested", runner, timeout=8)
     assert nested["rc"] == 124 and jobpid.read_text().strip().isdigit()
     assert _gone(int(jobpid.read_text())), "the runner's test job outlived the gate's timeout"
     assert "stopped while running:" in nested["detail"] and "test_slow.py" in nested["detail"], nested["detail"]
+    # the group's SIGTERM kills the job and its detached child is reparented away: only the gate's snapshot finds it
+    assert _gone(int(detpid.read_text())), "a detached child outlived the gate's timeout"
     # the same through the cancellable path (several gates at once, fail-fast): SIGTERM first there too
     import threading
 
     jobpid.unlink()
+    detpid.unlink()
     with mock.patch.dict(os.environ, {"GREENLIGHT_TEST_LOCK": "held"}):
         par = tryout._run_gate_cmd(repo, "nested-par", runner, timeout=8, cancel_event=threading.Event())
     assert par["rc"] == 124 and par["timed_out"] and _gone(int(jobpid.read_text()))
+    assert _gone(int(detpid.read_text())), "a detached child outlived the cancellable gate's timeout"
     assert "stopped while running:" in par["detail"] and "test_slow.py" in par["detail"], par["detail"]
     # output that isn't valid UTF-8 (a cut-off character) is a failure with its tail, not a crash
     bad = tryout._run_gate_cmd(repo, "bad-utf8", [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b'ok \\xe2\\x9c'); sys.exit(1)"])
