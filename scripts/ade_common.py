@@ -477,13 +477,13 @@ def screen_state(lines, _ask_checked=False):
 BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work this long after its shells were first seen,
 # then done; the shells' own pids would tell a server from a slow test run if 2h proves wrong
 _SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
-_TURN_END_RE = re.compile(r"^\S\s+\S.* for \d")  # "✻ Cooked for 14s · done 11:52 AM · 2 shells still running"
 
 
 def _shells_first_seen(turn, now_ms):
-    """When this turn's shells were first seen running (ms), in bg-shells.json under a hash of its turn-end row: a new turn
-    has a new row and its own clock, and an unchanged screen keeps its first sighting however many days it sits there.
-    An entry not seen for a day goes; one still on screen is touched hourly."""
+    """When this turn's shells were first seen running (ms), in bg-shells.json under a hash of the turn (the output rows
+    above the input box): a new turn, or another agent, shows other rows and has its own clock, and an unchanged screen
+    keeps its first sighting however long nobody looks. ponytail: an entry goes after 30 days, so a screen untouched that
+    long reads as working for one more BG_SHELLS_MAX_H."""
     f, key = GOALS.with_name("bg-shells.json"), hashlib.sha256(turn.encode()).hexdigest()[:16]
     try:
         with locked(f):
@@ -491,18 +491,16 @@ def _shells_first_seen(turn, now_ms):
                 raw = json.loads(f.read_text())
             except (OSError, ValueError):
                 raw = {}
-            raw = raw if isinstance(raw, dict) else {}
-            seen = {k: v for k, v in raw.items()
-                    if isinstance(v, list) and len(v) == 2 and all(isinstance(x, int) for x in v) and now_ms - v[1] < 86_400_000}
-            first, last = seen.get(key, [now_ms, None])
-            if last is None or now_ms - last >= 3_600_000 or seen.keys() != raw.keys():
-                seen[key] = [first, now_ms]
+            seen = {k: v for k, v in (raw if isinstance(raw, dict) else {}).items()
+                    if isinstance(v, int) and now_ms - v < 30 * 86_400_000}
+            if key not in seen:
+                seen[key] = now_ms
                 tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(seen))
                 os.replace(tmp, f)
     except OSError:  # no writable home: no clock, the chip alone counts
         return now_ms
-    return first
+    return seen[key]
 
 
 def bg_shells(lines, now_ms=None):
@@ -512,12 +510,12 @@ def bg_shells(lines, now_ms=None):
     BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev server left running
     doesn't read as work forever."""
     rows = [t for x in lines if (t := plain(str(x)).strip())]
-    rule = max((i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╰╯]{3,}", t.replace(" ", ""))), default=-1)
-    if rule < 0 or len(rows) - rule > 10 or not any(_SHELLS_CHIP_RE.search(t) for t in rows[rule + 1:]):
+    rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", t.replace(" ", ""))]
+    if not rules or len(rows) - rules[-1] > 10 or not any(_SHELLS_CHIP_RE.search(t) for t in rows[rules[-1] + 1:]):
         return False
-    turn = next((t for t in reversed(rows[:rule]) if _TURN_END_RE.match(t)), None) or "\n".join(rows[:rule])  # no turn row: the screen
+    top = rules[-2] if len(rules) > 1 else rules[-1]  # the box's top rule: a draft in the box isn't the turn
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    return now_ms - _shells_first_seen(turn, now_ms) < BG_SHELLS_MAX_H * 3_600_000
+    return now_ms - _shells_first_seen("\n".join(rows[max(0, top - 8):top]), now_ms) < BG_SHELLS_MAX_H * 3_600_000
 
 
 def agent_state(lines, agent=""):

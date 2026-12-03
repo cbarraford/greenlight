@@ -317,9 +317,17 @@ def test_claude_waiting_on_its_background_shells_is_working(gl_home):
     for t in (2 * h, 3 * h, 24 * h, 26 * h, 48 * h):
         assert not ade_common.bg_shells(live, t), t
     assert ade_common.bg_shells(_bg_screen("1:52 PM"), 48 * h)  # a new turn, its own clock
-    # no turn-end row on screen: the screen above the box is the turn, capped the same way
+    # another agent whose turn ended the same minute after the same time: its own output, its own clock
+    other = ["⏺ Started the dev server on :3000.", *live[1:]]
+    assert ade_common.bg_shells(other, 48 * h) and not ade_common.bg_shells(other, 50 * h)
+    # nobody looked for two days: still the first sighting's clock, never re-armed
+    quiet = ["⏺ Watching the deploy.", *live[1:]]
+    assert ade_common.bg_shells(quiet, h) and not ade_common.bg_shells(quiet, 49 * h)
+    # no turn-end row on screen: the output above the box is the turn, capped the same way; a draft in the box isn't
     no_row = [r for r in live if "Cooked" not in r]
     assert ade_common.bg_shells(no_row, 0) and not ade_common.bg_shells(no_row, 2 * h) and not ade_common.bg_shells(no_row, 24 * h)
+    drafted = [("❯ how are the runs looking?" if r == "❯ " else r) for r in no_row]
+    assert not ade_common.bg_shells(drafted, 2 * h)
     stored = (gl_home / "bg-shells.json").read_text()
     assert "Cooked" not in stored and "widgets" not in stored  # hashes only, never screen text
     # the chip only counts under the box, and a subagent tray's "waiting on 1 shell" isn't it
