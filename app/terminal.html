@@ -3151,6 +3151,8 @@ function palette(open = $("pal").hidden){
   if (!open) return cur && cur.focus.t.focus();
   Object.assign(pal, {scope: "all", act: false}); $("pq").value = ""; palRender(); $("pq").focus();
 }
+// ghostty-web's focus() (and open()) focuses the terminal again a tick later: a pane just made can take it back after the palette opened, and your keys go to its shell
+addEventListener("focusin", e => { if (!$("pal").hidden && e.target.closest?.(".t")) $("pq").focus() });
 function palAll(){
   const strip = setTabs(cur), ws = visTrees().map(w => { const b = !w.dir && badge(w);
     return {kind: "ws", group: b?.[1] === "o" ? "needs" : "ws", main: w.name, sub: [projOf(w)?.name || w.project, w.branch].filter(Boolean).join(" · "),

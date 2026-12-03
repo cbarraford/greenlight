@@ -1789,6 +1789,7 @@ test("⌘⇧P: the repo's .greenlight.json commands; a shell one runs in a new t
   await page.evaluate(() => openWs("/w/fix-login"));
   await page.keyboard.press("Meta+Shift+p");
   assert.equal(await page.evaluate(() => !$("pal").hidden && pal.act), true, "it opens on the actions");
+  assert.equal(await page.evaluate(async () => { cur.focus.t.focus(); await new Promise(r => setTimeout(r, 30)); return document.activeElement.id }), "pq", "a terminal's late self-focus doesn't take your keys from the palette");
   const cmds = await page.evaluate(() => pal.items.filter(x => x.where === "Commands").map(x => [x.main, x.sub, x.side]));
   assert.deepEqual(cmds, [["Run tests", "make test", "Run in new tab"], ["Ask for review", "review this\nplease\x1b[201~\x07", "Paste into Claude"]], "only well-formed entries");
   assert.match(await page.textContent("#pres .gh.g-act:has-text('Commands')"), /from widgets\/\.greenlight\.json/, "the group says where they came from");
