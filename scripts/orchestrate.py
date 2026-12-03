@@ -303,7 +303,7 @@ def brief(r, card, handoff=""):
     body = None
     if (kind := FIX_KIND.get(nxt["step"])) and mr:
         import dash  # noqa: PLC0415 - the dashboard's own buttons' prompts, the user's per-repo ones included
-        body = next((m.get("auto") or m["prompt"] for m in dash.moves(r, full_send=fullsend.is_member(r)) if m["kind"] == kind), None)
+        body = next((_fix_prompt(r, m) for m in dash.moves(r, full_send=fullsend.is_member(r)) if m["kind"] == kind), None)
         if body is not None and nxt.get("cascade") == "rebase":
             body = f"Stack cascade rebase: {nxt['action']}\nRun that rebase command (do not merge) so the merged parent's commits are dropped cleanly.\n\n{body}"
     if body is None:
@@ -330,7 +330,12 @@ def brief(r, card, handoff=""):
             extra += "".join(f"\nVerification defect: {d}" for d in (v.get("defects") or [])[:10])
             extra += "".join(f"\nCould not prove: {u}" for u in (v.get("unproven") or [])[:10])
             extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
-            extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
+            if v.get("push"):
+                import dash  # noqa: PLC0415
+                extra += (f"\nPush those commits as they are; change no code unless the gate blocks it.{dash.PUSH_RULE}"
+                          " A fresh verifier checks the new head. Don't record a verdict yourself.")
+            else:
+                extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
                             lifecycle=doc.get("file") or "(no MR: free-form goal)", custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
@@ -346,6 +351,21 @@ def brief(r, card, handoff=""):
                  f"> {q}\nIf the user's answer isn't in this brief, ask it again and stop; don't guess.")
     return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
+
+
+NO_PUSH = "Don't push, post, resolve or retry anything until I say so."
+
+
+def _fix_prompt(r, m):
+    """A fix move's prompt for an unattended dispatch. With no Auto-run gate picked, the bundled prompt says not to push,
+    so the fix stayed local and the verifier after it found the PR head behind: push via the gate when the fix is
+    committed instead, unless the goal says hold."""
+    if m.get("auto") or m["kind"] not in ("ci", "conflicts", "threads") or held(r):
+        return m.get("auto") or m["prompt"]
+    import dash  # noqa: PLC0415
+    ok = ("Push via the gate when the fix is committed" + (" (add `--force-with-lease` after a rebase)" if m["kind"] == "conflicts" else "")
+          + "." + dash.PUSH_RULE + " Don't post, resolve or retry anything until I say so.")
+    return m["prompt"].replace(NO_PUSH, ok) if NO_PUSH in m["prompt"] else f"{m['prompt']}\n\n{ok}"
 
 
 def _tryout_prebake_context(r):
@@ -420,6 +440,33 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
     if extra:  # not in the commit, but the gate saw them: a scratch file can be what failed
         res["failed"] = {**res["failed"], "untracked": extra[:10] + (["…"] if len(extra) > 10 else [])}
     return res
+
+
+def local_ahead(r):
+    """(commits, clean) when the workspace's branch is strictly ahead of the PR head, else None (at it, behind, diverged,
+    or the head isn't here). A verifier pinned to the PR head can't see those commits, so they're pushed first.
+    Clean means no uncommitted edits to tracked files: those may be work in progress, so neither runs."""
+    path, sha = r.get("path"), (r.get("mr") or {}).get("sha")
+    if not path or not sha or not os.path.isdir(path):
+        return None
+    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
+    try:
+        n = git("rev-list", "--count", f"{sha}..HEAD")
+        if n.returncode or not int(n.stdout) or git("merge-base", "--is-ancestor", sha, "HEAD").returncode:
+            return None
+        st = git("status", "--porcelain", "--untracked-files=no")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return int(n.stdout), st.returncode == 0 and not st.stdout.strip()
+
+
+def as_push_turn(r, n):
+    """The row as the builder's turn to push its n committed commits: no verifier runs on a stale PR head."""
+    mr = r.get("mr") or {}
+    v = {"phase": "fix", "push": n,
+         "defects": [f"this branch is {n} commit{'s' * (n != 1)} ahead of the PR head {(mr.get('sha') or '')[:12]}; the PR doesn't have them yet"]}
+    nxt = {**(r.get("next") or {}), "action": f"Push the {n} local commit{'s' * (n != 1)} via the gate (no verifier ran)"}
+    return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
 def as_builder_fix(r, res):
@@ -2038,7 +2085,11 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         gate = None
         tryout_failed: list[str] = []
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
-            if gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
+            if ahead := local_ahead(r):  # unpushed commits: the builder pushes them first, never a verifier on the old head
+                if not ahead[1]:
+                    return [f"left {name}: unpushed commits and uncommitted edits; no push or verifier until the tree is clean"]
+                r = as_push_turn(r, ahead[0])
+            elif gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
                 r = as_builder_fix(r, gate)
             elif prebake := prebake_tryout(r):
                 pb = prebake["bundle"]
@@ -2073,7 +2124,9 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
         agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
         if agent:
-            if gate:
+            if pushes := ((r.get("mr") or {}).get("verify") or {}).get("push"):
+                dispatch_desc = f"push {pushes} local commit{'s' * (pushes != 1)} via the gate (no verifier)"
+            elif gate:
                 dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
             elif tryout_failed:
                 dispatch_desc = f"fix tryout gate {tryout_failed[0]} (no verifier)"

@@ -8,7 +8,7 @@ Diff-triggered reliability checklist (run every item whose trigger matches the d
 {checklist}
 
 1. Scope, tier, and scenarios.
-   - `git fetch`; confirm this checkout is at {sha} with a clean tree (stop and say so if not).
+   - `git fetch`. If this checkout isn't at {sha} with a clean tree, never ask which commit and never reset or edit it: `d=$(mktemp -d) && git worktree add --detach "$d" {sha}`, run every step below in `$d`, and `git worktree remove --force "$d"` when done, pass or fail.
    - Read the goal/description and `git diff origin/{target}...{sha}`.
    - Run `python3 ~/.claude/skills/greenlight/scripts/tryout.py plan --base origin/{target} --json` to classify the diff tier, required hard gates, and any pinned acceptance scenarios (`lifestage.py scenarios`). Every matched checklist trigger and pinned scenario is mandatory.
 

@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import time
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -731,3 +732,107 @@ def test_a_failing_gates_own_output_isnt_blamed_as_a_scratch_file(branch, gl_hom
     res = orchestrate.local_gate_failure(_row(branch))
     assert res["failed"]["name"] == "unit" and "untracked" not in res["failed"]
     assert "report.xml" not in local_gates.failure_text(res)
+
+
+# ---- orchestrate.py: a verifier never runs on a PR head the workspace is already past
+
+
+def _act_verified(r, agents=()):
+    """act_one's real dispatch path for a `verified` row; returns (out, launched [(agent, prompt)])."""
+    launched = []
+    live = {"worktreeId": r["id"], "branch": "feat", "linkedPR": 1, "comment": "", "agents": list(agents)}
+    with mock.patch.object(orchestrate, "live_worktree", return_value=live), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), \
+            mock.patch.object(greenlight, "note"), \
+            mock.patch.object(orchestrate, "prebake_tryout", return_value=None), \
+            mock.patch.object(orchestrate, "launch", side_effect=lambda a, w, p: launched.append((a, p))):
+        out = orchestrate.act_one(r, r["name"], {"do": "dispatch", "sig": orchestrate.sig(r)}, {})
+    return out, launched
+
+
+def _commit_ahead(branch, name="more.py"):
+    (branch / "scripts").mkdir(exist_ok=True)
+    (branch / "scripts" / name).write_text("y = 2\n")
+    _git(branch, "add", "-A")
+    _git(branch, "commit", "-q", "-m", "fix")
+
+
+def test_local_ahead_is_strict(branch):
+    r = _row(branch)
+    assert orchestrate.local_ahead(r) is None  # at the PR head
+    _commit_ahead(branch)
+    assert orchestrate.local_ahead(r) == (1, True)
+    (branch / "scripts" / "tool.py").write_text("x = 3\n")
+    assert orchestrate.local_ahead(r) == (1, False)  # a tracked edit is work in progress
+    _git(branch, "checkout", "-q", "--", ".")
+    (branch / "scratch.txt").write_text("report\n")
+    assert orchestrate.local_ahead(r) == (1, True)  # an untracked file isn't: the gate itself says if it's in the way
+    assert orchestrate.local_ahead({**r, "mr": {**r["mr"], "sha": "0" * 40}}) is None  # the head isn't here
+    _git(branch, "reset", "-q", "--hard", "HEAD~2")
+    assert orchestrate.local_ahead(r) is None  # behind the PR head
+
+
+def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(branch, gl_home, monkeypatch):
+    _lifecycle(gl_home, "- `unit` — `false`")  # gates judge the PR head; never reached here
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    _commit_ahead(branch)
+    ws_state.observe(r)
+    out, launched = _act_verified(r)
+    assert out and "push 1 local commit via the gate (no verifier)" in out[0], out
+    (_, prompt), = launched
+    assert "Push the 1 local commit via the gate (no verifier ran)" in prompt and "gate push --execute" in prompt
+    assert "Push a fix as a new commit" not in prompt and "independent verifier" not in prompt
+    assert ws_state.load("v")["dispatches"][0]["agent"] == "claude"
+
+
+def test_verified_dispatch_does_nothing_when_ahead_and_dirty(branch, gl_home, monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    r = _row(branch)
+    _commit_ahead(branch)
+    (branch / "scripts" / "tool.py").write_text("x = 3\n")
+    ws_state.observe(r)
+    out, launched = _act_verified(r)
+    assert out == ["left v: unpushed commits and uncommitted edits; no push or verifier until the tree is clean"]
+    assert launched == [] and ws_state.load("v")["dispatches"] == []
+
+
+def test_verified_dispatch_does_nothing_while_an_agent_works(branch, gl_home, monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    r = _row(branch)
+    _commit_ahead(branch)
+    ws_state.observe(r)
+    out, launched = _act_verified(r, agents=[{"state": "working", "type": "claude"}])
+    assert launched == [] and out and "agent started" in out[0], out
+
+
+def test_verified_dispatch_still_verifies_a_diverged_branch(branch, gl_home, monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    r = _row(branch)
+    _git(branch, "reset", "-q", "--hard", "HEAD~1")
+    _commit_ahead(branch)  # local history rewritten: not a plain push, so the verifier checks the PR head in its own checkout
+    ws_state.observe(r)
+    out, launched = _act_verified(r)
+    assert launched and "push" not in out[0] and "independent verifier" in launched[0][1], out
+
+
+def test_fix_briefs_push_via_the_gate_unless_the_goal_holds(branch, gl_home):
+    r = _row(branch, step="ci_green", pipeline="failed")
+    ws_state.observe(r)
+    card = ws_state.load("v")
+    text = orchestrate.brief(r, card)
+    assert "until I say so" in text and orchestrate.NO_PUSH not in text
+    assert "Push via the gate when the fix is committed." in text and "gate push --execute" in text
+    hr = {**r, "goal": "Merge #1: tool (hold)", "comment": "Merge #1: tool (hold)"}
+    hr.pop("_intents", None)  # brief() cached the first row's read of its goal
+    held = orchestrate.brief(hr, card)
+    assert orchestrate.NO_PUSH in held and "Push via the gate" not in held
+    conflicts = orchestrate.brief({**_row(branch, step="no_conflicts", conflicts=True)}, card)
+    assert "Push via the gate when the fix is committed (add `--force-with-lease` after a rebase)." in conflicts
+
+
+def test_verify_prompt_checks_out_the_pinned_sha_instead_of_asking():
+    text = (Path(orchestrate.__file__).resolve().parents[1] / "prompts" / "verify.md").read_text()
+    assert "stop and say so if not" not in text
+    assert "never ask which commit" in text and 'git worktree add --detach "$d" {sha}' in text and "git worktree remove" in text
