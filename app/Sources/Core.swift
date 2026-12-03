@@ -454,8 +454,7 @@ final class Core: ObservableObject {
     }
 
     var modelName: String { availableModels.first { $0.1 == model }?.0 ?? models.first { $0.1 == model }?.0 ?? model }
-    var recorder: AVAudioRecorder?
-    var meter: Timer?
+    var recorder: Dictation?
     var shortcut: String { shortcutName(voiceMods, voiceKey) }
     var popoverShown: () -> Bool = { false }  // the chat visible and in front
     @Published var chatOut = ud.bool(forKey: "chatOut") { didSet { ud.set(chatOut, forKey: "chatOut") } }  // in its own window, not the right pane
@@ -834,30 +833,20 @@ final class Core: ObservableObject {
             self.startingVoice = false
             guard self.recording == nil, !self.transcribing else { return }
             guard ok else { return self.msgs.append(Msg(.note, "Microphone access is off: System Settings → Privacy & Security → Microphone → Greenlight.")) }
-            let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1,
-                                           AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
-            guard let r = try? AVAudioRecorder(url: voiceFile, settings: settings), r.record() else {
-                return self.msgs.append(Msg(.note, "Couldn't start the microphone."))
-            }
-            r.isMeteringEnabled = true
-            self.recorder?.stop()
-            self.recorder = r
+            guard let d = Dictation(meter: { [weak self] l in if let self, self.recording != nil { self.levels = Array(self.levels.dropFirst()) + [l] } }, lost: { [weak self] in
+                guard let self, self.recording != nil else { return }
+                self.msgs.append(Msg(.note, "Dictation stopped: the microphone changed and didn't come back. Here's what it heard until then."))
+                self.stopVoice()
+            }) else { return self.msgs.append(Msg(.note, "Couldn't start the microphone.")) }
+            self.recorder = d
             self.recording = Date()
-            self.meter?.invalidate()
-            self.meter = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self, weak r] _ in
-                guard let r else { return }
-                r.updateMeters()
-                self?.levels = Array((self?.levels ?? []).dropFirst()) + [max(0, min(1, (r.averagePower(forChannel: 0) + 50) / 45))]
-            }
         }}
     }
 
     func stopVoice() {
         startingVoice = false
-        recorder?.stop()
+        recorder?.stop()  // the WAV is whole before transcribe reads it
         recorder = nil
-        meter?.invalidate()
-        meter = nil
         recording = nil
         levels = levels.map { _ in 0 }
         transcribing = true

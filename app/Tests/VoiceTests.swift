@@ -1375,3 +1375,104 @@ func runTranscriptTests(check: (String, Bool) -> Void) {
           && heard([("Hello there", false, false), ("", false, true)]) == "Hello there" && heard([("Hello", false, false), (" ", true, false)]) == "Hello")
     check("dictation: nothing heard is empty", heard([("", false, false), (" ", false, true)]).isEmpty)
 }
+
+/// Settings › Chat & voice › Microphone & speakers: the saved pick, its route as devices come and go, voice mode's restart when a pick moves, and the pin
+/// on a real engine (test_uitest.py screenshots the pane). The device list is AudioDevices.fake under --unittest; `ud` is its own suite.
+func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
+    let usb = AudioDevice(uid: "test-usb", name: "USB Headset"), list = AudioDevices.shared.list(.input)
+    check("audio devices: the fake mics are listed, and outputs apart from inputs", list.map(\.uid) == ["test-mic", "test-usb"] && AudioDevices.shared.list(.output).first?.uid == "test-spk")
+    check("audio devices: no pick is the system default, a connected one is used, an unplugged one gives way",
+          audioRoute("", list) == .system && audioRoute("test-usb", list) == .picked && audioRoute("gone", list) == .missing)
+    AudioPick.input.set(usb)
+    check("audio devices: a pick keeps its UID and name, and resolves while connected",
+          AudioPick.input.uid == "test-usb" && AudioPick.input.name == "USB Headset" && AudioPick.input.connected == 9001)
+    ud.set("unplugged-uid", forKey: "audioIn")
+    check("audio devices: an unplugged pick stays saved but doesn't resolve", AudioPick.input.connected == nil && AudioPick.input.name == "USB Headset")
+    check("audio devices: Settings names an unplugged pick and says the default stands in; a connected one gets its own hint",
+          SettingsView.pickHint(.input, list, "What it hears.", voiceOn: false) == "What it hears. “USB Headset” isn't connected: the system default stands in until it's back."
+          && SettingsView.pickHint(.input, list + [AudioDevice(uid: "unplugged-uid", name: "USB Headset")], "What it hears.", voiceOn: true) == "What it hears. Voice mode switches when it next starts.")
+    let long = SettingsView.pickName("Conference headset with a deliberately long name")
+    check("audio devices: a long name is cut at the end to 28 characters, keeping the maker and model up front; a short one is left whole",
+          long == "Conference headset with a d…" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
+          && SettingsView.pickName(String(repeating: "x", count: 28)).count == 28)
+    AudioPick.input.set(nil)
+    // Voice mode started while its picked mic was unplugged (on the default in its place): plugging it back in schedules a restart
+    // onto it; a device change that moves no pick doesn't, nor does a pick changed in Settings. Each is cancelled: no mic here.
+    let lists = AudioDevices.fake, v = Voice()
+    func listChanged() -> Bool {
+        let before = v.pendingRestart
+        NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
+        defer { v.pendingRestart?.cancel() }
+        return v.pendingRestart !== before
+    }
+    AudioPick.input.set(usb); AudioPick.output.set(nil); AudioDevices.fake = lists.map { ($0.0.filter { $0.uid != "test-usb" }, $0.1) }
+    v.on = true; v.pinned = true; v.notePins()
+    let quiet = !listChanged()
+    AudioDevices.fake = lists
+    let replugged = listChanged()
+    v.notePins(); AudioPick.input.set(AudioDevice(uid: "test-mic", name: "Built-in Microphone"))
+    let settingsEdit = listChanged()
+    // Unplugged again and pinned so; Speakers changed in Settings; the mic plugged back in: the other side's edit doesn't hide it
+    AudioPick.input.set(usb); AudioDevices.fake = lists.map { ($0.0.filter { $0.uid != "test-usb" }, $0.1) }; v.notePins()
+    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers")); AudioDevices.fake = lists
+    let otherSide = listChanged()
+    AudioPick.output.set(nil)
+    check("audio devices: voice mode restarts when its pick is plugged back in, not when the list changes around it or the pick changes in Settings",
+          quiet && replugged && !settingsEdit && otherSide)
+    // A later reason to restart never drops an earlier one still waiting (a new default, then a device that came and went): the
+    // queued restart asks both. Neither holds, so nothing restarts (no mic here).
+    let w = Voice(); w.on = true
+    var asked = [String]()
+    w.restartSoon { _ in asked.append("first"); return false }; w.restartSoon { _ in asked.append("second"); return false }
+    w.pendingRestart?.perform(); w.pendingRestart?.cancel(); w.on = false; v.on = false; AudioPick.input.set(nil)
+    check("audio devices: two reasons to restart within the debounce come as one restart that asks both", asked == ["first", "second"])
+    check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
+    // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
+    // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
+    let e = AVAudioEngine(), def = systemAudioDevice(.output)
+    AudioPick.output.set(nil)
+    let none = e.outputNode.pin(.output)
+    ud.set("unplugged-uid", forKey: "audioOut")
+    let gone = e.outputNode.pin(.output)
+    AudioPick.output.set(AudioDevice(uid: "test-spk", name: "Built-in Speakers"))
+    let refused = e.outputNode.pin(.output), refusedOn = e.outputNode.currentDevice
+    check("audio devices: an unpicked engine is left alone; a pick that's gone or refused ends on the system default",
+          none == .system && gone == .missing && refused == .missing && (def == nil || refusedOn == def) && pinAudio(nil, .output) == .missing)
+    // With a second real output (not on a CI Mac over SSH): pin to it, check the unit moved, clear the pick, check it's back
+    let fake = AudioDevices.fake
+    AudioDevices.fake = nil
+    defer { AudioDevices.fake = fake; AudioPick.output.set(nil) }
+    if let def, let other = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != def }) {
+        let e2 = AVAudioEngine()
+        AudioPick.output.set(other.1)
+        let moved = e2.outputNode.pin(.output) == .picked && e2.outputNode.currentDevice == other.0
+        AudioPick.output.set(nil)
+        let back = e2.outputNode.pin(.output) == .system && e2.outputNode.currentDevice == def
+        AudioPick.output.set(other.1); e2.outputNode.pin(.output)
+        ud.set("unplugged-uid", forKey: "audioOut")
+        let fell = e2.outputNode.pin(.output) == .missing && e2.outputNode.currentDevice == def
+        check("audio devices: a real second output is pinned, clearing the pick or unplugging it puts the engine back on the default", moved && back && fell)
+    }
+    // Voice mode without voice processing runs mic and output on one unit: a private aggregate joins a separate mic and output
+    if let mic = coreAudioDevices(kAudioDevicePropertyScopeInput).first?.0, let out = coreAudioDevices(kAudioDevicePropertyScopeOutput).first(where: { $0.0 != mic })?.0 {
+        let agg = duplexDevice(mic, out)
+        // its inputs are the output device's own (a headset's mic) then the mic's: voice mode reads from the mic's first channel
+        let ins = { (d: AudioObjectID) in audioChannels(d, kAudioDevicePropertyScopeInput) }
+        let both = agg.map { ins($0) == ins(out) + ins(mic) && ins($0) > 0 && audioChannels($0, kAudioDevicePropertyScopeOutput) > 0 }
+        let listed = agg.map { id in coreAudioDevices(kAudioDevicePropertyScopeInput).contains { $0.0 == id } }
+        agg.map { _ = AudioHardwareDestroyAggregateDevice($0) }
+        check("audio devices: a separate mic and output join in one private device, the output's inputs before the mic's, kept out of Settings' lists",
+              both == true && listed == false)
+    }
+}
+
+extension AVAudioIONode {
+    /// The device the node's unit is on.
+    var currentDevice: AudioDeviceID? {
+        withUnit { u in
+            var d = AudioDeviceID(0), n = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard let u, AudioUnitGetProperty(u, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &d, &n) == noErr else { return nil }
+            return d
+        }
+    }
+}
