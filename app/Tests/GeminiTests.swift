@@ -538,6 +538,23 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
           ids(n) == ["call_P6/WHEN_IDLE/last", "call_Q6/WHEN_IDLE/last"] && unstalled < 4)
     v.onLive(.said("Queue answer.")); spin(0.3)
 
+    // Google cancels some other call while a batch waits on its cue: that batch still holds the next turn's until it's begun
+    n = fake.seen.frames.count
+    ask("call_P7", "First?"); spin(3) { chief.count == 1 }
+    answer("Pee seven.")
+    spin(3) { responses(n).count == 1 }
+    v.onLive(.cancelled("call_Z7"))
+    let stillWaiting = v.awaiting != nil && v.awaitCall == "call_P7"
+    ask("call_Q7", "Second?"); spin(3) { chief.count == 1 }
+    answer("Queue seven.")
+    spin(1)
+    let heldP7 = ids(n)
+    v.onLive(.said("Pee seven."))
+    spin(3) { responses(n).count == 2 }
+    check("gemini: another call's cancel doesn't release a batch waiting on its cue (\(stillWaiting); held \(heldP7); \(ids(n)))",
+          stillWaiting && heldP7 == ["call_P7/WHEN_IDLE/last"] && ids(n) == ["call_P7/WHEN_IDLE/last", "call_Q7/WHEN_IDLE/last"])
+    v.onLive(.said("Queue seven.")); spin(0.3)
+
     // a mute and unmute while it waits for your words: the call is the muted turn's, and what you say next is your next turn's
     v.onLive(.said("Ess one.")); spin(0.3)
     n = fake.seen.frames.count
