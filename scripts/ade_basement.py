@@ -86,6 +86,139 @@ def panes(cmd=False):
 
 
 SPIN = re.compile(r"^[^\w\s❯>] ?\S[^(]*…(?: \(\d+[smh]\b|$)")  # Claude's "✶ Skedaddling… (3s · …)" line: inside tmux it doesn't animate its title
+_BOX_RULE_RE = re.compile(r"[─━═╭╮╰╯]{3,}")  # Claude's input box horizontal rules (top or bottom)
+_WS_RE = re.compile(r"\s+")
+_FOOTER_MAX = 10  # max wrapped footer rows beneath Claude's bottom rule (e.g. narrow 40-col panes)
+_SCAN_TAIL = 60  # non-blank rows kept so tall multi-line drafts keep their top rule in view
+_SPIN_WINDOW = 15  # rows inspected for active spinners / menu items
+_INTERRUPT_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)", re.I)
+_OUTPUT_LEAD_RE = re.compile(r"^[⏺●✻⎿✔]")  # Claude agent response/tool/completion rows at column 0
+_SUBAGENT_RE = re.compile(r"^◯\s+\S")  # Claude subagent tray row (e.g. "◯ general-purpose  waiting on 1 shell · …")
+_CLAUDE_SPIN_GLYPH_RE = re.compile(r"^[·✢✳✶✻✽∗*⠀-⣿] ?[A-Za-z][A-Za-z -]*…(?:\s|$)")  # real Claude spinner at col 0
+_CLAUDE_FOOTER_RE = re.compile(
+    r"^(?:--\s*(?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE)\s*--"
+    r"|(?:⏵\ufe0f?){2}"
+    r"|⏸\ufe0f?\s+plan\b"
+    r"|\?\s+for\s+shor"
+    r"|\[[^\]\n]{2,60}(?:\]\s*(?:[█▓▒░]|[^\w\s]|[^|\n]*\|)|…$)"
+    r"|\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+))"
+)
+
+
+def _is_box_rule(line):
+    return bool(_BOX_RULE_RE.fullmatch(_WS_RE.sub("", line)))
+
+
+def _is_empty_claude_prompt(line):
+    if not line.startswith("❯"):
+        return False
+    rest = line[1:].strip()
+    return not rest or bool(ade_common.PLACEHOLDER_RE.match(rest))
+
+
+def _claude_line(line):
+    """Plain text of a Claude screen row with dim ghost text dropped on input lines, preserving a dimmed ❯."""
+    cleaned = screen_line(line).rstrip()
+    raw = plain(line).rstrip()
+    stripped = raw.lstrip()
+    if stripped.startswith("❯") and not cleaned.lstrip().startswith("❯"):
+        indent = raw[:len(raw) - len(stripped)]
+        rest = cleaned.strip()
+        return f"{indent}❯ {rest}" if rest else f"{indent}❯"
+    return cleaned if cleaned.strip() else ""
+
+
+def _is_known_footer(line):
+    return bool(ade_common.STATUS_BAR_RE.match(line) or _CLAUDE_FOOTER_RE.match(line))
+
+
+def _is_busy_line(line):
+    if _INTERRUPT_RE.search(line):
+        return True
+    if _is_known_footer(line):
+        return False
+    return bool(ade_common.BUSY_RE.search(line))
+
+
+def _is_valid_footer(raw_lines, *, require_known=False):
+    if len(raw_lines) > _FOOTER_MAX:
+        return False
+    for raw in raw_lines:
+        s = raw.strip()
+        col0 = not raw[:1].isspace()
+        if (
+            (col0 and (raw.startswith("❯") or _OUTPUT_LEAD_RE.match(s) or ade_common.OUTPUT_RE.match(s) or _CLAUDE_SPIN_GLYPH_RE.match(s)))
+            or _is_busy_line(s)
+            or _SUBAGENT_RE.match(s)
+        ):
+            return False
+        if require_known and not _is_known_footer(s):
+            return False
+    return True
+
+
+def _is_valid_box_interior(raw_lines):
+    for raw in raw_lines:
+        if raw[:1].isspace():
+            continue
+        s = raw.strip()
+        if (
+            raw.startswith("❯")
+            or _OUTPUT_LEAD_RE.match(s)
+            or ade_common.OUTPUT_RE.match(s)
+            or _SUBAGENT_RE.match(s)
+            or _is_busy_line(s)
+            or SPIN.match(s)
+        ):
+            return False
+    return True
+
+
+def _claude_prompt_index(raw_lines):
+    """Index of Claude's bottom ❯ input box in non-blank raw tail lines, or -1 when absent."""
+    for i in range(len(raw_lines) - 1, -1, -1):
+        raw = raw_lines[i]
+        if raw[:1].isspace() or not raw.startswith("❯"):
+            continue
+        s = raw.strip()
+        if MENU_ITEM_RE.match(s):
+            continue
+        empty = _is_empty_claude_prompt(s)
+        has_top_rule = i > 0 and _is_box_rule(raw_lines[i - 1])
+        below = next((j for j in range(i + 1, len(raw_lines)) if _is_box_rule(raw_lines[j])), -1)
+        if below >= 0:
+            scrolled_draft = i == 0 and below >= 2 and all(x[:1].isspace() for x in raw_lines[1:below])
+            if (has_top_rule or empty or scrolled_draft) and _is_valid_box_interior(raw_lines[i + 1:below]) and _is_valid_footer(raw_lines[below + 1:]):
+                return i
+        elif empty and _is_valid_footer(raw_lines[i + 1:], require_known=True):
+            return i
+    return -1
+
+
+def _claude_menu_footer_index(raw_lines):
+    """Index of the horizontal rule separating an active menu picker from its footer, or -1."""
+    menu = max((i for i, raw in enumerate(raw_lines) if MENU_ITEM_RE.match(raw.strip())), default=-1)
+    if menu < 0:
+        return -1
+    below = next((j for j in range(menu + 1, len(raw_lines)) if _is_box_rule(raw_lines[j])), -1)
+    if below < 0:
+        return -1
+    if _is_valid_box_interior(raw_lines[menu + 1:below]) and _is_valid_footer(raw_lines[below + 1:]):
+        return below
+    return -1
+
+
+def _claude_spin_lines(raw_lines):
+    """Stripped rows above Claude's bottom composer/menu footer, for spinner matching."""
+    cutoff = _claude_prompt_index(raw_lines)
+    if cutoff < 0:
+        cutoff = _claude_menu_footer_index(raw_lines)
+    if cutoff >= 0:
+        start = min(max(0, len(raw_lines) - _SPIN_WINDOW), max(0, cutoff - 5))
+        above = raw_lines[start:cutoff]
+    else:
+        above = raw_lines[-_SPIN_WINDOW:]
+    return [s for raw in above if not _is_known_footer(s := raw.strip())]
 
 
 def agent_type(title, cmd=""):
@@ -121,11 +254,12 @@ def state(title, tail=None, cmd="", _ask_checked=False):
     if not _ask_checked and tail and prompt_ask(tail):  # a known permission/trust/approval prompt (ade_common.PROMPTS): stopped on the user
         return "waiting"
     if kind == "claude":
-        g, lines = (title or "")[:1], [x.strip() for x in (tail or [])[-15:]]
-        if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in lines)):
+        g = (title or "")[:1]
+        raw_lines = [s for x in (tail or []) if (s := _claude_line(x))][-_SCAN_TAIL:]
+        if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in _claude_spin_lines(raw_lines))):
             return "working"
         if g == "✳":
-            return "waiting" if any(MENU_ITEM_RE.search(x) for x in lines) else "done"
+            return "waiting" if any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_SPIN_WINDOW:]) else "done"
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "working":
         return "working"
