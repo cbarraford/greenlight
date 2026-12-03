@@ -102,12 +102,13 @@ struct LiveAPI {
     let audio: (_ base64: String) -> [String: Any]
     let read: (_ call: String, _ text: String, _ last: Bool) -> [String: Any]
     let done: ((String) -> [String: Any])?  // closes a hand-off with nothing said; nil: they need no closing
+    var holdsCalls: Bool { done != nil }  // each hand-off stays open until it's answered or closed (Gemini Live's calls)
     let events: (Data) -> [LiveEvent]
     let closed: (Int, String) -> String?  // a close's reason in its own words, else nil
     let bye: String?  // sent before the close frame
     let waitsForStart: Bool  // nothing but the hello goes before .started
     let previewKick: [String: Any]?  // what makes Settings' preview speak
-    let key: () -> String?, keyNote: String  // the key, and where to set it
+    let key: () -> String?, keyNote: String, env: EnvKey  // the key, where to set it, and the variable it comes from without one
     var voice: String { ud.string(forKey: voiceKey).flatMap { voices.contains($0) ? $0 : nil } ?? defaultVoice }
     var aKey: String { ("AEIOU".contains(keyName.first ?? "x") ? "an " : "a ") + keyName + " key" }
     static func of(_ kind: String) -> LiveAPI? { [openAI, gemini].first { $0.kind == kind } }
@@ -120,7 +121,7 @@ struct LiveAPI {
         hello: { v, p, _ in liveStart(voice: v, instructions: p ? livePreviewRule : liveRule) }, audio: { ["type": "session.input_audio.append", "audio": $0] },
         read: { d, t, _ in liveRead(d, t) }, done: nil, events: { [liveEvent($0)].filter { $0 != .other } }, closed: { _, _ in nil },
         bye: #"{"type":"session.close"}"#, waitsForStart: false, previewKick: nil,
-        key: { openAIKey() }, keyNote: "Set key… above, or export OPENAI_API_KEY and relaunch")
+        key: { openAIKey() }, keyNote: "Set key… above, or export OPENAI_API_KEY and relaunch", env: openAIEnv)
     /// Voices: Google's 30 named presets, every one in the Live API's voice list (GET /v1beta/voices, 2,150 in all) on 2026-12-02.
     static let gemini = LiveAPI(
         kind: "gemini", name: "Gemini Live", keyName: "Gemini", model: "gemini-4-live", host: "generativelanguage.googleapis.com",
@@ -134,6 +135,6 @@ struct LiveAPI {
         read: { geminiRead($0, $1, last: $2) }, done: geminiDone, events: geminiEvents, closed: geminiClosed,
         bye: nil, waitsForStart: true,
         previewKick: ["clientContent": ["turns": [["role": "user", "parts": [["text": "Say exactly: \(livePreviewLine)"]]]], "turnComplete": true]],
-        key: { geminiKey() }, keyNote: "Set key… above, or export GEMINI_API_KEY and relaunch")
+        key: { geminiKey() }, keyNote: "Set key… above, or export GEMINI_API_KEY and relaunch", env: geminiEnv)
 }
 let geminiPreviewRule = "You are a voice preview. When asked to say a line, say exactly that line, nothing else, then stay silent."

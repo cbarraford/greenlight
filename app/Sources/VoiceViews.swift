@@ -151,7 +151,6 @@ var envKeyQueue: DispatchQueue { openAIEnv.queue }
 func cachedOpenAIKey() -> String?? { settingsOpenAIKey().map { .some($0) } ?? openAIEnv.cached() }
 func environmentOpenAIKey(_ env: [String: String] = ProcessInfo.processInfo.environment) -> String? { openAIEnv.get(env) }
 func peekEnvironmentOpenAIKey() -> String?? { openAIEnv.peek() }
-func forgetEnvironmentOpenAIKey(_ done: (@Sendable (Bool) -> Void)? = nil) { openAIEnv.forget(done) }
 /// Your account's login shell (an app launched by launchd may have no SHELL).
 func loginShell() -> String { getpwuid(getuid())?.pointee.pw_shell.map { String(cString: $0) }.flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh" }
 extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
