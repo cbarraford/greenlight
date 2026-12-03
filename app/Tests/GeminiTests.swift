@@ -505,6 +505,24 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     check("gemini: a cancelled call's tail goes nowhere (\(cancelledTail)); a new request drops the last one's tail and closes its call (\(droppedTail)); \"stop\" closes a finished turn's waiting call (\(stopClosed); \(ids(n)))",
           cancelledTail && droppedTail && stopClosed)
 
+    // "start over" (voice Clear) with a finished turn's tail waiting: the tail goes unsaid and its call closes, as GPT-Live drops it
+    v.onLive(.said("Ess one.")); spin(0.3)
+    n = fake.seen.frames.count
+    ask("call_P5", "First?"); spin(3) { chief.count == 1 }
+    answer("First answer.")
+    spin(3) { responses(n).count == 1 }
+    v.onLive(.said("First answer."))
+    ask("call_Q5", "Second?"); spin(3) { chief.count == 1 }
+    stream("Bee one. Bee")
+    spin(3) { ids(n).contains("call_Q5/WHEN_IDLE/more") }
+    answer("Bee one. Bee two.")
+    spin(0.3)
+    ask("call_reset", "start over")
+    spin(3) { ids(n).contains("call_Q5/SILENT/last") }
+    v.onLive(.said("Bee one.")); spin(0.5)
+    check("gemini: voice Clear drops a finished turn's waiting tail and closes its call (\(ids(n)))",
+          ids(n).contains("call_Q5/SILENT/last") && !ids(n).contains("call_Q5/WHEN_IDLE/last") && !texts(n).contains("Bee two"))
+
     // a mute and unmute while it waits for your words: the call is the muted turn's, and what you say next is your next turn's
     v.onLive(.said("Ess one.")); spin(0.3)
     n = fake.seen.frames.count
