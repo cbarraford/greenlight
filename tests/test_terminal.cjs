@@ -1152,10 +1152,19 @@ test("workspace card Connect: a new tab resumes the agent's session ID, or attac
   await page.evaluate(() => tabs.forEach(t => paneOf(t).forEach(p => { if (p.resumes) p.resumes.at -= 61e3 })));
   await open(); await page.click("#card .acts .conn");
   assert.match((await posts(page, "in")).pop().d, /^codex resume abababab/, "resumed again after the mark lapses");
-  // trees list the first pane's session (no resume record): it attaches, still named by what Connect resumed in it
+  // trees list the first pane's session (no resume record): it's named by what that pane shows running now (codex's ⌬
+  // title), past the minute; once another agent runs there (Claude's ✳), by that one, never the harness it was resumed with
+  const titled = async t => page.evaluate(([s, t]) => { const p = [...panes.values()].find(p => p.session === s);
+    term.feed(p.id, btoa(String.fromCharCode(...new TextEncoder().encode(`\x1b]0;${t}\x07`)))) }, [resumedIn, t]);
   await page.evaluate(t => term.workspaces({trees: [t]}), tree({agentSessions: [resumedIn]}));
-  await open(); assert.match(await page.$eval("#card .acts .conn", b => b.getAttribute("aria-label")), /'s Codex session/, "the pane's own harness, past the minute");
-  await page.keyboard.press("Escape"); await page.evaluate(t => term.workspaces({trees: [t]}), tree({}));
+  for (const [t, name, mark] of [["⌬ sidebar", "Codex", "openai"], ["✳ sidebar", "Claude", "claude"], ["sidebar", "agent", null]]) {
+    await titled(t); await page.waitForFunction(([s, t]) => [...panes.values()].find(p => p.session === s).title === t, [resumedIn, t]);
+    await open();
+    assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.getAttribute("aria-label").replace(/^.*'s | session.*$/g, ""), b.querySelector("svg")?.dataset.icon ?? null]),
+      [name, mark], "named by what runs there now: " + t);
+    await page.keyboard.press("Escape");
+  }
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({}));
   // a reopen draws it from the last answer (a hover within 30 s asks for no new one); a bad ID or unknown harness draws none
   await open(); assert.ok(await page.$("#card .acts .conn"), "from cached facts"); await page.keyboard.press("Escape");
   await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "--bad; rm -rf", harness: "claude"}}));

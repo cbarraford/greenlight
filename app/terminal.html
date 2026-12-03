@@ -1777,16 +1777,16 @@ function connTarget(w, o){  // {live: a session to attach, cmd: else the resume 
   const s = o?.session, mine = SESSION_ID_OK(s?.id) && [...panes.values()].find(p => p.resumes?.id === s.id && Date.now() - p.resumes.at < 60e3);
   const live = [w.resume?.session, ...w.agentSessions || [], mine?.session].find(SESSION_OK) || "";
   if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness))) return null;
-  // h: the harness only where it's known for that session: its resume record's, or what Connect resumed in it (p.resumes.h,
-  // past the minute). agentSessions carry none: "" names it "agent", never a guess
-  const h = !live ? s.harness : live === w.resume?.session ? w.resume.harness : [...panes.values()].find(p => p.session === live && p.resumes)?.resumes.h || "";
+  // h: the harness only where it's known for that session: its resume record's, else what a pane on it shows running now
+  // (agentOf: its title or OSC 7501, so an agent swapped in that tab is named as itself). agentSessions carry none: "" is "agent"
+  const h = !live ? s.harness : live === w.resume?.session ? w.resume.harness : [...panes.values()].map(p => p.session === live && agentOf(p)).find(Boolean) || "";
   return {live, id: s?.id, h, cmd: live ? "" : resumeCmd(s.harness, s.id, s.bin),
     busy: !live && !!(["working", "waiting"].includes(w.agent) || o?.outside)};
 }
 function connBtn(ws, w, o){
   const t = connTarget(w, o); if (!t) return null;
   const who = t.h ? agentLabel(t.h) : "agent";
-  const b = el("button", "conn", (t.h ? agentIcon(t.h, 16) : "") + "Connect to agent"); b.type = "button";
+  const b = el("button", "conn", (["claude", "codex", "agy"].includes(t.h) ? I[t.h](16) : "") + "Connect to agent"); b.type = "button";
   b.title = t.busy ? `Its agent is still running outside the Basement: Connect when it stops` : t.live ? `Open a new tab on ${t.h ? who + "'s" : "its agent's"} running session` : `Open a new tab and run: ${t.cmd}`;
   b.setAttribute("aria-label", `Connect to ${w.name || wsName(ws)}'s ${who} session in a new tab`);
   b.disabled = t.busy;
@@ -1794,7 +1794,7 @@ function connBtn(ws, w, o){
     const W = wsInfo(ws), n = W && connTarget(W, facts.get(ws));  // a workspace gone from trees: nothing to resume into
     if (!n || n.busy) return connSync(ws, true);
     $("card").hidden = true;
-    if (n.live) { newTab(ws, undefined, false, n.live); cur.focus.keep = true } else { newTab(ws, n.cmd); cur.focus.resumes = {id: n.id, h: n.h, at: Date.now()} }
+    if (n.live) { newTab(ws, undefined, false, n.live); cur.focus.keep = true } else { newTab(ws, n.cmd); cur.focus.resumes = {id: n.id, at: Date.now()} }
   };
   return b;
 }
