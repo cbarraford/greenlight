@@ -3843,14 +3843,15 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
 // The page's keys went to the window's other controls (the chat composer) or another window, and came back: hasFocus()
 // can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
 // A refresh meanwhile can't focus() the ring back (that takes the keys natively): it's rung again once they're back.
+// Meanwhile ringNow() is the ring for whoever asks (the floor bar's way down, a page's or a sheet's way back).
 let keysAway = false, ringLater = "";
 addEventListener("blur", () => { keysAway = true });
+addEventListener("focusin", () => { ringLater = "" });  // something else took the focus: the ring isn't waiting any more
 addEventListener("focus", () => {
-  keysAway = false;
-  const n = ringLater; ringLater = "";
-  const e = n && document.activeElement === document.body && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(n)}"]`);
-  if (e) { ui.cardBack = true; e.focus({preventScroll: true}); ui.cardBack = false }  // nothing else took the focus meanwhile
+  const n = ringLater; keysAway = false; ringLater = "";
+  if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n);
 });
+const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 function renderMain(){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
@@ -3968,7 +3969,7 @@ function openPage(name){
   if (!shows("hex")) return post({cmd: "openPage", name});  // the workspaces live in another window: open it there
   if (ui.stats) statsOpen(false);
   hideCard();  // ↵ on a ringed hex: its hover card mustn't sit over the page (and eat the first Esc)
-  ui.page = {name, resp: null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name)), back: navName(document.activeElement)};
+  ui.page = {name, resp: null, loading: false, req: 0, sig: sigOf(ui.snap.pucks.find(x => x.name === name)), back: ringNow()};
   document.getElementById("main").scrollTop = 0;
   requestPage(false);
 }
@@ -4519,7 +4520,7 @@ const PLUS = icon("plus", 14, "");
 function taskSlug(t){ return String(t).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "") || "untitled" }  // dash.py _slug
 function closeTask(){ const back = ui.task.back; ui.task.sheet = ui.task.back = null; render(); ringBack(back) }
 function taskSheet(){
-  hideCard(); ui.task.back = navName(document.activeElement);
+  hideCard(); ui.task.back = ringNow();
   const repo = localGet("taskRepo") || "";
   ui.task.sheet = {repo, text: localGet("taskDraft") || "", files: [], fileRev: 0}; ui.task.err = ""; ui.task.ask = null;
   post({cmd: "task", op: "repos", arg: "-"});  // every open: a repo added to Orca shows up without a relaunch
@@ -4791,7 +4792,7 @@ function dqCur(items){  // the selected item: its key, else the one now at its p
   ui.dq.idx = i; ui.dq.sel = items[i].key;
   return items[i];
 }
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, armed: null, reply: false, back: document.activeElement}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }
+function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, armed: null, reply: false, back: navEl(ringNow()) || document.activeElement}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }
 function dqClose(fromToggle){
   if (!ui.dq.open) return;
   clearTimeout(ui.dq.armT); const back = ui.dq.back;
@@ -4944,17 +4945,18 @@ function pickProjects(list, only, here = true){
 /* ---------- keyboard-first Center: j/k between workspaces, single keys for the focused one (never while typing or in a dialog) ---------- */
 const NAV = ".lrow[data-name],.cell[data-name],.fp[data-name]";  // a row, a hex, or a stack's member (focusing it fans the stack out)
 const navName = el => el && el.closest && el.closest("#main") && el.closest(NAV)?.dataset.name || null;
+const navEl = name => name && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(name)}"]`) || null;
 function ringBack(name){  // put j/k's ring back on a workspace after a sheet or its page closes (no hover card replayed)
-  const el = name && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(name)}"]`);
+  const el = navEl(name);
   if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false; el.scrollIntoView({block: "nearest"}) }
 }
-function focusedWs(){ return ui.page ? ui.page.name : navName(document.activeElement) }  // the workspace the keys act on: its page, or the hex or row with the ring
+function focusedWs(){ return ui.page ? ui.page.name : ringNow() }  // the workspace the keys act on: its page, or the hex or row with the ring
 function answerFor(name){
   const p = puckOf(name);
   if (!p || !asking(p)) return note("Nothing to answer", `${name}'s agent isn't waiting on you`);
   hideCard();
   if (ui.page && ui.page.name === name) { const t = document.getElementById("preply") || document.querySelector("#main .abox textarea, #main .abox button"); if (t) return t.focus() }
-  ui.answerBack = navName(document.activeElement);  // closing the sheet puts the ring back on this row or hex
+  ui.answerBack = ringNow();  // closing the sheet puts the ring back on this row or hex
   if (!ui.page) openAnswer(name); else { closePage(); openAnswer(name) }
 }
 /* small dialogs: the shortcuts sheet (?) and a workspace's goal (g). §10.15 sheets with their own scrim; focus is trapped and goes back */

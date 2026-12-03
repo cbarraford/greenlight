@@ -75,10 +75,18 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 3));
   assert.notEqual((await active(page)).name, "billing", "a refresh with the keys in the composer focused the ringed hex");
   await page.evaluate(u => mc.update(u), moved(SNAP, 4));  // another refresh meanwhile keeps it waiting
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "the waiting ring isn't what the floor bar's way down follows");
   await page.evaluate(() => dispatchEvent(new Event("focus")));
   assert.equal((await active(page)).name, "billing", "the ring didn't come back with the keys");
   await page.evaluate(u => mc.update(u), moved(SNAP, 5));
   assert.equal((await active(page)).name, "billing", "a refresh with the keys back lost the ring");
+  // followUp rings one while the keys are away (Center behind the ride), then a refresh before show(): it waits, then comes back
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.ringPath("/w/search-box"); mc.update(u); dispatchEvent(new Event("focus")) }, moved(SNAP, 6));
+  assert.equal((await active(page)).name, "search-box", "a ring made while the keys were away was lost to a refresh");
+  // something else took the focus meanwhile (the search field): the waiting ring never takes it over
+  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u); document.getElementById("q").focus(); dispatchEvent(new Event("focus")) }, moved(SNAP, 7));
+  assert.equal(await page.evaluate(() => document.activeElement.id), "q", "the waiting ring took the focus from the search field");
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
   await page.keyboard.press("Enter"); await page.waitForFunction(() => ui.page?.name === "billing");
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "an open page is the focus");
   assert.equal(await page.evaluate(() => mc.ringPath("/w/search-box")), false, "an open page stays");

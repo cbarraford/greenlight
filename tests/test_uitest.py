@@ -649,13 +649,23 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
         assert ui1.state()["keys"] == "text", f"a refresh took the keys out of the composer ({settle})"
         time.sleep(0.5)
     assert ringed(ui1) != names[a], "a refresh focused the ringed hex with the keys in the composer"
-    print("ok  refresh with the keys in the composer: they stay there, no hex focused")
-    assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True  # the page takes them (focus())
+    assert ui1.eval("dashboard", "mc.focus().path")["result"] == a, "the ring waiting for the keys isn't Center's focus"
+    print("ok  refresh with the keys in the composer: they stay there, no hex focused; the ring still reads as Center's")
+    press(ui1, "keys")  # natively, as show() hands them over: the page's focus event rings it again
     wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
+    ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+    print("ok  the keys back in the page (natively): the ring comes back with them")
     refreshed()
     assert ringed(ui1) == names[a] and ui1.state()["keys"] == "page", "a refresh with the page's keys lost the ring"
     ring_moves(ui1, names[a])
     print("ok  refresh with the page's keys: the ring stays, and j moves it")
+    assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
+    composer_keys(ui1)
+    refreshed()  # the ring waits for the keys; the floor bar's way down still follows it
+    press(ui1, "click:Floors#1@dashboard")
+    landed(ui1, False, "the floor bar goes down")
+    ui1.wait_for("terminal", f"{BASEMENT} && window.term.focusInfo().path === {a!r}", timeout=10)
+    print("ok  the floor bar's way down after a refresh with the keys in the composer: the Basement follows the ring")
 
 
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:

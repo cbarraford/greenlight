@@ -728,6 +728,7 @@ extension UITestServer {
         case "palette:center": app.executePaletteAction(.appAction(id: "goCenter"))
         case "queue": key("U", 32)  // ⌘⇧U: Window › Decision Queue
         case "glance": openGlance(app)
+        case "keys": app.window.makeFirstResponder(app.fluid)  // Center's page takes the keys back natively, as show() hands them over
         default: return pressMore(step, app: app)
         }
         return nil
