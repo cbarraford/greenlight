@@ -15,7 +15,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
-from run_py_tests import ROOT, default_jobs, default_lock_slots, host_test_lock, run_jobs  # noqa: E402
+from run_py_tests import ROOT, cli, default_jobs, default_lock_slots, host_test_lock, run_jobs  # noqa: E402
 
 SHARDS = {"test_dashboard.cjs": 3, "test_terminal.cjs": 3}  # ~210 s each on CI WebKit, alone; every other file is under 60 s
 
@@ -56,4 +56,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     diag.install("run_js_tests")
-    sys.exit(main())
+    sys.exit(cli(main))
