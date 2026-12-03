@@ -1657,7 +1657,7 @@ function tabDrag(e, x){
     if (!tabs.includes(x)) return up();  // it closed mid-drag
     if (!dragTab && Math.abs(m.clientX - x0) < 4) return;  // under 4 px it's a click
     const all = [...$("tabs").querySelectorAll(".tab")], st = setTabs(x), i = st.indexOf(x);
-    if (all.length !== st.length || i < 0) return;  // the strip isn't this set's (mid-switch): wait for a render
+    if (x.set !== cur?.set || all.length !== st.length) return;  // the strip isn't this set's (mid-switch): wait for a render
     if (!dragTab) { dragTab = x; all[i].classList.add("drag") }
     // its place: how many of the others' midpoints the pointer is past. Stable with unequal widths: a tab it passes moves away from the pointer
     const k = all.filter((t, j) => j !== i).filter(t => { const r = t.getBoundingClientRect(); return r.left + r.width / 2 < m.clientX }).length;
