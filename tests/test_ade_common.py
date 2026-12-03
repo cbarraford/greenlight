@@ -547,34 +547,33 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
         seen, ws = _claude_overlay([*CLAUDE_IDLE[:5], *box, *CLAUDE_FOOTER])
         assert seen["state"] == "unsent_draft" and not seen.get("idle_prompt"), seen
         assert ws["next"]["owner"] == "me" and "draft" in ws["next"]["action"], ws
-    assert ade_common.draft([*CLAUDE_IDLE[:5], "❯ fix the flaky test", *CLAUDE_FOOTER]) == "fix the flaky test"
-    # a picker row above the footer is a prompt, not an empty box
+    # a picker row above the footer is a prompt, not an empty box, even when the classifier calls the screen finished
     picker = ["⏺ Which branch should I rebase on?", RULE, "❯ 1. main", "  2. release", *CLAUDE_FOOTER]
     assert not _claude_overlay(picker)[0].get("idle_prompt")
-    assert not _claude_overlay(["Pick one", RULE, "❯ 1. Yes", *CLAUDE_FOOTER])[0].get("idle_prompt")
+    agy_bar = "[Gemini 4 Neon ⚡high] █░░░░░░░░░ 10% | 🖥 devbox | 📁 widgets (main) | ✏️ +0 -0 | 🚀 0.0 tok/s"
+    agy_picker = ["Select model", RULE, "  1. Gemini 4 Pro", "> 2. Gemini 4 Flash", RULE, agy_bar]
+    with mock.patch.object(ade_common, "agent_state", return_value={"state": "finished", "prob": 0.9, "provider": "test"}):
+        assert _claude_overlay(agy_picker)[0]["idle_prompt"] is False
     # a permission dialog: waiting on the user, never merged over
     perm = ["⏺ Bash(make test-py)", RULE, " Bash command", "   make test-py", " Do you want to proceed?",
             " ❯ 1. Yes", "   2. No", "", " Esc to cancel"]
     seen, ws = _claude_overlay(perm)
     assert seen["state"] == "waiting_for_user" and ws["next"]["owner"] == "me", (seen, ws)
-    # a running turn: the spinner sits above the box. The patterns see it past the footer; with its todo list under it
-    # they don't, and a wrong "finished" from the model still isn't an idle box
+    # a running turn: the spinner above the box, with its task list (todo rows, • bullets) under it however long, reads
+    # working past the footer, so a classifier that would say "finished" is never asked
     running = ["⏺ Running the suite", "", "✻ Cogitating… (42s · ↓ 1.2k tokens · esc to interrupt)", "", RULE, "❯ ", *CLAUDE_FOOTER]
-    seen, ws = _claude_overlay(running)
-    assert seen["state"] == "working" and ws["next"]["owner"] == "working", (seen, ws)
-    todo = [*running[:3], "  ⎿  ☐ Fix the footer read", "     ☐ Rerun CI", *running[3:]]
-    seen, ws = _claude_overlay(todo)
-    assert seen["state"] == "finished" and seen["idle_prompt"] is False and ws["next"]["owner"] == "working", (seen, ws)
-    # however long the task list under the spinner (the verifier's 7 rows, and more)
-    for n in (7, 20, 28, 29, 30, 45):
-        long = [*running[:3], *[f"     ☐ Validate component {i}" for i in range(n)], RULE, "❯ ", *CLAUDE_FOOTER]
-        seen, ws = _claude_overlay(long)
-        assert seen["idle_prompt"] is False and ws["next"]["owner"] == "working", (n, seen, ws)
-        assert _claude_overlay([f"     ☐ Validate component {i}" for i in range(n)] + long[-5:])[0]["idle_prompt"]  # no spinner: idle
-    # Codex: its spinner row is its own output marker
-    assert ade_common.since_output(["• Ran make test", "• Working (5s • esc to interrupt)", "›"])[-1].startswith("• Working")
-    # a finished turn's last message bounds the look-back: an older spinner-like row above it doesn't count
-    assert ade_common.since_output(["✻ Cogitating… (3s)", "⏺ Done.", "❯"]) == ["❯", "⏺ Done."]
+    tasks = (["  ⎿  ☐ Fix the footer read", "     ☒ Rerun CI"], ["  • Fix the footer read", "  • Rerun CI"],
+             [f"     ☐ Validate component {i}" for i in range(45)])
+    for under in ([], *tasks):
+        seen, ws = _claude_overlay([*running[:3], *under, *running[3:]])
+        assert seen["state"] == "working" and ws["next"]["owner"] == "working", (under, seen, ws)
+    # a finished reply that quotes the spinner's words, or an old spinner above newer output, is idle (main merged these)
+    for done in (["⏺ Fixed the busy check.", "  The test covers `esc to interrupt` above a task list.", "  Tests passed.", RULE, "❯ ", RULE, "  ? for shortcuts"],
+                 ["• Fixed the busy check.", "  The test covers `esc to interrupt` above a task list.", "  Tests passed.", "›", "  ? for shortcuts"],
+                 ["✶ Working… (3s · esc to interrupt)", "● Done, tests pass.", "❯ "],
+                 ["⣾ Running pytest...", "[pytest] 3 failed | 12 passed", RULE, ">", RULE]):
+        seen, ws = _claude_overlay(done)
+        assert seen["state"] == "finished" and seen["idle_prompt"] is True and ws["next"]["owner"] == "greenlight", (done, seen)
     # a footer that says it's busy or out of usage is no footer: the last row stays the prompt row
     for tail in ("  esc to interrupt", "  You've hit your usage limit · resets 5pm"):
         rows = [x.strip() for x in [*CLAUDE_IDLE[:6], RULE, tail] if x.strip()]

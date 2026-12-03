@@ -79,6 +79,7 @@ def flags(args):
 
 
 BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borders (Gemini, opencode)
+CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+")$', re.I)  # exact known placeholders only
 
 
@@ -100,7 +101,7 @@ def draft(lines):
         t = x.strip()
         if t.lower() == "? for shortcuts":
             continue  # Codex's passive footer is below its editor
-        if re.fullmatch(r"[─━═╰╯]{3,}", t.replace(" ", "")):
+        if CLOSE_RE.fullmatch(t.replace(" ", "")):
             break  # the box's bottom rule: Claude's footer (permission mode, status line) sits below it, not in the draft
         if not t or re.fullmatch(r"[│┃|\s─━═\-–—╭╮╰╯]+", t):
             continue
@@ -140,7 +141,7 @@ STATUS_BAR_RE = re.compile(
     r"^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok/s))"
 )  # agy/Claude/TUI bottom status bar
 TIP_RE = re.compile(r"^\s*[└╰]\s*Tip:", re.I)  # single-line tip chrome beneath a spinner
-BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘]\s+\S|^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+\S")  # indented step list or bg-task tray below spinner
+BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘☐☒•]\s+\S|^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+\S")  # indented step list or bg-task tray below spinner
 ASK_RE = re.compile(r"^\s*(?:[❯›●▸]\s*\d\.\s+\S|Do you want to|Allow (?:execution|command|this)|"
                     r"Waiting for (?:your )?(?:approval|confirmation|input))|(?:\(y/n\)|\[Y/n\]|\[y/N\])\s*$", re.I | re.M)
 HEURISTIC_P = 0.75  # a pattern hit: above the 0.7 that greenlight acts on, as the regexes it replaces were acted on
@@ -311,7 +312,6 @@ def prompt_ask(lines):
 
 
 FOOTER_MAX = 6  # rows a harness draws under its input box's bottom rule (Claude: a status line, its mode line)
-CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")
 
 
 def footer_start(rows):
@@ -325,18 +325,6 @@ def footer_start(rows):
                                                  for t in tail):
         return len(rows)
     return rule + 1
-
-
-def since_output(rows):
-    """The rows above the input box back to the agent's last output row (⏺ Claude, • Codex, ✦ Gemini), that row included:
-    where a running turn's spinner and its task list sit, however long the list. No output row in view: every row (a
-    spinner scrolled out of the capture can't be seen at all)."""
-    out = []
-    for t in reversed(rows):
-        out.append(t)
-        if t.strip()[:1] in "⏺•✦":
-            break
-    return out
 
 
 def _empty_prompt(x):
