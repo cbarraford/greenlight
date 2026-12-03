@@ -1,0 +1,181 @@
+"""python3 test_find_mr.py: RowScanner.find_mr on a real git checkout whose branch tracks origin/main (wt's default), with
+only the forge calls stubbed. A merged PR must stay found by the branch's own name; main is never looked up as a head; an
+older finished PR from a reused branch name isn't taken for this workspace's work."""
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+if __name__ != "__main__":
+    import pytest
+    pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
+import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo")  # never the real ~/.greenlight
+import subprocess
+import greenlight, orchestrate
+
+T = tempfile.mkdtemp()
+ID = "tester"  # a bare name, not an address: the push gate blocks anything shaped like an email
+ENV = {**os.environ, "GIT_AUTHOR_NAME": ID, "GIT_AUTHOR_EMAIL": ID, "GIT_COMMITTER_NAME": ID, "GIT_COMMITTER_EMAIL": ID,
+       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git(path, *a):
+    return subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, check=True, env=ENV).stdout.strip()
+
+
+def commit(path, msg):
+    git(path, "commit", "-q", "--allow-empty", "-m", msg)
+    return git(path, "rev-parse", "HEAD")
+
+
+origin, main = f"{T}/origin.git", f"{T}/main"
+subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True, env=ENV)
+subprocess.run(["git", "clone", "-q", origin, main], check=True, env=ENV, capture_output=True)
+commit(main, "base")
+git(main, "push", "-q", "origin", "main")
+git(main, "remote", "set-head", "origin", "main")
+
+
+def workspace(name, commits=1, track="main"):
+    """A worktree like wt makes: branch from origin/main, tracking it; `commits` of its own."""
+    path = f"{T}/{name}"
+    git(main, "worktree", "add", "-q", "-b", name, path, "origin/main")
+    git(path, "config", f"branch.{name}.merge", f"refs/heads/{track}")
+    for i in range(commits):
+        commit(path, f"{name} {i}")
+    return path
+
+
+def row(name, path, forge="github"):
+    return {"id": name, "path": path, "branch": name, "forge": forge, "project": "octo/app", "linked_mr": None,
+            "comment": "", "goal": "", "_base_branch": "main"}
+
+
+calls = []
+PRS = {}  # head branch -> newest PR number of any state; number -> (state, sha)
+
+
+def fake_gh(*a):
+    calls.append(("gh", a))
+    head = a[a.index("--head") + 1]
+    return [{"number": PRS[head]}] if head in PRS else []
+
+
+VERSIONS = {}  # iid -> GitLab pushed heads
+
+
+def fake_gl(path):
+    if path.endswith("/versions?per_page=100"):
+        return [{"head_commit_sha": h} for h in VERSIONS.get(int(path.split("/")[-2]), [])]
+    calls.append(("gl", path))
+    head = path.split("source_branch=")[1].split("&")[0]
+    return [{"iid": PRS[head]}] if head in PRS else []
+
+
+def fake_details(project, iid, forge="gitlab"):
+    state, sha = PRS[iid]
+    return {"iid": iid, "state": state, "sha": sha, "target_branch": "main", "_default_branch": "main",
+            "author": {"username": "octo"}}
+
+
+greenlight.gh, greenlight.gl, greenlight.mr_details = fake_gh, fake_gl, fake_details
+
+
+def scanner(open_by_branch=None):
+    return greenlight.RowScanner(({} if open_by_branch is None else open_by_branch, {}, {}, {}), None, {}, {}, {}, False)
+
+
+def heads():
+    out = [c[1][c[1].index("--head") + 1] if c[0] == "gh" else c[1].split("source_branch=")[1].split("&")[0] for c in calls]
+    calls.clear()
+    return out
+
+
+# 1. Squash-merged PR (the live #327 shape): the branch tracks main, the PR's head is the local tip. Found by its own
+# name, and main is never asked for as a head, even with someone's open PR from main in the listing.
+p = workspace("merged")
+PRS.update({"merged": 327, 327: ("merged", git(p, "rev-parse", "HEAD"))})
+mr = scanner({("octo/app", "main"): 99}).find_mr(row("merged", p))
+assert mr and mr["iid"] == 327, mr
+assert heads() == ["merged"]
+
+# The real scan step: the board shows the merged PR, not "step 1 freeform, no MR".
+r = row("merged", p) | {"name": "merged", "agent": {"state": "none", "type": None, "last": ""}, "linked_issue": None}
+scanner({("octo/app", "main"): 99}).one(r)
+assert (r.get("mr") or {}).get("iid") == 327 and r["next"]["step"] != "freeform", (r.get("mr"), r.get("next"))
+assert r["branch_gone"] is False
+heads()
+
+# 2. Open PR from the branch, and an open PR from main in the listing: ours is taken, by the listing, no lookup.
+p = workspace("open-one")
+PRS.update({5: ("opened", "x")})
+mr = scanner({("octo/app", "main"): 99, ("octo/app", "open-one"): 5}).find_mr(row("open-one", p))
+assert mr["iid"] == 5 and heads() == []
+
+# 3. Local tip behind the pushed head (pushed from elsewhere, squash-merged): still this workspace's work.
+p = workspace("behind", commits=2)
+ahead = git(p, "rev-parse", "HEAD")
+git(p, "reset", "-q", "--hard", "HEAD~1")
+PRS.update({"behind": 7, 7: ("merged", ahead)})
+assert scanner().find_mr(row("behind", p))["iid"] == 7
+
+# 4. Committed again after the merge: the PR head is in the branch's history, not on main. Still its PR.
+p = workspace("after", commits=1)
+PRS.update({"after": 8, 8: ("merged", git(p, "rev-parse", "HEAD"))})
+commit(p, "follow-up")
+assert scanner().find_mr(row("after", p))["iid"] == 8
+
+# 5. Reused name, fresh branch with no commits of its own: an old merged PR of that name (head never on main, a squash)
+# isn't this workspace's.
+old = workspace("old-squash")
+PRS.update({"reused": 9, 9: ("merged", git(old, "rev-parse", "HEAD"))})
+p = workspace("reused", commits=0)
+assert scanner().find_mr(row("reused", p)) is None
+assert heads()[-1] == "reused"
+
+# 6. Reused name with new commits of its own; the old PR was closed, its head unknown here.
+p = workspace("reused2")
+PRS.update({"reused2": 10, 10: ("closed", "0" * 40)})
+assert scanner().find_mr(row("reused2", p)) is None
+
+# 7. An old PR merged with a merge commit (its head is on main) and a fresh branch of the same name on top: not ours.
+m = workspace("mc-old")
+PRS.update({"mc": 11, 11: ("merged", git(m, "rev-parse", "HEAD"))})
+git(main, "merge", "-q", "--no-ff", "mc-old", "-m", "merge")
+git(main, "push", "-q", "origin", "main")
+git(main, "fetch", "-q", "origin")
+p = workspace("mc", commits=0)
+assert scanner().find_mr(row("mc", p)) is None
+p2 = workspace("mc2")  # and one with work of its own after that merge
+PRS.update({"mc2": 12, 12: ("merged", git(m, "rev-parse", "HEAD"))})
+assert scanner().find_mr(row("mc2", p2)) is None
+
+# 8. Pushed under another name (branch.<b>.merge names it): looked up by that name, trusted as before.
+p = workspace("local-name", track="pushed-name")
+PRS.update({"pushed-name": 13, 13: ("merged", "f" * 40)})
+assert scanner().find_mr(row("local-name", p))["iid"] == 13 and heads()[-1] == "pushed-name"
+
+# 9. GitLab: the same merged case through the GitLab lookup (source_branch, never main).
+p = workspace("gl-merged")
+PRS.update({"gl-merged": 14, 14: ("merged", git(p, "rev-parse", "HEAD"))})
+assert scanner().find_mr(row("gl-merged", p, forge="gitlab"))["iid"] == 14
+assert heads() == ["gl-merged"]
+
+# GitLab rebased the MR before merging: its final sha is new, but a pushed version is the local tip. An untracked
+# branch (no branch.<b>.merge) gets the same check.
+p = workspace("gl-rebased")
+git(p, "config", "--unset", "branch.gl-rebased.merge")
+PRS.update({"gl-rebased": 16, 16: ("merged", "e" * 40)})
+assert scanner().find_mr(row("gl-rebased", p, forge="gitlab")) is None  # no version holds the tip: not this work
+VERSIONS[16] = ["e" * 40, git(p, "rev-parse", "HEAD")]
+assert scanner().find_mr(row("gl-rebased", p, forge="gitlab"))["iid"] == 16
+heads()
+
+# 10. origin/HEAD unset and no _base_branch: main is still never a lookup head.
+git(main, "remote", "set-head", "origin", "-d")
+p = workspace("no-head")
+PRS.update({"no-head": 15, 15: ("merged", git(p, "rev-parse", "HEAD"))})
+assert scanner().find_mr(row("no-head", p) | {"_base_branch": ""})["iid"] == 15 and heads() == ["no-head"]
+assert greenlight.lookup_branch(row("no-head", p) | {"path": "/missing"}) == ("no-head", True)
+
+# 11. orchestrate's "did a PR open since the scan?" never asks for main either.
+orchestrate.greenlight.gh = lambda *a: calls.append(("gh", a)) or []
+assert orchestrate.branch_has_open_mr(row("merged", f"{T}/merged")) is False
+assert heads() == ["merged"]
+print("ok")

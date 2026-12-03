@@ -2225,6 +2225,33 @@ def upstream_gone(r):
     return p.stdout.strip() == "[gone]"
 
 
+def lookup_branch(r):
+    """(head branch to find r's MR/PR by, whether the checkout tracks that name). The branch it pushes to
+    (branch.<b>.merge) unless that's the default branch: a worktree made from origin/main tracks main, and a PR whose head
+    is main is never this workspace's (a fork's main could be one), so its own name, unconfirmed. Not local: its name."""
+    if not os.path.isdir(r.get("path") or ""):
+        return r["branch"], True
+    upstream = ade_common.git(r["path"], "config", f"branch.{r['branch']}.merge").removeprefix("refs/heads/")
+    if upstream and upstream not in (r.get("_base_branch") or _repo_default_branch(r["path"]), "main", "master"):
+        return upstream, True
+    return r["branch"], upstream == r["branch"]
+
+
+def holds_tip(r, mr):
+    """The MR/PR is this branch's work: its head (or, on GitLab, any head it was pushed with: GitLab rebases before merging)
+    is the local tip, or one holds the other (pushed from elsewhere since, or committed after) with that commit not on the
+    default branch. A fresh branch whose name an old PR used has neither."""
+    path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
+    default = f"refs/remotes/origin/{r.get('_base_branch') or _repo_default_branch(path) or 'HEAD'}"
+    anc = lambda a, b: subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", a, b],
+                                      capture_output=True).returncode == 0
+    ours = lambda sha: sha and (tip == sha or any(anc(a, b) and not anc(a, default) for a, b in ((tip, sha), (sha, tip))))
+    if not tip or ours(mr.get("sha")):
+        return bool(tip)
+    return r["forge"] == "gitlab" and any(ours(v.get("head_commit_sha")) for v in
+                                          gl(f"projects/{pid(r['project'])}/merge_requests/{mr['iid']}/versions?per_page=100"))
+
+
 def screen(ws, terminals):
     """What the workspace's newest agent terminal shows (ade_common.agent_state over its last 60 lines), or None."""
     agent_type, pane = canonical_agent(ws["agent"].get("type")), ws["agent"].get("pane_key")
@@ -2950,11 +2977,7 @@ class RowScanner:
         return hits[0]["iid"] if hits else None
 
     def find_mr(self, r):
-        upstream = r["branch"]
-        if os.path.isdir(r["path"]):
-            p = subprocess.run(["git", "-C", r["path"], "config", f"branch.{r['branch']}.merge"],
-                               capture_output=True, text=True)
-            upstream = p.stdout.strip().removeprefix("refs/heads/") or upstream
+        upstream, tracked = lookup_branch(r)
         gitlab = r["forge"] == "gitlab"
         named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
         iid = (r["linked_mr"] or self.open_by_branch.get((r["project"], upstream))
@@ -2963,11 +2986,14 @@ class RowScanner:
             iid = int(m[1])
         if not iid and (m := ISSUE_GOAL_RE.match(r["goal"])):  # a sent plan: the MR/PR that closes its issue
             iid = self.closing(r, int(m[1]))
-        if not iid:
+        by_name = not iid
+        if by_name:
             iid = self.by_branch(r, upstream)
         if not iid:
             return None
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
+        if by_name and not tracked and mr.get("state") != "opened" and not holds_tip(r, mr):
+            return None  # an older finished PR from a reused branch name, not this workspace's work
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
             mr["_base_mr"] = self.open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
         if self.stack_ctx and mr.get("state") == "opened" and mr["author"]["username"] == ME:
