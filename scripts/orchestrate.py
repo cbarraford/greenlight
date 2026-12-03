@@ -1890,13 +1890,15 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 r = as_builder_fix(r, gate)
             elif prebake := prebake_tryout(r):
                 pb = prebake["bundle"]
+                pb_gates = pb.get("gates") if isinstance(pb.get("gates"), list) else []
+                pb_tel = pb.get("telemetry") if isinstance(pb.get("telemetry"), dict) else {}
                 # Budget-clipped timeouts (rc=124) never bounce a healthy PR to the builder; fall through to the verifier.
-                real_failed = [g for g in (pb.get("gates") or ())
+                real_failed = [g for g in pb_gates
                                if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124]
                 if real_failed:
                     r, tryout_failed = as_tryout_builder_fix(r, pb)
-                elif (not pb.get("ok") or pb.get("error") or (pb.get("telemetry") or {}).get("budget_exceeded")
-                      or any(isinstance(g, dict) and not g.get("ok") for g in (pb.get("gates") or ()))):
+                elif (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
+                      or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
                     pass
                 elif prebake.get("pure_docs") and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
                     return fast

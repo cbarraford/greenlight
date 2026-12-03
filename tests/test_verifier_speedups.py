@@ -2,6 +2,7 @@
 orchestrate.py, greenlight.py, microtick.py, uitest.py, prompts/verify.md, and lifecycles/greenlight.md."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -638,3 +639,49 @@ def test_verify_records_immediate_microtick_and_prompts_lifecycle_contract(isola
     doc = gl.lifecycle_doc("cbarraford/greenlight")
     md = gl.lifecycle_md("greenlight", doc)
     assert "verified" in md and "docs" in md
+
+
+def test_tryout_budget_deadline_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Budget edge cases: finite clamping, 1s ceil, theme-shot TimeoutExpired preservation, narrow slot TimeoutError."""
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / "gl"))
+    import tryout
+
+    assert tryout._finite_budget(None) is None
+    assert tryout._finite_budget(float("inf")) is None
+    assert tryout._finite_budget(float("-inf")) is None
+    assert tryout._finite_budget(float("nan")) is None
+    assert tryout._finite_budget(12.5) == 12.5
+    assert tryout._remaining_timeout(None, 0) == 1
+    assert tryout._remaining_timeout(None, -5) == 1
+    assert tryout._remaining_timeout(time.monotonic() + 0.4, 20) == 1
+    assert tryout._remaining_timeout(time.monotonic() - 0.1, 20) == 0
+
+    # _capture_theme_shots preserves earlier screenshots and marks budget_exceeded on TimeoutExpired.
+    shot_dir = tmp_path / "shots"
+    shot_dir.mkdir()
+    calls = {"n": 0}
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls["n"] += 1
+        if "screenshot" in cmd:
+            out = Path(cmd[cmd.index("--out") + 1])
+            if calls["n"] <= 3:
+                out.write_bytes(b"png")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(tryout.subprocess, "run", fake_run)
+    monkeypatch.setattr(tryout.time, "sleep", lambda _s: None)
+    shots, tel, unp = tryout._capture_theme_shots(["uitest"], "sock", tmp_path, shot_dir, deadline=time.monotonic() + 30)
+    assert len(shots) == 1 and tel.get("budget_exceeded") is True and unp
+
+    # _try_acquire_slot catches TimeoutError from acquire_slot, NOT from body inside `with`.
+    @contextlib.contextmanager
+    def ok_slot(*_a: object, **_kw: object):
+        yield
+
+    monkeypatch.setattr(tryout, "acquire_slot", ok_slot)
+    with pytest.raises(TimeoutError, match="inner"), tryout._try_acquire_slot(tmp_path, 1, 1, "x", deadline=time.monotonic() + 10) as got:
+        assert got is True
+        raise TimeoutError("inner")
