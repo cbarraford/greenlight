@@ -122,49 +122,68 @@ func runGeminiUnitTests(check: (String, Bool) -> Void) {
     v.live.open("gk-test") { [weak v] e in v?.onLive(e) }
     spin(5) { v.live.resumable }
     let sent = { (from: Int) -> [[String: Any]] in Array(fake.seen.frames.dropFirst(from)).compactMap { ($0["toolResponse"] as? [String: Any])?["functionResponses"] as? [[String: Any]] }.compactMap(\.first) }
+    // Chief never really runs: a run is always under way (so Core.spoken only queues), and each run's start and end are Core's
+    // own calls into voice mode (began, finished), with core.run as Core has it then
+    let wait = { (secs: Double) in spin(secs) }
+    let ids = { (from: Int) in sent(from).map { "\($0["id"] ?? "")/\(($0["scheduling"] as? String) ?? "")/\(($0["willContinue"] as? Bool).map { $0 ? "more" : "last" } ?? "")" } }
+    let earlier = Run("an earlier question"); c.run = earlier
     let n0 = fake.seen.frames.count
     v.onLive(.asked("call_cmd", "stop"))  // a voice command: voice mode's, not Chief's, and the call is closed
     spin(3) { sent(n0).count == 1 }
-    let cmd = sent(n0)
-    v.delegation = "call_1"; v.callOpen = true; v.liveFinal = false; v.muted = false
+    let cmd = ids(n0)
+    c.run = earlier; v.muted = false
     let n1 = fake.seen.frames.count
+    v.onLive(.heard("What about 42?")); v.onLive(.asked("call_A", "What about 42?"))
+    wait(0.8)
+    let queuedA = c.queue.last?.text == "What about 42?"
+    v.finished(staged("Earlier answer."), "Earlier answer.")  // the run it came in during ends: that doesn't close call_A
+    wait(0.3)
+    let rA = Run("What about 42?"); c.queue.removeAll(); c.run = rA; v.began(rA)
     v.say("Merge request 42 is green.")
     spin(3) { sent(n1).count == 1 }
-    v.liveReplyDone()  // the reply's over, but its last batch is still unsaid: the call closes once it's begun
-    spin(0.3)
-    let beforeCue = sent(n1).count
     v.onLive(.said("Merge request"))
-    spin(3) { sent(n1).count == 2 }
-    let read = sent(n1)
-    v.delegation = "call_2"; v.callOpen = true; v.liveFinal = false; v.awaiting = nil
-    let n2 = fake.seen.frames.count
-    v.say("Two pipelines failed."); v.liveReplyDone()  // the reply's last lines in one burst: they close it themselves
-    spin(3) { sent(n2).count == 1 }
-    let oneBurst = sent(n2)
-    v.awaiting = nil
+    v.onLive(.heard("And the build?")); v.onLive(.asked("call_B", "And the build?"))  // asked mid-answer: A's call closes, B waits its turn
+    wait(0.8)
+    v.finished(staged("Merge request 42 is green. It waits on one review."), "Merge request 42 is green. It waits on one review.")  // A's end: B's call stays open
+    wait(0.3)
+    let rB = Run("And the build?"); c.queue.removeAll(); c.run = rB; v.began(rB)
+    v.finished(staged("The build is green."), "The build is green.")  // B's whole reply in one burst: it closes B's call itself
+    spin(3) { sent(n1).count >= 3 }
+    wait(0.3)
+    let flow = ids(n1)
     let n3 = fake.seen.frames.count
     v.say("Typed turns aren't spoken.")  // no call open (a typed turn): nothing to read it under
-    spin(0.3)
+    wait(0.3)
     let typed = sent(n3).isEmpty && v.liveBuf.isEmpty
-    check("gemini: voice mode closes a command's call, reads Chief's lines under the hand-off and closes it after the last; a typed turn isn't spoken (\(cmd.map { $0["scheduling"] ?? "" }), \(read.map { $0["willContinue"] ?? "" }), \(oneBurst.map { $0["willContinue"] ?? "" }))",
-          cmd.first?["id"] as? String == "call_cmd" && cmd.first?["scheduling"] as? String == "SILENT" && v.lastHeard.isEmpty
-          && beforeCue == 1 && read.first?["id"] as? String == "call_1" && read.first?["willContinue"] as? Bool == true
-          && read.last?["scheduling"] as? String == "SILENT" && read.last?["willContinue"] as? Bool == false
-          && oneBurst.count == 1 && oneBurst.first?["id"] as? String == "call_2" && oneBurst.first?["willContinue"] as? Bool == false && !v.callOpen && typed)
-    // the connection's ending: with a call open it waits; once it closes, voice mode moves to a new connection by the handle
-    v.delegation = "call_3"; v.callOpen = true
+    check("gemini: voice mode closes a command's call; reads each run's lines under its own hand-off, a request asked mid-answer included, and closes each call at its own run's end, not another's; a typed turn isn't spoken (\(cmd), \(flow))",
+          cmd == ["call_cmd/SILENT/last"] && queuedA && !v.callOpen && typed
+          && flow == ["call_A/WHEN_IDLE/more", "call_A/SILENT/last", "call_B/WHEN_IDLE/last"])
+    // the connection's ending: with a call open it waits (a newer call replacing it doesn't move it either); once its own run ends, voice mode
+    // moves to a new connection by the handle
     let reqs0 = fake.seen.requests.count
+    v.onLive(.heard("Is it merged?")); v.onLive(.asked("call_C", "Is it merged?"))
+    wait(0.8)
+    let rC = Run("Is it merged?"); c.queue.removeAll(); c.run = rC; v.began(rC)
     v.onLive(.goAway)
-    spin(0.4)
-    let waited = fake.seen.requests.count == reqs0 && v.liveMoving
-    v.endCall("call_3")
+    v.onLive(.heard("And 43?")); v.onLive(.asked("call_D", "And 43?"))  // replaces C's call: still no move, D's call is open
+    wait(0.8)
+    let waited = fake.seen.requests.count == reqs0 && v.liveMoving && v.callOpen
+    v.finished(staged("Not yet."), "Not yet.")  // C's end: D's call stays open, no move
+    wait(0.4)
+    let stillWaiting = fake.seen.requests.count == reqs0 && v.callOpen
+    let rD = Run("And 43?"); c.queue.removeAll(); c.run = rD; v.began(rD)
+    v.finished(staged("43 merged."), "43 merged.")  // D's last lines close its call; it moves once it has read them
+    wait(0.4)
+    let readFirst = fake.seen.requests.count == reqs0
+    v.onLive(.said("43 merged.")); v.onLive(.turnDone)
     spin(5) { fake.seen.requests.count > reqs0 }
     spin(3) { (fake.seen.frames.last?["setup"]) != nil }
     let resumed = (fake.seen.frames.last(where: { $0["setup"] != nil })?["setup"] as? [String: Any])?["sessionResumption"] as? [String: Any]
     v.speaking = 1; v.onLive(.interrupted)
     let cutOff = v.speaking == 0
-    check("gemini: told the connection ends, voice mode waits for the open call, then resumes the conversation on a new one (handle \(resumed?["handle"] ?? "-")); cutting in stops its audio",
-          waited && !v.liveMoving && resumed?["handle"] as? String == "h-9" && v.on && cutOff)
+    check("gemini: told the connection ends, voice mode waits while a call is open (a newer one too), then resumes the conversation on a new one (handle \(resumed?["handle"] ?? "-")); cutting in stops its audio",
+          waited && stillWaiting && readFirst && !v.liveMoving && resumed?["handle"] as? String == "h-9" && v.on && cutOff)
+    c.run = nil; c.queue.removeAll()
     v.stopAll(); fake.l.cancel()
     if ProcessInfo.processInfo.environment["GREENLIGHT_GEMINI_TEST"] == "1", let key = ProcessInfo.processInfo.environment["GEMINI_API_KEY"] { runGeminiLiveTests(key, check: check) }
 }

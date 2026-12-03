@@ -87,14 +87,21 @@ func geminiClosed(_ code: Int, _ why: String) -> String? {
 func geminiKey() -> String? { keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? geminiEnvKey }
 private let geminiEnvKey: String? = {  // ponytail: read once; an export made since launch needs a relaunch (Settings says so)
     let env = ProcessInfo.processInfo.environment
-    if let k = env["GEMINI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty { return k }
-    if unittest { return nil }  // never the developer's own key in a test
-    return (shellVariable("GEMINI_API_KEY", shell: env["SHELL"] ?? loginShell()) ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    var k = env["GEMINI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    if k == nil, !unittest {  // never the developer's own key in a test
+        k = (shellVariable("GEMINI_API_KEY", shell: env["SHELL"] ?? loginShell()) ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+    geminiEnvLock.lock(); geminiEnvSeen = .some(k); geminiEnvLock.unlock()
+    return k
 }()
+private let geminiEnvLock = NSLock()
+nonisolated(unsafe) private var geminiEnvSeen: String??  // geminiEnvKey once read (Speech.warm reads it as the voice is picked), under the lock
 /// Where geminiKey() finds its key, for Settings. Never waits on the shell.
 func geminiKeySource() -> String {
-    keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty != nil ? "Stored in your Keychain."
-        : "Set one here, or export GEMINI_API_KEY in your shell and relaunch Greenlight."
+    if keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty != nil { return "Stored in your Keychain." }
+    geminiEnvLock.lock(); let seen = geminiEnvSeen; geminiEnvLock.unlock()
+    guard let env = seen else { return "Looking for GEMINI_API_KEY in your shell…" }
+    return env == nil ? "No key: set one here, or export GEMINI_API_KEY in your shell and relaunch Greenlight." : "Using GEMINI_API_KEY; a key set here comes first."
 }
 
 /// What differs between the two voices that can hold voice mode's conversation: where the socket goes, what it says, how its

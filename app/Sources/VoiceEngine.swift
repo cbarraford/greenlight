@@ -118,6 +118,9 @@ final class Voice: NSObject, ObservableObject {
     /// Gemini Live: the hand-off is a call still open (its last lines close it); the reply is over, so the next batch is the last;
     /// its audio so far (a turn's end waits for the newest); it warned the connection ends soon, so it moves once the call's closed.
     var callOpen = false, liveFinal = false, liveAudioSeq = 0, liveMoving = false
+    /// The run answering the open call: the next to begin after its hand-off (one asked mid-answer waits its turn). Only its end
+    /// closes the call: not the run it interrupted, nor a watch or check-in turn.
+    var callRun: Run?, callWaits = false
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
         let rank = { (v: AVSpeechSynthesisVoice) in (v.quality.rawValue, v.language == "en-US" ? 1 : 0) }
@@ -559,6 +562,7 @@ final class Voice: NSObject, ObservableObject {
         said = 0; chiefDrew = false; shown = false; instantUp = false; idleStage = false; boardUp = false; muted = false; ending = false; endStream(); stageOptions = []
         waitWord = waitWords.randomElement()!
         Voice.turnSeq += 1; turnNo = Voice.turnSeq; turnAt = Date(); turnDraws = 0  // per process: each session's Voice shares the trail's `run`
+        if callWaits { callRun = r; callWaits = false }
         guard on else { return }
         startStatus(r)
         put("stage.hold", [byline(r, now: Date(), lead: true)], by: "app")  // dissolve into the thinking field (or skeleton with motion off)
@@ -852,24 +856,26 @@ final class Voice: NSObject, ObservableObject {
         guard !micMuted, !dropped else { return endCall(id) }
         var t = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { t = request?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-        if callOpen, let old = delegation, old != id { endCall(old) }  // the last request's call: its answer goes unsaid now
-        heard = ""; delegation = id; liveDrop = false; callOpen = false; liveFinal = false
+        if callOpen, let old = delegation, old != id { endCall(old, move: false) }  // the last request's call: its answer goes unsaid now
+        heard = ""; delegation = id; liveDrop = false; callOpen = false; liveFinal = false; callRun = nil; callWaits = false
+        awaiting = nil; liveSeq += 1  // the last call's cue (and its 8 s fallback): this call's lines don't wait on it
         guard !t.isEmpty else { return endCall(id) }
         if let cmd = voiceCommand(t) { endCall(id); return run(cmd) }
-        callOpen = live.api.done != nil
+        callOpen = live.api.done != nil; callWaits = callOpen
         if c.run != nil { muted = true; liveBuf = [] }  // a new request mid-answer: the rest of the old one goes unsaid (spoken() queues the new one)
         lastHeard = t
         c.spoken(t)
     }
-    /// Gemini Live: closes a call nothing more will answer.
-    func endCall(_ id: String) {
+    /// Gemini Live: closes a call nothing more will answer. `move`: a connection that's ending may go now (not when a new call replaces it).
+    func endCall(_ id: String, move: Bool = true) {
         guard let done = live.api.done else { return }
         live.send(done(id))
-        if id == delegation { callOpen = false; moveIfIdle() }
+        if id == delegation { callOpen = false; callRun = nil; callWaits = false; if move { moveIfIdle() } }
     }
-    /// The reply is over: Gemini Live's last lines close its call (or, with none left, an empty response does).
+    /// The reply is over: Gemini Live's last lines close its call (or, with none left, an empty response does). Only the reply
+    /// of the run that answers the call: core.run is still the run that's ending.
     func liveReplyDone() {
-        guard isLive, callOpen else { return }
+        guard isLive, callOpen, let r = callRun, r === core?.run else { return }
         liveFinal = true
         DispatchQueue.main.async { [weak self] in self?.flushLive() }  // after say()'s own flush of the reply's last lines
     }
@@ -921,7 +927,7 @@ final class Voice: NSObject, ObservableObject {
     /// Gemini Live said its connection ends soon: move to a new one (the same conversation, by its handle) between turns, with no
     /// call open (a session can't resume while one is).
     func moveIfIdle() {
-        guard liveMoving, !callOpen, speaking == 0, live.resumable else { return }
+        guard liveMoving, !callOpen, speaking == 0, awaiting == nil, liveBuf.isEmpty, live.resumable else { return }  // its last lines read first (their turn's end moves it)
         liveMoving = false
         live.resume()
     }
@@ -1001,7 +1007,7 @@ final class Voice: NSObject, ObservableObject {
         hush(); clearStatus(); endStream(); instantUp = false  // a send still on its way doesn't land on the next voice mode's stage
         voiceFxState = ""; voiceFxEnergy = -1
         if stageWebLoaded && stageNav?.ready == true { stageWeb.callJS("stage.voice", ["off", 0]) }
-        live.close(); liveUp = false; delegation = nil; liveOut = nil; callOpen = false; liveFinal = false; liveMoving = false
+        live.close(); liveUp = false; delegation = nil; liveOut = nil; callOpen = false; liveFinal = false; liveMoving = false; callRun = nil; callWaits = false
         endTurn?.cancel()
         task?.cancel(); task = nil
         lock.lock(); request = nil; micOff = false; lock.unlock()
