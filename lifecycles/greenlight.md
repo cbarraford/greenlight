@@ -30,6 +30,7 @@ Options: `automerge`
 
 - `scripts/*.py`: Run `make lint` and `make test-py`.
 - `scripts/greenlight.py` (scan, lifecycle, or `last.json` schema): Check backward compatibility with an existing `~/.greenlight/last.json`, and that `lifecycle_doc` / `lifecycle_md` round-trip.
+- `scripts/term_bridge.py`, `scripts/ade_basement.py`, `scripts/tmux_server.py` or `app/Sources/App.swift` `paneCmd` (anything that starts `tmux -L greenlight`): On the Mac the server must still come from `tmux_server.py ensure` (launchd): after a fresh start `python3 scripts/tmux_server.py status` shows `"launchd": true`, and no test's `gl-*` socket ever gets a LaunchAgent.
 - `scripts/tryout.py`, `scripts/verify_grade.py`: Run `tests/test_tryout.py`, verify diff-tier classification, rubric threshold enforcement, and `tryout.py doctor --host mini` when `mini` is reachable.
 - `app/dashboard.html`: Run `node tests/test_dashboard.cjs` and `tryout.py run --host mini --screenshots`; drive changed dialogs, sheets and cards through real user actions and confirm zero `pageerror`s.
 - `app/dashboard.html` Stats sheet: Run `BROWSER=webkit node tests/test_stats.cjs`; click 7d/30d after a snapshot refresh and a stats response, and confirm the active control keeps focus. In the app, drive it with `uitest.py nclick`/`key` (real AppKit events, no Accessibility grant needed).

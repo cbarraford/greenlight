@@ -572,7 +572,7 @@ def doctor(quick=False):
             except PermissionError:
                 pass
     add("stale_pids", dead == 0, n=dead)
-    _doctor_driver(add, autos)
+    _doctor_driver(add, autos, quick=quick)
     _doctor_ade(add)
     _doctor_ios(add, quick=quick)
     return {"ok": all(c.get("ok") is not False for c in out), "checks": out}
@@ -587,14 +587,14 @@ def _etime_secs(t):
     return secs + int(days or 0) * 86400
 
 
-def _doctor_driver(add, autos, now=None):
+def _doctor_driver(add, autos, now=None, quick=False):
     """What moves work along with nobody at the keyboard, and what can stop it: a tick driver (an automation's timer
     or `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
     Force Quit of that app ends every agent: tmux_server.py) and --uitest apps left running (each a Dock icon to quit)."""
     now = time.time() if now is None else now
     ps = ""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        if exe := shutil.which("ps"):
+        if not quick and (exe := shutil.which("ps")):  # quick: no commands at all (update.py's smoke test)
             ps = subprocess.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
     watch = any("microtick.py watch" in ln for ln in ps.splitlines())
     timed = any(isinstance(a, dict) and a.get("enabled", True) for a in autos.values())
@@ -611,7 +611,7 @@ def _doctor_driver(add, autos, now=None):
             _pid, etime, cmd = ln.split(None, 2)
             stray += "greenlight-uitest-bin-" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600
     add("stray_uitest_apps", stray == 0, n=stray)
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and not quick:
         with contextlib.suppress(Exception):
             import tmux_server  # noqa: PLC0415
 
