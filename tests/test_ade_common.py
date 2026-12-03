@@ -565,6 +565,15 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
     todo = [*running[:3], "  ⎿  ☐ Fix the footer read", "     ☐ Rerun CI", *running[3:]]
     seen, ws = _claude_overlay(todo)
     assert seen["state"] == "finished" and seen["idle_prompt"] is False and ws["next"]["owner"] == "working", (seen, ws)
+    # however long the task list under the spinner (the verifier's 7 rows, and more)
+    for n in (7, 20):
+        long = [*running[:3], *[f"     ☐ Validate component {i}" for i in range(n)], RULE, "❯ ", *CLAUDE_FOOTER]
+        seen, ws = _claude_overlay(long)
+        assert seen["idle_prompt"] is False and ws["next"]["owner"] == "working", (n, seen, ws)
+    # Codex: its spinner row is its own output marker
+    assert ade_common.since_output(["• Ran make test", "• Working (5s • esc to interrupt)", "›"])[-1].startswith("• Working")
+    # a finished turn's last message bounds the look-back: an older spinner-like row above it doesn't count
+    assert ade_common.since_output(["✻ Cogitating… (3s)", "⏺ Done.", "❯"]) == ["❯", "⏺ Done."]
     # a footer that says it's busy or out of usage is no footer: the last row stays the prompt row
     for tail in ("  esc to interrupt", "  You've hit your usage limit · resets 5pm"):
         rows = [x.strip() for x in [*CLAUDE_IDLE[:6], RULE, tail] if x.strip()]

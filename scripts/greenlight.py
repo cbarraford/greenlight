@@ -2250,7 +2250,7 @@ def screen(ws, terminals):
     if seen["state"] == "finished" and visible:
         prompt = visible[-1]
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
-        busy = any(ade_common.BUSY_RE.search(x) for x in visible[-8:])  # a spinner above the box: the turn still runs
+        busy = any(ade_common.BUSY_RE.search(x) for x in ade_common.since_output(visible))  # a spinner above the box: still running
         idle_prompt = not busy and ((prompt == "┃" and agent_type == "opencode") or
                                     (inner[:1] in "❯›>" and not ade_common.MENU_ITEM_RE.match(inner) and not ade_common.draft(shown)))
         seen["idle_prompt"] = bool(idle_prompt)

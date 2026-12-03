@@ -327,6 +327,17 @@ def footer_start(rows):
     return rule + 1
 
 
+def since_output(rows, cap=30):
+    """The rows above the input box back to the agent's last output row (⏺ Claude, • Codex, ✦ Gemini), that row included:
+    where a running turn's spinner and its task list sit, however long the list."""
+    out = []
+    for t in reversed(rows[-cap:]):
+        out.append(t)
+        if t.strip()[:1] in "⏺•✦":
+            break
+    return out
+
+
 def _empty_prompt(x):
     t = x.strip()
     if t in ("┃", "│", "|"):
