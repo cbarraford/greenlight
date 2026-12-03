@@ -3842,13 +3842,20 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
 }
 // The page's keys went to the window's other controls (the chat composer) or another window, and came back: hasFocus()
 // can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
-let keysAway = false;
-addEventListener("blur", () => { keysAway = true }); addEventListener("focus", () => { keysAway = false });
+// A refresh meanwhile can't focus() the ring back (that takes the keys natively): it's rung again once they're back.
+let keysAway = false, ringLater = "";
+addEventListener("blur", () => { keysAway = true });
+addEventListener("focus", () => {
+  keysAway = false;
+  const n = ringLater; ringLater = "";
+  const e = n && document.activeElement === document.body && document.querySelector(`#main :is(${NAV})[data-name="${CSS.escape(n)}"]`);
+  if (e) { ui.cardBack = true; e.focus({preventScroll: true}); ui.cardBack = false }  // nothing else took the focus meanwhile
+});
 function renderMain(){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
-  const fname = !fid && !keysAway && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up), unless the keys went elsewhere: focus() would take them back
+  const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
   main.replaceChildren(); main.classList.remove("ov"); main.style.overflowY = ""; ui.dk = {};
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
@@ -3873,7 +3880,8 @@ function renderMain(){
   const fi = fid && document.getElementById(fid);
   if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   const fn = fname && main.querySelector(`:is(${NAV})[data-name="${CSS.escape(fname)}"]`);
-  if (fn) { ui.cardBack = true; fn.focus({preventScroll: true}); ui.cardBack = false }  // no card replayed: it's the same hex
+  if (fn && keysAway) ringLater = fname;  // the keys are elsewhere: rung once they're back
+  else if (fn) { ui.cardBack = true; fn.focus({preventScroll: true}); ui.cardBack = false }  // no card replayed: it's the same hex
 }
 function sheetSpec(){
   if (ui.answering && !ui.page) {

@@ -57,6 +57,8 @@ test("⌘J and ⌘⇧P stay #269's native palette; ⌘K is not Center's (the Bas
   assert.equal((await active(page)).name, "auth-login", "a ⌘ key moved the ring");
 });
 
+const moved = (s, ts) => ({...s, ts, pucks: s.pucks.map(p => ({...p, sig: p.sig + ts, why: "moved " + ts}))});  // a refresh: every hex rebuilt
+
 test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath rings one by path, never over a page or a dialog", async page => {
   await list(page);
   assert.equal(await page.evaluate(() => mc.focus().path), "", "nothing ringed: no path");
@@ -64,18 +66,18 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   assert.equal((await active(page)).name, "billing");
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing");
   // rung while Center is still behind the ride (the page without focus), then a refresh: the ring stays
-  await page.evaluate(s => { document.hasFocus = () => false; mc.update({...s, ts: 2, pucks: s.pucks.map(p => ({...p, sig: p.sig + "2", why: "moved"}))}); delete document.hasFocus }, SNAP);
+  await page.evaluate(u => { document.hasFocus = () => false; mc.update(u); delete document.hasFocus }, moved(SNAP, 2));
   assert.equal((await active(page)).name, "billing", "a refresh without focus lost the ring");
   assert.equal(await page.evaluate(() => [mc.ringPath("/w/nope"), mc.ringPath(""), mc.ringPath(null)].join()), "false,false,false");
   assert.equal((await active(page)).name, "billing", "an unknown path leaves the ring");
-  // the keys went to the chat composer (the window's blur): a refresh drops the ring as on main, never focus()ing a hex,
-  // which would take the native keys back from the composer; once the page has them again (focus), rings stay as before
-  const moved = (s, ts) => ({...s, ts, pucks: s.pucks.map(p => ({...p, sig: p.sig + ts, why: "moved " + ts}))});
+  // the keys went to the chat composer or another window (the window's blur): a refresh never focus()es a hex, which would
+  // take the native keys back from the composer; the ring comes back once the page has them again (focus)
   await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 3));
   assert.notEqual((await active(page)).name, "billing", "a refresh with the keys in the composer focused the ringed hex");
+  await page.evaluate(u => mc.update(u), moved(SNAP, 4));  // another refresh meanwhile keeps it waiting
   await page.evaluate(() => dispatchEvent(new Event("focus")));
-  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
-  await page.evaluate(u => mc.update(u), moved(SNAP, 4));
+  assert.equal((await active(page)).name, "billing", "the ring didn't come back with the keys");
+  await page.evaluate(u => mc.update(u), moved(SNAP, 5));
   assert.equal((await active(page)).name, "billing", "a refresh with the keys back lost the ring");
   await page.keyboard.press("Enter"); await page.waitForFunction(() => ui.page?.name === "billing");
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "an open page is the focus");

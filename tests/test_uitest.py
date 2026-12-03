@@ -492,6 +492,19 @@ def two_tabbed(ui1: uitest.UITestSession) -> tuple[dict, str, str]:
     return names, tabbed[0], tabbed[1]
 
 
+def ringed(ui1: uitest.UITestSession) -> str | None:
+    return ui1.eval("dashboard", "document.activeElement?.dataset?.name")["result"]
+
+
+def ring_moves(ui1: uitest.UITestSession, name: str) -> str:
+    """A key typed to whatever has Center's window's keys (j, or k from the last hex) moves the ring off `name`."""
+    order = ui1.eval("dashboard", "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name)")["result"]
+    k = "k" if order.index(name) == len(order) - 1 else "j"  # the order moves: read it now
+    press(ui1, f"key:{k}@dashboard")
+    ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {name!r}", timeout=5)
+    return k
+
+
 def composer_keys(ui1: uitest.UITestSession) -> None:
     """A real click in Center's chat composer: the native text field has the window's keys."""
     press(ui1, "click:AppKitTextField@dashboard")
@@ -538,7 +551,7 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
         assert r["riding"] is True and r["rideNext"] == "up", f"{steps}: {r}"
         landed(ui1, True, f"{steps}: back up once the ride lands")
         time.sleep(0.5)  # a late ring would land now
-        assert ui1.eval("dashboard", "document.activeElement?.dataset?.name")["result"] == names[a], f"{steps}: Center's ring moved"
+        assert ringed(ui1) == names[a], f"{steps}: Center's ring moved"
         print(f"ok  {' then '.join(steps)} mid-ride: down, then up as asked; Center's ring as it was")
     r = ui1.action("press", steps=["toggle", "toggle", "toggle"])  # down; back up, then down again, both asked mid-ride
     assert r["riding"] is True and r["rideNext"] == "down", r
@@ -594,10 +607,7 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
             wait_state(ui1, lambda st: st["keys"] == "page", f"{way}: Center's page has the keys ({settle})")
             ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[b]!r}", timeout=10)
             time.sleep(0.5)
-        order = ui1.eval("dashboard", "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name)")["result"]
-        k = "k" if order.index(names[b]) == len(order) - 1 else "j"  # away from b, whichever way there's a cell (the order moves)
-        press(ui1, f"key:{k}@dashboard")  # to whatever has the window's keys
-        ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {names[b]!r}", timeout=5)
+        k = ring_moves(ui1, names[b])
         assert ui1.state()["keys"] == "page"
         print(f"ok  {way[0]} out of the composer: Center's page takes the keys natively ({by}); {k} moves the ring")
         return shown
@@ -621,7 +631,8 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
 
 def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     """A refresh (rescan) re-rings the ringed hex only while Center's page has the keys: with them in the chat composer
-    it never focuses a hex (which would take them back natively), and with them in the page the ring stays and j moves it."""
+    it never focuses a hex (which would take them back natively; the page re-rings it on its focus, test_center_keys.cjs),
+    and with them in the page the ring stays and j moves it."""
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up")
 
@@ -643,14 +654,8 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
     refreshed()
     assert ringed(ui1) == names[a] and ui1.state()["keys"] == "page", "a refresh with the page's keys lost the ring"
-    order = ui1.eval("dashboard", "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name)")["result"]
-    press(ui1, "key:" + ("k" if order.index(names[a]) == len(order) - 1 else "j") + "@dashboard")
-    ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {names[a]!r}", timeout=5)
+    ring_moves(ui1, names[a])
     print("ok  refresh with the page's keys: the ring stays, and j moves it")
-
-
-def ringed(ui1: uitest.UITestSession) -> str | None:
-    return ui1.eval("dashboard", "document.activeElement?.dataset?.name")["result"]
 
 
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
