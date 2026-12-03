@@ -470,12 +470,16 @@ def now(life, agent_state, logged_out=False, block=None, asking=None):
     life = {k: v for k, v in life.items() if k != "_was"} | life.get("_was", {})  # undo an earlier now()
     was = {k: life.get(k) for k in WAS}
     if agent_state == "waiting":
-        life = life | {"pile": "yours", "by": "you", "holder": "you", "why": "your agent is waiting on your answer",
-                       "do": "Your agent asked you a question and has stopped until you answer it.",
-                       "suggestion": {"label": "Answer your agent", "kind": "answer"}}
+        is_trust = isinstance(asking, dict) and asking.get("kind") == "trust"
+        life = life | {"pile": "yours", "by": "you", "holder": "you",
+                       "why": "your agent is waiting on a trust prompt" if is_trust else "your agent is waiting on your answer",
+                       "do": "Your agent is stopped on a trust prompt until you answer it." if is_trust
+                             else "Your agent asked you a question and has stopped until you answer it.",
+                       "suggestion": {"label": "Answer trust prompt" if is_trust else "Answer your agent", "kind": "answer"}}
         if isinstance(asking, dict) and ade_common.clean_prompt_str(asking.get("text")):
             asks = ade_common.format_prompt_text(asking)
-            life["do"] = f"Your agent is stopped on a prompt until you answer it: {asks[:300]}"
+            what = "trust prompt" if is_trust else "prompt"
+            life["do"] = f"Your agent is stopped on a {what} until you answer it: {asks[:300]}"
     elif block and life["pile"] != "done" and life["by"] not in HOLDER:  # my side doesn't know it holds this one
         if block.get("reason") == "discussion" and life["sub"] == "re-review":
             life = life | at("review", "respond")  # a thread is waiting on me after all

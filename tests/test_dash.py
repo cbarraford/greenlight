@@ -164,6 +164,10 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft
         mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca") as o:
     assert "something else" in dash.answer_batch("ws", two)["error"] and not an.called
     assert not [c for c in o.call_args_list if "send" in c.args]  # it read the screen, sent nothing
+# a trust prompt: never pressed from the sheet, it's confirmed in the workspace
+with mock.patch.object(dash, "waiting_term", return_value=({}, {"asking": {"kind": "trust"}}, "t1", {"draft": "", "tail": TAB0})), \
+        mock.patch.object(dash, "answer") as an, mock.patch.object(dash.greenlight, "orca") as o:
+    assert "trust prompt" in dash.answer_batch("ws", two)["error"] and not an.called and not o.called
 assert dash._on_screen([{"question": "Which repo should it go in?"}], ["│ Which repo should it go in?", "❯ 1. a"])
 assert not dash._on_screen([{"question": "Which repo?"}], PERM) and not dash._on_screen([], TAB0) and dash._on_screen([{"question": "x"}], TAB0)
 # a multi-select answer: Esc, then every answer as one line

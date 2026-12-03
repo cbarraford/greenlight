@@ -1757,7 +1757,7 @@ GH_PR_QUERY = """query($owner: String!, $name: String!, $n: Int!) {
     defaultBranchRef { name }
     pullRequest(number: $n) {
       number url title body state isDraft updatedAt author { login avatarUrl }
-      headRefName headRefOid baseRefName baseRef { branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus reviewDecision
+      headRefName headRefOid isCrossRepository baseRefName baseRef { branchProtectionRule { requiredApprovingReviewCount } } mergeable mergeStateStatus reviewDecision
       labels(first: 30) { nodes { name } }
       milestone { title }
       assignees(first: 20) { nodes { login avatarUrl } }
@@ -1998,6 +1998,7 @@ def gh_pr(project, number):
         "head_pipeline": pipeline and {"status": pipeline, "web_url": p["url"] + "/checks"},
         "detailed_merge_status": status, "blocking_discussions_resolved": all(t["isResolved"] for t in p["reviewThreads"]["nodes"]),
         "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
+        "fork": bool(p.get("isCrossRepository")),
         "_discussions": threads, "_approved_by": [u for s, u in reviews if s == "APPROVED"],
         # classic branch protection (null unless you can read it) or the base branch's rulesets, whichever asks more
         "_approvals_required": max((((p.get("baseRef") or {}).get("branchProtectionRule") or {}).get("requiredApprovingReviewCount") or 0),
@@ -2581,8 +2582,10 @@ def prompt_text(ag):
 
 def waiting_action(ag, where=""):
     """The "waiting on you" action for an agent stopped on a prompt, naming what it asks when that's known."""
+    is_trust = isinstance(ag, dict) and isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
+    lead = f"agent is waiting on a trust prompt{where}" if is_trust else f"agent is waiting on you{where}"
     what = prompt_text(ag)
-    return f"agent is waiting on you{where}: {what[:300]}" if what else f"agent is waiting on you{where}"
+    return f"{lead}: {what[:300]}" if what else lead
 
 
 def asked():
@@ -2665,10 +2668,12 @@ def agent_overlay(ws, terminals):
         if seen and seen["prob"] >= SURE and seen["state"] in ("logged_out", "rate_limited", "unsent_draft", "waiting_for_user", "stuck_looping"):
             ag["state"] = "waiting" if isinstance(seen, dict) and seen.get("state") == "waiting_for_user" else "done"  # a prompt is never done
             asks = f": {prompt_text(ag)[:300]}" if ag.get("asking") else ""
+            is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
+            wait_lead = f"agent is waiting on a trust prompt in {ag['terminal']}" if is_trust else f"agent is waiting on you in {ag['terminal']}"
             action = {"logged_out": f"agent logged out: /login in {ag['terminal']} before greenlight continues",
                       "rate_limited": f"agent rate limited in {ag['terminal']}: inspect before greenlight continues",
                       "unsent_draft": f"a draft sits unsent in {ag['terminal']}: send or clear it before greenlight continues",
-                      "waiting_for_user": f"agent is waiting on you in {ag['terminal']} before greenlight continues{asks}",
+                      "waiting_for_user": f"{wait_lead} before greenlight continues{asks}",
                       "stuck_looping": f"agent looks stuck in a loop in {ag['terminal']}: inspect before greenlight continues"}[seen["state"]]
             nxt.update(owner="me", action=action)
             if isinstance(seen, dict) and seen.get("state") == "waiting_for_user":
@@ -3235,6 +3240,8 @@ def mr_summary(r, mr):
     return {k: mr.get(k) for k in ("iid", "web_url", "title", "state", "draft", "updated_at")} | {
         "ref": ref(r["forge"], mr["iid"]), "forge": r["forge"],
         "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == ME else "review",
+        "fork": bool(mr.get("fork")) or (bool(mr.get("source_project_id")) and bool(mr.get("target_project_id"))
+                                         and mr["source_project_id"] != mr["target_project_id"]),
         # Basement card byline: forge avatars, username on hover
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan

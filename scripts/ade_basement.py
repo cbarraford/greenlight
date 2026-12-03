@@ -872,8 +872,10 @@ def remove(worktree_id, force=False, hooks=True):
         raise RuntimeError(f"{out} runs in {worktree_id} outside Greenlight: it isn't removed under it")
     if hooks:
         _teardown(ws["repoId"], ws["path"])
+    rm_snap = harness.worktree_snapshot(ws["path"])
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
     ade_common.set_goal(ws["path"], "")
+    harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
     with contextlib.suppress(Exception):
         import ios
 
@@ -904,6 +906,10 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
         raise RuntimeError(f"not a git checkout: {repo}")
     path = worktrunk.create(main, name, base)
     remember(main)
+    if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
+        harness.mark_untrusted_worktree(path)
+    else:
+        harness.mark_own_worktree(path)
     with contextlib.suppress(Exception):
         import ios
 

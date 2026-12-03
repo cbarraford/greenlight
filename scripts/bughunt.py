@@ -31,6 +31,7 @@ import platform
 import plistlib
 import random
 import re
+import secrets
 import shlex
 import shutil
 import statistics
@@ -3043,31 +3044,49 @@ def _verify_llm_repro_steps(
     return True, str(trace_p), verify_fp
 
 
+def _mark_own_worktree(wt_dir: Path) -> None:
+    if harness and hasattr(harness, "mark_own_worktree"):
+        harness.mark_own_worktree(str(wt_dir))
+
+
+def _remove_own_worktree(repo_dir: Path, wt_dir: Path) -> bool:
+    snap = harness.worktree_snapshot(str(wt_dir)) if harness and hasattr(harness, "worktree_snapshot") else None
+    rm_ok = False
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        rm = subprocess.run(
+            ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)],
+            capture_output=True, timeout=30,
+        )
+        rm_ok = rm.returncode == 0
+    shutil.rmtree(wt_dir, ignore_errors=True)
+    if harness and hasattr(harness, "unmark_own_worktree"):
+        harness.unmark_own_worktree(str(wt_dir), snapshot=snap)
+    return rm_ok
+
+
 @contextlib.contextmanager
 def _detached_explore_worktree(repo_dir: Path):
-    """Create a detached temporary git worktree for Track B so exploration can never dirty `repo_dir`."""
+    """Create a temporary named-branch git worktree for Track B so exploration can never dirty `repo_dir`."""
     explore_wt = Path(tempfile.mkdtemp(prefix="gl-bughunt-wt-explore-"))
     shutil.rmtree(explore_wt, ignore_errors=True)
+    branch = f"bughunt/explore-{os.getpid()}-{secrets.token_hex(4)}"
     added = False
     try:
         cp = subprocess.run(
-            ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(explore_wt), "HEAD"],
+            ["git", "-C", str(repo_dir), "worktree", "add", "-b", branch, str(explore_wt), "HEAD"],
             capture_output=True, text=True, timeout=60,
         )
         if cp.returncode != 0:
             err = (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()
             raise RuntimeError(f"git worktree add failed: {err[:200]}")
         added = True
+        _mark_own_worktree(explore_wt)
         yield explore_wt
     finally:
-        rm_ok = False
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            rm = subprocess.run(
-                ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(explore_wt)],
-                capture_output=True, timeout=30,
-            )
-            rm_ok = rm.returncode == 0
-        shutil.rmtree(explore_wt, ignore_errors=True)
+        rm_ok = _remove_own_worktree(repo_dir, explore_wt)
+        if added:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["git", "-C", str(repo_dir), "branch", "-D", "--", branch], capture_output=True, timeout=30)
         if not added or not rm_ok:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
@@ -3941,6 +3960,7 @@ def patch_and_open_draft_pr(
         if add.returncode != 0:
             result["status"], result["note"] = "failed", f"git worktree add failed: {add.stderr.strip()}"
             return result
+        _mark_own_worktree(wt_dir)
 
         local_replay = f"python3 scripts/bughunt.py replay {finding['trace_path']}" if finding.get("trace_path") else str(finding.get("repro_cmd") or "See details below")
         patch_add_dirs = [Path(finding["trace_path"]).parent] if finding.get("trace_path") else None
@@ -4002,15 +4022,10 @@ def patch_and_open_draft_pr(
         return result
     finally:
         _emit_bughunt_diag(
-            "patch",
-            status="ok" if result["status"] == "opened" else "fail",
-            outcome=str(result["status"]),
-            tier=tier,
-            engine=eng,
-            score=final_score,
+            "patch", status="ok" if result["status"] == "opened" else "fail",
+            outcome=str(result["status"]), tier=tier, engine=eng, score=final_score,
         )
-        subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
-        shutil.rmtree(wt_dir, ignore_errors=True)
+        _remove_own_worktree(repo_dir, wt_dir)
 
 
 def open_top_draft_prs(

@@ -1,0 +1,652 @@
+"""Stdlib-only tests for per-session agent trust (own vs. review/fork worktrees) and trust prompt board reporting."""
+import atexit
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from unittest import mock
+
+if "pytest" not in sys.modules:
+    _boot = tempfile.mkdtemp(prefix="gl-session-trust-")
+    os.environ["GREENLIGHT_HOME"] = _boot
+    os.environ["CODEX_HOME"] = os.path.join(_boot, "codex")
+    os.environ["GREENLIGHT_USAGE"] = "off"
+    os.environ["GREENLIGHT_TMUX_SOCKET"] = f"gl-trust-{os.getpid()}"
+    os.environ["GREENLIGHT_PEERS"] = ""
+    (Path(_boot) / "imported.json").write_text("{}")
+    atexit.register(shutil.rmtree, _boot, True)
+os.environ.setdefault("GREENLIGHT_ME", "octo")
+os.environ.setdefault("GREENLIGHT_ADE", "native")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import ade_basement  # noqa: E402
+import ade_common  # noqa: E402
+import adopt  # noqa: E402
+import bughunt  # noqa: E402
+import dash  # noqa: E402
+import greenlight  # noqa: E402
+import harness  # noqa: E402
+import last_agent  # noqa: E402
+import lifestage  # noqa: E402
+import peers  # noqa: E402
+import ws_state  # noqa: E402
+
+# Real captured screens from agy 1.5.22 and codex 0.172.0
+AGY_REAL_TRUST = """\
+Accessing workspace:
+
+/work/widgets.mr-42
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+[Gemini 4 Neon ⚡high] ░░░░░░░░░░ 0% | 🖥 Mac | 📁 widgets.mr-42 (mr-42) | ✏️ +0 -0
+""".splitlines()
+
+AGY_REAL_TRUST_NO = """\
+Accessing workspace:
+
+/work/widgets.mr-42
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+  Yes, I trust this folder
+> No, exit
+
+  ↑/↓ Navigate · enter Confirm
+[Gemini 4 Neon ⚡high] ░░░░░░░░░░ 0% | 🖥 Mac | 📁 widgets.mr-42 (mr-42) | ✏️ +0 -0
+""".splitlines()
+
+CODEX_REAL_TRUST = """\
+  Folder access
+  /work/widgets.mr-42
+
+  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings
+  can run code automatically, even without a model request. Continue only if you trust these files. Your trust
+  decision will be saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back
+""".splitlines()
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env)
+    return p.stdout.strip()
+
+
+def _init_repo(path: Path) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "-b", "main")
+    (path / "a.txt").write_text("hi\n")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-qm", "init")
+    _git(path, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    sha = _git(path, "rev-parse", "HEAD")
+    _git(path, "update-ref", "refs/remotes/origin/main", sha)
+    return sha
+
+
+def _make_fake_wt(home: Path) -> Path:
+    wt = home / "fake-wt"
+    wt.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "repo = args[args.index('-C') + 1]\n"
+        "rest = [a for i, a in enumerate(args) if i not in (args.index('-C'), args.index('-C') + 1)]\n"
+        "while rest and rest[0] == '--config-set':\n"
+        "    rest = rest[2:]\n"
+        "sub, rest = rest[0], rest[1:]\n"
+        "if sub == 'switch':\n"
+        "    base = rest[rest.index('--base') + 1] if '--base' in rest else 'HEAD'\n"
+        "    bi = rest.index('--base') if '--base' in rest else -10\n"
+        "    branch = [a for i, a in enumerate(rest) if not a.startswith('-') and i != bi + 1][-1]\n"
+        "    dest = os.path.join(os.path.dirname(repo), f'{os.path.basename(repo)}.{branch.replace(\"/\", \"-\")}')\n"
+        "    subprocess.run(['git', '-C', repo, 'worktree', 'add', '-q', '-b', branch, dest, base], check=True)\n"
+        "    print(json.dumps({'path': dest, 'branch': branch}))\n"
+        "elif sub == 'list':\n"
+        "    out = subprocess.run(['git', '-C', repo, 'worktree', 'list', '--porcelain'], capture_output=True, text=True, check=True).stdout\n"
+        "    items, cur = [], {}\n"
+        "    for line in out.splitlines() + ['']:\n"
+        "        if line.startswith('worktree '):\n"
+        "            cur = {'worktree': {'path': line[9:]}}\n"
+        "        elif line.startswith('branch '):\n"
+        "            cur['branch'] = line[7:].removeprefix('refs/heads/')\n"
+        "        elif not line and cur:\n"
+        "            items.append(cur)\n"
+        "            cur = {}\n"
+        "    print(json.dumps({'schema': 2, 'items': items}))\n"
+        "elif sub == 'remove':\n"
+        "    target = [x for x in rest if not x.startswith('-')][-1]\n"
+        "    subprocess.run(['git', '-C', repo, 'worktree', 'remove', '--force', target], check=True)\n"
+    )
+    wt.chmod(0o755)
+    return wt
+
+
+class SessionTrustTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gl-trust-case-"))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        (self.home / "imported.json").write_text("{}")
+        self.repo = self.tmp / "widgets"
+        self.sha = _init_repo(self.repo)
+        self.fake_wt = _make_fake_wt(self.home)
+        self.cfg = {"harnesses": {}, "agents": ["agy", "codex", "claude"]}
+        self.patches = [
+            mock.patch.dict(os.environ, {
+                "GREENLIGHT_HOME": str(self.home), "WORKTRUNK_BIN": str(self.fake_wt),
+                "CODEX_HOME": str(self.home / "codex"), "GREENLIGHT_USAGE": "off",
+                "GREENLIGHT_TMUX_SOCKET": f"gl-trust-{os.getpid()}", "GREENLIGHT_PEERS": "",
+            }),
+            mock.patch.object(greenlight, "STATE", self.home),
+            mock.patch.object(greenlight, "CONFIG", self.cfg),
+            mock.patch.object(greenlight, "ME", "octo"),
+            mock.patch.object(harness, "CONFIG", self.cfg),
+            mock.patch.object(harness, "binary", side_effect=lambda n: n),
+            mock.patch.object(ade_common, "GOALS", self.home / "goals.json"),
+            mock.patch.object(ade_basement, "HOME", self.home),
+            mock.patch.object(ade_basement, "REPOS", self.home / "repos.json"),
+            mock.patch.object(ade_basement, "BRIEFS", self.home / "briefs"),
+            mock.patch.object(ade_basement, "STARTS", self.home / "work-starts.json"),
+            mock.patch.object(adopt, "STATE_FILE", self.home / "adopt.json"),
+            mock.patch.object(adopt, "DISMISSED", self.home / "dismissed.json"),
+            mock.patch.object(adopt, "LOG", self.home / "log.jsonl"),
+            mock.patch.object(adopt, "ME", "octo"),
+            mock.patch.object(dash, "DASH", self.home / "dash"),
+            mock.patch.object(dash, "TASKS", self.home / "tasks"),
+            mock.patch.object(dash, "MEMORY", self.home / "memory"),
+            mock.patch.object(dash, "add_sessions", lambda *a, **kw: None),
+            mock.patch.object(lifestage, "STATE", self.home),
+            mock.patch.object(lifestage, "CHECKS", self.home / "checks"),
+            mock.patch.object(ws_state, "STATE", self.home),
+            mock.patch.object(ws_state, "DIR", self.home / "state"),
+            mock.patch.object(ws_state, "MEMORY", self.home / "memory"),
+            mock.patch.object(last_agent, "HOME", self.home),
+            mock.patch.object(last_agent, "FILE", self.home / "last_agent.json"),
+            mock.patch.object(peers, "board_lines", return_value=[]),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_own_worktree_gets_session_trust_without_bypass(self) -> None:
+        out = ade_basement.create(str(self.repo), "fix-login", "origin/main", "Fix login flow", hooks=False)
+        wt = out["worktree"]["path"]
+        self.assertTrue(harness.is_own_worktree(wt))
+
+        # Claude has no session-only trust flag; canonical alias ("antigravity") maps to agy
+        self.assertEqual(harness.trust("claude", wt), [])
+        self.assertEqual(harness.trust("antigravity", wt), harness.trust("agy", wt))
+        self.assertEqual(harness.trust("agy", wt, trusted=False), [])
+
+        agy_cmd = harness.interactive("agy", "start", cwd=wt)
+        self.assertIn("--mode", agy_cmd)
+        self.assertIn("accept-edits", agy_cmd)
+        self.assertNotIn("--dangerously-skip-permissions", agy_cmd)
+        self.assertIn("--settings", agy_cmd)
+        settings = json.loads(agy_cmd[agy_cmd.index("--settings") + 1])
+        self.assertIn(os.path.abspath(wt), settings["trustedWorkspaces"])
+        self.assertIn(os.path.realpath(wt), settings["trustedWorkspaces"])
+
+        codex_cmd = harness.interactive("codex", "start", cwd=wt)
+        self.assertIn("sandbox_mode=workspace-write", codex_cmd)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", codex_cmd)
+        proj_arg = next(a for a in codex_cmd if a.startswith("projects={"))
+        self.assertIn(json.dumps(os.path.realpath(wt), ensure_ascii=False), proj_arg)
+        self.assertIn('trust_level="trusted"', proj_arg)
+
+        # Unregistered worktree: no trust in safe mode, trusted only with bypass=True (unless trusted=False)
+        unreg = self.tmp / "widgets.unregistered"
+        _git(self.repo, "worktree", "add", "-q", "-b", "unreg-branch", str(unreg), "origin/main")
+        self.assertFalse(harness.is_own_worktree(str(unreg)))
+        self.assertEqual(harness.trust("agy", str(unreg)), [])
+        self.assertEqual(harness.trust("codex", str(unreg)), [])
+        self.cfg["harnesses"] = {"agy": {"bypass": True}, "codex": {"bypass": True}}
+        self.assertTrue(harness.trust("agy", str(unreg)))
+        self.assertTrue(harness.trust("codex", str(unreg)))
+        self.assertEqual(harness.trust("agy", str(unreg), trusted=False), [])
+        self.cfg["harnesses"] = {}
+
+        # Removing the worktree removes it from the own-worktrees ledger
+        with mock.patch.object(ade_basement, "panes", return_value=[]), mock.patch.object(ade_basement, "outside", return_value=None):
+            ade_basement.remove(wt, force=True, hooks=False)
+        self.assertFalse(harness.is_own_worktree(wt))
+
+    def test_launch_on_own_and_review_worktrees(self) -> None:
+        own_wt = ade_basement.create(str(self.repo), "feat-unattended", "main", "Ship feature", hooks=False)["worktree"]["path"]
+        review_wt = ade_basement.create(str(self.repo), "mr-42", self.sha, "Review !42: External PR", hooks=False)["worktree"]["path"]
+        seen_cmds: list[tuple[str, ...]] = []
+
+        def fake_tmux(*args: str) -> str:
+            seen_cmds.append(args)
+            return "%1\n" if args and args[0] == "display-message" else ""
+
+        with mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux), mock.patch.object(ade_basement, "outside", return_value=None):
+            ade_basement.launch(own_wt, "agy", "implement it")
+            new_sess = next(c for c in seen_cmds if c and c[0] == "new-session")
+            own_shell = next(a for a in new_sess if "agy" in a)
+            self.assertIn("--mode accept-edits", own_shell)
+            self.assertIn("trustedWorkspaces", own_shell)
+            self.assertNotIn("--dangerously-skip-permissions", own_shell)
+
+            # Review worktree: never passes session trust, even with bypass enabled
+            self.cfg["harnesses"] = {"agy": {"bypass": True}, "gemini": {"bypass": True}}
+            seen_cmds.clear()
+            ade_basement.launch(review_wt, "agy", "review it")
+            new_sess = next(c for c in seen_cmds if c and c[0] == "new-session")
+            rev_shell = next(a for a in new_sess if "agy" in a)
+            self.assertNotIn("--settings", rev_shell)
+            self.assertNotIn("trustedWorkspaces", rev_shell)
+
+            seen_cmds.clear()
+            ade_basement.launch(review_wt, "gemini", "review it")
+            new_sess = next(c for c in seen_cmds if c and c[0] == "new-session")
+            gem_shell = next(a for a in new_sess if "gemini" in a)
+            self.assertNotIn("--skip-trust", gem_shell)
+
+    def test_persisted_untrusted_verdict_blocks_bypass_for_pr_sha_and_fork(self) -> None:
+        # 1. Created from refs/pull/42/head with benign branch name & benign goal -> persisted untrusted
+        _git(self.repo, "update-ref", "refs/pull/42/head", self.sha)
+        pr_wt = ade_basement.create(str(self.repo), "check-pr", "refs/pull/42/head", "Check PR #42", hooks=False)["worktree"]["path"]
+        self.assertFalse(harness.is_own_worktree(pr_wt))
+        self.assertTrue(harness.is_untrusted_checkout(pr_wt))
+
+        # 2. Created from bare commit SHA with benign branch name & goal -> persisted untrusted
+        sha_wt = ade_basement.create(str(self.repo), "inspect-sha", self.sha, "Inspect commit", hooks=False)["worktree"]["path"]
+        self.assertFalse(harness.is_own_worktree(sha_wt))
+        self.assertTrue(harness.is_untrusted_checkout(sha_wt))
+
+        # Even with bypass=True and trusted=True, neither checkout is ever auto-trusted
+        self.cfg["harnesses"] = {"agy": {"bypass": True}, "codex": {"bypass": True}, "gemini": {"bypass": True}}
+        for wt in (pr_wt, sha_wt):
+            for agent in ("agy", "codex", "gemini"):
+                self.assertEqual(harness.trust(agent, wt), [], (agent, wt))
+                self.assertEqual(harness.trust(agent, wt, trusted=True), [], (agent, wt))
+            self.assertNotIn("--settings", harness.interactive("agy", "go", cwd=wt))
+            self.assertFalse(any(a.startswith("projects={") for a in harness.interactive("codex", "go", cwd=wt)))
+            self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", cwd=wt))
+
+        # If remove fails, untrusted mark stays intact; once remove succeeds, mark is cleared
+        with mock.patch.object(ade_basement, "outside", return_value=None), \
+             mock.patch.object(ade_basement.worktrunk, "remove", side_effect=RuntimeError("dirty")), \
+             self.assertRaises(RuntimeError):
+            ade_basement.remove(pr_wt, force=False, hooks=False)
+        self.assertTrue(harness.is_untrusted_checkout(pr_wt))
+        with mock.patch.object(ade_basement, "outside", return_value=None):
+            ade_basement.remove(pr_wt, force=True, hooks=False)
+        self.assertFalse(harness.is_untrusted_checkout(pr_wt))
+
+    def test_gemini_interactive_skip_trust_gating(self) -> None:
+        own_wt = ade_basement.create(str(self.repo), "gem-own", "origin/main", "Own work", hooks=False)["worktree"]["path"]
+        rev_wt = ade_basement.create(str(self.repo), "mr-77", self.sha, "Review !77: PR", hooks=False)["worktree"]["path"]
+        unreg_wt = self.tmp / "widgets.gem-unreg"
+        _git(self.repo, "worktree", "add", "-q", "-b", "gem-unreg", str(unreg_wt), "origin/main")
+
+        # Headless argv() and cwd=None interactive() keep --skip-trust (existing behavior)
+        self.assertIn("--skip-trust", harness.argv("gemini", "hi")[0])
+        self.assertIn("--skip-trust", harness.argv("gemini", "hi", tools=False)[0])
+        self.assertIn("--skip-trust", harness.interactive("gemini", "go"))
+        self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", trust_cwd=False))
+
+        # Own worktree: single --skip-trust in safe mode; alias gemini-cli works
+        own_cmd = harness.interactive("gemini", "go", cwd=own_wt)
+        self.assertEqual(own_cmd.count("--skip-trust"), 1)
+        self.assertEqual(harness.trust("gemini-cli", own_wt), ["--skip-trust"])
+
+        # Unregistered worktree: no --skip-trust in safe mode, allowed with bypass=True
+        self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", cwd=str(unreg_wt)))
+        self.cfg["harnesses"] = {"gemini": {"bypass": True}}
+        self.assertEqual(harness.interactive("gemini", "go", cwd=str(unreg_wt)).count("--skip-trust"), 1)
+
+        # Review worktree: NEVER passes --skip-trust, even with bypass=True or trust_cwd=True
+        self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", cwd=rev_wt))
+        self.assertNotIn("--skip-trust", harness.interactive("gemini", "go", cwd=rev_wt, trust_cwd=True))
+        self.assertEqual(harness.trust("gemini", rev_wt), [])
+
+    def test_symlink_swap_stale_reuse_pruning_and_remove_ordering(self) -> None:
+        # 1. Symlink swap: own worktree replaced by symlink to untrusted repo must never be trusted
+        own_wt = Path(ade_basement.create(str(self.repo), "swap-me", "origin/main", "Own", hooks=False)["worktree"]["path"])
+        other_repo = self.tmp / "untrusted-repo"
+        _init_repo(other_repo)
+        self.assertTrue(harness.is_own_worktree(str(own_wt)))
+        _git(self.repo, "worktree", "remove", "--force", str(own_wt))
+        own_wt.symlink_to(other_repo)
+        self.assertFalse(harness.is_own_worktree(str(own_wt)))
+        self.assertEqual(harness.trust("agy", str(own_wt)), [])
+        self.assertEqual(harness.trust("codex", str(own_wt)), [])
+        own_wt.unlink()
+
+        # 2. Stale path reuse: external deletion + fresh checkout at the exact same path must not inherit own trust
+        reused = Path(ade_basement.create(str(self.repo), "reuse-me", "origin/main", "Own", hooks=False)["worktree"]["path"])
+        self.assertTrue(harness.is_own_worktree(str(reused)))
+        _git(self.repo, "worktree", "remove", "--force", str(reused))
+        _git(self.repo, "worktree", "add", "-q", "-b", "teammate-branch", str(reused), "origin/main")
+        self.assertFalse(harness.is_own_worktree(str(reused)))
+        self.assertEqual(harness.trust("agy", str(reused)), [])
+
+        # 3. Pruning: missing worktrees are dropped on the next ledger write
+        gone = Path(ade_basement.create(str(self.repo), "gone-wt", "origin/main", "Gone", hooks=False)["worktree"]["path"])
+        kept = Path(ade_basement.create(str(self.repo), "kept-wt", "origin/main", "Kept", hooks=False)["worktree"]["path"])
+        _git(self.repo, "worktree", "remove", "--force", str(gone))
+        fresh = Path(ade_basement.create(str(self.repo), "fresh-wt", "origin/main", "Fresh", hooks=False)["worktree"]["path"])
+        ledger = json.loads((self.home / "own_worktrees.json").read_text())
+        self.assertFalse(any("gone-wt" in k for k in ledger))
+        self.assertTrue(harness.is_own_worktree(str(kept)))
+        self.assertTrue(harness.is_own_worktree(str(fresh)))
+
+        # 4. Explicit symlinked worktree path (works on both Linux and macOS)
+        link_wt = self.tmp / "symlink-to-kept"
+        link_wt.symlink_to(kept)
+        self.assertTrue(harness.is_own_worktree(str(link_wt)))
+        self.assertTrue(harness.trust("agy", str(link_wt)))
+
+        # 5. Removing via symlinked path captures identity before deletion and cleans ledger
+        with mock.patch.object(ade_basement, "worktrees", return_value=[{
+            "id": str(link_wt), "path": str(link_wt), "repoId": str(self.repo), "isMainWorktree": False,
+        }]), mock.patch.object(ade_basement, "outside", return_value=None), \
+             mock.patch.object(ade_basement.worktrunk, "remove", side_effect=lambda _r, _p, **_k: _git(self.repo, "worktree", "remove", "--force", str(kept))):
+            ade_basement.remove(str(link_wt), force=True, hooks=False)
+        self.assertFalse(harness.is_own_worktree(str(kept)))
+        ledger_after = json.loads((self.home / "own_worktrees.json").read_text())
+        self.assertFalse(any("kept-wt" in k for k in ledger_after))
+
+    def test_subdirectories_symlink_escape_and_case_variants(self) -> None:
+        own_wt = Path(ade_basement.create(str(self.repo), "sub-own", "origin/main", "Own", hooks=False)["worktree"]["path"])
+        sub = own_wt / "pkg" / "nested"
+        sub.mkdir(parents=True)
+        self.assertTrue(harness.is_own_worktree(str(sub)))
+        self.assertTrue(harness.trust("agy", str(sub)))
+
+        # Symlink inside an own worktree pointing to an external repo must NOT inherit own trust
+        ext = self.tmp / "ext-repo"
+        _init_repo(ext)
+        escape = own_wt / "escape"
+        escape.symlink_to(ext)
+        self.assertFalse(harness.is_own_worktree(str(escape)))
+        self.assertEqual(harness.trust("agy", str(escape)), [])
+
+        # Review/fork worktree whose branch tracks origin: subdirectory must still be untrusted via last.json & goals.json
+        fork_wt = self.tmp / "widgets.teammate-feat"
+        _git(self.repo, "worktree", "add", "-q", "-b", "teammate-feat", str(fork_wt), "origin/main")
+        fork_sub = fork_wt / "src" / "deep"
+        fork_sub.mkdir(parents=True)
+        self.cfg["harnesses"] = {"agy": {"bypass": True}, "codex": {"bypass": True}}
+
+        (self.home / "last.json").write_text(json.dumps({
+            "ts": 1,
+            "rows": [{"path": str(fork_wt), "goal": "Check teammate", "mr": {"role": "review", "fork": False}}],
+        }))
+        self.assertTrue(harness.is_untrusted_checkout(str(fork_sub)))
+        self.assertEqual(harness.trust("agy", str(fork_sub)), [])
+        self.assertEqual(harness.trust("codex", str(fork_sub)), [])
+
+        # goals.json review goal alone (without last.json) blocks both root and subdirectory
+        (self.home / "last.json").unlink()
+        ade_common.set_goal(str(fork_wt), "Review #99: external change")
+        self.assertTrue(harness.is_untrusted_checkout(str(fork_wt)))
+        self.assertTrue(harness.is_untrusted_checkout(str(fork_sub)))
+        self.assertEqual(harness.trust("agy", str(fork_sub)), [])
+
+        # Case-insensitive APFS check (active on macOS; skipped gracefully on case-sensitive FS)
+        mixed_wt = self.tmp / "GlCaseMixed"
+        _git(self.repo, "worktree", "add", "-q", "-b", "case-branch", str(mixed_wt), "origin/main")
+        low_wt = Path(str(mixed_wt).lower())
+        if low_wt.exists() and os.path.samefile(mixed_wt, low_wt):
+            harness.mark_own_worktree(str(mixed_wt))
+            self.assertTrue(harness.is_own_worktree(str(low_wt)))
+            harness.unmark_own_worktree(str(low_wt))
+            self.assertFalse(harness.is_own_worktree(str(mixed_wt)))
+            ade_common.set_goal(str(mixed_wt), "Review !55: case test")
+            self.assertTrue(harness.is_untrusted_checkout(str(low_wt)))
+
+    def test_adopt_create_fork_and_candidate_flags(self) -> None:
+        # 1. author + fork=True persists untrusted mark (blocked even with bypass=True)
+        fork_wt = self.tmp / "widgets.author-fork"
+        _git(self.repo, "worktree", "add", "-q", "-b", "my-fork-pr", str(fork_wt), "origin/main")
+        harness.mark_own_worktree(str(fork_wt))
+        cand_fork = {"role": "author", "iid": 11, "title": "My fork PR", "source_branch": "my-fork-pr",
+                     "repo": {"id": str(self.repo), "path": str(self.repo)}, "forge": "github", "fork": True}
+        with mock.patch.object(adopt, "git", return_value=self.sha), \
+             mock.patch.object(adopt, "_prepare_branch", return_value=("my-fork-pr", None)), \
+             mock.patch.object(adopt, "ensure_branch", return_value="my-fork-pr"), \
+             mock.patch.object(greenlight, "orca", return_value={"worktree": {"path": str(fork_wt)}}):
+            adopt.create(cand_fork)
+        self.assertFalse(harness.is_own_worktree(str(fork_wt)))
+        self.assertTrue(harness.is_untrusted_checkout(str(fork_wt)))
+        self.cfg["harnesses"] = {"agy": {"bypass": True}}
+        self.assertEqual(harness.trust("agy", str(fork_wt)), [])
+        self.cfg["harnesses"] = {}
+
+        # 2. author + fork=False preserves own worktree mark
+        own_wt = self.tmp / "widgets.author-own"
+        _git(self.repo, "worktree", "add", "-q", "-b", "my-own-pr", str(own_wt), "origin/main")
+        harness.mark_own_worktree(str(own_wt))
+        cand_own = {**cand_fork, "iid": 12, "source_branch": "my-own-pr", "fork": False}
+        with mock.patch.object(adopt, "git", return_value=self.sha), \
+             mock.patch.object(adopt, "_prepare_branch", return_value=("my-own-pr", None)), \
+             mock.patch.object(adopt, "ensure_branch", return_value="my-own-pr"), \
+             mock.patch.object(greenlight, "orca", return_value={"worktree": {"path": str(own_wt)}}):
+            adopt.create(cand_own)
+        self.assertTrue(harness.is_own_worktree(str(own_wt)))
+        self.assertFalse(harness.is_untrusted_checkout(str(own_wt)))
+
+        # 3. adopt.cand() and adopt.gh_cands() populate fork flag accurately
+        gl_base = {"iid": 3, "project_id": 10, "title": "t", "source_branch": "feat", "draft": False,
+                   "author": {"username": "octo"}, "references": {"full": "acme/widgets!3"},
+                   "web_url": "https://gitlab.com/acme/widgets/-/merge_requests/3"}
+        self.assertFalse(adopt.cand({**gl_base, "source_project_id": 10, "target_project_id": 10})["fork"])
+        self.assertTrue(adopt.cand({**gl_base, "source_project_id": 99, "target_project_id": 10})["fork"])
+
+        gh_resp = {"data": {"search": {"nodes": [
+            {"number": 5, "title": "same", "isDraft": False, "isCrossRepository": False, "headRefName": "b1",
+             "headRefOid": "abc", "updatedAt": "", "url": "u1", "author": {"login": "octo"}, "repository": {"nameWithOwner": "acme/widgets"}},
+            {"number": 6, "title": "fork", "isDraft": False, "isCrossRepository": True, "headRefName": "b2",
+             "headRefOid": "def", "updatedAt": "", "url": "u2", "author": {"login": "ext"}, "repository": {"nameWithOwner": "acme/widgets"}},
+        ]}}}
+        with mock.patch.object(greenlight, "gh", return_value=gh_resp):
+            cands = adopt.gh_cands("reviewer")
+        self.assertEqual([c["fork"] for c in cands], [False, True])
+
+    def test_foreign_base_git_worktree_and_review_branch_tightening(self) -> None:
+        # 1. Leading-dash base is rejected
+        self.assertTrue(harness._is_foreign_base(str(self.repo), "--abbrev-ref"))
+
+        # 2. Local review branch, origin/mr-42, and local fork-tracking branch bases are rejected
+        _git(self.repo, "branch", "mr-42", self.sha)
+        _git(self.repo, "branch", "mr-42-review", self.sha)
+        _git(self.repo, "update-ref", "refs/remotes/origin/mr-42", self.sha)
+        _git(self.repo, "remote", "add", "alice", "https://github.com/alice/widgets.git")
+        _git(self.repo, "update-ref", "refs/remotes/alice/feat", self.sha)
+        _git(self.repo, "branch", "alice-feat", self.sha)
+        _git(self.repo, "config", "branch.alice-feat.remote", "alice")
+        for base in ("mr-42", "mr-42-review", "origin/mr-42", "alice-feat", "alice/feat"):
+            self.assertTrue(harness._is_foreign_base(str(self.repo), base), base)
+
+        # Benign bases on a normal repo are allowed (including HEAD when main is on a branch)
+        self.assertFalse(harness._is_foreign_base(str(self.repo), "main"))
+        self.assertFalse(harness._is_foreign_base(str(self.repo), "origin/main"))
+        self.assertFalse(harness._is_foreign_base(str(self.repo), "HEAD"))
+
+        # Detached HEAD in main: base="HEAD" must be rejected
+        detached_repo = self.tmp / "detached-main"
+        _init_repo(detached_repo)
+        _git(detached_repo, "checkout", "-q", "--detach", "HEAD")
+        self.assertTrue(harness._is_foreign_base(str(detached_repo), "HEAD"))
+
+        # 3. _REVIEW_BRANCH_RE matches mr-<N>-*, pr-<N>, pull/<N>, but NOT benign own branch fix-mr-42
+        for rev_name in ("mr-42", "mr-42-2", "mr-42-review", "mr-42-alice", "pr-42", "pull/42", "pull/42/head", "mr/42"):
+            self.assertIsNotNone(harness._REVIEW_BRANCH_RE.match(rev_name), rev_name)
+        for own_name in ("fix-mr-42", "feat-pr-10", "main", "mr-notes"):
+            self.assertIsNone(harness._REVIEW_BRANCH_RE.match(own_name), own_name)
+        benign_wt = ade_basement.create(str(self.repo), "fix-mr-42", "origin/main", "Fix MR link rendering", hooks=False)["worktree"]["path"]
+        self.assertTrue(harness.is_own_worktree(benign_wt))
+        self.assertTrue(harness.trust("agy", benign_wt))
+
+        # 4. _untrusted_git_worktree catches pushRemote, merge-requests, local remote->fork, tags, and merge->mr-42
+        own_wt = Path(ade_basement.create(str(self.repo), "my-branch", "origin/main", "My work", hooks=False)["worktree"]["path"])
+        self.assertTrue(harness.trust("agy", str(own_wt)))
+
+        _git(own_wt, "config", "branch.my-branch.pushRemote", "alice")
+        self.assertEqual(harness.trust("agy", str(own_wt)), [])
+        _git(own_wt, "config", "--unset", "branch.my-branch.pushRemote")
+
+        for remote, merge in (
+            ("origin", "refs/pull/7/head"),
+            ("origin", "refs/merge-requests/8/head"),
+            (".", "refs/remotes/alice/feat"),
+            ("origin", "refs/tags/v1.0"),
+            (".", "refs/heads/mr-42"),
+        ):
+            _git(own_wt, "config", "branch.my-branch.remote", remote)
+            _git(own_wt, "config", "branch.my-branch.merge", merge)
+            self.assertEqual(harness.trust("agy", str(own_wt)), [], (remote, merge))
+
+        _git(own_wt, "config", "branch.my-branch.remote", "origin")
+        _git(own_wt, "config", "branch.my-branch.merge", "refs/heads/my-branch")
+        self.assertTrue(harness.trust("agy", str(own_wt)))
+
+        # Detached HEAD is never auto-trusted
+        _git(own_wt, "checkout", "-q", "--detach", "HEAD")
+        self.assertEqual(harness.trust("agy", str(own_wt)), [])
+
+    def test_bughunt_temp_worktrees_retain_trust_and_clean_up(self) -> None:
+        # Track B explore worktree: named branch + marked own so codex/agy trust works without bypass
+        with bughunt._detached_explore_worktree(self.repo) as explore_wt:
+            self.assertTrue(harness.is_own_worktree(str(explore_wt)))
+            self.assertFalse(harness.is_untrusted_checkout(str(explore_wt)))
+            self.assertTrue(harness.trust("codex", str(explore_wt)))
+            self.assertTrue(harness.trust("agy", str(explore_wt)))
+            branch = _git(explore_wt, "symbolic-ref", "--short", "-q", "HEAD")
+            self.assertTrue(branch.startswith("bughunt/explore-"))
+        self.assertFalse(explore_wt.exists())
+        self.assertFalse(harness.is_own_worktree(str(explore_wt)))
+        # Temporary explore branch is cleaned up from repo_dir
+        branches = _git(self.repo, "branch", "--list", "bughunt/explore-*")
+        self.assertEqual(branches, "")
+
+        # Patch worktree helper marks own and unmarks cleanly on removal
+        patch_wt = self.tmp / "gl-bughunt-patch"
+        _git(self.repo, "worktree", "add", "-q", "-B", "bughunt/2026-test", str(patch_wt), "HEAD")
+        bughunt._mark_own_worktree(patch_wt)
+        self.assertTrue(harness.is_own_worktree(str(patch_wt)))
+        self.assertTrue(harness.trust("codex", str(patch_wt)))
+        self.assertTrue(bughunt._remove_own_worktree(self.repo, patch_wt))
+        self.assertFalse(harness.is_own_worktree(str(patch_wt)))
+
+    def test_codex_toml_quoting_and_hardening(self) -> None:
+        # 1. Non-BMP Unicode (emoji) and DEL (\x7f) produce valid TOML parseable by tomllib
+        tricky_paths = [
+            str(self.tmp / "🚀-emoji" / "widgets.1"),
+            str(self.tmp / 'quote"and\\slash' / "del\x7fname"),
+        ]
+        for p in tricky_paths:
+            args = harness.trust("codex", p, trusted=True)
+            self.assertEqual(len(args), 2)
+            self.assertEqual(args[0], "-c")
+            parsed = tomllib.loads(args[1])
+            self.assertIn(os.path.abspath(p), parsed["projects"])
+            self.assertEqual(parsed["projects"][os.path.abspath(p)], {"trust_level": "trusted"})
+
+        # 2. Newly created STATE dir gets chmod 0o700
+        fresh_state = self.tmp / "fresh-state"
+        with mock.patch.object(greenlight, "STATE", fresh_state):
+            harness.mark_own_worktree(str(self.repo))
+            mode = stat.S_IMODE(fresh_state.stat().st_mode)
+            self.assertEqual(mode, 0o700)
+
+        # 3. Malformed goals.json and last.json never raise
+        (self.home / "goals.json").write_text('["not", "a", "dict"]')
+        (self.home / "last.json").write_text('{"rows": "not-a-list"}')
+        self.assertFalse(harness.is_untrusted_checkout(str(self.repo)))
+        (self.home / "last.json").write_text('["not-a-dict"]')
+        self.assertFalse(harness.is_untrusted_checkout(str(self.repo)))
+
+    def test_mr_summary_records_fork_flag_gitlab_and_github(self) -> None:
+        gl_r = {"forge": "gitlab", "project": "acme/widgets"}
+        gl_same = {"iid": 1, "web_url": "u", "title": "t", "state": "opened", "draft": False, "updated_at": "",
+                   "author": {"username": "octo"}, "source_project_id": 10, "target_project_id": 10}
+        gl_fork = {**gl_same, "source_project_id": 99, "target_project_id": 10}
+        self.assertFalse(greenlight.mr_summary(gl_r, gl_same)["fork"])
+        self.assertTrue(greenlight.mr_summary(gl_r, gl_fork)["fork"])
+
+        gh_r = {"forge": "github", "project": "acme/widgets"}
+        gh_same = {"iid": 2, "web_url": "u", "title": "t", "state": "opened", "draft": False, "updated_at": "",
+                   "author": {"username": "octo", "login": "octo"}, "fork": False}
+        gh_fork = {**gh_same, "fork": True}
+        self.assertFalse(greenlight.mr_summary(gh_r, gh_same)["fork"])
+        self.assertTrue(greenlight.mr_summary(gh_r, gh_fork)["fork"])
+
+    def test_real_agy_and_codex_trust_prompts_show_as_trust_prompt_on_board(self) -> None:
+        agy_ask = ade_common.prompt_ask(AGY_REAL_TRUST)
+        self.assertEqual(agy_ask, {"agent": "agy", "kind": "trust", "text": "Do you trust the contents of this project?", "cmd": ""})
+        self.assertEqual(ade_common.prompt_ask(AGY_REAL_TRUST_NO), agy_ask)
+        self.assertEqual(ade_common.screen_state(AGY_REAL_TRUST)["state"], "waiting_for_user")
+        # Once accepted and running or back at composer, no longer a trust prompt
+        self.assertIsNone(ade_common.prompt_ask(AGY_REAL_TRUST + ["● Ran git status"]))
+        self.assertIsNone(ade_common.prompt_ask(AGY_REAL_TRUST + ["> "]))
+
+        codex_ask = ade_common.prompt_ask(CODEX_REAL_TRUST)
+        self.assertEqual(codex_ask, {"agent": "codex", "kind": "trust", "text": "Trust this folder?", "cmd": ""})
+        self.assertEqual(ade_common.screen_state(CODEX_REAL_TRUST)["state"], "waiting_for_user")
+        self.assertIsNone(ade_common.prompt_ask(CODEX_REAL_TRUST + ["• Working (2s • esc to interrupt)"]))
+
+        # ade_basement._pane_agent reports ("waiting", ask) on real agy & codex trust screens
+        with mock.patch.object(ade_basement, "screen", return_value=AGY_REAL_TRUST):
+            self.assertEqual(ade_basement._pane_agent({"handle": "%1", "title": "agy", "cmd": "agy"}), ("agy", "waiting", agy_ask))
+        with mock.patch.object(ade_basement, "screen", return_value=CODEX_REAL_TRUST):
+            self.assertEqual(ade_basement._pane_agent({"handle": "%2", "title": "codex", "cmd": "codex"}), ("codex", "waiting", codex_ask))
+
+        for agent_type, ask in (("agy", agy_ask), ("codex", codex_ask)):
+            row = {
+                "id": "/w/mr-42", "name": "mr-42", "path": "/w/mr-42", "project": "acme/widgets",
+                "goal": "Review !42: External PR", "mr": {"iid": 42, "ref": "!42", "role": "review", "state": "opened", "fork": True},
+                "next": {"step": "review", "owner": "me", "action": "review it"},
+                "agent": {"state": "waiting", "type": agent_type, "last": "", "asking": ask},
+                "life": lifestage.place({"goal": "Review !42: External PR", "mr": {"role": "review"},
+                                         "next": {"step": "review", "owner": "me", "action": "review it"}}),
+            }
+            (self.home / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+            live_wt = {"worktreeId": "/w/mr-42", "id": "/w/mr-42", "displayName": "mr-42", "path": "/w/mr-42",
+                       "repo": "widgets", "branch": "refs/heads/mr-42",
+                       "agents": [{"state": "waiting", "agentType": agent_type, "asking": ask}]}
+            with mock.patch.object(dash, "live_agents", return_value={"/w/mr-42": (live_wt, live_wt["agents"][0])}), \
+                 mock.patch.object(dash.blocking, "cached", return_value={}), \
+                 mock.patch.object(dash.placement, "machines", return_value={}):
+                brd = dash.board()
+                self.assertIn("trust prompt", brd.lower(), brd)
+                self.assertIn(ask["text"], brd, brd)
+                snap = dash.snapshot()
+                puck = snap["pucks"][0]
+                self.assertEqual(puck["state"], "needs")
+                self.assertEqual(puck["agent"]["asking"]["kind"], "trust")
+                self.assertIn("trust prompt", puck["life"]["why"].lower())
+                self.assertIn("trust prompt", puck["life"]["do"].lower())
+                self.assertIn("trust prompt", puck["advice"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

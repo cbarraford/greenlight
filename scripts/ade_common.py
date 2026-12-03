@@ -110,7 +110,7 @@ def draft(lines):
             box.append((i, t))
         elif inner is not None and inner.startswith(">"):
             box.append((i, inner))
-    if not box or MENU_ITEM_RE.match(box[-1][1]) or re.match(r"^>\s*\d\.", box[-1][1]):
+    if not box or MENU_ITEM_RE.match(box[-1][1]) or re.match(r"^>\s*\d\.", box[-1][1]) or prompt_ask(lines):
         return ""
     parts = [box[-1][1][1:].strip()]
     under = lines[box[-1][0] + 1:]
@@ -172,19 +172,33 @@ PROMPT_P = 0.9  # a known harness prompt with its options on the bottom rows: th
 PROMPTS = (
     ("codex", "command", r"Would you like to run the following command\?"),
     ("codex", "edit", r"Would you like to (?:make|apply) the following edits\?"),
+    ("codex", "trust", r"Trust this folder\?"),
     ("codex", "approval", r"Press enter to confirm or esc to cancel"),
     ("codex", "update", r"Update available!(?:\s+\S+\s*->\s*\S+|\s*$)"),
     ("agy", "trust", r"Do you trust the contents of this (?:project|folder|workspace|directory)\?"),
     ("agy", "command", r"Requesting permission for:?"),
     ("agy", "command", r"Run this command\?"),
     ("claude", "trust", r"Do you trust the files in this folder\?"),
+    ("claude", "trust", r"(?:Quick safety check:\s*)?Is this a project you created or one you trust\?"),
     ("claude", "permission", r"Do you want to (?:proceed|make this edit|create|allow|run)\b.*\?"),
+    ("gemini", "trust", r"Do you trust this folder\?"),
     ("gemini", "command", r"Allow execution of\b.*\?"),
     ("gemini", "edit", r"Apply this change\?"),
 )
 PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, k, rx in PROMPTS]
+_TRUST_RES = [(h, k, rx) for h, k, rx in PROMPT_RES if k == "trust"]
 PROMPT_SPAN, PROMPT_TAIL = 21, 5
 OPTION_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d+)\.\s+\S")
+_TRUST_OPT_BODY = (
+    r"(?:Yes(?:,\s*(?:I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)"
+    r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory)|proceed))?"
+    r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?|do not trust|cancel|quit))?"
+    r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|and continue)"
+    r"|(?:Don't|Do not)\s+trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?"
+    r"|Exit)"
+)
+_UNNUM_TRUST_OPT_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?" + _TRUST_OPT_BODY + r"\s*$", re.I)
+_CURSOR_TRUST_OPT_RE = re.compile(r"^\s*[❯›●▸>]\s*" + _TRUST_OPT_BODY + r"\s*$", re.I)
 # output that only comes after a prompt was answered (a tool ran, an approval was noted); not a dialog's own `• Edited …`
 OUTPUT_RE = re.compile(r"^\s*(?:[•●⏺]\s+(?:Ran|Running|Read|Explored|Called)\b|⏺\s+\w+\(|✔\s+You approved)")
 ANSWERED_RE = re.compile(r"User selected|Command allowed|Approval granted|\bDone\.|Task completed", re.I)
@@ -246,23 +260,67 @@ def _prompt_rows(lines):
     return out[-60:]
 
 
+def _prompt_match_text(agent, kind, rx, row):
+    if kind == "trust" and (m := rx.search(row)):
+        return re.sub(r"^\s*[^\w\s]{1,3}\s*", "", m.group(0)).strip()
+    return row
+
+
 def _prompt_hits(rows, lo, last):
     """(start_i, end_i, agent, kind, text) for non-approval prompts in rows[lo:last], else approval footers after last."""
     hits = []
     for idx in range(lo, last):
         row = rows[idx]
-        matched = [(idx, idx, h, k, row) for h, k, rx in PROMPT_RES if k != "approval" and rx.search(row)]
+        matched = [(idx, idx, h, k, _prompt_match_text(h, k, rx, row)) for h, k, rx in PROMPT_RES if k != "approval" and rx.search(row)]
         if matched:
             hits.extend(matched)
             continue
         if (idx > 0 and not (hits and hits[-1][1] == idx - 1) and not rows[idx - 1].endswith(("?", ":", "."))
                 and not OPTION_RE.match(rows[idx - 1]) and not OUTPUT_RE.match(rows[idx - 1])):
             joined = f"{rows[idx - 1]} {row}"
-            hits.extend((idx - 1, idx, h, k, joined) for h, k, rx in PROMPT_RES if k != "approval" and rx.search(joined))
+            hits.extend((idx - 1, idx, h, k, _prompt_match_text(h, k, rx, joined)) for h, k, rx in PROMPT_RES
+                        if k != "approval" and rx.search(joined))
     if hits:
         return hits
     return [(idx, idx, h, k, rows[idx]) for idx in range(last + 1, len(rows))
             for h, k, rx in PROMPT_RES if k == "approval" and rx.search(rows[idx])]
+
+
+def _trust_hit(rows, floor):
+    """Latest end-row index of a trust prompt in rows[floor:], matching 2-line wraps too; else -1."""
+    hit = -1
+    for i in range(floor, len(rows)):
+        if any(rx.search(rows[i]) for _, _, rx in _TRUST_RES):
+            hit = i
+        elif (i > 0 and not rows[i - 1].endswith(("?", ":", "."))
+              and not OPTION_RE.match(rows[i - 1]) and not OUTPUT_RE.match(rows[i - 1])):
+            joined = f"{rows[i - 1]} {rows[i]}"
+            if any(rx.search(joined) for _, _, rx in _TRUST_RES):
+                hit = i
+    return hit
+
+
+def _unnumbered_trust_last(rows):
+    """Last option row index for an unnumbered trust menu (e.g. agy's `> Yes, I trust this folder` / `No, exit`), else -1."""
+    hit = _trust_hit(rows, max(0, len(rows) - PROMPT_SPAN - PROMPT_TAIL - 1))
+    if hit < 0 or any(OPTION_RE.match(x) for x in rows[hit + 1:]):
+        return -1
+    start = None
+    for i in range(hit + 1, len(rows)):
+        if _UNNUM_TRUST_OPT_RE.match(rows[i]):
+            start = i
+            break
+        if rows[i][:1] in "❯›>" or OUTPUT_RE.match(rows[i]) or ANSWERED_RE.search(rows[i]) or BUSY_RE.search(rows[i]):
+            return -1
+    if start is None:
+        return -1
+    end = start
+    while end + 1 < len(rows) and _UNNUM_TRUST_OPT_RE.match(rows[end + 1]):
+        end += 1
+    cluster = rows[start:end + 1]
+    if not (2 <= len(cluster) <= 4) or sum(1 for x in cluster if _CURSOR_TRUST_OPT_RE.match(x)) != 1:
+        return -1
+    return end if end - hit <= PROMPT_SPAN else -1
 
 
 def _menu_restarts(rows, start, end):
@@ -311,6 +369,7 @@ def prompt_ask(lines):
     {agent, kind, text (its question), cmd (the command it asks to run, when it shows one)}."""
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
+    last = max(last, _unnumbered_trust_last(rows))
     if last < 0 or len(rows) - 1 - last > PROMPT_TAIL:
         return None
     if any(BUSY_RE.search(x) or x[:1] in "❯›>" or OUTPUT_RE.match(x) or DEAD_RE.match(x)

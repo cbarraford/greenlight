@@ -3883,6 +3883,42 @@ test("skewed host: outWarn avoids post-waiting false stuck and survives skew jit
   assert.equal(res.specMins, 4, "sheetSpec uses skew-adjusted waiting minutes");
 });
 
+test("trust prompt directs user to workspace terminal instead of free-text Answer box", async page => {
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0].state = "needs";
+  snap.pucks[0].why = "agent is waiting on a trust prompt: Do you trust the contents of this project?";
+  snap.pucks[0].agent = {
+    state: "waiting", type: "agy", last: "", since: Date.now() - 5000,
+    asking: {agent: "agy", kind: "trust", text: "Do you trust the contents of this project?", cmd: ""},
+  };
+  await page.evaluate(() => { __posts.length = 0 });  // SNAP's plan-a waited on a plain question: its prefetched ask isn't this one's
+  await page.evaluate(s => window.mc.update(s), snap);
+  // Agent card opens workspace (not Answer modal)
+  assert.equal(await page.textContent(".acard[data-name='plan-a'] .open"), "Open");
+  // Hover card shows Open workspace instead of Answer
+  await page.hover(".cell[data-dock='plan-a']");
+  await page.waitForSelector("#hcard .hacts button");
+  const hcBtns = await page.$$eval("#hcard .hacts button", xs => xs.map(x => x.textContent.trim()));
+  assert.deepEqual(hcBtns, ["Open workspace"]);
+  // List view shows Open workspace instead of Answer
+  await page.evaluate(() => { ui.view = "list"; renderMain() });
+  assert.equal(await page.textContent(".lrow[data-name='plan-a'] .lbtn"), "Open workspace");
+  // Workspace page answerBox shows trust notice and NO free-text reply box or option buttons
+  await page.evaluate(() => openPage("plan-a"));
+  assert.match(await page.textContent(".needs .abox"), /trust prompt.*Do you trust the contents of this project\?.*workspace terminal/i);
+  assert.equal(await page.$("#areply"), null, "trust prompt must not render free-text textarea");
+  assert.equal(await page.$(".abox .aopts"), null, "trust prompt must not render option buttons");
+  assert.equal((await posts(page, "ask")).length, 0, "known trust prompt does not fire ask RPC");
+  // Defense in depth: even if puck lacks asking metadata and ask RPC returns kind="trust", no #areply renders
+  const snap2 = JSON.parse(JSON.stringify(SNAP));
+  snap2.pucks[0].state = "needs";
+  snap2.pucks[0].agent = {state: "waiting", type: "codex", last: "", since: Date.now() - 3000};
+  await page.evaluate(s => { closePage(); ui.ask = {}; window.mc.update(s); openAnswer("plan-a") }, snap2);
+  await page.evaluate(() => window.mc.asked({name: "plan-a", question: "Trust this folder?", kind: "trust", options: []}));
+  assert.match(await page.textContent(".sheet .abox"), /Trust this folder\?.*workspace terminal/i);
+  assert.equal(await page.$(".sheet #areply"), null, "ask kind=trust must not render free-text textarea");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
