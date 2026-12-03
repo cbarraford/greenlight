@@ -1419,14 +1419,94 @@ function sniff(p, s){
   const changed = paneTitle(p) !== wasTitle || agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy || p.cwd !== wasCwd || nowOsc !== wasOsc;
   if (changed && !editing) render();
 }
-// Claude works while its spinner line ("✶ Skedaddling… (3s · …)") is on screen; Codex and agy show a timer or interrupt hint
+// Claude works while its spinner line ("✶ Skedaddling… (3s · …)") sits above its ❯ input box (never its footer below); Codex and agy show a timer or interrupt hint
 const BUSY_CLAUDE = /^[^\w\s❯>] ?\S[^(]*…(?: \(\d+[smh]\b|$)/;
 const BUSY_OTHER = /^(?:[•·⠋-⣿◈⌬]\s*)?(?:Working\s*\(\d+s\b|.*(?:esc to interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)))/i;
+const CLAUDE_BOX_RULE = /^[─━═╭╮╰╯]{3,}$/;
+const CLAUDE_FOOTER_MAX = 10, CLAUDE_SCAN_TAIL = 60, CLAUDE_SPIN_WIN = 15;
+const CLAUDE_INTERRUPT = /esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)/i;
+const CLAUDE_BUSY = /esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)|^\W{0,3}\S[^(]{0,40}…\s*\(\d+[smh]\b|^\s*[⠀-⣿]\s|\bWorking\s*\(\d+s\b/i;
+const CLAUDE_OUTPUT_LEAD = /^[⏺●✻⎿✔]/;
+const CLAUDE_OUTPUT = /^\s*(?:[•●⏺]\s+(?:Ran|Running|Read|Explored|Called)\b|⏺\s+\w+\(|✔\s+You approved)/;
+const CLAUDE_SUBAGENT = /^◯\s+\S/;
+const CLAUDE_SPIN_GLYPH = /^[·✢✳✶✻✽∗*⠀-⣿] ?[A-Za-z][A-Za-z -]*…(?:\s|$)/;
+const CLAUDE_PLACEHOLDER = /^(?:Type your message(?: or @path\/to\/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+")$/i;
+const CLAUDE_MENU_ITEM = /[❯›●▸]\s*\d\./;
+const CLAUDE_STATUS_BAR = /^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:🖥|📁|✏️?|🚀|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok\/s))/;
+const CLAUDE_FOOTER = /^(?:--\s*(?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE)\s*--|(?:⏵\ufe0f?){2}|⏸\ufe0f?\s+plan\b|\?\s+for\s+shor|\[[^\]\n]{2,60}(?:\]\s*(?:[█▓▒░]|[^\w\s]|[^|\n]*\|)|…$)|\|\s*(?:🖥|📁|✏️?|🚀|\+\d+\s+-\d+))/;
+const isBoxRule = l => CLAUDE_BOX_RULE.test(l.replace(/\s+/g, ""));
+const isEmptyClaudePrompt = s => s.startsWith("❯") && (!s.slice(1).trim() || CLAUDE_PLACEHOLDER.test(s.slice(1).trim()));
+const isKnownClaudeFooter = s => CLAUDE_STATUS_BAR.test(s) || CLAUDE_FOOTER.test(s);
+const isClaudeBusyLine = s => CLAUDE_INTERRUPT.test(s) || (!isKnownClaudeFooter(s) && CLAUDE_BUSY.test(s));
+function isValidClaudeFooter(rows, requireKnown = false){
+  if (rows.length > CLAUDE_FOOTER_MAX) return false;
+  for (const raw of rows) {
+    const s = raw.trim(), col0 = !/^\s/.test(raw);
+    if ((col0 && (raw.startsWith("❯") || CLAUDE_OUTPUT_LEAD.test(s) || CLAUDE_OUTPUT.test(s) || CLAUDE_SPIN_GLYPH.test(s)))
+        || isClaudeBusyLine(s) || CLAUDE_SUBAGENT.test(s)) return false;
+    if (requireKnown && !isKnownClaudeFooter(s)) return false;
+  }
+  return true;
+}
+function isValidClaudeBoxInterior(rows){
+  for (const raw of rows) {
+    if (/^\s/.test(raw)) continue;
+    const s = raw.trim();
+    if (raw.startsWith("❯") || CLAUDE_OUTPUT_LEAD.test(s) || CLAUDE_OUTPUT.test(s)
+        || CLAUDE_SUBAGENT.test(s) || isClaudeBusyLine(s) || BUSY_CLAUDE.test(s)) return false;
+  }
+  return true;
+}
+function claudePromptIndex(rawLines){
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    const raw = rawLines[i];
+    if (/^\s/.test(raw) || !raw.startsWith("❯")) continue;
+    const s = raw.trim();
+    if (CLAUDE_MENU_ITEM.test(s)) continue;
+    const empty = isEmptyClaudePrompt(s), hasTop = i > 0 && isBoxRule(rawLines[i - 1]);
+    let below = -1;
+    for (let j = i + 1; j < rawLines.length; j++) if (isBoxRule(rawLines[j])) { below = j; break }
+    if (below >= 0) {
+      const scrolled = i === 0 && below >= 2 && rawLines.slice(1, below).every(x => /^\s/.test(x));
+      if ((hasTop || empty || scrolled) && isValidClaudeBoxInterior(rawLines.slice(i + 1, below))
+          && isValidClaudeFooter(rawLines.slice(below + 1))) return i;
+    } else if (empty && isValidClaudeFooter(rawLines.slice(i + 1), true)) return i;
+  }
+  return -1;
+}
+function claudeMenuFooterIndex(rawLines){
+  let menu = -1;
+  for (let i = rawLines.length - 1; i >= 0; i--) if (CLAUDE_MENU_ITEM.test(rawLines[i].trim())) { menu = i; break }
+  if (menu < 0) return -1;
+  let below = -1;
+  for (let j = menu + 1; j < rawLines.length; j++) if (isBoxRule(rawLines[j])) { below = j; break }
+  if (below < 0) return -1;
+  return isValidClaudeBoxInterior(rawLines.slice(menu + 1, below)) && isValidClaudeFooter(rawLines.slice(below + 1)) ? below : -1;
+}
+function claudeSpinLines(rawLines){
+  let cutoff = claudePromptIndex(rawLines);
+  if (cutoff < 0) cutoff = claudeMenuFooterIndex(rawLines);
+  const above = cutoff >= 0
+    ? rawLines.slice(Math.min(Math.max(0, rawLines.length - CLAUDE_SPIN_WIN), Math.max(0, cutoff - 5)), cutoff)
+    : rawLines.slice(-CLAUDE_SPIN_WIN);
+  return above.map(r => r.trim()).filter(s => !isKnownClaudeFooter(s));
+}
 function working(p){
   if (!panes.has(p.id)) return;
-  const b = p.t.buffer.active, was = p.st, busyRe = isClaude(p) ? BUSY_CLAUDE : BUSY_OTHER; let spin = /^[⠀-⣿]/.test(p.title || "");
-  for (let y = b.length - 1, n = 0; y >= Math.max(0, b.length - 80) && n < 15 && !spin; y--) {  // the last 15 lines with text
-    const l = b.getLine(y)?.translateToString(true).trim(); if (l) { n++; spin = busyRe.test(l) } }
+  const b = p.t.buffer.active, was = p.st, claude = isClaude(p); let spin = /^[⠀-⣿]/.test(p.title || "");
+  if (!spin) {
+    if (claude) {
+      const raw = [];
+      for (let y = b.length - 1; y >= Math.max(0, b.length - 120) && raw.length < CLAUDE_SCAN_TAIL; y--) {
+        const l = b.getLine(y)?.translateToString(true); if (l && l.trim()) raw.push(l);
+      }
+      raw.reverse();
+      spin = claudeSpinLines(raw).some(l => BUSY_CLAUDE.test(l));
+    } else {
+      for (let y = b.length - 1, n = 0; y >= Math.max(0, b.length - 80) && n < 15 && !spin; y--) {  // the last 15 lines with text
+        const l = b.getLine(y)?.translateToString(true).trim(); if (l) { n++; spin = BUSY_OTHER.test(l) } }
+    }
+  }
   p.st = spin ? "work" : "idle";
   if (was !== "work" && p.st === "work") p.workAt = Date.now();  // the Working section counts from here
   if (p.st === "work") { p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }  // back at work: that wasn't the end
