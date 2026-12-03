@@ -526,6 +526,12 @@ def main():
     if a.rescan and not tick_lock:
         print("an orchestrate.py tick is running: it does the cleanup")
         return
+    if a.rescan:  # a tick's order: a ticket hears about the merge (from the scan just made) before its workspace goes
+        try:
+            import intake  # noqa: PLC0415
+            intake.sync()
+        except Exception as e:  # noqa: BLE001 - like the tick, a failed sync doesn't stop the cleanup; it retries next time
+            print(f"intake sync failed: {e}", file=sys.stderr)
 
     if a.cmd == "apply":  # one at a time: a micro-tick's apply and the scheduled tick's would remove the same tree
         lock = (greenlight.STATE / "cleanup.lock").open("w")

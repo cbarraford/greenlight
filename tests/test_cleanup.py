@@ -478,9 +478,13 @@ def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path
             removed.append(args[-1])
         return {}
 
-    checked = []
-    monkeypatch.setattr(cleanup, "scan", lambda: [{"id": "w1", "ids": ["w1"], "name": "done", "path": str(wt), "tip": "t1",
-                                                   "branch": "b", "verdict": "candidate", "reason": "MR !1 merged"}])
+    import intake
+
+    checked, order = [], []
+    monkeypatch.setattr(intake, "sync", lambda: order.append("intake_sync"))
+    monkeypatch.setattr(cleanup, "scan", lambda: order.append("scan") or [
+        {"id": "w1", "ids": ["w1"], "name": "done", "path": str(wt), "tip": "t1", "branch": "b", "verdict": "candidate",
+         "reason": "MR !1 merged"}])
     monkeypatch.setattr(cleanup, "git", lambda path, *a, check=True: checked.append(a[0]) or ("t1" if a[0] == "rev-parse" else ""))
     monkeypatch.setattr(cleanup, "orca", fake_orca)
     monkeypatch.setattr(cleanup, "still_busy", lambda r: False)
@@ -493,11 +497,12 @@ def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path
         fcntl.flock(tick, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cleanup.main()
     assert "tick is running" in capsys.readouterr().out
-    assert removed == [] and checked == []
+    assert removed == [] and checked == [] and order == []
     assert not (gl_home / "cleanup.lock").exists()  # untouched: its mtime would mute micro-tick cleanup (cleanup_ran_lately)
 
     cleanup.main()  # no tick: the candidate goes, with orchestrate.lock held throughout
     assert removed == ["id:w1"] and tick_blocked == [True]
+    assert order == ["intake_sync", "scan"]  # the tick's order: the ticket hears about the merge before the workspace goes
     assert checked == ["rev-parse", "status"] and "DELETED (1)" in capsys.readouterr().out
     assert tick_can_lock()  # released once it's done
 
