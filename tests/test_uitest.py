@@ -512,29 +512,25 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
     """Every way between floors a user takes (⌘⇧T, ⌘⇧G, the orb, the floor bars, the glance, the palette) carries the
     workspace; a way asked mid-ride runs when the ride lands (headedUp)."""
     names, a, b = two_tabbed(ui1)
-    tabbed = (a, b)
-
-    def go(steps: list, up: bool, desc: str) -> None:
-        press(ui1, *steps)
-        landed(ui1, up, desc)
-
     be_on(ui1, True, "up to start")
     for i, way in enumerate(["toggle", "orb", "floorBar:basement", "glance:basement", "palette:basement"]):
-        ws = tabbed[i % 2]
+        ws = (a, b)[i % 2]
         assert ui1.eval("dashboard", f"mc.ringPath({ws!r})")["result"] is True
-        go([way], False, f"{way} goes down")
+        press(ui1, way)
+        landed(ui1, False, f"{way} goes down")
         ui1.wait_for("terminal", f"window.term.focusInfo().path === {ws!r}", timeout=10)
         print(f"ok  down by {way}: the Basement shows Center's workspace's tab")
         if way != "palette:basement":
-            go(["palette:center"], True, "back up")
+            be_on(ui1, True, "back up")
     for i, way in enumerate(["up", "orb", "floorBar:center", "glance:center", "palette:center"]):
-        ws = tabbed[i % 2]
+        ws = (a, b)[i % 2]
         assert ui1.eval("terminal", f"term.follow({ws!r})")["result"] is True  # the Basement on that workspace's tab
-        go([way], True, f"{way} goes up")
+        press(ui1, way)
+        landed(ui1, True, f"{way} goes up")
         ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[ws]!r}", timeout=10)
         print(f"ok  up by {way}: Center rings the tab's workspace")
         if way != "palette:center":
-            go(["palette:basement"], False, "back down")
+            be_on(ui1, False, "back down")
     for steps in (["floorBar:basement", "toggle"], ["orb", "orb"], ["toggle", "up"], ["toggle", "glance:center"]):  # down, then back up mid-ride
         assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
         assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True  # the Basement on another workspace's tab
@@ -549,7 +545,7 @@ def verify_floor_ways(ui1: uitest.UITestSession) -> None:
     st = wait_state(ui1, lambda st: not st["upstairs"] and not st["riding"] and st["rideNext"] == "", "down, as last asked")
     assert st["keysOnShow"] is False, "a way up turned back left Center to take the keys on its next show"
     print("ok  toggle ×3 mid-ride: down as last asked, and Center won't take the keys on a later show")
-    go(["palette:center"], True, "up again")
+    be_on(ui1, True, "up again")
 
 
 def verify_real_clicks(ui1: uitest.UITestSession) -> None:
@@ -582,7 +578,7 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
     typed next moves the ring, not the composer's text; ⌘⇧U takes them out of the composer for the queue too."""
     names, a, b = two_tabbed(ui1)
 
-    def up_from_composer(way: list) -> str:
+    def up_from_composer(way: list) -> bool:
         be_on(ui1, True, "up")
         assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
         composer_keys(ui1)
@@ -592,7 +588,8 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
         seen = ui1.state()["keysShown"]
         press(ui1, *way, timeout=5)
         landed(ui1, True, f"{way} goes up")
-        by = "keysOnShow, then show()" if ui1.state()["keysShown"] > seen else "makeFirstResponder at once"
+        shown = ui1.state()["keysShown"] > seen
+        by = "keysOnShow, then show()" if shown else "makeFirstResponder at once"
         for settle in ("at once", "settled"):  # the handoff, then nothing taking it back (the card's #q focus)
             wait_state(ui1, lambda st: st["keys"] == "page", f"{way}: Center's page has the keys ({settle})")
             ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[b]!r}", timeout=10)
@@ -603,17 +600,17 @@ def verify_native_keys(ui1: uitest.UITestSession) -> None:
         ui1.wait_for("dashboard", f"Boolean(document.activeElement?.dataset?.name) && document.activeElement.dataset.name !== {names[b]!r}", timeout=5)
         assert ui1.state()["keys"] == "page"
         print(f"ok  {way[0]} out of the composer: Center's page takes the keys natively ({by}); {k} moves the ring")
-        return by
+        return shown
 
     # Which hands the keys over is a race: the ring's reply landing before Center's show() (keysOnShow, the usual one on a
     # ride) or after (at once). Each way once, then ⌘⇧G again until show() has handed them over; the extra Basement
     # window's way up (verify_window_floor_bars) always hands them at once.
-    seen = {up_from_composer(way) for way in (["up"], ["click:Floors#0@terminal"], ["click:@orb"])}
+    shown = any([up_from_composer(way) for way in (["up"], ["click:Floors#0@terminal"], ["click:@orb"])])  # a list: every way runs
     for _ in range(8):
-        if "keysOnShow, then show()" in seen:
+        if shown:
             break
-        seen.add(up_from_composer(["up"]))
-    assert "keysOnShow, then show()" in seen, f"show() never handed the keys over in 11 ways up: {seen}"
+        shown = up_from_composer(["up"])
+    assert shown, "show() never handed the keys over in 11 ways up"
     composer_keys(ui1)
     press(ui1, "queue")
     ui1.wait_for("dashboard", "ui.dq.open && document.getElementById('dq').contains(document.activeElement)", timeout=5)

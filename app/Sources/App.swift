@@ -4349,9 +4349,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { upstairs ? show() : basement(); return false }
 
+    var keysShown = 0  // how often show() handed Center the keys followUp left it (keysOnShow); --uitest's state reads it
     /// Greenlight Center, straight up (a page link, Settings, a notification): the Basement steps aside, no ride.
     /// `from`: the window you switched up from, whose frame Center takes (default: the Basement it replaces).
-    var keysShown = 0  // how often show() handed Center the keys followUp left it (keysOnShow); --uitest's state reads it
     func show(from: NSWindow? = nil) {
         hand(window, from: from ?? (!upstairs && termWindow.isVisible ? termWindow : nil))
         if !upstairs, termWindow.isVisible { stepAside(termWindow); hideFloaters() }
