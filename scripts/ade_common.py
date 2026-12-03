@@ -141,7 +141,7 @@ STATUS_BAR_RE = re.compile(
     r"^\s*\[[^\]\n]{2,60}\]\s*(?:[█▓▒░]{2,}(?:\s*\d+%)?|\d+%\s*\||\S.*\s\|\s*(?:[🖥📁✏️🚀]|\+\d+\s+-\d+|\d+(?:\.\d+)?\s*tok/s))"
 )  # agy/Claude/TUI bottom status bar
 TIP_RE = re.compile(r"^\s*[└╰]\s*Tip:", re.I)  # single-line tip chrome beneath a spinner
-BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘☐☒•]\s+\S|^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+\S")  # indented step list or bg-task tray below spinner
+BUSY_TAIL_RE = re.compile(r"^\s{2,}(?:⎿\s+)?[●○✓✔✗×⊘]\s+\S|^\s*●\s+\[\d{2}:\d{2}:\d{2}\]\s+\S")  # indented step list or bg-task tray below spinner
 ASK_RE = re.compile(r"^\s*(?:[❯›●▸]\s*\d\.\s+\S|Do you want to|Allow (?:execution|command|this)|"
                     r"Waiting for (?:your )?(?:approval|confirmation|input))|(?:\(y/n\)|\[Y/n\]|\[y/N\])\s*$", re.I | re.M)
 HEURISTIC_P = 0.75  # a pattern hit: above the 0.7 that greenlight acts on, as the regexes it replaces were acted on
@@ -325,6 +325,22 @@ def footer_start(rows):
                                                  for t in tail):
         return len(rows)
     return rule + 1
+
+
+def spinner_above(lines):
+    """A running turn's spinner above the input box: scanning up to the agent's last output row (⏺ ● • ✦ at the left
+    edge), a row BUSY_RE matches at the left edge (Claude's ✻ …, Codex's • Working …), or a braille spinner at any indent.
+    Indented rows are a reply's prose, a task list, a tip or queued text: never the spinner, and never the stop."""
+    for x in reversed(lines):
+        if not x.strip() or (x[:1].isspace() and not re.match(r"\s*[⠀-⣿]\s", x)):
+            continue
+        if x[:1] in "⏺●":  # Claude's and agy's output is never their spinner, whatever it quotes
+            return False
+        if BUSY_RE.search(x):
+            return True
+        if x[:1] in "•✦":  # Codex's and Gemini's output, which may also be how their spinner row starts
+            return False
+    return False
 
 
 def _empty_prompt(x):

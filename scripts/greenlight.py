@@ -2250,8 +2250,9 @@ def screen(ws, terminals):
     if seen["state"] == "finished" and visible:
         prompt = visible[-1]
         inner = ade_common.BOX_RE.sub("", prompt).strip() if ade_common.BOX_RE.search(prompt) else prompt
-        idle_prompt = (prompt == "┃" and agent_type == "opencode") or (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner)
-                                                                        and not ade_common.draft(shown))  # a picker's row isn't an empty box
+        idle_prompt = not ade_common.spinner_above(shown) and (  # the turn still runs; a picker's row isn't an empty box
+            (prompt == "┃" and agent_type == "opencode") or
+            (inner[:1] in "❯›>" and not ade_common.OPTION_RE.match(inner) and not ade_common.draft(shown)))
         seen["idle_prompt"] = bool(idle_prompt)
         if len(visible) >= 2:
             completed = re.match(r"^(?:I )?(?:Done|Fixed|Added|Updated|Implemented|Completed|Resolved|Built|Verified|Repaired|Refactored|Wrote|Ran|Finished|Changes complete|Tests passed|"

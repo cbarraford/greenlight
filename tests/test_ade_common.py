@@ -559,19 +559,28 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
             " ❯ 1. Yes", "   2. No", "", " Esc to cancel"]
     seen, ws = _claude_overlay(perm)
     assert seen["state"] == "waiting_for_user" and ws["next"]["owner"] == "me", (seen, ws)
-    # a running turn: the spinner above the box, with its task list (todo rows, • bullets) under it however long, reads
-    # working past the footer, so a classifier that would say "finished" is never asked
-    running = ["⏺ Running the suite", "", "✻ Cogitating… (42s · ↓ 1.2k tokens · esc to interrupt)", "", RULE, "❯ ", *CLAUDE_FOOTER]
-    tasks = (["  ⎿  ☐ Fix the footer read", "     ☒ Rerun CI"], ["  • Fix the footer read", "  • Rerun CI"],
-             [f"     ☐ Validate component {i}" for i in range(45)])
-    for under in ([], *tasks):
-        seen, ws = _claude_overlay([*running[:3], *under, *running[3:]])
-        assert seen["state"] == "working" and ws["next"]["owner"] == "working", (under, seen, ws)
-    # a finished reply that quotes the spinner's words, or an old spinner above newer output, is idle (main merged these)
+    # a running turn, whatever sits between its spinner and the box, is never an idle box, even when the classifier
+    # calls the screen finished: task lists (any glyph, any length, shortened), tips, a queued message, Gemini's context row
+    spin = "✻ Cogitating… (42s · ↓ 1.2k tokens · esc to interrupt)"
+    running = [["⏺ Running the suite", "", spin, *under, "", RULE, "❯ ", *CLAUDE_FOOTER] for under in (
+        [], ["  ⎿  ☐ Fix the footer read", "     ☒ Rerun CI"], ["  ⎿  ◼ Fix the footer read", "     ◻ Rerun CI"],
+        ["  • Fix the footer read", "  • Rerun CI"], ["     ☐ Rerun CI", "     … +4 pending"], ["  ⎿  Tip: Use /memory to save notes"],
+        [f"     ☐ Validate component {i}" for i in range(45)])]
+    running += [["• Ran make lint", "◦ Working (12s • esc to interrupt)", "  ↳ also bump the version", "› Ask Codex to do anything", "  ? for shortcuts"],
+                ["✦ Reading the code", "⠼ Reading files (esc to cancel, 3s)", "Using: 1 GEMINI.md file", "╭" + "─" * 40 + "╮",
+                 "│ > Type your message or @path/to/file │", "╰" + "─" * 40 + "╯"],
+                ["● Ran (git grep foo)", "  ⣾  Running command...", "● [00:01:23] pytest -q", RULE, ">", RULE]]
+    for screen in running:
+        seen, ws = _claude_overlay(screen)
+        assert not seen.get("idle_prompt") and ws["next"]["owner"] == "working", (screen, seen, ws)
+    # a finished reply that quotes the spinner's words (in its first line, its prose or its bullets), or an old spinner
+    # above newer output, is idle: main merged these
     for done in (["⏺ Fixed the busy check.", "  The test covers `esc to interrupt` above a task list.", "  Tests passed.", RULE, "❯ ", RULE, "  ? for shortcuts"],
                  ["• Fixed the busy check.", "  The test covers `esc to interrupt` above a task list.", "  Tests passed.", "›", "  ? for shortcuts"],
-                 ["✶ Working… (3s · esc to interrupt)", "● Done, tests pass.", "❯ "],
-                 ["⣾ Running pytest...", "[pytest] 3 failed | 12 passed", RULE, ">", RULE]):
+                 ["• Fixed the busy check.", "  • screen_state reads `esc to interrupt` only above a task list", "  • Added tests", "› ", "  ? for shortcuts"],
+                 ["⏺ Fixed the busy check:", f"  • spinner rows like `{spin}` count", "  • Added tests", RULE, "❯ ", *CLAUDE_FOOTER],
+                 ["⏺ Final todo list (the spinner said esc to interrupt):", "  ⎿  ☒ Fix the footer read", "     ☒ Rerun CI", RULE, "❯ ", *CLAUDE_FOOTER],
+                 ["✶ Working… (3s · esc to interrupt)", "● Done, tests pass.", "❯ "]):
         seen, ws = _claude_overlay(done)
         assert seen["state"] == "finished" and seen["idle_prompt"] is True and ws["next"]["owner"] == "greenlight", (done, seen)
     # a footer that says it's busy or out of usage is no footer: the last row stays the prompt row
