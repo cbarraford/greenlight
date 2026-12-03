@@ -2504,10 +2504,12 @@ def picker(tail):
 
 
 def _live_ask(ag, tail):
-    """The prompt dict for a live waiting agent: live screen reading first, falling back to cached ag['asking']."""
+    """The prompt dict for a live waiting agent: live screen reading first, falling back to cached ag['asking'].
+    A "done" agent has no prompt, except a trust prompt still on screen: Enter there would accept it."""
+    ask = ade_common.prompt_ask(tail) or (ag.get("asking") if isinstance(ag.get("asking"), dict) else None)
     if ag.get("state") == "done":
-        return None
-    return ade_common.prompt_ask(tail) or (ag.get("asking") if isinstance(ag.get("asking"), dict) else None)
+        return ask if isinstance(ask, dict) and ask.get("kind") == "trust" else None
+    return ask
 
 
 def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):

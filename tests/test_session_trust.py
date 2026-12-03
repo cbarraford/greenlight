@@ -300,6 +300,38 @@ class SessionTrustTests(unittest.TestCase):
             ade_basement.remove(pr_wt, force=True, hooks=False)
         self.assertFalse(harness.is_untrusted_checkout(pr_wt))
 
+    def test_untrusted_verdict_follows_the_branch_into_children_moves_and_failed_writes(self) -> None:
+        # A workspace from a fork commit under a plain name is untrusted; a child based on its branch is too, even once
+        # the parent workspace is gone (its branch stays), and with bypass off it never gets the own-worktree override
+        parent = ade_basement.create(str(self.repo), "external-feature", self.sha, "Try the fork", hooks=False)["worktree"]["path"]
+        self.assertTrue(harness.is_untrusted_checkout(parent))
+        child = ade_basement.create(str(self.repo), "fix-external", "external-feature", "Fix it", hooks=False)["worktree"]["path"]
+        self.assertFalse(harness.is_own_worktree(child))
+        self.assertTrue(harness.is_untrusted_checkout(child))
+        self.assertEqual(harness.trust("codex", child), [])
+        with mock.patch.object(ade_basement, "outside", return_value=None):
+            ade_basement.remove(parent, force=True, hooks=False)
+        self.assertTrue(harness.is_untrusted_create(str(self.repo), "", name="fix-again", base="external-feature"))
+
+        # A `git worktree move` keeps the verdict (the ledger is keyed by path; the branch isn't), even with bypass on
+        moved = str(self.tmp / "moved-child")
+        _git(self.repo, "worktree", "move", child, moved)
+        harness.mark_own_worktree(ade_basement.create(str(self.repo), "unrelated", "origin/main", "x", hooks=False)["worktree"]["path"])
+        self.cfg["harnesses"] = {"codex": {"bypass": True}, "agy": {"bypass": True}}
+        self.assertTrue(harness.is_untrusted_checkout(moved))
+        self.assertEqual(harness.trust("codex", moved), [])
+
+        # A ledger write that fails while marking untrusted raises (no silent success), and the branch flag written
+        # first still overrides the older `own` entry
+        self.cfg["harnesses"] = {}
+        own = ade_basement.create(str(self.repo), "author-fork", "origin/main", "Mine", hooks=False)["worktree"]["path"]
+        self.assertTrue(harness.is_own_worktree(own) and harness.trust("codex", own))
+        with mock.patch.object(harness, "_save_worktree_ledger", side_effect=OSError(28, "No space left on device")), \
+             self.assertRaises(OSError):
+            harness.mark_untrusted_worktree(own)
+        self.assertTrue(harness.is_untrusted_checkout(own))
+        self.assertEqual(harness.trust("codex", own), [])
+
     def test_gemini_interactive_skip_trust_gating(self) -> None:
         own_wt = ade_basement.create(str(self.repo), "gem-own", "origin/main", "Own work", hooks=False)["worktree"]["path"]
         rev_wt = ade_basement.create(str(self.repo), "mr-77", self.sha, "Review !77: PR", hooks=False)["worktree"]["path"]
@@ -483,7 +515,9 @@ class SessionTrustTests(unittest.TestCase):
         _git(self.repo, "update-ref", "refs/remotes/alice/feat", self.sha)
         _git(self.repo, "branch", "alice-feat", self.sha)
         _git(self.repo, "config", "branch.alice-feat.remote", "alice")
-        for base in ("mr-42", "mr-42-review", "origin/mr-42", "alice-feat", "alice/feat"):
+        _git(self.repo, "update-ref", "refs/remotes/origin/pr/7", self.sha)  # GitHub's/GitLab's documented PR refspecs
+        _git(self.repo, "update-ref", "refs/remotes/origin/merge-requests/9", self.sha)
+        for base in ("mr-42", "mr-42-review", "origin/mr-42", "alice-feat", "alice/feat", "origin/pr/7", "origin/merge-requests/9"):
             self.assertTrue(harness._is_foreign_base(str(self.repo), base), base)
 
         # Benign bases on a normal repo are allowed (including HEAD when main is on a branch)
@@ -498,7 +532,7 @@ class SessionTrustTests(unittest.TestCase):
         self.assertTrue(harness._is_foreign_base(str(detached_repo), "HEAD"))
 
         # 3. _REVIEW_BRANCH_RE matches mr-<N>-*, pr-<N>, pull/<N>, but NOT benign own branch fix-mr-42
-        for rev_name in ("mr-42", "mr-42-2", "mr-42-review", "mr-42-alice", "pr-42", "pull/42", "pull/42/head", "mr/42"):
+        for rev_name in ("mr-42", "mr-42-2", "mr-42-review", "mr-42-alice", "pr-42", "pull/42", "pull/42/head", "mr/42", "pr/7", "merge-requests/9/head"):
             self.assertIsNotNone(harness._REVIEW_BRANCH_RE.match(rev_name), rev_name)
         for own_name in ("fix-mr-42", "feat-pr-10", "main", "mr-notes"):
             self.assertIsNone(harness._REVIEW_BRANCH_RE.match(own_name), own_name)

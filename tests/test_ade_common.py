@@ -772,6 +772,10 @@ def test_trust_prompt_variants_wrapping_draft_and_scrollback_fps():
     assert ade_common.draft(AGY_REAL_TRUST[:-1]) == ""
     assert ade_common.draft(AGY_REAL_TRUST_NO[:-1]) == ""
     assert ade_common.screen_state(AGY_REAL_TRUST[:-1], _ask_checked=True)["state"] != "unsent_draft"
+    # A numbered draft under an agent's question isn't a trust menu: the draft stays, so an answer is never typed into it
+    numbered = ["⏺ Do you want to proceed with the migration?", "─" * 40, "❯ yes, but first:", "  1. back up the db",
+                "  2. run it on staging", "─" * 40, "  ⏵⏵ auto mode on"]
+    assert ade_common.draft(numbered).startswith("yes, but first:"), ade_common.draft(numbered)
     # A real draft typed AFTER an answered trust prompt is still preserved
     assert ade_common.draft(AGY_REAL_TRUST + ["• Ran git status", "> fix tests"]) == "fix tests"
 
@@ -826,6 +830,11 @@ def test_dash_trust_prompt_ask_user_answer_and_picker_safety():
                   mock.patch.object(dash.greenlight, "orca") as o):
                 err = dash.answer("ws", "No, exit")
             assert "error" in err and "trust prompt" in err["error"] and not o.called, (err, o.call_args_list)
+        # A "done" agent with a trust prompt still on screen: a chat's text + Enter would accept it, so it's refused too
+        with (mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "stateStartedAt": 1}, "%7", {"draft": "", "tail": tail})),
+              mock.patch.object(dash.greenlight, "orca") as o):
+            err = dash.answer("ws", "sounds good", chat=True)
+        assert "error" in err and "trust prompt" in err["error"] and not o.called, (err, o.call_args_list)
         # Cached asking kind="trust" also blocks even when tail is empty
         with (mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "waiting", "asking": ask}, "%7", {"draft": "", "tail": []})),
               mock.patch.object(dash.greenlight, "orca") as o):

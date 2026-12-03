@@ -172,10 +172,11 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
     return cmd, text
 
 
-_REVIEW_BRANCH_RE = re.compile(r"^(?:(?:mr|pr)-\d+(?:-.*)?|(?:pull|mr)/\d+(?:/.*)?)$", re.I)
+_REVIEW_BRANCH_RE = re.compile(r"^(?:(?:mr|pr)-\d+(?:-.*)?|(?:pull|pr|mr|merge-requests)/\d+(?:/.*)?)$", re.I)
 _REVIEW_GOAL_RE = re.compile(r"^\s*review\s+(?:!|#)\d+\b", re.I)
 _FOREIGN_REF_RE = re.compile(r"^(?:refs/)?(?:pull|merge-requests|greenlight/adopt)/", re.I)
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
+_UNTRUSTED_KEY = "greenlightUntrusted"  # branch.<name>.greenlightUntrusted: mark_untrusted_worktree's verdict, kept with the branch
 
 
 def _own_worktrees_path() -> Path:
@@ -354,14 +355,20 @@ def mark_own_worktree(path: str) -> None:
 
 
 def mark_untrusted_worktree(path: str) -> None:
-    """Persist an explicit untrusted verdict for a PR/fork/review worktree (never auto-trusted, even with bypass)."""
+    """Persist an explicit untrusted verdict for a PR/fork/review worktree (never auto-trusted, even with bypass).
+    The verdict goes on the checked-out branch's git config first (shared by every worktree of the repo, so it survives a
+    `git worktree move`, the workspace's removal, and a new worktree based on that branch), then in the ledger. A ledger
+    write that fails raises: never a silent success that leaves an older `own` entry trusting the checkout."""
     if not path:
         return
     canon = _canonical_path(path)
+    branch = ade_common.git(canon, "symbolic-ref", "--short", "-q", "HEAD") if os.path.isdir(canon) else ""
+    if branch:
+        ade_common.git(canon, "config", f"branch.{branch}.{_UNTRUSTED_KEY}", "true")
     ident = _worktree_identity(canon)
     entry: dict[str, Any] = {"state": "untrusted", "ts": int(time.time()), **(ident or {})}
     store = _own_worktrees_path()
-    with contextlib.suppress(OSError), ade_common.locked(store):
+    with ade_common.locked(store):
         data = _prune_worktree_ledger(_load_worktree_ledger())
         data[canon] = entry
         _save_worktree_ledger(data)
@@ -407,6 +414,8 @@ def is_own_worktree(path: str) -> bool:
 def _untrusted_branch(repo_path: str, branch: str) -> bool:
     """True when `branch` is a review branch or its git tracking config points outside origin/refs/heads."""
     if not branch or _REVIEW_BRANCH_RE.match(branch):
+        return True
+    if ade_common.git(repo_path, "config", "--type=bool", "--get", f"branch.{branch}.{_UNTRUSTED_KEY}") == "true":
         return True
     remote = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.remote")
     if remote and remote not in ("origin", "."):

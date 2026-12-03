@@ -110,7 +110,7 @@ def draft(lines):
             box.append((i, t))
         elif inner is not None and inner.startswith(">"):
             box.append((i, inner))
-    if not box or MENU_ITEM_RE.match(box[-1][1]) or re.match(r"^>\s*\d\.", box[-1][1]) or prompt_ask(lines):
+    if not box or MENU_ITEM_RE.match(box[-1][1]) or re.match(r"^>\s*\d\.", box[-1][1]) or _trust_menu_row(box[-1][1], lines):
         return ""
     parts = [box[-1][1][1:].strip()]
     under = lines[box[-1][0] + 1:]
@@ -186,7 +186,6 @@ PROMPTS = (
     ("gemini", "edit", r"Apply this change\?"),
 )
 PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, k, rx in PROMPTS]
-_TRUST_RES = [(h, k, rx) for h, k, rx in PROMPT_RES if k == "trust"]
 PROMPT_SPAN, PROMPT_TAIL = 21, 5
 OPTION_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d+)\.\s+\S")
 _TRUST_OPT_BODY = (
@@ -288,16 +287,7 @@ def _prompt_hits(rows, lo, last):
 
 def _trust_hit(rows, floor):
     """Latest end-row index of a trust prompt in rows[floor:], matching 2-line wraps too; else -1."""
-    hit = -1
-    for i in range(floor, len(rows)):
-        if any(rx.search(rows[i]) for _, _, rx in _TRUST_RES):
-            hit = i
-        elif (i > 0 and not rows[i - 1].endswith(("?", ":", "."))
-              and not OPTION_RE.match(rows[i - 1]) and not OUTPUT_RE.match(rows[i - 1])):
-            joined = f"{rows[i - 1]} {rows[i]}"
-            if any(rx.search(joined) for _, _, rx in _TRUST_RES):
-                hit = i
-    return hit
+    return max((e for _, e, _, k, _ in _prompt_hits(rows, floor, len(rows)) if k == "trust"), default=-1)
 
 
 def _unnumbered_trust_last(rows):
@@ -321,6 +311,12 @@ def _unnumbered_trust_last(rows):
     if not (2 <= len(cluster) <= 4) or sum(1 for x in cluster if _CURSOR_TRUST_OPT_RE.match(x)) != 1:
         return -1
     return end if end - hit <= PROMPT_SPAN else -1
+
+
+def _trust_menu_row(row, lines):
+    """True when `row` is an unnumbered trust-menu option (agy's `> Yes, I trust this folder`) under a live trust prompt:
+    never a draft. Any other prompt's screen keeps its draft, so an answer can't be typed into unsent text."""
+    return bool(_UNNUM_TRUST_OPT_RE.match(row) and (ask := prompt_ask(lines)) and ask.get("kind") == "trust")
 
 
 def _menu_restarts(rows, start, end):
