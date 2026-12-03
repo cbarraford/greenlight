@@ -1587,6 +1587,26 @@ function since(t){
   const ms = typeof t === "number" ? (t < 1e12 ? t * 1000 : t) : Date.parse(t);
   return isFinite(ms) ? ms : null;
 }
+function hostSkewMs(p){
+  const s = ui.snap;
+  let sk = 0;
+  if (s && s.halves && p && p._runHost) {
+    if (p._runHost === "local") return 0;
+    if (ui.hostSkew && Object.hasOwn(ui.hostSkew, p._runHost)) sk = ui.hostSkew[p._runHost];
+  } else if (s && s.ts > 1e9) {
+    sk = ui.skew || 0;
+  }
+  return Math.abs(sk) >= 3 ? Math.round(sk * 1000) : 0;
+}
+function agentSince(p){
+  const a = p && p.agent || {};
+  const ms = since(a.run_since) ?? since(a.since);
+  return ms == null ? null : ms + hostSkewMs(p);
+}
+function waitMins(p){
+  const ms = since(p && p.agent && p.agent.since);
+  return ms == null ? null : Math.max(0, Math.round((Date.now() - (ms + hostSkewMs(p))) / 60000));
+}
 function clock(ms){
   if (ms == null) return "";
   const e = Math.max(0, Math.round((Date.now() - ms) / 1000)), hh = Math.floor(e / 3600), mm = Math.floor(e / 60) % 60, ss = String(e % 60).padStart(2, "0");
@@ -1692,7 +1712,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const a = p.agent, wait = asking(p), ag = agentMeta(a.type), mr = p.mr || {}, crash = p.state === "crashed" && !wait && a.state !== "working";
   const said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
   const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : short(said || "Working", 160);
-  const {n, i} = stepsOf(p), t0 = since(a.since), title = String(mr.title || p.goal || p.name).replace(/^Draft:\s*/i, ""), steps = p.steps || [];
+  const {n, i} = stepsOf(p), t0 = crash ? null : agentSince(p), title = String(mr.title || p.goal || p.name).replace(/^Draft:\s*/i, ""), steps = p.steps || [];
   const q = String(a.last || "").trim().replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
@@ -2072,7 +2092,7 @@ function listSignals(p){
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || "";
 function listAgent(p){
-  const a = p.agent, t0 = since(a.since), go = e => { e.stopPropagation(); openPage(p.name) };
+  const a = p.agent, t0 = agentSince(p), go = e => { e.stopPropagation(); openPage(p.name) };
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
   const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
@@ -2194,7 +2214,7 @@ function lifecycle(p, ml){
   })));
 }
 function agentPanel(p){
-  const a = p.agent, r = ui.page.resp, agType = a.type || a.session_harness, ag = agentMeta(agType), t0 = since(a.since), sessEl = sessionControls(p, "wp");
+  const a = p.agent, r = ui.page.resp, agType = a.type || a.session_harness, ag = agentMeta(agType), t0 = a.state === "working" || asking(p) ? agentSince(p) : null, sessEl = sessionControls(p, "wp");
   const last = String((r && r.facts.puck && r.facts.puck.agent.last) || a.last || "").trim();  // the page's facts carry the whole message
   if (!a.type && !last && !sessEl) return null;
   const who = ag.name, verb = {working:"is working", waiting:"is waiting on you"}[a.state] || "is idle";
@@ -2576,7 +2596,7 @@ function answerBox(p, onPage){
   const full = q ? (t => t.length > 1600 ? t.slice(0, 1599) + "…" : t)(q.split(/\n\s*\n/).slice(-3).join("\n\n")) : "Waiting on you.";
   const LI = /^\s*(\d+[.)]|[-*•])\s+/, items = full.split("\n").filter(l => LI.test(l));
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
-  const folds = lean && lean !== full, mins = a.since ? Math.round((Date.now() - since(a.since)) / 60000) : null, val = o => menu ? o.key : o.label;
+  const folds = lean && lean !== full, mins = waitMins(p), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
@@ -3098,8 +3118,10 @@ function outStrip(o, p){
   const a = (p && p.agent) || {}, mr = (p && p.mr) || {};
   const st = a.state === "working" ? ["blue", "Working"] : a.state === "waiting" ? ["wait", "Waiting"]
     : p && p.state === "crashed" ? ["red", "Crashed"] : ["gray", "Idle"];
-  const snapMs = ui.snap && ui.snap.ts ? ui.snap.ts * 1000 : Date.now();
-  const lastTs = outMaxTs(o) || since(a.last_output_at) || (typeof a.idle_h === "number" && isFinite(a.idle_h) ? snapMs - a.idle_h * 3.6e6 : null) || since(a.since);
+  const skew = hostSkewMs(p), rawOutTs = outMaxTs(o) || since(a.last_output_at);
+  const lastTs = rawOutTs ? rawOutTs + skew
+    : typeof a.idle_h === "number" && isFinite(a.idle_h) ? Date.now() - a.idle_h * 3.6e6
+    : (s => s == null ? null : s + skew)(since(a.since));
   const toolName = a.tool || o.tool || "", toolIn = a.tool ? (a.input || "") : (o.toolInput || "");
   const toolText = toolName ? `${toolName}${toolIn ? ": " + toolIn : ""}` : "";
   const [ciText, ciTone, ciIcon] = mr.pipeline ? ciSay({}, mr) : ["", null, null];
@@ -3136,7 +3158,7 @@ function outHead(){  // who and what it's doing now, from the 5s snapshot; any r
   const p = puckOf(o.name), a = p ? p.agent : {}, sub = document.getElementById("aout-sub"), now = document.getElementById("aout-now");
   if (!sub || !now) return;
   outStrip(o, p); outWarn();
-  const who = agentMeta(a.type || a.session_harness).name, t0 = since(a.since);
+  const who = agentMeta(a.type || a.session_harness).name, t0 = p && (a.state === "working" || asking(p)) ? agentSince(p) : null;
   sub.replaceChildren(...[!p ? "This workspace is gone" : `${who} ${{working:"is working", waiting:"is waiting on you"}[a.state] || "is idle"}`,
     ...(p && t0 ? [" · ", h("span", {"data-since": t0}, clock(t0))] : []), " · updates live"]);
   const toolName = a.tool || o.tool || "", toolIn = a.tool ? (a.input || "") : (o.toolInput || "");
@@ -3468,9 +3490,9 @@ function outLoop(o){  // the last lines are one block of 1–6 lines said again 
 }
 function outWarn(){
   const o = ui.out, el = document.getElementById("aout-warn"); if (!o || !el) return;
-  const p = puckOf(o.name), a = (p && p.agent) || {}, out = outMaxTs(o), started = since(a.since), last = Math.max(out || 0, started || 0) || null, now = Date.now();  // silent since its last word, or since this run started
+  const p = puckOf(o.name), a = (p && p.agent) || {}, skew = hostSkewMs(p), rawOut = outMaxTs(o), rawStarted = since(a.since) ?? since(a.run_since), rawLast = Math.max(rawOut || 0, rawStarted || 0) || null, last = rawLast ? rawLast + skew : null, now = Date.now();  // silent since its last word, or since this working spell started
   let w = null;
-  if (o.loaded && a.state === "working" && last && now - last > OUT_STUCK) w = {id: "stuck:" + last, lead: out && out >= (started || 0) ? `No output for ${ago((now - last) / 3.6e6)}` : `No output in the ${ago((now - last) / 3.6e6)} since it started`,
+  if (o.loaded && a.state === "working" && last && now - last > OUT_STUCK) w = {id: "stuck:" + rawLast, lead: rawOut && rawOut >= (rawStarted || 0) ? `No output for ${ago((now - last) / 3.6e6)}` : `No output in the ${ago((now - last) / 3.6e6)} since it started`,
     rest: " while the agent is working. It may be stuck on a prompt or a hung command.", act: p && p.path ? ["Open in Basement", () => toBasement(o.name)] : null};
   else if (o.loaded) { const L = outLoop(o);
     if (L) w = {id: "loop:" + L.first, lead: `The same ${L.k === 1 ? "line" : L.k + " lines"} came back ${L.r} times`,
@@ -3683,7 +3705,7 @@ function sheetSpec(){
   if (ui.answering && !ui.page) {
     const p = puckOf(ui.answering);
     if (!p) { ui.answering = null } else {
-      const st = askState(p), a = p.agent, mins = a.since ? Math.round((Date.now() - since(a.since)) / 60000) : null;
+      const st = askState(p), a = p.agent, mins = waitMins(p);
       const chat = st.chat ? [st.chat.thread.length, !!st.chat.tried, st.chat.thread[st.chat.thread.length - 1]?.text || ""] : null;
       return {key: "ans:" + p.name, sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         a.type, a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
@@ -4919,7 +4941,21 @@ window.mc = {
   update(snap){
     if (snap.error) return;
     clearTimeout(CONN.t); clearTimeout(CONN.t5); CONN.failed = CONN.refocus = false;
-    if (snap.ts) ui.skew = Date.now() / 1000 - snap.ts;
+    const recv = Date.now() / 1000;
+    if (snap.ts) ui.skew = recv - snap.ts;
+    if (snap.halves) {
+      const prevSkew = ui.hostSkew || {}, prevTs = ui.hostTs || {}, nextSkew = {}, nextTs = {};
+      for (const hf of snap.halves) {
+        if (!hf || !hf.host || !(hf.ts > 1e9)) continue;
+        nextTs[hf.host] = hf.ts;
+        nextSkew[hf.host] = hf.host === "local" ? 0
+          : Object.hasOwn(prevTs, hf.host) && prevTs[hf.host] === hf.ts && Object.hasOwn(prevSkew, hf.host)
+            ? prevSkew[hf.host] : recv - hf.ts;
+      }
+      ui.hostSkew = nextSkew; ui.hostTs = nextTs;
+    } else {
+      ui.hostSkew = {}; ui.hostTs = {};
+    }
     const hadSnap = !!ui.snap;
     const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size;
     const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;

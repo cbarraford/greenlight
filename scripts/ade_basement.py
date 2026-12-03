@@ -31,6 +31,9 @@ from ade_common import MENU_ITEM_RE, draft, prompt_ask, git, git_info, goals, pl
 HOME = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 REPOS, BRIEFS = HOME / "repos.json", HOME / "briefs"
 STARTS = HOME / "work-starts.json"  # {pane key: ms}: when each pane's agent that's working now started
+RUN_STARTS = HOME / "run-starts.json"  # {pane key: {start, active, state}}: active run clock across pauses/flickers
+RUN_IDLE_GRACE_MS = 30_000  # brief done flickers (< 30 s) keep the same run elapsed clock
+FRESH_ACTIVITY_MS = 60_000  # ignore stale window_activity older than this when starting a new run
 SEP = "\t"
 EXTERNAL_BUSY_S = 30  # an outside agent whose terminal printed within this is at work: a spinner redraws every second (Linux
 # keeps the time to 8 s). Short, so an idle session's occasional redraw shows as working no longer than this
@@ -208,25 +211,119 @@ def _since(starts, kept, key, s, at_ms):
     return start
 
 
-def _load_starts():
+def _load_json_dict(path):
     try:
-        d = json.loads(STARTS.read_text())
+        d = json.loads(path.read_text())
     except (OSError, ValueError):
         return {}
     return d if isinstance(d, dict) else {}
 
 
-def _save_starts(starts):
+def _load_starts():
+    return _load_json_dict(STARTS)
+
+
+def _save_json_0600(path, data):
     with contextlib.suppress(OSError):  # a listing never fails over it: the clock just restarts
-        STARTS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = STARTS.with_name(f".{STARTS.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as fh:
-                fh.write(json.dumps(starts))
-            os.replace(tmp, STARTS)
+                fh.write(json.dumps(data))
+            os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def _save_starts(starts):
+    _save_json_0600(STARTS, starts)
+
+
+def _valid_run_rec(v, now_ms=0):
+    if not isinstance(v, dict):
+        return False
+    st, act, st_name = v.get("start"), v.get("active"), v.get("state")
+    if type(st) is not int or type(act) is not int or st <= 0 or act < st:
+        return False
+    if st_name not in ("working", "waiting", "done"):
+        return False
+    return now_ms <= 0 or (st <= now_ms + 5_000 and act <= now_ms + 5_000)
+
+
+def _new_run_start(at_ms, now_ms):
+    if type(at_ms) is int and at_ms > 0 and 0 <= now_ms - at_ms <= FRESH_ACTIVITY_MS:
+        return at_ms
+    return now_ms
+
+
+def _load_run_starts():
+    return _load_json_dict(RUN_STARTS)
+
+
+def _note_run_start(key, at_ms):
+    if not key or type(at_ms) is not int or at_ms <= 0:
+        return
+    with contextlib.suppress(OSError):
+        RUN_STARTS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with ade_common.locked(RUN_STARTS):
+            disk = _load_run_starts()
+            disk[key] = {"start": at_ms, "active": at_ms, "state": "working"}
+            _save_json_0600(RUN_STARTS, disk)
+
+
+def _resolve_run_rec(k, disk, before, now_ms):
+    d = disk.get(k)
+    if _valid_run_rec(d, now_ms):
+        return d
+    b = before.get(k)
+    if _valid_run_rec(b, now_ms) and now_ms - b["active"] < RUN_IDLE_GRACE_MS:
+        return b
+    return None
+
+
+def _run_since(before, key, s, at_ms, now_ms):
+    if s not in ("working", "waiting"):
+        return None
+    rec = before.get(key)
+    if _valid_run_rec(rec, now_ms) and (rec["state"] in ("working", "waiting") or now_ms - rec["active"] < RUN_IDLE_GRACE_MS):
+        return rec["start"]
+    return _new_run_start(at_ms, now_ms)
+
+
+def _sync_run_starts(before, seen, now_ms):
+    """Persist per-pane run starts across working/waiting pauses and brief done flickers under a lock."""
+    if not seen and not before:
+        return
+    with contextlib.suppress(OSError):
+        RUN_STARTS.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with ade_common.locked(RUN_STARTS):
+            sync_now = max(now_ms, int(time.time() * 1000))
+            disk = _load_run_starts()
+            merged: dict[str, dict] = {
+                k: v for k, v in disk.items()
+                if k not in seen and _valid_run_rec(v, sync_now) and before.get(k) != v
+            }
+            for k, (s, at_ms, ags) in seen.items():
+                rec = _resolve_run_rec(k, disk, before, sync_now)
+                if s in ("working", "waiting"):
+                    alive = rec is not None and (rec["state"] in ("working", "waiting") or sync_now - rec["active"] < RUN_IDLE_GRACE_MS)
+                    start = rec["start"] if alive else _new_run_start(at_ms, sync_now)
+                    merged[k] = {"start": start, "active": max(sync_now, start), "state": s}
+                    for ag in ags:
+                        ag["runStartedAt"] = start
+                elif (
+                    (d := disk.get(k)) is not None
+                    and _valid_run_rec(d, sync_now)
+                    and before.get(k) != d
+                    and d["state"] in ("working", "waiting")
+                    and d["active"] > now_ms
+                ):
+                    merged[k] = d
+                elif rec is not None and sync_now - rec["active"] < RUN_IDLE_GRACE_MS:
+                    merged[k] = {"start": rec["start"], "active": rec["active"], "state": "done"}
+            if merged != disk:
+                _save_json_0600(RUN_STARTS, merged)
 
 
 def _sync_starts(before, working):
@@ -376,7 +473,7 @@ def worktrees():
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
-    before = _load_starts()
+    before, run_before = _load_starts(), _load_run_starts()
     ps, g = panes(), goals()
     repos = dict.fromkeys([*saved(), *(git_info(p["cwd"])["repoId"] for p in {p["cwd"]: p for p in ps}.values())])
     paths = [l[9:] for repo in filter(None, repos)
@@ -391,6 +488,7 @@ def worktrees():
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     kept: dict[str, int] = {}
     working: dict[str, tuple[int, list[dict]]] = {}
+    seen_runs: dict[str, tuple[str, int, list[dict]]] = {}
     for path in dict.fromkeys(paths):
         mine = owned.get(path, [])
         ags = []
@@ -405,19 +503,25 @@ def worktrees():
                 key = f"{p.get('session')}:{p['handle']}"
                 ag = {"state": s, "agentType": kind, "updatedAt": at_ms,
                       "stateStartedAt": _since(before, kept, key, s, at_ms),
+                      "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                       "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
                       **({"asking": ask} if ask else {})}
                 ags.append(ag)
+                seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
                 if s == "working":
                     working.setdefault(key, (at_ms, []))[1].append(ag)
         # passive coexistence: not ours to drive. Working while its terminal prints; idle at its prompt it's done (no
         # spinner, no Agents card). updatedAt 0: an agent of ours here that's active still comes first
-        ags += [{"state": "done" if external.quiet(e, EXTERNAL_BUSY_S) else "working", "agentType": e["agent"], "external": True, "pid": e["pid"], "updatedAt": 0,
-                 "stateStartedAt": e["start"] * 1000 if e.get("start") else None} for e in ext.get(path, [])]
+        for e in ext.get(path, []):
+            ext_state = "done" if external.quiet(e, EXTERNAL_BUSY_S) else "working"
+            ext_start = e["start"] * 1000 if e.get("start") else None
+            ags.append({"state": ext_state, "agentType": e["agent"], "external": True, "pid": e["pid"], "updatedAt": 0,
+                        "stateStartedAt": ext_start, "runStartedAt": ext_start if ext_state == "working" else None})
         out.append({**git_info(path), "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in mine), default=None)})
     _sync_starts(before, working)
+    _sync_run_starts(run_before, seen_runs, now_ms)
     return out
 
 
@@ -572,9 +676,13 @@ def launch(path, agent, prompt, model=None, effort=None):
     except Exception:
         pass
     tmux(*tmux_args)
+    launch_ms = int(time.time() * 1000)
     with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
-        last_agent.note({path: (agent, s, int(time.time() * 1000))})
-    return {"terminal": {"handle": tmux("display-message", "-p", "-t", s, "#{pane_id}").strip(), "session": s}}
+        last_agent.note({path: (agent, s, launch_ms)})
+    handle = tmux("display-message", "-p", "-t", s, "#{pane_id}").strip()
+    if handle:
+        _note_run_start(f"{s}:{handle}", launch_ms)
+    return {"terminal": {"handle": handle, "session": s}}
 
 
 def terminals():

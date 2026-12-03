@@ -418,8 +418,12 @@ def orca(*args, timeout=120):
 def primary_agent(agents):
     """The live session to show for a workspace. A completed review may be newer than its still-running parent. An
     agent outside Greenlight (external.py) shows only when none of its own is active there."""
-    return max(agents or [{}], key=lambda a: (a.get("state") in ("working", "waiting"), not a.get("external"),
-                                             a.get("updatedAt") or a.get("stateStartedAt") or 0))
+    def _key(a):
+        active = a.get("state") in ("working", "waiting")
+        # Active panes tie-break on stable runStartedAt rather than updatedAt (window_activity redraws ping-pong).
+        ts = (a.get("runStartedAt") if active else None) or a.get("updatedAt") or a.get("stateStartedAt") or 0
+        return (active, not a.get("external"), ts, str(a.get("handle") or ""))
+    return max(agents or [{}], key=_key)
 
 
 def _branch_name(w):

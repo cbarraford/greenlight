@@ -314,6 +314,214 @@ def test_basement_working_clock_concurrent_rmw_and_hygiene(tmp_path):
         assert json.loads(starts_file.read_text()) == {"mc-b:%2": 1700025000}
 
 
+def test_basement_run_clock_persists_across_waiting_flickers_and_resets_after_idle(tmp_path):
+    """Total run elapsed clock (runStartedAt) survives working↔waiting pauses, window_activity redraws while waiting,
+    and brief done flickers (<30s), ignores stale hours-old activity on new runs, and resets after genuine idle."""
+    run_file = tmp_path / "run-starts.json"
+    now = [1_700_000_000.0]
+    pane = {"title": "⠋ Working", "at": "1700000000", "tail": ""}
+
+    def fake_tmux(*args):
+        if args[:2] == ("list-panes", "-a"):
+            return "\t".join(["%2", "mc-b", "/w/widgets", pane["title"], pane["at"], "claude"]) + "\n"
+        if args[0] == "capture-pane":
+            return pane["tail"]
+        return ""
+
+    def agent():
+        return ade_basement.worktrees()[0]["agents"][0]
+
+    with (
+        mock.patch.object(ade_basement, "STARTS", tmp_path / "work-starts.json"),
+        mock.patch.object(ade_basement, "RUN_STARTS", run_file),
+        mock.patch.object(ade_basement, "REPOS", tmp_path / "repos.json"),
+        mock.patch("ade_common.GOALS", tmp_path / "goals.json"),
+        mock.patch("importers.first_run"),
+        mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=_fake_git_info),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+        mock.patch.object(ade_basement.time, "time", side_effect=lambda: now[0]),
+    ):
+        # 1. Starts working: runStartedAt anchored at T0
+        ag = agent()
+        assert ag["state"] == "working" and ag["runStartedAt"] == 1_700_000_000_000
+
+        # 2. Transitions to waiting while terminal keeps redrawing (at advances) -> runStartedAt stays T0, stateStartedAt moves
+        now[0] = 1_700_000_045.0
+        pane.update(title="✳ Claude", at="1700000045", tail="Do you want to proceed?\n❯ 1. Yes\n  2. No\n")
+        ag = agent()
+        assert ag["state"] == "waiting" and ag["runStartedAt"] == 1_700_000_000_000 and ag["stateStartedAt"] == 1_700_000_045_000
+        now[0] = 1_700_000_060.0
+        pane["at"] = "1700000060"
+        ag = agent()
+        assert ag["state"] == "waiting" and ag["runStartedAt"] == 1_700_000_000_000 and ag["stateStartedAt"] == 1_700_000_060_000
+
+        # 3. Resumes working after user answers -> runStartedAt STILL T0
+        now[0] = 1_700_000_070.0
+        pane.update(title="⠙ Working", at="1700000070", tail="")
+        ag = agent()
+        assert ag["state"] == "working" and ag["runStartedAt"] == 1_700_000_000_000
+
+        # 4. Brief done flicker (10s < 30s grace) -> next working poll preserves T0
+        now[0] = 1_700_000_080.0
+        pane.update(title="✳ Claude", at="1700000080", tail="❯ \n")
+        ag = agent()
+        assert ag["state"] == "done" and ag["runStartedAt"] is None
+        assert "mc-b:%2" in json.loads(run_file.read_text())
+        now[0] = 1_700_000_085.0
+        pane.update(title="⠋ Working", at="1700000085", tail="")
+        ag = agent()
+        assert ag["state"] == "working" and ag["runStartedAt"] == 1_700_000_000_000
+
+        # 5. Genuine idle (>= 30s grace) prunes run-starts.json
+        now[0] = 1_700_000_090.0
+        pane.update(title="✳ Claude", at="1700000090", tail="❯ \n")
+        assert agent()["runStartedAt"] is None
+        now[0] = 1_700_000_125.0  # 40s after last active (1_700_000_085)
+        pane["at"] = "1700000125"
+        assert agent()["runStartedAt"] is None
+        assert json.loads(run_file.read_text()) == {}
+
+        # 6. New run after idle with hours-old stale window_activity pins now_ms, not the stale activity
+        now[0] = 1_700_003_600.0
+        pane.update(title="⠋ Working", at="1700000125", tail="")
+        ag = agent()
+        assert ag["state"] == "working" and ag["runStartedAt"] == 1_700_003_600_000
+
+
+def test_basement_run_clock_concurrent_flicker_launch_and_hygiene(tmp_path):
+    """launch() seeds run-starts.json end-to-end; concurrent flicker, slow-poll launches, stale done polls,
+    closed-pane pruning, corrupt entries (incl. future active), and external agent runStartedAt all behave safely."""
+    run_file = tmp_path / "fresh" / "run-starts.json"
+    wt_dir = tmp_path / "widgets"
+    wt_dir.mkdir()
+    wt_path = str(wt_dir)
+    now = [1_700_000_000.0]
+    pane = {"handle": "%2", "session": "mc-b", "title": "⠋ Working", "at": "1700000000", "tail": ""}
+    mid_poll: list = []
+    mid_loop: list = []
+    ext_map: dict = {}
+
+    def fake_tmux(*args):
+        if args[:2] == ("list-panes", "-a"):
+            return "\t".join([pane["handle"], pane["session"], wt_path, pane["title"], pane["at"], "claude"]) + "\n"
+        if args[0] == "capture-pane":
+            return pane["tail"]
+        if args[0] == "display-message":
+            return f"{pane['handle']}\n"
+        return ""
+
+    def fake_ext(_paths):
+        if mid_poll:
+            mid_poll.pop(0)()
+        return ext_map
+
+    def fake_git_info(path):
+        if mid_loop and path == wt_path:
+            mid_loop.pop(0)()
+        return {"repoId": "/r/widgets", "repo": "widgets", "projectId": "git:github.com/acme/widgets",
+                "branch": "refs/heads/main", "isMainWorktree": True, "path": path}
+
+    with (
+        mock.patch.object(ade_basement, "STARTS", tmp_path / "fresh" / "work-starts.json"),
+        mock.patch.object(ade_basement, "RUN_STARTS", run_file),
+        mock.patch.object(ade_basement, "REPOS", tmp_path / "fresh" / "repos.json"),
+        mock.patch.object(ade_basement, "BRIEFS", tmp_path / "fresh" / "briefs"),
+        mock.patch("ade_common.GOALS", tmp_path / "fresh" / "goals.json"),
+        mock.patch("importers.first_run"),
+        mock.patch.object(ade_basement, "outside", return_value=None),
+        mock.patch.object(ade_basement.last_agent, "note"),
+        mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux),
+        mock.patch.object(ade_basement, "git", return_value=f"worktree {wt_path}\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=fake_git_info),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", side_effect=fake_ext),
+        mock.patch.object(ade_basement.time, "time", side_effect=lambda: now[0]),
+    ):
+        # 1. End-to-end launch() seeds run-starts.json with 0o600; first poll at T0 + 20s preserves launch T0
+        launched = ade_basement.launch(wt_path, "claude", "fix it")
+        pane["session"] = launched["terminal"]["session"]
+        pane["handle"] = launched["terminal"]["handle"]
+        key = f"{pane['session']}:{pane['handle']}"
+        assert stat.S_IMODE(run_file.stat().st_mode) == 0o600
+        assert json.loads(run_file.read_text())[key] == {
+            "start": 1_700_000_000_000, "active": 1_700_000_000_000, "state": "working",
+        }
+        now[0] = 1_700_000_020.0
+        pane["at"] = "1700000020"
+        assert ade_basement.worktrees()[0]["agents"][0]["runStartedAt"] == 1_700_000_000_000
+
+        # 2. Concurrent flicker wipes run-starts.json while this active poll is in flight -> restored from before
+        now[0] = 1_700_000_030.0
+        mid_poll.append(lambda: run_file.write_text("{}"))
+        assert ade_basement.worktrees()[0]["agents"][0]["runStartedAt"] == 1_700_000_000_000
+        assert json.loads(run_file.read_text())[key]["start"] == 1_700_000_000_000
+
+        # 3. Slow worktrees() loop (>5s) preserves a concurrent launch() written after now_ms was snapshotted
+        now[0] = 1_700_000_040.0
+        # fake_git_info runs once for repos discovery (line 469) and once inside the worktree loop (line 511)
+        def slow_launch():
+            now[0] = 1_700_000_047.0  # +7s (> 5s tolerance past poll's initial now_ms)
+            ade_basement._note_run_start("mc-new:%9", 1_700_000_047_000)
+        mid_loop.extend([lambda: None, slow_launch])
+        ade_basement.worktrees()
+        disk = json.loads(run_file.read_text())
+        assert disk["mc-new:%9"] == {"start": 1_700_000_047_000, "active": 1_700_000_047_000, "state": "working"}
+
+        # 4. Closed pane already present at poll start and absent from tmux is pruned cleanly
+        ade_basement.worktrees()
+        assert "mc-new:%9" not in json.loads(run_file.read_text())
+
+        # 5. Stale concurrent "done" poll must not downgrade a newer active record written mid-poll
+        now[0] = 1_700_000_050.0
+        pane.update(title="✳ Claude", at="1700000050", tail="❯ \n")
+        def concurrent_restart():
+            now[0] = 1_700_000_052.0
+            ade_basement._note_run_start(key, 1_700_000_052_000)
+        mid_loop.extend([lambda: None, concurrent_restart])
+        ade_basement.worktrees()
+        assert json.loads(run_file.read_text())[key] == {
+            "start": 1_700_000_052_000, "active": 1_700_000_052_000, "state": "working",
+        }
+
+        # 6. Corrupt entries (incl. future active on a done record) are rejected/pruned and replaced
+        assert not ade_basement._valid_run_rec(
+            {"start": 1_700_000_000_000, "active": 1_900_000_000_000, "state": "done"},
+            now_ms=1_700_000_030_000,
+        )
+        run_file.write_text(json.dumps({key: {"start": 1_700_000_000_000, "active": 1_900_000_000_000, "state": "done"}}))
+        now[0] = 1_700_000_060.0
+        pane.update(title="✳ Claude", at="1700000060", tail="❯ \n")
+        assert ade_basement.worktrees()[0]["agents"][0]["runStartedAt"] is None
+        assert json.loads(run_file.read_text()) == {}
+
+        pane.update(title="⠋ Working", at="1700000060", tail="")
+        for bad in (
+            {key: {"start": True, "active": 1_700_000_060_000, "state": "working"}},
+            {key: {"start": 1_900_000_000_000, "active": 1_900_000_000_000, "state": "working"}},
+            {key: {"start": 1_700_000_000_000, "active": 1_900_000_000_000, "state": "working"}},
+            {key: {"start": 1_700_000_060_000, "active": 1_700_000_050_000, "state": "working"}},
+            {key: {"start": 1_700_000_000_000, "active": 1_700_000_010_000, "state": "bogus"}},
+            "not-a-dict",
+        ):
+            run_file.write_text(json.dumps(bad))
+            assert ade_basement.worktrees()[0]["agents"][0]["runStartedAt"] == 1_700_000_060_000
+
+        # 7. External agent runStartedAt: set when working, None when quiet/done
+        ext_map[wt_path] = [
+            {"agent": "claude", "pid": 111, "start": 1_700_000_010, "active": True},
+            {"agent": "codex", "pid": 222, "start": 1_700_000_005, "active": False},
+        ]
+        with mock.patch.object(ade_basement.external, "quiet", side_effect=lambda e, _s: not e["active"]):
+            ext_ags = [a for a in ade_basement.worktrees()[0]["agents"] if a.get("external")]
+        assert ext_ags == [
+            {"state": "working", "agentType": "claude", "external": True, "pid": 111, "updatedAt": 0,
+             "stateStartedAt": 1_700_000_010_000, "runStartedAt": 1_700_000_010_000},
+            {"state": "done", "agentType": "codex", "external": True, "pid": 222, "updatedAt": 0,
+             "stateStartedAt": 1_700_000_005_000, "runStartedAt": None},
+        ]
+
+
 def test_basement_detects_codex_and_agy_panes(tmp_path):
     rows = "\n".join([
         "\t".join(["%1", "mc-a", "/w/feat-1", "my-codex-task", "1700001", "codex"]),

@@ -52,7 +52,8 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
 
     bindings: dict[str, dict[str, object]] = {
         "ade_common": {"GOALS": home / "goals.json"},
-        "ade_basement": {"HOME": home, "REPOS": home / "repos.json", "BRIEFS": home / "briefs", "STARTS": home / "work-starts.json"},
+        "ade_basement": {"HOME": home, "REPOS": home / "repos.json", "BRIEFS": home / "briefs",
+                         "STARTS": home / "work-starts.json", "RUN_STARTS": home / "run-starts.json"},
         "adopt": {"DISMISSED": home / "dismissed.json", "STATE_FILE": home / "adopt.json", "LOG": home / "log.jsonl"},
         "auto": {"STATE": home, "FILE": home / "automations.json", "DIR": home / "auto"},
         "autonomy": {"STATE": home, "MEMORY": home / "MEMORY.md"},

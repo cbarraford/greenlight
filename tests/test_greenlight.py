@@ -7,6 +7,35 @@ import audit
 assert greenlight.primary_agent([]) == {}
 assert greenlight.primary_agent([{"state": "working", "updatedAt": 1}, {"state": "done", "updatedAt": 2}])["state"] == "working"
 assert greenlight.primary_agent([{"state": "waiting", "updatedAt": 1}, {"state": "working", "updatedAt": 2}])["state"] == "working"
+# Two active native panes tie-break on stable runStartedAt (not updatedAt, which redraws every second and ping-pongs)
+assert greenlight.primary_agent([
+    {"state": "working", "handle": "%1", "runStartedAt": 1000, "updatedAt": 9999},
+    {"state": "working", "handle": "%2", "runStartedAt": 2000, "updatedAt": 5000},
+])["handle"] == "%2"
+assert greenlight.primary_agent([
+    {"state": "working", "handle": "%1", "runStartedAt": 1000, "updatedAt": 5000},
+    {"state": "working", "handle": "%2", "runStartedAt": 2000, "updatedAt": 9999},
+])["handle"] == "%2"
+# Non-string handle tie-break never raises TypeError
+assert greenlight.primary_agent([
+    {"state": "working", "handle": 1, "runStartedAt": 1000},
+    {"state": "working", "handle": "%2", "runStartedAt": 1000},
+])["handle"] == 1
+# waiting vs working both active: newer runStartedAt wins regardless of updatedAt
+assert greenlight.primary_agent([
+    {"state": "waiting", "handle": "%1", "runStartedAt": 2000, "updatedAt": 3000},
+    {"state": "working", "handle": "%2", "runStartedAt": 1000, "updatedAt": 9999},
+])["handle"] == "%1"
+# Mixed panes with and without runStartedAt fall back to updatedAt / stateStartedAt cleanly
+assert greenlight.primary_agent([
+    {"state": "working", "handle": "%1", "updatedAt": 3000},
+    {"state": "working", "handle": "%2", "runStartedAt": 2000, "updatedAt": 9999},
+])["handle"] == "%1"
+# Native active agent beats an external active agent even with an older runStartedAt
+assert greenlight.primary_agent([
+    {"state": "working", "handle": "%1", "runStartedAt": 1000},
+    {"state": "working", "external": True, "pid": 42, "runStartedAt": 9000},
+])["handle"] == "%1"
 real_merge_verdict = audit.merge_verdict
 audit.merge_verdict = lambda ws, mr: {"ok": True, "failed": [], "target_oid": "base1"}
 

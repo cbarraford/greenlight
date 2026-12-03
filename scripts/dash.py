@@ -897,9 +897,10 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             r["agent"].update(state=ag.get("state", r["agent"]["state"]), type=greenlight.canonical_agent(ag.get("agentType")) or r["agent"]["type"],
                               last=(ag.get("lastAssistantMessage") or r["agent"]["last"] or "")[-(20000 if full else 400):],
                               task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
-                              input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"))
+                              input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"),
+                              run_since=ag.get("runStartedAt"))
         elif isinstance(w.get("agents"), list):
-            r["agent"]["state"] = "none"
+            r["agent"].update(state="none", since=None, run_since=None)
         live_asking(r["agent"], ag)
         r["agent"]["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
         r["agent"]["last_output_at"] = w.get("lastOutputAt")
@@ -1077,7 +1078,7 @@ def trees(failed=None):
                         # any outside agent, even behind our own waiting one: the page's auto-run must not start beside it
                         **({"external": True} if any(a.get("external") for a in w.get("agents") or []) else {}),
                         "goal": w.get("comment") or "", "pinned": bool(w.get("isPinned")), "active": w.get("lastOutputAt"),
-                        "since": ag.get("stateStartedAt"), "created": None if w.get("isMainWorktree") else created(w["path"]),
+                        "since": ag.get("runStartedAt") or ag.get("stateStartedAt"), "created": None if w.get("isMainWorktree") else created(w["path"]),
                         **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {})})
             if out[-1]["main"] and (c := repo_cfg(w["path"])):
                 out[-1]["cfg"] = c

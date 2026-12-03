@@ -1530,4 +1530,33 @@ with tempfile.TemporaryDirectory() as _rr_tmp:
 # _live_goal_guard handles null "comment" in last.json rows without AttributeError
 with mock.patch.object(dash.ade_common, "goals", return_value={}):
     assert dash._live_goal_guard("/w/null-comment", {"comment": None}) is None
+
+# snapshot() exposes run_since alongside since; trees() prefers runStartedAt over stateStartedAt
+_rs_wt = {"id": "rs-1", "worktreeId": "rs-1", "displayName": "rs-ws", "path": "/w/rs-ws", "repo": "acme/w",
+          "branch": "refs/heads/feat-rs", "isMainWorktree": False, "comment": "Fix clock",
+          "agents": [{"state": "waiting", "agentType": "agy", "stateStartedAt": 1_700_000_090_000, "runStartedAt": 1_700_000_000_000}]}
+_lj.write_text(json.dumps({"ts": 1, "rows": [{"id": "rs-1", "name": "rs-ws", "path": "/w/rs-ws", "project": "acme/w",
+                                              "goal": "Fix clock", "mr": None, "next": {"step": "freeform", "owner": "agent", "action": ""},
+                                              "agent": {"state": "working", "type": "agy", "last": ""}}]}))
+with mock.patch.object(dash, "live_agents", return_value={"rs-1": (_rs_wt, _rs_wt["agents"][0])}), \
+     mock.patch.object(dash.blocking, "cached", return_value={}), \
+     mock.patch.object(dash.placement, "machines", return_value={}):
+    _rs_snap = dash.snapshot()
+_rs_ag = _rs_snap["pucks"][0]["agent"]
+assert _rs_ag["since"] == 1_700_000_090_000 and _rs_ag["run_since"] == 1_700_000_000_000, _rs_ag
+with mock.patch.object(dash, "ades", return_value=["native"]), \
+     mock.patch.object(dash, "ade_call", return_value=lambda *a: {"worktrees": [_rs_wt]}), \
+     mock.patch.object(dash.blocking, "cached", return_value={}):
+    _rs_trees = dash.trees()
+assert _rs_trees[0]["since"] == 1_700_000_000_000, _rs_trees[0]
+# exited agent (agents: []) clears stale since and run_since alongside state="none"
+_lj.write_text(json.dumps({"ts": 1, "rows": [{"id": "rs-1", "name": "rs-ws", "path": "/w/rs-ws", "project": "acme/w",
+                                              "goal": "Fix clock", "mr": None, "next": {"step": "freeform", "owner": "agent", "action": ""},
+                                              "agent": {"state": "working", "type": "agy", "last": "",
+                                                        "since": 1_700_000_090_000, "run_since": 1_700_000_000_000}}]}))
+with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "agents": []}, {})}), \
+     mock.patch.object(dash.blocking, "cached", return_value={}), \
+     mock.patch.object(dash.placement, "machines", return_value={}):
+    _exited_ag = dash.snapshot()["pucks"][0]["agent"]
+assert _exited_ag["state"] == "none" and _exited_ag["since"] is None and _exited_ag["run_since"] is None, _exited_ag
 print("dash hardening & backfill ok")
