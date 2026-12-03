@@ -1569,7 +1569,7 @@ const mrRef = mr => mr.ref || "!" + mr.iid;  // "!5131" (GitLab MR) or "#23" (Gi
 const forgeName = mr => mr.forge === "github" ? "GitHub" : "GitLab";
 function hexLabel(p){
   return {num: p.mr && p.mr.iid ? mrRef(p.mr) : "No MR",
-    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? "Answer" : "Needs you") : p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
+    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
 }
 const fixCI = p => p.step === "ci_green" && p.mr && p.mr.pipeline === "failed";  // the step is green CI and the last pipeline failed
 /* opts: {num, sub} override the label, stacked draws two cards behind, compact = number only, who = the workspace's name in place of the number */
@@ -2232,7 +2232,7 @@ function listAgent(p){
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
   const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
-    trustAsking(p) ? h("button", {class:"lbtn", onclick: go}, "Open workspace")
+    trustAsking(p) ? h("button", {class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
       : h("button", {class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
   if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : DOING[p.step];  // nothing to add: "working" alone says it
     return h("div", {class:"lag"}, sub(av(), "working ", el()), act ? sub(h("span", {class:"mono", title: act}, act)) : null) }
@@ -2846,6 +2846,7 @@ function grow(t){ t.style.height = ""; if (t.scrollHeight > t.clientHeight) t.st
 function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.chat.tried) && Date.now() - st.chat.at < CHAT_KEEP) }  // a message went in (or was tried: its picker may be gone), within CHAT_KEEP of your last word or a reply that ended its turn
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
+const trustSheet = p => trustAsking(p) || ((ui.ask[p.name] || {}).resp || {}).kind === "trust";  // known from the puck, or from the ask reply
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
   const a = p.agent, st = ui.ask[p.name], key = [a.state, a.since, a.last, a.asking && a.asking.kind, a.asking && a.asking.text].join("|");  // since: an agent can ask again with no text in between
@@ -2987,6 +2988,7 @@ function answerKeys(e){
   const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) ? batchQs(st) : null, b = qs && bState(st);
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
+  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return openPage(p.name) }  // its one action: answered in the workspace, never sent from here
   if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return render() }
   if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
   if (!/^[1-9]$/.test(e.key) || e.repeat || justSwapped()) return;  // a held key or a double tap never answers the agent that just came up
@@ -3022,7 +3024,7 @@ function answerBox(p, onPage){
       h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
     h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
     h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
-    !onPage ? h("div", {class:"srow"}, h("button", {type:"button", class:"btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,
+    !onPage ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class:"btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
@@ -3085,13 +3087,13 @@ function pingBox(q){
       h("button", {type:"submit", class:"btn", disabled: st.sending}, "Send")),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
-function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
 function answerSheet(){
   const p = ui.answering && puckOf(ui.answering);
   if (!p || ui.page) { ui.answering = null; return null }
   const nx = nextWaiting(p.name), waiting = waitingQueue().length;
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
-    h("div", {class:"sheet", role:"dialog", "aria-label":`Answer the agent on ${mrTitle(p)}`, onkeydown: answerKeys},
+    h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
         waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",

@@ -3902,7 +3902,7 @@ test("trust prompt directs user to workspace terminal instead of free-text Answe
   assert.deepEqual(hcBtns, ["Open workspace"]);
   // List view shows Open workspace instead of Answer
   await page.evaluate(() => { ui.view = "list"; renderMain() });
-  assert.equal(await page.textContent(".lrow[data-name='plan-a'] .lbtn"), "Open workspace");
+  assert.equal(await page.textContent(".lrow[data-name='plan-a'] .lbtn"), "Open");
   // Workspace page answerBox shows trust notice and NO free-text reply box or option buttons
   await page.evaluate(() => openPage("plan-a"));
   assert.match(await page.textContent(".needs .abox"), /trust prompt.*Do you trust the contents of this project\?.*workspace terminal/i);
@@ -3917,6 +3917,28 @@ test("trust prompt directs user to workspace terminal instead of free-text Answe
   await page.evaluate(() => window.mc.asked({name: "plan-a", question: "Trust this folder?", kind: "trust", options: []}));
   assert.match(await page.textContent(".sheet .abox"), /Trust this folder\?.*workspace terminal/i);
   assert.equal(await page.$(".sheet #areply"), null, "ask kind=trust must not render free-text textarea");
+  assert.match(await page.getAttribute(".sheet", "aria-label"), /^Trust prompt on /);
+  await page.click(".sheet #ahead");  // the sheet has the keys (a click in it), then Enter: its one action, Open workspace, never a sent answer
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".sheet", {state: "detached"});
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
+  assert.equal((await posts(page, "answer")).length, 0, "Enter on a trust sheet sends nothing");
+});
+
+test("trust prompt: the hex says Open and the list row's Open button leaves its clock room", async page => {
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0].state = "needs";
+  snap.pucks[0].agent = {state: "waiting", type: "agy", last: "", since: Date.now() - 5000,
+    asking: {agent: "agy", kind: "trust", text: "Do you trust the contents of this project?", cmd: ""}};
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.evaluate(() => hexLabel(puckOf("plan-a")).sub), "Open");
+  await page.setViewportSize({width: 1200, height: 800});
+  await page.evaluate(() => { ui.view = "list"; renderMain() });
+  const [el, btn] = await Promise.all([".lrow[data-name='plan-a'] .lag .el", ".lrow[data-name='plan-a'] .lbtn"].map(q => page.$eval(q, x => x.getBoundingClientRect().toJSON())));
+  assert.ok(el.right <= btn.left, `clock ${el.right} overlaps the button at ${btn.left}`);
+  await page.click(".lrow[data-name='plan-a'] .lbtn");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
+  assert.equal((await posts(page, "answer")).length, 0);
 });
 
 (async () => {
