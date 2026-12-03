@@ -271,4 +271,47 @@ heads()
 orchestrate.greenlight.gh = lambda *a: calls.append(("gh", a)) or []
 assert orchestrate.branch_has_open_mr(row("merged", f"{T}/merged")) is False
 assert heads() == ["merged"]
+
+# 12. GitLab rebased the branch's head H to H' and merged; the workspace then committed a follow-up on H. H is a listed
+# version behind the tip, and the branch committed at H itself (its own reflog), so the MR stays this workspace's.
+w = workspace("gl-rb")
+H = git(w, "rev-parse", "HEAD")
+commit(main, "main moves")
+commit(main, "gl-rb 0 rebased")
+git(main, "push", "-q", "origin", "main")
+git(main, "fetch", "-q", "origin")
+PRS.update({"gl-rb": 30, 30: ("merged", git(main, "rev-parse", "HEAD"))})
+VERSIONS[30] = [H, git(main, "rev-parse", "HEAD")]
+commit(w, "follow-up")
+assert scanner().find_mr(row("gl-rb", w, forge="gitlab"))["iid"] == 30
+
+# 13. A reused name made at an old fast-forward-merged head under another name, then renamed: the rename's reflog entry
+# sits at that head, but it isn't the branch's own work, so the old PR isn't adopted.
+f = workspace("ff2-old")
+git(main, "merge", "-q", "--ff-only", "ff2-old")
+git(main, "push", "-q", "origin", "main")
+git(main, "fetch", "-q", "origin")
+PRS.update({"ff2": 31, 31: ("merged", git(f, "rev-parse", "HEAD"))})
+p = f"{T}/ff2"
+git(main, "worktree", "add", "-q", "-b", "tmpname", p, "origin/main")
+git(p, "branch", "-m", "tmpname", "ff2")
+git(p, "config", "branch.ff2.merge", "refs/heads/main")
+commit(p, "new work")
+assert scanner().find_mr(row("ff2", p)) is None
+
+# 14. A reused name made from an older main that then pulled (fast-forward) onto an old PR's merged head: pulling main
+# isn't the branch's own work either.
+old_main = git(main, "rev-parse", "origin/main")
+p = f"{T}/ff3"
+git(main, "worktree", "add", "-q", "-b", "ff3", p, old_main)
+git(p, "config", "branch.ff3.merge", "refs/heads/main")
+f3 = workspace("ff3-old")
+git(main, "merge", "-q", "--ff-only", "ff3-old")
+git(main, "push", "-q", "origin", "main")
+git(main, "fetch", "-q", "origin")
+PRS.update({"ff3": 32, 32: ("merged", git(f3, "rev-parse", "HEAD"))})
+git(p, "merge", "-q", "--ff-only", "origin/main")
+commit(p, "new work")
+assert scanner().find_mr(row("ff3", p)) is None
+calls.clear()
 print("ok")

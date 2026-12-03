@@ -2252,7 +2252,7 @@ def holds_tip(r, mr):
     anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
                                       capture_output=True, timeout=30).returncode == 0
     off_default = lambda a, b: bool(default) and anc(a, b) and not anc(a, default)
-    was_at = lambda h: h in ade_common.git(path, "reflog", "--format=%H", f"refs/heads/{r['branch']}").split()[:-1]
+    was_at = lambda h: h in _own_reflog(path, r["branch"])
     sha = mr.get("sha")
     if not tip or sha and (tip == sha or off_default(tip, sha) or off_default(sha, tip) or
                            bool(default) and anc(sha, tip) and was_at(sha)):
@@ -2262,7 +2262,19 @@ def holds_tip(r, mr):
     else:
         heads = [c["sha"] for page in gh("api", "--paginate", "--slurp", f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
                  for c in page]
-    return any(h and (tip == h or off_default(tip, h)) for h in heads)
+    return any(h and (tip == h or off_default(tip, h) or off_default(h, tip) and was_at(h)) for h in heads)
+
+
+OWN_REFLOG = ("commit", "cherry-pick", "rebase")  # entries the branch's own work made: never pull, merge, reset, rename, create
+
+
+def _own_reflog(path, branch):
+    """Commits this branch was at because of its own work (a commit, amend, cherry-pick or rebase of it), from its reflog.
+    Pulling main, a fast-forward, a reset, a rename or its creation put it at a commit it didn't make: a reused name
+    built from main would otherwise "own" an old PR's head. ponytail: a rebase with nothing of its own lands on main's
+    head and counts; `git pull --rebase` doesn't (its subject is "pull")."""
+    out = ade_common.git(path, "reflog", "--format=%H%x09%gs", f"refs/heads/{branch}") or ""
+    return {h for ln in out.splitlines() if (h := ln.partition("\t")[0]) and ln.partition("\t")[2].startswith(OWN_REFLOG)}
 
 
 def screen(ws, terminals):
