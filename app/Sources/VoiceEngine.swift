@@ -121,7 +121,8 @@ final class Voice: NSObject, ObservableObject {
     var reads = [(call: String, lines: [String], over: Bool)]()  // Chief's lines to read, in order, each under its call; `over`: its reply ends here
     var liveAudioSeq = 0  // its audio so far: a turn's end waits for the newest
     var liveMoving = false  // it warned the connection ends soon: it moves once no call is open
-    var handleFresh = true  // no reading since its last resume handle (one from before a reading goes back to before it)
+    var handleFresh = true  // no reading since a handle that came with no call open (one from before a reading goes back to before it)
+    var handleWait = 10.0  // how long a move waits for one, then goes with the handle it has (Google's close would use that one too)
     var lastResume = Date.distantPast  // when a close last sent it to a new connection: another close within a minute ends voice mode
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
@@ -823,7 +824,7 @@ final class Voice: NSObject, ObservableObject {
         case .heard where micMuted: break  // still transcribing what it got before the mute: not your turn any more
         case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d
         case .said(let d):
-            if let c = awaiting { liveSaid += d; if cueHeard(c, liveSaid) { awaiting = nil; flushLive() } }
+            if let c = awaiting { liveSaid += d; if c.isEmpty || cueHeard(c, liveSaid) { awaiting = nil; flushLive() } }
             guard !liveDrop else { return }
             if newCaption { caption = ""; newCaption = false }
             caption = String(liveCaption(caption.isEmpty ? String(d.drop { $0.isWhitespace }) : caption + d).suffix(240))
@@ -835,7 +836,13 @@ final class Voice: NSObject, ObservableObject {
             calls.remove(id); reads.removeAll { $0.call == id }; moveIfIdle()
         case .interrupted: if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
         case .turnDone: liveTurnDone()
-        case .goAway: liveMoving = true; moveIfIdle()
+        case .goAway:
+            liveMoving = true; moveIfIdle()
+            let g = startGen
+            DispatchQueue.main.asyncAfter(deadline: .now() + handleWait) { [weak self] in
+                guard let self, self.startGen == g, self.liveMoving, !self.handleFresh else { return }
+                self.handleFresh = true; self.moveIfIdle()
+            }
         case .failed(let code, let m):
             liveLog.error("\(self.live.api.name, privacy: .public): \(code, privacy: .public) \(m, privacy: .public)")
             guard liveUp else { return liveFailed("refused the session: \(m)") }  // e.g. a voice it doesn't have
@@ -918,8 +925,8 @@ final class Voice: NSObject, ObservableObject {
     /// Turns went without an answer (Clear, a project switch, "stop"): their calls close now, and a move that waited on them can go.
     /// A cleared turn's lines still waiting are its last: they close its call.
     func turnsGone() {
-        if let r = reads.last, !r.over, r.call != core?.run?.handOff { reads[reads.count - 1].over = true }
-        sweepCalls(); flushLive(); moveIfIdle()
+        reads.indices.forEach { reads[$0].over = true }  // they're all the gone turns' ("stop" dropped them already)
+        sweepCalls(); moveIfIdle()
     }
     /// Gemini Live: calls whose turn is gone (cleared from the queue, or its run ended without a reply) are closed: nothing will answer them.
     func sweepCalls() {
@@ -954,7 +961,7 @@ final class Voice: NSObject, ObservableObject {
         }
     }
     private func send(_ text: String, under d: String, last: Bool) {
-        awaiting = liveCue(text); liveSaid = ""; liveSeq += 1; handleFresh = false
+        awaiting = liveCue(text) ?? (live.api.holdsCalls ? "" : nil); liveSaid = ""; liveSeq += 1; handleFresh = false  // Gemini Live: numbers only wait for any of its speech
         live.send(live.api.read(d, text, last))
         if last { calls.remove(d) }
         let n = liveSeq

@@ -312,13 +312,13 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     let readFirst = fake.seen.requests.count == reqs0
     v.onLive(.said("Not yet.")); v.onLive(.turnDone)
     spin(1)
-    let waitedForHandle = fake.seen.requests.count == reqs0  // the handle it has is from before the call
+    let waitedForHandle = fake.seen.requests.count == reqs0  // the handle it has is from before the reading
     fake.push(frame(#"{"sessionResumptionUpdate":{"newHandle":"h-10","resumable":true}}"#))
     spin(5) { fake.seen.requests.count > reqs0 && fake.seen.frames.last?["setup"] != nil }
     let resumed = ((fake.seen.frames.last { $0["setup"] != nil }?["setup"] as? [String: Any])?["sessionResumption"] as? [String: Any])?["handle"] as? String
     spin(0.5)  // its setupComplete
     v.speaking = 1; v.onLive(.interrupted)
-    check("gemini: told the connection ends, voice mode waits for an open call and its answer, then for a handle from after the call, and resumes the conversation by it (\(resumed ?? "-")); cutting in stops its audio (waited \(waitedForCall), read first \(readFirst), new handle \(waitedForHandle), speaking \(v.speaking))",
+    check("gemini: told the connection ends, voice mode waits for an open call and its answer, then for a handle from after the reading, and resumes the conversation by it (\(resumed ?? "-")); cutting in stops its audio (waited \(waitedForCall), read first \(readFirst), new handle \(waitedForHandle), speaking \(v.speaking))",
           waitedForCall && readFirst && waitedForHandle && !v.liveMoving && resumed == "h-10" && v.on && v.speaking == 0)
 
     // Clear while a turn is answered, part of it already read: its call has no turn any more; it's closed before the connection
@@ -348,7 +348,7 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
           && afterClear.last == "call_Z/WHEN_IDLE/last")
 
     // told the connection ends, then Clear with nothing else from it: the cleared turn's call closes and, with a handle from after
-    // it, the connection moves
+    // the last reading, the connection moves
     spin(0.5)
     n = fake.seen.frames.count
     let reqsW = fake.seen.requests.count
@@ -388,7 +388,6 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
           ids(n) == ["call_O1/WHEN_IDLE/more", "call_O1/WHEN_IDLE/last"] && v.calls.isEmpty)
 
     // a finished turn's last lines, still waiting on its earlier batch's cue when the next queued turn's lines come: read first, in order
-    v.onLive(.said("Review 46.")); v.onLive(.said("47 merged.")); v.onLive(.said("Not yet."))
     n = fake.seen.frames.count
     ask("call_P", "First?")
     spin(3) { chief.count == 1 }
@@ -545,6 +544,39 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     spin(3) { responses(n).count == 1 }
     v.onLive(.said("Twin answer."))
     check("gemini: one of two calls for the same words cancelled, the other still takes them to Chief (\(twin), \(ids(n)))", twin && ids(n) == ["call_G2/WHEN_IDLE/last"])
+
+    // an answer of numbers only (no word to hear it by): the next batch still waits until it's saying it
+    n = fake.seen.frames.count
+    ask("call_N1", "How many?"); spin(3) { chief.count == 1 }
+    stream("Yes. $4")  // a sentence is read once the next begins
+    spin(3) { responses(n).count == 1 }
+    v.onLive(.said("Yes."))
+    stream("2. Th")
+    spin(3) { responses(n).count == 2 }
+    answer("Yes. $42. Three.")
+    spin(0.4)
+    let heldNumbers = responses(n).count == 2
+    v.onLive(.said("forty-two dollars"))
+    spin(3) { responses(n).count == 3 }
+    v.onLive(.said("Three."))
+    check("gemini: a batch of numbers only still holds the next until it's saying it (\(heldNumbers); \(ids(n)))",
+          heldNumbers && ids(n) == ["call_N1/WHEN_IDLE/more", "call_N1/WHEN_IDLE/more", "call_N1/WHEN_IDLE/last"])
+
+    // told the connection ends after a reading, and no handle comes after it: it moves with the one it has after handleWait
+    v.handleWait = 1
+    n = fake.seen.frames.count
+    let reqsH = fake.seen.requests.count
+    ask("call_H1", "Short?"); spin(3) { chief.count == 1 }
+    answer("Short answer.")
+    spin(3) { responses(n).count == 1 }
+    v.onLive(.said("Short answer.")); v.onLive(.goAway)
+    spin(0.5)
+    let heldForHandle = fake.seen.requests.count == reqsH
+    spin(3) { fake.seen.requests.count > reqsH }
+    check("gemini: a move that waits for a new handle goes with the one it has after a while (held \(heldForHandle), moved \(fake.seen.requests.count > reqsH))",
+          heldForHandle && fake.seen.requests.count > reqsH && !v.liveMoving)
+    v.handleWait = 10
+    spin(0.5)
 
     // dropped with no warning (a minute after its last unplanned move; planned ones don't count): the same conversation on a new
     // connection, and answers to what you asked before stay on screen; dropped again within a minute, voice mode stops and says why
