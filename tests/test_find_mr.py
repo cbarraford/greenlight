@@ -272,6 +272,8 @@ orchestrate.greenlight.gh = lambda *a: calls.append(("gh", a)) or []
 assert orchestrate.branch_has_open_mr(row("merged", f"{T}/merged")) is False
 assert heads() == ["merged"]
 
+greenlight.gh = fake_gh  # 11 stubbed it to list nothing
+
 # 12. GitLab rebased the branch's head H to H' and merged; the workspace then committed a follow-up on H. H is a listed
 # version behind the tip, and the branch committed at H itself (its own reflog), so the MR stays this workspace's.
 w = workspace("gl-rb")
@@ -313,5 +315,37 @@ PRS.update({"ff3": 32, 32: ("merged", git(f3, "rev-parse", "HEAD"))})
 git(p, "merge", "-q", "--ff-only", "origin/main")
 commit(p, "new work")
 assert scanner().find_mr(row("ff3", p)) is None
+
+# 15. The branch merged updated main into its work (a merge commit, not a fast-forward), pushed that head H, and the PR
+# was merged with a merge commit; a local follow-up on H keeps it: H is on main and behind the tip, but the branch made it.
+w = workspace("mergeup")
+commit(main, "main moves on")
+git(main, "push", "-q", "origin", "main")
+git(w, "fetch", "-q", "origin")
+git(w, "merge", "-q", "--no-ff", "--no-edit", "origin/main")
+H = git(w, "rev-parse", "HEAD")
+git(main, "fetch", "-q", f"{T}/mergeup", "mergeup")
+git(main, "merge", "-q", "--no-ff", "--no-edit", "FETCH_HEAD")
+git(main, "push", "-q", "origin", "main")
+git(w, "fetch", "-q", "origin")
+PRS.update({"mergeup": 33, 33: ("merged", H)})
+commit(w, "follow-up")
+assert scanner().find_mr(row("mergeup", w))["iid"] == 33
+
+# 16. The branch's last commit is a revert (reflog "revert: ..."), merged with a merge commit, then a follow-up: still its own.
+w = workspace("reverted", commits=0)
+with open(f"{w}/f.txt", "w") as fh:
+    fh.write("x\n")
+git(w, "add", "f.txt")
+commit(w, "add f")
+git(w, "revert", "--no-edit", "HEAD")
+H = git(w, "rev-parse", "HEAD")
+git(main, "fetch", "-q", f"{T}/reverted", "reverted")
+git(main, "merge", "-q", "--no-ff", "--no-edit", "FETCH_HEAD")
+git(main, "push", "-q", "origin", "main")
+git(w, "fetch", "-q", "origin")
+PRS.update({"reverted": 34, 34: ("merged", H)})
+commit(w, "follow-up")
+assert scanner().find_mr(row("reverted", w))["iid"] == 34
 calls.clear()
 print("ok")

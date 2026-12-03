@@ -2240,12 +2240,13 @@ def lookup_branch(r):
 
 def holds_tip(r, mr):
     """The MR/PR is this branch's work: its head is the local tip, or one holds the other with that commit not on the
-    default branch, or the head is behind the tip and the branch itself was once at it (a follow-up after a merge-commit
-    or fast-forward merge: its reflog has the head past its first entry, where a reused name made from main at that head
-    has it only as that first entry); else the tip is, or is behind, a commit it was pushed with (GitLab's versions: it
-    rebases before merging; GitHub's commits: a suggestion or "Update branch" made on the forge) that isn't on the
-    default branch. Never "a listed commit is behind the tip": a reused name built on an old PR's first commit would
-    match. ponytail: no default branch: the tip only; reflogs expire (90 days); GitHub lists at most 250 commits."""
+    default branch, or the head is behind the tip and the branch's own work put it there (a follow-up after a merge-commit
+    or fast-forward merge: _own_reflog has the head, where a reused name made from main at that head has it only as its
+    creation); else the tip is, or is behind, a commit it was pushed with (GitLab's versions: it rebases before merging;
+    GitHub's commits: a suggestion or "Update branch" made on the forge) that isn't on the default branch. A listed commit
+    behind the tip counts only when _own_reflog has it too (a follow-up after GitLab rebased the head): a reused name
+    built on an old PR's first commit would otherwise match. ponytail: no default branch: the tip only; reflogs expire
+    (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
     default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b and
                     ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/origin/{b}")), None)
@@ -2265,16 +2266,18 @@ def holds_tip(r, mr):
     return any(h and (tip == h or off_default(tip, h) or off_default(h, tip) and was_at(h)) for h in heads)
 
 
-OWN_REFLOG = ("commit", "cherry-pick", "rebase")  # entries the branch's own work made: never pull, merge, reset, rename, create
+NOT_OWN_REFLOG = ("branch:", "Branch:", "reset:")  # its creation, a rename, a reset: none put it at a commit it made
 
 
 def _own_reflog(path, branch):
-    """Commits this branch was at because of its own work (a commit, amend, cherry-pick or rebase of it), from its reflog.
-    Pulling main, a fast-forward, a reset, a rename or its creation put it at a commit it didn't make: a reused name
-    built from main would otherwise "own" an old PR's head. ponytail: a rebase with nothing of its own lands on main's
-    head and counts; `git pull --rebase` doesn't (its subject is "pull")."""
+    """Commits this branch was at because of its own work, from its reflog: every entry but its creation, a rename, a
+    reset and a fast-forward (a pull or merge that only moved it to main's head). Those put it at a commit it didn't
+    make, so a reused name built from main would otherwise "own" an old PR's head. Listing what isn't its work, not what
+    is: a commit, amend, merge commit, revert, am, cherry-pick or rebase all count. ponytail: a rebase or `pull --rebase`
+    with nothing of its own lands on main's head and counts (an old PR fast-forward merged at exactly that head)."""
     out = ade_common.git(path, "reflog", "--format=%H%x09%gs", f"refs/heads/{branch}") or ""
-    return {h for ln in out.splitlines() if (h := ln.partition("\t")[0]) and ln.partition("\t")[2].startswith(OWN_REFLOG)}
+    return {h for ln in out.splitlines() if (h := ln.partition("\t")[0])
+            and not (gs := ln.partition("\t")[2]).startswith(NOT_OWN_REFLOG) and not gs.endswith(": Fast-forward")}
 
 
 def screen(ws, terminals):
