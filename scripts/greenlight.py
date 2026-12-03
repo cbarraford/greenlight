@@ -1238,8 +1238,54 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     return rec
 
 
+def _workspace_path_for_mr(project, iid, workspace=""):
+    """Resolve the local worktree path for `project#iid` (explicit path, else last.json lookup)."""
+    if workspace and str(workspace).strip():
+        return str(workspace).strip()
+    try:
+        data = json.loads((STATE / "last.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    for row in data.get("rows") or ():
+        if not isinstance(row, dict):
+            continue
+        mr = row.get("mr") or {}
+        if row.get("project") == project and str(mr.get("iid")) == str(iid) and row.get("path"):
+            return str(row["path"])
+    return ""
+
+
+def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
+    """Queue an immediate non-blocking microtick after recording a verification verdict so the PR advances right away."""
+    ws_path = _workspace_path_for_mr(project, iid, workspace)
+    if not ws_path:
+        return False
+    try:
+        import microtick  # noqa: PLC0415
+        if microtick.config().get("verify") is False:
+            return False
+        rec = microtick.enqueue(ws_path, reason="verify", blocking=False, immediate=True)
+        if not rec:
+            return False
+        if (
+            spawn
+            and not os.environ.get("GREENLIGHT_NO_MICROTICK")
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and not microtick.orchestrator_busy()
+        ):
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().with_name("microtick.py")), "drain"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        return True
+    except Exception:  # noqa: BLE001 - microtick is best-effort and never blocks verify_record
+        return False
+
+
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
-                  scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider=""):
+                  scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
+                  workspace="", trigger_microtick=True):
     """Record a verifier's verdict on project#iid at sha (reset: forget it; auto: compute from rubric grade).
     A fail or uncertain after one counts a round; a pass starts over; a verdict on the commit the last one checked
     replaces it in the same round. Without --evidence, an HTML dossier is written for it. Returns the stored record (None on reset)."""
@@ -1263,6 +1309,8 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
         os.replace(tmp, f)
     if rec:
         _emit_verify_diag(project, iid, rec)
+        if trigger_microtick:
+            _trigger_verify_microtick(project, iid, workspace=workspace)
     return rec
 
 
@@ -1292,6 +1340,7 @@ def verify_cli(args):
     ap.add_argument("--grade-file", default="", help="JSON grade/evidence report from verify_grade.py or tryout.py")
     ap.add_argument("--tier", default="", help="verification tier (python|web|swift|macos|full|docs)")
     ap.add_argument("--runner", default="", help="where the try-out ran (local|mini|...)")
+    ap.add_argument("--workspace", default="", help="local worktree path to advance immediately via microtick")
     a = ap.parse_args(args)
     if a.verdict != "reset" and not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
@@ -1311,6 +1360,7 @@ def verify_cli(args):
         telemetry=gf.get("telemetry"),
         comparisons=gf.get("comparisons") or (),
         provider=str(gf.get("provider") or ""),
+        workspace=a.workspace,
     )
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))
 

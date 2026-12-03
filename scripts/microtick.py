@@ -40,7 +40,7 @@ import diag  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900}
-REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "manual"})
+REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual"})
 LOCK_BUSY = 75  # orchestrate.py's exit when another tick holds orchestrate.lock
 KEEP_SECS = 7 * 86400  # an idle entry (no trigger for a week) is pruned on drain
 _cfg_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
@@ -170,9 +170,10 @@ def schedule(rec: dict[str, Any], now: float, cfg: dict[str, Any]) -> dict[str, 
     return rec
 
 
-def enqueue(path: str, reason: str = "manual", now: float | None = None, blocking: bool = True) -> dict[str, Any] | None:
+def enqueue(path: str, reason: str = "manual", now: float | None = None, blocking: bool = True, immediate: bool = False) -> dict[str, Any] | None:
     """Queue (or fold into the queued) micro-tick for the workspace at `path`. Returns the entry, or None when it
-    couldn't take the lock without waiting (blocking=False: pane_log never stalls its stream on the queue)."""
+    couldn't take the lock without waiting (blocking=False: pane_log never stalls its stream on the queue).
+    `immediate=True` bypasses debounce so callers like `greenlight.py verify` advance the PR without delay."""
     if not path:
         return None
     reason = reason if reason in REASONS else "manual"
@@ -183,6 +184,8 @@ def enqueue(path: str, reason: str = "manual", now: float | None = None, blockin
             diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="busy")
             return None
         rec = schedule(_read(k) | {"path": root}, now, config())
+        if immediate:
+            rec["due"] = max(now, float(rec["retry_at"])) if rec.get("retry_at") is not None else now
         reasons: dict[str, Any] = rec["reasons"] if isinstance(rec.get("reasons"), dict) else {}
         rec["reasons"] = reasons | {reason: int(reasons.get(reason) or 0) + 1}
         _write(k, rec)

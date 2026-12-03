@@ -90,6 +90,7 @@ DIMENSIONS: tuple[dict[str, Any], ...] = (
 DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
+PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
 
@@ -111,17 +112,25 @@ def thresholds(config: dict[str, Any] | None = None) -> dict[str, float]:
     return {"pass_avg": round(pass_avg, 2), "floor": round(floor, 2)}
 
 
+def _norm_rel_path(rel: str) -> str:
+    p = rel.replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
 def _file_categories(rel: str) -> set[str]:
-    p = rel.replace("\\", "/").lstrip("./")
+    p = _norm_rel_path(rel)
+    pl = p.lower()
     if p.startswith(("app/Sources/", "app/Tests/", "app/Tools/")) or p in ("app/build.sh", "app/bundle.sh", "app/release.sh"):
         return {"swift"}
-    if (p.startswith(("app/", "brand/")) and p.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and p.endswith(".cjs")):
+    if (p.startswith(("app/", "brand/")) and pl.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and pl.endswith(".cjs")):
         return {"web"}
-    if p.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
+    if pl.endswith((".swift", ".entitlements")) or p in ("Package.swift", "project.yml", "Project.swift"):
         return {"macos"}
-    if (p.startswith(("scripts/", "tests/")) and p.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or p.endswith(".sh"):
+    if (p.startswith(("scripts/", "tests/")) and pl.endswith(".py")) or p.startswith(("prompts/", "lifecycles/", ".githooks/")) or pl.endswith(".sh"):
         return {"python"}
-    if p.endswith((".md", ".txt", ".json", ".toml", ".yml", ".yaml")):
+    if pl.endswith((".md", ".txt", ".rst", ".json", ".toml", ".yml", ".yaml")):
         return {"docs"}
     return {"python"}
 
@@ -161,10 +170,24 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
         "tiers": sorted(cats),
         "needs_mac": has_swift or has_web or has_macos,
         "ux_required": ux_required,
+        "pure_docs": is_pure_docs_diff(files or []),
         "required_gates": dedup_gates,
         "required_dimensions": req_dims,
         "file_count": len([f for f in (files or ()) if isinstance(f, str) and f.strip()]),
     }
+
+
+def is_pure_docs_diff(files: list[str]) -> bool:
+    """True when a non-empty diff touches only pure documentation files (.md/.txt/.rst outside app/brand/prompts/lifecycles/.github)."""
+    cleaned = [_norm_rel_path(f) for f in (files or ()) if isinstance(f, str) and f.strip()]
+    if not cleaned:
+        return False
+    for p in cleaned:
+        if p.startswith((".github/", ".githooks/", "app/", "brand/", "prompts/", "lifecycles/", "scripts/", "tests/")):
+            return False
+        if Path(p).suffix.lower() not in PURE_DOCS_EXTS:
+            return False
+    return True
 
 
 def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str]:
@@ -349,7 +372,24 @@ def grade_bundle(
     provider = str(bundle.get("grader_provider") or ("manual" if scores else ""))
     uncalibrated = False
 
-    missing = [k for k in req_dims if k not in scores]
+    norm_gates = normalize_gates(bundle.get("gates"))
+    truncated_diff = isinstance(bundle.get("file_count"), int) and bundle["file_count"] > len(diff_files)
+    is_docs_bundle = bundle["pure_docs"] is True if isinstance(bundle.get("pure_docs"), bool) else (
+        not truncated_diff and is_pure_docs_diff(diff_files)
+    )
+    docs_fasttrack = (
+        tier == "docs"
+        and not scores
+        and is_docs_bundle
+        and not (bundle.get("scenarios") or ())
+        and not (bundle.get("defects") or ())
+        and not (bundle.get("unproven") or ())
+        and bool(norm_gates)
+        and all(g["ok"] for g in norm_gates)
+    )
+    missing = [] if docs_fasttrack else [k for k in req_dims if k not in scores]
+    if docs_fasttrack:
+        provider = provider or "docs-fasttrack"
     if missing:
         try:
             dec = decide_mod or importlib.import_module("decide")

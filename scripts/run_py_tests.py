@@ -130,26 +130,99 @@ def _rel(path):
 
 
 LOCK_ENV = "GREENLIGHT_TEST_LOCK"  # set: this process tree already holds the host's test lock
+_BROWSER_LOCK_TOKENS = ("page tests", "webkit", "chromium", "test-js", "browser")
+
+
+def _host_ram_gb() -> float | None:
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return round((pages * page_size) / (1 << 30), 2)
+    except (AttributeError, ValueError, OSError):
+        pass
+    return None
+
+
+def _is_browser_label(label: str) -> bool:
+    low = (label or "").lower()
+    return any(tok in low for tok in _BROWSER_LOCK_TOKENS)
+
+
+def default_lock_slots(label: str = "") -> int:
+    """Concurrent host test-lock slots: 1 for browser suites, macOS, CI, or <32 GB RAM; up to 4 on high-core Linux."""
+    with contextlib.suppress(ValueError):
+        raw = os.environ.get("GREENLIGHT_TEST_LOCK_SLOTS", "").strip()
+        if raw:
+            return max(1, int(raw))
+    if _is_browser_label(label):
+        return 1
+    if sys.platform != "linux" or os.environ.get("CI"):
+        return 1
+    cpus = os.cpu_count() or 1
+    ram_gb = _host_ram_gb() or 0.0
+    if cpus >= 16 and ram_gb >= 32.0:
+        return min(4, max(2, cpus // 12))
+    return 1
+
+
+def _lock_path(slot: int = 0, browser: bool = False) -> Path:
+    suffix_name = "browser" if browser else (str(slot) if slot > 0 else "")
+    raw = os.environ.get("GREENLIGHT_TEST_LOCK_FILE", "").strip()
+    if raw:
+        base = Path(raw)
+        return base if not suffix_name else base.with_name(f"{base.stem}-{suffix_name}{base.suffix}")
+    root = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
+    return root / (f"test-run-{suffix_name}.lock" if suffix_name else "test-run.lock")
+
+
+def _try_acquire_any_slot(n_slots: int, browser: bool = False):
+    """Try non-blocking flock across slots 0..n_slots-1; return (fh, None) on win or (None, holder_desc)."""
+    holder = ""
+    for slot in range(n_slots):
+        path = _lock_path(slot, browser=browser)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = path.open("a+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh, None
+        except BlockingIOError:
+            if not holder:
+                fh.seek(0)
+                holder = fh.read().strip() or "unknown"
+            fh.close()
+    return None, holder or "unknown"
 
 
 @contextlib.contextmanager
-def host_test_lock(label):
-    """One full local test run at a time on this host; the others queue here. CI runners skip it (each job is its own run).
+def host_test_lock(label, slots: int = 1):
+    """Queue local test runs on this host (`slots=1` serializes; high-core Linux Python runs pass `default_lock_slots`).
 
-    Try-out slots take it too: two parallel WebKit runs at once on mini (8 GB, 8 browsers) flaked and swapped.
+    CI runners skip it (each job is its own run). Browser suites stay serialized at 1 slot; on multi-slot high-core
+    Linux hosts browser suites use their own lock file so they don't serialize behind `make test-py`'s slot 0.
     """
     if os.environ.get(LOCK_ENV) or os.environ.get("CI"):
         yield
         return
-    path = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "test-run.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as fh:  # flock: the kernel lets go when the holder dies, so a lock is never stale
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            fh.seek(0)
-            print(f"waiting for another test run on this host ({fh.read().strip() or 'unknown'})", file=sys.stderr, flush=True)
+    n_slots = max(1, int(slots))
+    browser_lock = _is_browser_label(label) and default_lock_slots("make test-py") > 1
+    try:
+        fh, holder = _try_acquire_any_slot(n_slots, browser=browser_lock)
+    except OSError as e:
+        print(f"warning: no host test lock ({e}); running without a queue", file=sys.stderr, flush=True)
+        yield
+        return
+    if fh is None:
+        print(f"waiting for another test run on this host ({holder})", file=sys.stderr, flush=True)
+        if n_slots == 1:
+            path = _lock_path(0, browser=browser_lock)
+            fh = path.open("a+")
             fcntl.flock(fh, fcntl.LOCK_EX)
+        else:
+            while fh is None:
+                time.sleep(0.25)
+                fh, _ = _try_acquire_any_slot(n_slots, browser=browser_lock)
+    with fh:  # flock: the kernel lets go when the holder dies, so a lock is never stale
         fh.truncate(0)
         fh.write(f"pid {os.getpid()}: {label}\n")
         fh.flush()
@@ -161,10 +234,57 @@ def host_test_lock(label):
 
 
 def default_jobs():
-    """`GREENLIGHT_TEST_JOBS`, else half the cores (2..4): CI hosts run four runners each, mini has 8 GB."""
+    """`GREENLIGHT_TEST_JOBS`, else cores/2 (2..4) on CI/macOS, or up to 16 on multi-core non-macOS hosts."""
     with contextlib.suppress(ValueError):
         return max(1, int(os.environ.get("GREENLIGHT_TEST_JOBS", "")))
-    return max(2, min(4, (os.cpu_count() or 2) // 2))
+    cpus = os.cpu_count() or 2
+    if os.environ.get("CI") or sys.platform == "darwin":
+        return max(2, min(4, cpus // 2))
+    return max(2, min(16, cpus // 3))
+
+
+def _mutates_greenlight_home_at_import(path: Path) -> bool:
+    """True when a test file assigns os.environ['GREENLIGHT_HOME'] at module top level (must run solo)."""
+    try:
+        tree = ast.parse(path.read_text(), filename=str(path))
+    except (OSError, SyntaxError):
+        return False
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        src = ast.unparse(node)
+        if "GREENLIGHT_HOME" in src and ("environ[" in src or "environ.update" in src):
+            return True
+    return False
+
+
+def _batch_pytest_files(pytests: list[Path], workers: int) -> list[list[Path]]:
+    """Pack clean pytest files into balanced chunks (LPT), isolating files that mutate GREENLIGHT_HOME at import."""
+    if not pytests:
+        return []
+    solo = [p for p in pytests if _mutates_greenlight_home_at_import(p)]
+    shared = [p for p in pytests if p not in set(solo)]
+    out: list[list[Path]] = [[p] for p in sorted(solo, key=lambda p: -(p.stat().st_size if p.exists() else 0))]
+    if shared:
+        n = min(len(shared), max(1, int(workers)))
+        buckets: list[tuple[int, list[Path]]] = [(0, []) for _ in range(n)]
+        sized = sorted(((p.stat().st_size if p.exists() else 0, p) for p in shared), key=lambda x: (-x[0], str(x[1])))
+        for sz, path in sized:
+            idx = min(range(n), key=lambda i: buckets[i][0])
+            cur_sz, items = buckets[idx]
+            items.append(path)
+            buckets[idx] = (cur_sz + sz, items)
+        buckets.sort(key=lambda b: -b[0])
+        out.extend(items for _, items in buckets if items)
+    return out
+
+
+def _pytest_batch_label(batch: list[Path], idx: int, total: int) -> str:
+    if len(batch) == 1:
+        return f"pytest {_rel(batch[0])}"
+    preview = ", ".join(p.name for p in batch[:3])
+    more = f" +{len(batch) - 3}" if len(batch) > 3 else ""
+    return f"pytest [{idx}/{total}] ({preview}{more})"
 
 
 def run_jobs(jobs, workers, gh):
@@ -194,6 +314,7 @@ def _child_env(env, n):
     # and every suite uses the native backend and its own tmux socket (suites run side by side) unless `env` says otherwise.
     child_env = dict(os.environ) if env is None else dict(env)
     child_env.setdefault("GREENLIGHT_ME", "octo")
+    child_env.setdefault("GREENLIGHT_NO_MICROTICK", "1")
     if env is None or "GREENLIGHT_ADE" not in env:
         child_env["GREENLIGHT_ADE"] = "native"
     if env is None or "GREENLIGHT_TMUX_SOCKET" not in env:
@@ -279,7 +400,7 @@ def main(argv=None):
     ap.add_argument("--json", default=None, help="Write coverage summary JSON to this path (requires --coverage)")
     ap.add_argument("--fail-under", type=float, default=None, help="Fail if total line coverage is below this %%")
     ap.add_argument("--min-file", type=float, default=None, help="Fail if any tracked file is below this %%")
-    ap.add_argument("--jobs", type=int, default=default_jobs(), help="Suites run at once (default: $GREENLIGHT_TEST_JOBS or cores/2, 2..4)")
+    ap.add_argument("--jobs", type=int, default=default_jobs(), help="Suites run at once (default: $GREENLIGHT_TEST_JOBS or host-scaled)")
     args = ap.parse_args(argv)
 
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -292,15 +413,19 @@ def main(argv=None):
         failed.append(rel)
 
     cov_errs: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="gl-cov-") as cov_dir, host_test_lock("make test-py"):
+    lock_slots = default_lock_slots("make test-py")
+    with tempfile.TemporaryDirectory(prefix="gl-cov-") as cov_dir, host_test_lock("make test-py", slots=lock_slots):
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
-        jobs = [(_rel(p), script_cmd(p, use_cov=use_cov), p) for p in scripts]
-        jobs += [(f"pytest {_rel(p)}", pytest_cmd([p], use_cov=use_cov), p) for p in pytests]
-        jobs.sort(key=lambda j: -j[2].stat().st_size)  # ponytail: biggest file first, a stand-in for slowest
+        jobs: list[tuple[str, list[str], int]] = [(_rel(p), script_cmd(p, use_cov=use_cov), p.stat().st_size) for p in scripts]
+        batches = _batch_pytest_files(pytests, max(1, args.jobs))
+        for idx, batch in enumerate(batches, 1):
+            weight = sum(p.stat().st_size for p in batch)
+            jobs.append((_pytest_batch_label(batch, idx, len(batches)), pytest_cmd(batch, use_cov=use_cov), weight))
+        jobs.sort(key=lambda j: -j[2])  # ponytail: biggest workload first, a stand-in for slowest
         t0 = time.monotonic()
         failed += [lbl.removeprefix("pytest ") for lbl in run_jobs(
             [(lbl, cmd, _child_env(env, i)) for i, (lbl, cmd, _) in enumerate(jobs)], args.jobs, gh)]
-        print(f"ran {len(jobs)} suite(s), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
+        print(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)
 

@@ -105,7 +105,8 @@ def main():
     if sys.platform != "darwin":
         print("skip test_uitest_l1.py (macOS only)")
         return
-    binary = Path(os.environ["UITEST_BINARY"]) if os.environ.get("UITEST_BINARY") else uitest.build_test_binary()
+    env_bin = os.environ.get("UITEST_BINARY", "").strip()
+    binary = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else uitest.build_test_binary()
     shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-l1-"))
     shots.mkdir(parents=True, exist_ok=True)
     with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True) as ui:

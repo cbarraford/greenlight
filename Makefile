@@ -5,6 +5,7 @@ NATIVE := $(shell [ "$$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo 
 # toolchain when it's installed (its license accepted). Otherwise the Command Line Tools, with an SDK sdk.sh picks
 XCODE_DEV := $(patsubst %/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib,%,$(wildcard /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib))
 SWIFTC = $(if $(XCODE_DEV),DEVELOPER_DIR=$(XCODE_DEV) $(NATIVE) xcrun --sdk macosx swiftc,DEVELOPER_DIR=/Library/Developer/CommandLineTools SDKROOT="$$(app/sdk.sh)" $(NATIVE) swiftc)
+SWIFT_MODULE_CACHE ?= $(or $(GREENLIGHT_SWIFT_MODULE_CACHE),$(HOME)/.cache/greenlight-swift-module-cache)
 SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 
@@ -56,10 +57,20 @@ test-webkit: ## page tests on WebKit (matches macOS WKWebView), side by side
 	BROWSER=webkit $(PY) scripts/run_js_tests.py
 
 test-swift: ## compile and run offline Swift unit + vim tests (macOS)
-	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	$(SWIFTC) -Onone -DGREENLIGHT_TESTS $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$tmp/Greenlight-test" && \
-	"$$tmp/Greenlight-test" --unittest && \
-	"$$tmp/Greenlight-test" --vimtest
+	@set -e; mkdir -p "$(SWIFT_MODULE_CACHE)"; \
+	if [ -n "$${UITEST_BINARY:-}" ] && [ -x "$${UITEST_BINARY:-}" ]; then \
+		bin="$$UITEST_BINARY"; \
+	elif [ -n "$${UITEST_BINARY:-}" ]; then \
+		mkdir -p "$$(dirname "$$UITEST_BINARY")"; \
+		$(SWIFTC) -Onone -DGREENLIGHT_TESTS -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$UITEST_BINARY"; \
+		bin="$$UITEST_BINARY"; \
+	else \
+		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		$(SWIFTC) -Onone -DGREENLIGHT_TESTS -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$tmp/Greenlight-test"; \
+		bin="$$tmp/Greenlight-test"; \
+	fi; \
+	"$$bin" --unittest && \
+	"$$bin" --vimtest
 
 test-ui: ## parallel background macOS --uitest end-to-end suite
 	$(PY) tests/test_uitest.py
@@ -69,8 +80,14 @@ bughunt: ## dry-run nightly bug hunter locally (fast Track A fuzz + ranking)
 	$(PY) scripts/bughunt.py run --dry-run --skip-baseline --skip-llm --soak-secs 15 --fuzz-steps 25
 
 typecheck: ## compile-check Swift app and test sources (strict concurrency, warnings as errors)
-	$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted $(SWIFT_SRCS)
-	$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS $(SWIFT_SRCS) $(SWIFT_TEST_SRCS)
+	@mkdir -p "$(SWIFT_MODULE_CACHE)"
+	$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS)
+	@if [ "$${GREENLIGHT_SWIFT_EMIT_BIN:-}" = "1" ] && [ -n "$${UITEST_BINARY:-}" ]; then \
+		mkdir -p "$$(dirname "$$UITEST_BINARY")"; \
+		$(SWIFTC) -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS) $(SWIFT_TEST_SRCS) -o "$$UITEST_BINARY"; \
+	else \
+		$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted -module-cache-path "$(SWIFT_MODULE_CACHE)" -DGREENLIGHT_TESTS $(SWIFT_SRCS) $(SWIFT_TEST_SRCS); \
+	fi
 
 build: ## build and install ~/Applications/Greenlight.app
 	$(NATIVE) app/build.sh

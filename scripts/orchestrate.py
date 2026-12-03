@@ -336,7 +336,40 @@ def brief(r, card, handoff=""):
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=extra, rules=_brief_rules(doc), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
     overlap = conflict_radar.brief_warning(r.get("overlaps") if isinstance(r.get("overlaps"), list) else card.get("overlaps"))
-    return body + _intake_context(r) + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card)
+    prebake_ctx = _tryout_prebake_context(r)
+    return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
+            + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
+
+
+def _tryout_prebake_context(r):
+    """Pre-baked deterministic tryout evidence attached to a fresh verifier's brief."""
+    pre = r.get("_tryout_prebake")
+    if not isinstance(pre, dict):
+        return ""
+    sha = str(pre.get("sha") or (r.get("mr") or {}).get("sha") or "")[:12]
+    lines = [f"Pre-baked try-out evidence (already executed for {sha or 'HEAD'}):"]
+    if pre.get("bundle_path"):
+        lines.append(f"- Bundle: {pre['bundle_path']}")
+    lines.append(f"- Tier: {pre.get('tier') or 'auto'}, runner: {pre.get('runner') or 'local'}")
+    gates = [g for g in (pre.get("gates") or ()) if isinstance(g, dict)]
+    if gates:
+        tags = []
+        for g in gates:
+            how = "reused CI" if g.get("reused_ci") else ("cached" if g.get("cached") else f"{g.get('secs', 0)}s")
+            tags.append(f"{g.get('name')} ({'pass' if g.get('ok') else 'FAIL'}, {how})")
+        lines.append(f"- Hard gates: {', '.join(tags)}")
+    shots = [str(s) for s in (pre.get("screenshots") or ()) if s]
+    if shots:
+        lines.append(f"- Screenshots: {', '.join(shots[:10])}")
+    unp = [str(u) for u in (pre.get("unproven") or ()) if u]
+    if unp:
+        lines.append(f"- Unproven gaps: {'; '.join(unp[:6])}")
+    bp = pre.get("bundle_path") or "<bundle.json>"
+    lines.append(
+        f"Skip re-running hard gates that already passed above; jump straight to driving the real user surface, "
+        f"inspecting screenshots/edges, and recording the graded verdict with `--grade-file {bp}`."
+    )
+    return "\n".join(lines)
 
 
 def _intake_context(r):
@@ -390,6 +423,105 @@ def as_builder_fix(r, res):
          "evidence": "deterministic local gate before the fresh verifier; no verifier ran"}
     nxt = {**(r.get("next") or {}), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
+
+
+_MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
+
+
+def _repo_supports_tryout(path, gates):
+    """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every required tryout target."""
+    root = Path(path)
+    if (root / ".greenlight-tryout.json").is_file():
+        return True
+    makefile = root / "Makefile"
+    if not makefile.is_file():
+        return False
+    try:
+        text = makefile.read_text(errors="replace")
+    except OSError:
+        return False
+    req = list(gates or ())
+    if not req:
+        return False
+    targets = [g for g in req if g in _MAKEFILE_TRYOUT_GATES]
+    return len(targets) == len(req) and all(re.search(rf"^{re.escape(t)}\s*:", text, re.M) for t in targets)
+
+
+def as_tryout_builder_fix(r, bundle):
+    """Convert a failed deterministic tryout pre-bake into a builder-fix turn at zero verifier LLM cost."""
+    mr = r.get("mr") or {}
+    failed = [g for g in (bundle.get("gates") or ())
+              if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124]
+    names = [str(g.get("name") or "gate") for g in failed] or ["tryout"]
+    defects = [f"hard gate `{g.get('name')}` failed: {g.get('detail') or 'failed'}" for g in failed] or list(bundle.get("defects") or ())
+    v = {
+        "phase": "fix",
+        "defects": defects[:10],
+        "grade": {"failed_gates": names, "reason": f"hard gate failed: {', '.join(names[:4])}"},
+        "evidence": str(bundle.get("bundle_path") or "deterministic tryout pre-bake before the fresh verifier; no verifier ran"),
+    }
+    nxt = {**(r.get("next") or {}), "action": f"Fix failing tryout gate `{names[0]}` (no verifier ran)"}
+    return {**r, "mr": {**mr, "verify": v}, "next": nxt}, names
+
+
+def prebake_tryout(r):
+    """Run/reuse deterministic `tryout.py` evidence before launching a fresh LLM verifier (respecting tick budget)."""
+    global _gate_deadline
+    if OPTS.get("tryout_prebake") is False:
+        return None
+    path, mr = r.get("path"), r.get("mr") or {}
+    sha = mr.get("sha") or ""
+    if not path or not os.path.isdir(path):
+        return None
+    try:
+        import local_gates  # noqa: PLC0415
+        import tryout  # noqa: PLC0415
+        if sha and local_gates.head_sha(path) != sha:
+            return None
+        if local_gates.dirty(path) is not False:
+            return None
+        _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
+        budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
+        if budget < 30:
+            return None
+        target = mr.get("target_branch") or ""
+        base = local_gates.base_ref(path, target) or (f"origin/{target}" if target else "origin/main")
+        plan = tryout.make_plan(path, base=base)
+        if not _repo_supports_tryout(path, plan.get("required_gates") or []):
+            return None
+        pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
+        want_shots = bool(plan.get("ux_required")) and bool(tryout.configured_hosts(tryout.load_config(path))) and not pure_docs
+        bundle = tryout.run_tryout(
+            cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
+            fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
+        )
+        return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs}
+    except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
+        return None
+
+
+def _try_docs_fasttrack(r, name, key, ref, bundle):
+    """Auto-verify a pure docs-tier diff when hard gates are green, skipping a full LLM verifier session."""
+    mr = r.get("mr") or {}
+    sha, iid, proj = mr.get("sha") or "", mr.get("iid"), r.get("project")
+    gates = [g for g in (bundle.get("gates") or ()) if isinstance(g, dict)]
+    if not (proj and iid and sha and gates and all(g.get("ok") for g in gates)
+            and bundle.get("ok") and not bundle.get("defects") and not bundle.get("unproven")):
+        return None
+    rec = greenlight.verify_record(
+        proj, iid, "auto", sha=sha,
+        summary="docs-only fast-track: all hard gates green",
+        gates=bundle.get("gates"), tier="docs", runner=bundle.get("runner") or "local",
+        telemetry=bundle.get("telemetry"), provider="docs-fasttrack",
+        workspace=r.get("path") or "",
+    )
+    if not rec or rec.get("verdict") != "pass":
+        return None
+    log({"ws": name, "mr": ref, "did": "auto-verified (docs fast-track)", "ok": True, "step": "verified"}, row=r)
+    ws_state.record_activity(key, "Auto-verified pure docs diff via tryout fast-track", kind="verify",
+                             step="verified", sha=sha, target=mr.get("target_branch") or "", ok=True)
+    greenlight.note(name, f"{ref} verified: docs-only fast-track pass (orchestrator)")
+    return [f"auto-verified {name} (docs fast-track): pass"]
 
 
 def launch(agent, wid, prompt, model=None, effort=None):
@@ -1754,9 +1886,26 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
                     return [f"left {name}: a newly linked workspace has an active agent for this MR"]
         gate = None
-        if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix" and \
-                (gate := local_gate_failure(r)):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
-            r = as_builder_fix(r, gate)
+        tryout_failed: list[str] = []
+        if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
+            if gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
+                r = as_builder_fix(r, gate)
+            elif prebake := prebake_tryout(r):
+                pb = prebake["bundle"]
+                pb_gates = pb.get("gates") if isinstance(pb.get("gates"), list) else []
+                pb_tel = pb.get("telemetry") if isinstance(pb.get("telemetry"), dict) else {}
+                # Budget-clipped timeouts (rc=124) never bounce a healthy PR to the builder; fall through to the verifier.
+                real_failed = [g for g in pb_gates
+                               if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124]
+                if real_failed:
+                    r, tryout_failed = as_tryout_builder_fix(r, pb)
+                elif (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
+                      or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
+                    pass
+                elif prebake.get("pure_docs") and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
+                    return fast
+                else:
+                    r = {**r, "_tryout_prebake": pb}
         try:
             latest = live_worktree(r)
         except Exception as e:
@@ -1772,7 +1921,13 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
         agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
         if agent:
-            done.append(f"dispatched {agent} to {name}: " + (f"fix local gate {gate['failed']['name']} (no verifier)" if gate else r["next"]["action"][:80]))
+            if gate:
+                dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
+            elif tryout_failed:
+                dispatch_desc = f"fix tryout gate {tryout_failed[0]} (no verifier)"
+            else:
+                dispatch_desc = r["next"]["action"][:80]
+            done.append(f"dispatched {agent} to {name}: {dispatch_desc}")
             try:
                 if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
                     done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
@@ -1783,6 +1938,12 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                                              kind="local_gate", step="verified", sha=(r.get("mr") or {}).get("sha") or "",
                                              target=(r.get("mr") or {}).get("target_branch") or "",
                                              detail=(gate["failed"].get("tail") or "")[-160:], ok=False)
+                elif tryout_failed:
+                    log({"ws": name, "mr": ref, "did": "tryout prebake failed before verifier", "ok": False})
+                    ws_state.record_activity(key, f"Tryout gate {tryout_failed[0]} failed in pre-bake; builder fixes before the verifier",
+                                             kind="local_gate", step="verified", sha=(r.get("mr") or {}).get("sha") or "",
+                                             target=(r.get("mr") or {}).get("target_branch") or "",
+                                             detail=", ".join(tryout_failed[:4]), ok=False)
                 for peer_key in supersede_peers if (r.get("mr") or {}).get("iid") else []:
                     with ws_state.lock():
                         current_peer = ws_state.load(peer_key)
