@@ -114,7 +114,7 @@ final class Voice: NSObject, ObservableObject {
     var delegation: String?  // GPT-Live's latest hand-off: Chief's lines are read out under it
     var liveDrop = false  // you said stop: what it was still saying isn't played
     var quietFor = 0.0, newCaption = true, liveOut: AVAudioConverter?, toldLive = Set<String>()
-    var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // lines not yet handed over; the cue of the last batch it hasn't begun
+    var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // GPT-Live's lines not yet handed over; the cue of the last batch it hasn't begun
     // Gemini Live: each hand-off is a call that stays open until something answers it.
     var calls = Set<String>()  // handed to Chief: each one's queued turn carries it (Run.handOff), and its lines are read under it
     var asking = Set<String>()  // just made, not yet handed off
@@ -728,7 +728,7 @@ final class Voice: NSObject, ObservableObject {
         if isLive {  // GPT-Live and Gemini Live acknowledge by themselves (no filler); without a hand-off (a typed message) they can't speak, and Apple's voice doesn't stand in
             guard !filler, let id = readCall else { return }
             liveDrop = false
-            if live.api.holdsCalls { queueRead(id, t) } else { liveBuf.append(t) }
+            if live.api.holdsCalls { queueRead(id, [t]) } else { liveBuf.append(t) }
             return DispatchQueue.main.async { self.flushLive() }  // the lines of one burst (a finished reply) go as one
         }
         lines.append(t)
@@ -830,7 +830,7 @@ final class Voice: NSObject, ObservableObject {
         case .delegated(let id): handOffSoon(id)
         case .asked(let id, _): asking.insert(id); handOffSoon(id)  // open from now: a move waits for it
         case .cancelled(let id):  // Google closed it: nothing more goes to it, and what you said for it isn't your next turn's
-            if asking.remove(id) != nil { heard = "" }
+            if asking.remove(id) != nil, asking.isEmpty { heard = "" }  // a twin call for the same words still takes them
             calls.remove(id); reads.removeAll { $0.call == id }; moveIfIdle()
         case .interrupted: if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
         case .turnDone: liveTurnDone()
@@ -843,7 +843,7 @@ final class Voice: NSObject, ObservableObject {
             // Gemini Live: told it would end, or dropped (a network blip, a server restart): the same conversation on a new connection,
             // unless that's what just closed. ponytail: calls die with their connection: what Chief still has to say stays on the stage, unsaid
             if live.resumable && Date().timeIntervalSince(lastResume) > 60 {  // twice in a minute (a new one that never came up too): not a blip, say why
-                if !calls.isEmpty { core?.msgs.append(Msg(.note, "\(live.api.name) reconnected: answers still coming to what you asked stay here, unsaid.")) }
+                if !calls.isEmpty { core?.msgs.append(Msg(.note, "\(live.api.name) reconnected. Answers to what you asked before show here but aren't read aloud.")) }
                 forgetCalls(); liveTurnDone()  // what it was saying plays out; then you're heard again
                 lastResume = Date()
                 return live.resume()
@@ -879,7 +879,8 @@ final class Voice: NSObject, ObservableObject {
         // Gemini Live: "undo" with nothing of ours to undo is Chief's, read under this call (GPT-Live's run(.undo) asks Chief itself)
         if let cmd = voiceCommand(t), cmd != .undo || c.latestUndoableToast != nil || !holds { endCall(id); return run(cmd) }
         if c.run != nil {  // a new request mid-answer: the rest of the old one goes unsaid (spoken() queues the new one), and its call closes
-            muted = true; dropReads()
+            muted = true
+            if holds { dropReads() } else { liveBuf = [] }
             if let old = c.run?.handOff { endCall(old, move: false) }
         }
         if holds { asking.remove(id); calls.insert(id) }
@@ -892,17 +893,17 @@ final class Voice: NSObject, ObservableObject {
         return core?.run?.handOff.flatMap { calls.contains($0) ? $0 : nil }
     }
     /// Gemini Live: a line (or a reply's end) to read under `id`, after everything before it.
-    private func queueRead(_ id: String, _ line: String? = nil, last: Bool = false) {
+    private func queueRead(_ id: String, _ lines: [String], last: Bool = false) {
         if let r = reads.last, r.call == id, !r.last {
-            reads[reads.count - 1].lines += line.map { [$0] } ?? []
+            reads[reads.count - 1].lines += lines
             reads[reads.count - 1].last = last
-        } else { reads.append((id, line.map { [$0] } ?? [], last)) }
+        } else { reads.append((id, lines, last)) }
     }
     /// Nothing still waiting is read (as GPT-Live drops its lines): Gemini Live's replies that are over close their calls; a running
     /// one's closes at its end.
     private func dropReads() {
         let over = reads.filter(\.last).map(\.call)
-        liveBuf = []; awaiting = nil; liveSeq += 1; reads = []
+        liveBuf = []; awaiting = nil; reads = []
         over.forEach { endCall($0) }
     }
     /// Gemini Live: closes a call nothing more will answer (it said nothing back). `move`: a connection that's ending may go now.
@@ -917,13 +918,13 @@ final class Voice: NSObject, ObservableObject {
         let alive = Set(c.queue.compactMap(\.call) + reads.map(\.call) + [c.run?.handOff].compactMap { $0 })
         calls.subtracting(alive).forEach { endCall($0, move: false) }
     }
-    /// The connection's gone, or voice mode is: its calls with it.
-    private func forgetCalls() { calls = []; asking = []; reads = []; liveBuf = []; awaiting = nil; liveSeq += 1; liveMoving = false; heard = "" }
+    /// The connection's gone, or voice mode is: its calls go with it, and so does whatever was waiting to be read or handed off.
+    private func forgetCalls() { calls = []; asking = []; reads = []; liveBuf = []; awaiting = nil; liveMoving = false; heard = "" }
     /// The reply is over: Gemini Live's last lines close its call (or, with none left, an empty response does). Only a turn that
     /// answers a call: core.run is still the run that's ending.
     func liveReplyDone() {
         guard isLive, live.api.holdsCalls, let id = readCall else { return }
-        queueRead(id, last: true)
+        queueRead(id, [], last: true)
         DispatchQueue.main.async { [weak self] in self?.flushLive() }  // after say()'s own flush of the reply's last lines
     }
     /// Hand over the waiting lines, unless it hasn't begun the last ones (then once it has, or after 8 s). Gemini Live: in order,
@@ -936,13 +937,10 @@ final class Voice: NSObject, ObservableObject {
             defer { liveBuf = [] }
             return send(liveBuf.joined(separator: " "), under: d, last: false)
         }
-        while let r = reads.first {
-            guard calls.contains(r.call) else { reads.removeFirst(); continue }
-            if r.lines.isEmpty {
-                guard r.last else { return }
-                reads.removeFirst(); endCall(r.call); continue
-            }
-            if r.last { reads.removeFirst() } else { reads[0].lines = [] }
+        while !reads.isEmpty {
+            let r = reads.removeFirst()
+            guard calls.contains(r.call) else { continue }
+            if r.lines.isEmpty { endCall(r.call); continue }  // only a reply's end is queued with no lines
             return send(r.lines.joined(separator: " "), under: r.call, last: r.last)
         }
     }
@@ -992,7 +990,7 @@ final class Voice: NSObject, ObservableObject {
     func moveIfIdle() {
         guard liveMoving else { return }
         sweepCalls()
-        guard calls.isEmpty, asking.isEmpty, reads.isEmpty, speaking == 0, awaiting == nil, liveBuf.isEmpty, live.resumable else { return }  // its last lines read first (their turn's end moves it)
+        guard calls.isEmpty, asking.isEmpty, speaking == 0, awaiting == nil, live.resumable else { return }  // its last lines read first (their turn's end moves it)
         liveMoving = false
         live.resume()
     }
@@ -1987,7 +1985,6 @@ final class LivePreview: ObservableObject {
     private func begin(_ voice: String, _ api: LiveAPI, _ key: String?, _ g: Int) {
         guard g == gen else { return }
         guard let k = key, !k.isEmpty else { return fail(voice, "it needs \(api.aKey) (Set key… above, or export \(api.env.name) and relaunch), or the Keychain didn’t let Greenlight read it") }
-        guard g == gen else { return }  // stopped while the Keychain asked
         let e = AVAudioEngine(), n = AVAudioPlayerNode()
         if !AudioPick.output.uid.isEmpty { e.outputNode.pin(.output) }  // a new engine: with nothing picked it follows the default
         e.attach(n)

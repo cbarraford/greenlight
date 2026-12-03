@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 
 // MARK: Gemini Live: Google's full-duplex voice model, the other voice that can hold voice mode's conversation (#333)
