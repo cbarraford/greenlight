@@ -461,6 +461,34 @@ def test_claude_prompt_suggestion_is_not_an_unsent_draft():
     assert ade_common.draft(["Done.", "─" * 20, "❯ fix it", "  and the tests", "─" * 20, "  [Opus 5.5] ░░░"]) == "fix it\nand the tests"
 
 
+def test_codex_empty_box_over_its_footer_is_not_a_draft():
+    """Codex's empty box (its dim "Ask Codex to do anything" placeholder) over its two-row footer, no bottom rule between
+    (captured 2026-12-03 with colours, branch scrubbed): it's an idle agent, not "a draft sits unsent"."""
+    screen = ["\x1b[2m  Worked for 5m 1s • 3:07 PM", "\x1b[0m", "", "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m", "",
+              "  \x1b[38;2;246;226;183mGPT-6.1-Sol medium\x1b[39m · \x1b[38;2;242;181;144mContext 82% left\x1b[39m · "
+              "\x1b[38;2;143;179;239mwidgets-fix\x1b[39m",
+              "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts                       ⚠ "
+              "\x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"]
+    for read in (ade_common.screen_line, ade_common.plain):  # coloured (ghost dropped) and plain-text reads
+        assert ade_common.draft([read(x) for x in screen]) == "", read
+    assert ade_common.screen_state([ade_common.screen_line(x) for x in screen])["state"] == "finished"
+    with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.9, "probs": {}, "provider": "local"}):
+        assert ade_common.agent_state([ade_common.screen_line(x) for x in screen], "codex")["state"] == "finished"
+    typed = [*screen[:3], "\x1b[1m›\x1b[0m do not merge yet", *screen[4:]]  # typed text is not dim: still a draft
+    assert ade_common.screen_state([ade_common.screen_line(x) for x in typed])["state"] == "unsent_draft"
+    for read in (ade_common.screen_line, ade_common.plain):  # the footer isn't part of a typed draft either
+        assert ade_common.draft([read(x) for x in typed]) == "do not merge yet", read
+    # a draft started with Ctrl+J (Codex 0.172.0, live): an empty › row, the text indented under it, then the footer
+    ctrl_j = [*screen[:3], "\x1b[1m›\x1b[0m", "  do not merge yet", *screen[4:]]
+    for read in (ade_common.screen_line, ade_common.plain):
+        assert ade_common.draft([read(x) for x in ctrl_j]) == "do not merge yet", read
+    assert ade_common.screen_state([ade_common.screen_line(x) for x in ctrl_j])["state"] == "unsent_draft"
+    # Claude's box has a bottom rule: a draft started with Shift+Enter (an empty ❯ row, text under it) is still a draft
+    claude = ["⏺ Done.", "─" * 40, "❯ ", "  do not merge yet", "─" * 40, "  -- INSERT -- ⏵⏵ bypass permissions on"]
+    assert ade_common.draft(claude) == "do not merge yet"
+    assert ade_common.screen_state(claude)["state"] == "unsent_draft"
+
+
 def test_screen_state_agy_working_with_tip_checklist_and_status_bar():
     """Live agy TUI places tip lines, indented step checklists, and a bottom status bar under the spinner."""
     rule = "─" * 40

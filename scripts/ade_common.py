@@ -81,11 +81,14 @@ def flags(args):
 BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borders (Gemini, opencode)
 CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+")$', re.I)  # exact known placeholders only
+CODEX_FOOTER_RE = re.compile(r"\bContext \d+% left\b|\bfor shortcuts\b")  # Codex's status line and hint row, under its rule-less box
 
 
 def draft(lines):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
-    A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
+    A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty. A box with no
+    bottom rule under it (Codex's) has its indented footer right below (the status line, "← for agents · ? for
+    shortcuts"): those rows aren't the draft, the rest are, so a draft started with Ctrl+J still counts."""
     box = []
     for i, x in enumerate(lines):
         t = x.strip()
@@ -97,9 +100,10 @@ def draft(lines):
     if not box or MENU_ITEM_RE.match(box[-1][1]) or re.match(r"^>\s*\d\.", box[-1][1]):
         return ""
     parts = [box[-1][1][1:].strip()]
+    closed = any(CLOSE_RE.fullmatch(x.strip().replace(" ", "")) for x in lines[box[-1][0] + 1:])
     for x in lines[box[-1][0] + 1:]:
         t = x.strip()
-        if t.lower() == "? for shortcuts":
+        if t.lower() == "? for shortcuts" or not closed and CODEX_FOOTER_RE.search(t):
             continue  # Codex's passive footer is below its editor
         if CLOSE_RE.fullmatch(t.replace(" ", "")):
             break  # the box's bottom rule: Claude's footer (permission mode, status line) sits below it, not in the draft
