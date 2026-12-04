@@ -890,8 +890,18 @@ def test_unattended_fix_brief_defers_the_bundled_dont_push_lines_to_the_gate(bra
     r = _row(branch, step="ci_green", pipeline="failed")
     ws_state.observe(r)
     text = orchestrate.brief(r, ws_state.load("v"))
-    assert text.count("You have my OK to push") == 1 and "Skip any step below the note above rules out (it wins over this paragraph): run" in text
+    after = "Then: run" if picked else "Skip any step below the note above rules out (it wins over this paragraph): run"  # a picked top gate: dash's own
+    assert text.count("You have my OK to push") == 1 and after in text
     assert "Don't push, post, resolve or retry anything until I say so." not in text and "When I say so: run" not in text
+
+
+def test_a_picked_lower_threads_gate_doesnt_post(branch, gl_home, monkeypatch):
+    # "Push, draft replies": the bundled paragraph's `gate post` step defers to the gate's note instead of turning into "Then:"
+    monkeypatch.setattr(dash, "autorun", lambda: {"app": {"threads": 1}})
+    r = _row(branch, step="threads", todo_threads=["t1: rename x"])
+    ws_state.observe(r)
+    text = orchestrate.brief(r, ws_state.load("v"))
+    assert "don't post or resolve anything" in text and "Then: run" not in text and dash.DEFER + " run" in text
 
 
 def test_unattended_threads_brief_pushes_but_leaves_posting_to_the_user(branch, gl_home):

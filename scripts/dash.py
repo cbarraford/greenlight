@@ -222,6 +222,7 @@ AUTO = {
 FULL_SEND_AUTO = {"conflicts": 1, "ci": 1, "threads": 2, "verify": 1}  # AUTO's gate per kind for a full-send dispatch: push, post, record
 HOLD_RE = re.compile(r"\s*Don't push, post, resolve or retry anything until I say so\.")  # the prompts' own stop, which an auto run lifts
 AUTO_HEAD = "This run was started automatically by Greenlight; nobody is watching. "
+DEFER = "Skip any step below the note above rules out (it wins over this paragraph):"  # orchestrate.NO_PUSH_LINES says the same
 PUSH_RULE = (f" Before any push, run `python3 {greenlight.HERE / 'greenlight.py'} scan --workspace .` to refresh this workspace's goal "
              f"and MR, then `python3 {audit.HERE / 'audit.py'} gate push --execute` from its clean worktree. "
              "The gate audits and pushes the exact commit; use `--target <base branch>` for a nondefault target and do not run a separate git push. "
@@ -291,7 +292,8 @@ def _attach_auto(out, r, mr, mine, on_auto, stuck):
         if not (isinstance(g, int) and 0 <= g < max(1, len(AUTO[m["kind"]][1]))):
             continue
         if m["kind"] != "merge":  # the run's own gate, then audit.py's: the contracts before it pushes, the outbound scorer before it posts
-            body = HOLD_RE.sub("", m["prompt"]).replace("When I say so:", "Then:") if g else m["prompt"]  # gate 0 is "stop before push"
+            then = "Then:" if g == len(AUTO[m["kind"]][1]) - 1 else DEFER  # a lower gate ("Push, draft replies") rules out steps below it
+            body = HOLD_RE.sub("", m["prompt"]).replace("When I say so:", then) if g else m["prompt"]  # gate 0 is "stop before push"
             m["sha"], m["auto"] = mr.get("sha"), auto_prompt(m["kind"], g, body)
             continue
         tag = audit.ident(r, mr)
