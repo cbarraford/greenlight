@@ -376,6 +376,12 @@ def test_a_sibling_parked_on_the_user_holds_no_one(gl_home):
         with mock.patch.object(ws_state, "decision_records", lambda: [{"key": "@stuck:ver:q", "answered": 200, "choice": 0}]):
             acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
         assert acts["low"]["why"].startswith("deferred: hunk conflict with sibling ver")
+        # a model's question from before ver joined full send: its model judges it this tick, so low still waits
+        import fullsend
+        c["forks"][orchestrate.sig(ver)] |= {"provider": "haiku"}
+        ws_state.save(c)
+        fullsend.set_member(ver["path"], "ver", "ver", True, wid="id-ver", branch="ver")
+        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["why"].startswith("deferred: hunk")
 
 def test_parse_hunks_binary_and_malformed_recovery(repo):
     diff = "\n".join([

@@ -975,31 +975,44 @@ def _note_fleet_cap(acts, why, rows, cards):
                    cap=OPTS.get("max_concurrent_agents"), held=held)
 
 
-KEEP_VERDICT = ("user", "rule")  # a user's answer; a rule's: an interrupted launch, or "judged X didn't move it either"
+def fork_answer(v, records):
+    """The user's answer to a fork verdict's question, given since it was asked, or None."""
+    return next((d for d in records if v.get("ping_key") and d.get("key") == v["ping_key"]
+                 and d.get("answered") and d["answered"] >= v.get("ts", 0)), None)
 
 
 def stale_for_full_send(r, cached, answered):
     """The fork verdict is judged again by the full-send model: an unanswered 'ask the user' that another model made before
-    the workspace joined full send. Never a user's answer, a rule's verdict, or a non-agent step's gate. Once: the new one
-    is made after joining."""
-    if not cached or cached.get("choice") != FORK[-1] or answered or cached.get("provider") in KEEP_VERDICT or cached.get("awaiting_nonagent"):
+    the workspace joined full send. Never one the user answered, a rule's verdict (an interrupted launch, or "judged X
+    didn't move it either"), or a non-agent step's gate. Once: the new one
+    is marked rejudged (it keeps the question's key and time, so an answer to it still counts)."""
+    if (not cached or cached.get("choice") != FORK[-1] or answered or cached.get("provider") == "rule"
+            or cached.get("awaiting_nonagent") or cached.get("rejudged")):
         return False
     m = fullsend.entry(r)
     return bool(m) and (cached.get("ts") or 0) < (m.get("since") or 0)
 
 
+def rejudged(stale, v, ans):
+    """The full-send model's verdict on a stale question, keeping the question's key and time (answers to it still count);
+    None when the model didn't answer (an error, the local fallback): the one re-judge isn't spent, the next tick retries."""
+    if str(ans.get("provider") or "local").startswith(("local", "decide error")):
+        return None
+    v = v | {"rejudged": True, "ts": stale.get("ts") or v["ts"]}
+    if pk := stale.get("ping_key"):  # still unsure: the open question stays the one, done only if it really went out
+        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1] and bool(stale.get("done")) and pk in greenlight.pinged()}
+    return v
+
+
 def parked(r, cards, records):
     """An agent row parked on its 'ask the user' fork (asked, not released by an answer, not up for a full-send re-judge):
     it waits on the user, so its owed verifier isn't verifying anything a sibling should wait for."""
-    key = r.get("card")
-    if (r.get("next") or {}).get("owner") != "agent" or not key:
+    if not r.get("card"):
         return False
-    card = cards.get(key) or (ws_state.load(key) if ws_state.path(key).exists() else {})
-    v = (card.get("forks") or {}).get(sig(r)) or {}
+    v = ((cards.get(r["card"]) or ws_state.load(r["card"])).get("forks") or {}).get(sig(r)) or {}
     if not (v.get("done") and v.get("choice") == FORK[-1]):
         return False
-    answered = next((d for d in records if v.get("ping_key") and d.get("key") == v["ping_key"]
-                     and (d.get("answered") or 0) >= v.get("ts", 0)), None)
+    answered = fork_answer(v, records)
     return not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
 
 
@@ -1120,14 +1133,17 @@ def plan(rows, cards, judge=True):
             cached = card["forks"].get(s)
             if cached and cached.get("ping_key") and records is None:
                 records = ws_state.decision_records()
-            answered = next((d for d in records or [] if cached and d.get("key") == cached.get("ping_key")
-                             and d.get("answered", 0) and d["answered"] >= cached.get("ts", 0)), None)
+            answered = fork_answer(cached, records or []) if cached else None
             if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
                 cached = {**cached, "choice": FORK[0], "provider": "user", "done": False, "why": "the user chose dispatch again"}
             latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
             if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
                 why = f"greenlight's judged '{cached['choice']}' didn't move it either"  # never a silent stall
                 cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "ts": int(time.time())}
+            if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
+                cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}  # before it launched
+                if judge:
+                    set_fork(r["card"], s, cached, ws_state.fork_token(card))
             stale = None
             if stale_for_full_send(r, cached, answered):  # joined full send since: its model judges it, with the first why
                 stale, why, cached = cached, cached.get("why") or why, None
@@ -1143,8 +1159,9 @@ def plan(rows, cards, judge=True):
                 low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
                           "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
-                if stale and stale.get("ping_key"):  # its open question stays the one: resolved once it acts, never asked twice
-                    cached |= {"supersedes": stale["ping_key"]} if cached["choice"] != FORK[-1] else {"ping_key": stale["ping_key"], "done": True}
+                if stale and (cached := rejudged(stale, cached, ans)) is None:
+                    act(do="skip", why="the full-send model didn't answer; its question is judged again next tick")
+                    continue
                 if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
                     act(do="skip", why="card changed while judging; retry from the current situation")
                     continue
@@ -1961,6 +1978,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
             return [f"left {name}: workspace goal or link changed before launch"]
         if active_agent_blocks(latest, r, rate_limit_handoff):
             return [f"left {name}: an agent started before launch"]
+        if v and v.get("rejudged") and (ans := fork_answer(v, ws_state.decision_records())) and ans.get("choice") != 0:
+            return [f"left {name}: the user left it"]  # answered since the plan: their answer, not the re-judge, stands
         assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))  # durable intent before launch
         if assignment is False:
             return [f"left {name}: card assignment changed before launch"]
@@ -1978,7 +1997,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
                     done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
                     return done
-                if v and (old := v.get("supersedes")) and old in greenlight.pinged():
+                if v and v.get("rejudged") and (old := v.get("ping_key")) and old in greenlight.pinged():
                     greenlight.resolve(old, "full send: its model judged it again and acted")
                 if gate:
                     log({"ws": name, "mr": ref, "did": "local gate failed before verifier", "ok": False})
