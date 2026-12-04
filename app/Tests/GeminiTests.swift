@@ -325,11 +325,12 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     ask("call_R", "R?"); spin(3) { chief.count == 1 }
     v.onLive(.goAway)
     answer("R answer."); spin(3) { responses(n).count == 1 }
-    v.onLive(.turnDone); spin(0.2)
+    v.onLive(.turnDone); spin(1.3)  // past handleWait: only the cue it hasn't heard holds the move
+    let heldForReadCue = fake.seen.requests.count == reqsR && v.liveMoving
     v.onLive(.said("R answer."))
     spin(3) { fake.seen.requests.count > reqsR }
-    check("gemini: a move waiting on a reading's cue goes once it's heard, even after the turn's end (moved \(fake.seen.requests.count > reqsR))",
-          fake.seen.requests.count > reqsR && !v.liveMoving)
+    check("gemini: a move waiting on a reading's cue holds past handleWait, and goes once it's heard, even after the turn's end (held \(heldForReadCue), moved \(fake.seen.requests.count > reqsR))",
+          heldForReadCue && fake.seen.requests.count > reqsR && !v.liveMoving)
     spin(0.5)
 
     // the wait for a new handle runs out while a new call is open: that call's close (nothing said) waits for a handle anew
@@ -437,6 +438,40 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     spin(3) { fake.seen.requests.count > reqsC }
     check("gemini: with nothing read since its handle, a move needs no new one (\(ids(n)), moved \(fake.seen.requests.count > reqsC))",
           fake.seen.requests.count > reqsC && !v.liveMoving)
+    spin(0.5)
+
+    // a handle wait armed after one reading runs out during the next: the handle it has is from before that reading, so once
+    // it's said the move waits anew (never going at once with it)
+    v.handleWait = 1
+    n = fake.seen.frames.count
+    let reqsL = fake.seen.requests.count
+    ask("call_L1", "L1?"); spin(3) { chief.count == 1 }
+    answer("L1 answer."); spin(3) { responses(n).count == 1 }
+    v.onLive(.said("L1 answer.")); v.onLive(.turnDone); spin(0.2)
+    let armed = Date()
+    v.onLive(.goAway)  // all idle but the handle: its wait starts now
+    ask("call_L2", "L2?"); spin(3) { chief.count == 1 }
+    answer("L2 answer."); spin(3) { responses(n).count == 2 }
+    spin(max(0, 1.2 - Date().timeIntervalSince(armed)))  // the first wait has run out, mid-reading
+    v.onLive(.said("L2 answer.")); spin(0.3)
+    let heldAfterReading = fake.seen.requests.count == reqsL && v.liveMoving
+    spin(3) { fake.seen.requests.count > reqsL }
+    check("gemini: a handle wait that ran out during a later reading doesn't move it the moment that reading is said (\(ids(n)), held \(heldAfterReading), moved \(fake.seen.requests.count > reqsL))",
+          heldAfterReading && fake.seen.requests.count > reqsL && !v.liveMoving)
+    v.handleWait = 10
+    spin(0.5)
+
+    // told the connection ends while it's speaking: it moves only once it stops
+    n = fake.seen.frames.count
+    let reqsV = fake.seen.requests.count
+    ask("call_cap3", "captions off"); spin(3) { ids(n) == ["call_cap3/SILENT/last"] }
+    v.speaking = 1  // set by hand: the test has no audio output
+    v.onLive(.goAway); spin(0.5)
+    let heldWhileSpeaking = fake.seen.requests.count == reqsV && v.liveMoving
+    v.onLive(.interrupted); v.onLive(.turnDone)
+    spin(3) { fake.seen.requests.count > reqsV }
+    check("gemini: told the connection ends while it's speaking, it moves only once it stops (held \(heldWhileSpeaking), moved \(fake.seen.requests.count > reqsV))",
+          heldWhileSpeaking && fake.seen.requests.count > reqsV && !v.liveMoving)
     spin(0.5)
 
     // told the connection ends while you're talking: it waits for a pause (or the call for what you said), never cutting you off mid-sentence
