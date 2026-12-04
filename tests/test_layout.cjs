@@ -236,7 +236,7 @@ async function checkDashboard(browser) {
         ["#bar", "#bar .title", "#main", "#foot"]
       );
 
-      // Full send mode: the rows scroll in their own box, the log panel beside or under it
+      // Full send mode: the rows scroll in their own box, the log in a panel along the bottom, open and folded
       await page.click("#bar .seg button[data-view=fullsend]");
       await page.waitForTimeout(40);
       await page.click(".fsrow");
@@ -245,6 +245,13 @@ async function checkDashboard(browser) {
         `dashboard[fullsend ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
         ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsrow", ".fslog", ".fstile"]
       );
+      await page.click("#fs-logtog");
+      await assertLayoutInvariants(
+        page,
+        `dashboard[fullsend folded ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
+        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsrow", ".fslog", ".fsph"]
+      );
+      await page.click("#fs-logtog");  // open again for the next viewport
 
       // Switch back to Overview for next viewport
       await page.click("#bar .seg button:has-text('Overview')");
