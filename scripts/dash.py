@@ -2318,7 +2318,7 @@ def park(name, on):
         import peers  # noqa: PLC0415
         return {"error": f"no workspace {name}{peers.hint(name)}"}
     if not on and not greenlight.PARKED_RE.search(w.get("comment") or ""):
-        return {"error": f"{name} isn't parked by hand: greenlight parked it while it waits, and brings it back when the wait ends"}
+        return {"error": f"{name} has no (parked) in its goal: nothing to unpark (one greenlight parked while it waits comes back by itself)"}
     goal = " ".join(greenlight.PARKED_RE.sub("", w.get("comment") or "").split())
     goal = f"{goal} (parked)".strip() if on else goal
     greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)

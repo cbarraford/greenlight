@@ -148,6 +148,14 @@ def test_plan_guards_destructive_ambiguous_and_broad(dwim_env):
     assert "more than the fast path" in _plan("fix ci on the red ones", many)["why"]
     assert _plan("a" * 400)["route"] == "chief"
     assert _plan("hold #42", focus=None, source="bogus")["source"] == "chat"
+    # one greenlight parked while it waits (on another MR) can still be named: hold it on the fast path; a park by hand can't
+    waits = [*BOARD, _puck("stacked", 47, goal="Theme tokens", pipeline="failed", moves=["ci"], hidden=True, auto_parked=True,
+                           action="waiting on #46 to merge first")]
+    r = _plan("hold stacked", waits)
+    assert r["route"] == "direct" and [a["ws"] for a in r["actions"]] == ["stacked"], r
+    assert _plan("hold #47", waits)["route"] == "direct"
+    assert "named workspace is parked" in _plan("hold old-thing", waits)["why"]
+    assert "stacked" not in [a["ws"] for a in _plan("fix ci on the red ones", waits).get("actions", [])]  # unnamed: it stays parked
 
 
 def test_plan_with_system_one_and_fallbacks(dwim_env):

@@ -272,7 +272,7 @@ assert parked("", True) == "(parked)"
 # unpark on a workspace greenlight parked by itself (no "(parked)" in its goal) is refused, and writes nothing
 with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName": "ws", "worktreeId": "w1", "comment": "Merge !5131"}, {})}), \
         mock.patch.object(dash.greenlight, "orca") as o:
-    assert "isn't parked by hand" in dash.park("ws", False)["error"] and not o.called
+    assert "nothing to unpark" in dash.park("ws", False)["error"] and not o.called
 # auto-park: waiting on another MR or a pause in the goal parks it; never one that needs you
 assert dash.auto_parked(row(owner="dependency", step="merge"), {})
 assert dash.auto_parked({"next": {"owner": "parked", "step": "parked", "auto": True}, "agent": {}}, {})

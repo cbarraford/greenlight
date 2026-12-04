@@ -250,11 +250,12 @@ def structural(g, pucks, focus):
     """The workspaces the names, #refs, "this" and status words leave (before the free words are read), or (None, why)."""
     verb = g["verbs"][0] if g["verbs"] else None
     if verb != "unpark" and (g["names"] or g["refs"]):
-        hidden = [p for p in pucks if p.get("hidden") and (not g["names"] or p.get("name") in g["names"])
+        hidden = [p for p in pucks if p.get("hidden") and not p.get("auto_parked") and (not g["names"] or p.get("name") in g["names"])
                   and (not g["refs"] or (p.get("mr") or {}).get("iid") in g["refs"])]
         if hidden:
             return None, "an explicitly named workspace is parked"
-    pool = [p for p in pucks if verb == "unpark" or "parked" in g["filters"] or not p.get("hidden")]
+    named = bool(g["names"] or g["refs"])  # one greenlight parked while it waits can still be named: hold it, fix its CI
+    pool = [p for p in pucks if verb == "unpark" or "parked" in g["filters"] or not p.get("hidden") or (named and p.get("auto_parked"))]
     if g["names"]:
         pool = [p for p in pool if p.get("name") in g["names"]]
     if g["refs"]:
