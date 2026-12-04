@@ -28,7 +28,9 @@ def test_verify_cli_takes_a_grade_file_whose_defects_are_objects(tmp_path, capsy
                                           {"problem": "lost turn", "location": "chat.py:5", "cause": "no lock"}, "plain string", "",
                                           {"severity": "major", "title": "wrong total", "location": "b.py", "line": 87,
                                            "expected": 10, "actual": 100, "fix": "  ", "introduced": False},
-                                          {"sev": "minor", "what": "chip overlaps", "probe": "narrow window"}],
+                                          {"sev": "minor", "what": "chip overlaps", "probe": "narrow window"},
+                                          {"severity": "minor", "detail": "chip clips", "location": "a.js"},
+                                          {}, {"description": [], "note": None, "fix": "  "}],
                               "unproven": ["Native app view", {"description": "live merge"}]}))
     greenlight.verify_cli(["acme/graded", "3", "auto", "--sha", "abc1234", "--grade-file", str(gf), "--defect", "  cli one  "])
     r = greenlight.verifications()["acme/graded#3"]
@@ -36,7 +38,7 @@ def test_verify_cli_takes_a_grade_file_whose_defects_are_objects(tmp_path, capsy
                             '{"note": "no description"}', "blank description", "major: stale card (app/x.js) — fix: redraw",
                             "lost turn (chat.py:5) — cause: no lock", "plain string",
                             "major: wrong total (b.py) — line: 87 — expected: 10 — actual: 100 — introduced: false",
-                            "minor: chip overlaps — probe: narrow window", "cli one"]
+                            "minor: chip overlaps — probe: narrow window", 'minor: {"detail": "chip clips"} (a.js)', "cli one"]
     assert r["unproven"] == ["Native app view", "live merge"] and r["grade"]["average"] == 4.25
     assert json.loads(capsys.readouterr().out)["sha"] == "abc1234"
 

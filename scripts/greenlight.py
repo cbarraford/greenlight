@@ -1237,17 +1237,20 @@ def waivable(defects, unproven):
 def _note_line(x):
     """A defect or gap as one line: a grade file may hold objects, not strings, and each verifier picks its own keys.
     `severity: text (place) — key: value …`: text is the first of description/summary/problem/title/what, and every
-    other non-blank field follows, so nothing (repro, expected/actual, introduced) is lost. No text: the object's JSON."""
+    other non-blank field follows, so nothing (repro, expected/actual, introduced) is lost. No text: the other fields' JSON,
+    still behind the severity (`blocking_defects` reads `minor:` there). An object with nothing in it is no defect."""
     if not isinstance(x, dict):
         return str(x or "").strip()
-    f = {k: v.strip() if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for k, v in x.items() if v is not None}
+    f = {k: v.strip() if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+         for k, v in x.items() if v not in (None, "", [], {})}
     f = {k: v for k, v in f.items() if v}
-    body = next((f.pop(k) for k in ("description", "summary", "problem", "title", "what") if k in f), None)
-    if body is None:
-        return json.dumps(x, sort_keys=True)
-    sev = f.pop("severity", None) or f.pop("sev", None)
+    sev = f.pop("severity", None) or f.pop("sev", None)  # ponytail: a second alias stays as a trailing field, never lost
     where = f.pop("location", None) or f.pop("file", None)
-    return " ".join(p for p in (sev and f"{sev}:", body, where and f"({where})", *(f"— {k}: {v}" for k, v in f.items())) if p)
+    body = next((f.pop(k) for k in ("description", "summary", "problem", "title", "what") if k in f), None)
+    rest = [f"— {k}: {v}" for k, v in f.items()]
+    if body is None and f:
+        body, rest = json.dumps({k: x[k] for k in f}, sort_keys=True, ensure_ascii=False), []
+    return " ".join(p for p in (sev and f"{sev}:", body, where and f"({where})", *rest) if p)
 
 
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
