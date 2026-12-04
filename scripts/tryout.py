@@ -1387,6 +1387,7 @@ def _record_tryout_result(record_target: str, sha: str, tier: str, chosen_host: 
         scenarios=src.get("scenarios") or (), telemetry=src.get("telemetry"),
         comparisons=src.get("comparisons") or (), provider=str(src.get("provider") or ""),
         workspace=workspace, required_gates=src.get("required_gates") or bundle.get("required_gates"),
+        docs_fasttrack=bool(grade_rep and grade_rep.get("docs_fasttrack") is True),  # grade_bundle's own, in this process
     )
 
 

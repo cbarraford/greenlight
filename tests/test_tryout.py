@@ -636,13 +636,13 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     # run_tryout local + --compare-base + --grade + --record
     fake_plan = {
         "tier": "python", "tiers": ["python"], "needs_mac": False, "ux_required": False,
-        "required_gates": ["lint"], "required_dimensions": ["goal_fit", "surface_realism", "ergonomics", "proof_completeness"],
+        "required_gates": ["lint", "test-py"], "required_dimensions": ["goal_fit", "surface_realism", "ergonomics", "proof_completeness"],
         "cwd": str(repo), "sha": "abc1234567", "base": "origin/main", "host": "local",
         "files": ["scripts/tryout.py"], "scenarios": [],
     }
     loc_res = {
         "ok": True, "tier": "python", "runner": "local",
-        "gates": [{"name": "lint", "ok": True}], "screenshots": [str(run_out / "screenshots" / "dashboard-dark-1280x820.png")],
+        "gates": [{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}], "screenshots": [str(run_out / "screenshots" / "dashboard-dark-1280x820.png")],
         "defects": [], "unproven": [], "telemetry": {},
         "scores": {"goal_fit": 4.5, "surface_realism": 4.5, "ergonomics": 4.5, "proof_completeness": 4.5},
     }

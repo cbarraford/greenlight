@@ -160,3 +160,42 @@ def test_tier_gates_match_the_diff_classifier(tier, gates):
     if tier:  # a one-file diff at that tier asks for at least these
         f = {"docs": "README.md", "python": "scripts/x.py", "swift": "app/Sources/X.swift", "macos": "Pkg/X.swift"}[tier]
         assert set(gates) <= set(vg.classify_diff([f])["required_gates"])
+
+
+def test_a_declared_list_never_drops_the_tiers_make_targets():
+    g = grade(gates=PY_GATES[:1], required_gates=["lint"])  # python, test-py never ran: the file can't wave it off
+    assert g["verdict"] == "uncertain" and g["missing_gates"] == ["test-py"]
+    g = grade(gates=[*PY_GATES, {"name": "custom", "ok": True}], required_gates=["custom"])
+    assert g["verdict"] == "pass" and g["required_gates"] == ["lint", "test-py", "custom"]
+
+
+def test_tryout_record_keeps_a_docs_fasttrack_pass(gl_home):
+    import tryout
+    bundle = {"ok": True, "tier": "docs", "runner": "local", "gates": [{"name": "lint", "ok": True}], "required_gates": ["lint"],
+              "diff_files": ["README.md"], "defects": [], "unproven": []}
+    rep = vg.grade_bundle(bundle)
+    assert rep["verdict"] == "pass" and rep["docs_fasttrack"] is True
+    rec = tryout._record_tryout_result("acme/docs#3", "abcdef1", "docs", "local", bundle, rep)
+    assert rec["verdict"] == "pass"
+    code = {**bundle, "diff_files": ["scripts/x.py"], "tier": "python"}  # not pure docs: no fast-track, and no scores
+    rep = vg.grade_bundle(code, decide_mod=type("D", (), {"batch": staticmethod(lambda *a: {})})())
+    assert rep["docs_fasttrack"] is False
+    assert tryout._record_tryout_result("acme/docs#4", "abcdef1", "python", "local", code, rep)["verdict"] == "uncertain"
+
+
+def test_minor_tags_and_a_minor_defect_with_a_waived_gap(gl_home, monkeypatch):
+    for d in ("nitpick: rename x", "low: spacing", "Cosmetic: 1px", "trivial - typo"):
+        assert grade(defects=[d])["verdict"] == "pass", d
+    monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": ["no macos vm"]})
+    kw = {"scores": SCORES, "gates": PY_GATES, "tier": "python", "unproven": ["no macOS VM"], "trigger_microtick": False}
+    assert greenlight.verify_record("acme/w", 1, "auto", sha="abcdef1", defects=["minor: copy"], **kw)["verdict"] == "pass"
+    assert greenlight.verify_record("acme/w", 2, "auto", sha="abcdef1", defects=["major: crash"], **kw)["verdict"] == "fail"
+
+
+def test_the_grade_files_tier_beats_the_flag(gl_home):
+    gf = gl_home / "g.json"  # python needs test-py: --tier docs must not shrink that to lint
+    gf.write_text(json.dumps({"tier": "python", "gates": PY_GATES[:1]}))
+    greenlight.verify_cli(["acme/t", "1", "auto", "--sha", "abcdef1", "--tier", "docs", "--grade-file", str(gf),
+                           *(f"--score={d}=5" for d in DIMS)])
+    r = greenlight.verifications()["acme/t#1"]
+    assert r["verdict"] == "uncertain" and r["tier"] == "python" and r["grade"]["missing_gates"] == ["test-py"]

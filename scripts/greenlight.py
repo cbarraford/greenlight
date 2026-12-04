@@ -1196,12 +1196,13 @@ def _emit_verify_diag(project, iid, rec):
 
 
 def waivable(defects, unproven):
-    """The unproven gaps, when there's no defect and every gap matches a regex in config.json's verify.waivers (default
+    """The unproven gaps, when there's no defect but minor ones and every gap matches a regex in config.json's verify.waivers (default
     none: an environment gap you accept, like "no macOS VM"); else []."""
     v = CONFIG.get("verify") if isinstance(CONFIG.get("verify"), dict) else {}
     w = v.get("waivers")
     pats = [p for p in w if isinstance(p, str) and p] if isinstance(w, list) else []  # a bare string waives nothing
-    if defects or not unproven or not pats:
+    import verify_grade  # noqa: PLC0415 - as _build_verify_rec
+    if verify_grade.blocking_defects(defects) or not unproven or not pats:
         return []
     try:
         return list(unproven) if all(any(re.search(p, u, re.I) for p in pats) for u in unproven) else []
@@ -1390,7 +1391,7 @@ def verify_cli(args):
         unproven=[*(gf.get("unproven") or ()), *a.unproven],
         screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
         scores=scores, gates=gf.get("gates"),
-        tier=a.tier or str(gf.get("tier") or ""),
+        tier=str(gf.get("tier") or "") or a.tier,  # the grade file's tier wins: --tier can't shrink the gates it requires
         runner=a.runner or str(gf.get("runner") or ""),
         scenarios=gf.get("scenarios") or (),
         telemetry=gf.get("telemetry"),

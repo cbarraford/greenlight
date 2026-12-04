@@ -91,7 +91,8 @@ DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
 TIERS = frozenset({"docs", "python", *UI_TIERS})
-_MINOR_RE = re.compile(r"\W*(?:minor|nit)\b", re.I)
+MAKE_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui", "macos-test", "macos-snap"})
+_MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\b", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
@@ -166,7 +167,7 @@ def tier_gates(tier: str) -> list[str]:
 
 
 def blocking_defects(defects: Any) -> list[str]:
-    """Defects that block a pass: every one not explicitly marked `minor` or `nit` (untagged ones count as major)."""
+    """Defects that block a pass: every one not marked minor (`minor`, `nit`, `low`, `cosmetic`, `trivial`); untagged ones count as major."""
     return [d for d in (str(x).strip() for x in (defects or ())) if d and not _MINOR_RE.match(d)]
 
 
@@ -339,8 +340,10 @@ def evaluate_grade(
     req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (tier in UI_TIERS and d["key"] == "ux_craft")]
     missing_dims = [k for k in req_dims if k not in norm_scores]
     declared = [str(g).strip() for g in (required_gates or ()) if str(g).strip()]
-    req_gates = list(dict.fromkeys(declared)) or tier_gates(tier)
     ran = {g["name"] for g in norm_gates}
+    # a declared list can name another producer's checks (web_env, bughunt) but never drop the tier's own make targets
+    floor = tier_gates(tier) if not declared or (ran | set(declared)) & MAKE_GATES else []
+    req_gates = list(dict.fromkeys([*floor, *declared]))
     missing_gates = [g for g in req_gates if g not in ran]
     computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
                                          req_gates, missing_gates, th, docs_fasttrack and tier == "docs" and not vals)
@@ -454,6 +457,7 @@ def grade_bundle(
         "runner": str(bundle.get("runner") or "local"),
         "provider": provider or ("local" if uncalibrated else "manual"),
         "uncalibrated": uncalibrated,
+        "docs_fasttrack": docs_fasttrack,  # in-process callers pass it on to verify_record; the CLI never reads it
         "scenarios": bundle.get("scenarios") or [],
         "telemetry": bundle.get("telemetry") or {},
         "screenshots": bundle.get("screenshots") or [],

@@ -619,6 +619,8 @@ Score each dimension from 1.0 to 5.0 (floor >= {PATCH_FLOOR}, ship bar >= {PATCH
 - `safety`: Stdlib-only Python, safe subprocess/JS/Swift handling, no PII/secrets or regressions.
 {"- `ux_craft`: Visual/layout craft, light/dark token parity, accessibility, and zero UI regressions." if "ux_craft" in req_dims else ""}
 
+Start every defect with `major:` or `minor:`; any defect not marked minor blocks the pass. List none if there are none.
+
 Respond with a single fenced ```review-json``` block:
 ```review-json
 {{
@@ -626,7 +628,7 @@ Respond with a single fenced ```review-json``` block:
   "scores": {{
     {dims_json}
   }},
-  "defects": [],
+  "defects": ["major: <a defect that must be fixed>", "minor: <a nit that needn't block>"],
   "feedback": "Concise actionable repair instructions if not pass",
   "summary": "1-2 sentence assessment"
 }}
