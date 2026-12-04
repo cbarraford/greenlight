@@ -2320,11 +2320,19 @@ const FS_FILTER = {all: ["All", () => true], chief: ["Chief's calls", e => e.kin
   ci: ["CI and review", e => ["verify", "rereview", "drift", "steward", "merge", "cmd"].includes(e.kind)]};
 const FS_GLYPH = {decided: "spark", dispatch: "working", merge: "merge", verify: "verify", full_send: "bolt", attempt: "refresh", rereview: "review", drift: "alert", cmd: "terminal", steward: "flag"};
 const newest = xs => xs.filter(e => e && typeof e === "object").sort((a, b) => num(b.ts) - num(a.ts));
+function modelLabel(id){  // claude-opus-5-5 → Opus 5.5, gpt-6-astra → GPT 6 Astra, codex:gpt-6 → GPT 6: as fullsend.py's label()
+  const out = [];
+  for (const w of String(id).split(":").pop().replace(/^claude-/, "").split("-")) {
+    if (/^\d+$/.test(w) && out.length && /^[\d.]+$/.test(out[out.length - 1])) out[out.length - 1] += "." + w;
+    else if (w) out.push(w === "gpt" ? "GPT" : /^\d/.test(w) ? w : w[0].toUpperCase() + w.slice(1));
+  }
+  return out.join(" ") || String(id);
+}
 function fsEntry(e, ws){  // one line of a full-send log: when, what kind, what happened, who did it, how long it took
   const bad = e.ok === false, g = bad ? "crashed-fill" : Object.hasOwn(FS_GLYPH, e.kind) ? FS_GLYPH[e.kind] : "done";
   const when = num(e.ts) ? ago(Math.max(0, Date.now() / 1000 - num(e.ts)) / 3600) : "";
   const p = e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
-  const meta = [e.agent ? (Object.hasOwn(HARNESS, e.agent) ? HARNESS[e.agent] : String(e.agent)) : null, e.model ? String(e.model) : null,
+  const meta = [e.agent ? (Object.hasOwn(HARNESS, e.agent) ? HARNESS[e.agent] : String(e.agent)) : null, e.model ? modelLabel(e.model) : null,
     e.effort ? String(e.effort) : null, p != null ? `${p}% sure` : null, e.step ? STEP_NAMES[e.step] || String(e.step) : null].filter(Boolean);
   return h("li", {class: "fse" + (bad ? " err" : ""), "data-kind": String(e.kind || "")},
     h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when),

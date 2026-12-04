@@ -1165,7 +1165,10 @@ test("full send: a selected row shows its log, with times, models and how sure C
   assert.deepEqual(rows.map(r => r[0]), ["attempt", "verify", "decided", "agent_done", "dispatch"], "not newest first");
   assert.equal(rows[1][3], "4m"); assert.equal(rows[3][3], "1h 12m");
   assert.equal(rows[2][2], "91% sure");
-  assert.equal(rows[3][2], "Claude Code · claude-opus-5-5 · CI pending");
+  assert.equal(rows[3][2], "Claude Code · Opus 5.5 · CI pending", "the log shows the model's name, not its raw id");
+  assert.deepEqual(await page.evaluate(() => ["claude-opus-5-5", "gpt-6-astra", "gpt-6.2-sol", "codex:gpt-6", "gemini-4-neon-medium",
+      "agy:claude-opus-5-5-low", "codex"].map(modelLabel)),
+    ["Opus 5.5", "GPT 6 Astra", "GPT 6.2 Sol", "GPT 6", "Gemini 4 Neon Medium", "Opus 5.5 Low", "Codex"]);
   assert.equal(rows[0][1], "<img src=x onerror=alert(1)> retrying", "the summary went in as markup");
   assert.equal(await page.locator(".fslog img").count(), 0);
   assert.equal(await page.locator(".fse.err").count(), 1, "a failure isn't marked");
