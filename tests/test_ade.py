@@ -323,6 +323,9 @@ def test_claude_in_a_narrow_pane_waiting_on_its_background_shells_is_working(gl_
         assert ade_basement.state("✳ Sleep", live, "claude") == "working"
         assert ade_common.agent_state(live, "claude")["state"] == "working"
     assert not ade_common.bg_shells(_NARROW_ENDED_40, 0)
+    # the user spoke after that turn: its "still running" row is history, not the live shells
+    spoke = [*_NARROW_40[:4], "❯ thanks", "⏺ You're welcome.", *_NARROW_40[4:]]
+    assert not ade_common.bg_shells(spoke, 0)
     assert ade_basement.state("✳ Sleep", _NARROW_ENDED_40, "claude") == "done"
     with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.9, "probs": {}, "provider": "local"}):
         assert ade_common.agent_state(_NARROW_ENDED_40, "claude")["state"] == "finished"
@@ -354,6 +357,12 @@ def test_claude_waiting_on_its_background_shells_is_working(gl_home):
     assert ade_common.bg_shells(no_row, 0) and not ade_common.bg_shells(no_row, 2 * h) and not ade_common.bg_shells(no_row, 24 * h)
     drafted = [("❯ how are the runs looking?" if r == "❯ " else r) for r in no_row]
     assert not ade_common.bg_shells(drafted, 2 * h)
+    # mid-turn (a spinner over the box) with the chip: plain working, never a shells clock keyed on its ticking seconds
+    before = (gl_home / "bg-shells.json").read_text()
+    for sec in range(3):
+        spin = [live[0], f"✶ Cooking… ({sec + 5}s · esc to interrupt)", *live[2:]]
+        assert not ade_common.bg_shells(spin, 0)
+    assert (gl_home / "bg-shells.json").read_text() == before
     stored = (gl_home / "bg-shells.json").read_text()
     assert "Cooked" not in stored and "widgets" not in stored  # hashes only, never screen text
     # the chip only counts under the box, and a subagent tray's "waiting on 1 shell" isn't it

@@ -491,6 +491,10 @@ def test_codex_empty_box_over_its_footer_is_not_a_draft():
         assert ade_common.agent_state([ade_common.screen_line(x) for x in screen], "codex")["state"] == "finished"
     typed = [*screen[:3], "\x1b[1m›\x1b[0m do not merge yet", *screen[4:]]  # typed text is not dim: still a draft
     assert ade_common.screen_state([ade_common.screen_line(x) for x in typed])["state"] == "unsent_draft"
+    # Claude's box has a bottom rule: a draft started with Shift+Enter (an empty ❯ row, text under it) is still a draft
+    claude = ["⏺ Done.", "─" * 40, "❯ ", "  do not merge yet", "─" * 40, "  -- INSERT -- ⏵⏵ bypass permissions on"]
+    assert ade_common.draft(claude) == "do not merge yet"
+    assert ade_common.screen_state(claude)["state"] == "unsent_draft"
 
 
 def test_screen_state_agy_working_with_tip_checklist_and_status_bar():
