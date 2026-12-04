@@ -759,6 +759,96 @@ test("after a restart, a restored tab whose workspace was listed before and is g
   assert.equal(JSON.parse(await again.evaluate(() => snap())).tabs[0].listed, true, "a listed tab's flag saves with the layout");
   assert.deepEqual(again._errs, []); await again.close();
 });
+test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–9 and the saved layout follow; other sets keep their places", async page => {
+  page = await boot(page.context().browser(), null, "?side=1");  // sidebar already open: no slide moving the strip while it's measured
+  await page.evaluate(() => {  // fix-login's set: a1 a2 a3, with sidebar's tab between a1 and a2 in tabs
+    newTab("/w/fix-login"); cur.name = "a1"; newTab("/w/sidebar"); cur.name = "b1"; newTab("/w/fix-login"); cur.name = "a2"; newTab(); cur.name = "a3"; render() });
+  const names = () => page.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
+  const side = () => page.$$eval(".tm .wn", n => n.map(e => e.textContent).filter(t => /^[ab]\d$/.test(t)));
+  const order = () => page.evaluate(() => tabs.map(t => t.name).filter(Boolean));
+  const at = async name => { const b = await page.$(`#tabs .tab:has(.nm:text-is("${name}"))`), r = await b.boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2, r] };
+  const drag = async (from, x, mid, dy = 0) => { const [fx, fy] = await at(from); await page.mouse.move(fx, fy); await page.mouse.down(); await page.mouse.move(x, fy + dy, {steps: 12});
+    if (mid) await mid(); await page.mouse.up() };
+  const inTerm = () => page.evaluate(() => new Promise(r => setTimeout(() => r(!!document.activeElement?.closest("#stage")), 0)));
+  assert.deepEqual(await names(), ["a1", "a2", "a3"]);
+  const [, , last] = await at("a3");
+  await drag("a1", last.x + last.width - 4, async () => {
+    assert.equal(await page.$eval("#tabs .tab.drag .nm", e => e.textContent), "a1", "the dragged tab is lifted (elevation 1)");
+    assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a1", "dragging an inactive tab activates it immediately");
+    assert.notEqual(await page.$eval("#tabs .tab.drag", e => getComputedStyle(e).backgroundColor), "rgba(0, 0, 0, 0)", "dragged tab keeps solid surface background");
+  }, 24);
+  assert.deepEqual(await names(), ["a2", "a3", "a1"], "a1 dropped at the end (even off-row)");
+  assert.equal(await page.$$eval("#tabs .tab.drag", b => b.length), 0, "dropped: no tab stays lifted");
+  assert.deepEqual(await side(), ["b1", "a2", "a3", "a1"], "the sidebar shows the same order");
+  assert.deepEqual(await order(), ["a2", "b1", "a3", "a1"], "only the set's own slots in tabs move: b1 keeps its place");
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a1", "the dragged tab is the one you're on");
+  assert.equal(await inTerm(), true, "terminal keeps keyboard focus after L->R drop");
+  assert.match(await page.$eval("#tabs .tab.on", b => b.title), /⌘3/, "⌘1–9 tooltips follow the strip");
+  await page.keyboard.press("Meta+1"); assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a2", "⌘1 switches to the new first tab");
+  await page.keyboard.press("Meta+3"); assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a1", "⌘3 switches to the new third tab");
+  const [, , first] = await at("a2");
+  await drag("a1", first.x + 4); assert.deepEqual(await names(), ["a1", "a2", "a3"], "and back to the front");
+  assert.equal(await inTerm(), true, "terminal keeps keyboard focus after R->L drop");
+  // inactive tab dragged R->L (insertBefore moves the dragged node itself): still activates and focuses terminal
+  const [, , a1r] = await at("a1");
+  await drag("a3", a1r.x + 4);
+  assert.deepEqual(await names(), ["a3", "a1", "a2"], "inactive a3 dragged R->L to front");
+  assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a3", "inactive R->L drag still activates the dragged tab");
+  assert.equal(await inTerm(), true, "terminal keeps keyboard focus after inactive R->L drag");
+  // opening an overlay (⌘J) while pressing an inactive tab cancels the pending drag without stealing focus
+  const [a1x, a1y] = await at("a1");
+  await page.mouse.move(a1x, a1y); await page.mouse.down(); await page.keyboard.press("Meta+j");
+  await page.mouse.move(a1x + 80, a1y, {steps: 6}); await page.mouse.up();
+  assert.equal(await page.evaluate(() => !$("pal").hidden && document.activeElement?.id === "pq"), true, "⌘J palette keeps focus; pending drag cancelled");
+  assert.deepEqual(await names(), ["a3", "a1", "a2"], "order unchanged when palette cancelled drag");
+  await page.keyboard.press("Escape");
+  const [a2x, a2y] = await at("a2");  // a press that barely moves is a click: it selects, nothing moves
+  await page.mouse.move(a2x, a2y); await page.mouse.down(); await page.mouse.move(a2x + 2, a2y); await page.mouse.up();
+  assert.deepEqual(await names(), ["a3", "a1", "a2"]); assert.equal(await page.$eval("#tabs .tab.on .nm", e => e.textContent), "a2");
+  // save and restore the REORDERED order (different from initial ["a1", "b1", "a2", "a3"])
+  const st = await lastSave(page);
+  assert.deepEqual(st.tabs.map(t => t.name).filter(Boolean), ["a3", "b1", "a1", "a2"], "the layout saves the reordered order");
+  const again = await boot(page.context().browser(), st);
+  await again.evaluate(() => show(tabs.find(t => t.name === "a2")));
+  assert.deepEqual(await again.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent)), ["a3", "a1", "a2"], "restored in the reordered order");
+  assert.deepEqual(await again.$$eval(".tm .wn", n => n.map(e => e.textContent).filter(t => /^[ab]\d$/.test(t))), ["b1", "a3", "a1", "a2"], "restored sidebar keeps the reordered order");
+  // a tab switch mid-drag (⌘1) keeps the drag going: the dragged tab is no longer .on but keeps its own lift (.tab.drag's surface + e1)
+  const [a1cx, a1cy] = await at("a1");
+  await page.mouse.move(a1cx, a1cy); await page.mouse.down(); await page.mouse.move(a1cx + 6, a1cy + 24, {steps: 4});
+  await page.keyboard.press("Meta+1");
+  const lift = await page.evaluate(() => { const d = $("tabs").querySelector(".tab.drag"), o = $("tabs").querySelector(".tab.on"), cs = d && getComputedStyle(d);
+    return !d ? "drag cancelled" : {on: d.classList.contains("on"), bg: cs.backgroundColor === getComputedStyle(o).backgroundColor, shadow: cs.boxShadow !== "none"} });
+  await page.mouse.up();
+  assert.deepEqual(lift, {on: false, bg: true, shadow: true}, "an inactive dragged tab still wears the surface fill and elevation 1");
+  assert.deepEqual(await names(), ["a3", "a1", "a2"], "a drag that never passes a midpoint moves nothing");
+  await page.keyboard.press("Meta+3");  // a2 active again for the × check at the end
+  const ov = await boot(page.context().browser(), null, "?side=1");  // an overflowing strip
+  await ov.evaluate(() => { for (let i = 1; i <= 14; i++) { newTab("/w/fix-login"); cur.name = `t${i}` } render() });
+  // a tab pressed inside the left edge zone of a scrolled strip and nudged right doesn't auto-scroll toward the left edge
+  const ovNames = () => ov.$$eval("#tabs .tab .nm", n => n.map(e => e.textContent));
+  const before = await ovNames(), nb = await ov.evaluate(() => { const bar = $("tabs"), t5 = bar.querySelectorAll(".tab")[4]; bar.scrollLeft += t5.getBoundingClientRect().left - bar.getBoundingClientRect().left; const r = bar.getBoundingClientRect();
+    return {x: r.left + 12, y: r.top + r.height / 2, sl: bar.scrollLeft, hit: !!document.elementFromPoint(r.left + 12, r.top + r.height / 2)?.closest(".tab")} });
+  assert.ok(nb.sl > 0 && nb.hit, "the strip is scrolled and the press lands on a tab");
+  await ov.mouse.move(nb.x, nb.y); await ov.mouse.down(); await ov.mouse.move(nb.x + 6, nb.y, {steps: 3}); await ov.waitForTimeout(300); await ov.mouse.up();
+  assert.deepEqual(await ovNames(), before, "a nudge away from the edge zone moves nothing");
+  assert.equal(await ov.evaluate(() => $("tabs").scrollLeft), nb.sl, "and nothing scrolls");
+  // dragging a tab to the left edge auto-scrolls to the start and keeps it in view
+  await ov.evaluate(() => { $("tabs").scrollLeft = $("tabs").scrollWidth });
+  const t14b = await (await ov.$('#tabs .tab:has(.nm:text-is("t14"))')).boundingBox();
+  const barB = await (await ov.$("#tabs")).boundingBox();
+  await ov.mouse.move(t14b.x + t14b.width / 2, t14b.y + t14b.height / 2); await ov.mouse.down();
+  await ov.mouse.move(barB.x + 6, t14b.y + t14b.height / 2, {steps: 10});
+  await ov.waitForFunction(() => $("tabs").querySelector(".tab .nm")?.textContent === "t14", null, {timeout: 3000});
+  await ov.mouse.up();
+  const vis = await ov.evaluate(() => { const b = $("tabs").getBoundingClientRect(), t = $("tabs").querySelector(".tab.on").getBoundingClientRect();
+    return t.left >= b.left - 1 && t.right <= b.right + 1 && $("tabs").querySelector(".tab .nm").textContent === "t14" });
+  assert.equal(vis, true, "overflow drag to left edge auto-scrolls t14 to first and keeps it in view");
+  assert.deepEqual(ov._errs, []); await ov.close();
+  await page.click("#tabs .tab.on .x"); assert.deepEqual(await names(), ["a3", "a1"], "× still closes");
+  assert.deepEqual(page._errs, []); assert.deepEqual(again._errs, []);
+  await again.close(); await page.close();
+});
+
 test("the layout saves (splits by session) and a fresh page restores the same sessions", async page => {
   await page.click("#tree .ws:has-text('sidebar')");
   await page.keyboard.press("Meta+d");

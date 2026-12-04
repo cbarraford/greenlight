@@ -143,7 +143,7 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 #tabs{display:flex;align-items:center;gap:4px;flex:1;min-width:0;height:100%;padding-left:8px;overflow-x:auto;scrollbar-width:none} #tabs::-webkit-scrollbar{display:none}  /* many tabs scroll; none shrinks past its name */
 .tab{position:relative;display:flex;align-items:center;gap:8px;flex:0 1 200px;min-width:96px;height:28px;box-sizing:border-box;padding:0 2px 0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:500 var(--fs-lbl)/16px var(--font);text-align:left;cursor:default}
 .tab:hover{background:var(--fill);color:var(--fg)}
-.tab.on{background:var(--surface);color:var(--fg);box-shadow:var(--e1)}
+.tab.on,.tab.drag{background:var(--surface);color:var(--fg);box-shadow:var(--e1)}  /* §10.6: active and dragged tabs get elevation 1; others reorder instantly, no slide */
 .tab .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tab .nm.busy{color:var(--faint)}
 .tab input,.tm input{flex:1;min-width:0;height:24px;padding:0 6px;border:0;border-radius:var(--r-xs);background:var(--sunken);color:var(--fg);font:inherit;outline:0;box-shadow:inset 0 0 0 1px var(--focus)}
@@ -1646,11 +1646,61 @@ function patchKeyed(parent, next){
   });
   syncChildren(parent, out);
 }
+// drag a tab along the strip to reorder it (issue 331): tabs' order is the strip's, the sidebar's, ⌘1–9's and the saved layout's.
+// Only its set's slots in tabs are permuted, so other sets and workspaces keep their places (the sidebar orders sets by first tab).
+let dragTab = null;  // the tab being dragged: it wears .drag across renders
+function tabDrag(e, x){
+  if (e.button || e.ctrlKey || editing || e.target.closest(".ib, input")) return;
+  const x0 = e.clientX;
+  let lastX = x0, raf = 0;
+  const live = () => tabs.includes(x) && !editing && $("dlg").hidden && $("pal").hidden && $("menu").hidden;
+  const place = cx => {  // callers check live() first
+    const bar = $("tabs"), all = [...bar.querySelectorAll(".tab")], st = setTabs(x), i = st.indexOf(x);
+    if (x.set !== cur?.set || all.length !== st.length) return;  // the strip isn't this set's (mid-switch): wait for a render
+    if (!dragTab) { dragTab = x; if (x !== cur) show(x); else all[i].classList.add("drag") }
+    // its place: how many of the others' midpoints the pointer is past. Stable with unequal widths: a tab it passes moves away from the pointer
+    const k = all.filter((t, j) => j !== i).filter(t => { const r = t.getBoundingClientRect(); return r.left + r.width / 2 < cx }).length;
+    if (k === i) return;
+    const slots = st.map(t => tabs.indexOf(t)), next = st.filter(t => t !== x); next.splice(k, 0, x);
+    slots.forEach((at, j) => { tabs[at] = next[j] });
+    render();
+    bar.querySelector(".tab.drag")?.scrollIntoView({block: "nearest", inline: "nearest"});
+  };
+  const edgeScroll = () => {
+    raf = 0;
+    if (dragTab !== x || !live()) return up();
+    if (x.set !== cur?.set) return;
+    const bar = $("tabs");
+    if (bar.scrollWidth <= bar.clientWidth) return;
+    const br = bar.getBoundingClientRect(), edge = 28;
+    // only toward the edge the pointer moved to: a tab pressed inside the zone and nudged away from it stays put
+    const dx = lastX < br.left + edge && lastX < x0 ? -Math.min(18, Math.max(4, (br.left + edge - lastX) / 2))
+      : lastX > br.right - edge && lastX > x0 ? Math.min(18, Math.max(4, (lastX - (br.right - edge)) / 2)) : 0;
+    if (!dx) return;
+    const prev = bar.scrollLeft;
+    bar.scrollLeft += dx;
+    if (bar.scrollLeft !== prev) { place(lastX); raf = requestAnimationFrame(edgeScroll) }
+  };
+  const move = m => {
+    lastX = m.clientX;
+    if (!live()) return up();  // closed or an overlay opened mid-drag
+    if (!dragTab && Math.abs(lastX - x0) < 4) return;  // under 4 px it's a click
+    place(lastX);
+    if (dragTab === x && !raf) raf = requestAnimationFrame(edgeScroll);
+  };
+  const up = ev => { if (raf) { cancelAnimationFrame(raf); raf = 0 }
+    removeEventListener("mousemove", move); removeEventListener("mouseup", up); removeEventListener("blur", up);
+    if (!dragTab) return;
+    dragTab = null; $("tabs").querySelector(".tab.drag")?.classList.remove("drag");
+    if (ev?.type === "mouseup" && live() && $("find").hidden) cur.focus?.t?.focus();  // find stays outside live(): ⌘F mustn't cancel a drag, but a drop mustn't steal its focus
+  };
+  addEventListener("mousemove", move); addEventListener("mouseup", up); addEventListener("blur", up);
+}
 function buildTab(x, i, prev){
   const name = shown(tabName(x)), bell = paneOf(x).some(p => p.bell), multi = paneOf(x).length > 1;
   const isEdit = editing === x && !editSide;
   const st = paneOf(x).some(p => p.bell && hasStatus(p)) ? "needs" : paneOf(x).some(p => p.st === "work") ? "working" : "";
-  const cls = "tab" + (x === cur ? " on" : ""), tip = `${tabName(x)}${i < 9 ? `  ⌘${i + 1}` : ""} · double-click to rename`;
+  const cls = "tab" + (x === cur ? " on" : "") + (x === dragTab ? " drag" : ""), tip = `${tabName(x)}${i < 9 ? `  ⌘${i + 1}` : ""} · double-click to rename`;
   const iconK = x.auto ? "bolt" : multi ? "multi" : agentOf(x.focus) || "shell";
   const iconH = x.auto ? I.bolt(13) : multi ? I.splitR(14) : paneIcon(x.focus, 14);
   const nmText = x.naming ? "Naming…" : (multi && !x.name ? `${name} · ${paneOf(x).length} panes` : name);
@@ -1670,6 +1720,7 @@ function buildTab(x, i, prev){
     else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(x) }
   };
   b.onclick = () => x !== cur && show(x);
+  b.onmousedown = e => tabDrag(e, x);
   b.ondblclick = e => { if (e.target.closest(".ib")) return; rename(x) };
   b.oncontextmenu = e => { e.preventDefault(); menu(e, x) };
   if (isEdit) { b._editing = true; b.replaceChildren(); b.insertAdjacentHTML("beforeend", iconH); nameField(x, b); return b }
