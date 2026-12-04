@@ -226,6 +226,7 @@ final class Run: ObservableObject {
     @Published var plan: Plan?  // the agent's own task list, when it keeps one (TodoWrite, codex's todo list)
     var approvals: [Approval] = []  // calls it was denied (chat.py's approval event), shown under its reply
     var gotDone = false, checkIn = false, watch = false
+    var handOff: String?  // Gemini Live: the hand-off this spoken turn answers (its lines are read under it)
     var told: [String] = []  // the buttons this turn told Chief about (Core.acted, chat.py --done): back in the queue if it fails
     var meterStale = false  // Clear or a harness change mid-turn: its usage is the old conversation's, not the meter's
     var files: [ChatFile] = [], text = ""  // what it sent; a failed turn puts them back in the composer

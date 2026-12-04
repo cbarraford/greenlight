@@ -393,6 +393,12 @@ final class UITestServer {
                 let p: AudioPick = req["to"] as? String == "output" ? .output : .input, t = (req["text"] as? String ?? "").components(separatedBy: "\n")
                 p.set(t[0].isEmpty ? nil : AudioDevice(uid: t[0], name: t.count > 1 ? t[1] : t[0])); app.greenlight.objectWillChange.send()
                 done(["ok": true, "uid": p.uid, "route": audioRoute(p.uid, AudioDevices.shared.list(p)).rawValue])
+            case "speechPick":  // --to apple|live|gemini [--text <saved voice>]: Settings' Speaking voice as saved, no preview (it would open a socket)
+                let kind = req["to"] as? String ?? "apple"
+                ud.set(kind, forKey: "speech")
+                if let api = LiveAPI.of(kind), let v = req["text"] as? String { ud.set(v, forKey: api.voiceKey) }
+                app.greenlight.objectWillChange.send()
+                done(["ok": true, "kind": Speech.shared.kind, "voice": LiveAPI.of(kind)?.voice ?? ""])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)

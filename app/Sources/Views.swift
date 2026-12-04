@@ -1359,6 +1359,14 @@ struct SettingsView: View {
         }.labelsHidden().fixedSize()
     }
 
+    /// Settings ▸ Speaking voice's note for the voice picked.
+    var speakingHint: String {
+        switch Speech.shared.kind {
+        case "live": return "OpenAI's GPT-Live 1.1 holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. About $0.05 a minute while voice mode is on; if it fails, voice mode stops and says why (no Apple voice standing in)."
+        case "gemini": return "Google's Gemini 4 Live (preview) holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. It only speaks answers to what you say: replies to typed messages, check-ins and voice mode's own notes stay on screen. Google lists about $0.005 a minute listening and $0.02 speaking, plus each turn re-reads the conversation so far; on Google's free tier what you say may be used to improve its products. If it fails, voice mode stops and says why."
+        default: return "Kokoro runs on this Mac. ElevenLabs is paid and is sent each line. Either falls back to Apple's voice."
+        }
+    }
     @ViewBuilder var chat: some View {
         heading("Chat & voice", "The chat pane's model, and dictating into it from any app.")
         box("Model") {
@@ -1383,7 +1391,7 @@ struct SettingsView: View {
             row("Anthropic key", "Says what \(c.name) is doing on the voice stage when it's been quiet a while. Stored in your Keychain; without it the line names the step.") {
                 Button("Set key…") { delegate.askKey("anthropic", "Anthropic API key", "voice mode's status line (Claude Haiku 5.5)") }
             }
-            row("Speaking voice", Speech.shared.status.isEmpty ? (Speech.shared.kind == "live" ? "OpenAI's GPT-Live 1.1 holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. About $0.05 a minute while voice mode is on; if it fails, voice mode stops and says why (no Apple voice standing in)." : "Kokoro runs on this Mac. ElevenLabs is paid and is sent each line. Either falls back to Apple's voice.") : Speech.shared.status) {
+            row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
                 Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); preview.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
                     ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }
                 }.labelsHidden().fixedSize()
@@ -1393,19 +1401,20 @@ struct SettingsView: View {
                     ForEach(Speech.kokoroVoices, id: \.self) { Text($0).tag($0) }
                 }.labelsHidden().fixedSize()
             } } }
-            if Speech.shared.kind == "live" { dependent(off: false) {
-                row("OpenAI key", openAIKeySource() + " The same key as the OpenAI Whisper engine.") { Button("Set key…") { delegate.setKey() } }
-                row("GPT-Live voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
+            if let api = LiveAPI.of(Speech.shared.kind) { dependent(off: false) {
+                if api.kind == "live" { row("OpenAI key", openAIKeySource() + " The same key as the OpenAI Whisper engine.") { Button("Set key…") { delegate.setKey() } } }
+                else { row("Gemini key", geminiKeySource()) { Button("Set key…") { delegate.askKey("gemini", "Gemini API key", "Gemini Live voice mode") } } }
+                row("\(api.name) voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
                     if case .loading = preview.phase { ProgressView().controlSize(.small).accessibilityLabel("Getting the voice") }
-                    Button { preview.busy ? preview.stop() : preview.play(LiveVoice.voice, voiceOn: c.voice.on) } label: {
+                    Button { preview.busy ? preview.stop() : preview.play(api.voice, voiceOn: c.voice.on, api: api) } label: {
                         Image(ds: preview.busy ? "stop" : "play").frame(width: 14)
                     }.help(preview.busy ? "Stop the preview" : "Hear this voice").accessibilityLabel(preview.busy ? "Stop the preview" : "Hear this voice")
-                    Picker("GPT-Live voice", selection: Binding(get: { LiveVoice.voice }, set: {
-                        guard $0 != LiveVoice.voice else { return }
-                        ud.set($0, forKey: "liveVoice"); c.voiceTest = ""; c.objectWillChange.send()
-                        preview.play($0, voiceOn: c.voice.on)
+                    Picker("\(api.name) voice", selection: Binding(get: { api.voice }, set: {
+                        guard $0 != api.voice else { return }
+                        ud.set($0, forKey: api.voiceKey); c.voiceTest = ""; c.objectWillChange.send()
+                        preview.play($0, voiceOn: c.voice.on, api: api)
                     })) {
-                        ForEach(LiveVoice.voices, id: \.self) { Text($0.capitalized).tag($0) }
+                        ForEach(api.voices, id: \.self) { Text($0.capitalized).tag($0) }
                     }.labelsHidden().fixedSize()
                 }
             } }
@@ -1415,7 +1424,7 @@ struct SettingsView: View {
                     TextField("EXAVITQu4vr4xnSDxMaL", text: Binding(get: { ud.string(forKey: "elevenVoice") ?? "" }, set: { ud.set($0.trimmingCharacters(in: .whitespaces), forKey: "elevenVoice"); Speech.shared.warm() })).frame(width: 216)
                 }
             } }
-            if Speech.shared.kind != "apple" && Speech.shared.kind != "live" { dependent(off: false) {
+            if Speech.shared.kind != "apple" && LiveAPI.of(Speech.shared.kind) == nil { dependent(off: false) {
                 row("Test the voice", c.voiceTest.isEmpty ? "Says one line now, in this voice, and shows why if it can't." : c.voiceTest) {
                     Button("Test") {
                         let name = Speech.kinds.first { $0.0 == Speech.shared.kind }?.1 ?? "this voice"
@@ -1489,7 +1498,7 @@ struct SettingsView: View {
         case "openai":
             let m = ud.string(forKey: "openaiModel") ?? "whisper-1"
             if settingsOpenAIKey() != nil { return "Ready · key set · model \(m)" }
-            guard let env = peekEnvironmentOpenAIKey() else { return "Looking for OPENAI_API_KEY in your shell…" }
+            guard let env = openAIEnv.peek() else { return "Looking for OPENAI_API_KEY in your shell…" }
             return env == nil ? "Not ready: no API key. Set one below, or export OPENAI_API_KEY and relaunch." : "Ready · key from OPENAI_API_KEY · model \(m)"
         default:
             return appleOnDevice ? "Ready · transcribes on this Mac; audio never leaves it." : "Ready · on-device recognition isn't available here, so audio goes to Apple's servers."

@@ -4269,9 +4269,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     @objc func setKey() { askKey("openai", "OpenAI API key", "the OpenAI Whisper engine and GPT-Live voice mode") }
     func askKey(_ account: String, _ title: String, _ use: String) {
-        let a = NSAlert()
+        let a = NSAlert(), env = account == "openai" ? openAIEnv : account == "gemini" ? geminiEnv : nil
         a.messageText = title
-        a.informativeText = "Stored in your login Keychain. Used only for \(use). Leave empty to remove it\(account == "openai" ? "; OPENAI_API_KEY is used then, if it’s set" : "")."
+        a.informativeText = "Stored in your login Keychain. Used only for \(use). Leave empty to remove it\(env.map { "; \($0.name) is used then, if it’s set" } ?? "")."
         let f = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         a.accessoryView = f
         a.addButton(withTitle: "Save")
@@ -4283,16 +4283,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if keychain(account, set: v) == nil {
             let action = v.isEmpty ? "remove" : "save"
             greenlight.msgs.append(Msg(.note, "Couldn't \(action) the \(title) in your Keychain. Try again, or allow Greenlight if the Keychain asks."))
-            if account == "openai" { forgetEnvironmentOpenAIKey() }
-        } else if account == "openai", v.isEmpty {
-            forgetEnvironmentOpenAIKey { hasEnv in
+            env?.forget()
+        } else if let env, v.isEmpty {
+            env.forget { hasEnv in
                 if hasEnv { LivePreview.shared.keyChanged(account, to: "", hasFallback: true) }
             }
         } else {
             LivePreview.shared.keyChanged(account, to: v)
-            if account == "openai" { forgetEnvironmentOpenAIKey() }
+            env?.forget()
         }
-        if account == "elevenlabs" { Speech.shared.warm(); greenlight.objectWillChange.send() }
+        if account == "elevenlabs" || account == "gemini" { Speech.shared.warm(); greenlight.objectWillChange.send() }
     }
 
     /// The next key press with a modifier, while the window is open, becomes the voice shortcut. Esc cancels.
