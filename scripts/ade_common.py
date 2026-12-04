@@ -107,9 +107,7 @@ def _codex_footer(rows, typed):
 
 def draft(lines):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
-    A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty, and so does an
-    empty ❯/› row with no bottom rule under it, whatever indented footer sits there (Codex's status line, "← for agents ·
-    ? for shortcuts"). Claude's box has a bottom rule, so a draft started with Shift+Enter still counts."""
+    A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()

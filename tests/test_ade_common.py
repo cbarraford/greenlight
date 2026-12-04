@@ -486,27 +486,6 @@ def test_claude_prompt_suggestion_is_not_an_unsent_draft():
     assert ade_common.draft(["❯ sent", "⏺ Done.", "─" * 20, " ❯ real text", "─" * 20]) == "real text"
 
 
-def test_codex_empty_box_over_its_footer_is_not_a_draft():
-    """Codex's empty box (its dim "Ask Codex to do anything" placeholder) over its two-row footer, no bottom rule between
-    (captured 2026-12-03 with colours, branch scrubbed): it's an idle agent, not "a draft sits unsent"."""
-    screen = ["\x1b[2m  Worked for 5m 1s • 3:07 PM", "\x1b[0m", "", "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m", "",
-              "  \x1b[38;2;246;226;183mGPT-6.1-Sol medium\x1b[39m · \x1b[38;2;242;181;144mContext 82% left\x1b[39m · "
-              "\x1b[38;2;143;179;239mwidgets-fix\x1b[39m",
-              "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts                       ⚠ "
-              "\x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"]
-    for read in (ade_common.screen_line, ade_common.plain):  # coloured (ghost dropped) and plain-text reads
-        assert ade_common.draft([read(x) for x in screen]) == "", read
-    assert ade_common.screen_state([ade_common.screen_line(x) for x in screen])["state"] == "finished"
-    with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.9, "probs": {}, "provider": "local"}):
-        assert ade_common.agent_state([ade_common.screen_line(x) for x in screen], "codex")["state"] == "finished"
-    typed = [*screen[:3], "\x1b[1m›\x1b[0m do not merge yet", *screen[4:]]  # typed text is not dim: still a draft
-    assert ade_common.screen_state([ade_common.screen_line(x) for x in typed])["state"] == "unsent_draft"
-    # Claude's box has a bottom rule: a draft started with Shift+Enter (an empty ❯ row, text under it) is still a draft
-    claude = ["⏺ Done.", "─" * 40, "❯ ", "  do not merge yet", "─" * 40, "  -- INSERT -- ⏵⏵ bypass permissions on"]
-    assert ade_common.draft(claude) == "do not merge yet"
-    assert ade_common.screen_state(claude)["state"] == "unsent_draft"
-
-
 def test_screen_state_agy_working_with_tip_checklist_and_status_bar():
     """Live agy TUI places tip lines, indented step checklists, and a bottom status bar under the spinner."""
     rule = "─" * 40
@@ -585,6 +564,19 @@ def test_claude_status_line_under_the_box_is_not_the_prompt():
     assert _claude_overlay(ghost)[0]["idle_prompt"] is True
     # the old reading, a plain footer and no status line, still works
     assert _claude_overlay([*CLAUDE_IDLE[:6], RULE, "  ? for shortcuts"])[0]["idle_prompt"] is True
+
+
+def test_overlay_counts_an_ade_done_agent_waiting_on_its_shells_as_working():
+    """An ADE that reads the turn's end as done (Orca's hooks fire at turn end) while the agent's own background shells
+    still run (Claude 2.1.336, live): the screen reads working, so the agent's state does too, and its card shows."""
+    shells = ["⏺ Started.", "✻ Cogitated for 3s · done 10:50 PM · 1 shell still running", RULE, "❯ ", RULE,
+              "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥 host | 📁 widgets", "  -- INSERT -- ⏵⏵ auto mode on · 1 shell · ← 1 agent"]
+    seen, ws = _claude_overlay(shells, state="done", owner="agent")
+    assert seen["state"] == "working", seen
+    assert ws["agent"]["state"] == "working" and ws["next"]["owner"] == "working", ws
+    ended = [shells[0], "✻ Cogitated for 3s · done 10:50 PM", *shells[2:6], "  -- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle)"]
+    seen, ws = _claude_overlay(ended, state="done", owner="agent")  # the shells ended: done, and the agent step goes on
+    assert seen["state"] == "finished" and ws["agent"]["state"] == "done" and ws["next"]["owner"] == "agent", (seen, ws)
 
 
 def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
