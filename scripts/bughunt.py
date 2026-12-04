@@ -3282,18 +3282,15 @@ def _classify_patch_tier(all_touched: list[str]) -> tuple[str, set[str]]:
 
 def _verification_gates(all_touched: list[str], base_ref: str | None = None) -> list[tuple[str, list[str], int]]:
     """Build the independent host-side verification command list with CI parity based on touched files."""
-    import run_py_tests
-
     py = _python_cmd()
     diff_cmd = [*py, "scripts/check_diff_quality.py", *(["--base", base_ref] if base_ref else [])]
-    release_cmd = run_py_tests.pytest_cmd([Path("tests/test_release.py")])
     gates: list[tuple[str, list[str], int]] = [
         ("check_safety", [*py, "scripts/check_safety.py"], 60),
         ("tokens", [*py, "scripts/tokens.py", "check"], 60),
         ("icons", [*py, "scripts/icons.py", "check"], 60),
         ("js_lint", [*py, "scripts/js_lint.py"], 60),
         ("check_diff_quality", diff_cmd, 120),
-        ("test_release", release_cmd, 60),
+        ("test_release", [*py, "tests/test_release.py"], 60),
         ("test-py", ["make", "test-py"], 300),
     ]
     if shutil.which("ruff"):
@@ -4704,8 +4701,11 @@ def _run_nightly_locked(args: Any, fixtures: tuple[str, ...], home: Path) -> int
     run_dir.mkdir(parents=True, exist_ok=True)
 
     base_ref = _resolve_nightly_base(args.base)
-    if getattr(args, "pull", False):
-        _pull_repo_if_clean(ROOT, base_ref)
+    if getattr(args, "pull", False) and _pull_repo_if_clean(ROOT, base_ref) == "pull_failed":
+        # A copy that can't fast-forward would hunt stale code and file PRs for bugs main already fixed.
+        _emit_bughunt_diag("pull", status="error")
+        print(f"bughunt: {ROOT} can't fast-forward to {base_ref}; reset it (git reset --hard {base_ref}) and rerun.", file=sys.stderr)
+        return 1
 
     commits, recent_files = get_recent_commits(ROOT, since_hours=args.since_hours)
     history = load_perf_history(home)

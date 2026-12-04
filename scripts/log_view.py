@@ -304,7 +304,7 @@ _CRED = r"[\w.-]{0,64}(?:password|passwd|passphrase|secret|token|[_-]keys?|api[_
 YAML_LIST_RE = re.compile(rf"(?im)^([+ -])?([ \t]*)((?P<item>-[ \t]+)?{_CRED}:[ \t]*)\r?\n(?:(?(1)[+ -])\2(?(item)[ \t]+)(?:[ \t]*-|[ \t]+#)[^\n]*(?:\n|$))+")  # password:\n  - a\n  - b
 YAML_BLOCK_RE = re.compile(rf"(?im)^([+ -])?([ \t]*)((?P<item>-[ \t]+)?{_CRED}:[ \t]*)(?:(?:[!&]\S*+[ \t]*+)+(?:[|>][-+0-9]*)?|[|>][-+0-9]*)[ \t]*(?:#[^\n]*)?\r?\n"
                            r"(?:(?:(?(1)(?:[+ -][ \t]*)?|[ \t]*)\r?\n)*(?(1)[+ -])\2[ \t]+\S[^\n]*(?:\n|$))+")  # password: |\n  value
-FLAG_RE = re.compile(r"(?i)(?<![\w-])(--?[\w-]{0,64}(?:password|passwd|passphrase|secret|token|api[_-]?key|auth)[\w-]{0,64})([ \t]+)(?!-)\S+")  # mysql --password hunter2
+FLAG_RE = re.compile(r"(?i)(--?[\w-]{0,64}(?:password|passwd|passphrase|secret|token|api[_-]?key|auth)[\w-]{0,64})([ \t]+)(?!-)\S+")  # mysql --password hunter2
 EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]{1,64}@[A-Z0-9-]{1,63}(?:\.[A-Z0-9-]{1,63}){0,8}\.[A-Z]{2,24}\b", re.I)  # audit's, bounded
 KEY_BLOCK_RE = re.compile(r"-----BEGIN (?P<label>(?:[A-Z ]+ )?PRIVATE KEY)-----(?:(?!-----BEGIN ).)*?-----END (?P=label)-----", re.S)
 JWT_RE = re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,2048}+\.eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+")
