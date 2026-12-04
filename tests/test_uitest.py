@@ -326,6 +326,37 @@ def verify_resize_rescan_and_settings(ui1: uitest.UITestSession, shot_dir: Path)
     print(f"ok  Settings open/tabs/screenshot/close verified ({r_set['width']}x{r_set['height']}, {r_set['bytes']} bytes)")
 
 
+GEMINI_MISSING = "A saved Gemini voice Google has since dropped from its voice list"
+
+
+def verify_gemini_settings(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Settings › Chat & voice with Gemini Live (#333): its key and voice rows at 620 and 900pt, light and dark, with the longest
+    voice picked, the default, and a saved voice no longer listed (it reads as the default). The window never grows past its width."""
+    states = (("Zubenelgenubi", "Zubenelgenubi", "longest"), ("Puck", "Puck", "default"), (GEMINI_MISSING, "Puck", "missing"))
+    for width in (620, 900):
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            for saved, shown, slug in states:
+                r = ui1.action("speechPick", to="gemini", text=saved)
+                assert r["ok"] and r["kind"] == "gemini" and r["voice"] == shown, r
+                assert ui1.action("openSettings", tab="Chat & voice")["ok"]
+                r = ui1.action("resize", window="settings", width=width, height=720)
+                assert r["ok"] and r["width"] == width, r
+                assert ui1.action("scroll", window="settings", height=GEMINI_ROWS_Y)["ok"]
+                time.sleep(0.3)
+                shot = shot_dir / f"settings-gemini-{width}-{theme}-{slug}.png"
+                r = ui1.screenshot(shot, window="settings")
+                assert r["ok"] and r["width"] == width, (shot.name, r)  # a pop-up as wide as its longest item never widens the window
+                assert_png(shot)
+    assert ui1.action("speechPick", to="apple")["ok"]
+    assert ui1.action("setAppearance", to="system")["ok"]
+    assert ui1.action("closeSettings")["ok"]
+    print("ok  Settings › Gemini Live key and voice rows at 620/900pt, light and dark: longest, default and missing voice")
+
+
+GEMINI_ROWS_Y = 1250  # points down the Chat & voice pane to Voice mode's Speaking voice row (at 900pt it wraps less, so sits higher)
+
+
 FRAME = ("x", "y", "width", "height")
 
 
@@ -873,6 +904,7 @@ def main() -> None:
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
+        verify_gemini_settings(ui1, shot_dir)
         verify_shared_frame(ui1)
         if os.environ.get("UITEST_FULLSCREEN"):  # opt in: it takes over the display's Spaces
             verify_shared_full_screen(ui1)
