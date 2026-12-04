@@ -5,7 +5,7 @@
     cleanup.py precheck           # Orca precheck: exit 0 = candidates exist (start the agent), 1 = skip
     cleanup.py apply [--json]     # remove every candidate via `orca worktree rm` (the repo's approved
                                   # .greenlight.json teardown runs first: trust.py; a failed one only warns)
-    cleanup.py apply --rescan     # the same, from the app's refresh (fired beside `greenlight.py scan`, not awaited);
+    cleanup.py apply --rescan     # the same, from the app's refresh (fired once its `greenlight.py scan` exits 0, not awaited);
                                   # skipped while an orchestrate.py tick holds orchestrate.lock (the tick cleans up itself)
 
 A workspace is a candidate when its MR/PR is merged or closed, or is someone else's MR that I've
