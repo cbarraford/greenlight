@@ -829,12 +829,13 @@ def review_and_grade_patch(
         "diff_files": touched,
         "scores": vg_scores,
         "gates": gates,
-        "required_gates": list(verify_grade.PRODUCER_GATES["bughunt"]),  # a patch review's one gate, not the repo's make targets
+        "required_gates": ["audit_contracts"],
         "defects": defects,
         "summary": str(payload.get("summary") or ""),
         "grader_provider": actual_reviewer,
     }
-    grade = verify_grade.grade_bundle(bundle, config={"verify": {"pass_avg": PATCH_SHIP_BAR, "floor": PATCH_FLOOR}})
+    grade = verify_grade.grade_bundle(bundle, config={"verify": {"pass_avg": PATCH_SHIP_BAR, "floor": PATCH_FLOOR}},
+                                      gate_floor=False)  # a patch review's one gate, not the repo's make targets
     req_verdict = str(payload.get("verdict") or "auto").strip().lower()
     gates_failed = len(grade.get("failed_gates") or [])
     ok, verdict = _decide_review_verdict(grade, req_verdict, critical_contract=False, gates_failed=gates_failed)

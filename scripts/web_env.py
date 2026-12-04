@@ -720,7 +720,7 @@ def _filter_noise(drv: dict[str, Any], patterns: list[str]) -> dict[str, Any]:
     return out
 
 
-WEB_GATES = verify_grade.PRODUCER_GATES["web_env"]  # its checks stand in for the web tier's make targets
+WEB_GATES = verify_grade.WEB_ENV_GATES  # its checks stand in for the web tier's make targets
 
 
 def _gates(health: dict[str, Any], drv: dict[str, Any]) -> list[dict[str, Any]]:

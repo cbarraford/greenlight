@@ -206,19 +206,24 @@ def test_a_tier_flag_that_conflicts_with_the_grade_file_is_refused(gl_home):
     assert greenlight.verifications()["acme/t#1"]["grade"]["missing_gates"] == ["test-py"]
 
 
-def test_only_a_known_producers_exact_checks_replace_the_tiers_gates():
+def test_only_web_envs_exact_checks_on_a_web_tier_replace_its_gates():
     custom = [{"name": "custom", "ok": True}]
     g = grade(gates=custom, required_gates=["custom"])  # a made-up check never stands in for lint and test-py
     assert g["verdict"] == "uncertain" and g["required_gates"] == ["lint", "test-py", "custom"]
     full = grade(tier="full", scores={**SCORES, "ux_craft": 5}, gates=custom, required_gates=["custom"])
     assert full["verdict"] == "uncertain" and "test-ui" in full["missing_gates"]
-    web = list(vg.PRODUCER_GATES["web_env"])
-    assert grade(tier="web", scores={**SCORES, "ux_craft": 5}, gates=[{"name": n, "ok": True} for n in web[:2]],
-                 required_gates=web[:2])["missing_gates"] == ["lint", "test-js", "test-webkit"]  # a subset isn't the profile
+    web = list(vg.WEB_ENV_GATES)
+    ux = {**SCORES, "ux_craft": 5}
+    web_ok = [{"name": n, "ok": True} for n in web]
+    assert grade(tier="web", scores=ux, gates=web_ok, required_gates=web)["verdict"] == "pass"
+    assert grade(tier="web", scores=ux, gates=web_ok[:2], required_gates=web[:2])["missing_gates"] == \
+        ["lint", "test-js", "test-webkit"]  # a subset isn't web_env's set
+    swift = grade(tier="swift", scores=ux, gates=web_ok, required_gates=web)  # web evidence never covers a Swift change
+    assert swift["verdict"] == "uncertain" and {"typecheck", "test-swift", "test-ui"} <= set(swift["missing_gates"])
     assert grade(tier="", gates=custom, required_gates=["custom"])["verdict"] == "uncertain"  # no tier, made-up list
-    assert grade(gates=custom, required_gates=["custom"])["missing_gates"] == ["lint", "test-py"]
-    bh = grade(gates=[{"name": "audit_contracts", "ok": True}], required_gates=list(vg.PRODUCER_GATES["bughunt"]))
-    assert bh["verdict"] == "pass" and bh["required_gates"] == ["audit_contracts"]
+    assert grade(gates=[{"name": "audit_contracts", "ok": True}], required_gates=["audit_contracts"])["verdict"] == "uncertain"
+    bh = grade(gates=[{"name": "audit_contracts", "ok": True}], required_gates=["audit_contracts"], gate_floor=False)
+    assert bh["verdict"] == "pass" and bh["required_gates"] == ["audit_contracts"]  # bughunt's in-process review only
 
 
 def test_a_minor_tag_needs_its_delimiter():
@@ -234,26 +239,80 @@ def test_orchestrate_docs_fasttrack_leaves_no_receipt_when_a_required_gate_is_mi
     assert "acme/d#5" not in greenlight.verifications()  # a fresh verifier's turn, not an uncertain round
 
 
-def test_the_commits_own_diff_sets_the_tier(gl_home, tmp_path):
+def _repo(tmp_path):
     wt = tmp_path / "wt"
-    git = lambda *a: subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", *a],
-                                    check=True, capture_output=True, text=True).stdout.strip()
     wt.mkdir()
+
+    def git(*a):
+        return subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(rel, msg):
+        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        (wt / rel).write_text("x\n")
+        git("add", "-A")
+        git("commit", "-qm", msg)
+        return git("rev-parse", "HEAD")
     git("init", "-q")
-    (wt / "README.md").write_text("x\n")
-    git("add", "-A"); git("commit", "-qm", "base")
+    commit("README.md", "base")
     git("update-ref", "refs/remotes/origin/main", "HEAD")
-    (wt / "scripts").mkdir()
-    (wt / "scripts" / "x.py").write_text("x = 1\n")
-    git("add", "-A"); git("commit", "-qm", "python change")
-    sha = git("rev-parse", "HEAD")
-    gf = gl_home / "g.json"  # the file claims docs: lint alone would pass a docs diff
-    gf.write_text(json.dumps({"tier": "docs", "gates": [{"name": "lint", "ok": True}]}))
-    greenlight.verify_cli(["acme/d", "1", "auto", "--sha", sha, "--workspace", str(wt), "--grade-file", str(gf),
-                           *(f"--score={d}=5" for d in DIMS)])
-    r = greenlight.verifications()["acme/d#1"]
+    return wt, git, commit
+
+
+def _record(wt, sha, gf_body, gl_home, iid="1"):
+    gf = gl_home / "g.json"
+    gf.write_text(json.dumps(gf_body))
+    greenlight.verify_cli(["acme/d", iid, "auto", "--sha", sha, "--workspace", str(wt), "--grade-file", str(gf),
+                           *(f"--score={d}=5" for d in (*DIMS, "ux_craft"))])
+    return greenlight.verifications()[f"acme/d#{iid}"]
+
+
+def test_the_commits_own_diff_sets_the_tier_and_its_gates(gl_home, tmp_path):
+    wt, _git, commit = _repo(tmp_path)
+    sha = commit("scripts/x.py", "python change")  # the file claims docs: lint alone would pass a docs diff
+    r = _record(wt, sha, {"tier": "docs", "gates": [{"name": "lint", "ok": True}]}, gl_home)
     assert r["tier"] == "python" and r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-py"]
-    assert greenlight._diff_tier("acme/d", "1", sha, str(tmp_path / "gone")) == ""  # no worktree here: the file's tier stands
+    sha = commit("app/dashboard.html", "and a page")  # mixed: the web tier, plus the python diff's test-py
+    web = [{"name": n, "ok": True} for n in ("lint", "test-js", "test-webkit")]
+    r = _record(wt, sha, {"tier": "web", "gates": web}, gl_home, iid="2")
+    assert r["tier"] == "web" and r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-py"]
+    r = _record(wt, sha, {"tier": "web", "gates": [*web, {"name": "test-py", "ok": True}]}, gl_home, iid="3")
+    assert r["verdict"] == "pass"
+    assert greenlight._diff_plan("acme/d", "1", sha, str(tmp_path / "gone")) == {}  # no worktree here: the file's tier stands
+    sha = commit("scripts/y.py", "python only on top")
+    r = _record(wt, sha, {"tier": "full", "gates": web}, gl_home, iid="4")  # a deliberate full try-out: the diff never lowers it
+    assert r["tier"] == "full" and "test-ui" in r["grade"]["missing_gates"]
+
+
+def test_stricter_tier_and_a_verifier_in_its_own_checkout(gl_home, tmp_path, monkeypatch):
+    assert vg.stricter_tier("python", "docs") == "python" and vg.stricter_tier("web", "python") == "web"
+    assert vg.stricter_tier("full", "swift", "web") == "full" and vg.stricter_tier("", None) == ""
+    wt, _git, commit = _repo(tmp_path)
+    sha = commit("scripts/x.py", "python change")
+    monkeypatch.chdir(wt)  # no --workspace and no last.json row: the checkout it runs in
+    assert greenlight._diff_plan("acme/z", "9", sha)["tier"] == "python"
+    monkeypatch.setattr(greenlight.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 30)))
+    assert greenlight._diff_plan("acme/z", "9", sha) == {}  # a slow or missing git never crashes the record
+
+
+def test_the_diff_is_taken_against_the_mrs_own_target(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    commit("app/Sources/X.swift", "release-only Swift")
+    git("update-ref", "refs/remotes/origin/release", "HEAD")
+    sha = commit("scripts/x.py", "python fix for release")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [{"project": "acme/d", "path": str(wt),
+                                                             "mr": {"iid": 1, "target_branch": "release"}}]}))
+    assert greenlight._diff_plan("acme/d", "1", sha)["tier"] == "python"  # not main's Swift: the PR only touches python
+    r = _record(wt, sha, {"tier": "python", "gates": PY_GATES}, gl_home)
+    assert r["verdict"] == "pass"
+
+
+def test_a_web_env_file_keeps_its_own_checks(gl_home, tmp_path):
+    wt, _git, commit = _repo(tmp_path)
+    sha = commit("src/App.tsx", "a web repo's change")  # the classifier would call it python and ask for make test-py
+    web = list(vg.WEB_ENV_GATES)
+    r = _record(wt, sha, {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}, gl_home)
+    assert r["verdict"] == "pass" and r["tier"] == "web"
 
 
 def test_hyphenated_words_and_none_entries():

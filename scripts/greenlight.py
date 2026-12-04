@@ -1269,21 +1269,26 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     return rec
 
 
-def _workspace_path_for_mr(project, iid, workspace=""):
-    """Resolve the local worktree path for `project#iid` (explicit path, else last.json lookup)."""
-    if workspace and str(workspace).strip():
-        return str(workspace).strip()
+def _mr_row(project, iid):
+    """last.json's row for `project#iid` that has a worktree path ({} when none)."""
     try:
         data = json.loads((STATE / "last.json").read_text())
     except (OSError, ValueError):
-        return ""
+        return {}
     for row in data.get("rows") or ():
         if not isinstance(row, dict):
             continue
         mr = row.get("mr") or {}
         if row.get("project") == project and str(mr.get("iid")) == str(iid) and row.get("path"):
-            return str(row["path"])
-    return ""
+            return row
+    return {}
+
+
+def _workspace_path_for_mr(project, iid, workspace=""):
+    """Resolve the local worktree path for `project#iid` (explicit path, else last.json lookup)."""
+    if workspace and str(workspace).strip():
+        return str(workspace).strip()
+    return str(_mr_row(project, iid).get("path") or "")
 
 
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
@@ -1357,20 +1362,30 @@ def _load_grade_file(path_str):
     return data
 
 
-def _diff_tier(project, iid, sha, workspace=""):
-    """The tier of the verified commit's own diff against origin/main, from its worktree ("" when it can't be read)."""
+def _diff_plan(project, iid, sha, workspace=""):
+    """verify_grade.classify_diff of the verified commit's own diff against its MR's target, read in its worktree
+    ({} when it can't be read): its tier and every gate the diff requires, mixed changes included."""
     import verify_grade  # noqa: PLC0415
-    path = _workspace_path_for_mr(project, iid, workspace) if sha else ""
+    path = (_workspace_path_for_mr(project, iid, workspace) or os.getcwd()) if sha else ""  # the verifier runs in its checkout
     if not (path and os.path.isdir(path)):
-        return ""
-    p = subprocess.run(["git", "-C", path, "diff", "--name-only", f"origin/main...{sha}"], capture_output=True, text=True, timeout=30)
+        return {}
+    import local_gates  # noqa: PLC0415 - the base orchestrate's tryout prebake uses
+    base = local_gates.base_ref(path, (_mr_row(project, iid).get("mr") or {}).get("target_branch") or None)
+    if not base:
+        return {}
+    try:
+        p = subprocess.run(["git", "-C", path, "diff", "--name-only", f"{base}...{sha}"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return {}
     files = [f for f in p.stdout.splitlines() if f.strip()] if p.returncode == 0 else []
-    return verify_grade.classify_diff(files)["tier"] if files else ""
+    return verify_grade.classify_diff(files) if files else {}
 
 
 def verify_cli(args):
     """greenlight.py verify <project> <iid> <pass|fail|uncertain|auto|reset> [--sha S] [--summary T] [--score dim=val] [--grade-file F] ..."""
     import argparse
+    import verify_grade  # noqa: PLC0415
     ap = argparse.ArgumentParser(prog="greenlight.py verify", description="Record a verifier's verdict on an MR's head commit.")
     ap.add_argument("project")
     ap.add_argument("iid")
@@ -1393,6 +1408,11 @@ def verify_cli(args):
     scores = a.score if a.score else gf.get("scores")
     if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
         ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
+    # the commit's own diff sets the tier and its gates when its worktree is here (a grade file can't claim docs for a Swift
+    # change); a web_env evidence file keeps its own checks: the classifier's make targets aren't a web repo's
+    plan = {} if verify_grade.producer_profile(gf.get("required_gates"), str(gf.get("tier") or a.tier)) \
+        else _diff_plan(a.project, a.iid, a.sha, a.workspace)
+    required = [*(plan.get("required_gates") or ()), *(gf.get("required_gates") or ())] or None
     if a.verdict == "pass" and not (scores and gf.get("gates")):
         ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "
                  "(tryout.py run or web_env.py verify writes one); without them it would only file as uncertain")
@@ -1404,15 +1424,14 @@ def verify_cli(args):
         unproven=[*(gf.get("unproven") or ()), *a.unproven],
         screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
         scores=scores, gates=gf.get("gates"),
-        # the commit's own diff decides the tier when its worktree is here: a grade file can't claim docs for a Swift change
-        tier=_diff_tier(a.project, a.iid, a.sha, a.workspace) or a.tier or str(gf.get("tier") or ""),
+        tier=verify_grade.stricter_tier(plan.get("tier"), a.tier or str(gf.get("tier") or "")),
         runner=a.runner or str(gf.get("runner") or ""),
         scenarios=gf.get("scenarios") or (),
         telemetry=gf.get("telemetry"),
         comparisons=gf.get("comparisons") or (),
         provider=str(gf.get("provider") or ""),
         workspace=a.workspace,
-        required_gates=gf.get("required_gates"),
+        required_gates=required,
     )
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))
 

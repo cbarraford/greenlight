@@ -91,12 +91,9 @@ DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
 TIERS = frozenset({"docs", "python", *UI_TIERS})
-# Evidence producers whose own checks stand in for the tier's make targets; any other declared list only adds to them.
-PRODUCER_GATES = {
-    "web_env": ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures"),
-    "bughunt": ("audit_contracts",),
-}
-_PRODUCER_SETS = frozenset(frozenset(v) for v in PRODUCER_GATES.values())
+# web_env.py's checks: for a web-tier verdict they stand in for the make targets (a web repo has no `make test-js`).
+WEB_ENV_GATES = ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures")
+PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's exact checks that replace its make targets
 _MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
 _NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
@@ -170,6 +167,18 @@ def _gates_for(cats: set[str], tier: str) -> list[str]:
 def tier_gates(tier: str) -> list[str]:
     """The least set of hard gates any diff at `tier` requires ([] for an unknown or empty tier)."""
     return _gates_for({tier}, tier) if tier in TIERS else []
+
+
+def stricter_tier(*tiers: Any) -> str:
+    """The tier that asks the most of a verdict (a UI tier first, then more gates); "" when none is given."""
+    known = [str(t) for t in tiers if t]
+    return max(known, key=lambda t: (t in UI_TIERS, len(tier_gates(t)))) if known else ""
+
+
+def producer_profile(declared: Any, tier: str) -> bool:
+    """True when `declared` is exactly the checks of the producer that stands in for `tier`'s make targets."""
+    names = frozenset(str(g).strip() for g in (declared or ()) if str(g).strip())
+    return bool(names) and PRODUCER_GATES.get(tier) == names
 
 
 def blocking_defects(defects: Any) -> list[str]:
@@ -326,10 +335,12 @@ def evaluate_grade(
     strict_unproven: bool = True,
     required_gates: Any = None,
     docs_fasttrack: bool = False,
+    gate_floor: bool = True,
 ) -> dict[str, Any]:
     """Evaluate hard gates + rubric scores + defects + unproven gaps into an enforced verdict and scorecard.
     `required_gates` is the evidence producer's own list (tryout's plan, web_env's checks); else the tier's.
-    `docs_fasttrack` (code callers only, never the CLI) lets a docs-tier diff with green gates pass without scores."""
+    `docs_fasttrack` (code callers only, never the CLI) lets a docs-tier diff with green gates pass without scores.
+    `gate_floor=False` (code callers only: bughunt's patch review, never a verify receipt) requires only `required_gates`."""
     req = (requested_verdict or "auto").strip().lower()
     if req not in ("auto", "pass", "fail", "uncertain"):
         raise ValueError(f"bad requested verdict {requested_verdict!r}")
@@ -349,9 +360,9 @@ def evaluate_grade(
     declared = [str(g).strip() for g in (required_gates or ()) if str(g).strip()]
     ran = {g["name"] for g in norm_gates}
     # a known producer's exact checks (web_env, bughunt) replace the tier's make targets; any other list only adds to them
-    profile = frozenset(declared) in _PRODUCER_SETS
-    floor = [] if profile else tier_gates(tier)
-    req_gates = list(dict.fromkeys([*floor, *declared])) if profile or floor else []  # no tier: only a producer's list counts
+    own = producer_profile(declared, tier) or not gate_floor
+    floor = [] if own else tier_gates(tier)
+    req_gates = list(dict.fromkeys([*floor, *declared])) if own or floor else []  # no tier: only a producer's list counts
     missing_gates = [g for g in req_gates if g not in ran]
     computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
                                          req_gates, missing_gates, th, docs_fasttrack and tier == "docs" and not vals)
@@ -400,6 +411,7 @@ def grade_bundle(
     bundle: dict[str, Any],
     decide_mod: Any = None,
     config: dict[str, Any] | None = None,
+    gate_floor: bool = True,
 ) -> dict[str, Any]:
     """Grade an evidence bundle using explicit scores and/or System One (`decide.batch`) calibrated rubrics."""
     diff_files = bundle.get("diff_files") or []
@@ -455,6 +467,7 @@ def grade_bundle(
         strict_unproven=True,
         required_gates=bundle.get("required_gates") or info.get("required_gates"),
         docs_fasttrack=docs_fasttrack,
+        gate_floor=gate_floor,
     )
     if uncalibrated and ev["verdict"] == "pass":
         ev["verdict"] = "uncertain"
