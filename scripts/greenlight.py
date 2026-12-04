@@ -1362,26 +1362,52 @@ def _load_grade_file(path_str):
     return data
 
 
+_GRADE_LISTS = ("gates", "required_gates", "defects", "unproven", "screenshots", "scenarios", "comparisons")
+
+
+def _load_grade_files(paths):
+    """Several grade files as one (a tryout bundle and a web_env evidence pack, say): their lists joined, the
+    strictest tier, the first of everything else; scores from the first file that has them."""
+    import verify_grade  # noqa: PLC0415
+    out: dict = {}
+    for data in (_load_grade_file(p) for p in paths if p):
+        for k, v in data.items():
+            if k in _GRADE_LISTS and isinstance(v, list):
+                out[k] = [*(out.get(k) or ()), *v]
+            elif k == "tier":
+                out[k] = verify_grade.stricter_tier(out.get(k), v)
+            elif v and not out.get(k):
+                out[k] = v
+    return out
+
+
 def _diff_plan(project, iid, sha, workspace=""):
     """verify_grade.classify_diff of the verified commit's own diff against its MR's target, read in its worktree
     ({} when it can't be read): its tier and every gate the diff requires, mixed changes included."""
     import verify_grade  # noqa: PLC0415
-    path = _workspace_path_for_mr(project, iid, workspace) if sha else ""
-    path = path if path and os.path.isdir(path) else os.getcwd() if sha else ""  # else the checkout the verifier runs in
-    if not path:
+    if not sha:
         return {}
+    row = _mr_row(project, iid)
+    tries = (str(workspace or "").strip(), str(row.get("path") or ""), os.getcwd())  # the flag, last.json's, the verifier's own
+    for path in dict.fromkeys(p for p in tries if p and os.path.isdir(p)):
+        files = _diff_files(path, (row.get("mr") or {}).get("target_branch"), sha)
+        if files:
+            return {**verify_grade.classify_diff(files), "make_targets": sorted(verify_grade.repo_make_targets(path))}
+    return {}
+
+
+def _diff_files(path, target, sha):
+    """Files `sha` changes against its target's merge base in `path` (renames as both sides), [] when git can't say."""
     import local_gates  # noqa: PLC0415 - the base orchestrate's tryout prebake uses
-    base = local_gates.base_ref(path, (_mr_row(project, iid).get("mr") or {}).get("target_branch") or None)
+    base = local_gates.base_ref(path, target or None)
     if not base:
-        return {}
+        return []
     try:
         p = subprocess.run(["git", "-C", path, "diff", "--name-only", "--no-renames", f"{base}...{sha}"],
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
-        return {}
-    files = [f for f in p.stdout.splitlines() if f.strip()] if p.returncode == 0 else []
-    plan = verify_grade.classify_diff(files) if files else {}
-    return {**plan, "make_targets": sorted(verify_grade.repo_make_targets(path))} if plan else {}
+        return []
+    return [f for f in p.stdout.splitlines() if f.strip()] if p.returncode == 0 else []
 
 
 def _verify_tier_and_gates(a, gf):
@@ -1394,11 +1420,11 @@ def _verify_tier_and_gates(a, gf):
     declared = list(gf.get("required_gates") or ())
     plan = _diff_plan(a.project, a.iid, a.sha, a.workspace)
     tier = verify_grade.stricter_tier(plan.get("tier"), claimed)
-    plan_gates = list(plan.get("required_gates") or ())
+    # a claimed tier the diff outranks keeps its own gates too (macos claimed on a swift diff still needs macos-test)
+    plan_gates = [*(plan.get("required_gates") or ()), *(verify_grade.tier_gates(claimed) if plan and claimed != tier else ())]
     if plan and verify_grade.producer_profile(declared, tier):
         plan_gates = [x for x in plan_gates if x in plan["make_targets"]]  # the classifier's targets this repo can run
-    tie = verify_grade.tier_gates(claimed) if claimed and claimed != tier and plan_gates else []  # a tie never drops either side
-    return tier, [*plan_gates, *tie, *declared] or None
+    return tier, list(dict.fromkeys([*plan_gates, *declared])) or None
 
 
 def verify_cli(args):
@@ -1415,14 +1441,15 @@ def verify_cli(args):
     ap.add_argument("--unproven", action="append", default=[], help="something it could not prove (repeatable)")
     ap.add_argument("--screenshot", action="append", default=[], help="a screenshot image path to embed in the HTML dossier (repeatable)")
     ap.add_argument("--score", action="append", default=[], help="rubric score <dim>=<1..5>[:<note>] (repeatable)")
-    ap.add_argument("--grade-file", default="", help="JSON grade/evidence report from verify_grade.py or tryout.py")
+    ap.add_argument("--grade-file", action="append", default=[],
+                    help="JSON grade/evidence report from tryout.py, web_env.py or verify_grade.py (repeatable: joined)")
     ap.add_argument("--tier", default="", help="verification tier (python|web|swift|macos|full|docs)")
     ap.add_argument("--runner", default="", help="where the try-out ran (local|mini|...)")
     ap.add_argument("--workspace", default="", help="local worktree path to advance immediately via microtick")
     a = ap.parse_args(args)
     if a.verdict != "reset" and not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
-    gf = _load_grade_file(a.grade_file)
+    gf = _load_grade_files(a.grade_file)
     scores = a.score if a.score else gf.get("scores")
     if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
         ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")

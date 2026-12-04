@@ -176,6 +176,7 @@ def stricter_tier(*tiers: Any) -> str:
     return max(known, key=lambda t: _TIER_RANK.get(t, -1)) if known else ""
 
 
+_RULE_RE = re.compile(r"^([A-Za-z0-9_.%/ \t-]+?)[ \t]*::?(?!=)", re.M)  # a rule line's targets, not `X := …`
 _MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
 
 
@@ -204,11 +205,17 @@ def repo_make_targets(path: str | Path) -> set[str]:
     root = Path(path)
     if (root / ".greenlight-tryout.json").is_file():
         return set(_MAKEFILE_TRYOUT_GATES) | {"macos-test", "macos-snap"}
-    try:
-        text = (root / "Makefile").read_text(errors="replace")
-    except OSError:
+    mk = next((root / n for n in ("GNUmakefile", "makefile", "Makefile") if (root / n).is_file()), None)
+    if mk is None:
         return set()
-    return {t for t in _MAKEFILE_TRYOUT_GATES if re.search(rf"^{re.escape(t)}\s*:", text, re.M)}
+    try:
+        text = mk.read_text(errors="replace")
+    except OSError:
+        return set(_MAKEFILE_TRYOUT_GATES)  # can't read it: assume the targets are there, never that they aren't
+    if re.search(r"^\s*-?s?include\s", text, re.M):
+        return set(_MAKEFILE_TRYOUT_GATES)  # targets may come from an included makefile: same
+    named = {t for m in _RULE_RE.finditer(text) for t in m.group(1).split()}  # `lint test-py: …` names both
+    return named & _MAKEFILE_TRYOUT_GATES
 
 
 def producer_profile(declared: Any, tier: str) -> bool:
