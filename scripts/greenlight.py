@@ -1396,6 +1396,8 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
                                     scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                                     required_gates=required_gates, docs_fasttrack=docs_fasttrack)
             rec["evidence"] = rec["evidence"] or verify_html(project, iid, rec)
+            # the earlier commits this MR got a verdict on: a verifier there moved its loop on (ws_state.moved_on), however many rounds since
+            rec["checked"] = [s for s in dict.fromkeys([prev.get("sha"), *(prev.get("checked") or [])]) if s and s != rec["sha"]][:10]
             vs[key] = rec
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(vs, indent=1))

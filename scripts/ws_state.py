@@ -1217,6 +1217,7 @@ def moved_on(d, row, dispatches=()):
         return bool(at and head) and not same(at, head)
     if kind == "verified" and at:
         return (bool(v.get("verdict")) and same(at, v.get("sha") or "") and int(v.get("ts") or 0) >= int(d.get("ts") or 0)
+                or any(same(at, str(s)) for s in v.get("checked") or [])  # a verdict a later round's receipt replaced
                 or any(x.get("sig") == f"verified-fix@{at}" for x in dispatches))
     return False
 

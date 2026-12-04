@@ -616,6 +616,15 @@ for n, sha in ((2, "295636d5"), (3, "3a3a3a3a")):  # VERIFY_MAX_ROUNDS still bou
     greenlight.verify_record("octo/app", 367, "fail", sha=sha, defects=["still dirty"], trigger_microtick=False)
     assert greenlight.verify_status("octo/app", 367, sha)["phase"] == ("fix" if n < 3 else "escalated")
 assert greenlight._check_verify("octo/app", {"iid": 367, "sha": "3a3a3a3a"})[0] == "me"
+# a verdict a later round's receipt replaced still moved the loop on: fail at A, the user pushes B (no fixer), fail at B
+o1 = verified_row("verify-over", "a0a0a0a0", 369)
+launch(o1, T0)
+greenlight.verify_record("octo/app", 369, "fail", sha="a0a0a0a0", defects=["x"], trigger_microtick=False)
+launch(verified_row("verify-over", "b0b0b0b0", 369), T0 + 60)
+greenlight.verify_record("octo/app", 369, "fail", sha="b0b0b0b0", defects=["x"], trigger_microtick=False)
+o3 = verified_row("verify-over", "c0c0c0c0", 369)
+assert o3["mr"]["verify"]["checked"] == ["a0a0a0a0"], o3["mr"]["verify"]
+assert ws_state.stage_attempts(ws_state.load(o3["card"]), o3) is None and orchestrate.fork(o3, ws_state.load(o3["card"])) is None
 # a truly stuck step still forks: two verifiers on moving commits that never recorded a verdict
 s1 = verified_row("verify-stuck", "aaa1111", 368)
 launch(s1, T0)
