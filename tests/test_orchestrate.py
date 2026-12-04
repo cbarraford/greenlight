@@ -623,7 +623,7 @@ greenlight.verify_record("octo/app", 369, "fail", sha="a0a0a0a0", defects=["x"],
 launch(verified_row("verify-over", "b0b0b0b0", 369), T0 + 60)
 greenlight.verify_record("octo/app", 369, "fail", sha="b0b0b0b0", defects=["x"], trigger_microtick=False)
 o3 = verified_row("verify-over", "c0c0c0c0", 369)
-assert o3["mr"]["verify"]["checked"] == ["a0a0a0a0"], o3["mr"]["verify"]
+assert [c[0] for c in o3["mr"]["verify"]["checked"]] == ["a0a0a0a0"], o3["mr"]["verify"]
 assert ws_state.stage_attempts(ws_state.load(o3["card"]), o3) is None and orchestrate.fork(o3, ws_state.load(o3["card"])) is None
 # a truly stuck step still forks: two verifiers on moving commits that never recorded a verdict
 s1 = verified_row("verify-stuck", "aaa1111", 368)
@@ -637,6 +637,7 @@ assert stuck_act["do"] == "fork" and "2 dispatches for step verified haven't pas
 assert ws_state.stage_attempts(ws_state.load(s3["card"]), s3)["stuck"]
 # and so does a fixer that pushed nothing: the same situation again
 assert "didn't move it" in orchestrate.fork(v2, ws_state.load(v2["card"]))
+assert orchestrate.failed_dispatches(v2, ws_state.load(v2["card"]))["sig"] == "verified-fix@67a22ad1"  # its head never left the commit
 # after a `reset` the fixer's dispatch is the only trace that the verifier at A recorded a verdict
 r1 = verified_row("verify-reset", "a1a1a1a1", 370)
 launch(r1, T0)
@@ -645,6 +646,11 @@ assert launch(verified_row("verify-reset", "a1a1a1a1", 370), T0 + 60) == "verifi
 greenlight.verify_record("octo/app", 370, "reset")
 r3 = verified_row("verify-reset", "b1b1b1b1", 370)
 assert ws_state.stage_attempts(ws_state.load(r3["card"]), r3) is None and orchestrate.fork(r3, ws_state.load(r3["card"])) is None
+# but that older fixer says nothing about a verifier sent to A again after it, which recorded nothing; with one more such verifier it forks
+launch(verified_row("verify-reset", "a1a1a1a1", 370), T0 + 120)
+launch(r3, T0 + 180)
+r4 = verified_row("verify-reset", "c3c3c3c3", 370)
+assert "2 dispatches for step verified haven't passed it" in orchestrate.fork(r4, ws_state.load(r4["card"]))
 # a verifier sent again (from the Center) to a commit whose verdict is older than it, that records nothing, still counts
 u1 = verified_row("verify-resend", "c1c1c1c1", 371)
 launch(u1, T0)
@@ -652,6 +658,9 @@ greenlight.verify_record("octo/app", 371, "uncertain", sha="c1c1c1c1", trigger_m
 u2 = verified_row("verify-resend", "c1c1c1c1", 371)
 launch(u2, int(time.time()) + 100)
 assert ws_state.stage_attempts(ws_state.load(u2["card"]), u2)["count"] == 1
+greenlight.verify_record("octo/app", 371, "fail", sha="d1d1d1d1", defects=["x"], trigger_microtick=False)  # the user pushed B: A's verdict is history now
+u3 = verified_row("verify-resend", "e1e1e1e1", 371)
+assert ws_state.stage_attempts(ws_state.load(u3["card"]), u3)["count"] == 1  # history from before the re-send doesn't excuse it
 # a working agent's own dispatch comes off before the moved-on filter, so an older no-verdict verifier still shows
 w_card = {"dispatches": [{"step": "verified", "sig": f"verified@{h}", "sha": h, "mr_iid": 372, "ts": ts, "agent": "claude"}
                          for h, ts in (("a2a2a2a2", T0 + 60), ("f2f2f2f2", T0))]}

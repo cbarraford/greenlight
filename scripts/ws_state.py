@@ -1207,9 +1207,9 @@ def attempt_sig(row, sha=None):
 
 def moved_on(d, row, dispatches=()):
     """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
-    recorded (the receipt is at its commit and no older than the dispatch, its commit is in the receipt's `checked` history, or a
-    fix for that commit followed: the one trace left after a `reset` or on a receipt older than `checked`) or a fixer whose commit
-    landed (the head moved off it). VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch."""
+    recorded after it was sent (the receipt is at its commit, or the receipt's `checked` history has a verdict there, or a fix for
+    that commit followed: the one trace left after a `reset` or on a receipt older than `checked`) or a fixer whose commit landed
+    (the head moved off it). VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch."""
     kind, _, at = str(d.get("sig") or "").partition("@")
     mr = row.get("mr") or {}
     head, v = mr.get("sha") or "", mr.get("verify") or {}
@@ -1217,9 +1217,10 @@ def moved_on(d, row, dispatches=()):
     if kind == "verified-fix":
         return bool(at and head) and not same(at, head)
     if kind == "verified" and at:
-        return (bool(v.get("verdict")) and same(at, v.get("sha") or "") and int(v.get("ts") or 0) >= int(d.get("ts") or 0)
-                or any(same(at, str(s)) for s in v.get("checked") or [])  # a verdict a later round's receipt replaced
-                or any(x.get("sig") == f"verified-fix@{at}" for x in dispatches))
+        t = int(d.get("ts") or 0)  # a verdict or fix from before this dispatch says nothing about it (a re-send that recorded nothing)
+        return (bool(v.get("verdict")) and same(at, v.get("sha") or "") and int(v.get("ts") or 0) >= t
+                or any(same(at, str(s)) and int(ts or 0) >= t for s, ts in v.get("checked") or [])  # a verdict a later receipt replaced
+                or any(x.get("sig") == f"verified-fix@{at}" and int(x.get("ts") or 0) >= t for x in dispatches))
     return False
 
 
