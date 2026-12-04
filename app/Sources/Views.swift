@@ -951,7 +951,7 @@ struct SettingsView: View {
                       ("Keyboard", "keyboard", "vim shortcuts keys"),
                       ("Terminal", "terminal", "tab names model effort basement orbs floors sidebar slide ride animation up button"),
                       ("Hosts", "server", "ssh host state code relaunch connection")]
-    static let gl = [("Automation", "bolt", "scan interval background agents pages suggestions model effort system one jev haiku typesafe decisions"),
+    static let gl = [("Automation", "bolt", "scan interval background agents pages suggestions model effort system one jev haiku typesafe decisions full send opus neon"),
                      ("Autonomy", "wand", "confidence auto answer preselect likely calibration graduate ping gate check-in watch dismiss undo"),
                      ("Projects", "folder", "folders default folder new terminals open edit projects choose"),
                      ("Repositories", "branch", "repo lifecycle stages rules prompts auto-run project solo merge host mac server auto"),
@@ -1645,6 +1645,13 @@ struct SettingsView: View {
             row("Watch workspaces", "When a workspace starts needing you, the chat looks into it and asks you a question if one's worth asking.") {
                 Toggle("Watch workspaces", isOn: $c.watch).labelsHidden().toggleStyle(.switch)
             }
+        }
+        box("Full send", aside: "fullsend.py on \(hostLabel)") {
+            ruled(ModelSelector(c: c, title: "Full send model", hint: "Runs the agents in the workspaces you hand to Chief and makes Chief's calls for them. Chief's chat keeps its own model.",
+                                model: Binding(get: { c.fsModel }, set: { c.fullSendConfig(model: $0) }),
+                                effort: Binding(get: { c.fsEffort }, set: { c.fullSendConfig(effort: $0) }), tier: .capable))
+                .onAppear { c.fullSendConfig() }
+            if !c.fsNote.isEmpty { ruled(note(c.fsNote).padding(DS.Space.s16)) }
         }
         box("System One", aside: "decide.py on \(hostLabel)") {
             row("Quick decisions", c.s1Provider == "local" ? "Off: greenlight's own patterns decide. On: a fast model reads what each agent's terminal shows (any harness), what your goals ask (hold, stay draft, park, revisit) and which hexes Chief's reply is about."

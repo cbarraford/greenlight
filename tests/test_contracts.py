@@ -70,7 +70,7 @@ def test_diag_summary_contract_shape(tmp_path, monkeypatch):
 
 
 def test_model_selector_swift_contracts():
-    """Reusable ModelSelector avoids SwiftUI macros, uses valid DS icons, and powers all 5 Settings model pickers."""
+    """Reusable ModelSelector avoids SwiftUI macros, uses valid DS icons, and powers all 6 Settings model pickers."""
     import icons
 
     selector_src = (ROOT / "app" / "Sources" / "ModelSelector.swift").read_text(encoding="utf-8")
@@ -79,10 +79,10 @@ def test_model_selector_swift_contracts():
 
     # Command Line Tools swiftc has no SwiftUI macro plugin: @State and @Observable are disallowed
     assert "@State " not in selector_src and "@Observable" not in selector_src
-    # All 5 Settings model selectors use the shared component (Chat model, Naming model, Workspace pages, Next-step suggestions,
-    # and each prompt button's own agent in Repositories › Prompts)
+    # All 6 Settings model selectors use the shared component (Chat model, Naming model, Workspace pages, Next-step suggestions,
+    # Full send model, and each prompt button's own agent in Repositories › Prompts)
     selector_calls = re.findall(r"ModelSelector\([^)]*title:\s*\"([^\"]+)\"", views_src)
-    assert selector_calls == ["Chat model", "Naming model", "Workspace pages", "Next-step suggestions", "\\(kindName) model"], selector_calls
+    assert selector_calls == ["Chat model", "Naming model", "Workspace pages", "Next-step suggestions", "Full send model", "\\(kindName) model"], selector_calls
     fallback_calls = re.findall(r"ModelSelector\([^)]*fallbacks:\s*\$c\.(\w+)", views_src)
     assert fallback_calls == ["modelFallbacks", "termNameFallbacks", "designFallbacks", "nextFallbacks"], fallback_calls
     # Every icon returned by ModelManufacturer.icon, modelIcon(for:harness:), and harnessIcon exists in brand/icons

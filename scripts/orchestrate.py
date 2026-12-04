@@ -63,6 +63,7 @@ import ci_intel  # noqa: E402
 import conflict_radar  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
+import fullsend  # noqa: E402
 import guardrails  # noqa: E402
 import harness  # noqa: E402
 import ws_state  # noqa: E402
@@ -113,15 +114,16 @@ def _custom_hint(doc):
     return ", including " + ", ".join(f"`{k}`" for k in custom)
 
 
-def decide_choice(state, question, options, context=""):
-    """decide.choice (scripts/decide.py, System One) when it's there, else its contract's local low-confidence answer."""
+def decide_choice(state, question, options, context="", model=None):
+    """decide.choice (scripts/decide.py, System One) when it's there, else its contract's local low-confidence answer.
+    model: ask that model instead of System One's (a full-send workspace's calls)."""
     try:
         import decide
     except ImportError:
         decide = None
     if decide is not None:
         try:
-            return decide.choice(state, question, options, context=context)
+            return decide.choice(state, question, options, context=context, **({"model": model} if model else {}))
         except Exception as e:  # noqa: BLE001 - a backend error is a non-answer, never a crash
             err = f"decide error: {str(e)[:120]}"
         else:
@@ -556,6 +558,8 @@ def route_order(r, card, first=None, exhausted=()):
     seq = [*lead_pairs, *routes]
     if pick:  # routing's own (harness, model) entries stay as they are
         seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
+    if fullsend.is_member(r) and not first:  # full send: its model runs the agents, ahead of routing and the prompt picks
+        seq = [fullsend.route()[:2], *seq]
     return [p for p in dict.fromkeys(seq) if p[0] not in exhausted]
 
 
@@ -563,9 +567,13 @@ def _label(pair):
     return f"{pair[0]}:{pair[1]}" if pair[1] else pair[0]
 
 
+LAST_LAUNCH: dict[str, str] = {}  # the model and effort the last dispatch() launched with, for its activity line
+
+
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
     """Launch an agent; on a usage limit the next routed candidate takes the task, with the card and a handoff note. A
     candidate over its quota_throttle_pct headroom is skipped. Returns (agent or None, error)."""
+    LAST_LAUNCH.clear()
     order = route_order(r, card, first, exhausted)
     pick = prompt_pick(r)
     if not order:
@@ -623,6 +631,10 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
         try:
             mine = bool(pick) and (a, model) == pick[:2]  # the prompt's own pick: its effort too, never a fallback's
             effort = pick[2] if mine else None
+            fs = fullsend.route() if fullsend.is_member(r) else None
+            if fs and (a, model) == fs[:2]:
+                effort = fs[2]
+            LAST_LAUNCH.update(model=model or "", effort=effort or "")
             launch(a, r["id"], brief(r, card, handoff), **({"model": model} if model else {}), **({"effort": effort} if effort else {}))
         except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
             err = str(e)[:300] or type(e).__name__
@@ -1090,13 +1102,16 @@ def plan(rows, cards, judge=True):
                          "agent": r.get("agent"), "card": {k: card[k] for k in ws_state.FIELDS}}
                 ans = decide_choice(state, f"Greenlight's next step for workspace {r['name']} is: {nxt['action']}. "
                                            f"It can't be done mechanically because {why}. What should greenlight do?", FORK,
-                                    context=ws_state.brief(card))
+                                    context=ws_state.brief(card), model=fullsend.conf()["model"] if fullsend.is_member(r) else None)
                 low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
                           "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
                 if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
                     act(do="skip", why="card changed while judging; retry from the current situation")
                     continue
+                if fullsend.is_member(r):  # the Full send log: what Chief decided, how sure, on which model
+                    ws_state.record_activity(r["card"], f"Chief chose: {cached['choice']}", kind="decided", step=nxt["step"],
+                                             detail=why[:200], ok=not low, model=fullsend.conf()["model"], prob=ans.get("confidence"))
             act(do="fork", sig=s, why=why, verdict=cached)
             if cached["choice"] != FORK[-1] and not cached.get("done"):
                 n += 1
@@ -1129,7 +1144,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None):
         elif pending:
             if expected and assignment != expected:
                 return False
-            pending.update(agent=agent, pending=False)
+            pending.update(agent=agent, pending=False, **{k: v for k, v in LAST_LAUNCH.items() if v})
             if c.get("steward"):
                 c["steward_expecting_from_sha"] = (r.get("mr") or {}).get("sha") or c.get("sha") or ""
                 c["steward_last_agent_state"] = "working"
@@ -1947,7 +1962,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 ws_state.record_activity(key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
                                          step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
                                          target=(r.get("mr") or {}).get("target_branch") or "",
-                                         detail=r["next"]["action"][:160], ok=True)
+                                         detail=r["next"]["action"][:160], ok=True, agent=agent,
+                                         model=LAST_LAUNCH.get("model"), effort=LAST_LAUNCH.get("effort"))
                 greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
             except Exception as e:  # launch already happened; it still consumes this tick's dispatch slot
                 done.append(f"dispatch recording failed on {name}: {type(e).__name__}: {str(e)[:100]}")
@@ -2076,6 +2092,9 @@ def tick(workspace=None):
     peers = res["rows"]
     if workspace:
         keyed(peers)  # card keys depend on every row's name: assign them fleet-wide before narrowing
+    if not workspace and peers:
+        with contextlib.suppress(Exception):  # a merged and cleaned-up workspace leaves full send
+            fullsend.prune([r.get("path") for r in peers])
     rows = target_rows(peers, workspace)
     if workspace and not rows:
         out["skipped"] = "workspace not in the scan"

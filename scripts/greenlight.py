@@ -2258,15 +2258,19 @@ def check(step, mr, ws, milestone):
         auto_approval = "automerge" in opts and bool(checks)
         bot = repo_bot(proj)
         if st == "mergeable" and repo_human_approval(opts) and not set(mr.get("_approved_by", [])) - {ME, bot}:
+            import fullsend  # noqa: PLC0415 - full send: you handed Chief the merge that would otherwise be yours
+            full = fullsend.is_member(ws)
             if not auto_approval:
-                if "solo" in opts:  # nobody else reviews this repo: I do, then greenlight runs the cmd
-                    return "me", "mergeable, and nobody else reviews this repo: review it, then merge?", merge
                 # require_human_approval means "a human signs off": a reviewer where the forge requires one, else you, by
                 # merging. Only the repo's own human_approval=true waits for a reviewer the forge doesn't require.
                 explicit = opt_val(opts, "human_approval").strip().lower() == "true"
-                if not approvals_needed(mr) and not explicit:  # the forge requires no approval: no reviewer is waited on, the merge is yours
+                yours = not approvals_needed(mr) and not explicit  # the forge requires no approval: no reviewer is waited on
+                if "solo" in opts and not (full and yours):  # nobody else reviews this repo: I do, then greenlight runs the cmd
+                    return "me", "mergeable, and nobody else reviews this repo: review it, then merge?", merge
+                if not yours:
+                    return "reviewers", "mergeable but no human approval yet (only a bot or you approved)", None
+                if not full:  # in full send the merge that would be yours goes on to the semantic audit and merges itself
                     return "me", "mergeable, nothing blocks it: merge it?", merge
-                return "reviewers", "mergeable but no human approval yet (only a bot or you approved)", None
         if st == "mergeable":
             import audit  # every unattended merge goes through the semantic audit, regardless of approval route
             v = audit.merge_verdict(ws, mr)
@@ -3555,6 +3559,26 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
         return _ping(text, key, ws, kind, proactive, ask)
 
 
+def _full_send_of(keys):
+    """(card key, model) when a question is about a workspace in full send (scripts/fullsend.py), else None."""
+    try:
+        import fullsend  # noqa: PLC0415
+        hit = next((m for k in keys if (m := fullsend.member(name=k))), None)
+        return (hit.get("card") or hit.get("name"), fullsend.conf()["model"]) if hit else None
+    except Exception:  # noqa: BLE001 - a broken full-send file only means the question is asked
+        return None
+
+
+def _log_full_send_call(fs, prop, kind, audit_id):
+    """The Full send log's line for a question Chief answered for you: the pick, how sure, the model, and its undo."""
+    try:
+        import ws_state  # noqa: PLC0415
+        ws_state.record_activity(fs[0], f"Chief answered for you: {prop['choice']}", kind="decided", step=kind,
+                                 detail=f"undo: autonomy.py undo {audit_id}", prob=prop.get("prob"), model=fs[1])
+    except Exception as e:  # noqa: BLE001 - the answer stands; only its log line is lost
+        print(f"full send log: {e}", file=sys.stderr)
+
+
 def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
@@ -3601,7 +3625,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
             print(f"held: {g['kind']} scores {g['score']} < {g['threshold']} (acted on {g['acted']}, dismissed {g['dismissed']}, "
                   f"{g['waiting']} waiting); nothing sent")
             return {"held": g}
-    prop = None if ask or not slug else autonomy.quiet_propose(slug, text)
+    fs = _full_send_of(decision_ws) if slug and not ask else None
+    prop = None if ask or not slug else autonomy.quiet_propose(slug, text, full_send=fs and fs[1])
     ev = {"text": text} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
     if prop and prop["tier"] == 1:
         rid = decisions.asked(text, "ping", key, decision_ws, kind, proposal=prop)
@@ -3611,6 +3636,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False):
             print(f"autonomy: {e}", file=sys.stderr)
         else:
             outbox({"record": rid, "auto": {"id": a["id"], "choice": prop["choice"], "prob": prop["prob"], "count": prop["count"], "agree": prop["agree"]}} | ev)
+            if fs:
+                _log_full_send_call(fs, prop, slug, a["id"])
             print(f"auto: {prop['choice']}  (P {prop['prob']}, {prop['agree']} of {prop['count']} past {slug} answers; "
                   f"undo: autonomy.py undo {a['id']}). Act on it now as the user's answer.")
             return {"auto": prop["choice"], "id": a["id"]}

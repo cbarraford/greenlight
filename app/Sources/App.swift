@@ -1773,7 +1773,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             NSLog("greenlight page error: %@", String(describing: b["m"] ?? ""))
             Diag.event("js_error", ["page": "dashboard", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
         } else if cmd != "ready" && cmd != "context" { Diag.event("action", ["cmd": cmd]) }  // the command, never its payload
-        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "task", "basement", "connectSession", "editPrompt", "steward", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
+        if ["run", "merge", "undraft", "signoff", "ask", "answer", "answerPing", "approve", "deny", "park", "task", "basement", "connectSession", "editPrompt", "steward", "fullsend", "askChief", "resetAttempts", "tree", "goal"].contains(cmd) { greenlight.active() }
         if cmd == "detach", let v = b["view"] as? String { detach(v) }
         if cmd == "unpick" {  // a click on a lit hex clears them in every window (on its chat's)
             if let gone = b["gone"] as? [String] {  // a refresh dropped these: every window already let go of them, so just forget them, or a reload lights them again
@@ -1983,6 +1983,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     ?? ["op": op, "name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.callJS("window.mc && mc.steward", [obj])
+                }
+            })
+        }
+        // Full send: hand a workspace to Chief or give it back (dash.py fullsend on|off <name>); "settings" opens its model.
+        if cmd == "fullsend", b["op"] as? String == "settings" { greenlight.settingsTab = "Automation"; appSettings() }
+        if cmd == "fullsend", let op = b["op"] as? String, ["on", "off"].contains(op), let name = b["name"] as? String {
+            guard isWsName(name) else { from.callJS("window.mc && mc.fullsend", [["ok": false, "name": name, "error": badNameErr]]); return }
+            var out = ""
+            let h = workspaceHost(name: name, fallback: winHost)
+            greenlight.log(.greenlight, name, .action, "full send \(op)")
+            ssh("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
+                chief.acted(name, "full send \(op)", code, out)
+                let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                    ?? ["ok": false, "op": op, "name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
+                    w.callJS("window.mc && mc.fullsend", [obj])
                 }
             })
         }

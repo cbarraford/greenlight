@@ -67,6 +67,7 @@ def _patch_loaded_modules(monkeypatch, home: Path) -> None:
         "decisions": {"STATE": home},
         "diag": {"_leak": False, "MAX": 5 << 20},
         "dwim": {"STATE": home, "DWIM": home / "dwim"},
+        "fullsend": {"STATE": home, "FILE": home / "fullsend.json"},
         "last_agent": {"HOME": home, "FILE": home / "last_agent.json"},
         "lifestage": {"STATE": home, "CHECKS": home / "checks"},
         "local_gates": {"STATE": home, "CACHE": home / "stages"},

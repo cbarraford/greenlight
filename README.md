@@ -156,6 +156,22 @@ Support differs by harness:
 
 A model can only add to what the patterns find: it can add a hold or a draft but never remove one, and it parks a workspace only at P ≥ 0.85. `decide.py test` asks each configured model a question with a known answer.
 
+## Full send
+
+Drag a workspace onto the **Full send** box (bottom right, beside the orb) to hand it to Chief. It leaves the Overview and List
+for the **Full send** tab, and Chief drives it to merge: its coding agents and Chief's calls about it run on one strong model,
+and it merges on its own once it's green, approved and passes the semantic audit, even where the lifecycle's `automerge` is off.
+It still stops for a sign-off, a merge you held, a forge or repo that requires a human approval, and any call Chief isn't sure of;
+a question it is sure of is answered for you and logged (with its undo). Return it to the board from its row.
+
+```json
+"full_send": {"model": "claude-opus-5-5", "effort": "high"}
+```
+
+The model is any id or `harness:model` (a `gemini-*` id runs on agy); set it in Settings › Automation › Full send or with
+`fullsend.py config --model M --effort E`. `fullsend.py on|off <ws>` and `list` do the rest from a shell. Each workspace's log
+(its row in the tab) records what Chief did, which agent and model, how long each step and agent run took, and how sure each call was.
+
 ## Diagnostics & privacy
 
 Greenlight keeps a local diagnostic trail so an AI can troubleshoot it: `scripts/diag.py summary | errors | tail | doctor | bench` (JSON).

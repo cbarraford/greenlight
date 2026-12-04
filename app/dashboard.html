@@ -498,6 +498,79 @@ body.dockhot #dock .dhint{color:var(--accent-fg)} body.parkhot #park .dhint{colo
 body.dragging .dedge,body.dragging .pedge{opacity:.5} body.dockhot .dedge,body.parkhot .pedge{opacity:1}
 body.haspark main{margin-left:var(--park-w)}
 body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
+/* Full send: the bar's segment, the drop box left of the orb, the view's table and its log panel */
+.seg button[data-view]{display:inline-flex;align-items:center;gap:var(--sp-1)}
+.seg .fsn{font:var(--ds-type-label);font-variant-numeric:tabular-nums;color:var(--text3)}
+.seg .fsn.needs{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;text-align:center;background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
+@media (max-width:900px){.seg button[data-view=fullsend] .sl{display:none}}  /* narrow: the bolt and its count say it; the button keeps its name */
+#fsbox{position:fixed;right:calc(var(--dock-w) + var(--orb-w, 0px) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
+  max-width:280px;padding:var(--sp-2) var(--sp-3);border:1px solid var(--hair);border-radius:var(--r-2);background:var(--card);box-shadow:var(--shadow-sm);color:var(--text);text-align:left}
+#fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
+#fsbox:hover{background:var(--ds-element-rest)}
+#fsbox .fsbi{color:var(--text2)}
+#fsbox .fsbt{display:flex;flex-direction:column;min-width:0}
+#fsbox .fsbt b{font:var(--ds-type-label);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#fsbox .fsbm{font:var(--ds-type-caption);color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap}
+body.fsdrag #fsbox{border:2px dashed var(--ds-accent-ring);background:var(--accent-subtle);padding:calc(var(--sp-2) - 1px) calc(var(--sp-3) - 1px);box-shadow:none}
+body.fsdrag #fsbox .fsbi,body.fsdrag #fsbox .fsbt b{color:var(--accent-fg)}
+body.fshot #fsbox{border-style:solid}
+main.fsmode{overflow:hidden}
+.fsv{display:flex;height:100%;min-height:0}
+.fsv.narrow{flex-direction:column;height:auto}
+.fsmain{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-4)}
+.fshead{display:flex;align-items:center;gap:var(--sp-2);min-height:28px}
+.fshead h2{margin:0;font:var(--ds-type-title-sm);color:var(--text)}
+.fshead .sp{flex-grow:1}
+.fschip .ic:last-child{color:var(--text3)}
+.fstw{min-height:0;overflow:auto}
+.fstab{border-collapse:separate;border-spacing:0 2px;min-width:100%;width:max-content}
+.fstab th{position:sticky;top:0;z-index:1;background:var(--bg);padding:0 var(--sp-2) var(--sp-1);text-align:left;font:var(--ds-type-label);color:var(--text3);white-space:nowrap}
+.fstab th.fsstep,.fstab td.fsstep{text-align:center}
+.fstab td{height:32px;padding:0 var(--sp-2);white-space:nowrap}
+.fstab td:first-child{border-radius:var(--r-1) 0 0 var(--r-1)} .fstab td:last-child{border-radius:0 var(--r-1) var(--r-1) 0}
+.fstab tbody tr:hover td{background:var(--ds-element-rest)}
+.fstab tbody tr.sel td{background:var(--ds-element-active)}
+.fstab tbody tr:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
+.fstab .fsws{display:flex;align-items:center;gap:var(--sp-2);max-width:360px}
+.fstab .fsws b{font:var(--ds-type-strong);overflow:hidden;text-overflow:ellipsis}
+.fstab .fsws .muted{font:var(--ds-type-label);color:var(--text3);font-variant-numeric:tabular-nums}
+.fstab .fsmk{display:inline-flex;vertical-align:middle} .fstab .fsmk.ok{color:var(--ds-status-done-fg)} .fstab .fsmk.later{color:var(--faint)}
+.fstab .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.fstab .fsact{min-width:28px;text-align:right} .fstab .fsans{margin-right:var(--sp-1)}
+.fsret{opacity:0}
+.fstab tbody tr:hover .fsret,.fstab tbody tr:focus-within .fsret,.fstab tbody tr.sel .fsret{opacity:1}
+.pill.solid.needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}
+.pill.solid.crashed{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid)}
+.fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--text3)}
+.fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
+.fsempty .ehx{color:var(--faint)}
+.fsempty h2{margin:0;font:var(--ds-type-title-sm);color:var(--text)}
+.fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body);color:var(--text3)}
+.fsempty .btn{margin-top:var(--sp-2)}
+.fslog{width:420px;flex-shrink:0;min-height:0;display:flex;flex-direction:column;background:var(--bar);border-left:1px solid var(--hair)}
+.fsv.narrow .fslog{width:auto;border-left:0;border-top:1px solid var(--hair)}
+.fsph{display:flex;flex-direction:column;gap:2px;padding:var(--sp-3) var(--sp-4) var(--sp-2)}
+.fspt{display:flex;align-items:center;gap:var(--sp-2)}
+.fsph h3{flex:1;min-width:0;margin:0;font:var(--ds-type-title-sm);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsph .muted{font:var(--ds-type-label);color:var(--text3);font-variant-numeric:tabular-nums}
+.fstiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);padding:0 var(--sp-4) var(--sp-3)}
+.fstile{display:flex;flex-direction:column;gap:2px;padding:var(--sp-2);border-radius:var(--r-1);background:var(--fill)}
+.fstile .v{font:var(--ds-type-strong);color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fstile .k{font:var(--ds-type-caption);color:var(--text3)}
+.fsfilt{padding:0 var(--sp-4) var(--sp-2)}
+.fspb{flex:1;min-height:0;overflow:auto;padding:0 var(--sp-4) var(--sp-3)}
+.fspf{display:flex;justify-content:flex-end;padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--hair)}
+.btn.quiet{background:none;color:var(--text2)} .btn.quiet:hover:not(:disabled){background:var(--fill);color:var(--text)}
+.fsfeed{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.fse{display:grid;grid-template-columns:28px 16px minmax(0,1fr) auto;gap:var(--sp-2);align-items:start;padding:var(--sp-1) 0;font:var(--ds-type-label)}
+.fse .fswhen{color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+.fse .fsg{display:flex;padding-top:1px;color:var(--text3)} .fse .fsg svg{animation:none}  /* a past dispatch: the working glyph, still */ .fse.err .fsg{color:var(--ds-status-crashed-fg)}
+.fse .fsb{min-width:0;display:flex;flex-direction:column;gap:2px}
+.fse .fss{color:var(--text);overflow-wrap:anywhere}
+.fse .fsd{font:var(--ds-type-caption);color:var(--text2);overflow-wrap:anywhere}
+.fse .fsm{font:var(--ds-type-caption);color:var(--text3)}
+.fse .fsdur{color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fse .fswsl{align-self:flex-start;border:0;padding:0;background:none;font:var(--ds-type-caption);font-weight:600;color:var(--text2);border-radius:var(--r-0)} .fse .fswsl:hover{color:var(--text)}
 body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 .dslot.more{color:var(--text2);font-size:var(--fs-2);font-weight:600;height:24px}
 
@@ -1283,7 +1356,9 @@ const STEP_GOALS = {mr_open:"MR open", ci_green:"CI green", no_conflicts:"No con
 // everywhere else: what the MR still needs, not the step's goal ("No conflicts" read as a status when it meant "has conflicts")
 const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conflicts", verified:"Verify", review_bot:"Add review bot", milestone:"Set milestone",
   ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
-const ui = {view: localGet("view") === "list" ? "list" : "overview",  // a view no longer offered (the old CI view) opens on Overview
+const VIEWS = ["overview", "list", "fullsend"];
+const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
+  fsing: {}, fsSel: null, fsFilter: "all",  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -1459,8 +1534,10 @@ const viewPaths = () => ui.paths && [...new Set([...ui.paths, ...arr(ui.snap?.pu
   ...arr(ui.snap?.trees).filter(w => inRepos({repo: w.project})).map(w => w.path)])];
 const inView = p => !ui.paths || ui.paths.includes(p.path) || inRepos(p) || arr(ui.snap?.trees).some(w => w.path === p.path && inRepos({repo: w.project}));
 function shown(){  // the workspaces in the picked project (all of them when none is picked), minus "(parked)" ones unless shown
-  return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting));  // acting: a card action is on it
+  return ui.snap.pucks.filter(p => inView(p) && (ui.showParked || !isParked(p)) && !(p.name in ui.acting) && !isFS(p));  // acting: a card action is on it; full send: Chief has it, in its own view
 }
+function isFS(p){ return p.name in ui.fsing ? ui.fsing[p.name] : !!p.full_send }  // fsing: handed over (or back) here, not yet in a snapshot
+const fsPucks = () => ui.snap ? ui.snap.pucks.filter(p => inView(p) && isFS(p) && !(p.name in ui.acting)) : [];
 function isParked(p){ return p.name in ui.parking ? ui.parking[p.name] : !!p.hidden }  // parking: sent from the dock, not yet in a snapshot
 function matches(p){
   const q = ui.q.trim().toLowerCase();
@@ -1859,13 +1936,18 @@ function topBar(){
   const attn = att && `${att} need${att > 1 ? "" : "s"} attention`;
   bar.append(h("div", {class:"title"}, h("b", {}, "Spaces"),
       att ? h("i", {class:"count" + (n.crashed && !n.needs ? " crashed" : ""), role:"img", title: attn, "aria-label": attn}, String(att)) : null),
-    h("div", {class:"seg" + (live ? "" : " wait"), role:"group"}, ["overview", "list"].map(v => h("button", {"aria-pressed": String(ui.view === v), disabled: !live,
-      onclick: () => { ui.view = v; localSet("view", v); render() }}, v === "overview" ? "Overview" : "List"))),
+    h("div", {class:"seg" + (live ? "" : " wait"), role:"group", "aria-label":"View"}, VIEWS.map(v => h("button", {"aria-pressed": String(ui.view === v), disabled: !live, "data-view": v, "aria-label": v === "fullsend" ? fsSegName() : null,
+      onclick: () => { ui.view = v; localSet("view", v); render() }}, v === "fullsend" ? fsSegLabel() : h("span", {class:"sl"}, v === "overview" ? "Overview" : "List")))),
     h("span", {class:"qwrap" + (live ? "" : " wait")}, icon("search"), h("input", {class:"search", id:"q", type:"search", readonly: !live, "aria-disabled": live ? null : "true", placeholder:"Search", value: ui.q, "aria-label":"Search workspaces",
       oninput: e => { ui.q = e.target.value; renderMain() }})),
     h("button", {class:"btn newtask", id:"newtask", title:"New task  N", "aria-label":"New task", "aria-keyshortcuts":"N", onclick: taskSheet}, PLUS.cloneNode(true), h("span", {class:"lbl"}, "New task")),  // always here, whatever the count
     ...barTail().filter(Boolean));
 
+}
+function fsSegName(){ const n = fsPucks().length, w = fsPucks().filter(asking).length; return (n ? `Full send, ${n} driving` : "Full send") + (w ? `, ${w} need${w === 1 ? "s" : ""} you` : "") }  // its name when narrow hides the word
+function fsSegLabel(){  // the Full send segment: its bolt, its name and how many Chief is driving
+  const n = fsPucks().length, w = fsPucks().filter(asking).length;  // one asking you: the count turns into the needs badge, as the title's
+  return [icon("bolt", 14), h("span", {class:"sl"}, "Full send"), n ? h("span", {class: "fsn" + (w ? " needs" : ""), title: w ? `${w} need${w === 1 ? "s" : ""} you` : null}, String(w || n)) : null];
 }
 function palButton(){
   const b = h("button", {type:"button", id:"pal-btn", class:"pal-btn", title:"Command Palette  ⌘J", "aria-label":"Command Palette"});
@@ -2196,6 +2278,138 @@ function renderList(main){
   }
   if (!ps.length) list.append(h("div", {class:"empty", style:"position:static;padding:60px"}, h("b", {}, "Nothing matches")));
   main.append(list);
+}
+/* ---------- Full send: workspaces handed to Chief, who drives each to merge on a strong model and stops only to ask ---------- */
+const FS_DEFAULT = {harness: "claude", model: "claude-opus-5-5", effort: "high", label: "Opus 5.5 · high"};  // an older backend sends none
+const fsConf = () => Object.assign({}, FS_DEFAULT, ui.snap && ui.snap.full_send && typeof ui.snap.full_send === "object" ? ui.snap.full_send : {});
+function dur(secs){  // 45s, 4m, 1h 12m
+  const s = Math.max(0, Math.round(num(secs)));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  return m < 60 ? `${m}m` : m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m / 60}h`;
+}
+const repoOf = p => String(p.repo || p.project || "").split("/").pop();
+const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
+const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
+function fullSend(names, on){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees
+  for (const n of names) { ui.fsing[n] = on; post({cmd: "fullsend", op: on ? "on" : "off", name: n}) }
+  if (!on && names.includes(ui.fsSel)) ui.fsSel = null;
+  hideCard(); render();
+}
+function fsMergedToday(ps){
+  const t = Date.now() / 1000 - 86400;
+  return ps.reduce((n, p) => n + arr(p.activity).filter(e => e && e.kind === "merge" && e.ok !== false && num(e.ts) >= t).length, 0);
+}
+function renderFsBox(){  // the drop box left of the orb: at rest a way into the view; mid-drag, where a workspace goes to Chief
+  let b = document.getElementById("fsbox");
+  if (!b) { b = h("button", {type: "button", id: "fsbox", onclick: () => { if (!ui.drag) toView("fullsend") }}); document.body.append(b) }
+  const on = !!ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend";
+  b.hidden = !on;
+  if (!on) return;
+  const dr = ui.drag && ui.drag.fs ? ui.drag : null, ps = fsPucks(), merged = fsMergedToday(ps);
+  const sig = dr ? "d:" + dr.it.name : `r:${ps.length}:${merged}`;
+  if (b._sig === sig) return;
+  b._sig = sig;
+  const who = dr && (dr.it.members ? `${dr.it.members.length} workspaces` : dr.it.name);
+  b.title = dr ? "" : "Open Full send. Drag a workspace here to hand it to Chief";
+  b.replaceChildren(icon("bolt", 16, "fsbi"), dr ? h("span", {class: "fsbt"}, h("b", {}, `Drop to hand ${who} to Chief`))
+    : h("span", {class: "fsbt"}, h("b", {}, "Full send"), h("span", {class: "fsbm"}, `${ps.length} driving` + (merged ? ` · ${merged} merged today` : ""))));
+}
+const FS_FILTER = {all: ["All", () => true], chief: ["Chief's calls", e => e.kind === "decided"],
+  agents: ["Agents", e => ["dispatch", "agent_done", "attempt"].includes(e.kind)],
+  ci: ["CI and review", e => ["verify", "rereview", "drift", "steward", "merge", "cmd"].includes(e.kind)]};
+const FS_GLYPH = {decided: "spark", dispatch: "working", merge: "merge", verify: "verify", full_send: "bolt", attempt: "refresh", rereview: "review", drift: "alert", cmd: "terminal", steward: "flag"};
+const newest = xs => xs.filter(e => e && typeof e === "object").sort((a, b) => num(b.ts) - num(a.ts));
+function fsEntry(e, ws){  // one line of a full-send log: when, what kind, what happened, who did it, how long it took
+  const bad = e.ok === false, g = bad ? "crashed-fill" : Object.hasOwn(FS_GLYPH, e.kind) ? FS_GLYPH[e.kind] : "done";
+  const when = num(e.ts) ? ago(Math.max(0, Date.now() / 1000 - num(e.ts)) / 3600) : "";
+  const p = e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
+  const meta = [e.agent ? (Object.hasOwn(HARNESS, e.agent) ? HARNESS[e.agent] : String(e.agent)) : null, e.model ? String(e.model) : null,
+    e.effort ? String(e.effort) : null, p != null ? `${p}% sure` : null, e.step ? STEP_NAMES[e.step] || String(e.step) : null].filter(Boolean);
+  return h("li", {class: "fse" + (bad ? " err" : ""), "data-kind": String(e.kind || "")},
+    h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when),
+    h("span", {class: "fsg", "aria-hidden": "true"}, icon(g, 14, "")),
+    h("div", {class: "fsb"},
+      ws ? h("button", {type: "button", class: "fswsl", title: `Show ${ws}'s log`, onclick: () => fsSelect(ws)}, ws) : null,
+      h("div", {class: "fss"}, short(e.summary || e.kind || "event", 200)),
+      e.detail ? h("div", {class: "fsd"}, short(e.detail, 140)) : null,
+      meta.length ? h("div", {class: "fsm"}, meta.join(" · ")) : null),
+    h("span", {class: "fsdur"}, e.secs != null && isFinite(Number(e.secs)) ? dur(e.secs) : ""));
+}
+function fsSelect(name){ ui.fsSel = name; renderMain(); document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true}) }
+function fsPill(p){  // the step it's on: needs you solid, working tinted, waiting neutral (DESIGN.md §10.5), never colour alone
+  const a = p.agent || {};
+  if (asking(p) || p.state === "needs") return h("span", {class: "pill solid needs"}, icon("needs-fill", 12, "pg"), a.state === "waiting" ? "Answer" : "Needs you");
+  if (p.state === "crashed") return h("span", {class: "pill solid crashed"}, icon("crashed-fill", 12, "pg"), "Crashed");
+  if (p.state === "raised") return statusPill("yellow", "Your move");
+  if (p.state === "working" || a.state === "working") return statusPill("blue", a.state === "working" && a.type ? agentMeta(a.type).name : HEXSUB[p.step] || STEP_NAMES[p.step] || "Working");
+  return p.state === "queued" ? statusPill("gray", "Queued") : statusPill("purple", p.state === "done" ? "Done" : "Waiting");
+}
+const fsMark = (name, label, cls) => h("span", {class: "fsmk " + cls, role: "img", "aria-label": label, title: label}, icon(name, 14, ""));
+function fsRow(p, cols){
+  const sel = ui.fsSel === p.name, steps = arr(p.steps), {i} = stepsOf(p), done = p.state === "done";
+  const name = k => STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "));
+  const cells = !cols.length || !steps.length ? [h("td", {class: "fsstep", colspan: Math.max(1, cols.length)}, fsPill(p))]
+    : cols.map(k => { const j = steps.indexOf(k);
+      return h("td", {class: "fsstep"}, j < 0 ? null : done || j < i ? fsMark("done", `${name(k)}: done`, "ok") : j === i ? fsPill(p) : fsMark("queued", `${name(k)}: not yet`, "later")) });
+  const nav = e => {  // ↑/↓ between rows, Return or Space opens its log
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fsSelect(p.name) }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); (e.key === "ArrowDown" ? e.currentTarget.nextElementSibling : e.currentTarget.previousElementSibling)?.focus() }
+  };
+  return h("tr", {id: "fs-" + cssId(p.name), class: sel ? "sel" : null, tabindex: "0", "aria-current": sel ? "true" : null, "data-fs": p.name, onclick: () => fsSelect(p.name), onkeydown: nav},
+    h("td", {}, h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null)),
+    ...cells,
+    h("td", {class: "fsact"}, asking(p) ? h("button", {type: "button", class: "btn fsans", "aria-label": `Answer ${p.name}`,  // Chief stopped to ask: the answer sheet, as a hex's
+      onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer") : null, h("button", {type: "button", class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
+      onclick: e => { e.stopPropagation(); fullSend([p.name], false) }}, icon("undo", 14))));
+}
+function fsPanel(all){  // the selected workspace's log, or Chief's latest moves across all of them
+  const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
+  if (!p) {
+    const feed = newest(all.flatMap(x => arr(x.activity).map(e => e && typeof e === "object" ? {...e, ws: x.name} : null))).slice(0, 12);
+    return h("aside", {class: "fslog", "aria-label": "Chief's moves"},
+      h("div", {class: "fsph"}, h("h3", {}, "Chief's moves"), h("span", {class: "muted"}, "The latest across every workspace in full send")),
+      h("div", {class: "fspb"}, activityLogEl(null, {items: feed, rich: true, ws: true, label: "Chief's moves", empty: "Nothing yet. Chief's moves show up here as it works."})));
+  }
+  const acts = arr(p.activity).filter(e => e && typeof e === "object"), of = k => acts.filter(e => e.kind === k);
+  const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
+  const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
+  const tile = (k, v) => h("div", {class: "fstile"}, h("span", {class: "v"}, v), h("span", {class: "k"}, k));
+  const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all";
+  return h("aside", {class: "fslog", "aria-label": `${p.name} log`},
+    h("div", {class: "fsph"}, h("div", {class: "fspt"}, h("h3", {title: p.name}, p.name),
+        h("button", {type: "button", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 14))),
+      h("span", {class: "muted"}, meta)),
+    h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
+      tile("Chief's calls", String(of("decided").length)), tile("Retries", String(of("attempt").length))),
+    h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
+      h("button", {type: "button", "aria-pressed": String(f === k), "data-f": k, onclick: () => { ui.fsFilter = k; renderMain() }}, t)))),
+    h("div", {class: "fspb"}, activityLogEl(p, {items: newest(acts.filter(FS_FILTER[f][1])), rich: true, label: `${p.name} log`,
+      empty: f === "all" ? "Nothing yet. Chief's moves on this workspace show up here." : "Nothing of this kind yet."})),
+    h("div", {class: "fspf"}, h("button", {type: "button", class: "btn quiet", onclick: () => fullSend([p.name], false)}, icon("undo", 14), "Return to the board")));
+}
+function renderFullSend(main){
+  const all = fsPucks(), ps = all.filter(matches), conf = fsConf();
+  if (ui.fsSel && !all.some(p => p.name === ui.fsSel)) ui.fsSel = null;
+  const narrow = main.clientWidth < 760;
+  main.classList.add(narrow ? "fsnarrow" : "fsmode");
+  const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"), h("span", {class: "muted"}, all.length ? `${all.length} driving` : "None driving"), h("span", {class: "sp"}),
+    h("button", {type: "button", class: "btn fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
+      icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label)), icon("chevron-down", 12)));
+  if (!all.length) return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
+    h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
+      h("p", {}, "Drag a workspace onto the Full send box to hand it to Chief."),
+      h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
+  const cols = []; for (const p of all) for (const k of arr(p.steps)) if (!cols.includes(k)) cols.push(k);  // the union of their lifecycles, in order
+  const label = k => STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "));  // what each step achieves: a check under it reads "done"
+  const table = h("table", {class: "fstab", "aria-label": "Workspaces in full send"},
+    h("thead", {}, h("tr", {}, h("th", {}, "Workspace"), ...(cols.length ? cols.map(k => h("th", {class: "fsstep"}, label(k))) : [h("th", {class: "fsstep"}, "Step")]),
+      h("th", {}, h("span", {class: "vh"}, "Actions")))),
+    h("tbody", {}, ps.map(p => fsRow(p, cols))));
+  main.append(h("div", {class: "fsv" + (narrow ? " narrow" : ""), "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
+    h("div", {class: "fsmain"}, head, h("div", {class: "fstw"}, table, ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
+    fsPanel(all)));
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
 const QUIET = /\bunchanged\b|no action|SKIPPED again/i;  // automation runs that found nothing to do
@@ -3831,6 +4045,10 @@ window.addEventListener("pagehide", () => { if (ui.out) saveOutLooked(ui.out) })
 function renderNone(main){  // no workspaces at all: start one; all hidden by the project or parked filter: clear them
   const none = !ui.snap.pucks.length, busy = !none && ui.snap.pucks.some(p => p.name in ui.acting && inView(p));
   main.classList.add("ov");
+  const fs = !none && fsPucks().length;  // the rest are Chief's: say where they went
+  if (fs && !ui.snap.pucks.some(p => inView(p) && !isFS(p) && isParked(p))) return main.append(h("div", {class:"empty"}, icon("bolt", 20, "ehx"),
+    h("h2", {class:"eh"}, "Everything is in full send"), h("p", {class:"ep"}, `Chief is driving ${fs} workspace${fs === 1 ? "" : "s"} to merge. Return one to the board from the Full send view.`),
+    h("button", {class:"btn", onclick: () => { ui.view = "fullsend"; localSet("view", "fullsend"); render() }}, "Go to Full send")));
   if (busy) return main.append(h("div", {class:"empty"}, icon("hex", 56, "ehx"), h("h2", {class:"eh"}, "Working on it"),
     h("p", {class:"ep"}, "The workspace comes back here once a fresh scan shows where it stands.")));  // the last one in view is mid-action: no filter to clear
   main.append(h("div", {class:"empty"},
@@ -3856,8 +4074,9 @@ function renderMain(){
   const main = document.getElementById("main");
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
-  const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
-  main.replaceChildren(); main.classList.remove("ov"); main.style.overflowY = ""; ui.dk = {};
+  const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;
+  const fsv = main.querySelector(".fsv"), fsKeep = fsv && {k: fsv.dataset.k, tw: fsv.querySelector(".fstw")?.scrollTop || 0, pb: fsv.querySelector(".fspb")?.scrollTop || 0};  // Full send: its table and log, as .w-log  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
+  main.replaceChildren(); main.classList.remove("ov", "fsmode", "fsnarrow"); main.style.overflowY = ""; ui.dk = {};
   document.body.classList.toggle("nohex", !shows("hex"));
   if (!ui.snap) { main.classList.add("ov"); const bad = CONN.failed, retrying = !bad && CONN.tries > 0;
     const retry = () => { CONN.tries++; CONN.refocus = true; post({cmd: "ready"}); armConn(); renderMain(); footer(); document.querySelector("#main .empty").focus() };  // the page's own hello again: the app answers with the latest update
@@ -3871,13 +4090,17 @@ function renderMain(){
         h("button", {class:"btn", id:"connset", onclick: () => post({cmd:"settings"})}, "Open settings")))); return }  // the host lives in Settings; its row is kept from the start so nothing jumps at 5s  // seen, not re-announced every second; the clock ticks: it's trying, not stuck
   if (ui.page) renderPage(main);
   else if (!shows("hex")) { if (shows("agents")) main.append(agentsStrip()) }  // a view's own window; the hive stays in the main one
+  else if (ui.view === "fullsend") renderFullSend(main);  // its own empty state; never the list's narrow fallback
   else if (!shown().length) renderNone(main);  // one empty state for every view
   else if (ui.view === "list" || main.clientWidth < 560) renderList(main);
   else renderOverview(main);
+  if (ui.snap && !ui.page && shows("hex") && ui.view !== "fullsend" && main.scrollHeight > main.clientHeight) main.append(h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = keep;
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
-  main.querySelectorAll(".w-log").forEach((e, i) => { if (inner[i]) e.scrollTop = inner[i] });  // ponytail: matched by order; key them if a layout ever reorders logs
+  main.querySelectorAll(".w-log").forEach((e, i) => { if (inner[i]) e.scrollTop = inner[i] });
+  const fsv2 = fsKeep && main.querySelector(".fsv");
+  if (fsv2) { const tw = fsv2.querySelector(".fstw"), pb = fsv2.querySelector(".fspb"); if (tw) tw.scrollTop = fsKeep.tw; if (pb && fsv2.dataset.k === fsKeep.k) pb.scrollTop = fsKeep.pb }  // ponytail: matched by order; key them if a layout ever reorders logs
   const fi = fid && document.getElementById(fid);
   if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
   if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
@@ -3952,7 +4175,7 @@ function render(){
   kickSuggest(ui.answering); kickSuggest(ui.page && ui.page.name);
   const ae = document.activeElement, q = document.hasFocus() && ae && (["q", "areply", "preply", "aother"].includes(ae.id) || /^ps-/.test(ae.id)) && ae.id;
   const sel = q && [ae.selectionStart, ae.selectionEnd, ae.scrollTop];
-  topBar(); renderDock(true); renderPark(true); renderMain(); footer();  // the dock first: it sets the gutter the field is laid out in
+  topBar(); renderDock(true); renderPark(true); renderMain(); footer(); renderFsBox();  // the dock first: it sets the gutter the field is laid out in
   syncToast();
   syncSheet();
   syncQueue();
@@ -3991,8 +4214,10 @@ const CI_SAY = {success: ["Passed", "--green"], failed: ["Failed", "--red"], can
 // the agent's state at a glance: idle a ring, working a turning arc, waiting (asking you) the needs diamond, crashed the octagon
 const GLYPH = {idle: "ring", working: "working", waiting: "needs-fill", crashed: "crashed-fill"};
 function glyph(k){ return k ? icon(GLYPH[k], 16, "gl " + k) : null }
-function activityLogEl(p){
-  const items = arr(p.activity);
+function activityLogEl(p, o = {}){  // o.rich: the Full send log (o.items, newest first; o.ws: each names its workspace)
+  const items = o.items || arr(p && p.activity);
+  if (o.rich) return items.length ? h("ol", {class: "fsfeed", role: "log", "aria-label": o.label || "Activity log"}, items.map(e => fsEntry(e, o.ws ? e.ws : null)))
+    : h("p", {class: "fsnone"}, o.empty || "Nothing yet");
   if (!items.length) return h("div", {class: "he"}, h("b", {}, "No activity yet"), h("span", {class: "hm"}, "Stage transitions, orchestrator actions, diff re-reviews and drift pauses appear here."));
   return h("ol", {class: "hclog", role: "log", "aria-label": "MR activity log"}, items.map(e => {
     const when = e.ts ? ago(Math.max(0, Date.now() / 1000 - e.ts) / 3600) : "";
@@ -4377,7 +4602,7 @@ function park(names, on){
 function renderPark(fromRender){
   let d = document.getElementById("park");
   if (!d) { d = h("aside", {id: "park", "aria-label": "Parked workspaces"}); document.body.append(h("div", {class: "pedge"}), d) }
-  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.snap ? ui.snap.pucks.filter(p => isParked(p) && inView(p)) : [];
+  const R = PARK_R, step = 2 * R + 24, dr = ui.drag, all = ui.snap ? ui.snap.pucks.filter(p => isParked(p) && inView(p) && !isFS(p)) : [];
   const fit = Math.max(2, Math.floor((innerHeight - 180) / step)), more = all.length >= fit ? all.length - (fit - 2) : 0;  // the last two slots: "+N" and the drop socket
   const ps = more ? all.slice(0, fit - 2) : all, socks = dr ? 1 : 0;  // one socket mid-drag: where it lands
   const gut = dr ? document.body.classList.contains("haspark") : !!ps.length, flip = gut !== document.body.classList.contains("haspark");
@@ -4410,7 +4635,8 @@ document.addEventListener("pointerdown", e => {
       ui.drag = {it, out, unpark, label, say, ghost: h("div", {class: "ghost"}, h("span", {class: "dslot"},
         hexEl(it.members ? it : {...it, mr: null}, DOCK_R, {num: "", sub: "", stacked: !!it.members, dock: true}),
         h("span", {class: "dlab", style: `height:${2 * DOCK_R}px`}, it.members ? `×${it.members.length}` : it.mr && it.mr.iid ? mrRef(it.mr) : "")), say)};
-      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); renderDock(); renderPark();
+      ui.drag.fs = !out && !unpark;  // a hex, row or stack off the board can go to Chief; the chat's chips and the parked can't
+      document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); document.body.classList.toggle("fsdrag", ui.drag.fs); renderDock(); renderPark(); renderFsBox();
     }
     const gw = ui.drag.ghost.offsetWidth || 160, flip = ev.clientX - DOCK_R + gw > innerWidth - 8;  // the hex stays under the pointer; near the right edge its caption goes to its left
     ui.drag.ghost.classList.toggle("flip", flip);
@@ -4418,24 +4644,25 @@ document.addEventListener("pointerdown", e => {
     ui.drag.ghost.style.transform = `translate(${gx}px,${gy}px)`;
     const over = id => { const r = document.getElementById(id), b = r && !r.hidden && r.getBoundingClientRect();  // the rail you can see is the drop target
       return !!b && ev.clientX >= b.left && ev.clientX <= b.right && ev.clientY >= b.top && ev.clientY <= b.bottom };
-    const hot = over("dock"), phot = over("park");
+    const hot = over("dock"), phot = over("park"), fshot = ui.drag.fs && !hot && !phot && over("fsbox");
     const L = ui.drag.label, inChat = !out && ui.dock.some(x => x.key === it.name);  // what letting go here does, and nothing it doesn't
-    ui.drag.say.textContent = phot ? (unpark ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
+    ui.drag.say.textContent = fshot ? `Release to hand ${L} to Chief` : phot ? (unpark ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
       : out ? `Release to remove ${L} from chat` : unpark ? `Release to unpark ${L}` : "Drag to chat or Park · Esc cancels";
     if (hot !== ui.drag.hot) { ui.drag.hot = hot; document.body.classList.toggle("dockhot", hot) }
     if (phot !== ui.drag.phot) { ui.drag.phot = phot; document.body.classList.toggle("parkhot", phot) }
+    if (fshot !== ui.drag.fshot) { ui.drag.fshot = fshot; document.body.classList.toggle("fshot", fshot) }
   };
   let dead = false;
   const off = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", cancelDrag); removeEventListener("blur", cancelDrag); removeEventListener("keydown", esc, true) };
   const cancelDrag = () => {
     off();
     if (!ui.drag) return;
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot"); renderDock(); renderPark();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox();
   };
   const esc = ev => {  // Esc drops it back where it came from: nothing moves
     if (ev.key !== "Escape" || !ui.drag) return;
     ev.preventDefault(); ev.stopImmediatePropagation(); removeEventListener("pointermove", move);
-    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot"); renderDock(); renderPark();
+    ui.drag.ghost.remove(); ui.drag = null; dead = true; document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot"); renderDock(); renderPark(); renderFsBox();
   };
   const up = () => {
     off();
@@ -4443,8 +4670,9 @@ document.addEventListener("pointerdown", e => {
     const eat = ev => { ev.stopPropagation(); ev.preventDefault() };  // the drop isn't a click
     if (dead) { addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0) }
     if (!d) return;
-    ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot");
+    ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot");
     addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0);
+    if (d.fshot) { renderDock(); renderPark(); return fullSend((d.it.members || [d.it]).map(p => p.name), true) }  // to Chief: one per workspace, a stack's each
     if (d.phot && !d.unpark) park((d.it.members || [d.it]).map(p => p.name), true);
     else if (!d.phot && !d.hot && d.unpark) park([d.unpark], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
@@ -5045,7 +5273,7 @@ addEventListener("keydown", e => {
 });
 window.mc = {
   paletteAction(id, arg){
-    if (id === "view" && (arg === "overview" || arg === "list")) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
+    if (id === "view" && VIEWS.includes(arg)) { ui.page = null; ui.view = arg; localSet("view", arg); render(); return true }
     if (id === "openPage" && typeof arg === "string" && arg) { openPage(arg); return true }
     if (id === "closePage") { closePage(); return true }
     if (id === "newTask") { taskSheet(); return true }
@@ -5105,6 +5333,20 @@ window.mc = {
     if (r.error) { delete ui.parking[r.name]; render() }
   },
   tasked(r){ tasked(r) },
+  fullsend(r){  // the app's answer to a fullsend on/off: the puck's new state and log, or an error that puts it back
+    if (!r || typeof r !== "object") return;
+    const bad = r.ok === false || !!r.error;
+    if (typeof r.name !== "string" || !r.name) { if (bad) note("Full send didn't change", String(r.error || "no reason given"), true); return }
+    if (bad) { delete ui.fsing[r.name]; note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return }
+    const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name);
+    if (p) {
+      p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
+      if (Array.isArray(r.activity)) p.activity = r.activity;
+    }
+    ui.fsing[r.name] = !!r.full_send;  // held until a snapshot agrees: one built before the change would put it back
+    if (!r.full_send && ui.fsSel === r.name) ui.fsSel = null;
+    relift(); render();
+  },
   steward(r){
     if (!r || !r.name) return;
     if (r.error) { delete ui.dq.done["d:" + r.name]; note("Steward update failed", r.error, true); render(); return }
@@ -5161,7 +5403,7 @@ window.mc = {
       ui.hostSkew = {}; ui.hostTs = {};
     }
     const hadSnap = !!ui.snap;
-    const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size;
+    const prevAct = Object.keys(ui.acting).join(","), prevPark = Object.keys(ui.parking).join(","), prevPick = ui.picked.size, prevFs = Object.keys(ui.fsing).join(",");
     const prevRescan = ui.rescan, prevRescanErr = ui.rescanErr;
     const prevPagePuck = ui.page ? JSON.stringify(puckOf(ui.page.name) || null) : null;
     ui.raw = snap; relift(); dropGone(snap);
@@ -5170,6 +5412,7 @@ window.mc = {
       if (p.suggestion && (!sg || sg.sig !== p.sig || !sg.prompt)) { ui.sug[p.name] = {name: p.name, sig: p.sig, ...p.suggestion}; relabelCard(p.name) }
     }
     for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
+    for (const n in ui.fsing) { const p = snap.pucks.find(x => x.name === n); if (!p || ui.fsing[n] === !!p.full_send) delete ui.fsing[n] }  // full send too; a workspace gone takes its flag
     if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
       ui.rescan = 0;
       for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost
@@ -5181,7 +5424,7 @@ window.mc = {
     }
     const nextSig = JSON.stringify({...snap, ts: 0, usage: null, halves: null});  // halves: a ts per frame, read by the footer only
     const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
-      || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark
+      || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
       || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
     ui.lastSnapSig = nextSig;
     if (ui.page) {
@@ -5258,6 +5501,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.drill) drill(null);
+  else if (e.key === "Escape" && ui.view === "fullsend" && ui.fsSel && !ui.page) { const n = ui.fsSel; ui.fsSel = null; renderMain(); document.getElementById("fs-" + cssId(n))?.focus({preventScroll: true}) }
   else if (e.key === "Escape" && navName(document.activeElement)) document.activeElement.blur();  // j/k's ring goes
   else if (e.key === "/" && !ui.page && !ui.stats && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { const i = document.getElementById("q"); if (i) { e.preventDefault(); i.focus() } }
 });

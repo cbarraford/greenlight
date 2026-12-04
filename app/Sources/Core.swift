@@ -579,6 +579,26 @@ final class Core: ObservableObject {
             else { self.loadSystemOne() }
         })
     }
+    // Full send (fullsend.py on the host): the model that runs a full-send workspace's agents and makes Chief's calls for it.
+    @Published var fsModel = "claude-opus-5-5"
+    @Published var fsEffort = "high"
+    @Published var fsNote = ""  // why the last read or save failed
+    /// Reads (no args) or saves the full-send model: `dash.py fullsend config [--model M] [--effort E]` on greenlight's host.
+    func fullSendConfig(model: String? = nil, effort: String? = nil) {
+        if let model { fsModel = model }
+        if let effort { fsEffort = effort }
+        let args = (model.map { " --model \(shellQuote($0))" } ?? "") + (effort.map { " --effort \(shellQuote($0))" } ?? "")
+        var out = ""
+        ssh("\(py)/dash.py fullsend config\(args)", onLine: { out += $0 }, onExit: { [weak self] code in
+            guard let self else { return }
+            guard code == 0, let a = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] else {
+                self.fsNote = "Couldn't reach dash.py on \(host)."; return
+            }
+            if let m = a["model"] as? String { self.fsModel = m }
+            if let e = a["effort"] as? String { self.fsEffort = e }
+            self.fsNote = (a["ok"] as? Bool) == false ? (a["error"] as? String ?? "Couldn't save the full-send model.") : ""
+        })
+    }
     /// The TypeSafe key goes to decide.py on greenlight's host (its secrets file, 0600) over stdin: never on a command line.
     func setSystemOneKey(_ v: String) { systemOne(v.isEmpty ? "key --clear" : "key", stdin: v) }
     func systemOne(_ cmd: String, stdin: String = "", readConfig: Bool = false, finished: (() -> Void)? = nil) {

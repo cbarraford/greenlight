@@ -59,7 +59,7 @@ DIR = STATE / "state"
 ROOT = Path(__file__).resolve().parent.parent  # the skill dir
 MEMORY = Path(os.environ.get("GREENLIGHT_MEMORY") or ROOT / "memory")  # the owner's notes (SKILL.md)
 CAPS = {"decisions_made": 15, "noted_decisions": 15, "failed_approaches": 10, "touched_files": 40, "open_risks": 12, "noted_risks": 8,
-        "touched_committed": 40, "touched_dirty": 40, "transitions": 20, "dispatches": 12, "activity": 50}
+        "touched_committed": 40, "touched_dirty": 40, "transitions": 20, "dispatches": 12, "activity": 100}
 FIELDS = ("goal_contract", "current_hypothesis", "decisions_made", "failed_approaches", "touched_files", "open_risks", "last_stage")
 BRIEF_CAP = 3000  # chars of card in a dispatch prompt
 STOP = set("the a an and or of to in on for is are was be it its this that with by at as from not no do does did what which "
@@ -278,8 +278,12 @@ def merge(*lists):
     return list(dict.fromkeys(x for lst in lists for x in lst))
 
 
-def append_activity(card, summary, *, kind="event", step="", sha="", target="", detail="", ok=True):
-    """Prepend a structured per-MR activity entry to a card dict in place."""
+ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "prob": float}  # the Full send log's timing and who/how
+
+
+def append_activity(card, summary, *, kind="event", step="", sha="", target="", detail="", ok=True, **extra):
+    """Prepend a structured per-MR activity entry to a card dict in place. extra: any of ACTIVITY_EXTRA (unset ones left out):
+    secs it took, the agent and model that did it, the effort, and prob (how sure Chief was of a call it made for you)."""
     text = " ".join(str(summary or "").split())[:200]
     if not text:
         return card
@@ -288,6 +292,12 @@ def append_activity(card, summary, *, kind="event", step="", sha="", target="", 
         "sha": str(sha or "")[:12], "target": str(target or ""),
         "summary": text, "detail": " ".join(str(detail or "").split())[:300], "ok": bool(ok),
     }
+    for k, cast in ACTIVITY_EXTRA.items():
+        v = extra.get(k)
+        if v is None or v == "":
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            entry[k] = round(cast(v), 3) if cast is float else max(0, cast(v)) if cast is int else cast(v)[:80]
     card["activity"] = [entry] + list(card.get("activity") or [])[:CAPS["activity"] - 1]
     return card
 
@@ -454,6 +464,16 @@ def _clear_steward_state(c, *, reset_activity=False):
         c["activity"] = []
 
 
+def _note_agent_done(c, row, sha, target):
+    """The Full send log's 'an agent finished' line: which agent and model, and how long since it was dispatched."""
+    d = next((x for x in c.get("dispatches") or [] if not x.get("pending")), None) or {}
+    started = d.get("ts")
+    agent = d.get("agent") or (row.get("agent") or {}).get("type") or "agent"
+    append_activity(c, f"{agent} finished {d.get('step') or 'its turn'}", kind="agent_done", step=d.get("step") or "",
+                    sha=sha, target=target or "", agent=agent, model=d.get("model"), effort=d.get("effort"),
+                    secs=int(time.time()) - started if isinstance(started, int | float) else None)
+
+
 def _observe_steward(c, row, old_mr, new_mr, sha, target):
     """Maintain steward mode baselines and agent-completion re-review triggers on card observe."""
     if old_mr is not None and new_mr != old_mr:
@@ -484,6 +504,8 @@ def _observe_steward(c, row, old_mr, new_mr, sha, target):
     agent_done = c.get("steward_last_agent_state") == "working" or (
         bool(c.get("steward_expecting_from_sha")) and bool(sha) and sha != c.get("steward_reviewed_sha")
     )
+    if c.get("steward_last_agent_state") == "working" and ag_state not in ("working", "waiting"):
+        _note_agent_done(c, row, sha, target)
     if agent_done and sha:
         c["steward_pending_rereview_sha"] = sha
         c["steward_head"] = sha
@@ -881,10 +903,12 @@ def observe(row, contract=None, recs=None):
             prev_stage = c["last_stage"]
             if step_changed:
                 emit_step_move(row, c["transitions"], prev_stage, stage, now)
+            entered = (c["transitions"] or [{}])[0].get("ts")
             c["transitions"] = [{"ts": now, "from": prev_stage, "to": stage}] + c["transitions"]
             c["last_stage"] = stage
             append_activity(c, f"{prev_stage or '(new)'} → {stage}", kind="stage",
-                            step=(row.get("next") or {}).get("step") or "", sha=sha, target=new_target or "")
+                            step=(row.get("next") or {}).get("step") or "", sha=sha, target=new_target or "",
+                            secs=now - entered if isinstance(entered, int | float) and prev_stage else None)
         if touch is not None and touch_current:
             c["touched_files"], c["touched_committed"], c["touched_dirty"] = touch
         elif touch is None and not same_files_scope and touch_current and touch_scope_current:

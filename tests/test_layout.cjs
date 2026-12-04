@@ -95,6 +95,13 @@ function makeDashboardSnap() {
       base("docs-polish", "Clarify CLI flag defaults", "queued", { project: "octo/greenlight" }),
       base("waiting-review", "Awaiting reviewer response", "quiet", { project: "octo/greenlight", why: "waiting on reviewer" }),
       base("shipped-cleanup", "Remove deprecated flag aliases", "done", { project: "acme/widgets" }),
+      { ...base("ledger-fullsend", "Reconcile ledger rounding", "working", {
+          agentState: "working",
+          steps: ["mr_open", "ci_green", "verified", "threads", "approved", "merge"],
+          mr: { iid: 120, ref: "!120", state: "opened", pipeline: "running", threads: 0, web_url: "https://example.invalid/mr/120" },
+        }), full_send: true, full_send_since: nowSec - 3600,
+        activity: [{ ts: nowSec - 600, kind: "agent_done", summary: "Agent finished", agent: "claude", model: "claude-opus-5-5", secs: 3000 },
+          { ts: nowSec - 300, kind: "decided", summary: "Kept the retry limit", prob: 0.9 }] },
     ],
   };
 }
@@ -227,6 +234,16 @@ async function checkDashboard(browser) {
         page,
         `dashboard[list ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
         ["#bar", "#bar .title", "#main", "#foot"]
+      );
+
+      // Full send mode: the table scrolls in its own box, the log panel beside or under it
+      await page.click("#bar .seg button[data-view=fullsend]");
+      await page.waitForTimeout(40);
+      await page.click(".fstab tbody tr");
+      await assertLayoutInvariants(
+        page,
+        `dashboard[fullsend ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
+        ["#bar", "#bar .seg", "#main", "#foot", ".fstab", ".fslog", ".fstile"]
       );
 
       // Switch back to Overview for next viewport

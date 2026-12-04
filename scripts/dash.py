@@ -28,6 +28,8 @@
     dash.py answer <ws> [--chat] < text             answer the waiting agent (a menu choice number, or a reply + Enter);
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
+    dash.py fullsend on|off <ws>                    hand a workspace to Chief (full send) or give it back (scripts/fullsend.py)
+    dash.py fullsend config [--model M] [--effort E]  the full-send model, as JSON (Settings › Automation)
     dash.py task repos -                            one JSON line: the repos a task can go to (New task)
     dash.py task new <repo> < {text, files}         start a workspace on that repo with an agent working the request; files are data URLs.
                                                     A goal lifestage.preflight finds ambiguous answers {paused, questions} instead;
@@ -63,6 +65,7 @@ import ade  # noqa: E402
 import ade_common  # noqa: E402
 import bins  # noqa: E402
 import external  # noqa: E402
+import fullsend  # noqa: E402
 import audit  # noqa: E402
 import blocking  # noqa: E402
 import ci_intel  # noqa: E402
@@ -930,6 +933,7 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
             "host": placement.host_of(w, ms), "away": placement.is_misplaced(w, ms, home, repo_target=repo_target),
             "steward": bool(card.get("steward")),
+            **_full_send_fields(r),
             **({"stack": r["stack"]} if r.get("stack") else {}),  # stacks.py: its place in a stack and any cascade in flight
             **({"campaign": r["campaign"]} if r.get("campaign") else {}),  # campaigns.py: its cross-repo campaign's progress
             # conflict_radar.py: sibling workspaces changing the same files ({hunk, file} counts and the scan's entries)
@@ -973,6 +977,7 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
     return {"ts": int(time.time()), "scanned": snap["ts"], "scan_started": snap.get("started"), "pucks": pucks, "trees": trees,
             "usage": usage_now(since=snap.get("started") or snap.get("ts") or 0),
             **({"hostMetrics": hm} if hm else {}),
+            "full_send": _full_send_conf(),
             **({"scan_error": err} if (err := scan_error(snap["ts"], snap.get("started"))) else {})}
 
 
@@ -3667,6 +3672,47 @@ def steward_op(op, arg):
             "activity": ws_state.activity_of(c, limit=40)}
 
 
+def _full_send_conf():
+    c = fullsend.conf()
+    return {**c, "label": fullsend.label(c)}
+
+
+def _full_send_fields(r):
+    """A puck's full-send flag and since-when (scripts/fullsend.py), for the Full send tab."""
+    m = fullsend.member(r.get("path"), r.get("name"), r.get("card"))
+    return {"full_send": bool(m), "full_send_since": (m or {}).get("since")}
+
+
+def fullsend_op(op, arg):
+    """Hand a workspace to Chief (on) or give it back (off). Joining turns Steward on; leaving restores it as it was."""
+    key, row = ws_state.resolve_card_key(arg)
+    row = row or {}
+    name, path = row.get("name") or arg, row.get("path") or ""
+    if op == "on" and not path:  # never pre-authorise a name: a workspace made later under it would inherit the merge
+        return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
+    if op == "on":
+        prev = bool(ws_state.load(key).get("steward"))
+        _, changed = fullsend.set_member(path, name, key, True, prev_steward=prev)
+        if changed and not prev:
+            ws_state.set_steward(key, True, row=row)
+        if changed:
+            conf = fullsend.conf()
+            ws_state.record_activity(key, "Handed to Chief (full send)", kind="full_send", step=(row.get("next") or {}).get("step") or "",
+                                     detail=f"driving it to merge with {fullsend.label(conf)}", model=conf["model"])
+    elif op == "off":
+        entry, changed = fullsend.set_member(path, name, key, False)
+        if changed:
+            if entry and not entry.get("prev_steward"):
+                steward_op("off", key)
+            ws_state.record_activity(key, "Returned to the board", kind="full_send", step=(row.get("next") or {}).get("step") or "")
+    else:
+        return {"error": f"unknown fullsend op: {op}"}
+    c = ws_state.load(key)
+    m = fullsend.member(path, name, key)
+    return {"ok": True, "name": name, "card": key, "full_send": bool(m), "full_send_since": (m or {}).get("since"),
+            "steward": bool(c.get("steward")), "activity": ws_state.activity_of(c, limit=40)}
+
+
 STATS_WINDOWS = {"7d": 7, "30d": 30}
 
 
@@ -3880,6 +3926,21 @@ def main():
             oops(a, e)
             out = {"error": str(e)[:300]}
         print(json.dumps({"op": a[1], "name": a[2], **out}))
+    elif a[:1] == ["fullsend"] and len(a) == 3 and a[1] in ("on", "off") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
+        try:
+            out = fullsend_op(a[1], a[2])
+        except Exception as e:
+            oops(a, e)
+            out = {"ok": False, "error": str(e)[:300]}
+        print(json.dumps({"op": a[1], "name": a[2], **out}))
+    elif a[:2] == ["fullsend", "config"]:
+        f = dict(zip(a[2::2], a[3::2]))
+        try:
+            c = fullsend.set_conf(f.get("--model"), f.get("--effort")) if f else fullsend.conf()
+            out = {"ok": True, **c, "label": fullsend.label(c)}
+        except ValueError as e:
+            out = {"ok": False, "error": str(e)[:300], **fullsend.conf()}
+        print(json.dumps(out))
     elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
         try:
             op, arg = a[1], a[2]
