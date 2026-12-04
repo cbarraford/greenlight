@@ -896,7 +896,7 @@ final class Voice: NSObject, ObservableObject {
             muted = true
             if holds { dropReads() } else { liveBuf = [] }
             if let old = c.run?.handOff { endCall(old) }
-        } else if holds, cmd == nil, !reads.isEmpty { dropReads() }  // a finished answer's lines still waiting go unsaid too, as mid-answer
+        } else if holds, cmd == nil, !reads.isEmpty { dropReads() }  // a finished answer's lines still waiting go unsaid too (GPT-Live's go under the new hand-off)
         if holds { asking.remove(id); calls.insert(id) }
         lastHeard = t
         c.spoken(t, call: holds ? id : nil)
@@ -913,8 +913,8 @@ final class Voice: NSObject, ObservableObject {
             reads[reads.count - 1].over = over
         } else { reads.append((id, lines, over)) }
     }
-    /// Nothing still waiting is read (as GPT-Live drops its lines): Gemini Live's replies that are over close their calls; a running
-    /// one's closes at its end.
+    /// Nothing still waiting is read (as GPT-Live drops its lines mid-answer): Gemini Live's replies that are over close their calls;
+    /// a running one's closes at its end.
     private func dropReads() {
         let done = reads.filter(\.over).map(\.call)
         liveBuf = []; awaiting = nil; reads = []
