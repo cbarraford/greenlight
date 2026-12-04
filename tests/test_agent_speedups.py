@@ -141,6 +141,24 @@ def test_precheck_held_stuck_agent_answers_and_non_mutation(gl_home):
     assert greenlight._actionable_precheck_counts([row]) == (1, 0)
 
 
+
+def test_an_open_stuck_question_makes_the_row_the_users(gl_home):
+    # a full-send (Steward) member too: the tick won't dispatch it, so it must not sit as an agent row nothing moves
+    row, free = _agent_row(), _agent_row(name="ws-free")
+    _seed_held_card(row, steward={"mode": "watch"})
+    greenlight.asking_holds([row, free])
+    assert row["next"]["owner"] == "me" and row["next"]["asked"] == f"@stuck:{row['name']}", row["next"]
+    assert row["next"]["action"].startswith("waiting on your answer") and free["next"]["owner"] == "agent"
+    row = _agent_row()  # "leave it": still yours, said as what you chose
+    (gl_home / "decisions.jsonl").write_text(json.dumps({"key": f"@stuck:{row['name']}", "ts": 1000, "answered": 1020, "choice": 1}) + "\n")
+    greenlight.asking_holds([row])
+    assert row["next"]["owner"] == "me" and row["next"]["action"].startswith("you left it")
+    row = _agent_row()  # "dispatch again": the agent's
+    (gl_home / "decisions.jsonl").write_text(json.dumps({"key": f"@stuck:{row['name']}", "ts": 1000, "answered": 1050, "choice": 0}) + "\n")
+    greenlight.asking_holds([row])
+    assert row["next"]["owner"] == "agent"
+
+
 @pytest.mark.parametrize(
     "label,mutated_row",
     [

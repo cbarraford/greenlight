@@ -970,6 +970,8 @@ completed = [{"do": "fork", "id": done_fork["id"], "ws": done_fork["name"], "sig
 with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda r, snapshot=None: {"worktreeId": r["id"], "branch": r["branch"], "linkedPR": 1, "comment": "", "agents": []}), \
         mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), mock.patch.object(orchestrate, "dispatch", return_value=("codex", "")):
     assert any("dispatched codex to eligible-after-fork" in d for d in orchestrate.act([done_fork, eligible], {}, completed))
+asked = {"do": "fork", "sig": orchestrate.sig(done_fork), "why": "stuck", "verdict": {"choice": orchestrate.FORK[-1], "done": True}}
+assert orchestrate.act_one(done_fork, done_fork["name"], asked, {}, peers=[done_fork]) == ["left done-fork: waiting on your answer (stuck)"]
 new_peer = {"worktreeId": "late-peer", "linkedPR": {"number": 1}, "agents": [{"state": "working"}]}
 with mock.patch.object(orchestrate, "live_worktree", return_value={"worktreeId": same_b["id"], "branch": same_b["branch"], "linkedPR": 1, "comment": "", "agents": []}), \
         mock.patch.object(greenlight, "orca", return_value={"worktrees": [new_peer]}):
