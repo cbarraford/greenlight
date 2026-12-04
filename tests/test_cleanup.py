@@ -680,6 +680,7 @@ def test_skipped_finished_workspaces_become_one_chief_question(gl_home, monkeypa
     rows = [{"name": "a", "verdict": "skip", "reason": "MR !1 merged, but has uncommitted/untracked changes"},
             {"name": "b", "verdict": "skip", "reason": "MR lookup failed: 502"},  # transient: retried, not asked
             {"name": "c", "verdict": "skip", "reason": "MR !3 merged, but a terminal was active in the last 30m"},
+            {"name": "e", "verdict": "skip", "reason": "MR !5 merged, but its agent is waiting on its background shells"},  # transient too
             {"name": "d", "verdict": "candidate", "reason": "MR !4 merged"}]
     cleanup.ask_chief(rows)
     (text, kw), = asked

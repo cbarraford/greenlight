@@ -108,7 +108,8 @@ def _codex_footer(rows, typed):
 def draft(lines):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty, and so does an
-    empty ❯/› row whatever indented footer sits under it (Codex's status line, "← for agents · ? for shortcuts")."""
+    empty ❯/› row with no bottom rule under it, whatever indented footer sits there (Codex's status line, "← for agents ·
+    ? for shortcuts"). Claude's box has a bottom rule, so a draft started with Shift+Enter still counts."""
     box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()
@@ -528,9 +529,13 @@ def bg_shells(lines, now_ms=None):
         return False
     top = rules[-2] if len(rules) > 1 else rules[-1]  # the box's top rule: a draft in the box isn't the turn
     foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
+    if any(BUSY_RE.search(t) or CLAUDE_SPIN_RE.match(t) for t in rows[max(0, top - 8):top]):
+        return False  # mid-turn (a spinner): plain working, and no clock keyed on its ticking seconds
     if not any(_SHELLS_CHIP_RE.search(t) for t in foot):
         cut = bool(foot) and (foot[-1].endswith("…") or len(foot[-1]) > width - 12)  # the mode line: a status line runs wide anyway
         turn = max((i for i in range(top) if rows[i].startswith("✻")), default=top)
+        if any(rows[i][:1] in "❯>⏺!" for i in range(turn + 1, top)):
+            return False  # the user (or another reply) spoke since that turn ended: its row is history
         if not cut or not re.search(r"·\s*\d+ shells? still running\b", " ".join(rows[turn:top])):
             return False
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
