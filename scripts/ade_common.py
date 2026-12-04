@@ -81,7 +81,7 @@ def flags(args):
 BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borders (Gemini, opencode)
 CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+")$', re.I)  # exact known placeholders only
-CODEX_HINT_RE = re.compile(r"\bfor (?:shortcuts|agents)\b")  # Codex's hint row under its box ("← for agents · ? for shortcuts"): drawn only while the box is empty
+CODEX_HINT_RE = re.compile(r"^\s*(?:[^\w\s] for agents|\? for shortcuts)(?:\s|$)")  # Codex's hint row under its box ("← for agents · ? for shortcuts"): drawn only while the box is empty
 
 
 def _codex_footer(rows, typed):
@@ -114,7 +114,7 @@ def draft(lines):
         return ""
     parts = [box[-1][1][1:].strip()]
     under = lines[box[-1][0] + 1:]
-    if lines[box[-1][0]].strip()[:1] == "›" and not any(CLOSE_RE.fullmatch(x.strip().replace(" ", "")) for x in under):
+    if box[-1][1][:1] == "›" and not any(CLOSE_RE.fullmatch(x.strip().replace(" ", "")) for x in under):
         under = under[:_codex_footer(under, bool(parts[0]) and not PLACEHOLDER_RE.match(parts[0]))]  # Codex: no bottom rule
     for x in under:
         t = x.strip()

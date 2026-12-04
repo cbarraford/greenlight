@@ -622,6 +622,9 @@ def test_codex_placeholder_over_its_footer_is_not_an_unsent_draft():
         assert ade_common.agent_state([ade_common.screen_line(x) for x in idle], "codex")["state"] == "finished"
     seen, ws = _claude_overlay(idle)  # the board: an empty box under a finished turn, not the user's
     assert seen["state"] == "finished" and seen["idle_prompt"] is True and ws["next"]["owner"] == "greenlight", (seen, ws)
+    # a picker's highlighted › row over the footer is the picker, not the box: its options stay on screen
+    picker = ["Allow this command?", "› 1. Yes", "  2. No", "", ade_common.plain(CODEX_HINT)]
+    assert ade_common.footer_start(picker) == len(picker)
     # mid-turn its spinner sits above the box, the footer below it: working, not a draft or a finished turn
     working = [*CODEX_TURN[:1], "", "• Working (12s • esc to interrupt)", "", *idle[5:]]
     assert ade_common.screen_state([ade_common.screen_line(x) for x in working])["state"] == "working"
@@ -634,7 +637,9 @@ def test_codex_typed_drafts_survive_its_footer():
               ("fix it\nand the tests", [f"{CODEX_BOX} fix it", "  and the tests"]),
               ("fix it\nand the tests", [f"{CODEX_BOX} fix it", "", "  and the tests"]),  # a blank line typed between
               ("second line only", [CODEX_BOX, "  second line only"]),  # Ctrl+J first: the › row is bare
-              ("third line", [CODEX_BOX, "", "  third line"])]  # Ctrl+J twice
+              ("third line", [CODEX_BOX, "", "  third line"]),  # Ctrl+J twice
+              ("Add docs for agents", [CODEX_BOX, "", "  Add docs for agents"]),  # the hint row's words, typed
+              ("Docs for agents", [CODEX_BOX, "", "  Docs for agents"])]  # the hint row's key is a glyph, never a word
     for want, box in drafts:
         for footer in ([CODEX_STATUS], [CODEX_STATUS, CODEX_HINT], []):  # Codex hides its hint row once text is typed
             screen = [*CODEX_TURN, *box, "", *footer, ""]
