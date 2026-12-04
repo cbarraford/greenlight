@@ -349,8 +349,9 @@ def evaluate_grade(
     declared = [str(g).strip() for g in (required_gates or ()) if str(g).strip()]
     ran = {g["name"] for g in norm_gates}
     # a known producer's exact checks (web_env, bughunt) replace the tier's make targets; any other list only adds to them
-    floor = [] if frozenset(declared) in _PRODUCER_SETS else tier_gates(tier)
-    req_gates = list(dict.fromkeys([*floor, *declared]))
+    profile = frozenset(declared) in _PRODUCER_SETS
+    floor = [] if profile else tier_gates(tier)
+    req_gates = list(dict.fromkeys([*floor, *declared])) if profile or floor else []  # no tier: only a producer's list counts
     missing_gates = [g for g in req_gates if g not in ran]
     computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
                                          req_gates, missing_gates, th, docs_fasttrack and tier == "docs" and not vals)

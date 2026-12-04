@@ -215,6 +215,8 @@ def test_only_a_known_producers_exact_checks_replace_the_tiers_gates():
     web = list(vg.PRODUCER_GATES["web_env"])
     assert grade(tier="web", scores={**SCORES, "ux_craft": 5}, gates=[{"name": n, "ok": True} for n in web[:2]],
                  required_gates=web[:2])["missing_gates"] == ["lint", "test-js", "test-webkit"]  # a subset isn't the profile
+    assert grade(tier="", gates=custom, required_gates=["custom"])["verdict"] == "uncertain"  # no tier, made-up list
+    assert grade(gates=custom, required_gates=["custom"])["missing_gates"] == ["lint", "test-py"]
     bh = grade(gates=[{"name": "audit_contracts", "ok": True}], required_gates=list(vg.PRODUCER_GATES["bughunt"]))
     assert bh["verdict"] == "pass" and bh["required_gates"] == ["audit_contracts"]
 
