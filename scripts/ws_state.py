@@ -1207,8 +1207,9 @@ def attempt_sig(row, sha=None):
 
 def moved_on(d, row, dispatches=()):
     """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
-    recorded (the receipt is at its commit, or a fix for that commit followed) or a fixer whose commit landed (the head moved off it).
-    VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch, whatever the commit."""
+    recorded (the receipt is at its commit and no older than the dispatch, its commit is in the receipt's `checked` history, or a
+    fix for that commit followed: the one trace left after a `reset` or on a receipt older than `checked`) or a fixer whose commit
+    landed (the head moved off it). VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch."""
     kind, _, at = str(d.get("sig") or "").partition("@")
     mr = row.get("mr") or {}
     head, v = mr.get("sha") or "", mr.get("verify") or {}
@@ -1327,9 +1328,10 @@ def stage_attempts(card, row, *, check_local=False):
     mr = row.get("mr") or {}
     mr_iid, sha = mr.get("iid"), mr.get("sha") or ""
     cur_sig = attempt_sig(row, sha)
-    matching = [d for d in _matching_attempts(card, step, mr_iid, cur_sig) if not moved_on(d, row, card.get("dispatches") or [])]
+    matching = _matching_attempts(card, step, mr_iid, cur_sig)
     ag_state = (row.get("agent") or {}).get("state") or "none"
-    failed = matching[1:] if ag_state in ("working", "waiting") else matching
+    # drop the running dispatch first: filtering first would make [1:] drop an older real failure instead
+    failed = [d for d in (matching[1:] if ag_state in ("working", "waiting") else matching) if not moved_on(d, row, card.get("dispatches") or [])]
     if not failed:
         return None
     count = len(failed)

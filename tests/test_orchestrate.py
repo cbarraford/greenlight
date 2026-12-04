@@ -637,6 +637,27 @@ assert stuck_act["do"] == "fork" and "2 dispatches for step verified haven't pas
 assert ws_state.stage_attempts(ws_state.load(s3["card"]), s3)["stuck"]
 # and so does a fixer that pushed nothing: the same situation again
 assert "didn't move it" in orchestrate.fork(v2, ws_state.load(v2["card"]))
+# after a `reset` the fixer's dispatch is the only trace that the verifier at A recorded a verdict
+r1 = verified_row("verify-reset", "a1a1a1a1", 370)
+launch(r1, T0)
+greenlight.verify_record("octo/app", 370, "fail", sha="a1a1a1a1", defects=["x"], trigger_microtick=False)
+assert launch(verified_row("verify-reset", "a1a1a1a1", 370), T0 + 60) == "verified-fix@a1a1a1a1"
+greenlight.verify_record("octo/app", 370, "reset")
+r3 = verified_row("verify-reset", "b1b1b1b1", 370)
+assert ws_state.stage_attempts(ws_state.load(r3["card"]), r3) is None and orchestrate.fork(r3, ws_state.load(r3["card"])) is None
+# a verifier sent again (from the Center) to a commit whose verdict is older than it, that records nothing, still counts
+u1 = verified_row("verify-resend", "c1c1c1c1", 371)
+launch(u1, T0)
+greenlight.verify_record("octo/app", 371, "uncertain", sha="c1c1c1c1", trigger_microtick=False)
+u2 = verified_row("verify-resend", "c1c1c1c1", 371)
+launch(u2, int(time.time()) + 100)
+assert ws_state.stage_attempts(ws_state.load(u2["card"]), u2)["count"] == 1
+# a working agent's own dispatch comes off before the moved-on filter, so an older no-verdict verifier still shows
+w_card = {"dispatches": [{"step": "verified", "sig": f"verified@{h}", "sha": h, "mr_iid": 372, "ts": ts, "agent": "claude"}
+                         for h, ts in (("a2a2a2a2", T0 + 60), ("f2f2f2f2", T0))]}
+w_row = {"next": {"step": "verified", "owner": "agent"}, "agent": {"state": "working"},
+         "mr": {"iid": 372, "sha": "a2a2a2a2", "verify": {"verdict": "fail", "sha": "a2a2a2a2", "ts": T0 + 90}}}
+assert ws_state.stage_attempts(w_card, w_row)["count"] == 1
 print("plan ok")
 
 # ---- act: templated dispatch with the card, failover on a usage limit, forks to decide.py
