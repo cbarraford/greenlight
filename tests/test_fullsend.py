@@ -316,3 +316,81 @@ def test_cli_config_and_list(gl_home: Path, capsys: pytest.CaptureFixture[str]) 
     assert out["ok"] and out["model"] == "codex:gpt-6" and out["label"] == "GPT 6 · medium"
     assert fullsend.main(["config", "--model", "bad model"]) == 1
     assert fullsend.main(["list"]) == 0 and "(none)" in capsys.readouterr().out
+
+
+def _stale_ask(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conf: float = 0.9, **verdict: Any):
+    """A workspace whose earlier model (Haiku, unsure) asked the user an hour ago, a ping still open; then the board's
+    plan → act path with only the decide backend, the launch and Orca's live reads stubbed. Returns (row, calls, tick)."""
+    wt = tmp_path / "wt-7"
+    wt.mkdir(exist_ok=True)
+    row = _row(str(wt))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    s, old = orchestrate.sig(row), int(time.time()) - 3600
+    c = ws_state.load("ws-7")
+    c["dispatches"] = [{"ts": old, "agent": "claude", "step": "ci_green", "sig": s, "source": "orchestrate", "judged": True}]
+    c["forks"][s] = {"choice": "ask the user", "picked": "dispatch again", "confidence": 0.55, "provider": "haiku",
+                     "why": f"a claude dispatch for this same situation ({s}) didn't move it", "ts": old,
+                     "done": True, "ping_key": "@stuck:ws-7:old", "awaiting_nonagent": False} | verdict
+    ws_state.save(c)
+    greenlight.pinged({"@stuck:ws-7:old": old})
+    calls: list[str] = []
+
+    def backend(state, qs, cfg):
+        calls.append(cfg["haiku_model"])
+        return {n: {"choice": list(q["options"])[0], "index": 0, "probs": {}, "confidence": conf, "provider": "haiku"} for n, q in qs.items()}
+    monkeypatch.setitem(decide.BACKENDS, "haiku", backend)
+    monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: None)
+    monkeypatch.setattr(orchestrate, "brief", lambda *a, **kw: "brief")
+    monkeypatch.setattr(orchestrate, "launch", lambda *a, **kw: None)
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snap=None: {"comment": r.get("comment"), "agents": []})
+    for f in ("branch_changed", "link_changed", "active_agent_blocks", "branch_has_open_mr"):
+        monkeypatch.setattr(orchestrate, f, lambda *a, **kw: False)
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})  # never the real Orca
+
+    def tick() -> list[str]:
+        r = json.loads(json.dumps(row))
+        return orchestrate.act([r], {}, orchestrate.plan_tick([r], {}))
+    return row, calls, tick
+
+
+def test_joining_full_send_rejudges_a_stale_ask_once_and_resolves_its_ping(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch)
+    assert tick() == [] and calls == []  # before joining: the earlier verdict stands, nothing judged or dispatched
+    assert dash.fullsend_op("on", "ws-7")["ok"]
+    done = tick()
+    assert calls == ["claude-opus-5-5"]  # the full-send model judged it
+    assert any(d.startswith("dispatched claude to ws-7") for d in done), done
+    v = ws_state.load("ws-7")["forks"][orchestrate.sig(row)]
+    assert v["choice"] == "dispatch again" and v["done"] and v["ts"] >= fullsend.entry(row)["since"]
+    assert "@stuck:ws-7:old" not in greenlight.pinged()  # it acted: the old question is resolved
+    tick()
+    assert calls == ["claude-opus-5-5"]  # once: the new verdict was made after joining
+
+
+def test_an_unsure_rejudge_keeps_the_one_open_question(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch, conf=0.5)
+    dash.fullsend_op("on", "ws-7")
+    sent: list[Any] = []
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: sent.append(kw.get("key")))
+    assert tick() == [] and calls == ["claude-opus-5-5"] and sent == []
+    v = ws_state.load("ws-7")["forks"][orchestrate.sig(row)]
+    assert (v["choice"], v["provider"], v["ping_key"], v["done"]) == ("ask the user", "haiku", "@stuck:ws-7:old", True)
+    assert list(greenlight.pinged()) == ["@stuck:ws-7:old"] and "supersedes" not in v
+    tick()
+    assert calls == ["claude-opus-5-5"] and sent == []
+
+
+@pytest.mark.parametrize("case", ["rule", "user", "answered", "after_joining", "not_a_member"])
+def test_a_rejudge_never_overrides_a_user_a_rule_or_a_later_verdict(case: str, gl_home: Path, tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    verdict = {"rule": {"provider": "rule"}, "user": {"provider": "user"}, "after_joining": {"ts": int(time.time()) + 60}}.get(case, {})
+    row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch, **verdict)
+    if case == "answered":  # the user said "leave it": their answer stands
+        monkeypatch.setattr(ws_state, "decision_records", lambda: [{"key": "@stuck:ws-7:old", "answered": time.time(), "choice": 1}])
+    if case != "not_a_member":
+        dash.fullsend_op("on", "ws-7")
+    assert tick() == [] and calls == []
+    assert ws_state.load("ws-7")["forks"][orchestrate.sig(row)]["ping_key"] == "@stuck:ws-7:old"
+    assert "@stuck:ws-7:old" in greenlight.pinged()
