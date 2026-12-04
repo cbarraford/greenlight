@@ -2869,7 +2869,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let termBridge = TermBridgePool()
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
         ptyCleanup.removeValue(forKey: id)?()
-        ptySize[id] = nil; ptyWs[id] = nil  // a reused id whose open bails early must not type into the old worktree
+        ptySize[id] = nil; ptyWs[id] = nil  // every stop (close, reload, a window closing) forgets the pane's worktree
         if !keepPendingIn { ptyPendingIn[id] = nil }
         let session = ptySession[id]
         if termBridge.hasPane(id) { termBridge.close(id: id, session: session, kill: killSession) }
@@ -3606,7 +3606,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !termBridge.write(id: id, text: d) { ptys[id]?.write(d) }
             greenlight.active()
-            if typedKeys(d), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd, keys: d) } }  // answering an agent Chief pointed at
+            if typedKeys(d), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
         case "size":
             ptySize[id] = (cols, rows)
             if !termBridge.resize(id: id, cols: cols, rows: rows) { ptys[id]?.resize(cols: cols, rows: rows) }

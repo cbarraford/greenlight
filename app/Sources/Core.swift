@@ -347,9 +347,10 @@ final class Core: ObservableObject {
     /// A newer message (submit, send, a spoken turn): drops the pointer, and a reply still running won't arm one when it ends.
     func movedOn() { pointed = nil; run?.movedOn = true }
     /// Keys typed in a Basement pane on this worktree (App's "in", typedKeys). Keys before the pointing reply ends don't count
-    /// (nothing is armed yet): they answer once it opens the console.
+    /// (nothing is armed yet): they answer once it opens the console. Any pane's keys hold a carry-on's [console: …] (finish).
     /// ponytail: any tab on that worktree counts, a shell beside the agent too; match the pane's session if that misfires
-    func typed(in cwd: String, keys: String = "\r") { if pointed?.path == wsPath(cwd) { pointed?.key(keys) } }
+    var keyAt = Date.distantPast
+    func typed(in cwd: String) { keyAt = Date(); if pointed?.path == wsPath(cwd), pointed?.moved == nil { pointed?.typed = keyAt } }
     /// Each board snapshot (fed) and each turn's end (next): held while a turn runs, something waits to be sent, or voice mode
     /// has the floor (Voice.holdsFloor); the next snapshot tries again.
     func carryOn() {
@@ -364,6 +365,7 @@ final class Core: ObservableObject {
             + "Then carry on to the next workspace blocked on the user, as you were; if none is left, say so."
         let onChat = sameHost(p.host, chatHost), r = Run("Carry on: \(p.name) resumed", on: p.host)  // the Chief that pointed: it has the walk-through
         if !onChat { r.meterStale = true }
+        r.carryFrom = p.typed  // their answer: any key after it, the console waits (held a while, they may be typing again)
         start(r, chatSend(on: p.host, scoped: onChat), tellDone: onChat, stdin: onChat && voice.on ? voiceNote + body : body)
     }
     @Published var lastTps = 0.0
@@ -1479,7 +1481,10 @@ final class Core: ObservableObject {
         run = nil
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
-            if let w = st.console { openConsole(w); if !r.movedOn { point(w, on: r.runHost) } }
+            if let w = st.console {  // a carry-on's next console waits if they typed in a pane since their answer: it'd take their keys
+                if let f = r.carryFrom, keyAt > f { msgs.append(Msg(.note, "Not opening \(w)'s terminal while you're typing.")) } else { openConsole(w) }
+                if !r.movedOn { point(w, on: r.runHost) }
+            }
             if let u = st.open ?? r.open { browse(u) }  // the reply's own [open: URL], else one from a block before it
         }
         let doReset = ok && st.reset && onChat

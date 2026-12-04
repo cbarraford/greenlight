@@ -19,6 +19,7 @@ final class Voice: NSObject, ObservableObject {
     weak var core: Core?
     @Published var on = false
     @Published var heard = ""  // your turn so far
+    var heardAt = Date.distantPast  // GPT-Live's last words of it (holdsFloor)
     let meter = Meter()
     @Published var caption = ""  // the sentence Chief is saying
     /// The chat and stage look: Default or Phosphor (a parked look's stored id opens as Default). Read its colours through
@@ -729,7 +730,6 @@ final class Voice: NSObject, ObservableObject {
     var holdsFloor: Bool {
         on && (speaking > 0 || !lines.isEmpty || awaiting != nil || !liveBuf.isEmpty || (!heard.isEmpty && (!isLive || Date().timeIntervalSince(heardAt) < 3)))
     }
-    var heardAt = Date.distantPast  // GPT-Live's last words of your turn (holdsFloor)
     /// One line to the player: the voice's own audio if there is one, else Apple's.
     /// A filler line (the wait word) is dropped rather than said in Apple's voice when the chosen voice can't make it: one voice per turn.
     func say(_ text: String, filler: Bool = false) {

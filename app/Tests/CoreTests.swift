@@ -45,19 +45,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", typed: Date(timeIntervalSinceNow: -61)), [["path": "/w/x", "agent": ["state": "working"]]]) == nil  // typed a while ago: a timeout, not their answer
           && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", typed: Date(timeIntervalSinceNow: -5)), [["path": "/w/x", "agent": ["state": "working"]]])?.moved == "working"
           && !typedKeys("\u{7f}\u{7f}"))
-    // Esc on a menu, then a draft: the board reads `done` (no menu, no spinner), not an answer until its Enter (#350 review)
-    let doneAt: [[String: Any]] = [["path": "/w/x", "agent": ["state": "done"]]]
-    var draft = Pointed(path: "/w/x", name: "x", host: "local"); draft.key("\u{1b}"); draft.key("use the other ")
-    let draftHeld = pointedStep(draft, doneAt).map { $0.moved == nil } == true
-    draft.key("1")  // a digit mid-draft isn't a menu pick
-    let digitLater = pointedStep(draft, doneAt)?.moved == nil
-    draft.key("\r")
-    let sentDone = pointedStep(draft, doneAt)?.moved == "done"
-    var menu = Pointed(path: "/w/x", name: "x", host: "local"); menu.key("1")  // a menu's digit, the first key: picked (a trust prompt goes straight to done)
-    var pasted = Pointed(path: "/w/x", name: "x", host: "local"); pasted.key("\u{1b}[200~a\rb\u{1b}[201~")
-    check("console: done counts only once they sent it (Enter, or a menu's digit first): \(draftHeld) \(digitLater) \(sentDone)",
-          draftHeld && digitLater && sentDone && pointedStep(menu, doneAt)?.moved == "done" && pointedStep(pasted, doneAt)?.moved == nil
-          && pointedStep(draft, [["path": "/w/x", "agent": ["state": "working"]]])?.moved == "working")
+    // Esc or a menu's "No, tell it what to do" leaves a draft box the board reads `done`: not an answer while they type (#350 review)
+    let doneAt: [[String: Any]] = [["path": "/w/x", "agent": ["state": "done"]]], typedAt = Date()
+    let quiet = Pointed(path: "/w/x", name: "x", host: "local", typed: typedAt)
+    check("console: done counts once the pane is quiet (8 s), working at once",
+          pointedStep(quiet, doneAt, now: typedAt.addingTimeInterval(5)).map { $0.moved == nil } == true  // still typing, maybe: held, not let go
+          && pointedStep(quiet, doneAt, now: typedAt.addingTimeInterval(9))?.moved == "done"
+          && pointedStep(quiet, [["path": "/w/x", "agent": ["state": "working"]]], now: typedAt.addingTimeInterval(1))?.moved == "working")
     check("watch: launch isn't news, a newly-needing workspace is", w0.new.isEmpty && w1.new == ["b": "ci"] && w1.now.count == 2)
     let wp: [[String: Any]] = [["name": "ana/rsi-loop", "path": "/w/ledger/rsi-loop", "repo": "ledger", "state": "needs"],
                                ["name": "chat-scope", "path": "/w/greenlight/chat-scope", "repo": "greenlight", "state": "needs"],
@@ -1059,7 +1053,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let heldLines = carryOns == 2  // a reply queued to be said holds it too, before `speaking` counts it
     mainC.voice.lines = []; snap("working")
     let afterSpeaking = carryOns == 3 && sshLog.last { $0.stdin.contains("no longer waiting") }?.stdin.hasPrefix(voiceNote) == true
-    mainC.voice.isLive = true; mainC.voice.lines = []; mainC.voice.speaking = 0  // the carry-on's own reply, queued to be said
+    mainC.voice.isLive = true; mainC.voice.lines = []  // drop the carry-on's own reply, queued to be said
     let liveFree = !mainC.voice.holdsFloor
     mainC.voice.heard = "um"; mainC.voice.heardAt = Date()
     let liveHeld = liveFree && mainC.voice.holdsFloor  // GPT-Live mid-sentence holds it, but not words it never hands off
@@ -1082,9 +1076,29 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     parked?(#"{"e":"done","ok":true,"text":"(nothing)"}"#)
     sshOverride = plain
     let afterTurn = carryOns == 4 && mainC.pointed == nil
+    // a carry-on's next [console: …] waits if they typed in a pane since their answer (it would take their keys); it opens when they didn't
+    var carrying: ((String) -> Void)?
+    sshOverride = { remote, h, stdin, onLine, onExit in
+        if stdin.contains("no longer waiting") { carrying = onLine; return Process() }
+        return plain?(remote, h, stdin, onLine, onExit)
+    }
+    let nextOne = #"{"e":"done","ok":true,"text":"It moved on. Next, ws-b.\n[console: ws-b]"}"#
+    snap("waiting"); mainC.send("[point] guard"); mainC.typed(in: "/w/ws-wait")
+    mainC.voice.on = true; mainC.voice.speaking = 1; snap("working")  // moved, but held while voice mode speaks
+    let shownBefore = consoled.count
+    mainC.typed(in: "/w/ws-wait")  // typing again in its pane (a draft for it) before the carry-on even starts
+    mainC.voice.speaking = 0; mainC.voice.on = false; snap("working")
+    carrying?(nextOne)
+    let keptKeys = carrying != nil && consoled.count == shownBefore && mainC.msgs.contains { $0.text == "Not opening ws-b's terminal while you're typing." }
+        && mainC.pointed?.name == "ws-b"  // still armed: they can open it themselves
+    carrying = nil
+    snap("waiting"); mainC.send("[point] guard, quiet"); mainC.typed(in: "/w/ws-wait"); snap("working")
+    carrying?(nextOne)
+    let openedNext = carrying != nil && consoled.last == "ws-b"
+    sshOverride = plain
     check("core: [console:] on a waiting agent carries on once the user answers it there (not on its own, another worktree, or after a newer message), once, held while speaking or a turn runs: "
-          + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(submitDrops) \(submitNoFire) \(staleNoArm) \(commandKeeps) \(spokenDrops) \(armedThere) \(carriedThere) \(heldSpeaking) \(heldLines) \(afterSpeaking) \(liveHeld) \(liveLetGo) \(watching) \(heldTurn) \(afterTurn)",
-          notWaiting && armed && noClaim && typedWaiting && fired && once && newerDrops && submitDrops && submitNoFire && staleNoArm && commandKeeps && spokenDrops && armedThere && carriedThere && heldSpeaking && heldLines && afterSpeaking && liveHeld && liveLetGo && watching && heldTurn && afterTurn)
+          + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(submitDrops) \(submitNoFire) \(staleNoArm) \(commandKeeps) \(spokenDrops) \(armedThere) \(carriedThere) \(heldSpeaking) \(heldLines) \(afterSpeaking) \(liveHeld) \(liveLetGo) \(watching) \(heldTurn) \(afterTurn) \(keptKeys) \(openedNext)",
+          notWaiting && armed && noClaim && typedWaiting && fired && once && newerDrops && submitDrops && submitNoFire && staleNoArm && commandKeeps && spokenDrops && armedThere && carriedThere && heldSpeaking && heldLines && afterSpeaking && liveHeld && liveLetGo && watching && heldTurn && afterTurn && keptKeys && openedNext)
 
     // 6. Watch turn & ping auto/suggest/start
     mainC.pucks = [["name": "ws-watch", "state": "needs", "why": "ci"]]
