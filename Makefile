@@ -9,7 +9,7 @@ SWIFT_MODULE_CACHE ?= $(or $(GREENLIGHT_SWIFT_MODULE_CACHE),$(HOME)/.cache/green
 SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 
-.PHONY: help test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck build restart report sync dev-status
+.PHONY: help test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -115,8 +115,15 @@ restart: ## quit and reopen ~/Applications/Greenlight.app
 report: ## scan and write ~/.greenlight/report.html
 	$(PY) scripts/greenlight.py report
 
-sync: ## copy this checkout to GREENLIGHT_HOST
+sync: ## copy this checkout to GREENLIGHT_HOST (try a branch there; deploy main with `make deploy`)
 	scripts/sync.sh
+
+# The host's skill is a git clone: pull it, never rsync over it (sync.sh leaves it dirty). The Mac's own skill copy self-deploys (auto.py)
+deploy: ## pull main, pull GREENLIGHT_HOST's skill checkout, rebuild and restart the app
+	git pull --ff-only
+	@H=$${GREENLIGHT_HOST:-$$(defaults read dev.greenlight.app host 2>/dev/null || true)}; \
+	if [ -n "$$H" ] && [ "$$H" != local ]; then ssh "$$H" 'git -C ~/.claude/skills/greenlight pull --ff-only'; fi
+	$(MAKE) build restart
 
 dev-status: ## dev-copy agents and apps
 	$(PY) ~/.greenlight-dev/dev.py status
