@@ -885,6 +885,10 @@ def test_verification_gates_and_nightly_fault_isolation():
          mock.patch.object(bughunt.sys, "platform", "darwin"):
         py_only = [g[0] for g in bughunt._verification_gates(["scripts/dash.py", "tests/test_dash.py"])]
         assert "test-js" not in py_only and "test-ui" not in py_only, py_only
+        release_cmd = next(cmd for name, cmd, _ in bughunt._verification_gates([]) if name == "test_release")
+        assert release_cmd[-1] == "tests/test_release.py" and "pytest" not in release_cmd, release_cmd  # offline: no PyPI fetch
+        release = subprocess.run([sys.executable, "-S", "tests/test_release.py"], capture_output=True, text=True, cwd=ROOT)  # proves it runs without pytest
+        assert release.returncode == 0, release.stderr
         app_html = [g[0] for g in bughunt._verification_gates(["app/dashboard.html", "tests/test_dashboard.cjs"])]
         assert "test-js" in app_html and "test-ui" in app_html, app_html
         app_swift = [g[0] for g in bughunt._verification_gates(["app/Sources/Core.swift", "tests/test_uitest.py"])]
@@ -2583,3 +2587,29 @@ def test_swift_env_picks_xcode_with_the_plugin_else_clt_with_app_sdk_sh(tmp_path
         with mock.patch.object(bughunt.uitest.subprocess, "run", side_effect=_fake_run_fail):
             env = bughunt.uitest.swift_env(repo)
         assert env["DEVELOPER_DIR"] == "/Library/Developer/CommandLineTools" and env["SDKROOT"] == "/fake/SDKs/MacOSX26.5.sdk"
+
+
+def test_nightly_pull_aborts_on_a_diverged_copy(tmp_path):
+    # A copy that has diverged from origin (here: a rewritten history) can't fast-forward; hunting it would test stale code.
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(tmp_path / "origin.git")], check=True)
+    for name in ("repo", "other"):
+        subprocess.run(["git", "clone", "-q", str(tmp_path / "origin.git"), str(tmp_path / name)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], cwd=tmp_path / "repo", check=True)
+    subprocess.run(["git", "push", "-q", "origin", "HEAD:refs/heads/main"], cwd=tmp_path / "repo", check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "rewritten"], cwd=tmp_path / "other", check=True)
+    subprocess.run(["git", "push", "-q", "-f", "origin", "HEAD:refs/heads/main"], cwd=tmp_path / "other", check=True)
+    baseline = mock.Mock(return_value=[])
+    argv = ["bughunt.py", "run", "--skip-sanitizer", "--skip-diff-fuzz", "--dry-run", "--skip-llm", "--pull", "--base", "origin/main", "--fixtures", "default"]
+    with (
+        mock.patch.object(bughunt, "ROOT", tmp_path / "repo"),
+        mock.patch.object(bughunt, "run_baseline", baseline),
+        mock.patch.object(bughunt, "run_backend_fuzz", return_value=[]),
+        mock.patch.object(bughunt, "run_fuzz_matrix", return_value=([], {})),
+        mock.patch.object(bughunt, "run_llm_explorer", return_value=[]),
+        mock.patch.object(bughunt, "fetch_open_pr_fingerprints", return_value=set()),
+        mock.patch.object(bughunt, "get_recent_commits", return_value=([], set())),
+        mock.patch.object(bughunt.sys, "argv", argv),
+    ):
+        assert bughunt.main() == 1
+    baseline.assert_not_called()

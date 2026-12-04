@@ -145,6 +145,13 @@ def test_redact_takes_out_credential_assignments_whatever_the_value():
     assert out == "mysql --password [secret] -u root; gh --token [secret] --verbose", out
 
 
+def test_redact_takes_out_a_credential_name_with_a_prefix():
+    # A dash- or word-prefixed name is still a credential; a lookbehind on FLAG_RE once let these through.
+    for name, value in (("client-secret", "abc123xyz"), ("db-password", "hunter2"), ("X-Api-Key", "hunter2xyz"), ("my-secret", "value99"), ("foo--password", "hunter2")):
+        out, _ = log_view.redact(f"{name} {value}")
+        assert out == f"{name} [secret]", out
+
+
 def test_redact_takes_out_any_absolute_path_but_the_systems():
     out, _ = log_view.redact("cat /workspace/acme/private/roadmap.md /etc/ssl/private/key.pem; /usr/bin/env python3 -c 1/2; and/or")
     assert out == "cat [path] [path]; /usr/bin/env python3 -c 1/2; and/or", out

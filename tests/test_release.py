@@ -6,7 +6,11 @@ import os
 import re
 from pathlib import Path
 
-from conftest import ORIG_GREENLIGHT_HOME, ROOT
+if __name__ == "__main__":
+    ROOT = Path(__file__).resolve().parent.parent
+    ORIG_GREENLIGHT_HOME = os.environ.get("GREENLIGHT_HOME")
+else:
+    from conftest import ORIG_GREENLIGHT_HOME, ROOT
 
 IGNORED_DIRS = {".git", ".claude", "memory", "node_modules", "__pycache__", "vendor"}
 BINARY_EXTS = (".png", ".jpg", ".icns")
@@ -55,3 +59,7 @@ def test_find_leaks_scans_tree_and_ignores_excluded_dirs(tmp_path):
     hits = find_leaks(tmp_path, ["zebracorn"])
     assert hits == ["app.py:2: zebracorn"]
     assert find_leaks(tmp_path, []) == []
+
+
+if __name__ == "__main__":
+    test_no_private_strings_in_repo()
