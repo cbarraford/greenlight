@@ -432,10 +432,13 @@ def test_a_stale_workspace_falls_back_to_the_checkout(gl_home, tmp_path, monkeyp
     ("lint: missing-dep\n\ttrue\n", {"lint"}),  # a rule whose prerequisite is missing still exists
     ("-include .env\ncheck:\n\tnpm run lint:fix\n", set()),  # an env include and a recipe line name no target
     ("lint test-py &: x\n\ttrue\nx:\n\ttrue\n", {"lint", "test-py"}),
+    ("test-py:\n\t$(MAKE) -C sub test-py\n", {"test-py"}),  # the child's "no rule" isn't the outer target's
 ])
 def test_make_targets_asks_make(tmp_path, makefile, want):
     (tmp_path / "Makefile").write_text(makefile)
     (tmp_path / "settings.mk").write_text("X = 1\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "Makefile").write_text("other:\n\ttrue\n")
     assert vg.repo_make_targets(tmp_path) == want
 
 
@@ -484,3 +487,67 @@ def test_a_grade_file_from_another_commit_is_refused(gl_home):
     assert e.value.code == 2 and "acme/o#1" not in greenlight.verifications()
     greenlight.verify_cli(["acme/o", "1", "auto", "--sha", "0123456", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
     assert greenlight.verifications()["acme/o#1"]["verdict"] == "pass"  # its own commit, short or long
+
+
+def test_an_unreadable_given_worktree_falls_back_to_the_checkout(gl_home, tmp_path, monkeypatch):
+    wt, _git, commit = _repo(tmp_path)
+    sha = commit("scripts/x.py", "python")
+    other = tmp_path / "other"
+    other.mkdir()  # exists, but isn't this repo
+    monkeypatch.chdir(wt)
+    assert greenlight._diff_plan("acme/s", "1", sha, str(other))["tier"] == "python"
+    monkeypatch.chdir(other)
+    assert greenlight._diff_plan("acme/s", "1", sha, str(other)) == {}  # nothing here can read it: the claimed tier stands
+
+
+def test_a_claimed_tier_is_filtered_like_the_diffs_and_a_stale_flag_finds_last_json(gl_home, tmp_path, monkeypatch):
+    wt, git, commit = _repo(tmp_path)
+    (wt / "Makefile").write_text("test-py:\n\ttrue\nlint := eslint .\n")  # a lint variable, not a target
+    git("add", "-A")
+    git("commit", "-qm", "targets")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    assert vg.repo_make_targets(wt) == {"test-py"}
+    sha = commit("app/dashboard.html", "a page")
+    web = list(vg.WEB_ENV_GATES)
+    body = {"tier": "python", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}
+    r = _record(wt, sha, body, gl_home)  # claimed python on a web diff: its test-py stays, the repo has it
+    assert r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-py"]
+    (gl_home / "last.json").write_text(json.dumps({"rows": [{"project": "acme/d", "path": str(wt), "mr": {"iid": 1}}]}))
+    monkeypatch.chdir(tmp_path)  # not a repo
+    assert greenlight._diff_plan("acme/d", "1", sha, str(tmp_path / "gone"))["tier"] == "web"  # stale flag: last.json's path
+
+
+def test_make_targets_come_from_a_checkout_at_the_verified_commit(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    (wt / "Makefile").write_text("lint test-py test-js test-webkit:\n\ttrue\n")
+    commit("app/dashboard.html", "a page")  # commit() stages everything: the Makefile lands with the MR
+    sha = commit("scripts/x.py", "and the backend")
+    git("checkout", "-q", "origin/main")  # the checkout sits at the base: no Makefile here
+    web = list(vg.WEB_ENV_GATES)
+    r = _record(wt, sha, {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}, gl_home)
+    assert r["verdict"] == "uncertain" and {"lint", "test-py", "test-js", "test-webkit"} <= set(r["grade"]["missing_gates"])
+
+
+def test_a_stale_grade_file_still_records_a_fail(gl_home):
+    gf = gl_home / "old.json"
+    gf.write_text(json.dumps({"tier": "python", "sha": " 0123456789ABCDEF ", "gates": PY_GATES}))
+    with pytest.raises(SystemExit):  # normalised before the check: still another commit
+        greenlight.verify_cli(["acme/f", "1", "auto", "--sha", "fedcba9", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
+    greenlight.verify_cli(["acme/f", "1", "fail", "--sha", "fedcba9", "--grade-file", str(gf), "--defect", "major: broke x"])
+    assert greenlight.verifications()["acme/f#1"]["verdict"] == "fail"
+
+
+def test_a_grade_json_keeps_its_commit_and_an_unpinned_one_never_passes(gl_home):
+    rep = vg.grade_bundle({"sha": "0123456789abcdef", "tier": "python", "gates": PY_GATES, "scores": dict.fromkeys(DIMS, 5)},
+                          None, {})
+    assert rep["sha"] == "0123456789abcdef"
+    gf = gl_home / "w.json"
+    gf.write_text(json.dumps({"tier": "python", "sha": "working", "gates": PY_GATES}))
+    with pytest.raises(SystemExit):
+        greenlight.verify_cli(["acme/u", "1", "auto", "--sha", "0123456", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
+
+
+def test_make_targets_skip_builtin_rules(tmp_path):
+    (tmp_path / "Makefile").write_text("dev:\n\ttrue\n")
+    (tmp_path / "lint.sh").write_text("echo\n")  # make's built-in %: %.sh would "make" lint
+    assert vg.repo_make_targets(tmp_path) == set()

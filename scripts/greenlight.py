@@ -1379,8 +1379,8 @@ def _load_grade_files(paths):
                 out[k] = [*(out.get(k) or ()), *v]
             elif k == "tier":
                 out[k] = verify_grade.stricter_tier(out.get(k), v)
-            elif k == "sha" and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{7,40}", v):
-                out["shas"] = [*(out.get("shas") or ()), v]  # each file's commit, checked against --sha
+            elif k == "sha" and str(v).strip():
+                out["shas"] = [*(out.get("shas") or ()), str(v).strip().lower()]  # each file's commit, checked against --sha
             elif v and not out.get(k):
                 out[k] = v
     return out
@@ -1397,8 +1397,21 @@ def _diff_plan(project, iid, sha, workspace=""):
     for path in dict.fromkeys(p for p in tries if p and os.path.isdir(p)):
         files = _diff_files(path, (row.get("mr") or {}).get("target_branch"), sha)
         if files:
-            return {**verify_grade.classify_diff(files), "make_targets": sorted(verify_grade.repo_make_targets(path))}
+            at_sha = _checkout_at(path, sha)  # else the targets it lists may not be the commit's: assume all of them
+            targets = verify_grade.repo_make_targets(path) if at_sha else verify_grade.MAKE_TARGETS
+            return {**verify_grade.classify_diff(files), "make_targets": sorted(targets)}
     return {}
+
+
+def _checkout_at(path, sha):
+    """True when `path` is checked out at `sha` with no local change to its makefiles."""
+    try:
+        head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", path, "status", "--porcelain", "--", "GNUmakefile", "makefile", "Makefile", "*.mk"],
+                               capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(head) and head.startswith(sha) and dirty.returncode == 0 and not dirty.stdout.strip()
 
 
 def _diff_files(path, target, sha):
@@ -1459,8 +1472,8 @@ def verify_cli(args):
     scores = a.score if a.score else gf.get("scores")
     if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
         ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
-    stale = [str(s) for s in gf.get("shas") or () if not (a.sha.startswith(s) or s.startswith(a.sha))]
-    if a.verdict != "reset" and stale:
+    stale = [s for s in gf.get("shas") or () if not (re.fullmatch(r"[0-9a-f]{7,40}", s) and (a.sha.startswith(s) or s.startswith(a.sha)))]
+    if a.verdict in ("pass", "auto") and stale:  # a fail or uncertain never rides on its gates
         ap.error(f"a --grade-file was made at {stale[0][:12]}, not {a.sha[:12]}: run the try-out again on this commit")
     tier, required = _verify_tier_and_gates(a, gf)
     if a.verdict == "pass" and not (scores and gf.get("gates")):

@@ -213,10 +213,11 @@ def repo_make_targets(path: str | Path) -> set[str]:
 def _make_lacks(root: Path, target: str) -> bool:
     """True only when make itself says it has no rule for `target` (a dry run: nothing is built)."""
     env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEFILES")}
-    p = subprocess.run(["make", "-C", str(root), "-n", "--no-print-directory", target], capture_output=True, text=True,
+    p = subprocess.run(["make", "-C", str(root), "-r", "-n", target], capture_output=True, text=True,
                        timeout=20, stdin=subprocess.DEVNULL, env={**env, "LC_ALL": "C"})
-    return p.returncode != 0 and bool(re.search(rf"No rule to make target [`']{re.escape(target)}'\.|don't know how to make "
-                                                rf"{re.escape(target)}\b", p.stderr))
+    t = re.escape(target)  # the outer make's own line ("make:", never a recursive "make[1]:")
+    return p.returncode != 0 and bool(re.search(rf"^\S*make: (?:\*\*\* No rule to make target [`']{t}'\.|don't know how to make "
+                                                rf"{t}\b)", p.stderr, re.M))
 
 
 def producer_profile(declared: Any, tier: str) -> bool:
@@ -525,6 +526,7 @@ def grade_bundle(
         "provider": provider or ("local" if uncalibrated else "manual"),
         "uncalibrated": uncalibrated,
         "docs_fasttrack": docs_fasttrack,  # in-process callers pass it on to verify_record; the CLI never reads it
+        **({"sha": str(bundle["sha"])} if bundle.get("sha") else {}),  # the commit it graded: verify refuses another
         "scenarios": bundle.get("scenarios") or [],
         "telemetry": bundle.get("telemetry") or {},
         "screenshots": bundle.get("screenshots") or [],
