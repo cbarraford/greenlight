@@ -176,46 +176,47 @@ def stricter_tier(*tiers: Any) -> str:
     return max(known, key=lambda t: _TIER_RANK.get(t, -1)) if known else ""
 
 
-_RULE_RE = re.compile(r"^([A-Za-z0-9_.%/ \t-]+?)[ \t]*::?(?!=)", re.M)  # a rule line's targets, not `X := …`
+MAKE_TARGETS = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui", "macos-test", "macos-snap"})
 _MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
 
 
 def repo_runs_gates(path: str | Path, gates: Any) -> bool:
-    """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every one of these tryout targets:
-    then `classify_diff`'s gates are the repo's own, and tryout can run them."""
+    """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every required tryout target
+    (orchestrate's cheap pre-bake check; the verify floor asks make itself, `repo_make_targets`)."""
     root = Path(path)
     if (root / ".greenlight-tryout.json").is_file():
         return True
-    makefile = root / "Makefile"
-    if not makefile.is_file():
-        return False
     try:
-        text = makefile.read_text(errors="replace")
+        text = (root / "Makefile").read_text(errors="replace")
     except OSError:
         return False
     req = list(gates or ())
-    if not req:
-        return False
-    targets = [g for g in req if g in _MAKEFILE_TRYOUT_GATES]
-    return len(targets) == len(req) and all(re.search(rf"^{re.escape(t)}\s*:", text, re.M) for t in targets)
+    return bool(req) and all(g in _MAKEFILE_TRYOUT_GATES and re.search(rf"^{re.escape(g)}\s*:", text, re.M) for g in req)
 
 
 def repo_make_targets(path: str | Path) -> set[str]:
-    """The tryout make targets this worktree has (all of them with a `.greenlight-tryout.json` opt-in, as tryout reads it)."""
+    """The tryout make targets this worktree has (all of them with a `.greenlight-tryout.json` opt-in, as tryout reads it).
+    Asks make itself (`make -n`: variables, includes and multi-target rules resolved); only make's own "no rule" counts
+    as absent, so when make can't answer every target counts as there. `make -n` parses the Makefile, so its
+    `$(shell …)`, remade includes and `+` lines run: only call it in a checkout whose make gates the caller runs anyway."""
     root = Path(path)
     if (root / ".greenlight-tryout.json").is_file():
-        return set(_MAKEFILE_TRYOUT_GATES) | {"macos-test", "macos-snap"}
-    mk = next((root / n for n in ("GNUmakefile", "makefile", "Makefile") if (root / n).is_file()), None)
-    if mk is None:
+        return set(MAKE_TARGETS)
+    if not any((root / n).is_file() for n in ("GNUmakefile", "makefile", "Makefile")):
         return set()
     try:
-        text = mk.read_text(errors="replace")
-    except OSError:
-        return set(_MAKEFILE_TRYOUT_GATES)  # can't read it: assume the targets are there, never that they aren't
-    if re.search(r"^\s*-?s?include\s", text, re.M):
-        return set(_MAKEFILE_TRYOUT_GATES)  # targets may come from an included makefile: same
-    named = {t for m in _RULE_RE.finditer(text) for t in m.group(1).split()}  # `lint test-py: …` names both
-    return named & _MAKEFILE_TRYOUT_GATES
+        return {t for t in MAKE_TARGETS if not _make_lacks(root, t)}
+    except (OSError, subprocess.SubprocessError):
+        return set(MAKE_TARGETS)  # ponytail: no make, or it hung: assume present (never pass without a gate it may have)
+
+
+def _make_lacks(root: Path, target: str) -> bool:
+    """True only when make itself says it has no rule for `target` (a dry run: nothing is built)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEFILES")}
+    p = subprocess.run(["make", "-C", str(root), "-n", "--no-print-directory", target], capture_output=True, text=True,
+                       timeout=20, stdin=subprocess.DEVNULL, env={**env, "LC_ALL": "C"})
+    return p.returncode != 0 and bool(re.search(rf"No rule to make target [`']{re.escape(target)}'\.|don't know how to make "
+                                                rf"{re.escape(target)}\b", p.stderr))
 
 
 def producer_profile(declared: Any, tier: str) -> bool:

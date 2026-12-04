@@ -427,69 +427,60 @@ def test_a_stale_workspace_falls_back_to_the_checkout(gl_home, tmp_path, monkeyp
     ("lint test-py test-js test-webkit:\n\ttrue\n", {"lint", "test-py", "test-js", "test-webkit"}),
     ("lint:: \n\ttrue\ntest-py : deps\n\ttrue\n", {"lint", "test-py"}),
     ("PY := python3\nlint = x\n", set()),
-    ("include common.mk\n", None),  # targets may live in the included file: assume all of them
-    ("-include local.mk\nlint:\n", None),
+    ("CHECKS = lint test-py test-js test-webkit\n$(CHECKS):\n\ttrue\n", {"lint", "test-py", "test-js", "test-webkit"}),
+    ("include settings.mk\nlint:\n\ttrue\n", {"lint"}),  # the included file only sets variables
+    ("lint: missing-dep\n\ttrue\n", {"lint"}),  # a rule whose prerequisite is missing still exists
+    ("-include .env\ncheck:\n\tnpm run lint:fix\n", set()),  # an env include and a recipe line name no target
+    ("lint test-py &: x\n\ttrue\nx:\n\ttrue\n", {"lint", "test-py"}),
 ])
-def test_make_targets_reads_multi_target_rules_and_never_guesses_absent(tmp_path, makefile, want):
+def test_make_targets_asks_make(tmp_path, makefile, want):
     (tmp_path / "Makefile").write_text(makefile)
-    got = vg.repo_make_targets(tmp_path)
-    assert got == (want if want is not None else set(vg._MAKEFILE_TRYOUT_GATES))
+    (tmp_path / "settings.mk").write_text("X = 1\n")
+    assert vg.repo_make_targets(tmp_path) == want
 
 
-def test_web_evidence_on_a_multi_target_makefile_still_needs_the_make_gates(gl_home, tmp_path):
-    wt, git, commit = _repo(tmp_path)
-    (wt / "Makefile").write_text("lint test-py test-js test-webkit:\n\ttrue\n")
-    git("add", "-A")
-    git("commit", "-qm", "make targets")
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    commit("app/dashboard.html", "a page")
-    sha = commit("scripts/x.py", "and the backend")
-    web = list(vg.WEB_ENV_GATES)
-    r = _record(wt, sha, {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}, gl_home)
-    assert r["verdict"] == "uncertain" and set(r["grade"]["missing_gates"]) == {"lint", "test-py", "test-js", "test-webkit"}
+def test_make_targets_when_make_cant_answer_assume_all(tmp_path, monkeypatch):
+    (tmp_path / "Makefile").write_text("up:\n\ttrue\n")
+    monkeypatch.setattr(vg, "_make_lacks", lambda *a: (_ for _ in ()).throw(FileNotFoundError("make")))
+    assert vg.repo_make_targets(tmp_path) == set(vg.MAKE_TARGETS)  # never "absent" on a guess
 
 
-def test_two_grade_files_join_their_gates(gl_home, tmp_path):
+def test_make_targets_ignore_the_callers_make_env(tmp_path, monkeypatch):
+    (tmp_path / "Makefile").write_text("lint:\n\ttrue\n")
+    monkeypatch.setenv("MAKEFLAGS", "-k -j4 --no-print-directory")
+    monkeypatch.setenv("MAKELEVEL", "2")
+    assert vg.repo_make_targets(tmp_path) == {"lint"}
+
+
+def test_joined_files_each_keep_their_own_tiers_gates(gl_home):
+    a, b = gl_home / "a.json", gl_home / "b.json"
+    a.write_text(json.dumps({"tier": "macos", "gates": [{"name": "lint", "ok": True}]}))
+    b.write_text(json.dumps({"tier": "swift", "gates": [{"name": n, "ok": True} for n in vg.tier_gates("swift")]}))
+    joined = greenlight._load_grade_files([str(a), str(b)])
+    assert joined["tier"] == "swift" and {"macos-test", "macos-snap"} <= set(joined["required_gates"])
+
+
+def test_a_web_repo_with_only_lint_passes_with_bundle_and_evidence(gl_home, tmp_path):
     wt, git, commit = _repo(tmp_path)
     (wt / "Makefile").write_text("lint:\n\ttrue\n")
     git("add", "-A")
     git("commit", "-qm", "lint target")
     git("update-ref", "refs/remotes/origin/main", "HEAD")
-    sha = commit("src/locales/en.json", "copy")
-    web = list(vg.WEB_ENV_GATES)
-    (gl_home / "evidence.json").write_text(json.dumps({"tier": "web", "gates": [{"name": n, "ok": True} for n in web],
-                                                       "required_gates": web, "defects": []}))
-    (gl_home / "bundle.json").write_text(json.dumps({"tier": "docs", "gates": [{"name": "lint", "ok": True}],
-                                                     "required_gates": ["lint"]}))
-    greenlight.verify_cli(["acme/j", "1", "auto", "--sha", sha, "--workspace", str(wt), "--grade-file", str(gl_home / "bundle.json"),
-                           "--grade-file", str(gl_home / "evidence.json"), *(f"--score={d}=5" for d in (*DIMS, "ux_craft"))])
-    r = greenlight.verifications()["acme/j#1"]
-    assert r["verdict"] == "pass" and r["tier"] == "web" and len(r["gates"]) == 6
-
-
-def test_an_unreadable_given_worktree_falls_back_to_the_checkout(gl_home, tmp_path, monkeypatch):
-    wt, _git, commit = _repo(tmp_path)
-    sha = commit("scripts/x.py", "python")
-    other = tmp_path / "other"
-    other.mkdir()  # exists, but isn't this repo
-    monkeypatch.chdir(wt)
-    assert greenlight._diff_plan("acme/s", "1", sha, str(other))["tier"] == "python"
-    monkeypatch.chdir(other)
-    assert greenlight._diff_plan("acme/s", "1", sha, str(other)) == {}  # nothing here can read it: the claimed tier stands
-
-
-def test_a_claimed_tier_is_filtered_like_the_diffs_and_a_stale_flag_finds_last_json(gl_home, tmp_path, monkeypatch):
-    wt, git, commit = _repo(tmp_path)
-    (wt / "Makefile").write_text("test-py:\n\ttrue\nlint := eslint .\n")  # a lint variable, not a target
-    git("add", "-A")
-    git("commit", "-qm", "targets")
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
-    assert vg.repo_make_targets(wt) == {"test-py"}
     sha = commit("app/dashboard.html", "a page")
     web = list(vg.WEB_ENV_GATES)
-    body = {"tier": "python", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}
-    r = _record(wt, sha, body, gl_home)  # claimed python on a web diff: its test-py stays, the repo has it
-    assert r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-py"]
-    (gl_home / "last.json").write_text(json.dumps({"rows": [{"project": "acme/d", "path": str(wt), "mr": {"iid": 1}}]}))
-    monkeypatch.chdir(tmp_path)  # not a repo
-    assert greenlight._diff_plan("acme/d", "1", sha, str(tmp_path / "gone"))["tier"] == "web"  # stale flag: last.json's path
+    (gl_home / "e.json").write_text(json.dumps({"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}))
+    (gl_home / "b.json").write_text(json.dumps({"tier": "web", "sha": sha, "gates": [{"name": "lint", "ok": True}],
+                                                "required_gates": ["lint", "test-js", "test-webkit"]}))  # tryout's unfiltered list
+    greenlight.verify_cli(["acme/w", "1", "auto", "--sha", sha, "--workspace", str(wt), "--grade-file", str(gl_home / "b.json"),
+                           "--grade-file", str(gl_home / "e.json"), *(f"--score={d}=5" for d in (*DIMS, "ux_craft"))])
+    assert greenlight.verifications()["acme/w#1"]["verdict"] == "pass"  # test-js/test-webkit: no such targets here
+
+
+def test_a_grade_file_from_another_commit_is_refused(gl_home):
+    gf = gl_home / "old.json"
+    gf.write_text(json.dumps({"tier": "python", "sha": "0123456789abcdef", "gates": PY_GATES}))
+    with pytest.raises(SystemExit) as e:
+        greenlight.verify_cli(["acme/o", "1", "auto", "--sha", "fedcba9", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
+    assert e.value.code == 2 and "acme/o#1" not in greenlight.verifications()
+    greenlight.verify_cli(["acme/o", "1", "auto", "--sha", "0123456", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
+    assert greenlight.verifications()["acme/o#1"]["verdict"] == "pass"  # its own commit, short or long

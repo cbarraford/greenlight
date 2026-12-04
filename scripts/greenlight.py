@@ -1370,12 +1370,17 @@ def _load_grade_files(paths):
     strictest tier, the first of everything else; scores from the first file that has them."""
     import verify_grade  # noqa: PLC0415
     out: dict = {}
-    for data in (_load_grade_file(p) for p in paths if p):
+    files = [_load_grade_file(p) for p in paths if p]
+    for data in files:
+        if len(files) > 1 and not verify_grade.producer_profile(data.get("required_gates"), str(data.get("tier") or "")):
+            data = {**data, "required_gates": [*verify_grade.tier_gates(str(data.get("tier") or "")), *(data.get("required_gates") or ())]}
         for k, v in data.items():
             if k in _GRADE_LISTS and isinstance(v, list):
                 out[k] = [*(out.get(k) or ()), *v]
             elif k == "tier":
                 out[k] = verify_grade.stricter_tier(out.get(k), v)
+            elif k == "sha" and isinstance(v, str) and re.fullmatch(r"[0-9a-f]{7,40}", v):
+                out["shas"] = [*(out.get("shas") or ()), v]  # each file's commit, checked against --sha
             elif v and not out.get(k):
                 out[k] = v
     return out
@@ -1422,8 +1427,9 @@ def _verify_tier_and_gates(a, gf):
     tier = verify_grade.stricter_tier(plan.get("tier"), claimed)
     # a claimed tier the diff outranks keeps its own gates too (macos claimed on a swift diff still needs macos-test)
     plan_gates = [*(plan.get("required_gates") or ()), *(verify_grade.tier_gates(claimed) if plan and claimed != tier else ())]
-    if plan and verify_grade.producer_profile(declared, tier):
-        plan_gates = [x for x in plan_gates if x in plan["make_targets"]]  # the classifier's targets this repo can run
+    if plan and verify_grade.producer_profile(declared, tier):  # only the make targets this repo can run, from any list
+        plan_gates = [x for x in plan_gates if x in plan["make_targets"]]
+        declared = [x for x in declared if x not in verify_grade.MAKE_TARGETS or x in plan["make_targets"]]
     return tier, list(dict.fromkeys([*plan_gates, *declared])) or None
 
 
@@ -1453,6 +1459,9 @@ def verify_cli(args):
     scores = a.score if a.score else gf.get("scores")
     if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
         ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
+    stale = [str(s) for s in gf.get("shas") or () if not (a.sha.startswith(s) or s.startswith(a.sha))]
+    if a.verdict != "reset" and stale:
+        ap.error(f"a --grade-file was made at {stale[0][:12]}, not {a.sha[:12]}: run the try-out again on this commit")
     tier, required = _verify_tier_and_gates(a, gf)
     if a.verdict == "pass" and not (scores and gf.get("gates")):
         ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "
