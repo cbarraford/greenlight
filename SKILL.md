@@ -110,6 +110,14 @@ the title and description and ask `Options: file it | edit | cancel`. Only on "f
 - **Merge drift guard:** `audit.py checked-merge` (and `orchestrate.py`) checks head SHA and target branch against the card baseline and live forge before every merge, pausing and asking the user (`merge-held`, human-only) on unexpected change (`ws_state.py steward <ws|#N|!N> confirm` to accept).
 - **Permissions & activity:** Reuses the repo lifecycle's `automerge` option, `autonomy.py` opt-ins (`merge-held` stays human-only), and `decide.py` `@stuck` handling. Every stage transition, action, re-review, and drift pause is recorded in the card's per-MR activity log (`ws_state.py steward <ws|#N|!N> log` and the hex popover's Log tab).
 
+## Full send
+
+A workspace in **full send** (`scripts/fullsend.py`; `fullsend.py on|off <ws>`, `list`) is one the user handed to Chief: drive it to merge without asking.
+- Its agents launch on the full-send model (config `full_send`, default Opus 5.5 · high) ahead of routing and prompt picks, and its forks are judged on that model.
+- The merge that would be the user's becomes greenlight's after the semantic audit, as automerge would take it (a check step before merge, a trusted lifecycle, into the default branch); the action says `(full send)` and the merge is refused if it left full send since. Never for a sign-off, a held merge, a stacked MR or a required human approval. The fresh verifier never runs on the full-send model.
+- Its questions are answered for the user only when the full-send model is sure, past answers agree, and neither question nor answer is a merge, delete, stop or reset (tier 1, never a gate); logged on its card as `decided` with the undo. Otherwise ask as usual. Members match by worktree id or card key, never a bare name.
+- Joining turns Steward mode on; leaving restores it. A merged, cleaned-up workspace leaves on the next tick.
+
 ## Automations
 
 Greenlight runs its own scheduled automations ("my automations"). Managing them is orchestration, so you do it yourself (no agent needed).

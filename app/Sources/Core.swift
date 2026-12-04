@@ -579,6 +579,48 @@ final class Core: ObservableObject {
             else { self.loadSystemOne() }
         })
     }
+    // Full send (fullsend.py on the host): the model that runs a full-send workspace's agents and makes Chief's calls for it.
+    @Published var fsModel = "claude-opus-5-5"
+    @Published var fsEffort = "high"
+    @Published var fsNote = ""  // why the last read or save failed
+    private var fsSaves = SystemOneSaveQueue()
+    private var fsVersion = 0
+    /// Reads (no args) or saves the full-send model: `dash.py fullsend config --model M --effort E` on greenlight's host, one save
+    /// at a time (each carries both, so none can undo another), then one read; a read never lands over a newer pick. A save also
+    /// goes to this Mac when greenlight's host is another, so a workspace placed on the Mac runs the same model.
+    func fullSendConfig(model: String? = nil, effort: String? = nil) {
+        guard model != nil || effort != nil else {
+            guard !fsSaves.busy && fsSaves.empty else { return }  // the queue's own final read is coming
+            return fullSendRun("", version: fsVersion)
+        }
+        if let model { fsModel = model }
+        if let effort { fsEffort = effort }
+        fsVersion += 1
+        let args = " --model \(shellQuote(fsModel)) --effort \(shellQuote(fsEffort))"
+        if host != "local" { ssh("\(pyCmd(on: "local"))/dash.py fullsend config\(args)", on: "local") }
+        if let first = fsSaves.enqueue(args) { fullSendSave(first) }
+    }
+    private func fullSendSave(_ args: String) {
+        fullSendRun(args, version: -1) { [weak self] in
+            guard let self else { return }
+            if let next = self.fsSaves.finished() { self.fullSendSave(next) } else { self.fullSendConfig() }
+        }
+    }
+    private func fullSendRun(_ args: String, version: Int, finished: (() -> Void)? = nil) {
+        var out = ""
+        ssh("\(py)/dash.py fullsend config\(args)", onLine: { out += $0 }, onExit: { [weak self] _ in
+            guard let self else { return }
+            defer { finished?() }
+            guard let a = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] else {
+                self.fsNote = "Couldn't reach dash.py on \(host)."; return
+            }
+            if (a["ok"] as? Bool) == false { self.fsNote = a["error"] as? String ?? "Couldn't save the full-send model."; return }
+            if args.isEmpty { self.fsNote = "" }
+            guard version == self.fsVersion else { return }  // a save: the read after the queue shows what stuck; a stale read: dropped
+            if let m = a["model"] as? String { self.fsModel = m }
+            if let e = a["effort"] as? String { self.fsEffort = e }
+        })
+    }
     /// The TypeSafe key goes to decide.py on greenlight's host (its secrets file, 0600) over stdin: never on a command line.
     func setSystemOneKey(_ v: String) { systemOne(v.isEmpty ? "key --clear" : "key", stdin: v) }
     func systemOne(_ cmd: String, stdin: String = "", readConfig: Bool = false, finished: (() -> Void)? = nil) {

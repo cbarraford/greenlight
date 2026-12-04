@@ -456,12 +456,15 @@ def _cache_put(k, answers):
 
 # ---- the API ----
 
-def batch(state, questions, timeout=None):
-    """Every question about one state, in one call to the first provider that answers; local when none does."""
+def batch(state, questions, timeout=None, model=None):
+    """Every question about one state, in one call to the first provider that answers; local when none does.
+    model: ask that model (any id harness.route takes) on the haiku provider instead of the configured chain (full send)."""
     if not questions:
         return {}
     qs = {str(n): norm_q(q) for n, q in questions.items()}
     c, errors = conf(), []
+    if model:
+        c = {**c, "provider": "haiku", "fallback": None, "haiku_model": model, "timeout": max(c["timeout"], 60)}  # a strong model thinks longer
     if timeout is not None:
         c = {**c, "timeout": min(c["timeout"], float(timeout)), "_deadline": float(timeout)}
     for p in chain(c):
@@ -490,8 +493,8 @@ def bool(state, question, *, context=""):
     return batch(state, {"q": {"type": "bool", "question": question, "context": context}})["q"]
 
 
-def choice(state, question, options, *, context=""):
-    return batch(state, {"q": {"type": "choice", "question": question, "options": options, "context": context}})["q"]
+def choice(state, question, options, *, context="", model=None):
+    return batch(state, {"q": {"type": "choice", "question": question, "options": options, "context": context}}, model=model)["q"]
 
 
 def score(state, rubric, *, context=""):

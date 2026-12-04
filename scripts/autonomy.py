@@ -206,12 +206,13 @@ def notes(kind, question, recs, limit=8):
     return "\n".join(lines)
 
 
-def model_choice(question, options, context):
-    """decide.choice, or None when system one isn't installed, fails, or is the unconfigured local fallback."""
+def model_choice(question, options, context, model=None):
+    """decide.choice (on `model` when given: full send's), or None when system one isn't installed, fails, or is the
+    unconfigured local fallback."""
     if decide is None:
         return None
     try:
-        d = decide.choice(context, question, options)
+        d = decide.choice(context, question, options, **({"model": model} if model else {}))
     except Exception as e:
         print(f"autonomy: decide.choice: {e}", file=sys.stderr)
         return None
@@ -225,10 +226,11 @@ def model_choice(question, options, context):
     return {"index": i, "prob": max(0.0, min(1.0, p)), "provider": d.get("provider") or "?"}
 
 
-def tier_of(p, risk_, opted):
+def tier_of(p, risk_, opted, full=False):
+    """full: a full-send workspace's question, where Chief answers a medium-risk one too when it's sure (never a high one)."""
     if risk_ == "high" or p < T2:
         return 3
-    return 1 if p >= T1 and risk_ == "low" and opted else 2
+    return 1 if p >= T1 and (risk_ == "low" and opted or full) else 2
 
 
 calibrate = decisions.calibrate
@@ -247,9 +249,10 @@ def candidates(cal=None, s=None):
     return out
 
 
-def propose(kind, text, recs=None, s=None):
+def propose(kind, text, recs=None, s=None, full_send=None):
     """The proposal for a question of this kind (text may end in an Options line), or None when it isn't one we
-    propose for (an unknown kind, no options)."""
+    propose for (an unknown kind, no options). full_send: the full-send model (scripts/fullsend.py) when the question is
+    about a workspace in full send: it makes the pick, and a sure medium-risk answer is given for you (never a gate's)."""
     question, options = decisions.split_options(text)
     kind = decisions.slug(kind or "")
     if kind not in KINDS or len(options) < 2:
@@ -257,7 +260,7 @@ def propose(kind, text, recs=None, s=None):
     recs = decisions.load() if recs is None else recs
     s = settings() if s is None else s
     counts, n = tally(kind, options, recs)
-    m = model_choice(question, options, notes(kind, question, recs))
+    m = model_choice(question, options, notes(kind, question, recs), model=full_send)
     w = MODEL_WEIGHT if m else 0
     k = len(options)
     # the past answers as a Dirichlet(1) posterior, with the model's pick worth w answers of its own
@@ -265,6 +268,10 @@ def propose(kind, text, recs=None, s=None):
             for i, c in enumerate(counts)]
     i = max(range(k), key=lambda j: (post[j], counts[j], -j))
     p = post[i]
+    # full send: the strong model's pick stands when it is sure itself and your past answers don't say otherwise (band caps still apply)
+    sure = bool(full_send and m and kind not in GATES and m["prob"] >= T1 and counts[m["index"]] == max(counts))
+    if sure:
+        i, p = m["index"], max(post[m["index"]], m["prob"])
     why = []
     cal = calibrate(recs).get(kind)
     for _ in range(2):  # a band whose proposals measured below its floor caps P at what it measured (and re-tiers)
@@ -275,8 +282,13 @@ def propose(kind, text, recs=None, s=None):
             p = b["acc"]
     r = risk(options[i])
     opted = kind in s["auto"] and kind not in GATES
-    t = 3 if kind in GATES else tier_of(p, r, opted)
-    if r != "low":
+    # full send answers a sure medium-risk pick too, never a gate's, and never one undo can't take back (delete, stop, reset, merge...),
+    # whether the option or the question says so ("reset it onto main? yes")
+    full = sure and kind != "delete-workspace" and not any(x.search(t) for x in (GONE_RE, HIGH_RE) for t in (options[i], question))
+    t = 3 if kind in GATES else tier_of(p, r, opted, full)
+    if full and t == 1:
+        why.append(f"full send: answered on {full_send}")
+    elif r != "low":
         why.append(f"{options[i]!r} is {r} risk: {'always asked' if r == 'high' else 'never answered for you'}")
     elif p >= T1 and not opted:
         why.append(f"{kind} isn't opted in to auto answers")
@@ -284,10 +296,10 @@ def propose(kind, text, recs=None, s=None):
             "provider": m["provider"] if m else "history", "count": n, "agree": counts[i], "why": "; ".join(why)}
 
 
-def quiet_propose(kind, text):
+def quiet_propose(kind, text, full_send=None):
     """propose() that never fails its caller: a ping still goes out, plain, when this breaks."""
     try:
-        return propose(kind, text)
+        return propose(kind, text, full_send=full_send)
     except Exception as e:
         print(f"autonomy: {e}", file=sys.stderr)
         return None

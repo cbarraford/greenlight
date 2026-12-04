@@ -276,6 +276,7 @@ func mergeSnapshots(_ primary: [String: Any]?, _ secondary: [String: Any]?, prim
         out["scan_error"] = err
     }
     out["usage"] = usageOf(primary, secondary)
+    if let fs = primary?["full_send"] ?? secondary?["full_send"] { out["full_send"] = fs }  // the Full send chip: greenlight's host's model
     if let hm = hostMetricsOf(primary, secondary, primaryHost: primaryHost, secondaryHost: secondaryHost) {
         out["hostMetrics"] = hm
     }
