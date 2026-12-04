@@ -299,9 +299,27 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     let twice = ids(n)
     check("gemini: two calls for one request ask Chief once and close the other (\(twice), \(twiceToChief) to Chief)", twice == ["call_H/SILENT/last", "call_G/WHEN_IDLE/last"] && twiceToChief == 1)
 
+    v.onLive(.said("47 merged."))
+    // told the connection ends while a call is open and the wait for a new handle runs out before its reading: once read, it waits again
+    // for a handle from after the reading, then goes with the one it has (never stalling until Google drops the connection)
+    v.handleWait = 1
+    fake.push(frame(#"{"sessionResumptionUpdate":{"newHandle":"h-13","resumable":true}}"#)); spin(0.5)
+    n = fake.seen.frames.count
+    let reqsS = fake.seen.requests.count
+    ask("call_S", "Slow?"); spin(3) { chief.count == 1 }
+    v.onLive(.goAway); spin(1.6)
+    answer("Slow answer."); spin(3) { responses(n).count == 1 }
+    v.onLive(.said("Slow answer.")); v.onLive(.turnDone)
+    spin(0.5)
+    let waitedAgain = fake.seen.requests.count == reqsS
+    spin(2) { fake.seen.requests.count > reqsS }
+    check("gemini: a move whose wait for a handle ran out mid-call waits again after the reading, then goes with the handle it has (waited \(waitedAgain), moved \(fake.seen.requests.count > reqsS))",
+          waitedAgain && fake.seen.requests.count > reqsS && !v.liveMoving)
+    v.handleWait = 10
+    spin(0.5)
+
     // the connection's ending: it waits for the call just made (before its hand-off), then for the answer to be read and said; then it
     // moves to a new connection by the handle. Cutting in stops its audio.
-    v.onLive(.said("47 merged."))
     let reqs0 = fake.seen.requests.count
     ask("call_J", "Is it merged?")
     v.onLive(.goAway)  // inside the hand-off's wait: the call is open already
@@ -371,6 +389,19 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     spin(3) { fake.seen.requests.count > reqsC }
     check("gemini: with nothing read since its handle, a move needs no new one (\(ids(n)), moved \(fake.seen.requests.count > reqsC))",
           fake.seen.requests.count > reqsC && !v.liveMoving)
+    spin(0.5)
+
+    // told the connection ends while you're talking: it waits for a pause (or the call for what you said), never cutting you off mid-sentence
+    let reqsT = fake.seen.requests.count
+    v.inPause = 1
+    v.onLive(.heard(" Is forty")); v.onLive(.goAway)
+    spin(0.6); v.onLive(.heard(" eight merged?"))
+    spin(0.7)
+    let heldWhileTalking = fake.seen.requests.count == reqsT && v.liveMoving
+    spin(3) { fake.seen.requests.count > reqsT }
+    check("gemini: told the connection ends while you're talking, it moves only once you've paused (held \(heldWhileTalking), moved \(fake.seen.requests.count > reqsT))",
+          heldWhileTalking && fake.seen.requests.count > reqsT && !v.liveMoving)
+    v.heard = ""; v.inPause = 3
     spin(0.5)
 
     // Clear while a turn's later lines wait on the cue of its first: they're its last, and close its call

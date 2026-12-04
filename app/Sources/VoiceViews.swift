@@ -133,7 +133,7 @@ final class EnvKey: @unchecked Sendable {  // its state only under `lock`
         }
     }
 }
-let openAIEnv = EnvKey("OPENAI_API_KEY"), geminiEnv = EnvKey("GEMINI_API_KEY", shell: !unittest)  // never the developer's own Gemini key in a test
+let openAIEnv = EnvKey("OPENAI_API_KEY"), geminiEnv = EnvKey("GEMINI_API_KEY", shell: !unittest)  // no login-shell lookup under --unittest
 // OPENAI_API_KEY's read, as the selftest sets it
 var envKeyRead: (done: Bool, key: String?) {
     get { openAIEnv.lock.lock(); defer { openAIEnv.lock.unlock() }; return openAIEnv.read }
