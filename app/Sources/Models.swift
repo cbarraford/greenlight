@@ -272,6 +272,9 @@ final class Run: ObservableObject {
     var movedOn = false  // a newer message came in while it ran: its [console: …] opens, but arms nothing (Core.movedOn)
     var carryFrom: Date?  // Core.carryOn's turn: the user's answer. A Basement key since, and its [console: …] doesn't open: it'd take their keys
     var carryDone = false  // …and the agent read done, which is also what a draft after Esc or "No, tell it what to do" reads: named, not opened
+    /// Core.carryOn's turn, from the agent it carries on from. Its [console: …] doesn't open after a Basement key since their answer
+    /// (`typed`: it'd take their keys), nor after a move to done (also what a draft after Esc or "No, tell it…" reads): named instead.
+    var carry: Pointed?
     var superseded = false  // a newer message came in while it ran: its [console: …] opens, but arms nothing (Core.newerMessage)
     var told: [String] = []  // the buttons this turn told Chief about (Core.acted, chat.py --done): back in the queue if it fails
     var meterStale = false  // Clear or a harness change mid-turn: its usage is the old conversation's, not the meter's

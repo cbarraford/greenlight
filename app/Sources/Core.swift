@@ -346,7 +346,7 @@ final class Core: ObservableObject {
     }
     /// A newer message (submit, send, a spoken turn): drops the pointer, and a reply still running won't arm one when it ends.
     func newerMessage() { pointed = nil; run?.superseded = true }
-    var keyAt = Date.distantPast  // the last key in any Basement pane (Run.carryFrom)
+    var keyAt = Date.distantPast  // the last key in any Basement pane (Run.carry)
     /// Keys typed in a Basement pane on this worktree (App's "in", typedKeys). Keys before the pointing reply ends don't count
     /// (nothing is armed yet): they answer once it opens the console.
     /// ponytail: any tab on that worktree counts, a shell beside the agent too; match the pane's session if that misfires
@@ -366,7 +366,7 @@ final class Core: ObservableObject {
             + "Then carry on to the next workspace blocked on the user, as you were; if none is left, say so."
         let onChat = sameHost(p.host, chatHost), r = Run("Carry on: \(p.name) resumed", on: p.host)  // the Chief that pointed: it has the walk-through
         if !onChat { r.meterStale = true }
-        r.carryFrom = p.typed; r.carryDone = st == "done"
+        r.carry = p
         start(r, chatSend(on: p.host, scoped: onChat), tellDone: onChat, stdin: onChat && voice.on ? voiceNote + body : body)
     }
     @Published var lastTps = 0.0
@@ -1483,8 +1483,9 @@ final class Core: ObservableObject {
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
             if let w = st.console {
-                if let f = r.carryFrom, keyAt > f { msgs.append(Msg(.note, "Not opening \(w)'s terminal: you've typed since you answered.")) }
-                else if r.carryDone { msgs.append(Msg(.note, "Next: \(w). Open it when you're done there.")) } else { openConsole(w) }
+                if let c = r.carry, keyAt > c.typed ?? .distantPast || c.moved == "done" {
+                    msgs.append(Msg(.note, "Next: \(w), not opened: you may still be typing in \(c.name)'s terminal."))
+                } else { openConsole(w) }
                 if !r.superseded { point(w, on: r.runHost) }
             }
             if let u = st.open ?? r.open { browse(u) }  // the reply's own [open: URL], else one from a block before it

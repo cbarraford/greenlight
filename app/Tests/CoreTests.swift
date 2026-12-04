@@ -1089,20 +1089,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.typed(in: "/w/ws-wait")  // typing again in its pane (a draft for it) before the carry-on even starts
     mainC.voice.speaking = 0; mainC.voice.on = false; snap("working")
     carrying?(nextOne)
-    let keptKeys = carrying != nil && consoled.count == shownBefore && mainC.msgs.contains { $0.text == "Not opening ws-b's terminal: you've typed since you answered." }
+    let keptKeys = carrying != nil && consoled.count == shownBefore && mainC.msgs.last?.text == "Next: ws-b, not opened: you may still be typing in ws-wait's terminal."
         && mainC.pointed?.name == "ws-b"  // still armed: they can open it themselves
     carrying = nil
     snap("waiting"); mainC.send("[point] guard, quiet"); mainC.typed(in: "/w/ws-wait"); snap("working")
     carrying?(nextOne)
     let openedNext = carrying != nil && consoled.last == "ws-b"
     carrying = nil
-    snap("waiting"); mainC.send("[point] guard, done"); mainC.typed(in: "/w/ws-wait")
+    snap("waiting"); mainC.send("[point] guard, done")
     mainC.keyAt = Date(timeIntervalSinceNow: -9); mainC.pointed?.typed = mainC.keyAt  // answered 9 s ago, quiet since
     let shownDone = consoled.count
     snap("done")
     let askedDone = carryStdin.contains("has an unsent draft") && carryStdin.contains("is now done")
     carrying?(nextOne)  // done reads like a draft after Esc too: named, not opened
-    let namedNext = carrying != nil && askedDone && consoled.count == shownDone && mainC.msgs.contains { $0.text == "Next: ws-b. Open it when you're done there." }
+    let namedNext = carrying != nil && askedDone && consoled.count == shownDone && mainC.msgs.last?.text == "Next: ws-b, not opened: you may still be typing in ws-wait's terminal." && mainC.pointed?.name == "ws-b"
     sshOverride = plain
     check("core: [console:] on a waiting agent carries on once the user answers it there (not on its own, another worktree, or after a newer message), once, held while speaking or a turn runs: "
           + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(submitDrops) \(submitNoFire) \(staleNoArm) \(commandKeeps) \(spokenDrops) \(armedThere) \(carriedThere) \(heldSpeaking) \(heldLines) \(afterSpeaking) \(liveHeld) \(liveLetGo) \(watching) \(heldTurn) \(afterTurn) \(keptKeys) \(openedNext) \(namedNext)",
