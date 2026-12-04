@@ -458,7 +458,7 @@ def local_ahead(r):
     if not path or not sha or not os.path.isdir(path):
         return None
     import local_gates  # noqa: PLC0415
-    behind, ahead = map(int, (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "1 0").split())
+    behind, ahead = map(int, (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "0 0").split())
     return (ahead, local_gates.dirty(path) is False) if ahead and not behind else None
 
 
@@ -475,7 +475,7 @@ def dirty_ahead(r, name, n):
     key = f"@stuck:{r['card']}:dirty-ahead"
     if key not in greenlight.pinged():
         greenlight.ping(f"{name}: {n} unpushed commit(s) beside uncommitted edits, so greenlight won't push or verify. "
-                        f"{(r.get('mr') or {}).get('web_url') or ''}\nOptions: commit or revert the edits | leave it",
+                        f"{(r.get('mr') or {}).get('web_url') or ''}\nOptions: I'll commit or revert them | leave it",
                         key=key, ws=[r["id"]], kind="agent-stuck", ask=True)
     return [f"left {name}: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
 
