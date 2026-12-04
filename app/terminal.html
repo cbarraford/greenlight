@@ -108,8 +108,8 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 /* Hosts: a host with shells open is a group (its shells, Close all, +); the idle ones are chips under them; most used first */
 .hc{margin:0;padding:0} .hc .ws .wn{font-weight:400}
 .hc .tm{padding-left:24px}
-/* a host's window (a set of 2+ tabs): a row with a chevron, its tabs indented under it; one tab stays a plain row */
-.hc .grp.win{padding-left:9px;font:inherit;color:var(--fg)} .hc .grp.win .gn{margin-left:4px} .hc .grp.win.ns{margin-top:4px} .grp.win.on{background:var(--fill-a);color:var(--fg)}
+/* a host's window (a set of 2+ tabs): a row with a chevron, its tabs indented under it; one tab stays a plain row. 24 − chevron 11 − gap 4: its icon sits in the shells' icon column */
+.hc .grp.win{padding-left:calc(24px - 11px - 4px);font:inherit;color:var(--fg)} .hc .grp.win .gn{margin-left:4px} .hc .grp.win.ns{margin-top:4px} .grp.win.on{background:var(--fill-a)}
 .hc .tm.in{padding-left:40px}
 .ca{display:none;height:24px;margin:-4px 0;padding:0 8px;border:0;border-radius:var(--r-sm);background:none;color:var(--dim);font:500 var(--fs-lbl)/16px var(--font)}
 .ws:hover .ca,.ws:focus-within .ca,.ws:focus .ca{display:block} .ca:hover{background:var(--fill-h);color:var(--fg)}
@@ -2504,11 +2504,10 @@ function renderSide(){
     ts.forEach((x, i) => {
       const ns = i && x.set !== ts[i - 1].set, st = host ? ts.filter(y => y.set === x.set) : [x], win = st.length > 1, k = "win:" + x.set;
       if (win && st[0] === x) {  // Hosts: a window of 2+ tabs is a row (named for its open tab), its tabs under it; ←/→ or a click folds it
-        const top = st.includes(cur) ? cur : [...st].sort((a, b) => b.used - a.used)[0], g = [];
-        grp(k, shown(tabName(top)), st.length, "win" + (ns ? " ns" : "") + (isShut(k) && st.includes(cur) ? " on" : ""), g);
-        g[0].querySelector(".gn").insertAdjacentHTML("beforebegin", ico("window", 12));
-        if (isShut(k) && st.some(y => y !== cur && paneOf(y).some(p => p.bell))) g[0].querySelector(".gn").insertAdjacentHTML("afterend", I.bell(12));  // folded, its bell still shows
-        out.push(g[0]);
+        const top = st.includes(cur) ? cur : [...st].sort((a, b) => b.used - a.used)[0], sel = isShut(k) && st.includes(cur);
+        const g = grp(k, shown(tabName(top)), st.length, "win" + (ns ? " ns" : "") + (sel ? " on" : ""), out); g.setAttribute("aria-selected", sel);
+        g.querySelector(".gn").insertAdjacentHTML("beforebegin", ico("window", 12));
+        if (isShut(k) && st.some(y => y !== cur && paneOf(y).some(p => p.bell))) g.querySelector(".gn").insertAdjacentHTML("afterend", I.bell(12));  // folded, its bell still shows
       }
       if (!win) out.push(tmRow(x, ns ? " ns" : "")); else if (!isShut(k)) out.push(tmRow(x, " in"));
     });
@@ -2547,7 +2546,7 @@ function renderSide(){
     g.insertAdjacentHTML("beforeend", I.chev(11)); const t = el("span", "gn"); t.textContent = label; g.append(t);
     if (isShut(k) || cls === "sec") g.append(el("span", "ct", String(n)));
     g.onclick = () => { shut.has(k) ? shut.delete(k) : shut.add(k); render() };
-    into.push(g);
+    into.push(g); return g;
   };
   const out = [];  // a box per section holding its rows: Hosts (always first), Needs you, Working, then the workspaces by status
   rows.length = 0; grp("§host", "Hosts", homes().length, "sec");

@@ -254,6 +254,8 @@ test("hosts: a window of 2+ tabs is a row with its tabs indented under it; it fo
   assert.deepEqual(await card(), ["grp win shut", "grp win ns", "tm in", "tm in"], "⌘T in the lone tab makes it a window; the folded one stays folded");
   await page.click("#tree .grp.win.ns");
   assert.ok(await page.$eval("#tree .grp.win.ns", g => g.classList.contains("on")), "folded over the open tab: the window row is the selection");
+  assert.equal(await page.$eval("#tree .grp.win.ns", g => g.getAttribute("aria-selected")), "true", "and says so to assistive tech");
+  assert.equal(await page.$eval("#tree .grp.win:not(.ns)", g => g.getAttribute("aria-selected")), "false", "a folded window without the open tab isn't selected");
   await page.keyboard.press("Meta+t");
   assert.deepEqual(await card(), ["grp win shut", "grp win ns", "tm in", "tm in", "tm in"], "⌘T into a folded window unfolds it");
   const closeIn = async () => { const r = page.locator("#tree .hc[data-k='hc:@mini'] .tm.in").first(); await r.hover(); await r.locator(".ib").click() };
