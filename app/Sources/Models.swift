@@ -184,6 +184,7 @@ func pointedStep(_ pt: Pointed, _ pucks: [[String: Any]], now: Date = Date()) ->
 func typedKeys(_ d: String) -> Bool {
     let k = d.replacingOccurrences(of: "\u{1b}\\[<[0-9;]*[Mm]", with: "", options: .regularExpression)
     guard !k.trimmingCharacters(in: CharacterSet(charactersIn: "\u{7f}\u{8}")).isEmpty else { return false }  // Backspace alone answers nothing
+    if k.hasPrefix("\u{1b}]") || k.hasPrefix("\u{1b}P") { return false }  // an OSC or DCS reply (none today: ghostty-web answers CSI only)
     return !(k.hasPrefix("\u{1b}[") || k.hasPrefix("\u{1b}O")) || k.hasPrefix("\u{1b}[200~")  // a bracketed paste is an answer
 }
 
@@ -269,6 +270,9 @@ final class Run: ObservableObject {
     var handOff: String?  // Gemini Live: the hand-off this spoken turn answers (its lines are read under it)
     var carryFrom: Date?  // Core.carryOn's turn: the user's answer; a key since, and its [console: …] doesn't take the keys
     var movedOn = false  // a newer message came in while it ran: its [console: …] opens, but arms nothing (Core.movedOn)
+    var carryFrom: Date?  // Core.carryOn's turn: the user's answer. A Basement key since, and its [console: …] doesn't open: it'd take their keys
+    var carryDone = false  // …and the agent read done, which is also what a draft after Esc or "No, tell it what to do" reads: named, not opened
+    var superseded = false  // a newer message came in while it ran: its [console: …] opens, but arms nothing (Core.newerMessage)
     var told: [String] = []  // the buttons this turn told Chief about (Core.acted, chat.py --done): back in the queue if it fails
     var meterStale = false  // Clear or a harness change mid-turn: its usage is the old conversation's, not the meter's
     var files: [ChatFile] = [], text = ""  // what it sent; a failed turn puts them back in the composer
