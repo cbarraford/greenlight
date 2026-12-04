@@ -454,7 +454,7 @@ def test_a_question_given_back_is_sent_if_its_ping_is_gone(gl_home: Path, tmp_pa
     out = [tick() for _ in range(7)]
     assert out[5] == ["left ws-7: the full-send model didn't answer (try 6 of 6); its question stays open"]
     assert out[6][0].startswith("asked about ws-7") and calls[:6] == ["down"] * 6  # 6 tries, then the real ping asks
-    assert [k for k in greenlight.pinged() if k.startswith("@stuck:ws-7:")] != ["@stuck:ws-7:old"] != []
+    assert len(open_ := [k for k in greenlight.pinged() if k.startswith("@stuck:ws-7:")]) == 1 and open_ != ["@stuck:ws-7:old"]
 
 
 def test_an_unsent_question_is_still_sent_after_an_unsure_rejudge(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
