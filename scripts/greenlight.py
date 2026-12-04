@@ -118,6 +118,10 @@ AUTOMATION_RE = re.compile(r"\(automation\)", re.I)  # free-form goal driven by 
 REVISIT_RE = re.compile(r"revisit (\d{4}-\d\d-\d\d)", re.I)  # "(revisit 2026-11-06)" parks it until then
 AFTER_RE = re.compile(r"\(after [#!](\d+)\)|\bafter [#!](\d+) (?:merges|lands|is merged)\b|\bland [#!](\d+) first\b", re.I)  # a dependency the user decided
 PARKED_RE = re.compile(r"\(parked\)", re.I)  # parked with no end date, and hidden from the dashboard and report
+# "pause until !12 merges": parked while that MR is open, back when it merges or closes. Not "hold": that is a merge
+# hold (HOLD_RE). Group 1 is the words before "until": a "merg" there ("leave the merge until !12 lands") isn't a pause.
+PAUSE_ON_MR_RE = re.compile(r"\b(?:pause|park|leave|set (?:this |it |the work )?aside|(?:do not|don['’]t) work on (?:this|it|the work))\b"
+                            r"([^.;\n]*?)\buntil\b(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_requests/|pull/)(\d+)\b(?:(?!\.\s)[^;\n])*?\b(?:merg|land)", re.I)
 # The same instructions in my own words, asked of System One (decide.py). A model can only add to what the patterns
 # above find, never take a hold or a draft away; the bar is low for the safe direction (hold, stay draft), high for
 # parking (it hides the workspace) and for a date.
@@ -2130,6 +2134,20 @@ def work_resumes_on(text):
     return None
 
 
+def paused_on_mr(text):
+    """The MR number a goal pauses the work on ("pause until !12 merges"), or None."""
+    return next((int(m[2]) for m in PAUSE_ON_MR_RE.finditer(text or "") if not re.search(r"\bmerg", m[1], re.I)), None)
+
+
+def mr_pause(ws, mr, text):
+    """(n, state) when the goal pauses the work until MR n merges; state is opened/merged/closed, or None when the forge
+    can't say. None when a "(parked)" (a park by hand wins) or the workspace's own MR is merged or closed.
+    ponytail: same-project refs only; a cross-repo ref (group/proj!N) needs mr_state to take that project."""
+    if PARKED_RE.search(text) or (mr and mr.get("state") in ("merged", "closed")) or not (n := paused_on_mr(text)):
+        return None
+    return n, (mr_state(ws.get("forge"), ws["project"], n) or {}).get("state")
+
+
 def intents(ws, mr=None):
     """What my goal tells greenlight: {is_held, stay_draft, is_parked, revisit_date (YYYY-MM-DD or None)}, read from
     said(): the patterns first, then System One for the same thing in other words. Once per scan row."""
@@ -2172,6 +2190,10 @@ def intents(ws, mr=None):
         resumes_work = prior.get("resumes_work", resumes_work)
     if resumes_work and not PARKED_RE.search(text) and not re.search(r"\bindefinitely\b|until (?:I|you) unpark", text, re.I):
         out["is_parked"] = False  # a dated work pause ends on its date; a dated status check does not unpark work
+    if pause := mr_pause(ws, mr, text):
+        out["paused_on"] = pause
+        if pause[1] in ("merged", "closed"):
+            out["is_parked"] = False  # the MR it waited on is in (or gone): back to work, whatever the model read as a park
     ws["_intents"] = out
     if out["revisit_date"]:
         ws["_revisit"] = {"text": text, "date": out["revisit_date"], "resumes_work": bool(resumes_work)}
@@ -2378,10 +2400,12 @@ def evaluate(ws, mr, milestone):
     snooze = goal["revisit_date"]
     if PLAN_RE.match(ws["goal"]):
         return {"step": "plan", "owner": "parked", "action": "being planned in the Plan view", "hidden": True}
+    if (pause := goal.get("paused_on")) and pause[1] not in ("merged", "closed"):  # a forge that can't say keeps it parked
+        return {"step": "parked", "owner": "parked", "action": f"parked until {ref(ws.get('forge'), pause[0])} merges", "auto": True}
     if goal["is_parked"] and not (mr and mr["state"] in ("merged", "closed")):
         return {"step": "parked", "owner": "parked", "action": "parked until you unpark it", "hidden": True}
     if snooze and (ws.get("_revisit", {}).get("resumes_work") or REVISIT_RE.search(said(ws, mr or {}))) and snooze > time.strftime("%Y-%m-%d") and not (mr and mr["state"] in ("merged", "closed")):
-        return {"step": "parked", "owner": "parked", "action": f"parked until {snooze}"}
+        return {"step": "parked", "owner": "parked", "action": f"parked until {snooze}", "auto": True}
     name, steps = lifecycle(ws["project"])
     if not mr:
         if ws.get("branch_gone"):

@@ -721,7 +721,7 @@ def _gh_pr_node(
     proj: str, number: int, branch: str, title: str, *,
     state: str = "OPEN", draft: bool = False, rollup: str = "SUCCESS",
     mergeable: str = "MERGEABLE", merge_status: str = "CLEAN",
-    decision: str = "APPROVED", approved: bool = False,
+    decision: str = "APPROVED", approved: bool = False, base: str = "main",
 ) -> dict[str, Any]:
     """Build a GitHub GraphQL pullRequest node matching `greenlight.GH_PR_QUERY`."""
     reviews = [{"state": "APPROVED", "author": {"login": "reviewer-sam"}}] if approved else []
@@ -738,7 +738,7 @@ def _gh_pr_node(
         "author": {"login": "uitest-user", "avatarUrl": ""},
         "headRefName": branch,
         "headRefOid": f"{number:040x}",
-        "baseRefName": "main",
+        "baseRefName": base,
         "baseRef": {"branchProtectionRule": {"requiredApprovingReviewCount": 1}},
         "mergeable": mergeable,
         "mergeStateStatus": merge_status,
@@ -984,6 +984,8 @@ def _rich_forge_gh_data() -> dict[str, Any]:
                                        state="MERGED", rollup="SUCCESS", mergeable="MERGEABLE", merge_status="CLEAN", decision="APPROVED", approved=True),
                     "304": _gh_pr_node("acme/gh-web", 304, "feat/parked-exp", "Experimental theme switcher",
                                        draft=True, rollup="SUCCESS", mergeable="MERGEABLE", merge_status="BLOCKED", decision="REVIEW_REQUIRED"),
+                    "305": _gh_pr_node("acme/gh-web", 305, "feat/stacked-top", "Theme tokens", base="feat/parked-exp",
+                                       rollup="SUCCESS", mergeable="MERGEABLE", merge_status="CLEAN", decision="APPROVED", approved=True),
                 },
             },
         },
@@ -991,7 +993,7 @@ def _rich_forge_gh_data() -> dict[str, Any]:
 
 
 def _rich_forge_spec(wsdir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Build 8 multi-state workspaces covering all lifestages: needs_you, waiting, working, ready, merged, parked, held."""
+    """Build 9 multi-state workspaces covering all lifestages: needs_you, waiting, working, ready, merged, parked, held, auto_parked."""
     specs: list[tuple[str, str, str, str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] = [
         ("rf-draft-ci", "glab-core", "gitlab", "feat/draft-ci", "Streaming retry metrics (keep draft while tuning)",
          {"state": "idle", "type": "claude", "last": "Draft MR !201 opened; CI running."},
@@ -1037,6 +1039,12 @@ def _rich_forge_spec(wsdir: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
          {"iid": 304, "ref": "#304", "forge": "github", "title": "Experimental theme switcher", "state": "opened",
           "draft": True, "pipeline": "success", "web_url": "https://example.invalid/acme/gh-web/pull/304"},
          {"step": "parked", "owner": "parked", "action": "parked until you unpark it", "hidden": True, "cmd": []}),
+        ("rf-stacked-waits", "gh-web", "github", "feat/stacked-top", "Theme tokens on top of #304",
+         {"state": "idle", "type": "claude", "last": "Stacked on #304; waits for it to merge."},
+         {"iid": 305, "ref": "#305", "forge": "github", "title": "Theme tokens", "state": "opened", "target_branch": "feat/parked-exp",
+          "pipeline": "success", "approvals": 1, "approvals_required": 1, "approved_by": ["reviewer-sam"],
+          "mergeable": True, "web_url": "https://example.invalid/acme/gh-web/pull/305"},
+         {"step": "merge", "owner": "dependency", "action": "targets feat/parked-exp: waiting on #304 to merge first", "cmd": []}),
     ]
     worktrees: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
@@ -1082,6 +1090,7 @@ def _setup_rich_forge(
             "ready": "rf-ready-approved",
             "merged": "rf-merged-stale",
             "parked": "rf-parked-draft",
+            "auto_parked": "rf-stacked-waits",
             "held": "rf-held-approved",
         },
         "workspaces": [r["name"] for r in rows],

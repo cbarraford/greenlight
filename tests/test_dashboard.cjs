@@ -1755,6 +1755,21 @@ test("an open card whose hex a refresh hides (parked from another window) closes
   assert.equal((await posts(page, "unpick")).length, 0);
 });
 
+test("auto-parked (waiting on another MR): in the dock, but it can't be dragged or toggled out; it says why", async page => {
+  const why = "waiting on !3 to merge first";
+  await page.evaluate(([s, why]) => window.mc.update({...s, ts: 2, pucks: s.pucks.map(p => p.name === "plan-b" ? {...p, hidden: true, auto_parked: true, action: why} : p)}), [SNAP, why]);
+  const slot = "#park .dslot[data-name='plan-b']";
+  await page.waitForSelector(slot);
+  assert.equal(await page.getAttribute(slot, "data-unpark"), null, "no drag-out: it comes back when the wait ends");
+  assert.match(await page.getAttribute(slot, "title"), /Parked automatically: waiting on !3 to merge first/);
+  assert.equal(await page.$(".cell[data-name='plan-b']"), null, "off the floor");
+  await page.evaluate(() => openPage("plan-b"));
+  assert.equal(await page.$eval("#wp-park", b => [b.disabled, b.textContent.trim(), b.title].join("|")),
+    `true|Parked automatically|${why}. It comes back on its own.`);
+  await page.evaluate(s => window.mc.update({...s, ts: 3}), SNAP);  // the wait ended: the next snapshot brings it back
+  assert.equal(await page.$(slot), null, "out of the dock again");
+});
+
 const STAGES = ["mr_open", "ci_green", "threads", "merge"];
 const staged = (k, i) => ({...SNAP.pucks[1], name: "stg-" + k, path: "/w/stg-" + k, sig: "s" + k, steps: STAGES, step_index: i, step: STAGES[i] || "merge"});
 test("agent card: hovering (or tabbing to) the progress bar lists every stage: done ones ticked, where it is now, what's next", async page => {

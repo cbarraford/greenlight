@@ -340,6 +340,9 @@ def test_apply_undo_concurrency_and_durability(dwim_env):
         assert dwim._goal_after("unpark", "Investigate (parked) label behavior (parked)") == "Investigate (parked) label behavior (parked)"
         assert dwim._goal_after("release", "Review (hold) marker semantics (hold)") == "Review (hold) marker semantics (hold)"
         assert dwim.applies("unpark", _puck("search", goal="Investigate (parked) label behavior (parked)", hidden=True))
+        # greenlight parked it while it waits: unpark is skipped, with why and that it comes back by itself
+        assert "comes back by itself" in dwim.applies("unpark", _puck("dep", goal="Merge !4", hidden=True, auto_parked=True,
+                                                                      action="waiting on !3 to merge first"))
         assert dwim.applies("release", _puck("search", goal="Review (hold) marker semantics (hold)"))
 
         goals["id3"] = "Search box"

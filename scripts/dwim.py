@@ -313,6 +313,8 @@ def applies(verb, p):
     hold = HOLD
     if verb == "park" and p.get("hidden"):
         return "already parked"
+    if verb == "unpark" and p.get("auto_parked"):
+        return f"parked automatically ({p.get('action') or 'it waits'}): it comes back by itself"
     if verb == "unpark" and not _one_trailing_marker(goal, "parked"):
         return "its goal has ambiguous parked text: edit the goal"
     if verb == "hold" and _explicit_hold(goal):

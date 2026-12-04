@@ -2707,7 +2707,8 @@ function pageBar(p){
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
       tog("wp-fullsend", isFS(p), "bolt", isFS(p) ? "In full send" : "Full send", isFS(p) ? "Return to the board: you drive it again" : "Full send: hand it to Chief to drive to merge",
         () => fullSend([p.name], !isFS(p))),
-      tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
+      p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
+        : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
         () => { if (badTreePath(p.path)) return note("Couldn't change the hold", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
           pg.holding = true; post({cmd: "tree", op: "hold", path: p.path, text: held ? "off" : "on"}); render() }, pg.holding),
@@ -4653,7 +4654,9 @@ function renderPark(fromRender){
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (d.hidden) return d.replaceChildren();
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
-    ...ps.map(p => h("button", {type: "button", class: "dslot full", "data-unpark": p.name, "data-name": p.name, "aria-label": `${p.name}, parked`, title: `${p.name}\nParked. Click to open, drag out to unpark.`,
+    ...ps.map(p => h("button", {type: "button", class: "dslot full", ...(p.auto_parked ? {} : {"data-unpark": p.name}), "data-name": p.name,  // auto-parked: it comes back when its wait ends, not by drag
+      "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}`,
+      title: p.auto_parked ? `${p.name}\nParked automatically: ${p.action || "it waits"}. Click to open.` : `${p.name}\nParked. Click to open, drag out to unpark.`,
       onclick: () => openPage(p.name)},
       hexEl({...p, mr: null}, R, {num: "", sub: "", dock: true}),
       p.mr && p.mr.iid ? h("span", {class: "dlab", style: `height:${2 * R}px`}, mrRef(p.mr)) : "",
