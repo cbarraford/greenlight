@@ -3007,6 +3007,14 @@ function chatThread(st, more){  // the chat so far, newest at the bottom (column
   return t.length ? h("div", {class:"athread", role:"log", "aria-label":"Your chat about this question"},
     t.slice().reverse().map(e => h("p", {class: e.who === "you" ? "you" : "ag"}, (x => x.length > 2000 ? x.slice(0, 1999) + "…" : x)(String(e.text || "").trim())))) : null;  // its line breaks kept
 }
+/* a message over 1600 chars cut to its last paragraphs within 800 (one longer paragraph: its end), never its head: a reply asks
+   at its end, and 800 fits the box's 40vh, so the question shows without a scroll; Full message has the rest */
+function askTail(t){
+  if (t.length <= 1600) return t;
+  const ps = t.split(/\n\s*\n/); let out = ps.pop();
+  while (ps.length && out.length + ps.at(-1).length + 2 <= 800) out = ps.pop() + "\n\n" + out;
+  return out.length > 800 ? "…" + out.slice(-799) : out;
+}
 function answerBox(p, onPage){
   const st = askState(p), a = p.agent, rs = st.resp || {}, open = asking(p), sent = st.sent && open;
   if (a.state === "working" && chatLive(st)) return h("div", {class:"abox"}, chatThread(st, st.sending ? st.pend : null),  // mid-send, the agent is already on its own "Chat about this" turn
@@ -3019,10 +3027,10 @@ function answerBox(p, onPage){
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
   const said = talking && !fresh && menu && String(rs.said || "").trim(), heard = arr(st.chat && st.chat.thread).filter(e => e.who === "agent").map(e => e.text);
   const more = said && said !== q && !heard.includes(said) ? [{who: "agent", text: said}] : [];  // asked again: its reply came before the picker
-  const full = q ? (t => t.length > 1600 ? t.slice(0, 1599) + "…" : t)(q.split(/\n\s*\n/).slice(-3).join("\n\n")) : "Waiting on you.";
+  const whole = q ? q.split(/\n\s*\n/).slice(-3).join("\n\n") : "Waiting on you.", full = menu ? (whole.length > 1600 ? whole.slice(0, 1599) + "…" : whole) : askTail(whole);  // a picker asks at its top (its options are buttons), a reply at its end
   const LI = /^\s*(\d+[.)]|[-*•])\s+/, items = full.split("\n").filter(l => LI.test(l));
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
-  const folds = lean && lean !== full, mins = waitMins(p), val = o => menu ? o.key : o.label;
+  const folds = lean && (lean !== full || full !== whole), mins = waitMins(p), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
@@ -3032,7 +3040,7 @@ function answerBox(p, onPage){
         disabled: st.sending, onclick: () => endChat(st)}, "End chat") : null,
       folds ? h("button", {type:"button", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
     chatThread(st, more),
-    folds && ui.afull ? h("p", {class:"aq afq", id:"aq"}, full) : h("p", {class:"aq", id:"aq"}, (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
+    folds && ui.afull ? h("p", {class:"aq afq", id:"aq"}, whole) : h("p", {class:"aq", id:"aq"}, (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
     !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
     st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
       : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o);

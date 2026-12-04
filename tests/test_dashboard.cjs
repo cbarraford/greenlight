@@ -1280,6 +1280,23 @@ test("full send: its agent's question shows in the row with no last words, and i
   await page.click("#fsans-plan-c");  // Answer still opens the sheet: then it's the one box, never two with the same ids
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
 });
+test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
+  const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
+  const said = "Seconds are the Prometheus base unit. " + "Milliseconds read better at the point of authoring. ".repeat(80) + "\n\n" + ask;  // the real run: one 4000-char paragraph, then the ask
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: said.slice(-400), asking: {agent: "claude", kind: "reply", text: ask, cmd: ""}}});  // dash.hold_reply's row
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c'] .fsws");
+  await page.evaluate(said => mc.asked({name: "plan-c", kind: "prompt", question: said, options: []}), said);
+  for (const where of [".fslog .fsans", "#main .abox"]) {
+    if (where === "#main .abox") await page.evaluate(() => openPage("plan-c"));
+    const box = page.locator(where).first();
+    assert.equal(await box.locator(".aq").textContent(), ask, `${where}: the question shows, not the paragraph before it`);
+    await box.locator("button.afull:has-text('Full message')").click();
+    const full = await box.locator(".aq").textContent();
+    assert.ok(full.startsWith("Seconds are the Prometheus base unit.") && full.endsWith(ask), `${where}: Full message has all of it`);
+    await box.locator("button.afull:has-text('Less')").click();
+  }
+});
 test("full send: the workspace page's toggle hands it to Chief and back from the keyboard", async page => {
   await page.focus(".cell[data-name='plan-b']"); await page.keyboard.press("Enter");
   await page.waitForSelector("#wp-fullsend");
