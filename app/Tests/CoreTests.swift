@@ -649,6 +649,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && treesFresh(fetch: old, server: new, local: new, needsLocal: true) == new
               && treesFresh(fetch: new, server: .distantPast, local: .distantPast, needsLocal: true) == new)  // no stream: the fetch's
     }
+    check("macSide: the Mac's own scan, stream and trees run beside a server, never in a test run but the uitest server session's",
+          macSideOn(host: "srv", uitest: false, selftest: false, uitestOnServer: false)
+          && !macSideOn(host: "local", uitest: false, selftest: false, uitestOnServer: false)
+          && !macSideOn(host: "", uitest: false, selftest: false, uitestOnServer: false)
+          && !macSideOn(host: "srv", uitest: true, selftest: false, uitestOnServer: false)  // a --uitest run on a server: nothing on the Mac
+          && !macSideOn(host: "srv", uitest: false, selftest: true, uitestOnServer: false)
+          && !macSideOn(host: "srv", uitest: true, selftest: true, uitestOnServer: true)
+          && macSideOn(host: "uitest-remote", uitest: true, selftest: false, uitestOnServer: true)
+          && !macSideOn(host: "local", uitest: true, selftest: false, uitestOnServer: true))
     check("diag: classify and verb map stderr and scripts safely",
           Diag.classify("Permission denied (publickey)") == "auth"
           && Diag.classify("Connection timed out") == "timeout"

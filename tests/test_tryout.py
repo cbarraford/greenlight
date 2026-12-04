@@ -793,34 +793,45 @@ def test_run_tryout_offloads_mac_gates_override_and_self_host(isolated_env, tmp_
 
 
 def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path):
-    """No shot before Center's first snapshot (its "Connecting" page proved nothing), and a width the window's minimum clamped
-    is reported unproven instead of saved under the asked-for size (the 480 shot was the 1280 one again)."""
+    """No shot before Center's first snapshot (its "Connecting" page proved nothing); the narrow shot is taken with the chat
+    out (Center's minimum with it in is 801), and a width the window still clamped is reported unproven, never saved under the
+    asked-for size (the 480 shot was the 1280 one again)."""
     import tryout
     calls: list[list[str]] = []
 
-    def run(cmd, _cwd, _deadline, _to, *, snap=True, floor=801):
+    def run(cmd, _cwd, _deadline, _to, *, snap=True, toggles=True):
         calls.append(cmd)
         verb = cmd[1]
         if verb == "wait":
             return subprocess.CompletedProcess(cmd, 0 if snap else 1, "{}", "")
+        if verb == "action" and "toggleChat" in cmd:
+            return subprocess.CompletedProcess(cmd, 0 if toggles else 1, "{}", "")
         if verb == "action":
+            assert cmd[cmd.index("--window") + 1] == "dashboard"
+            chat_out = toggles and any("toggleChat" in c for c in calls)
             w = int(cmd[cmd.index("--width") + 1])
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": max(w, floor)}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": max(w, 480 if chat_out else 801)}), "")
         if verb == "screenshot":
             Path(cmd[cmd.index("--out") + 1]).write_bytes(b"png")
         return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
-    with mock.patch.object(tryout, "_run_shot_cmd", side_effect=lambda *a: run(*a, snap=False)):
-        shots, _tel, unp = tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
+    def capture(**kw):
+        calls.clear()
+        with mock.patch.object(tryout, "_run_shot_cmd", side_effect=lambda *a: run(*a, **kw)):
+            return tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
+
+    shots, _tel, unp = capture(snap=False)
     assert shots == [] and unp == ["screenshots skipped: Center never got its first snapshot"]
     assert [c[1] for c in calls] == ["wait"], "a resize or shot before Center's first snapshot"
 
-    calls.clear()
-    with mock.patch.object(tryout, "_run_shot_cmd", side_effect=run):
-        shots, _tel, unp = tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
-    assert [Path(s).name for s in shots] == ["dashboard-light-1280x820.png", "dashboard-dark-1280x820.png"]
-    assert unp == ["screenshot dark-480x760: the window stayed 801 wide"], unp
+    shots, _tel, unp = capture()
+    assert [Path(s).name for s in shots] == ["dashboard-light-1280x820.png", "dashboard-dark-1280x820.png", "dashboard-dark-480x760.png"]
+    assert unp == [], unp
     assert calls[0][1] == "wait" and calls[0][-3] == tryout.CENTER_SNAP_JS
+    assert sum("toggleChat" in c for c in calls) == 1, "the chat goes out once, for the narrow shot only"
     # the predicate names the page's own binding: a top-level const isn't on window, so window.ui would never be true
     page = (Path(__file__).resolve().parent.parent / "app" / "dashboard.html").read_text()
     assert re.search(r"^const ui = ", page, re.M) and "window.ui" not in tryout.CENTER_SNAP_JS
+
+    shots, _tel, unp = capture(toggles=False)  # the chat wouldn't go out: the window stays 801 wide
+    assert len(shots) == 2 and unp == ["screenshot dark-480x760: the window stayed 801 wide"], unp

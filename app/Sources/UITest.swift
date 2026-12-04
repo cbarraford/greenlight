@@ -333,7 +333,7 @@ final class UITestServer {
                               "streamAge": Date().timeIntervalSince(app.streamTreesAt),
                               "localStreamAge": Date().timeIntervalSince(app.localStreamTreesAt),
                               "listOk": app.lastTreesObj?["listOk"] as? Bool ?? false, "mark": app.lastTreesObj?["uitestMark"] as? String ?? "",
-                              "metricsAsks": app.metricsAsks, "macSide": macSide, "macStreaming": app.localDashProc?.isRunning ?? false,
+                              "metricsAsks": app.metricsAsks, "rescanning": app.rescanning, "macSide": macSide, "macStreaming": app.localDashProc?.isRunning ?? false,
                               "hosts": Array(Set((app.lastTreesObj?["trees"] as? [[String: Any]] ?? []).compactMap { $0["_runHost"] as? String })).sorted()] as [String: Any],
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
                     "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over

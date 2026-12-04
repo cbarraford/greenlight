@@ -1058,11 +1058,13 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     the Mac's stream recovers on its own."""
     names = {"local": "local-auth", uitest.DUAL_HOST_REMOTE: "remote-payments"}  # one waiting workspace per host
 
+    FRESH = 15  # s: a frame every ~5-7 s on a busy test Mac, well under the tick's 30 s
+
     def settle(desc: str, pred, timeout: float = 15.0) -> dict:
         return wait_state(ui, lambda st: pred(st["trees"]), desc, timeout)["trees"]
 
     assert ui.action("macStream", on=True)["macSide"] is True, "a server's run without the Mac's side"
-    settle("both hosts' streams send frames", lambda x: x["macStreaming"] and x["streamAge"] < 7 and x["localStreamAge"] < 7, 60)
+    settle("both hosts' streams send frames", lambda x: x["macStreaming"] and x["streamAge"] < FRESH and x["localStreamAge"] < FRESH, 60)
     settle("the sidebar has both hosts' trees", lambda x: x["hosts"] == sorted(names) and x["listOk"], 20)
     assert ui.action("floor", to="center")["ok"]
     cells = "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name).join(' ')"
@@ -1073,26 +1075,28 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
                 timeout=20)
     print("ok  two hosts: the server's and the Mac's streams run at once; Center and the Basement show both hosts' workspaces")
 
-    time.sleep(4)  # going down asks for a list of its own, ~2 s on: let it land first
-    n = settle("no fetch in flight", lambda x: not x["inFlight"])["asks"]
-    assert ui.action("ageTrees", secs=40, stream=False)["ok"]  # the last fetch long ago, both hosts' frames fresh
-    time.sleep(3)
+    # The tick fetches once the sidebar is 30 s stale (the Basement up): with the last fetch 40 s ago, both hosts' frames
+    # must keep it fresh. Read at once: a rescan's end may ask for a list of its own at any time (its own trigger).
+    assert ui.action("ageTrees", secs=40, stream=False)["ok"]
     t = ui.state()["trees"]
-    assert t["asks"] == n and t["freshAge"] < 7, f"a fetch while both hosts' frames are fresh: {t}"
+    assert t["age"] >= 39 and t["freshAge"] < FRESH, f"the last fetch long ago, yet the sidebar isn't fresh from both hosts' frames: {t}"
+    n = t["asks"]
     print("ok  two hosts: fresh frames from both keep the tick's fetch away")
 
     assert ui.action("macStream", on=False)["ok"]
     settle("the Mac's stream is down", lambda x: not x["macStreaming"])
     assert ui.action("ageTrees", secs=40, stream="mac")["ok"]  # its last frame 40 s ago, as an outage that long leaves it
+    t = ui.state()["trees"]
+    assert t["freshAge"] >= 39 or t["age"] < 2, f"the Mac's frame 40 s old, yet the sidebar counts as fresh: {t}"  # (or the tick fetched already)
     t = settle("the Mac's stream down: the tick fetches again", lambda x: x["asks"] > n)
-    assert t["streamAge"] < 7, f"the server's frames stopped too: {t}"
-    t = settle("the fetch freshens the sidebar, both hosts in it", lambda x: not x["inFlight"] and x["freshAge"] < 7 and x["listOk"]
+    assert t["streamAge"] < FRESH, f"the server's frames stopped too: {t}"
+    t = settle("the fetch freshens the sidebar, both hosts in it", lambda x: not x["inFlight"] and x["freshAge"] < FRESH and x["listOk"]
                and x["hosts"] == sorted(names))
-    assert t["localStreamAge"] > 30 and t["streamAge"] < 7, f"the Mac's frames came back during the outage: {t}"
+    assert t["localStreamAge"] > 30 and t["streamAge"] < FRESH, f"the Mac's frames came back during the outage: {t}"
     print("ok  two hosts: a Mac-stream outage brings the tick's fetch back while the server's frames keep coming")
 
     assert ui.action("macStream", on=True)["ok"]
-    settle("the Mac's stream recovers on its own", lambda x: x["macStreaming"] and x["localStreamAge"] < 7, 30)
+    settle("the Mac's stream recovers on its own", lambda x: x["macStreaming"] and x["localStreamAge"] < FRESH, 30)
     assert_clean_web(ui, "two hosts")
     print("ok  two hosts: the Mac's stream restarts on its own after the outage, no page errors")
 

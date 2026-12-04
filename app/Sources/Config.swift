@@ -83,7 +83,10 @@ let selftest = CommandLine.arguments.contains("--selftest") || CommandLine.argum
 let uitestOnServer = uitest && ProcessInfo.processInfo.environment["GREENLIGHT_UITEST_SERVER"] == "1"
 /// Greenlight runs on a server and this Mac rides beside it: the Mac's own scan, stream and trees. Never in a test run but
 /// uitestOnServer's, whose every command stays in its fixture.
-let macSide = !isLocalHost(host) && !selftest && (!uitest || uitestOnServer)
+let macSide = macSideOn(host: host, uitest: uitest, selftest: selftest, uitestOnServer: uitestOnServer)
+func macSideOn(host: String, uitest: Bool, selftest: Bool, uitestOnServer: Bool) -> Bool {
+    !isLocalHost(host) && !selftest && (!uitest || uitestOnServer)
+}
 
 /// Per-repository host configuration (`host=server|mac|auto`, default `server`) and its resolved target.
 struct RepoHostInfo: Equatable {
