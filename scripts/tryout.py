@@ -508,12 +508,25 @@ def _run_shot_cmd(
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=to)
 
 
+# Center has its first snapshot. `ui` is dashboard.html's top-level const, never window.ui (a ReferenceError before the
+# page loads is a failed eval: the wait goes on).
+CENTER_SNAP_JS = "Boolean(ui.snap)"
+
+
 def _capture_theme_shots(
     prefix: list[str], sock: str, cwd: Path, shot_dir: Path, deadline: float | None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
     shots: list[str] = []
     tel: dict[str, Any] = {}
     unp: list[str] = []
+    # Center's first snapshot first: a shot of its "Connecting" page proves nothing about the loaded one
+    first = _run_shot_cmd([*prefix, "wait", "--socket", sock, "--target", "dashboard", CENTER_SNAP_JS,
+                           "--timeout", "30"], cwd, deadline, 40)
+    if first is None:
+        tel["budget_exceeded"] = True
+        return shots, tel, ["screenshots skipped (tryout budget exhausted)"]
+    if first.returncode != 0:
+        return shots, tel, ["screenshots skipped: Center never got its first snapshot"]
     for theme, w, h in (("light", 1280, 820), ("dark", 1280, 820), ("dark", 480, 760)):
         js_theme = (
             "(() => { const r = document.documentElement; "
@@ -528,6 +541,13 @@ def _capture_theme_shots(
                 tel["budget_exceeded"] = True
                 unp.append("screenshots truncated (tryout budget exhausted)")
                 break
+            try:
+                got = json.loads(r1.stdout or "{}").get("width")
+            except ValueError:
+                got = None
+            if got != w:  # the window's minimum (Center's with its chat in) clamped it: that shot would be another width's
+                unp.append(f"screenshot {theme}-{w}x{h}: the window stayed {got} wide")
+                continue
             time.sleep(0.25)
             cap = _run_shot_cmd([*prefix, "screenshot", "--socket", sock, "--window", "dashboard", "--out", str(out_png)], cwd, deadline, 30)
             if cap is None:

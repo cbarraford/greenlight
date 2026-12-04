@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -573,6 +574,8 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
             return subprocess.CompletedProcess(argv, 0, "{}", "")
         if "state" in argv:
             return subprocess.CompletedProcess(argv, 0, json.dumps({"jsErrors": []}), "")
+        if "resize" in argv:  # the window takes the width asked for
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "width": int(argv[argv.index("--width") + 1])}), "")
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
     with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=fake_mac_sub):
@@ -787,3 +790,37 @@ def test_run_tryout_offloads_mac_gates_override_and_self_host(isolated_env, tmp_
         # Passing this machine's own hostname runs locally instead of SSH-looping.
         tryout.run_tryout(cwd=tmp_path, host="laptop", gates_override=["test-ui"], out_dir=str(tmp_path / "out4"))
         assert m_loc.call_count == 2 and m_rem.call_count == 2
+
+
+def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path):
+    """No shot before Center's first snapshot (its "Connecting" page proved nothing), and a width the window's minimum clamped
+    is reported unproven instead of saved under the asked-for size (the 480 shot was the 1280 one again)."""
+    import tryout
+    calls: list[list[str]] = []
+
+    def run(cmd, _cwd, _deadline, _to, *, snap=True, floor=801):
+        calls.append(cmd)
+        verb = cmd[1]
+        if verb == "wait":
+            return subprocess.CompletedProcess(cmd, 0 if snap else 1, "{}", "")
+        if verb == "action":
+            w = int(cmd[cmd.index("--width") + 1])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": max(w, floor)}), "")
+        if verb == "screenshot":
+            Path(cmd[cmd.index("--out") + 1]).write_bytes(b"png")
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    with mock.patch.object(tryout, "_run_shot_cmd", side_effect=lambda *a: run(*a, snap=False)):
+        shots, _tel, unp = tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
+    assert shots == [] and unp == ["screenshots skipped: Center never got its first snapshot"]
+    assert [c[1] for c in calls] == ["wait"], "a resize or shot before Center's first snapshot"
+
+    calls.clear()
+    with mock.patch.object(tryout, "_run_shot_cmd", side_effect=run):
+        shots, _tel, unp = tryout._capture_theme_shots(["uitest"], "sock", tmp_path, tmp_path, None)
+    assert [Path(s).name for s in shots] == ["dashboard-light-1280x820.png", "dashboard-dark-1280x820.png"]
+    assert unp == ["screenshot dark-480x760: the window stayed 801 wide"], unp
+    assert calls[0][1] == "wait" and calls[0][-3] == tryout.CENTER_SNAP_JS
+    # the predicate names the page's own binding: a top-level const isn't on window, so window.ui would never be true
+    page = (Path(__file__).resolve().parent.parent / "app" / "dashboard.html").read_text()
+    assert re.search(r"^const ui = ", page, re.M) and "window.ui" not in tryout.CENTER_SNAP_JS

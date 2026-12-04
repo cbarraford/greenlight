@@ -1620,7 +1620,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         })
         // the Mac's scan isn't waited on: the page waits for its scan time to move (or 15 s past the server's), its failure shows as its scan_error
-        if !isLocalHost(host) && !uitest && !selftest {
+        if macSide {
             localScanned = true
             scanThenCleanUpLocal()
         }
@@ -1659,7 +1659,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func ensureLocalDashIfNeeded() {
-        guard !isLocalHost(host), localDashProc == nil, !uitest, !selftest else { return }
+        guard macSide, localDashProc == nil else { return }
         if !localScanned {
             localScanned = true
             scanThenCleanUpLocal()
@@ -1668,7 +1668,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func streamLocalDash() {
-        guard !isLocalHost(host), !uitest, !selftest else { return }
+        guard macSide else { return }
         localFrameAt = Date()
         localDashProc = ssh("\(pyCmd(on: "local"))/dash.py stream 5 --trees", on: "local",
                             onLine: { [weak self] l in self?.dashFrame(l, server: false) }, onExit: { [weak self] _ in
@@ -3537,7 +3537,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// When the sidebar was last fresh: a trees fetch, or the frames of every host it lists (a Mac whose stream keeps failing
     /// brings the tick's fetch back, however fresh the server's frames are).
     var treesFreshAt: Date {
-        treesFresh(fetch: treesAt, server: streamTreesAt, local: localStreamTreesAt, needsLocal: !isLocalHost(host) && !uitest && !selftest)
+        treesFresh(fetch: treesAt, server: streamTreesAt, local: localStreamTreesAt, needsLocal: macSide)
     }
     /// The terminals' bridges on other hosts report their metrics only when asked: every trees fetch, and every 30 s on the tick
     /// (a live stream keeps the fetches away). The server's and the Mac's ride in the trees.
@@ -3548,7 +3548,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     private func publishTrees() {
         let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
                                  serverPending: !initialServerTreesDone,
-                                 localPending: !initialLocalTreesDone && !uitest && !selftest)  // a Mac fetch that failed or never runs: the server's word
+                                 localPending: !initialLocalTreesDone && macSide)  // a Mac fetch that failed or never runs: the server's word
         if var obj, JSONSerialization.isValidJSONObject(obj) {
             var hm = bridgeHostMetrics
             if let fromTrees = obj["hostMetrics"] as? [String: [String: Any]] {
@@ -3586,7 +3586,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.publishTrees()
             if self.treesAgain { self.treesAgain = false; self.pushTrees() }
         })
-        if !isLocalHost(host) && localTreesProc == nil && !uitest && !selftest {
+        if macSide && localTreesProc == nil {
             var localOut = ""
             localTreesProc = ssh("\(pyCmd(on: "local"))/dash.py trees", on: "local", onLine: { localOut += $0 }, onExit: { [weak self] _ in
                 guard let self else { return }

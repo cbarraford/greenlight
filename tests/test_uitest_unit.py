@@ -546,12 +546,16 @@ def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
     assert drop.returncode == 255 and drop.stdout == "line1\n" and "simulated drop" in drop.stderr
 
 
-def test_dual_host_session_env_toggles_and_cleanup(tmp_path, monkeypatch):
-    """UITestSession exposes dual-host env vars, set_ssh_mode(), and tears down both local and remote tmux sockets."""
+@pytest.mark.parametrize("server", [False, True])
+def test_dual_host_session_env_toggles_and_cleanup(tmp_path, monkeypatch, server):
+    """UITestSession exposes dual-host env vars, set_ssh_mode(), and tears down both local and remote tmux sockets.
+    server=True: greenlight's host is the fixture's remote (through its shim) and the app is told so; never otherwise."""
     fake_bin = tmp_path / "Greenlight-fake"
     fake_bin.write_text("#!/bin/sh\nsleep 1\n")
     fake_bin.chmod(0o755)
-    sess = uitest.UITestSession(fixture="dual-host", binary=fake_bin)
+    with pytest.raises(ValueError):
+        uitest.UITestSession(fixture="default", binary=fake_bin, server=True)
+    sess = uitest.UITestSession(fixture="dual-host", binary=fake_bin, server=server)
     captured_env: list[dict[str, str]] = []
     runs: list[list[str]] = []
 
@@ -579,6 +583,8 @@ def test_dual_host_session_env_toggles_and_cleanup(tmp_path, monkeypatch):
         assert captured_env[0]["GREENLIGHT_HOME_REMOTE"] == str(sess.remote_home)
         assert captured_env[0]["GREENLIGHT_REMOTE_HOST"] == uitest.DUAL_HOST_REMOTE
         assert captured_env[0]["GREENLIGHT_SSH_BIN"] == str(sess.root / "bin" / "ssh")
+        assert captured_env[0]["GREENLIGHT_HOST"] == (uitest.DUAL_HOST_REMOTE if server else "local")
+        assert captured_env[0].get("GREENLIGHT_UITEST_SERVER") == ("1" if server else None)
         sess.set_ssh_mode("exit255")
         assert (sess.root / uitest.SSH_TOGGLE_NAME).read_text().strip() == "exit255"
         meta = json.loads((sess.root / "meta.json").read_text())

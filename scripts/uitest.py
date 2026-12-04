@@ -7,6 +7,7 @@ over an owner-only (0600) AF_UNIX JSON-RPC socket.
 
 CLI usage:
     python3 scripts/uitest.py start [--fixture default|empty|adversarial|scale|chaos|corrupt|projects|dual-host|rich-forge] [--binary PATH]
+                              [--server]   (dual-host: greenlight on its remote, the Mac's streams and trees beside it)
     python3 scripts/uitest.py ping       --socket SOCK
     python3 scripts/uitest.py state      --socket SOCK
     python3 scripts/uitest.py action     --socket SOCK <name> [--to FLOOR|SIZE] [--path P] [--text T] [--width W] [--height H]
@@ -1358,8 +1359,13 @@ def _reap_session_processes(root_dir: Path, pgid: int | None = None) -> None:
 class UITestSession:
     """Context manager for an isolated background Greenlight --uitest instance."""
 
-    def __init__(self, fixture="default", binary=None, timeout=20.0, record_trace=True, keep_defaults=False):
+    def __init__(self, fixture="default", binary=None, timeout=20.0, record_trace=True, keep_defaults=False, server=False):
+        if server and fixture != "dual-host":
+            raise ValueError("server=True needs the dual-host fixture (its remote is the server)")
         self.fixture = fixture
+        # server: greenlight runs on the fixture's remote (GREENLIGHT_HOST, through its offline ssh shim) and this Mac rides
+        # beside it, as a Mac set up with a server does: both hosts' streams and trees
+        self.server = server
         self.binary = Path(binary) if binary else None
         self.timeout = timeout
         self.record_trace = record_trace
@@ -1465,6 +1471,7 @@ class UITestSession:
             "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
         }
         env.pop("GREENLIGHT_UITEST_SUITE", None)  # never one inherited from the caller's shell: that would share its defaults
+        env.pop("GREENLIGHT_UITEST_SERVER", None)  # nor its server mode: only self.server sets it
         if self.suite:
             env["GREENLIGHT_UITEST_SUITE"] = self.suite
         if self.remote_home is not None:
@@ -1472,6 +1479,9 @@ class UITestSession:
             env["GREENLIGHT_REMOTE_HOST"] = DUAL_HOST_REMOTE
             env["GREENLIGHT_SSH_BIN"] = str(bindir / "ssh")
             env["GREENLIGHT_UITEST_SSH_TOGGLE"] = str(self.ssh_toggle or (self.root / SSH_TOGGLE_NAME))
+        if self.server:
+            env["GREENLIGHT_HOST"] = DUAL_HOST_REMOTE
+            env["GREENLIGHT_UITEST_SERVER"] = "1"
         if self.harness_toggle is not None:
             env["GREENLIGHT_UITEST_HARNESS_TOGGLE"] = str(self.harness_toggle)
         log = open(self.root / "app.log", "ab")  # noqa: SIM115 -- the app's stdout for its whole run; _quit() closes it
@@ -1644,6 +1654,7 @@ def main():
     st = sub.add_parser("start")
     st.add_argument("--fixture", default="default", choices=FIXTURES)
     st.add_argument("--binary", default=None)
+    st.add_argument("--server", action="store_true", help="dual-host only: greenlight on the fixture's remote, this Mac beside it")
 
     for name in ("ping", "state", "stop"):
         sp = sub.add_parser(name)
@@ -1700,7 +1711,7 @@ def main():
 
     a = p.parse_args()
     if a.cmd == "start":
-        sess = UITestSession(fixture=a.fixture, binary=a.binary).start()
+        sess = UITestSession(fixture=a.fixture, binary=a.binary, server=a.server).start()
         out: dict[str, Any] = {
             "ok": True, "socket": str(sess.socket_path), "pid": sess.proc.pid,
             "home": str(sess.home), "tmux_socket": sess.tmux_socket, "root": str(sess.root),

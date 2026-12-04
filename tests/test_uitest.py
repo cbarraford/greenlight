@@ -1051,6 +1051,52 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
     print("ok  ride: a switch asked mid-ride runs when it lands, the last one asked (rideNext)")
 
 
+def verify_two_host_feed(ui: uitest.UITestSession) -> None:
+    """The real App as a Mac whose greenlight runs on a server (dual-host, server=True): the server's stream (through the
+    fixture's ssh shim) and the Mac's own run at once, and Center and the Basement show both hosts' workspaces. Fresh frames
+    from both keep the tick's trees fetch away; a Mac-stream outage brings it back while the server's frames keep coming, and
+    the Mac's stream recovers on its own."""
+    names = {"local": "local-auth", uitest.DUAL_HOST_REMOTE: "remote-payments"}  # one waiting workspace per host
+
+    def settle(desc: str, pred, timeout: float = 15.0) -> dict:
+        return wait_state(ui, lambda st: pred(st["trees"]), desc, timeout)["trees"]
+
+    assert ui.action("macStream", on=True)["macSide"] is True, "a server's run without the Mac's side"
+    settle("both hosts' streams send frames", lambda x: x["macStreaming"] and x["streamAge"] < 7 and x["localStreamAge"] < 7, 60)
+    settle("the sidebar has both hosts' trees", lambda x: x["hosts"] == sorted(names) and x["listOk"], 20)
+    assert ui.action("floor", to="center")["ok"]
+    cells = "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name).join(' ')"
+    ui.wait_for("dashboard", f"(c => {json.dumps(list(names.values()))}.every(n => c.includes(n)))({cells})", timeout=20)
+    assert ui.action("floor", to="basement")["ok"]  # the Basement up: the tick's fetch is due 30 s after the list was fresh
+    side = "(document.getElementById('side')?.innerText || '').replace(/[-\\s]+/g, ' ')"
+    ui.wait_for("terminal", f"(t => {json.dumps([n.replace('-', ' ') for n in names.values()])}.every(n => t.includes(n)))({side})",
+                timeout=20)
+    print("ok  two hosts: the server's and the Mac's streams run at once; Center and the Basement show both hosts' workspaces")
+
+    time.sleep(4)  # going down asks for a list of its own, ~2 s on: let it land first
+    n = settle("no fetch in flight", lambda x: not x["inFlight"])["asks"]
+    assert ui.action("ageTrees", secs=40, stream=False)["ok"]  # the last fetch long ago, both hosts' frames fresh
+    time.sleep(3)
+    t = ui.state()["trees"]
+    assert t["asks"] == n and t["freshAge"] < 7, f"a fetch while both hosts' frames are fresh: {t}"
+    print("ok  two hosts: fresh frames from both keep the tick's fetch away")
+
+    assert ui.action("macStream", on=False)["ok"]
+    settle("the Mac's stream is down", lambda x: not x["macStreaming"])
+    assert ui.action("ageTrees", secs=40, stream="mac")["ok"]  # its last frame 40 s ago, as an outage that long leaves it
+    t = settle("the Mac's stream down: the tick fetches again", lambda x: x["asks"] > n)
+    assert t["streamAge"] < 7, f"the server's frames stopped too: {t}"
+    t = settle("the fetch freshens the sidebar, both hosts in it", lambda x: not x["inFlight"] and x["freshAge"] < 7 and x["listOk"]
+               and x["hosts"] == sorted(names))
+    assert t["localStreamAge"] > 30 and t["streamAge"] < 7, f"the Mac's frames came back during the outage: {t}"
+    print("ok  two hosts: a Mac-stream outage brings the tick's fetch back while the server's frames keep coming")
+
+    assert ui.action("macStream", on=True)["ok"]
+    settle("the Mac's stream recovers on its own", lambda x: x["macStreaming"] and x["localStreamAge"] < 7, 30)
+    assert_clean_web(ui, "two hosts")
+    print("ok  two hosts: the Mac's stream restarts on its own after the outage, no page errors")
+
+
 def main() -> None:
     if sys.platform != "darwin":
         print("skip test_uitest.py (macOS only)")
@@ -1135,7 +1181,11 @@ def main() -> None:
         print(f"ok  zero WKWebView page/console errors across both parallel instances (shots in {shot_dir})")
         root_1, root_2 = ui1.root, ui2.root
 
-    # 7. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
+    # 7. A Mac whose greenlight runs on a server: both hosts' streams through the real App (#318's one feed)
+    with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
+        verify_two_host_feed(ui3)
+
+    # 8. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
     for sock in (tmux_sock_1, tmux_sock_2):
         check = subprocess.run(["tmux", "-L", sock, "list-sessions"], capture_output=True, text=True)
         assert check.returncode != 0, f"isolated tmux server {sock} survived stop()"

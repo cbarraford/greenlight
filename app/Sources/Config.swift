@@ -78,6 +78,12 @@ func shellPath(_ p: String) -> String {
 
 let py = "GREENLIGHT_HOME=\(shellPath(greenlightHome)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) python3 \(shellPath(greenlightCode))/scripts"  // + "/greenlight.py ..."
 let selftest = CommandLine.arguments.contains("--selftest") || CommandLine.arguments.contains("--attachtest") || unittest  // scratch chat session + transcript, see selfTest()
+/// --uitest as a Mac whose greenlight runs on a server (uitest.py's dual-host `server` session): GREENLIGHT_HOST is the
+/// fixture's remote, reached through its offline ssh shim (GREENLIGHT_SSH_BIN), and the Mac's side runs in the fixture's home.
+let uitestOnServer = uitest && ProcessInfo.processInfo.environment["GREENLIGHT_UITEST_SERVER"] == "1"
+/// Greenlight runs on a server and this Mac rides beside it: the Mac's own scan, stream and trees. Never in a test run but
+/// uitestOnServer's, whose every command stays in its fixture.
+let macSide = !isLocalHost(host) && !selftest && (!uitest || uitestOnServer)
 
 /// Per-repository host configuration (`host=server|mac|auto`, default `server`) and its resolved target.
 struct RepoHostInfo: Equatable {
@@ -622,7 +628,8 @@ func remoteArgv(_ remote: String, on host: String = host) -> (String, [String]) 
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
         return (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh", ["-lc", localBackendPrefix() + remote])
     }
-    return ("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
+    let ssh = uitestOnServer ? ProcessInfo.processInfo.environment["GREENLIGHT_SSH_BIN"] ?? "/usr/bin/false" : "/usr/bin/ssh"  // the shim refuses any other host
+    return (ssh, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
 }
 
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git hosts and the -ts (Tailscale) twin of a listed host.
