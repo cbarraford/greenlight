@@ -81,6 +81,22 @@ def flags(args):
 BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borders (Gemini, opencode)
 CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+")$', re.I)  # exact known placeholders only
+CODEX_HINT_RE = re.compile(r"\bfor (?:shortcuts|agents)\b")  # Codex's hint row under its box ("← for agents · ? for shortcuts"): drawn only while the box is empty
+
+
+def _codex_footer(rows, typed):
+    """Where Codex's footer starts in the rows under its › row, len(rows) when none: the last block after a blank row,
+    when it holds the hint row, or when text is typed above it and every row joins items with " · " (the status line).
+    A bare › with text under it and no hint row (a draft begun with Ctrl+J) keeps every row. ponytail: with Codex's status
+    line off, a typed last paragraph with a " · " in it reads as footer; the draft still counts, minus that paragraph."""
+    end = max((i for i, x in enumerate(rows) if x.strip()), default=-1)
+    gap = max((i for i in range(end) if not rows[i].strip()), default=-1)
+    block = rows[gap + 1:end + 1]
+    if gap < 0 or len(block) > 3:
+        return len(rows)
+    if any(CODEX_HINT_RE.search(x) for x in block):
+        return gap
+    return gap if (typed or any(x.strip() for x in rows[:gap])) and all(" · " in x for x in block) else len(rows)
 
 
 def draft(lines):
@@ -97,7 +113,10 @@ def draft(lines):
     if not box or MENU_ITEM_RE.match(box[-1][1]) or re.match(r"^>\s*\d\.", box[-1][1]):
         return ""
     parts = [box[-1][1][1:].strip()]
-    for x in lines[box[-1][0] + 1:]:
+    under = lines[box[-1][0] + 1:]
+    if lines[box[-1][0]].strip()[:1] == "›" and not any(CLOSE_RE.fullmatch(x.strip().replace(" ", "")) for x in under):
+        under = under[:_codex_footer(under, bool(parts[0]) and not PLACEHOLDER_RE.match(parts[0]))]  # Codex: no bottom rule
+    for x in under:
         t = x.strip()
         if t.lower() == "? for shortcuts":
             continue  # Codex's passive footer is below its editor
@@ -320,6 +339,9 @@ def footer_start(rows):
     input box isn't the last row. A tail that could be anything else (a prompt row, a spinner, an auth or quota error,
     more rows than a footer) is no footer."""
     rule = max((i for i, t in enumerate(rows) if CLOSE_RE.fullmatch(t.strip().replace(" ", ""))), default=-1)
+    if rule < 0:  # Codex's box has no bottom rule: its status line and hint row sit right under its › row
+        box = max((i for i, t in enumerate(rows) if t.strip()[:1] == "›" and not MENU_ITEM_RE.match(t.strip())), default=-1)
+        rule = box if box >= 0 and any(CODEX_HINT_RE.search(t) for t in rows[box + 1:]) else -1
     tail = rows[rule + 1:]
     if rule < 0 or len(tail) > FOOTER_MAX or any(t.strip()[:1] in "❯›>" or BUSY_RE.search(t) or LIMIT_RE.search(t) or DEAD_RE.match(t)
                                                  for t in tail):

@@ -595,3 +595,50 @@ def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
         rows = [x.strip() for x in [*CLAUDE_IDLE[:6], RULE, tail] if x.strip()]
         assert ade_common.footer_start(rows) == len(rows)
     assert not _claude_overlay([*CLAUDE_IDLE[:6], RULE, "  esc to interrupt"])[0].get("idle_prompt")
+
+
+# Codex 0.172's box and footer, captured with colours (capture-pane -e) 2026-12-04; branch and prose scrubbed.
+CODEX_BOX = "\x1b[1m›\x1b[0m"
+CODEX_STATUS = ("  \x1b[38;2;246;226;183mGPT-6.1-Sol medium\x1b[39m · \x1b[38;2;242;181;144mContext 73% left\x1b[39m · "
+                "\x1b[38;2;143;179;239mmy-branch\x1b[39m · Main [default]")
+CODEX_HINT = ("  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts                       ⚠ "
+              "\x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view")
+CODEX_TURN = ["• Checked the change end to end.", "", "\x1b[2m  Worked for 8m 19s • 2:10 AM", "\x1b[0m", ""]
+CODEX_READS = {"screen_line": ade_common.screen_line, "plain": ade_common.plain,  # Basement's tail, Orca's plain tail,
+               "no_ghost": lambda x: ade_common.plain(x, ghost=False)}  # and ade_basement.read's draft
+
+
+def test_codex_placeholder_over_its_footer_is_not_an_unsent_draft():
+    """Codex's dim "Ask Codex to do anything" over its status line and hint row read as "a draft sits unsent": draft()
+    swept the indented footer rows into the box (only a bare "? for shortcuts" row was skipped)."""
+    idle = [*CODEX_TURN, f"{CODEX_BOX} \x1b[2mAsk Codex to do anything\x1b[0m", "", CODEX_STATUS, CODEX_HINT, "", ""]
+    paused = [*idle[:-3], "  \x1b[1m←\x1b[0m for agents            Goal paused (/goal resume)"]  # no "? for shortcuts"
+    for screen in (idle, paused):
+        for name, read in CODEX_READS.items():
+            rows = [read(x) for x in screen]
+            assert ade_common.draft(rows) == "", (name, ade_common.draft(rows))
+            assert ade_common.screen_state(rows)["state"] == "finished", name
+    with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.1, "probs": {}, "provider": "local"}):
+        assert ade_common.agent_state([ade_common.screen_line(x) for x in idle], "codex")["state"] == "finished"
+    seen, ws = _claude_overlay(idle)  # the board: an empty box under a finished turn, not the user's
+    assert seen["state"] == "finished" and seen["idle_prompt"] is True and ws["next"]["owner"] == "greenlight", (seen, ws)
+    # mid-turn its spinner sits above the box, the footer below it: working, not a draft or a finished turn
+    working = [*CODEX_TURN[:1], "", "• Working (12s • esc to interrupt)", "", *idle[5:]]
+    assert ade_common.screen_state([ade_common.screen_line(x) for x in working])["state"] == "working"
+
+
+def test_codex_typed_drafts_survive_its_footer():
+    """Real typed drafts in Codex's box (typed into a scratch Codex, never sent) stay drafts, footer left out of the text,
+    including one begun with Ctrl+J: a bare › row with the text under it."""
+    drafts = [("do not merge yet", [f"{CODEX_BOX} do not merge yet"]),
+              ("fix it\nand the tests", [f"{CODEX_BOX} fix it", "  and the tests"]),
+              ("fix it\nand the tests", [f"{CODEX_BOX} fix it", "", "  and the tests"]),  # a blank line typed between
+              ("second line only", [CODEX_BOX, "  second line only"]),  # Ctrl+J first: the › row is bare
+              ("third line", [CODEX_BOX, "", "  third line"])]  # Ctrl+J twice
+    for want, box in drafts:
+        for footer in ([CODEX_STATUS], [CODEX_STATUS, CODEX_HINT], []):  # Codex hides its hint row once text is typed
+            screen = [*CODEX_TURN, *box, "", *footer, ""]
+            for name, read in CODEX_READS.items():
+                rows = [read(x) for x in screen]
+                assert ade_common.draft(rows) == want, (name, footer, box, ade_common.draft(rows))
+                assert ade_common.screen_state(rows)["state"] == "unsent_draft", (name, footer)
