@@ -19,7 +19,6 @@ final class Voice: NSObject, ObservableObject {
     weak var core: Core?
     @Published var on = false
     @Published var heard = ""  // your turn so far
-    var heardAt = Date.distantPast  // GPT-Live's last words of it (holdsFloor)
     let meter = Meter()
     @Published var caption = ""  // the sentence Chief is saying
     /// The chat and stage look: Default or Phosphor (a parked look's stored id opens as Default). Read its colours through
@@ -728,7 +727,7 @@ final class Voice: NSObject, ObservableObject {
     /// Voice mode has the floor: Chief saying something (queued lines count before they play) or you mid-sentence; Core.carryOn waits.
     /// GPT-Live's `heard` waits for a hand-off that may never come (a cough, a transcript trailing it): 10 s quiet, it stops holding.
     var holdsFloor: Bool {
-        on && (speaking > 0 || !lines.isEmpty || awaiting != nil || !liveBuf.isEmpty || (!heard.isEmpty && (!isLive || Date().timeIntervalSince(heardAt) < 10)))
+        on && (speaking > 0 || !lines.isEmpty || awaiting != nil || !liveBuf.isEmpty || (!heard.isEmpty && (!isLive || Date().timeIntervalSince(lastIn) < 10)))
     }
     /// One line to the player: the voice's own audio if there is one, else Apple's.
     /// A filler line (the wait word) is dropped rather than said in Apple's voice when the chosen voice can't make it: one voice per turn.
@@ -832,7 +831,7 @@ final class Voice: NSObject, ObservableObject {
         switch e {
         case .started: if !liveUp { liveUp = true; listening() }  // a resumed connection is the same conversation
         case .heard where micMuted: break  // still transcribing what it got before the mute: not your turn any more
-        case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date(); heardAt = Date()
+        case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date()
         case .said(let d):
             if let c = awaiting { liveSaid += d; if c.isEmpty || cueHeard(c, liveSaid) { awaiting = nil; flushLive(); moveIfIdle() } }  // its transcript can trail the turn's end
             guard !liveDrop else { return }

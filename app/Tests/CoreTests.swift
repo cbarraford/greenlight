@@ -1055,9 +1055,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let afterSpeaking = carryOns == 3 && sshLog.last { $0.stdin.contains("no longer waiting") }?.stdin.hasPrefix(voiceNote) == true
     mainC.voice.isLive = true; mainC.voice.lines = []  // drop the carry-on's own reply, queued to be said
     let liveFree = !mainC.voice.holdsFloor
-    mainC.voice.heard = "um"; mainC.voice.heardAt = Date()
+    mainC.voice.heard = "um"; mainC.voice.lastIn = Date()
     let liveHeld = liveFree && mainC.voice.holdsFloor  // GPT-Live mid-sentence holds it, but not words it never hands off
-    mainC.voice.heardAt = Date(timeIntervalSinceNow: -11)
+    mainC.voice.lastIn = Date(timeIntervalSinceNow: -11)
     let liveLetGo = !mainC.voice.holdsFloor
     mainC.voice.heard = ""; mainC.voice.isLive = false
     mainC.voice.on = false

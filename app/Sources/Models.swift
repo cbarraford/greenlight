@@ -268,10 +268,6 @@ final class Run: ObservableObject {
     var approvals: [Approval] = []  // calls it was denied (chat.py's approval event), shown under its reply
     var gotDone = false, checkIn = false, watch = false
     var handOff: String?  // Gemini Live: the hand-off this spoken turn answers (its lines are read under it)
-    var carryFrom: Date?  // Core.carryOn's turn: the user's answer; a key since, and its [console: …] doesn't take the keys
-    var movedOn = false  // a newer message came in while it ran: its [console: …] opens, but arms nothing (Core.movedOn)
-    var carryFrom: Date?  // Core.carryOn's turn: the user's answer. A Basement key since, and its [console: …] doesn't open: it'd take their keys
-    var carryDone = false  // …and the agent read done, which is also what a draft after Esc or "No, tell it what to do" reads: named, not opened
     /// Core.carryOn's turn, from the agent it carries on from. Its [console: …] doesn't open after a Basement key since their answer
     /// (`typed`: it'd take their keys), nor after a move to done (also what a draft after Esc or "No, tell it…" reads): named instead.
     var carry: Pointed?
