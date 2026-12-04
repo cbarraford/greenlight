@@ -993,7 +993,7 @@ def stale_for_full_send(r, cached, answered):
     return bool(m) and (cached.get("ts") or 0) < (m.get("since") or 0)
 
 
-REJUDGE_TRIES = 3  # a full-send model that keeps failing: the pre-join question stays the user's after this many ticks
+REJUDGE_TRIES, REJUDGE_EVERY = 6, 600  # a full-send model that's down: tried every 10 min, then (~1 h) the question stays yours
 
 
 def rejudged(stale, v, ans):
@@ -1022,7 +1022,7 @@ def parked(r, cards, records):
     if not (v.get("done") and v.get("choice") == FORK[-1]):
         return False
     answered = fork_answer(v, records)
-    return not (answered and answered.get("choice") == 0) and (not stale_for_full_send(r, v, answered) or bool(v.get("rejudge_fails")))
+    return not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
 
 
 def plan_tick(rows, cards, judge=True, peers=None):
@@ -1159,6 +1159,9 @@ def plan(rows, cards, judge=True):
             if not judge and not cached:
                 act(do="fork", sig=s, why=why)
                 continue
+            if stale and time.time() - stale.get("rejudge_at", 0) < REJUDGE_EVERY:
+                act(do="skip", why="the full-send model didn't answer; it's asked again in a few minutes")
+                continue
             if not cached:
                 state = {"workspace": r["name"], "step": nxt["step"], "owner": nxt["owner"], "action": nxt["action"],
                          "agent": r.get("agent"), "card": {k: card[k] for k in ws_state.FIELDS}}
@@ -1169,8 +1172,10 @@ def plan(rows, cards, judge=True):
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
                           "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
                 if stale and (cached := rejudged(stale, cached, ans)) is None:  # counted, so a model that's down isn't asked forever
-                    fails = stale.get("rejudge_fails", 0) + 1
-                    set_fork(r["card"], s, stale | {"rejudge_fails": fails, "rejudged": fails >= REJUDGE_TRIES}, ws_state.fork_token(card))
+                    fails, pk = stale.get("rejudge_fails", 0) + 1, stale.get("ping_key")
+                    back = {"done": bool(pk) and pk in greenlight.pinged()} if fails >= REJUDGE_TRIES else {}  # given back: asked if it isn't open
+                    set_fork(r["card"], s, stale | {"rejudge_fails": fails, "rejudge_at": int(time.time()), "rejudged": fails >= REJUDGE_TRIES} | back,
+                             ws_state.fork_token(card))
                     act(do="skip", why=f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open")
                     continue
                 if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
@@ -1978,7 +1983,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 elif (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
                       or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
                     pass
-                elif prebake.get("pure_docs") and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
+                elif prebake.get("pure_docs") and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
                     return fast
                 else:
                     r = {**r, "_tryout_prebake": pb}

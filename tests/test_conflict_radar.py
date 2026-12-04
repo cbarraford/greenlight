@@ -382,7 +382,10 @@ def test_a_sibling_parked_on_the_user_holds_no_one(gl_home):
         ws_state.save(c)
         fullsend.set_member(ver["path"], "ver", "ver", True, wid="id-ver", branch="ver")
         assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["why"].startswith("deferred: hunk")
-        c["forks"][orchestrate.sig(ver)] |= {"rejudge_fails": 1}  # its model is down: it waits on the user, so low doesn't
+        c["forks"][orchestrate.sig(ver)] |= {"rejudge_fails": 1}  # one model blip: it may still dispatch, low still waits
+        ws_state.save(c)
+        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["why"].startswith("deferred: hunk")
+        c["forks"][orchestrate.sig(ver)] |= {"rejudge_fails": orchestrate.REJUDGE_TRIES, "rejudged": True}  # given back to the user
         ws_state.save(c)
         assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["do"] == "dispatch"
 

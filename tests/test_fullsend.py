@@ -423,10 +423,12 @@ def test_a_failed_rejudge_is_tried_again(gl_home: Path, tmp_path: Path, monkeypa
         calls.append("down")
         raise RuntimeError("HTTP 529: overloaded")
     monkeypatch.setitem(decide.BACKENDS, "haiku", down)
-    assert tick() == ["left ws-7: the full-send model didn't answer (try 1 of 3); its question stays open"]
+    assert tick() == ["left ws-7: the full-send model didn't answer (try 1 of 6); its question stays open"]
     v = ws_state.load("ws-7")["forks"][orchestrate.sig(row)]
     assert (v["rejudged"], v["rejudge_fails"], v["provider"]) == (False, 1, "haiku")  # the re-judge isn't spent
     monkeypatch.setitem(decide.BACKENDS, "haiku", good)
+    assert tick() == ["left ws-7: the full-send model didn't answer; it's asked again in a few minutes"] and calls == ["down"]
+    monkeypatch.setattr(orchestrate, "REJUDGE_EVERY", 0)  # ten minutes on
     assert any(d.startswith("dispatched claude to ws-7") for d in tick()) and calls == ["down", "claude-opus-5-5"]
 
 
@@ -434,11 +436,24 @@ def test_a_model_that_keeps_failing_gives_the_question_back(gl_home: Path, tmp_p
     row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch)
     dash.fullsend_op("on", "ws-7")
     monkeypatch.setitem(decide.BACKENDS, "haiku", lambda *a: calls.append("down") or 1 / 0)
-    for _ in range(4):
+    monkeypatch.setattr(orchestrate, "REJUDGE_EVERY", 0)  # each tick ten minutes on
+    for _ in range(7):
         tick()
     v = ws_state.load("ws-7")["forks"][orchestrate.sig(row)]
-    assert calls == ["down"] * 3 and v["rejudged"] and v["ping_key"] == "@stuck:ws-7:old"  # asked 3 times, then left to the user
+    assert calls == ["down"] * 6 and v["rejudged"] and v["ping_key"] == "@stuck:ws-7:old"  # asked 3 times, then left to the user
     assert "@stuck:ws-7:old" in greenlight.pinged()
+
+
+def test_a_question_given_back_is_sent_if_its_ping_is_gone(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch)
+    greenlight.pinged({})  # its ping cleared without an answer
+    dash.fullsend_op("on", "ws-7")
+    monkeypatch.setitem(decide.BACKENDS, "haiku", lambda *a: calls.append("down") or 1 / 0)
+    sent: list[Any] = []
+    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: sent.append(kw.get("key")) or greenlight.pinged({kw["key"]: 1}))
+    monkeypatch.setattr(orchestrate, "REJUDGE_EVERY", 0)
+    out = [tick() for _ in range(7)]
+    assert calls == ["down"] * 6 and sent == ["@stuck:ws-7:old"] and out[6][0].startswith("asked about ws-7")
 
 
 def test_an_unsent_question_is_still_sent_after_an_unsure_rejudge(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -463,3 +478,19 @@ def test_leave_it_between_plan_and_launch_stands(step: str, gl_home: Path, tmp_p
     monkeypatch.setattr(ws_state, "decision_records", lambda: [{"key": "@stuck:ws-7:old", "answered": time.time(), "choice": 1}])
     assert orchestrate.act([r], {}, acts) == ["left ws-7: the user left it"]
     assert "@stuck:ws-7:old" in greenlight.pinged()
+
+
+@pytest.mark.parametrize("docs", [True, False])
+def test_leave_it_during_the_tryout_prebake_stands(docs: bool, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch, step="verified")
+    dash.fullsend_op("on", "ws-7")
+    answers: list[dict[str, Any]] = []
+    monkeypatch.setattr(ws_state, "decision_records", lambda: answers)
+    monkeypatch.setattr(orchestrate, "local_gate_failure", lambda r: None)
+
+    def prebake(r):  # the user answers while the tryout runs
+        answers.append({"key": "@stuck:ws-7:old", "answered": time.time(), "choice": 1})
+        return {"bundle": {"ok": True, "gates": [{"name": "lint", "ok": True}]}, "pure_docs": True} if docs else None  # fast-track, or launch
+    monkeypatch.setattr(orchestrate, "prebake_tryout", prebake)
+    monkeypatch.setattr(orchestrate, "_try_docs_fasttrack", lambda *a: pytest.fail("fast-tracked after the user left it"))
+    assert tick() == ["left ws-7: the user left it"] and calls == ["claude-opus-5-5"]
