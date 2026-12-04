@@ -1366,8 +1366,9 @@ def _diff_plan(project, iid, sha, workspace=""):
     """verify_grade.classify_diff of the verified commit's own diff against its MR's target, read in its worktree
     ({} when it can't be read): its tier and every gate the diff requires, mixed changes included."""
     import verify_grade  # noqa: PLC0415
-    path = (_workspace_path_for_mr(project, iid, workspace) or os.getcwd()) if sha else ""  # the verifier runs in its checkout
-    if not (path and os.path.isdir(path)):
+    path = _workspace_path_for_mr(project, iid, workspace) if sha else ""
+    path = path if path and os.path.isdir(path) else os.getcwd() if sha else ""  # else the checkout the verifier runs in
+    if not path:
         return {}
     import local_gates  # noqa: PLC0415 - the base orchestrate's tryout prebake uses
     base = local_gates.base_ref(path, (_mr_row(project, iid).get("mr") or {}).get("target_branch") or None)
@@ -1380,22 +1381,22 @@ def _diff_plan(project, iid, sha, workspace=""):
         return {}
     files = [f for f in p.stdout.splitlines() if f.strip()] if p.returncode == 0 else []
     plan = verify_grade.classify_diff(files) if files else {}
-    return {**plan, "runs_make_gates": verify_grade.repo_runs_gates(path, plan["required_gates"])} if plan else {}
+    return {**plan, "make_targets": sorted(verify_grade.repo_make_targets(path))} if plan else {}
 
 
 def _verify_tier_and_gates(a, gf):
     """(tier, required gates) for a CLI verdict. The commit's own diff, when its worktree is here, sets the floor: its
     tier (never lower than the flag's or the file's) and every gate it needs, so a grade file can't claim docs for a
-    Swift change. In a repo without those make targets a web_env evidence file's checks stand in for them, unless the
-    diff is native (its tier then outranks web and needs its own gates)."""
+    Swift change. A web_env evidence file on a web-tier (or lower) diff keeps its own checks plus whichever of the diff's
+    make targets the repo has; a native diff outranks web and needs all of its own gates."""
     import verify_grade  # noqa: PLC0415
     claimed = a.tier or str(gf.get("tier") or "")
     declared = list(gf.get("required_gates") or ())
     plan = _diff_plan(a.project, a.iid, a.sha, a.workspace)
     tier = verify_grade.stricter_tier(plan.get("tier"), claimed)
     plan_gates = list(plan.get("required_gates") or ())
-    if plan and not plan["runs_make_gates"] and verify_grade.producer_profile(declared, tier):
-        plan_gates = []  # an outside web repo: the classifier's make targets aren't its own
+    if plan and verify_grade.producer_profile(declared, tier):
+        plan_gates = [x for x in plan_gates if x in plan["make_targets"]]  # the classifier's targets this repo can run
     tie = verify_grade.tier_gates(claimed) if claimed and claimed != tier and plan_gates else []  # a tie never drops either side
     return tier, [*plan_gates, *tie, *declared] or None
 

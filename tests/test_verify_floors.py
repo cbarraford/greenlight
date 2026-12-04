@@ -278,7 +278,6 @@ def test_the_commits_own_diff_sets_the_tier_and_its_gates(gl_home, tmp_path):
     assert r["tier"] == "web" and r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-py"]
     r = _record(wt, sha, {"tier": "web", "gates": [*web, {"name": "test-py", "ok": True}]}, gl_home, iid="3")
     assert r["verdict"] == "pass"
-    assert greenlight._diff_plan("acme/d", "1", sha, str(tmp_path / "gone")) == {}  # no worktree here: the file's tier stands
     sha = commit("scripts/y.py", "python only on top")
     r = _record(wt, sha, {"tier": "full", "gates": web}, gl_home, iid="4")  # a deliberate full try-out: the diff never lowers it
     assert r["tier"] == "full" and "test-ui" in r["grade"]["missing_gates"]
@@ -367,3 +366,58 @@ def test_a_rename_counts_both_sides(gl_home, tmp_path):
     git("mv", "scripts/x.py", "docs.md")
     git("commit", "-qm", "code to docs")
     assert greenlight._diff_plan("acme/r", "1", git("rev-parse", "HEAD"), str(wt))["tier"] == "python"  # not docs: test-py still runs
+
+
+def test_a_partial_makefile_keeps_the_diffs_gates(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    (wt / "Makefile").write_text("".join(f"{t}:\n\ttrue\n" for t in ("lint", "test-py", "test-js")))  # no test-webkit
+    git("add", "-A")
+    git("commit", "-qm", "make targets")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    commit("app/dashboard.html", "a page")
+    sha = commit("scripts/x.py", "and the backend")
+    web = list(vg.WEB_ENV_GATES)
+    r = _record(wt, sha, {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}, gl_home)
+    assert r["verdict"] == "uncertain" and "test-py" in r["grade"]["missing_gates"]
+    assert vg.repo_make_targets(wt) == {"lint", "test-py", "test-js"} and vg.repo_make_targets(tmp_path) == set()
+
+
+def test_tryouts_own_diff_counts_both_sides_of_a_rename(tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    commit("scripts/x.py", "code")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("mv", "scripts/x.py", "docs.md")
+    git("commit", "-qm", "code to docs")
+    files = vg.diff_files_git(wt, "origin/main")
+    assert "scripts/x.py" in files and vg.classify_diff(files)["tier"] == "python"
+    assert not vg.is_pure_docs_diff(files)  # no docs fast-track for a deleted script
+
+
+def test_a_web_repo_with_only_a_lint_target_needs_lint_and_its_web_checks(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    (wt / "Makefile").write_text("lint:\n\ttrue\n")
+    git("add", "-A")
+    git("commit", "-qm", "lint target")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = commit("src/locales/en.json", "copy")
+    web = list(vg.WEB_ENV_GATES)
+    body = {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}
+    r = _record(wt, sha, body, gl_home)
+    assert r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["lint"]  # never test-js/test-webkit it can't run
+    body["gates"].append({"name": "lint", "ok": True})
+    assert _record(wt, sha, body, gl_home, iid="2")["verdict"] == "pass"
+
+
+def test_a_claimed_tier_below_the_diffs_still_adds_its_own_gates(gl_home, tmp_path):
+    wt, _git, commit = _repo(tmp_path)
+    sha = commit("app/Sources/X.swift", "swift")
+    swift = [{"name": n, "ok": True} for n in vg.tier_gates("swift")]
+    r = _record(wt, sha, {"tier": "macos", "gates": swift}, gl_home)  # the diff's swift outranks macos; macos's gates stay
+    assert r["tier"] == "swift" and r["grade"]["missing_gates"] == ["macos-test", "macos-snap"]
+
+
+def test_a_stale_workspace_falls_back_to_the_checkout(gl_home, tmp_path, monkeypatch):
+    wt, _git, commit = _repo(tmp_path)
+    sha = commit("scripts/x.py", "python")
+    monkeypatch.chdir(wt)
+    assert greenlight._diff_plan("acme/s", "1", sha, str(tmp_path / "gone"))["tier"] == "python"

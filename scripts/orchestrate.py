@@ -427,8 +427,6 @@ def as_builder_fix(r, res):
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
-
-
 def _repo_supports_tryout(path, gates):
     """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every required tryout target."""
     import verify_grade  # noqa: PLC0415

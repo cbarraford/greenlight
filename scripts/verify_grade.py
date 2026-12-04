@@ -199,10 +199,24 @@ def repo_runs_gates(path: str | Path, gates: Any) -> bool:
     return len(targets) == len(req) and all(re.search(rf"^{re.escape(t)}\s*:", text, re.M) for t in targets)
 
 
+def repo_make_targets(path: str | Path) -> set[str]:
+    """The tryout make targets this worktree has (all of them with a `.greenlight-tryout.json` opt-in, as tryout reads it)."""
+    root = Path(path)
+    if (root / ".greenlight-tryout.json").is_file():
+        return set(_MAKEFILE_TRYOUT_GATES) | {"macos-test", "macos-snap"}
+    try:
+        text = (root / "Makefile").read_text(errors="replace")
+    except OSError:
+        return set()
+    return {t for t in _MAKEFILE_TRYOUT_GATES if re.search(rf"^{re.escape(t)}\s*:", text, re.M)}
+
+
 def producer_profile(declared: Any, tier: str) -> bool:
-    """True when `declared` is exactly the checks of the producer that stands in for `tier`'s make targets."""
+    """True when `declared` holds every check of the producer that stands in for `tier`'s make targets (plus any the
+    repo can run); its list is then the whole requirement."""
     names = frozenset(str(g).strip() for g in (declared or ()) if str(g).strip())
-    return bool(names) and PRODUCER_GATES.get(tier) == names
+    own = PRODUCER_GATES.get(tier)
+    return own is not None and own <= names
 
 
 def blocking_defects(defects: Any) -> list[str]:
@@ -253,9 +267,9 @@ def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str
     root = str(cwd)
     out: set[str] = set()
     for argv in (
-        ["git", "-C", root, "diff", "--name-only", f"{base}...HEAD"],
-        ["git", "-C", root, "diff", "--name-only"],
-        ["git", "-C", root, "diff", "--cached", "--name-only"],
+        ["git", "-C", root, "diff", "--name-only", "--no-renames", f"{base}...HEAD"],  # a rename counts both sides
+        ["git", "-C", root, "diff", "--name-only", "--no-renames"],
+        ["git", "-C", root, "diff", "--cached", "--name-only", "--no-renames"],
         ["git", "-C", root, "ls-files", "--others", "--exclude-standard"],
     ):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
