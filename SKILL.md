@@ -117,10 +117,13 @@ A workspace in **full send** (`scripts/fullsend.py`; `fullsend.py on|off <ws>`, 
 - The merge that would be the user's becomes greenlight's after the semantic audit, as automerge would take it (a check step before merge, a trusted lifecycle, into the default branch); the action says `(full send)` and the merge is refused if it left full send since. Never for a sign-off, a held merge, a stacked MR or a required human approval. The fresh verifier never runs on the full-send model.
 - Its questions are answered for the user only when the full-send model is sure, past answers agree, and neither question nor answer is a merge, delete, stop or reset (tier 1, never a gate); logged on its card as `decided` with the undo. Otherwise ask as usual. Members match by worktree id or card key, never a bare name.
 - Its fix dispatches (conflicts, CI, threads, verify) run unattended at the top Auto-run gate (`dash.FULL_SEND_AUTO`: force-with-lease, push the fix, push/post/resolve, record the verdict), with no "until I say so"; `autorun.json` and the dashboard's own buttons are unchanged.
+- A CI failure that isn't its diff's (flaky, infra, or broken on the target) gets one rebase onto a target that passes the job, or one retry of the failed jobs, per commit (`dash.full_send_ci`); the same failure again is the user's.
 - An uncertain verify escalated to the user is triaged once on the full-send model (`orchestrate.fullsend_triage`): the unproven gaps a builder can prove go back to it (`verify.json` `fs_triage`, phase `fix`, then a fresh verifier whatever the round); none, or a second uncertain (`fs_sent_back`), and it's the user's.
 - An unexpected head change (Steward `head_changed` drift) is confirmed by Chief, logged `decided`, and re-reviewed before it can merge; a target change still asks.
-- Still the user's: a sign-off, a held merge, a verify fail after 3 rounds, `target_changed` drift, an agent idle waiting on the user, a stacked MR whose base isn't in full send.
-- Joining turns Steward mode on; leaving restores it. A merged, cleaned-up workspace leaves on the next tick.
+- Still the user's: a sign-off, a held merge, a verify fail after 3 rounds, `target_changed` drift, an agent idle waiting on the user, a stacked MR whose base is someone else's.
+- Joining turns Steward mode on; leaving restores it. A merged, cleaned-up workspace leaves on the next tick. A member stacked on another open MR of yours brings that base in (`fullsend.bases_to_join`, each scheduled tick).
+
+Any workspace: a goal that says `(after #N)`, `after #N merges` or `land #N first` waits on #N (owner `dependency`) while #N is another workspace's open MR in the same repo, then carries on (`greenlight.after_holds`). A mechanical step that went through (mark ready, a re-review, a confirmed head) queues a micro-tick (`orchestrate.chain_step`, `microtick.CHAIN_MAX` in a row), so the next step runs within a minute. With config `"self_update": {"source": "<checkout>", "ref": "origin/main"}`, a copied skill (`update.py status` → `copy`) is brought up to that ref every 10 min (`update.py deploy`, smoke-tested, under the tick lock).
 
 ## Automations
 

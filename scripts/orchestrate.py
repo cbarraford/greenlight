@@ -1839,6 +1839,8 @@ def act(rows, cards, acts):
         try:
             result = act_one(r, name, a, cards, live_snapshot, rows)
             done += result
+            if a["do"] in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
+                chain_step(r)
             if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
@@ -1856,6 +1858,33 @@ def act(rows, cards, acts):
                 forge_actions += 1  # outcome unknown: do not exceed the action cap
             done.append(f"{a['do']} failed on {name}: {type(e).__name__}: {str(e)[:150]}")
     return done
+
+
+def join_bases(rows):
+    """A full-send member stacked on an open MR of yours that isn't in full send: the base joins (it has to land first, and
+    left out it parks the whole stack on the user). Names joined."""
+    joined = []
+    for base, child in fullsend.bases_to_join(rows):
+        try:
+            import dash  # noqa: PLC0415 - joins as the dashboard's drop does (Steward on, the Full send log)
+            if dash.fullsend_op("on", base.get("card") or base["name"]).get("full_send"):
+                joined.append(f"joined {base['name']} to full send: {child['name']} is stacked on it")
+        except Exception:  # noqa: BLE001,S112 - one base that can't join never stops the tick; it's tried again next tick
+            continue
+    return joined
+
+
+STEP_WENT = ("ran ", "re-reviewed ", "confirmed drift ")  # act_one's word for a mechanical step that went through
+
+
+def chain_step(r):
+    """A mechanical step went through (mark ready, a re-review, a confirmed head): queue a micro-tick, so the next step
+    runs within a minute instead of at the next scheduled tick (microtick.CHAIN_MAX in a row)."""
+    if not r.get("path"):
+        return
+    with contextlib.suppress(Exception):  # best effort: the scheduled tick still comes
+        import microtick  # noqa: PLC0415
+        microtick.enqueue(r["path"], reason="step", blocking=False)
 
 
 def act_one(r, name, a, cards, snapshot=None, peers=()):
@@ -2244,6 +2273,7 @@ def tick(workspace=None):
     if not workspace and peers:
         with contextlib.suppress(Exception):  # a merged and cleaned-up workspace leaves full send
             fullsend.prune(peers)
+        out["phases"]["fs_bases"] = {"ok": True, "joined": join_bases(peers)}
     rows = target_rows(peers, workspace)
     if workspace and not rows:
         out["skipped"] = "workspace not in the scan"
@@ -2301,6 +2331,7 @@ def show(out):
     created = [l for l in (ph.get("adopt", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
     lines += [f"adopted {l[4:]}" for l in created]
     lines += [f"intake created {l[4:]}" for l in (ph.get("intake", {}).get("out") or "").splitlines() if l.startswith("- ✓")]
+    lines += ph.get("fs_bases", {}).get("joined", [])
     lines += ph.get("watchdog", {}).get("done", [])
     lines += ph.get("act", {}).get("done", [])
     lines += [f"deleted {l[4:]}" for l in (ph.get("cleanup", {}).get("out") or "").splitlines() if l.startswith("- ✓")]

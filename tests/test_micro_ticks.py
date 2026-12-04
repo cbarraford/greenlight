@@ -77,6 +77,27 @@ def test_enqueue_rejects_unknown_reason_and_empty_path(gl_home, tmp_path):
     assert rec["reasons"] == {"manual": 1}
 
 
+def test_step_chain_is_capped_until_a_real_trigger(gl_home, tmp_path):
+    """A mechanical step queues the next (reason "step"), CHAIN_MAX in a row; any other trigger starts the count again."""
+    ws = _ws(tmp_path)
+    for i in range(microtick.CHAIN_MAX):
+        assert microtick.enqueue(ws, "step", now=1000.0 + i)["chain"] == i + 1
+    assert microtick.enqueue(ws, "step", now=1100.0) is None  # capped: a step that doesn't move the row can't loop
+    assert microtick.enqueue(ws, "pane_done", now=1101.0)["chain"] == 0
+    assert microtick.enqueue(ws, "step", now=1102.0)["chain"] == 1
+
+
+def test_a_mechanical_step_that_went_through_chains_a_micro_tick(gl_home, tmp_path):
+    ws = _ws(tmp_path)
+    row = {"id": ws, "path": ws, "name": "w", "card": "w", "next": {"step": "ready", "owner": "greenlight"}}
+    for result, queued in ((["ran w: mark ready for review"], True), (["FAILED w: mark ready for review (x)"], False)):
+        for f in (gl_home / "microticks").glob("*.json"):
+            f.unlink()
+        with mock.patch.object(orchestrate, "act_one", return_value=result):
+            orchestrate.act([row], {}, [{"do": "cmd", "id": ws, "ws": "w", "cmd": ["gh", "pr", "ready", "1"], "action": "mark ready"}])
+        assert bool(microtick.entries()) is queued, result
+
+
 def test_enqueue_nonblocking_gives_up_on_a_held_lock(gl_home, tmp_path):
     ws = _ws(tmp_path)
     k = microtick.key(ws)

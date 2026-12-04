@@ -19,6 +19,15 @@ assert greenlight.primary_agent([
     {"state": "working", "handle": "%1", "runStartedAt": 1000, "updatedAt": 5000},
     {"state": "working", "handle": "%2", "runStartedAt": 2000, "updatedAt": 9999},
 ])["handle"] == "%2"
+# Idle panes: the newest session (the last dispatch) stands for the worktree, not the one whose status line repainted last
+assert greenlight.primary_agent([
+    {"state": "done", "handle": "%9", "createdAt": 1000, "updatedAt": 9999},  # yesterday's session, redrawn a moment ago
+    {"state": "done", "handle": "%91", "createdAt": 5000, "updatedAt": 6000},
+])["handle"] == "%91"
+assert greenlight.primary_agent([  # an active one still comes first, however old
+    {"state": "waiting", "handle": "%9", "createdAt": 1000, "runStartedAt": 1000},
+    {"state": "done", "handle": "%91", "createdAt": 5000},
+])["handle"] == "%9"
 # Non-string handle tie-break never raises TypeError
 assert greenlight.primary_agent([
     {"state": "working", "handle": 1, "runStartedAt": 1000},
@@ -1121,4 +1130,27 @@ with tempfile.TemporaryDirectory(prefix="gl-bf-") as _bf_tmp:
         with _mock.patch.object(greenlight, "keep", side_effect=_flaky_keep):
             greenlight.scan(save=True)
         assert _attempts["n"] == 2
+# "(after #N)" in a goal: the row waits on #N while it's another workspace's open MR in the same repo, then carries on
+def _ar(name, iid, goal="", owner="agent", project="o/r", state="opened"):
+    return {"name": name, "project": project, "forge": "github", "goal": goal, "mr": {"iid": iid, "state": state},
+            "next": {"step": "reviewed", "owner": owner, "action": "run the reviews", "cmd": ["x"]}}
+_dep, _base = _ar("cleanup", 326, "Clean up redraws (after #346)"), _ar("bg", 346)
+greenlight.after_holds([_dep, _base])
+assert _dep["next"]["owner"] == "dependency" and _dep["next"]["cmd"] is None and "#346" in _dep["next"]["action"], _dep["next"]
+assert _dep["next"]["step"] == "reviewed" and _base["next"]["owner"] == "agent"
+for _goal, _rows in (("x (after #346)", [_ar("bg", 346, state="merged")]),  # merged: go on
+                     ("x (after #346)", []),  # its workspace is gone: go on
+                     ("x (after #346)", [_ar("bg", 346, project="o/other")]),  # another repo's #346 is not this one
+                     ("seen after #346 shipped", [_ar("bg", 346)])):  # prose that only mentions an MR is no dependency
+    _r = _ar("w", 1, _goal)
+    greenlight.after_holds([_r, *_rows])
+    assert _r["next"]["owner"] == "agent", (_goal, _r["next"])
+for _goal in ("x, land #346 first", "x after #346 merges"):
+    _r = _ar("w", 1, _goal)
+    greenlight.after_holds([_r, _ar("bg", 346)])
+    assert _r["next"]["owner"] == "dependency", _goal
+_busy = _ar("w", 1, "x (after #346)", owner="working")  # an agent at work is left alone
+greenlight.after_holds([_busy, _ar("bg", 346)])
+assert _busy["next"]["owner"] == "working"
+
 print("hardening & backfill ok")

@@ -77,16 +77,19 @@ def tmux(*args):
 
 
 def panes(cmd=False):
-    """Every pane: handle (%id), session, folder, title, last activity (s); cmd: also what runs in it (#{pane_current_command})."""
+    """Every pane: handle (%id), session, folder, title, last activity (s; a redraw counts), cmd: also what runs in it
+    (#{pane_current_command}), created: when its session started (s), the one thing a redraw can't move."""
     f = SEP.join(("#{pane_id}", "#{session_name}", "#{pane_current_path}", "#{pane_title}", "#{window_activity}",
-                  "#{pane_current_command}"))
+                  "#{pane_current_command}", "#{session_created}"))
     out = []
     for l in tmux("list-panes", "-a", "-F", f).splitlines():
         parts = l.split(SEP)
         if len(parts) == 5 and not cmd:
             parts.append("")
-        if len(parts) == 6 and not parts[1].startswith("gl-warm-"):
-            out.append(dict(zip(("handle", "session", "cwd", "title", "at", "cmd"), parts)))
+        if len(parts) == 6:
+            parts.append("")
+        if len(parts) == 7 and not parts[1].startswith("gl-warm-"):
+            out.append(dict(zip(("handle", "session", "cwd", "title", "at", "cmd", "created"), parts)))
     return out
 
 
@@ -640,7 +643,7 @@ def worktrees():
             if kind and s:
                 at_ms = int(p["at"] or 0) * 1000
                 key = f"{p.get('session')}:{p['handle']}"
-                ag = {"state": s, "agentType": kind, "updatedAt": at_ms,
+                ag = {"state": s, "agentType": kind, "updatedAt": at_ms, "createdAt": int(p.get("created") or 0) * 1000 or None,
                       "stateStartedAt": _since(before, kept, key, s, at_ms),
                       "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                       "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",

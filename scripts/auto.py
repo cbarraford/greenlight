@@ -394,6 +394,29 @@ def tick(now=None):
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
     drain_microticks(now)
+    deploy_copy(now)
+
+
+DEPLOY_EVERY = 600  # s between self-update checks (a git fetch each)
+
+
+def deploy_copy(now=None):
+    """config.json "self_update": {"source": <checkout>}: every DEPLOY_EVERY s, `update.py deploy` in the background, so a
+    copied skill runs what merged instead of whatever was rsynced last (Full send once ran 9 h on code from before its fixes)."""
+    try:
+        conf = json.loads((STATE / "config.json").read_text()).get("self_update")
+        if not (isinstance(conf, dict) and conf.get("source")):
+            return False
+        mark, t = STATE / "deploy.mark", time.time() if now is None else now
+        if mark.exists() and t - mark.stat().st_mtime < DEPLOY_EVERY:
+            return False
+        mark.touch()
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "update.py"), "deploy"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception as e:  # noqa: BLE001 - a self-update never stops the scheduled tick
+        diag.event("update_apply", op="deploy", **diag.failure(e))
+        return False
 
 
 def drain_microticks(now=None):

@@ -580,3 +580,27 @@ def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> N
     auto = orchestrate.brief(r, ws_state.load("ws-7"))
     assert auto.startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease"), auto[:300]
     assert "until I say so" not in auto and "When I say so" not in auto and "Then: run" in auto
+
+
+def test_a_members_stacked_base_joins_full_send(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#319 sat behind single-feed (#318) for hours: a member can't land before its base, so a base of yours joins too."""
+    def at(name: str, branch: str, target: str, iid: int, role: str = "author") -> dict[str, Any]:
+        (tmp_path / name).mkdir()
+        r = _row(str(tmp_path / name), name=name)
+        r["id"], r["branch"] = f"wt-{name}", branch
+        r["mr"] = {**r["mr"], "iid": iid, "ref": f"#{iid}", "source_branch": branch, "target_branch": target, "role": role}
+        return r
+    child, base, theirs = at("child", "floor", "single", 319), at("base", "single", "main", 318), at("theirs", "x", "main", 9, "review")
+    other = at("other", "y", "x", 10)  # stacked on someone else's MR: that one is never pulled in
+    rows = [child, base, theirs, other]
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": rows}))
+    for r in rows:
+        ws_state.observe(r)
+    monkeypatch.setattr(greenlight, "pinged", dict)
+    monkeypatch.setattr(greenlight, "resolve", lambda *a: None)
+    assert fullsend.bases_to_join(rows) == []  # nothing in full send yet
+    for r in (child, other):
+        fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
+    assert [(b["name"], c["name"]) for b, c in fullsend.bases_to_join(rows)] == [("base", "child")]
+    assert orchestrate.join_bases(rows) == ["joined base to full send: child is stacked on it"]
+    assert fullsend.is_member(base) and not fullsend.is_member(theirs) and fullsend.bases_to_join(rows) == []

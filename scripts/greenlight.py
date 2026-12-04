@@ -116,6 +116,7 @@ KEEP_DRAFT_RE = re.compile(r"(?<![\w-])(stay|keep|remain)s? (?:a |as )?draft(?![
 HOLD_RE = re.compile(r"(?<![\w-])(?:hold|do ?n[o'’]t merge)(?![\w-])", re.I)
 AUTOMATION_RE = re.compile(r"\(automation\)", re.I)  # free-form goal driven by an Orca automation: don't dispatch
 REVISIT_RE = re.compile(r"revisit (\d{4}-\d\d-\d\d)", re.I)  # "(revisit 2026-11-06)" parks it until then
+AFTER_RE = re.compile(r"\(after [#!](\d+)\)|\bafter [#!](\d+) (?:merges|lands|is merged)\b|\bland [#!](\d+) first\b", re.I)  # a dependency the user decided
 PARKED_RE = re.compile(r"\(parked\)", re.I)  # parked with no end date, and hidden from the dashboard and report
 # The same instructions in my own words, asked of System One (decide.py). A model can only add to what the patterns
 # above find, never take a hold or a draft away; the bar is low for the safe direction (hold, stay draft), high for
@@ -418,11 +419,13 @@ def orca(*args, timeout=120):
 
 def primary_agent(agents):
     """The live session to show for a workspace. A completed review may be newer than its still-running parent. An
-    agent outside Greenlight (external.py) shows only when none of its own is active there."""
+    agent outside Greenlight (external.py) shows only when none of its own is active there. Among idle ones, the newest
+    session (the last dispatch), not the last redraw: an old session's status line repaints too, and its stale question
+    or screen must not stand for the worktree."""
     def _key(a):
         active = a.get("state") in ("working", "waiting")
         # Active panes tie-break on stable runStartedAt rather than updatedAt (window_activity redraws ping-pong).
-        ts = (a.get("runStartedAt") if active else None) or a.get("updatedAt") or a.get("stateStartedAt") or 0
+        ts = (a.get("runStartedAt") if active else a.get("createdAt")) or a.get("updatedAt") or a.get("stateStartedAt") or 0
         return (active, not a.get("external"), ts, str(a.get("handle") or ""))
     return max(agents or [{}], key=_key)
 
@@ -3349,8 +3352,27 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
              for p, d in [(prev_rows.get(r["id"]), r["forge"] in down)]]
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
+    after_holds(rows)
     scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
     scanner.campaigns = (camps, rows, prev_list)
+    return rows
+
+
+def after_holds(rows):
+    """A goal that says "(after #N)", "after #N merges" or "land #N first": while #N is another workspace's open MR in the same
+    repo, the row waits on it (owner dependency): nothing dispatched, and no "a dispatch didn't move it" question. Once #N
+    merges (or its workspace is gone) the row goes on as its steps say. An agent at work here is left alone."""
+    open_mrs = {(r.get("project"), (r.get("mr") or {}).get("iid")): r for r in rows if (r.get("mr") or {}).get("state") == "opened"}
+    for r in rows:
+        nxt = r.get("next") or {}
+        if nxt.get("owner") in (None, "done", "parked", "working"):
+            continue
+        for m in AFTER_RE.finditer(r.get("goal") or ""):
+            n = int(next(g for g in m.groups() if g))
+            if (dep := open_mrs.get((r.get("project"), n))) is not None and dep is not r:
+                r["next"] = {**nxt, "owner": "dependency", "cmd": None,
+                             "action": f"waiting on {ref(r.get('forge'), n)} to merge first (the goal says after {ref(r.get('forge'), n)})"}
+                break
     return rows
 
 

@@ -13,6 +13,7 @@ config.json "full_send": {"model": "claude-opus-5-5", "effort": "high"}: the mod
 routing takes (claude-*, gpt-*, gemini-*, `codex:…`); it runs the coding agents dispatched in full-send workspaces
 (ahead of config routing and the prompt picks) and answers Chief's calls for them (decide.py, in place of System One).
 Joining turns Steward mode on (the drift guard and diff re-review); leaving restores what Steward was before.
+A member stacked on another open MR of yours brings that base in too (bases_to_join, each scheduled tick).
 Its fixes push unattended (dash.FULL_SEND_AUTO), Chief confirms a head change (still re-reviewed), and an uncertain verify's
 provable gaps go back to the builder once (orchestrate.fullsend_triage); SKILL.md "Full send" lists what stays the user's.
 """
@@ -148,6 +149,24 @@ def prune(rows):
         if gone:
             _write(FILE, data)
     return gone
+
+
+def bases_to_join(rows):
+    """[(base row, member row)]: an open MR of yours that a member's MR is stacked on (its target is the base's branch), not in
+    full send itself. The member can't land until its base does, so a base left out parks the whole stack on the user."""
+    def open_mine(r):
+        mr = r.get("mr") or {}
+        return mr.get("state") == "opened" and mr.get("role") == "author" and r.get("path")
+    by_branch = {(r.get("project"), _branch(r)): r for r in rows if open_mine(r)}
+    out, seen = [], set()
+    for r in rows:
+        if (r.get("mr") or {}).get("state") != "opened" or not is_member(r):
+            continue
+        b = by_branch.get((r.get("project"), (r["mr"].get("target_branch") or "").removeprefix("refs/heads/")))
+        if b is not None and b is not r and norm(b["path"]) not in seen and not is_member(b):
+            seen.add(norm(b["path"]))
+            out.append((b, r))
+    return out
 
 
 def conf():

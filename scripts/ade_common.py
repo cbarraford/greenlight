@@ -480,7 +480,8 @@ def agent_state(lines, agent=""):
     h = screen_state(ls)
     if ls and h["state"] not in ("unsent_draft", "waiting_for_user", "working", "logged_out", "rate_limited", "stuck_looping"):  # observable gates cannot be released by a model
         r = decide.choice("\n".join(ls), QUESTION, STATES, context=f"The agent is {agent}." if agent else "")
-        if r["provider"] != "local" and r["confidence"] >= 0.7:
+        invented = r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
+        if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
     if h["state"] == "unsent_draft":
         h["draft"] = draft(ls)

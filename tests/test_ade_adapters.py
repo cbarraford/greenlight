@@ -872,3 +872,13 @@ def test_greenlight_scan_and_orchestrate_recognize_basement_agent(gl_home):
         # active_agent_blocks(rate_limit_handoff=True): unblocks when screen shows rate limit
         screens["%7"] = "You've hit your usage limit. Try again later.\n"
         assert orchestrate.active_agent_blocks(live, row, rate_limit_handoff=True) is False
+
+
+def test_basement_panes_carry_their_session_start():
+    """A pane's session start (#{session_created}) rides along: redraws move `at`, never `created`; old 5/6-field rows still parse."""
+    rows = ["\t".join(["%9", "mc-old", "/w/a", "✳ Claude", "1700009", "claude", "1600000"]),
+            "\t".join(["%1", "mc-a", "/w/a", "✳ Claude", "1700000"])]
+    with mock.patch.object(ade_basement, "tmux", return_value="\n".join(rows) + "\n"):
+        got = {p["handle"]: p for p in ade_basement.panes()}
+    assert got["%9"]["created"] == "1600000" and got["%9"]["at"] == "1700009"
+    assert got["%1"]["created"] == "" and got["%1"]["cmd"] == ""

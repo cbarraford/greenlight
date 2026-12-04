@@ -705,6 +705,11 @@ _fs = {m["kind"]: m for m in dash.moves(mine, full_send=True)}
 assert _fs["conflicts"]["auto"].startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease") and _fs["ci"]["auto"].startswith(dash.AUTO_HEAD + "You have my OK")
 assert _fs["threads"]["auto"].startswith(dash.AUTO_HEAD + "Push, post your replies")
 assert not any("until I say so" in m["auto"] or "When I say so" in m["auto"] for m in _fs.values() if m["kind"] in ("conflicts", "ci", "threads")), _fs
+# a red job that isn't the diff's: full send may rebase or retry once, where the dashboard's own run may not retry at all
+assert "retry only the failed jobs, once" in _fs["ci"]["auto"] and "--force-with-lease" in _fs["ci"]["auto"], _fs["ci"]["auto"]
+assert "don't retry jobs" not in _fs["ci"]["auto"] and "Retry a flaky job only when I say so" not in _fs["ci"]["auto"]
+_ci = {m["kind"]: m for m in dash.moves(mine)}["ci"]
+assert "retry only the failed jobs" not in str(_ci.get("auto") or "") + _ci["prompt"]
 assert dash.moves(vrow, full_send=True)[0]["auto"].startswith(dash.AUTO_HEAD + "Run the verification, save its evidence, and record")
 assert not any("auto" in m for m in dash.moves({**mine, "goal": "fix it (hold)"}, full_send=True))  # a held goal still never runs unattended
 # Merge: greenlight's own cmd, pinned to the head it saw; then the snapshot says merged so the card stops offering it
