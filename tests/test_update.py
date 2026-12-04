@@ -326,6 +326,10 @@ def test_deploy_brings_a_copy_up_to_its_source_and_keeps_its_own_files(env):
     assert (env["skill"] / "design.html").exists() and not (env["skill"] / "memory").exists() and not (env["skill"] / ".git").exists()
     assert (env["skill"] / "GEMINI.md").is_symlink() and (env["skill"] / "GEMINI.md").read_text() == "# agents\n"
     assert update.deploy(wait=1)["did"] == "current"
+    (src / "SKILL.md").write_text("# skill v2\n")  # the next deploy: GEMINI.md is already a link in the copy
+    subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester", "commit", "-qam", "v2"], check=True)
+    assert update.deploy(wait=1)["did"] == "deployed" and (env["skill"] / "SKILL.md").read_text() == "# skill v2\n"
+    assert (env["skill"] / "GEMINI.md").is_symlink()
 
 
 def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
