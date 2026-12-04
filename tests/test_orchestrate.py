@@ -580,6 +580,54 @@ assert orchestrate.plan([exhausted], {"exhausted": exhausted_card})[0]["do"] == 
 exhausted_card["forks"]["ci_green@abc"] = {"choice": "ask the user", "done": True, "provider": "user"}
 assert orchestrate.plan([exhausted], {"exhausted": exhausted_card})[0]["do"] != "dispatch"
 assert orchestrate.failed_dispatches(exhausted, exhausted_card | {"dispatches": [{"sig": "ci_green@abc", "agent": "launch pending", "step": "ci_green", "ts": 1, "pending": True}]}) is None
+
+
+# #367: a verifier fails 67a22ad1, the builder's fix pushes 295636d5; its re-verify is the loop moving, not a third stuck dispatch
+def verified_row(name, sha, iid):
+    v = greenlight.verify_status("octo/app", iid, sha)
+    r = row(name, step="verified", action="Verify changes end to end", sha=sha, mrx={"iid": iid, "verify": v})
+    return orchestrate.keyed([r])[0]
+
+
+def launch(r, ts):
+    s = orchestrate.sig(r)
+    with mock.patch.object(orchestrate.time, "time", return_value=ts):
+        orchestrate.record_dispatch(r, s)
+        assert orchestrate.record_dispatch(r, s, agent="claude")
+    return s
+
+
+T0 = int(time.time()) - 7200
+v1 = verified_row("verify-loop", "67a22ad1", 367)
+assert launch(v1, T0) == "verified@67a22ad1"
+greenlight.verify_record("octo/app", 367, "fail", sha="67a22ad1", summary="Cancel leaves the dialog dirty",
+                         defects=["Cancel leaves the dialog dirty"], trigger_microtick=False)
+v2 = verified_row("verify-loop", "67a22ad1", 367)
+assert v2["mr"]["verify"]["phase"] == "fix" and orchestrate.plan([v2], {})[0]["do"] == "dispatch"
+assert launch(v2, T0 + 1680) == "verified-fix@67a22ad1"
+v3 = verified_row("verify-loop", "295636d5", 367)  # the fix landed: a fresh verifier's turn
+loop_card = ws_state.load(v3["card"])
+assert [d["sig"] for d in loop_card["dispatches"]] == ["verified-fix@67a22ad1", "verified@67a22ad1"]
+assert orchestrate.fork(v3, loop_card) is None and orchestrate.plan([v3], {})[0]["do"] == "dispatch"
+assert orchestrate.failed_dispatches(v3, loop_card) is None  # the fixer's push is no failed approach
+assert ws_state.stage_attempts(loop_card, v3) is None  # nor "Failed 2× on this step" on the dashboard
+assert orchestrate.failed_dispatches(v2, ws_state.load(v2["card"]) | {"dispatches": loop_card["dispatches"][1:]}) is None  # nor its verdict
+for n, sha in ((2, "295636d5"), (3, "3a3a3a3a")):  # VERIFY_MAX_ROUNDS still bounds the loop: the third failed round is the user's
+    greenlight.verify_record("octo/app", 367, "fail", sha=sha, defects=["still dirty"], trigger_microtick=False)
+    assert greenlight.verify_status("octo/app", 367, sha)["phase"] == ("fix" if n < 3 else "escalated")
+assert greenlight._check_verify("octo/app", {"iid": 367, "sha": "3a3a3a3a"})[0] == "me"
+# a truly stuck step still forks: two verifiers on moving commits that never recorded a verdict
+s1 = verified_row("verify-stuck", "aaa1111", 368)
+launch(s1, T0)
+s2 = verified_row("verify-stuck", "bbb2222", 368)
+assert orchestrate.plan([s2], {})[0]["do"] == "dispatch"
+launch(s2, T0 + 1800)
+s3 = verified_row("verify-stuck", "ccc3333", 368)
+stuck_act = orchestrate.plan([s3], {}, judge=False)[0]
+assert stuck_act["do"] == "fork" and "2 dispatches for step verified haven't passed it" in stuck_act["why"], stuck_act
+assert ws_state.stage_attempts(ws_state.load(s3["card"]), s3)["stuck"]
+# and so does a fixer that pushed nothing: the same situation again
+assert "didn't move it" in orchestrate.fork(v2, ws_state.load(v2["card"]))
 print("plan ok")
 
 # ---- act: templated dispatch with the card, failover on a usage limit, forks to decide.py

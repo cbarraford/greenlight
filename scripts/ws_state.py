@@ -1205,6 +1205,22 @@ def attempt_sig(row, sha=None):
     return f"{step}@{s or ''}"
 
 
+def moved_on(d, row, dispatches=()):
+    """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
+    recorded (the receipt is at its commit, or a fix for that commit followed) or a fixer whose commit landed (the head moved off it).
+    VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch, whatever the commit."""
+    kind, _, at = str(d.get("sig") or "").partition("@")
+    mr = row.get("mr") or {}
+    head, v = mr.get("sha") or "", mr.get("verify") or {}
+    same = lambda a, b: bool(a and b) and (a.startswith(b) or b.startswith(a))  # noqa: E731 - a short sha names its commit too
+    if kind == "verified-fix":
+        return bool(at and head) and not same(at, head)
+    if kind == "verified" and at:
+        return (bool(v.get("verdict")) and same(at, v.get("sha") or "") and int(v.get("ts") or 0) >= int(d.get("ts") or 0)
+                or any(x.get("sig") == f"verified-fix@{at}" for x in dispatches))
+    return False
+
+
 def local_work(path, mr_sha=""):
     """Check whether a worktree has uncommitted files or unpushed local commits."""
     if not path:
@@ -1310,7 +1326,7 @@ def stage_attempts(card, row, *, check_local=False):
     mr = row.get("mr") or {}
     mr_iid, sha = mr.get("iid"), mr.get("sha") or ""
     cur_sig = attempt_sig(row, sha)
-    matching = _matching_attempts(card, step, mr_iid, cur_sig)
+    matching = [d for d in _matching_attempts(card, step, mr_iid, cur_sig) if not moved_on(d, row, card.get("dispatches") or [])]
     ag_state = (row.get("agent") or {}).get("state") or "none"
     failed = matching[1:] if ag_state in ("working", "waiting") else matching
     if not failed:
