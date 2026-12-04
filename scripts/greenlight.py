@@ -1235,15 +1235,19 @@ def waivable(defects, unproven):
 
 
 def _note_line(x):
-    """A defect or gap as one line: a grade file may hold {severity, location, description, cause, repro, fix} objects, not
-    strings. Verifiers name the text description, summary or problem, and the place location or file."""
+    """A defect or gap as one line: a grade file may hold objects, not strings, and each verifier picks its own keys.
+    `severity: text (place) — key: value …`: text is the first of description/summary/problem/title/what, and every
+    other non-blank field follows, so nothing (repro, expected/actual, introduced) is lost. No text: the object's JSON."""
     if not isinstance(x, dict):
         return str(x or "").strip()
-    body = next((s for k in ("description", "summary", "problem") if (s := str(x.get(k) or "").strip())),
-                None) or json.dumps(x, sort_keys=True)
-    where = x.get("location") or x.get("file")
-    return " ".join(p for p in (x.get("severity") and f"{x['severity']}:", body, where and f"({where})",
-                                *(x.get(k) and f"— {k}: {x[k]}" for k in ("cause", "repro", "fix"))) if p)
+    f = {k: v.strip() if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for k, v in x.items() if v is not None}
+    f = {k: v for k, v in f.items() if v}
+    body = next((f.pop(k) for k in ("description", "summary", "problem", "title", "what") if k in f), None)
+    if body is None:
+        return json.dumps(x, sort_keys=True)
+    sev = f.pop("severity", None) or f.pop("sev", None)
+    where = f.pop("location", None) or f.pop("file", None)
+    return " ".join(p for p in (sev and f"{sev}:", body, where and f"({where})", *(f"— {k}: {v}" for k, v in f.items())) if p)
 
 
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
