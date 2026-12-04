@@ -332,9 +332,8 @@ def brief(r, card, handoff=""):
             extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
             if v.get("push"):
                 import dash  # noqa: PLC0415
-                extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
-                          "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and report it. "
-                          "A fresh verifier checks the new head. Don't record a verdict yourself.")
+                extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE}"
+                          " A fresh verifier checks the new head. Don't record a verdict yourself.")
             else:
                 extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
@@ -452,7 +451,7 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
 def local_ahead(r):
     """(commits, clean) when the workspace's branch is strictly ahead of the PR head, else None (at it, behind, diverged,
     or the head isn't here). A verifier pinned to the PR head can't see those commits, so they're pushed first.
-    Clean means no uncommitted edits to tracked files: those may be work in progress, so neither runs."""
+    Clean is the push gate's own test, untracked files included: anything else may be work in progress, so neither runs."""
     path, sha = r.get("path"), (r.get("mr") or {}).get("sha")
     if not path or not sha or not os.path.isdir(path):
         return None
@@ -461,18 +460,18 @@ def local_ahead(r):
         n = git("rev-list", "--count", f"{sha}..HEAD")
         if n.returncode or not int(n.stdout) or git("merge-base", "--is-ancestor", sha, "HEAD").returncode:
             return None
+        st = git("status", "--porcelain", "--untracked-files=all")  # as audit.py's push gate
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    import local_gates  # noqa: PLC0415
-    return int(n.stdout), local_gates.dirty(path) is False
+    return int(n.stdout), st.returncode == 0 and not st.stdout.strip()
 
 
 def may_push(r):
-    """Whether greenlight may send the builder to push unattended: not when the goal says hold, nor when the repo's
-    Auto-run picked "Stop before push" for a fix or "Report only" for verification. Then the verifier checks the PR head."""
+    """Whether greenlight may send the builder to push unattended: not when the repo's Auto-run picked "Stop before push"
+    for a fix or "Report only" for verification; then the verifier checks the PR head. A hold stops the merge, not this."""
     import dash  # noqa: PLC0415
     picked = dash.autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
-    return not held(r) and not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
+    return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
 
 
 def as_push_turn(r, n):

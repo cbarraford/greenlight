@@ -767,8 +767,9 @@ def test_local_ahead_is_strict(branch):
     (branch / "scripts" / "tool.py").write_text("x = 3\n")
     assert orchestrate.local_ahead(r) == (1, False)  # a tracked edit is work in progress
     _git(branch, "checkout", "-q", "--", ".")
-    (branch / "scratch.txt").write_text("report\n")
-    assert orchestrate.local_ahead(r) == (1, True)  # an untracked file isn't: the gate itself says if it's in the way
+    (branch / "scratch.txt").write_text("new work\n")
+    assert orchestrate.local_ahead(r) == (1, False)  # nor is a new file not yet added: the push gate refuses it too
+    (branch / "scratch.txt").unlink()
     assert orchestrate.local_ahead({**r, "mr": {**r["mr"], "sha": "0" * 40}}) is None  # the head isn't here
     _git(branch, "reset", "-q", "--hard", "HEAD~2")
     assert orchestrate.local_ahead(r) is None  # behind the PR head
@@ -790,14 +791,14 @@ def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(branch, gl_home,
     assert ws_state.load("v")["dispatches"][0]["agent"] == "claude"
 
 
-def test_verified_dispatch_under_hold_verifies_the_pr_head_without_pushing(branch, gl_home, monkeypatch):
+def test_verified_dispatch_under_hold_still_pushes_first(branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = {**_row(branch), "goal": "Merge #1: tool (hold)"}
     assert orchestrate.held(r)
     _commit_ahead(branch)
     ws_state.observe(r)
-    out, launched = _act_verified(r)
-    assert launched and "independent verifier" in launched[0][1] and "Push 1 local commit" not in out[0], out
+    out, launched = _act_verified(r)  # a hold stops the merge; the verifier still needs the commits on the PR
+    assert launched and "Push 1 local commit" in out[0], out
 
 
 @pytest.mark.parametrize("picked", [{"verify": 0}, {"ci": 0}])
