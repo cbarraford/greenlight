@@ -927,7 +927,8 @@ final class Voice: NSObject, ObservableObject {
         if move { moveIfIdle() }
     }
     /// Clear or a project switch: a call still waiting for your words isn't the new conversation's (it closes), nor are the words.
-    func dropPending() { asking.forEach { endCall($0, move: false) }; heard = "" }
+    /// GPT-Live and Gemini Live only: Apple's speech keeps its half-heard turn, as before.
+    func dropPending() { guard isLive else { return }; asking.forEach { endCall($0, move: false) }; heard = "" }
     /// Turns went without an answer (Clear, a project switch, "stop"): their calls close now, and a move that waited on them can go.
     /// A cleared turn's lines still waiting are its last: they close its call.
     func turnsGone() {

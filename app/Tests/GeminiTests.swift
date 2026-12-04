@@ -672,6 +672,10 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     spin(1.5)
     let pendingDropped = ids(n) == ["call_W5/SILENT/last"] && chief.isEmpty && c.queue.isEmpty && c.run == nil && v.heard.isEmpty
     check("gemini: Clear closes a call still waiting for its hand-off; nothing goes to Chief (\(ids(n)), \(chief.count) to Chief, heard \(v.heard))", pendingDropped)
+    let apple = Core()  // Apple's speech: Clear leaves its half-heard turn alone
+    apple.voice.on = true; apple.voice.heard = "half a sen"
+    apple.clear()
+    check("voice: Clear with Apple's speech keeps the half-heard turn (\(apple.voice.heard))", apple.voice.heard == "half a sen")
 
     // Google cancels a finished turn's call while its last batch waits on the cue, and the cue never comes: the next turn isn't held up
     n = fake.seen.frames.count
