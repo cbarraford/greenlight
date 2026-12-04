@@ -783,8 +783,8 @@ extension UITestServer {
     /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents, the orb's
     /// click, a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
     func press(_ step: String, app: App) -> String? {
-        func key(_ c: String, _ code: UInt16) {
-            guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: 0,
+        func key(_ c: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = [.command, .shift]) {
+            guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods, timestamp: 0, windowNumber: 0,
                                            context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code) else { return }
             _ = NSApp.mainMenu?.performKeyEquivalent(with: e)
         }
@@ -799,6 +799,7 @@ extension UITestServer {
         case "palette:basement": app.executePaletteAction(.appAction(id: "goBasement"))
         case "palette:center": app.executePaletteAction(.appAction(id: "goCenter"))
         case "queue": key("U", 32)  // ⌘⇧U: Window › Decision Queue
+        case "reload": key("r", 15, .command)  // ⌘R: Window › Reload Dashboard
         case "glance": openGlance(app)
         case "keys": app.window.makeFirstResponder(app.fluid)  // Center's page takes the keys back natively, as show() hands them over
         default: return pressMore(step, app: app)

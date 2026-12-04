@@ -1244,7 +1244,17 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, 520]);
     assert.ok(await p2.evaluate(() => document.querySelector(".fspb").clientHeight) >= 160, "the picked log has no room for its entries");
     assert.equal(await p2.locator(".fspb .fsstat .fsfilt").count(), 1, "the stats and filter sit above the log's scroll");
-    assert.ok(await p2.evaluate(() => { const pb = document.querySelector(".fspb"); pb.scrollTop = pb.scrollHeight; const b = pb.getBoundingClientRect(), l = [...document.querySelectorAll(".fspb .fse")].pop().getBoundingClientRect(); return l.bottom <= b.bottom + 1 && l.top >= b.top }), "the oldest move can't be scrolled to");  // set the scroll, not a wheel: a wheel can miss a fresh page, or scroll a log the resize re-render then swaps out
+    await p2.waitForTimeout(150);  // the resize's re-render (60 ms) first: a wheel before it scrolls a log that's then swapped out
+    const pbBox = await box(".fspb", p2); await p2.mouse.move(pbBox.x + pbBox.width / 2, pbBox.y + pbBox.height / 2);
+    for (let i = 0; i < 40 && await p2.evaluate(() => { const pb = document.querySelector(".fspb"); return pb.scrollTop + pb.clientHeight < pb.scrollHeight - 1 }); i++) {
+      await p2.mouse.wheel(0, 120); await p2.waitForTimeout(30);  // the user's wheel, down to the oldest move
+    }
+    assert.ok(await p2.evaluate(() => { const pb = document.querySelector(".fspb"), b = pb.getBoundingClientRect(), l = [...document.querySelectorAll(".fspb .fse")].pop().getBoundingClientRect(); return pb.scrollTop > 0 && l.bottom <= b.bottom + 1 && l.top >= b.top }), "the wheel can't reach the oldest move");
+    const wheeled = await p2.evaluate(() => document.querySelector(".fspb").scrollTop);
+    await p2.click(tog); await p2.click(tog);  // fold and open it again by mouse: back where the wheel left it
+    assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), wheeled, "folding lost the wheel's place");
+    await p2.evaluate(([s, w]) => mc.update({...s, ts: w, pucks: s.pucks.map(p => ({...p, sig: p.sig + "w"}))}), [s, 521]);
+    assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), wheeled, "a refresh lost the wheel's place");
     await p2.hover(tog); assert.equal(await p2.getAttribute(tog, "title"), "Hide the log");
     await p2.click(tog); assert.equal(await p2.getAttribute(tog, "title"), "Show the log", "folded, its tooltip still says Hide");
     await p2.click(tog);
@@ -1254,6 +1264,12 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
       assert.ok(Math.abs(l2.width - v2.width) < 1 && Math.abs(l2.y + l2.height - (v2.y + v2.height)) < 1, `at ${w}px the log isn't along the bottom`);
       assert.ok(await p2.evaluate(() => [".fsv", ".fslog", ".fsph"].every(q => { const e = document.querySelector(q); return e.scrollWidth <= e.clientWidth })), `at ${w}px it runs past the edge`);
     }
+    const long = "plan-c-" + "really-long-workspace-name-".repeat(5);  // a long name at the narrowest: its header cuts it, the actions stay in
+    await p2.evaluate(([s, n]) => mc.update({...s, ts: 600, pucks: s.pucks.map(p => p.name === "plan-c" ? {...p, name: n, sig: p.sig + "n"} : p)}), [s, long]);
+    await p2.click(`.fsrow[data-fs='${long}']`);
+    assert.equal(await p2.textContent(".fslog h3"), long);
+    assert.ok(await p2.evaluate(() => { const ph = document.querySelector(".fsph"), b = ph.getBoundingClientRect(), t = document.querySelector(".fstog span");
+      return ph.scrollWidth <= ph.clientWidth && t.scrollWidth > t.clientWidth && ["#fs-pret", "#fs-close"].every(q => document.querySelector(q).getBoundingClientRect().right <= b.right + 1) }), "a long name pushes the log's header past its edge, or isn't cut");
     assert.deepEqual(p2._errs, []);
   } finally { await p2.close() }
 });

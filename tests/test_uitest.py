@@ -855,6 +855,100 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     print("ok  the floor bar's way down after a refresh with the keys in the composer: the Basement follows the ring")
 
 
+FS_TOG = "document.getElementById('fs-logtog')"
+
+
+def fs_folded(ui1: uitest.UITestSession) -> bool | None:
+    """The Full send log's fold, as its toggle and body both say it (None: they disagree)."""
+    r = ui1.eval("dashboard", f"[{FS_TOG}.getAttribute('aria-expanded'), document.getElementById('fslog-b').hidden]")["result"]
+    return {("false", True): True, ("true", False): False}.get(tuple(r))
+
+
+def fs_click(ui1: uitest.UITestSession, folded: bool) -> None:
+    """A real click on the log's toggle, until it reads `folded` (a click as the view lands can hit the page it replaces)."""
+    for _ in range(3):
+        if fs_folded(ui1) is folded:
+            return
+        assert ui1.native_click("dashboard", "#fs-logtog")["ok"]
+        time.sleep(0.3)
+    assert fs_folded(ui1) is folded, f"a click didn't {'fold' if folded else 'open'} the log"
+
+
+def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Full send's log panel along the bottom (fsLog), in the real WKWebView: a real click folds and opens it; Tab reaches
+    its toggle (with Full Keyboard Access, `ui1`'s launch argument), and Return and Space open and fold it with the keys
+    kept; a refresh keeps the fold and the keys where they were (the page, or the chat composer); ⌘R's reload brings it
+    back folded. With the Decision Queue open a refresh takes the composer's keys in every view, on main too: not this one's. The toggle's own focus across a refresh is test_dashboard.cjs's:
+    a --uitest instance is never the active app (document.hasFocus() is false), so renderMain restores no #main focus here."""
+    be_on(ui1, True, "up")
+    home = Path(ui1.ping()["greenlightHome"])
+    name, path, branch = ui1.eval("dashboard", "[ui.raw.pucks[0].name, ui.raw.pucks[0].path, ui.raw.pucks[0].branch || '']")["result"]
+    fs = home / "fullsend.json"  # the fixture's workspace handed to Chief, as fullsend.py keeps it: every rescan reads it
+    fs.write_text(json.dumps({"members": {path: {"name": name, "card": name, "since": time.time() - 7200, "branch": branch}}}))
+
+    def refreshed() -> None:  # a rescan: the snapshot's renderMain, the log rebuilt
+        ui1.eval("dashboard", "(() => { document.querySelector('.fsv').__old = 1; return true })()")
+        assert ui1.action("rescan")["ok"]
+        ui1.wait_for("dashboard", "Boolean(document.querySelector('.fsv') && !document.querySelector('.fsv').__old)", timeout=10)
+        time.sleep(0.5)
+
+    try:
+        assert ui1.action("rescan")["ok"]
+        ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=10)
+        assert ui1.native_click("dashboard", "#bar .seg button[data-view=fullsend]")["ok"]
+        ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
+        fs_click(ui1, False)  # an earlier run's fold: start open
+        for look in ("light", "dark"):
+            ui1.action("setAppearance", mode=look)
+            time.sleep(0.4)
+            for folded in (False, True):
+                fs_click(ui1, folded)
+                shot = shot_dir / f"fullsend-panel-{'folded' if folded else 'open'}-{look}.png"
+                assert ui1.screenshot(shot, window="dashboard")["ok"]
+                assert_png(shot)
+        ui1.action("setAppearance", mode="system")
+        fs_click(ui1, False)
+        fs_click(ui1, True)
+        assert ui1.state()["keys"] == "page"
+        print("ok  real clicks open and fold Full send's log")
+
+        for _ in range(40):  # Tab to it, as Full Keyboard Access lets a keyboard user (a Mac button never takes the keys on a click)
+            if ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog":
+                break
+            assert ui1.key("dashboard", "tab")["ok"]
+        assert ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog", "Tab never reaches the log's toggle"
+        for k, folded in (("return", False), ("space", True)):
+            assert ui1.key("dashboard", k)["ok"]
+            ui1.wait_for("dashboard", f"{FS_TOG}.getAttribute('aria-expanded') === {str(not folded).lower()!r}", timeout=5)
+            assert fs_folded(ui1) is folded and ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog", f"{k}: the keys left the toggle"
+            print(f"ok  native {k} {'folds' if folded else 'opens'} the log; the keys stay on its toggle")
+        refreshed()
+        assert fs_folded(ui1) is True and ui1.state()["keys"] == "page", "a refresh opened the folded log, or took the page's keys"
+        print("ok  refresh with the page's keys: still folded, the keys still the page's")
+
+        composer_keys(ui1)
+        refreshed()
+        for settle in ("at once", "settled"):
+            assert ui1.state()["keys"] == "text", f"a refresh took the keys out of the composer ({settle})"
+            time.sleep(0.5)
+        assert fs_folded(ui1) is True
+        print("ok  refresh in Full send with the keys in the composer: they stay there")
+
+        press(ui1, "keys")
+        ui1.eval("dashboard", "(() => { document.querySelector('.fsv').__old = 1; return true })()")
+        press(ui1, "reload")  # ⌘R: Window › Reload Dashboard
+        ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog') && !document.querySelector('.fsv').__old)", timeout=15)
+        assert fs_folded(ui1) is True, "a reload opened the folded log"
+        print("ok  ⌘R reloads Center on Full send with the log still folded")
+        fs_click(ui1, False)
+    finally:
+        fs.unlink(missing_ok=True)
+        ui1.action("setAppearance", mode="system")
+        ui1.eval("dashboard", "(() => { if (ui.dq?.open) dqClose(true); return mc.paletteAction('view', 'overview') })()")
+        assert ui1.action("rescan")["ok"]
+        ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -1215,6 +1309,13 @@ def main() -> None:
     time.sleep(0.5)
     assert not root_1.exists() and not root_2.exists(), f"leaked uitest tempdirs: {root_1.exists()}, {root_2.exists()}"
     print("ok  isolated tmux servers, child processes & temp directories cleaned up")
+
+    # 8. Full send's log panel by mouse and keyboard, in an instance with Full Keyboard Access (Tab reaches buttons)
+    with uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2"]) as ui3:
+        assert ui3.action("floor", to="center")["ok"]
+        ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+        verify_fullsend_panel(ui3, shot_dir)
+        assert_clean_web(ui3, "ui3")
     print("all uitest checks passed")
 
 
