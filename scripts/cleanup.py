@@ -404,13 +404,14 @@ def scan():
     def one(w):
         repo = repos.get(w["repoId"])
         tip = git(w["path"], "rev-parse", "HEAD", check=False) if os.path.isdir(w["path"]) else ""
+        ew = w | {"shell_busy": bool(shells & set(w.get("ids") or [w["id"]]))}  # evaluate() sets merged_at on this copy
         try:
-            verdict, reason = evaluate(w | {"shell_busy": bool(shells & set(w.get("ids") or [w["id"]]))}, repo, busy) if repo else ("skip", "unknown repo")
+            verdict, reason = evaluate(ew, repo, busy) if repo else ("skip", "unknown repo")
         except Exception as e:
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
                 "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
-                "verdict": verdict, "reason": reason, "merged_at": w.get("merged_at")}
+                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at")}
 
     with ThreadPoolExecutor(8) as ex:
         return list(ex.map(one, wts))
