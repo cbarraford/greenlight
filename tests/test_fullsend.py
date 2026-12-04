@@ -571,7 +571,8 @@ def test_tick_triage_runs_on_the_full_send_model_and_hands_the_row_to_the_builde
 
 def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> None:
     """The conflicts prompt's "until I say so" stopped every full-send rebase before its push: a member's dispatch gets the
-    unattended variant (with no autorun.json), and a non-member's keeps the prompt as the dashboard shows it."""
+    unattended variant (with no autorun.json). A non-member's dispatch pushes via the gate too (orchestrate._fix_prompt, #351),
+    deferring to the gate's note; only a member's gets the top gate's own "Then:" wording."""
     wt = tmp_path / "wt7"
     wt.mkdir()
     r = _row(str(wt), step="no_conflicts")
@@ -579,7 +580,8 @@ def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> N
     r["next"] = {"step": "no_conflicts", "owner": "agent", "action": "Rebase Branch (merge conflicts)", "cmd": None}
     ws_state.observe(r)
     plain = orchestrate.brief(r, ws_state.load("ws-7"))
-    assert "until I say so" in plain and dash.AUTO_HEAD not in plain
+    assert plain.startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease"), plain[:300]
+    assert "When I say so" not in plain and "Then: run" not in plain and dash.DEFER + " run" in plain
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     auto = orchestrate.brief(r, ws_state.load("ws-7"))
     assert auto.startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease"), auto[:300]

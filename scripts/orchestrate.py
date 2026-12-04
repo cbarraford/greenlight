@@ -303,7 +303,7 @@ def brief(r, card, handoff=""):
     body = None
     if (kind := FIX_KIND.get(nxt["step"])) and mr:
         import dash  # noqa: PLC0415 - the dashboard's own buttons' prompts, the user's per-repo ones included
-        body = next((m.get("auto") or m["prompt"] for m in dash.moves(r, full_send=fullsend.is_member(r)) if m["kind"] == kind), None)
+        body = next((_fix_prompt(r, m) for m in dash.moves(r, full_send=fullsend.is_member(r)) if m["kind"] == kind), None)
         if body is not None and nxt.get("cascade") == "rebase":
             body = f"Stack cascade rebase: {nxt['action']}\nRun that rebase command (do not merge) so the merged parent's commits are dropped cleanly.\n\n{body}"
     if body is None:
@@ -330,7 +330,13 @@ def brief(r, card, handoff=""):
             extra += "".join(f"\nVerification defect: {d}" for d in (v.get("defects") or [])[:10])
             extra += "".join(f"\nCould not prove: {u}" for u in (v.get("unproven") or [])[:10])
             extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
-            extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
+            if v.get("push"):
+                import dash  # noqa: PLC0415
+                extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
+                          "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and report it. "
+                          "Then stop: a fresh verifier checks the new head. Don't record a verdict yourself.")
+            else:
+                extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
                             lifecycle=doc.get("file") or "(no MR: free-form goal)", custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
@@ -346,6 +352,27 @@ def brief(r, card, handoff=""):
                  f"> {q}\nIf the user's answer isn't in this brief, ask it again and stop; don't guess.")
     return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
+
+
+NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
+                  "The note above says what you may push, post or resolve; nothing else until I say so."),
+                 ("When I say so: run", "Skip any step below the note above rules out (it wins over this paragraph): run"))
+
+
+def _fix_prompt(r, m):
+    """A fix move's prompt for an unattended dispatch: the Auto-run gate the user picked for it (even "Stop before push"),
+    else Auto-run's push gate, unless the goal says hold. The bundled prompt's own "don't push until I say so" lines
+    defer to a push gate: left in, they kept fixes local, and the verifier after them found the PR head behind.
+    Your per-repo prompt (~/.greenlight/prompts/<repo>/) is kept as written."""
+    if m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r) or (r.get("mr") or {}).get("role") != "author":
+        return m.get("auto") or m["prompt"]
+    import dash  # noqa: PLC0415
+    g = dash.autorun().get(m.get("repo"), {}).get(m["kind"])  # read here: moves() drops it when an MR title in the goal says "hold"
+    g = g if isinstance(g, int) and 0 <= g < len(dash.AUTO[m["kind"]][1]) else 1
+    text = m.get("auto") or dash.auto_prompt(m["kind"], g, m["prompt"])
+    for old, new in NO_PUSH_LINES if g else ():
+        text = text.replace(old, new)
+    return text
 
 
 def _tryout_prebake_context(r):
@@ -420,6 +447,46 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
     if extra:  # not in the commit, but the gate saw them: a scratch file can be what failed
         res["failed"] = {**res["failed"], "untracked": extra[:10] + (["…"] if len(extra) > 10 else [])}
     return res
+
+
+def local_ahead(r):
+    """(commits, clean) when the workspace's branch is strictly ahead of the PR head, else None (at it, behind, diverged,
+    or the head isn't here). A verifier pinned to the PR head can't see those commits, so they're pushed first.
+    Clean means no edits to tracked files (they may be work in progress, so neither runs). Untracked files alone don't
+    count: a failed local gate's report would otherwise stall it for good; the push turn moves them out or asks."""
+    path, sha = r.get("path"), (r.get("mr") or {}).get("sha")
+    if not path or not sha or not os.path.isdir(path):
+        return None
+    import local_gates  # noqa: PLC0415
+    behind, ahead = map(int, (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "0 0").split())
+    return (ahead, local_gates.dirty(path) is False) if ahead and not behind else None
+
+
+def may_push(r):
+    """Whether greenlight may send the builder to push unattended: not when the repo's Auto-run picked "Stop before push"
+    for a fix or "Report only" for verification; then the verifier checks the PR head. A hold stops the merge, not this."""
+    import dash  # noqa: PLC0415
+    picked = dash.autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
+    return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
+
+
+def dirty_ahead(r, name, n):
+    """Unpushed commits beside tracked edits: neither push nor verify, and ask once, since no dispatch is recorded to notice the stall."""
+    key = f"@stuck:{r['card']}:dirty-ahead"
+    if key not in greenlight.pinged():
+        greenlight.ping(f"{name}: {n} unpushed commit(s) beside uncommitted edits, so greenlight won't push or verify. "
+                        f"{(r.get('mr') or {}).get('web_url') or ''}\nOptions: I'll commit or revert them | leave it",
+                        key=key, ws=[r["id"]], kind="agent-stuck", ask=True)
+    return [f"left {name}: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
+
+
+def as_push_turn(r, n):
+    """The row as the builder's turn to push its n committed commits: no verifier runs on a stale PR head."""
+    mr = r.get("mr") or {}
+    v = {"phase": "fix", "push": n}
+    nxt = {**(r.get("next") or {}), "action": f"Push {n} local commit{'s' * (n != 1)} via the gate (no verifier ran): "
+                                              f"the PR head {(mr.get('sha') or '')[:12]} doesn't have {'them' if n != 1 else 'it'}"}
+    return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
 def as_builder_fix(r, res):
@@ -2068,7 +2135,11 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         gate = None
         tryout_failed: list[str] = []
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
-            if gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
+            if may_push(r) and (ahead := local_ahead(r)):  # unpushed commits: the builder pushes them first
+                if not ahead[1]:
+                    return dirty_ahead(r, name, ahead[0])
+                r = as_push_turn(r, ahead[0])
+            elif gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
                 r = as_builder_fix(r, gate)
             elif prebake := prebake_tryout(r):
                 pb = prebake["bundle"]
