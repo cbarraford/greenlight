@@ -1240,6 +1240,15 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     assert.equal(await p2.textContent(".fslog h3"), "plan-c");
     assert.equal(await p2.getAttribute(tog, "aria-expanded"), "true", "picking a row left its log folded");
     assert.equal(await p2.evaluate(() => localStorage.getItem("fsLog")), "");
+    await p2.setViewportSize({width: 1280, height: 520});  // the app's shortest window: a picked log's stats and filter scroll with it, never starving it
+    await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, 520]);
+    assert.ok(await p2.evaluate(() => document.querySelector(".fspb").clientHeight) >= 160, "the picked log has no room for its entries");
+    assert.equal(await p2.locator(".fspb .fsstat .fsfilt").count(), 1, "the stats and filter sit above the log's scroll");
+    await p2.hover(".fspb"); await p2.mouse.wheel(0, 2000); await p2.waitForTimeout(100);
+    assert.ok(await p2.evaluate(() => { const b = document.querySelector(".fspb").getBoundingClientRect(), l = [...document.querySelectorAll(".fspb .fse")].pop().getBoundingClientRect(); return l.bottom <= b.bottom + 1 && l.top >= b.top }), "the oldest move can't be scrolled to");
+    await p2.hover(tog); assert.equal(await p2.getAttribute(tog, "title"), "Hide the log");
+    await p2.click(tog); assert.equal(await p2.getAttribute(tog, "title"), "Show the log", "folded, its tooltip still says Hide");
+    await p2.click(tog);
     for (const w of [700, 480]) {  // narrow windows: still along the bottom, nothing runs past the edge
       await p2.setViewportSize({width: w, height: 640}); await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, w]);
       const [v2, l2] = [await p2.locator(".fsv").boundingBox(), await p2.locator(".fslog").boundingBox()];
