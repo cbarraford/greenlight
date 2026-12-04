@@ -333,7 +333,7 @@ def brief(r, card, handoff=""):
             if v.get("push"):
                 import dash  # noqa: PLC0415
                 extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
-                          "move them out of the worktree, and if one looks like part of the change, stop and report it. "
+                          "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and report it. "
                           "A fresh verifier checks the new head. Don't record a verdict yourself.")
             else:
                 extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
@@ -356,23 +356,23 @@ def brief(r, card, handoff=""):
 
 NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
                   "The note above says what you may push, post or resolve; nothing else until I say so."),
-                 ("When I say so: run", "When the note above allows it, run"))
+                 ("When I say so: run", "Do only what the note above allows: run"))
 
 
 def _fix_prompt(r, m):
-    """A fix move's prompt for an unattended dispatch. With no Auto-run gate on the move, the bundled prompt says not to
-    push, so the fix stayed local and the verifier after it found the PR head behind: it gets Auto-run's push gate
-    instead, or the gate the user picked (even "Stop before push"), unless the goal says hold. Your per-repo prompt
-    (~/.greenlight/prompts/<repo>/) is kept as written."""
-    if m.get("auto") or m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r):
+    """A fix move's prompt for an unattended dispatch: the Auto-run gate the user picked for it (even "Stop before push"),
+    else Auto-run's push gate, unless the goal says hold. The bundled prompt's own "don't push until I say so" lines
+    defer to a push gate: left in, they kept fixes local, and the verifier after them found the PR head behind.
+    Your per-repo prompt (~/.greenlight/prompts/<repo>/) is kept as written."""
+    if m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r):
         return m.get("auto") or m["prompt"]
     import dash  # noqa: PLC0415
-    g = dash.autorun().get(m["repo"], {}).get(m["kind"])  # moves() drops it when an MR title copied into the goal says "hold"
+    g = dash.autorun().get(m.get("repo"), {}).get(m["kind"])  # read here: moves() drops it when an MR title in the goal says "hold"
     g = g if isinstance(g, int) and 0 <= g < len(dash.AUTO[m["kind"]][1]) else 1
-    text = m["prompt"]  # the bundled prompt's own "don't push" lines defer to the gate instead of contradicting it
+    text = m.get("auto") or dash.auto_prompt(m["kind"], g, m["prompt"])
     for old, new in NO_PUSH_LINES if g else ():
         text = text.replace(old, new)
-    return dash.auto_prompt(m["kind"], g, text)
+    return text
 
 
 def _tryout_prebake_context(r):

@@ -875,12 +875,22 @@ def test_fix_brief_keeps_a_picked_gate_when_the_title_says_hold(branch, gl_home,
     assert "Stop before pushing and wait for me." in text and "You have my OK to push" not in text, text[:300]
 
 
-def test_unattended_fix_brief_defers_the_bundled_dont_push_lines_to_the_gate(branch, gl_home):
+@pytest.mark.parametrize("picked", [{}, {"ci": 1}])  # no gate picked, or "Push the fix" picked
+def test_unattended_fix_brief_defers_the_bundled_dont_push_lines_to_the_gate(branch, gl_home, monkeypatch, picked):
+    monkeypatch.setattr(dash, "autorun", lambda: {"app": picked})
     r = _row(branch, step="ci_green", pipeline="failed")
     ws_state.observe(r)
     text = orchestrate.brief(r, ws_state.load("v"))
-    assert "You have my OK to push" in text and "When the note above allows it, run" in text
+    assert text.count("You have my OK to push") == 1 and "Do only what the note above allows: run" in text
     assert "Don't push, post, resolve or retry anything until I say so." not in text and "When I say so: run" not in text
+
+
+def test_unattended_threads_brief_pushes_but_leaves_posting_to_the_user(branch, gl_home):
+    r = _row(branch, step="threads", todo_threads=["t1: rename x"])
+    ws_state.observe(r)
+    text = orchestrate.brief(r, ws_state.load("v"))
+    assert "Push the fixes, but don't post or resolve anything" in text and "Do only what the note above allows: run" in text
+    assert "When I say so: run" not in text
 
 
 
