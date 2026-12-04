@@ -4106,7 +4106,8 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
 // A refresh meanwhile can't focus() the ring back (that takes the keys natively): it's rung again once they're back.
 // Meanwhile ringNow() is the ring for whoever asks (the floor bar's way down, a page's or a sheet's way back).
 let keysAway = false, ringLater = "";
-addEventListener("blur", () => { keysAway = true });
+function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
+addEventListener("blur", keysLeft);
 addEventListener("focusin", () => { ringLater = "" });  // something else took the focus: the ring isn't waiting any more
 addEventListener("focus", () => {
   const n = ringLater; keysAway = false; ringLater = "";
