@@ -1357,6 +1357,17 @@ def _load_grade_file(path_str):
     return data
 
 
+def _diff_tier(project, iid, sha, workspace=""):
+    """The tier of the verified commit's own diff against origin/main, from its worktree ("" when it can't be read)."""
+    import verify_grade  # noqa: PLC0415
+    path = _workspace_path_for_mr(project, iid, workspace) if sha else ""
+    if not (path and os.path.isdir(path)):
+        return ""
+    p = subprocess.run(["git", "-C", path, "diff", "--name-only", f"origin/main...{sha}"], capture_output=True, text=True, timeout=30)
+    files = [f for f in p.stdout.splitlines() if f.strip()] if p.returncode == 0 else []
+    return verify_grade.classify_diff(files)["tier"] if files else ""
+
+
 def verify_cli(args):
     """greenlight.py verify <project> <iid> <pass|fail|uncertain|auto|reset> [--sha S] [--summary T] [--score dim=val] [--grade-file F] ..."""
     import argparse
@@ -1380,6 +1391,8 @@ def verify_cli(args):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
     gf = _load_grade_file(a.grade_file)
     scores = a.score if a.score else gf.get("scores")
+    if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
+        ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
     if a.verdict == "pass" and not (scores and gf.get("gates")):
         ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "
                  "(tryout.py run or web_env.py verify writes one); without them it would only file as uncertain")
@@ -1391,7 +1404,8 @@ def verify_cli(args):
         unproven=[*(gf.get("unproven") or ()), *a.unproven],
         screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
         scores=scores, gates=gf.get("gates"),
-        tier=str(gf.get("tier") or "") or a.tier,  # the grade file's tier wins: --tier can't shrink the gates it requires
+        # the commit's own diff decides the tier when its worktree is here: a grade file can't claim docs for a Swift change
+        tier=_diff_tier(a.project, a.iid, a.sha, a.workspace) or a.tier or str(gf.get("tier") or ""),
         runner=a.runner or str(gf.get("runner") or ""),
         scenarios=gf.get("scenarios") or (),
         telemetry=gf.get("telemetry"),

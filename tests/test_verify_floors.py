@@ -192,13 +192,31 @@ def test_minor_tags_and_a_minor_defect_with_a_waived_gap(gl_home, monkeypatch):
     assert greenlight.verify_record("acme/w", 2, "auto", sha="abcdef1", defects=["major: crash"], **kw)["verdict"] == "fail"
 
 
-def test_the_grade_files_tier_beats_the_flag(gl_home):
-    gf = gl_home / "g.json"  # python needs test-py: --tier docs must not shrink that to lint
-    gf.write_text(json.dumps({"tier": "python", "gates": PY_GATES[:1]}))
-    greenlight.verify_cli(["acme/t", "1", "auto", "--sha", "abcdef1", "--tier", "docs", "--grade-file", str(gf),
-                           *(f"--score={d}=5" for d in DIMS)])
-    r = greenlight.verifications()["acme/t#1"]
-    assert r["verdict"] == "uncertain" and r["tier"] == "python" and r["grade"]["missing_gates"] == ["test-py"]
+def test_a_tier_flag_that_conflicts_with_the_grade_file_is_refused(gl_home):
+    gf = gl_home / "g.json"
+    scores = [f"--score={d}=5" for d in DIMS]
+    for file_tier, flag in (("python", "docs"), ("docs", "full")):  # neither side may shrink the other's gates
+        gf.write_text(json.dumps({"tier": file_tier, "gates": [{"name": "lint", "ok": True}]}))
+        with pytest.raises(SystemExit) as e:
+            greenlight.verify_cli(["acme/t", "1", "auto", "--sha", "abcdef1", "--tier", flag, "--grade-file", str(gf), *scores])
+        assert e.value.code == 2
+    assert "acme/t#1" not in greenlight.verifications()
+    gf.write_text(json.dumps({"tier": "python", "gates": PY_GATES[:1]}))  # the same tier is fine, and still needs test-py
+    greenlight.verify_cli(["acme/t", "1", "auto", "--sha", "abcdef1", "--tier", "python", "--grade-file", str(gf), *scores])
+    assert greenlight.verifications()["acme/t#1"]["grade"]["missing_gates"] == ["test-py"]
+
+
+def test_only_a_known_producers_exact_checks_replace_the_tiers_gates():
+    custom = [{"name": "custom", "ok": True}]
+    g = grade(gates=custom, required_gates=["custom"])  # a made-up check never stands in for lint and test-py
+    assert g["verdict"] == "uncertain" and g["required_gates"] == ["lint", "test-py", "custom"]
+    full = grade(tier="full", scores={**SCORES, "ux_craft": 5}, gates=custom, required_gates=["custom"])
+    assert full["verdict"] == "uncertain" and "test-ui" in full["missing_gates"]
+    web = list(vg.PRODUCER_GATES["web_env"])
+    assert grade(tier="web", scores={**SCORES, "ux_craft": 5}, gates=[{"name": n, "ok": True} for n in web[:2]],
+                 required_gates=web[:2])["missing_gates"] == ["lint", "test-js", "test-webkit"]  # a subset isn't the profile
+    bh = grade(gates=[{"name": "audit_contracts", "ok": True}], required_gates=list(vg.PRODUCER_GATES["bughunt"]))
+    assert bh["verdict"] == "pass" and bh["required_gates"] == ["audit_contracts"]
 
 
 def test_a_minor_tag_needs_its_delimiter():
@@ -212,3 +230,33 @@ def test_orchestrate_docs_fasttrack_leaves_no_receipt_when_a_required_gate_is_mi
     bundle = {"ok": True, "gates": [{"name": "custom", "ok": True}], "required_gates": ["lint"], "defects": [], "unproven": []}
     assert orchestrate._try_docs_fasttrack(r, "ws", "k", "#5", bundle) is None
     assert "acme/d#5" not in greenlight.verifications()  # a fresh verifier's turn, not an uncertain round
+
+
+def test_the_commits_own_diff_sets_the_tier(gl_home, tmp_path):
+    wt = tmp_path / "wt"
+    git = lambda *a: subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+    wt.mkdir()
+    git("init", "-q")
+    (wt / "README.md").write_text("x\n")
+    git("add", "-A"); git("commit", "-qm", "base")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    (wt / "scripts").mkdir()
+    (wt / "scripts" / "x.py").write_text("x = 1\n")
+    git("add", "-A"); git("commit", "-qm", "python change")
+    sha = git("rev-parse", "HEAD")
+    gf = gl_home / "g.json"  # the file claims docs: lint alone would pass a docs diff
+    gf.write_text(json.dumps({"tier": "docs", "gates": [{"name": "lint", "ok": True}]}))
+    greenlight.verify_cli(["acme/d", "1", "auto", "--sha", sha, "--workspace", str(wt), "--grade-file", str(gf),
+                           *(f"--score={d}=5" for d in DIMS)])
+    r = greenlight.verifications()["acme/d#1"]
+    assert r["tier"] == "python" and r["verdict"] == "uncertain" and r["grade"]["missing_gates"] == ["test-py"]
+    assert greenlight._diff_tier("acme/d", "1", sha, str(tmp_path / "gone")) == ""  # no worktree here: the file's tier stands
+
+
+def test_hyphenated_words_and_none_entries():
+    for d in ("low-level crash loses data", "trivial-looking change deletes rows", "Minor-version bump breaks import",
+              "cosmetic-only refactor drops auth check"):
+        assert grade(defects=[d])["verdict"] == "fail", d
+    for d in ("none", "None.", "n/a", "No defects found"):
+        assert grade(defects=[d])["verdict"] == "pass", d

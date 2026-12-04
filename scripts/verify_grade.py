@@ -91,8 +91,14 @@ DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
 TIERS = frozenset({"docs", "python", *UI_TIERS})
-MAKE_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui", "macos-test", "macos-snap"})
-_MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*[:\-–—)\]]", re.I)  # a tag, not "minor version …"
+# Evidence producers whose own checks stand in for the tier's make targets; any other declared list only adds to them.
+PRODUCER_GATES = {
+    "web_env": ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures"),
+    "bughunt": ("audit_contracts",),
+}
+_PRODUCER_SETS = frozenset(frozenset(v) for v in PRODUCER_GATES.values())
+_MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
+_NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
@@ -167,8 +173,9 @@ def tier_gates(tier: str) -> list[str]:
 
 
 def blocking_defects(defects: Any) -> list[str]:
-    """Defects that block a pass: every one not marked minor (`minor`, `nit`, `low`, `cosmetic`, `trivial`); untagged ones count as major."""
-    return [d for d in (str(x).strip() for x in (defects or ())) if d and not _MINOR_RE.match(d)]
+    """Defects that block a pass: every one not marked minor (`minor:`, `nit:`, `low:`, `cosmetic:`, `trivial:`, or `- `/`)`/`]`
+    after the tag); untagged ones count as major. A bare "none" or "n/a" is no defect."""
+    return [d for d in (str(x).strip() for x in (defects or ())) if d and not _MINOR_RE.match(d) and not _NO_DEFECT_RE.match(d)]
 
 
 def classify_diff(files: list[str]) -> dict[str, Any]:
@@ -341,8 +348,8 @@ def evaluate_grade(
     missing_dims = [k for k in req_dims if k not in norm_scores]
     declared = [str(g).strip() for g in (required_gates or ()) if str(g).strip()]
     ran = {g["name"] for g in norm_gates}
-    # a declared list can name another producer's checks (web_env, bughunt) but never drop the tier's own make targets
-    floor = tier_gates(tier) if not declared or (ran | set(declared)) & MAKE_GATES else []
+    # a known producer's exact checks (web_env, bughunt) replace the tier's make targets; any other list only adds to them
+    floor = [] if frozenset(declared) in _PRODUCER_SETS else tier_gates(tier)
     req_gates = list(dict.fromkeys([*floor, *declared]))
     missing_gates = [g for g in req_gates if g not in ran]
     computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,

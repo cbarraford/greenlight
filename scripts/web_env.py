@@ -41,6 +41,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import ios  # noqa: E402
+import verify_grade  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "web_snap.cjs"
@@ -719,7 +720,7 @@ def _filter_noise(drv: dict[str, Any], patterns: list[str]) -> dict[str, Any]:
     return out
 
 
-WEB_GATES = ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures")
+WEB_GATES = verify_grade.PRODUCER_GATES["web_env"]  # its checks stand in for the web tier's make targets
 
 
 def _gates(health: dict[str, Any], drv: dict[str, Any]) -> list[dict[str, Any]]:
