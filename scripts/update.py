@@ -417,7 +417,8 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="gl-deploy-") as t:
         tar, root = Path(t) / "tree.tar", Path(t) / "tree"
         _git(src, "archive", "--format=tar", "-o", str(tar), sha, out=False)
-        _unpack(tar, root)
+        with tarfile.open(tar) as tf:  # a local checkout's own tree, not a download: its in-tree links (GEMINI.md -> AGENTS.md)
+            tf.extractall(root, filter="data")  # stay; the data filter still refuses any link or path that leaves the tree
         (root / "VERSION").write_text(sha + "\n")
         if why := smoke(root):
             raise UpdateError("smoke", why)

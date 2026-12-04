@@ -1149,6 +1149,12 @@ for _goal in ("x, land #346 first", "x after #346 merges"):
     _r = _ar("w", 1, _goal)
     greenlight.after_holds([_r, _ar("bg", 346)])
     assert _r["next"]["owner"] == "dependency", _goal
+_solo = _ar("w", 1, "x (after #346)")  # a one-workspace scan (a micro-tick): #346 is only in the last full scan's rows
+greenlight.after_holds([_solo], [_ar("bg", 346), {**_ar("w", 1), "next": {}}])
+assert _solo["next"]["owner"] == "dependency", _solo["next"]
+_solo = _ar("w", 1, "x (after #346)")  # this scan says #346 merged: that beats the last scan's "opened"
+greenlight.after_holds([_solo, _ar("bg", 346, state="merged")], [_ar("bg", 346)])
+assert _solo["next"]["owner"] == "agent"
 _busy = _ar("w", 1, "x (after #346)", owner="working")  # an agent at work is left alone
 greenlight.after_holds([_busy, _ar("bg", 346)])
 assert _busy["next"]["owner"] == "working"

@@ -3352,24 +3352,26 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
              for p, d in [(prev_rows.get(r["id"]), r["forge"] in down)]]
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
-    after_holds(rows)
+    after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
     scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
     scanner.campaigns = (camps, rows, prev_list)
     return rows
 
 
-def after_holds(rows):
+def after_holds(rows, known=()):
     """A goal that says "(after #N)", "after #N merges" or "land #N first": while #N is another workspace's open MR in the same
     repo, the row waits on it (owner dependency): nothing dispatched, and no "a dispatch didn't move it" question. Once #N
-    merges (or its workspace is gone) the row goes on as its steps say. An agent at work here is left alone."""
-    open_mrs = {(r.get("project"), (r.get("mr") or {}).get("iid")): r for r in rows if (r.get("mr") or {}).get("state") == "opened"}
+    merges (or its workspace is gone) the row goes on as its steps say. An agent at work here is left alone. known: the last
+    scan's rows, for a scan of fewer workspaces; this scan's own rows win."""
+    seen = {(r.get("project"), (r.get("mr") or {}).get("iid")): r for r in [*known, *rows]}
+    open_mrs = {k: r for k, r in seen.items() if (r.get("mr") or {}).get("state") == "opened"}
     for r in rows:
         nxt = r.get("next") or {}
         if nxt.get("owner") in (None, "done", "parked", "working"):
             continue
         for m in AFTER_RE.finditer(r.get("goal") or ""):
             n = int(next(g for g in m.groups() if g))
-            if (dep := open_mrs.get((r.get("project"), n))) is not None and dep is not r:
+            if (dep := open_mrs.get((r.get("project"), n))) is not None and dep.get("id", dep) != r.get("id", r):
                 r["next"] = {**nxt, "owner": "dependency", "cmd": None,
                              "action": f"waiting on {ref(r.get('forge'), n)} to merge first (the goal says after {ref(r.get('forge'), n)})"}
                 break
