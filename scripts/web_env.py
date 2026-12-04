@@ -41,6 +41,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import ios  # noqa: E402
+import verify_grade  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "web_snap.cjs"
@@ -719,6 +720,9 @@ def _filter_noise(drv: dict[str, Any], patterns: list[str]) -> dict[str, Any]:
     return out
 
 
+WEB_GATES = verify_grade.WEB_ENV_GATES  # its checks stand in for the web tier's make targets
+
+
 def _gates(health: dict[str, Any], drv: dict[str, Any]) -> list[dict[str, Any]]:
     gates: list[dict[str, Any]] = [{"name": "dev_server_health", "ok": bool(health.get("ok")), "secs": float(health.get("secs") or 0),
                                     "detail": f"HTTP {health.get('status') or 0}" + (f" ({health['error']})" if health.get("error") else "")}]
@@ -760,6 +764,7 @@ def build_evidence(info: dict[str, Any], url: str, health: dict[str, Any], drv: 
                + ("all gates green" if not failed else f"failed: {', '.join(failed)}") + (f"; unproven: {len(unproven)}" if unproven else ""))
     return {
         "tier": "web", "runner": "local", "summary": summary, "gates": gates, "defects": defects, "unproven": unproven,
+        "required_gates": list(WEB_GATES),
         "screenshots": [s["path"] for s in shots if s.get("path")],
         "scenarios": [{"name": f"{s.get('route')} ({s.get('scheme')}, {s.get('viewport')})",
                        "ok": bool(s.get("path")) and 0 < int(s.get("status") or 0) < 400,

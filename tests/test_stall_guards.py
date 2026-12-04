@@ -7,30 +7,35 @@ import greenlight
 import orchestrate
 
 
-def rec(verdict, defects=(), unproven=(), scores=None, gates=None):
-    return greenlight._build_verify_rec(verdict, {}, "abc", "", "", defects, unproven, (), scores, gates, "", "", (), None, (), "")
+def rec(verdict, defects=(), unproven=(), scores=None, gates=None, tier=""):
+    return greenlight._build_verify_rec(verdict, {}, "abc", "", "", defects, unproven, (), scores, gates, tier, "", (), None, (), "")
+
+
+GRADED = {"scores": {d: 5 for d in ("goal_fit", "surface_realism", "ergonomics", "proof_completeness")},
+          "gates": [{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}], "tier": "python"}
 
 
 def test_waivers_are_opt_in_and_only_for_uncertain_with_waived_gaps_alone(monkeypatch):
     gap = ["No macOS VM to drive the Finder drag-drop"]
     monkeypatch.setitem(greenlight.CONFIG, "verify", {})
-    assert rec("uncertain", unproven=gap)["verdict"] == "uncertain"  # default: no waivers
+    assert rec("uncertain", unproven=gap, **GRADED)["verdict"] == "uncertain"  # default: no waivers
     monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": ["no macos vm"]})
-    r = rec("uncertain", unproven=gap)
+    r = rec("uncertain", unproven=gap, **GRADED)
     assert r["verdict"] == "pass" and r["waived"] == gap and r["unproven"] == gap  # the receipt keeps what was waived
-    assert rec("uncertain", unproven=[*gap, "never clicked Save"])["verdict"] == "uncertain"  # one gap not waived
-    assert rec("uncertain", defects=["crash"], unproven=gap)["verdict"] == "uncertain"  # a defect: never waived
-    assert rec("fail", unproven=gap)["verdict"] == "fail"
+    # an ungraded uncertain stays uncertain: a waiver lifts gaps off a graded pass, it never stands in for the grade
+    assert rec("uncertain", unproven=gap)["verdict"] == "uncertain" and "waived" not in rec("uncertain", unproven=gap)
+    assert rec("uncertain", unproven=[*gap, "never clicked Save"], **GRADED)["verdict"] == "uncertain"  # one gap not waived
+    assert rec("uncertain", defects=["crash"], unproven=gap, **GRADED)["verdict"] == "fail"  # a defect: never waived
+    assert rec("fail", unproven=gap, **GRADED)["verdict"] == "fail"
     monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": ["("]})  # a broken regex waives nothing
-    assert rec("uncertain", unproven=gap)["verdict"] == "uncertain"
+    assert rec("uncertain", unproven=gap, **GRADED)["verdict"] == "uncertain"
     monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": "no macos vm"})  # a bare string: never char by char
     assert rec("uncertain", unproven=["Never exercised the merge path"])["verdict"] == "uncertain"
 
 
 def test_a_graded_waived_pass_says_why(monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "verify", {"waivers": ["no macos vm"]})
-    five = {d: 5 for d in ("goal_fit", "surface_realism", "ux_craft", "ergonomics", "proof_completeness")}
-    r = rec("auto", unproven=["no macOS VM"], scores=five)
+    r = rec("auto", unproven=["no macOS VM"], **GRADED)
     assert r["verdict"] == "pass" and "waiver" in r["grade"]["reason"] and "blocks" not in r["grade"]["reason"]
 
 

@@ -220,8 +220,8 @@ def test_greenlight_verify_graded_cli_and_diag(isolated_env, tmp_path):
     assert vev and vev[-1]["verdict"] == "pass" and vev[-1]["score"] == 4.35 and vev[-1]["tier"] == "python"
     assert "graded pass" not in ev_file.read_text()
 
-    # Sub-floor grade recorded as `fail` -> _check_verify includes grade tag
-    gl.verify_cli(["acme/graded", "9", "pass", "--sha", "abcdef2", "--score", "goal_fit=2.0:missed edge"])
+    # A requested pass with a sub-floor score is recorded as `fail` -> _check_verify includes grade tag
+    gl.verify_cli(["acme/graded", "9", "pass", "--sha", "abcdef2", "--grade-file", str(grade_file), "--score", "goal_fit=2.0:missed edge"])
     st2 = gl.verify_status("acme/graded", 9, "abcdef2")
     assert st2["verdict"] == "fail" and st2["phase"] == "fix"
     owner, action, _ = gl._check_verify("acme/graded", {"iid": 9, "sha": "abcdef2"})
@@ -408,7 +408,7 @@ def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
     with pytest.raises(ValueError, match="bad requested verdict"):
         vg.evaluate_grade(requested_verdict="bogus")
 
-    # Missing required ux_craft on swift tier, explicit fail/uncertain, ungraded pass
+    # Missing required ux_craft on swift tier, explicit fail/uncertain; gates alone (no scores) are no longer a pass
     miss = vg.evaluate_grade(
         scores={"goal_fit": 4.5, "surface_realism": 4.5, "ergonomics": 4.5, "proof_completeness": 4.5},
         tier="swift",
@@ -417,7 +417,8 @@ def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
     assert miss["verdict"] == "uncertain" and "ux_craft" in miss["missing_dims"]
     assert vg.evaluate_grade(requested_verdict="fail")["verdict"] == "fail"
     assert vg.evaluate_grade(requested_verdict="uncertain")["verdict"] == "uncertain"
-    assert vg.evaluate_grade(gates=[{"name": "lint", "ok": True}], requested_verdict="auto")["verdict"] == "pass"
+    gates_only = vg.evaluate_grade(gates=[{"name": "lint", "ok": True}], tier="docs", requested_verdict="auto")
+    assert gates_only["verdict"] == "uncertain" and "incomplete rubric" in gates_only["reason"]
 
     # grade_bundle exception fallback
     class BoomDecide:
@@ -450,7 +451,7 @@ def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
     bpath = tmp_path / "bundle.json"
     bpath.write_text(json.dumps({
         "tier": "python",
-        "gates": [{"name": "lint", "ok": True}],
+        "gates": [{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}],  # the python tier's required gates
         "scores": {"goal_fit": 4.5, "surface_realism": 4.5, "ergonomics": 4.5, "proof_completeness": 4.5},
     }))
     gout = tmp_path / "grade_out.json"
@@ -635,13 +636,13 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     # run_tryout local + --compare-base + --grade + --record
     fake_plan = {
         "tier": "python", "tiers": ["python"], "needs_mac": False, "ux_required": False,
-        "required_gates": ["lint"], "required_dimensions": ["goal_fit", "surface_realism", "ergonomics", "proof_completeness"],
+        "required_gates": ["lint", "test-py"], "required_dimensions": ["goal_fit", "surface_realism", "ergonomics", "proof_completeness"],
         "cwd": str(repo), "sha": "abc1234567", "base": "origin/main", "host": "local",
         "files": ["scripts/tryout.py"], "scenarios": [],
     }
     loc_res = {
         "ok": True, "tier": "python", "runner": "local",
-        "gates": [{"name": "lint", "ok": True}], "screenshots": [str(run_out / "screenshots" / "dashboard-dark-1280x820.png")],
+        "gates": [{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}], "screenshots": [str(run_out / "screenshots" / "dashboard-dark-1280x820.png")],
         "defects": [], "unproven": [], "telemetry": {},
         "scores": {"goal_fit": 4.5, "surface_realism": 4.5, "ergonomics": 4.5, "proof_completeness": 4.5},
     }
@@ -650,6 +651,13 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         recorded = tryout.run_tryout(cwd=repo, host="local", compare_base=True, do_grade=True,
                                      record_target="acme/tryout#12", out_dir=str(run_out))
     assert recorded["recorded"]["verdict"] == "pass" and gl.verify_status("acme/tryout", 12, "abc1234567")["phase"] == "pass"
+    assert recorded["required_gates"] == ["lint", "test-py"]  # the plan's, carried on the bundle
+    with mock.patch.object(tryout, "make_plan", return_value=fake_plan), \
+         mock.patch.object(tryout, "exec_local", return_value={**loc_res, "gates": [{"name": "lint", "ok": True}]}):
+        partial = tryout.run_tryout(cwd=repo, host="local", gates_override=["lint"], use_cache=False,
+                                    record_target="acme/tryout#13", out_dir=str(run_out))
+    assert partial["required_gates"] == ["lint", "test-py"]  # --gates narrows what runs, never what a pass needs
+    assert partial["recorded"]["verdict"] == "uncertain" and partial["recorded"]["grade"]["missing_gates"] == ["test-py"]
 
     # CLI entrypoints
     assert tryout.main(["doctor", "--host", "local", "--min-free-gb", "0.01"]) == 0

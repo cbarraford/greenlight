@@ -609,7 +609,7 @@ def test_verify_records_immediate_microtick_and_prompts_lifecycle_contract(isola
 
     # verify_cli enqueues an immediately-due microtick with reason="verify".
     before = time.time()
-    gl.verify_cli(["acme/repo", "42", "pass", "--sha", "abcdef1234", "--summary", "verified ok"])
+    gl.verify_cli(["acme/repo", "42", "uncertain", "--sha", "abcdef1234", "--summary", "needs a prod key"])
     q = microtick.entries()
     assert len(q) == 1 and q[0]["reasons"] == {"verify": 1} and q[0]["due"] <= time.time() + 1.0
     assert q[0]["due"] <= before + 2.0  # immediate bypasses default 8s debounce

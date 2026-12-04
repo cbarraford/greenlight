@@ -90,6 +90,13 @@ DIMENSIONS: tuple[dict[str, Any], ...] = (
 DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
+TIERS = frozenset({"docs", "python", *UI_TIERS})
+_TIER_RANK = {"docs": 0, "python": 1, "web": 2, "macos": 3, "swift": 4, "full": 5}
+# web_env.py's checks: for a web-tier verdict they stand in for the make targets (a web repo has no `make test-js`).
+WEB_ENV_GATES = ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures")
+PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's exact checks that replace its make targets
+_MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)\]]|[-–—]\s)", re.I)  # a tag, not "low-level …"
+_NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _SCORE_RE = re.compile(r"^([a-z_]+)=([0-9]+(?:\.[0-9]+)?)(?::(.*))?\Z", re.S)
@@ -144,6 +151,89 @@ def _pick_tier(cats: set[str]) -> str:
     return "docs"
 
 
+def _gates_for(cats: set[str], tier: str) -> list[str]:
+    """The hard gates (make targets) a diff in these categories, at this tier, must run."""
+    gates: list[str] = ["lint"]
+    if "python" in cats or tier == "full":
+        gates.append("test-py")
+    if cats & {"web", "swift"} or tier == "full":
+        gates.extend(["test-js", "test-webkit"])
+    if "swift" in cats or tier == "full":
+        gates.extend(["typecheck", "test-swift", "test-ui"])
+    if "macos" in cats:
+        gates.extend(["macos-test", "macos-snap"])
+    return list(dict.fromkeys(gates))
+
+
+def tier_gates(tier: str) -> list[str]:
+    """The least set of hard gates any diff at `tier` requires ([] for an unknown or empty tier)."""
+    return _gates_for({tier}, tier) if tier in TIERS else []
+
+
+def stricter_tier(*tiers: Any) -> str:
+    """The tier that asks the most of a verdict, ranked as `_pick_tier` picks them; "" when none is given."""
+    known = [str(t) for t in tiers if t]
+    return max(known, key=lambda t: _TIER_RANK.get(t, -1)) if known else ""
+
+
+MAKE_TARGETS = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui", "macos-test", "macos-snap"})
+_MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
+
+
+def repo_runs_gates(path: str | Path, gates: Any) -> bool:
+    """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every required tryout target
+    (orchestrate's cheap pre-bake check; the verify floor asks make itself, `repo_make_targets`)."""
+    root = Path(path)
+    if (root / ".greenlight-tryout.json").is_file():
+        return True
+    try:
+        text = (root / "Makefile").read_text(errors="replace")
+    except OSError:
+        return False
+    req = list(gates or ())
+    return bool(req) and all(g in _MAKEFILE_TRYOUT_GATES and re.search(rf"^{re.escape(g)}\s*:", text, re.M) for g in req)
+
+
+def repo_make_targets(path: str | Path) -> set[str]:
+    """The tryout make targets this worktree has (all of them with a `.greenlight-tryout.json` opt-in, as tryout reads it).
+    Asks make itself (`make -n`: variables, includes and multi-target rules resolved); only make's own "no rule" counts
+    as absent, so when make can't answer every target counts as there. `make -n` parses the Makefile, so its
+    `$(shell …)`, remade includes and `+` lines run: only call it in a checkout whose make gates the caller runs anyway."""
+    root = Path(path)
+    if (root / ".greenlight-tryout.json").is_file():
+        return set(MAKE_TARGETS)
+    if not any((root / n).is_file() for n in ("GNUmakefile", "makefile", "Makefile")):
+        return set()
+    try:
+        return {t for t in MAKE_TARGETS if not _make_lacks(root, t)}
+    except (OSError, subprocess.SubprocessError):
+        return set(MAKE_TARGETS)  # ponytail: no make, or it hung: assume present (never pass without a gate it may have)
+
+
+def _make_lacks(root: Path, target: str) -> bool:
+    """True only when make itself says it has no rule for `target` (a dry run: nothing is built)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEFILES")}
+    p = subprocess.run(["make", "-C", str(root), "-r", "-n", target], capture_output=True, text=True,
+                       timeout=20, stdin=subprocess.DEVNULL, env={**env, "LC_ALL": "C"})
+    t = re.escape(target)  # the outer make's own line ("make:", never a recursive "make[1]:")
+    return p.returncode != 0 and bool(re.search(rf"^\S*make: (?:\*\*\* No rule to make target [`']{t}'\.|don't know how to make "
+                                                rf"{t}\b)", p.stderr, re.M))
+
+
+def producer_profile(declared: Any, tier: str) -> bool:
+    """True when `declared` holds every check of the producer that stands in for `tier`'s make targets (plus any the
+    repo can run); its list is then the whole requirement."""
+    names = frozenset(str(g).strip() for g in (declared or ()) if str(g).strip())
+    own = PRODUCER_GATES.get(tier)
+    return own is not None and own <= names
+
+
+def blocking_defects(defects: Any) -> list[str]:
+    """Defects that block a pass: every one not marked minor (`minor:`, `nit:`, `low:`, `cosmetic:`, `trivial:`, or `- `/`)`/`]`
+    after the tag); untagged ones count as major. A bare "none" or "n/a" is no defect."""
+    return [d for d in (str(x).strip() for x in (defects or ())) if d and not _MINOR_RE.match(d) and not _NO_DEFECT_RE.match(d)]
+
+
 def classify_diff(files: list[str]) -> dict[str, Any]:
     """Classify changed file paths into a verification tier, required gates, and required rubric dimensions."""
     cats: set[str] = set()
@@ -152,17 +242,8 @@ def classify_diff(files: list[str]) -> dict[str, Any]:
             cats.update(_file_categories(f.strip()))
     cats = cats or {"docs"}
     tier = _pick_tier(cats)
-    has_swift, has_web, has_py, has_macos = "swift" in cats, "web" in cats, "python" in cats, "macos" in cats
-    gates: list[str] = ["lint"]
-    if has_py or tier == "full":
-        gates.append("test-py")
-    if has_web or has_swift or tier == "full":
-        gates.extend(["test-js", "test-webkit"])
-    if has_swift or tier == "full":
-        gates.extend(["typecheck", "test-swift", "test-ui"])
-    if has_macos:
-        gates.extend(["macos-test", "macos-snap"])
-    dedup_gates = list(dict.fromkeys(gates))
+    has_swift, has_web, has_macos = "swift" in cats, "web" in cats, "macos" in cats
+    dedup_gates = _gates_for(cats, tier)
     ux_required = tier in UI_TIERS
     req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (ux_required and d["key"] == "ux_craft")]
     return {
@@ -195,9 +276,9 @@ def diff_files_git(cwd: str | Path = ".", base: str = "origin/main") -> list[str
     root = str(cwd)
     out: set[str] = set()
     for argv in (
-        ["git", "-C", root, "diff", "--name-only", f"{base}...HEAD"],
-        ["git", "-C", root, "diff", "--name-only"],
-        ["git", "-C", root, "diff", "--cached", "--name-only"],
+        ["git", "-C", root, "diff", "--name-only", "--no-renames", f"{base}...HEAD"],  # a rename counts both sides
+        ["git", "-C", root, "diff", "--name-only", "--no-renames"],
+        ["git", "-C", root, "diff", "--cached", "--name-only", "--no-renames"],
         ["git", "-C", root, "ls-files", "--others", "--exclude-standard"],
     ):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
@@ -268,6 +349,28 @@ def normalize_gates(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
+                      req_gates, missing_gates, th, fasttrack):
+    """(verdict, reason) from the grade's parts, worst first. A pass needs every required score and every required gate."""
+    if failed_gates:
+        return "fail", f"hard gate failed: {', '.join(failed_gates[:4])}"
+    if below_floor:
+        return "fail", f"below floor ({th['floor']:g}): " + ", ".join(f"{k}={s:g}" for k, s in below_floor)
+    if blocking:
+        return "fail", f"defect blocks pass ({len(blocking)} not marked minor)"
+    if unp and strict_unproven:
+        return "uncertain", f"unproven gap blocks automerge ({len(unp)} item{'s' if len(unp) != 1 else ''})"
+    if avg is not None and avg < th["pass_avg"]:
+        return "uncertain", f"borderline grade {avg:.2f}/5 (< {th['pass_avg']:g} ship bar)"
+    if missing_dims and not fasttrack:
+        return "uncertain", f"incomplete rubric: missing {', '.join(missing_dims)}"
+    if not req_gates:
+        return "uncertain", "no tier and no required gates: can't tell which hard gates had to run"
+    if missing_gates:
+        return "uncertain", f"required gates not run: {', '.join(missing_gates[:6])}"
+    return "pass", (f"grade {avg:.2f}/5 (all gates green)" if avg is not None else "all hard gates green (docs fast-track)")
+
+
 def evaluate_grade(
     scores: Any = None,
     gates: Any = None,
@@ -277,51 +380,41 @@ def evaluate_grade(
     requested_verdict: str = "auto",
     config: dict[str, Any] | None = None,
     strict_unproven: bool = True,
+    required_gates: Any = None,
+    docs_fasttrack: bool = False,
+    gate_floor: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate hard gates + rubric scores + unproven gaps into an enforced verdict and scorecard."""
+    """Evaluate hard gates + rubric scores + defects + unproven gaps into an enforced verdict and scorecard.
+    `required_gates` is the evidence producer's own list (tryout's plan, web_env's checks); else the tier's.
+    `docs_fasttrack` (code callers only, never the CLI) lets a docs-tier diff with green gates pass without scores.
+    `gate_floor=False` (code callers only: bughunt's patch review, never a verify receipt) requires only `required_gates`."""
+    req = (requested_verdict or "auto").strip().lower()
+    if req not in ("auto", "pass", "fail", "uncertain"):
+        raise ValueError(f"bad requested verdict {requested_verdict!r}")
     th = thresholds(config)
     norm_scores = normalize_scores(scores)
     norm_gates = normalize_gates(gates)
     unp = [str(u).strip() for u in (unproven or ()) if str(u).strip()]
     defs = [str(d).strip() for d in (defects or ()) if str(d).strip()]
+    blocking = blocking_defects(defs)
     failed_gates = [g["name"] for g in norm_gates if not g["ok"]]
     vals = [(k, v["score"]) for k, v in norm_scores.items()]
     avg = round(sum(s for _, s in vals) / len(vals), 2) if vals else None
     min_dim, min_score = min(vals, key=lambda x: x[1]) if vals else (None, None)
     below_floor = [(k, s) for k, s in vals if s < th["floor"]]
     req_dims = [d["key"] for d in DIMENSIONS if d["always"] or (tier in UI_TIERS and d["key"] == "ux_craft")]
-    missing_dims = [k for k in req_dims if k not in norm_scores] if norm_scores else []
-
-    if failed_gates:
-        computed, reason = "fail", f"hard gate failed: {', '.join(failed_gates[:4])}"
-    elif below_floor:
-        bad = ", ".join(f"{k}={s:g}" for k, s in below_floor)
-        computed, reason = "fail", f"below floor ({th['floor']:g}): {bad}"
-    elif unp and strict_unproven:
-        computed, reason = "uncertain", f"unproven gap blocks automerge ({len(unp)} item{'s' if len(unp) != 1 else ''})"
-    elif avg is not None and avg < th["pass_avg"]:
-        computed, reason = "uncertain", f"borderline grade {avg:.2f}/5 (< {th['pass_avg']:g} ship bar)"
-    elif missing_dims:
-        computed, reason = "uncertain", f"incomplete rubric: missing {', '.join(missing_dims)}"
-    elif avg is not None or norm_gates:
-        computed = "pass"
-        reason = f"grade {avg:.2f}/5 (all gates green)" if avg is not None else "all hard gates green"
-    else:
-        computed = requested_verdict if requested_verdict in ("pass", "fail", "uncertain") else "uncertain"
-        reason = "ungraded verdict"
-
-    req = (requested_verdict or "auto").strip().lower()
-    if req == "auto":
-        verdict = computed
-    elif req == "fail":
-        verdict = "fail"
-    elif req == "uncertain":
-        verdict = "fail" if computed == "fail" else "uncertain"
-    elif req == "pass":
-        # Never allow an agent to rubber-stamp a failed hard gate, sub-floor score, borderline average, or strict unproven gap.
-        verdict = computed if (norm_scores or failed_gates or (unp and strict_unproven and bool(tier))) else "pass"
-    else:
-        raise ValueError(f"bad requested verdict {requested_verdict!r}")
+    missing_dims = [k for k in req_dims if k not in norm_scores]
+    declared = [str(g).strip() for g in (required_gates or ()) if str(g).strip()]
+    ran = {g["name"] for g in norm_gates}
+    # a known producer's exact checks (web_env, bughunt) replace the tier's make targets; any other list only adds to them
+    own = producer_profile(declared, tier) or not gate_floor
+    floor = [] if own else tier_gates(tier)
+    req_gates = list(dict.fromkeys([*floor, *declared])) if own or floor else []  # no tier: only a producer's list counts
+    missing_gates = [g for g in req_gates if g not in ran]
+    computed, reason = _computed_verdict(failed_gates, below_floor, blocking, unp, strict_unproven, avg, missing_dims,
+                                         req_gates, missing_gates, th, docs_fasttrack and tier == "docs" and not vals)
+    # auto and pass both take the computed verdict: nobody rubber-stamps a pass the grade doesn't reach.
+    verdict = "fail" if req == "fail" or computed == "fail" else "uncertain" if req == "uncertain" else computed
 
     return {
         "verdict": verdict,
@@ -334,8 +427,11 @@ def evaluate_grade(
         "failed_gates": failed_gates,
         "below_floor": [{"dim": k, "score": s} for k, s in below_floor],
         "missing_dims": missing_dims,
+        "required_gates": req_gates,
+        "missing_gates": missing_gates,
         "unproven_count": len(unp),
         "defect_count": len(defs),
+        "blocking_defects": len(blocking),
         "thresholds": th,
         "reason": reason,
     }
@@ -362,6 +458,7 @@ def grade_bundle(
     bundle: dict[str, Any],
     decide_mod: Any = None,
     config: dict[str, Any] | None = None,
+    gate_floor: bool = True,
 ) -> dict[str, Any]:
     """Grade an evidence bundle using explicit scores and/or System One (`decide.batch`) calibrated rubrics."""
     diff_files = bundle.get("diff_files") or []
@@ -415,6 +512,9 @@ def grade_bundle(
         requested_verdict="auto",
         config=config,
         strict_unproven=True,
+        required_gates=bundle.get("required_gates") or info.get("required_gates"),
+        docs_fasttrack=docs_fasttrack,
+        gate_floor=gate_floor,
     )
     if uncalibrated and ev["verdict"] == "pass":
         ev["verdict"] = "uncertain"
@@ -425,6 +525,8 @@ def grade_bundle(
         "runner": str(bundle.get("runner") or "local"),
         "provider": provider or ("local" if uncalibrated else "manual"),
         "uncalibrated": uncalibrated,
+        "docs_fasttrack": docs_fasttrack,  # in-process callers pass it on to verify_record; the CLI never reads it
+        **({"sha": str(bundle["sha"])} if bundle.get("sha") else {}),  # the commit it graded: verify refuses another
         "scenarios": bundle.get("scenarios") or [],
         "telemetry": bundle.get("telemetry") or {},
         "screenshots": bundle.get("screenshots") or [],

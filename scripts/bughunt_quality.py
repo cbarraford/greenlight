@@ -619,6 +619,8 @@ Score each dimension from 1.0 to 5.0 (floor >= {PATCH_FLOOR}, ship bar >= {PATCH
 - `safety`: Stdlib-only Python, safe subprocess/JS/Swift handling, no PII/secrets or regressions.
 {"- `ux_craft`: Visual/layout craft, light/dark token parity, accessibility, and zero UI regressions." if "ux_craft" in req_dims else ""}
 
+Start every defect with `major:` or `minor:` (e.g. "minor: rename x"); any defect not marked minor blocks the pass. Leave `defects` as [] when there are none.
+
 Respond with a single fenced ```review-json``` block:
 ```review-json
 {{
@@ -827,11 +829,13 @@ def review_and_grade_patch(
         "diff_files": touched,
         "scores": vg_scores,
         "gates": gates,
+        "required_gates": ["audit_contracts"],
         "defects": defects,
         "summary": str(payload.get("summary") or ""),
         "grader_provider": actual_reviewer,
     }
-    grade = verify_grade.grade_bundle(bundle, config={"verify": {"pass_avg": PATCH_SHIP_BAR, "floor": PATCH_FLOOR}})
+    grade = verify_grade.grade_bundle(bundle, config={"verify": {"pass_avg": PATCH_SHIP_BAR, "floor": PATCH_FLOOR}},
+                                      gate_floor=False)  # a patch review's one gate, not the repo's make targets
     req_verdict = str(payload.get("verdict") or "auto").strip().lower()
     gates_failed = len(grade.get("failed_gates") or [])
     ok, verdict = _decide_review_verdict(grade, req_verdict, critical_contract=False, gates_failed=gates_failed)

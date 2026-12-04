@@ -1196,12 +1196,13 @@ def _emit_verify_diag(project, iid, rec):
 
 
 def waivable(defects, unproven):
-    """The unproven gaps, when there's no defect and every gap matches a regex in config.json's verify.waivers (default
+    """The unproven gaps, when there's no defect but minor ones and every gap matches a regex in config.json's verify.waivers (default
     none: an environment gap you accept, like "no macOS VM"); else []."""
     v = CONFIG.get("verify") if isinstance(CONFIG.get("verify"), dict) else {}
     w = v.get("waivers")
     pats = [p for p in w if isinstance(p, str) and p] if isinstance(w, list) else []  # a bare string waives nothing
-    if defects or not unproven or not pats:
+    import verify_grade  # noqa: PLC0415 - as _build_verify_rec
+    if verify_grade.blocking_defects(defects) or not unproven or not pats:
         return []
     try:
         return list(unproven) if all(any(re.search(p, u, re.I) for p in pats) for u in unproven) else []
@@ -1210,27 +1211,27 @@ def waivable(defects, unproven):
 
 
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
-                      scores, gates, tier, runner, scenarios, telemetry, comparisons, provider):
-    """Build a normalized verification receipt, enforcing rubric thresholds when scores/gates are supplied."""
+                      scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
+                      required_gates=None, docs_fasttrack=False):
+    """Build a normalized verification receipt. Every pass is graded (all required scores and gates, no blocking
+    defect); only a fail or uncertain with no scores or gates is kept as given."""
     import verify_grade
     defs = [d.strip() for d in defects if d and d.strip()]
     unp = [u.strip() for u in unproven if u and u.strip()]
     shots = [s.strip() for s in screenshots if s and s.strip()]
-    graded = bool(scores or gates or verdict == "auto")
+    graded = bool(scores or gates or verdict in ("auto", "pass"))
     grade = None
     final_verdict = verdict
+    grading = {"scores": scores, "gates": gates, "defects": defs, "tier": tier, "config": CONFIG, "strict_unproven": True,
+               "required_gates": required_gates, "docs_fasttrack": docs_fasttrack}
     if graded:
-        grade = verify_grade.evaluate_grade(
-            scores=scores, gates=gates, unproven=unp, defects=defs, tier=tier,
-            requested_verdict=verdict, config=CONFIG, strict_unproven=True,
-        )
+        grade = verify_grade.evaluate_grade(unproven=unp, requested_verdict=verdict, **grading)
         if provider:
             grade["provider"] = str(provider)
         final_verdict = grade["verdict"]
     waived = waivable(defs, unp) if final_verdict == "uncertain" else []
-    if waived and (not graded or verify_grade.evaluate_grade(
-            scores=scores, gates=gates, unproven=(), defects=defs, tier=tier, requested_verdict="auto", config=CONFIG,
-            strict_unproven=True)["verdict"] == "pass"):
+    # a waiver only lifts the gaps off a verdict that is otherwise a graded pass: never an ungraded one
+    if waived and verify_grade.evaluate_grade(unproven=(), requested_verdict="auto", **grading)["verdict"] == "pass":
         final_verdict = "pass"  # its only gaps are ones you waived (config verify.waivers); the receipt keeps them
         if grade:
             grade["reason"] = "pass: every unproven gap matches a waiver (config verify.waivers)"
@@ -1247,7 +1248,7 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         rec["waived"] = waived
     if grade:
         rec["grade"] = {k: grade[k] for k in ("average", "min_score", "lowest_dim", "computed_verdict",
-                                              "failed_gates", "below_floor", "missing_dims", "thresholds", "reason")
+                                              "failed_gates", "below_floor", "missing_dims", "missing_gates", "thresholds", "reason")
                         if k in grade}
         if grade.get("provider"):
             rec["grade"]["provider"] = grade["provider"]
@@ -1268,21 +1269,26 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     return rec
 
 
-def _workspace_path_for_mr(project, iid, workspace=""):
-    """Resolve the local worktree path for `project#iid` (explicit path, else last.json lookup)."""
-    if workspace and str(workspace).strip():
-        return str(workspace).strip()
+def _mr_row(project, iid):
+    """last.json's row for `project#iid` that has a worktree path ({} when none)."""
     try:
         data = json.loads((STATE / "last.json").read_text())
     except (OSError, ValueError):
-        return ""
+        return {}
     for row in data.get("rows") or ():
         if not isinstance(row, dict):
             continue
         mr = row.get("mr") or {}
         if row.get("project") == project and str(mr.get("iid")) == str(iid) and row.get("path"):
-            return str(row["path"])
-    return ""
+            return row
+    return {}
+
+
+def _workspace_path_for_mr(project, iid, workspace=""):
+    """Resolve the local worktree path for `project#iid` (explicit path, else last.json lookup)."""
+    if workspace and str(workspace).strip():
+        return str(workspace).strip()
+    return str(_mr_row(project, iid).get("path") or "")
 
 
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
@@ -1316,10 +1322,11 @@ def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
 
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False):
     """Record a verifier's verdict on project#iid at sha (reset: forget it; auto: compute from rubric grade).
     A fail or uncertain after one counts a round; a pass starts over; a verdict on the commit the last one checked
-    replaces it in the same round. Without --evidence, an HTML dossier is written for it. Returns the stored record (None on reset)."""
+    replaces it in the same round. Without --evidence, an HTML dossier is written for it. Returns the stored record (None on reset).
+    A pass is graded like auto (verify_grade.evaluate_grade): short of every required score and gate it files as uncertain."""
     if verdict not in ("pass", "fail", "uncertain", "auto", "reset"):
         raise ValueError(f"bad verdict {verdict!r}: expected pass, fail, uncertain, auto or reset")
     key, f = f"{project}#{iid}", STATE / "verify.json"
@@ -1332,7 +1339,8 @@ def verify_record(project, iid, verdict, sha="", summary="", evidence="", defect
         prev, rec = vs.pop(key, None) or {}, None
         if verdict != "reset":
             rec = _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
-                                    scores, gates, tier, runner, scenarios, telemetry, comparisons, provider)
+                                    scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
+                                    required_gates=required_gates, docs_fasttrack=docs_fasttrack)
             rec["evidence"] = rec["evidence"] or verify_html(project, iid, rec)
             vs[key] = rec
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -1354,6 +1362,99 @@ def _load_grade_file(path_str):
     return data
 
 
+_GRADE_LISTS = ("gates", "required_gates", "defects", "unproven", "screenshots", "scenarios", "comparisons")
+
+
+def _load_grade_files(paths):
+    """Several grade files as one (a tryout bundle and a web_env evidence pack, say): their lists joined, the
+    strictest tier, the first of everything else; scores from the first file that has them."""
+    import verify_grade  # noqa: PLC0415
+    out: dict = {}
+    files = [_load_grade_file(p) for p in paths if p]
+    for data in files:
+        if len(files) > 1 and not verify_grade.producer_profile(data.get("required_gates"), str(data.get("tier") or "")):
+            data = {**data, "required_gates": [*verify_grade.tier_gates(str(data.get("tier") or "")), *(data.get("required_gates") or ())]}
+        for k, v in data.items():
+            if k in _GRADE_LISTS and isinstance(v, list):
+                out[k] = [*(out.get(k) or ()), *v]
+            elif k == "tier":
+                out[k] = verify_grade.stricter_tier(out.get(k), v)
+            elif k == "sha" and v is not None and str(v).strip():
+                out["shas"] = [*(out.get("shas") or ()), str(v).strip().lower()]  # each file's commit, checked against --sha
+            elif v and not out.get(k):
+                out[k] = v
+    return out
+
+
+def _diff_plan(project, iid, sha, workspace=""):
+    """verify_grade.classify_diff of the verified commit's own diff against its MR's target, read in its worktree
+    ({} when it can't be read): its tier and every gate the diff requires, mixed changes included."""
+    import verify_grade  # noqa: PLC0415
+    if not sha:
+        return {}
+    row = _mr_row(project, iid)
+    tries = (str(workspace or "").strip(), str(row.get("path") or ""), os.getcwd())  # the flag, last.json's, the verifier's own
+    roots = [r for r in dict.fromkeys(_repo_root(p) for p in tries if p and os.path.isdir(p)) if r]
+    files: list[str] = next((f for f in (_diff_files(r, (row.get("mr") or {}).get("target_branch"), sha) for r in roots) if f), [])
+    if not files:
+        return {}
+    at_sha = next((r for r in roots if _checkout_at(r, sha)), "")  # else the targets may not be the commit's: assume all
+    targets = verify_grade.repo_make_targets(at_sha) if at_sha else verify_grade.MAKE_TARGETS
+    return {**verify_grade.classify_diff(files), "make_targets": sorted(targets)}
+
+
+def _repo_root(path):
+    """The top of the git checkout holding `path` ("" when it isn't one)."""
+    try:
+        p = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _checkout_at(path, sha):
+    """True when `path` is checked out at `sha` with no change to a tracked file (make's inputs are the commit's; an
+    untracked file can only add a rule, never take one of the commit's away)."""
+    try:
+        head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", path, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(head) and head.startswith(sha) and dirty.returncode == 0 and not dirty.stdout.strip()
+
+
+def _diff_files(path, target, sha):
+    """Files `sha` changes against its target's merge base in `path` (renames as both sides), [] when git can't say."""
+    import local_gates  # noqa: PLC0415 - the base orchestrate's tryout prebake uses
+    base = local_gates.base_ref(path, target or None)
+    if not base:
+        return []
+    try:
+        p = subprocess.run(["git", "-C", path, "diff", "--name-only", "--no-renames", f"{base}...{sha}"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [f for f in p.stdout.splitlines() if f.strip()] if p.returncode == 0 else []
+
+
+def _verify_tier_and_gates(a, gf):
+    """(tier, required gates) for a CLI verdict. The commit's own diff, when its worktree is here, sets the floor: its
+    tier (never lower than the flag's or the file's) and every gate it needs, so a grade file can't claim docs for a
+    Swift change. A web_env evidence file on a web-tier (or lower) diff keeps its own checks plus whichever of the diff's
+    make targets the repo has; a native diff outranks web and needs all of its own gates."""
+    import verify_grade  # noqa: PLC0415
+    claimed = a.tier or str(gf.get("tier") or "")
+    declared = list(gf.get("required_gates") or ())
+    plan = _diff_plan(a.project, a.iid, a.sha, a.workspace)
+    tier = verify_grade.stricter_tier(plan.get("tier"), claimed)
+    # a claimed tier the diff outranks keeps its own gates too (macos claimed on a swift diff still needs macos-test)
+    plan_gates = [*(plan.get("required_gates") or ()), *(verify_grade.tier_gates(claimed) if plan and claimed != tier else ())]
+    if plan and verify_grade.producer_profile(declared, tier):  # only the make targets this repo can run, from any list
+        plan_gates = [x for x in plan_gates if x in plan["make_targets"]]
+        declared = [x for x in declared if x not in verify_grade.MAKE_TARGETS or x in plan["make_targets"]]
+    return tier, list(dict.fromkeys([*plan_gates, *declared])) or None
+
+
 def verify_cli(args):
     """greenlight.py verify <project> <iid> <pass|fail|uncertain|auto|reset> [--sha S] [--summary T] [--score dim=val] [--grade-file F] ..."""
     import argparse
@@ -1368,15 +1469,26 @@ def verify_cli(args):
     ap.add_argument("--unproven", action="append", default=[], help="something it could not prove (repeatable)")
     ap.add_argument("--screenshot", action="append", default=[], help="a screenshot image path to embed in the HTML dossier (repeatable)")
     ap.add_argument("--score", action="append", default=[], help="rubric score <dim>=<1..5>[:<note>] (repeatable)")
-    ap.add_argument("--grade-file", default="", help="JSON grade/evidence report from verify_grade.py or tryout.py")
+    ap.add_argument("--grade-file", action="append", default=[],
+                    help="JSON grade/evidence report from tryout.py, web_env.py or verify_grade.py (repeatable: joined)")
     ap.add_argument("--tier", default="", help="verification tier (python|web|swift|macos|full|docs)")
     ap.add_argument("--runner", default="", help="where the try-out ran (local|mini|...)")
     ap.add_argument("--workspace", default="", help="local worktree path to advance immediately via microtick")
     a = ap.parse_args(args)
     if a.verdict != "reset" and not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
-    gf = _load_grade_file(a.grade_file)
+    gf = _load_grade_files(a.grade_file)
     scores = a.score if a.score else gf.get("scores")
+    if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
+        ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
+    stale = [s for s in gf.get("shas") or () if not (re.fullmatch(r"[0-9a-f]{7,40}", s) and (a.sha.startswith(s) or s.startswith(a.sha)))]
+    if a.verdict not in ("fail", "reset") and stale:  # only a fail can't become a pass (a waiver can lift an uncertain)
+        ap.error(f"a --grade-file was made at {stale[0][:12]}, not {a.sha[:12]}: run the try-out again on this commit, or record "
+                 "it without that --grade-file")
+    tier, required = _verify_tier_and_gates(a, gf)
+    if a.verdict == "pass" and not (scores and gf.get("gates")):
+        ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "
+                 "(tryout.py run or web_env.py verify writes one); without them it would only file as uncertain")
     rec = verify_record(
         a.project, a.iid, a.verdict, sha=a.sha,
         summary=a.summary or str(gf.get("summary") or ""),
@@ -1385,13 +1497,14 @@ def verify_cli(args):
         unproven=[*(gf.get("unproven") or ()), *a.unproven],
         screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
         scores=scores, gates=gf.get("gates"),
-        tier=a.tier or str(gf.get("tier") or ""),
+        tier=tier,
         runner=a.runner or str(gf.get("runner") or ""),
         scenarios=gf.get("scenarios") or (),
         telemetry=gf.get("telemetry"),
         comparisons=gf.get("comparisons") or (),
         provider=str(gf.get("provider") or ""),
         workspace=a.workspace,
+        required_gates=required,
     )
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))
 

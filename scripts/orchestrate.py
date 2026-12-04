@@ -427,26 +427,10 @@ def as_builder_fix(r, res):
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
-_MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
-
-
 def _repo_supports_tryout(path, gates):
     """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every required tryout target."""
-    root = Path(path)
-    if (root / ".greenlight-tryout.json").is_file():
-        return True
-    makefile = root / "Makefile"
-    if not makefile.is_file():
-        return False
-    try:
-        text = makefile.read_text(errors="replace")
-    except OSError:
-        return False
-    req = list(gates or ())
-    if not req:
-        return False
-    targets = [g for g in req if g in _MAKEFILE_TRYOUT_GATES]
-    return len(targets) == len(req) and all(re.search(rf"^{re.escape(t)}\s*:", text, re.M) for t in targets)
+    import verify_grade  # noqa: PLC0415
+    return verify_grade.repo_runs_gates(path, gates)
 
 
 def as_tryout_builder_fix(r, bundle):
@@ -510,12 +494,16 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
     if not (proj and iid and sha and gates and all(g.get("ok") for g in gates)
             and bundle.get("ok") and not bundle.get("defects") and not bundle.get("unproven")):
         return None
+    import verify_grade  # noqa: PLC0415 - a gate it needed that didn't run: a fresh verifier's, never an uncertain receipt
+    if verify_grade.evaluate_grade(gates=gates, tier="docs", required_gates=bundle.get("required_gates"),
+                                   docs_fasttrack=True)["verdict"] != "pass":
+        return None
     rec = greenlight.verify_record(
         proj, iid, "auto", sha=sha,
         summary="docs-only fast-track: all hard gates green",
         gates=bundle.get("gates"), tier="docs", runner=bundle.get("runner") or "local",
         telemetry=bundle.get("telemetry"), provider="docs-fasttrack",
-        workspace=r.get("path") or "",
+        workspace=r.get("path") or "", required_gates=bundle.get("required_gates"), docs_fasttrack=True,
     )
     if not rec or rec.get("verdict") != "pass":
         return None

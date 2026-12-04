@@ -4,6 +4,9 @@ import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREEN
 import shutil, sys
 import greenlight
 import audit
+# a graded pass: every required score and the docs tier's one gate (an ungraded "pass" files as uncertain)
+GRADED = {"scores": {d: 4.5 for d in ("goal_fit", "surface_realism", "ergonomics", "proof_completeness")},
+          "gates": [{"name": "lint", "ok": True}], "tier": "docs"}
 assert greenlight.primary_agent([]) == {}
 assert greenlight.primary_agent([{"state": "working", "updatedAt": 1}, {"state": "done", "updatedAt": 2}])["state"] == "working"
 assert greenlight.primary_agent([{"state": "waiting", "updatedAt": 1}, {"state": "working", "updatedAt": 2}])["state"] == "working"
@@ -526,7 +529,7 @@ ev = lambda m, w=None: greenlight.evaluate(w or gws(), m, None)
 # greenlight.md puts verified before reviewed: without a SHA-pinned verify pass, it stops at verified first
 e_unv = ev(gh_pr(labels={"nodes": [{"name": "reviewed"}]}))
 assert (e_unv["step"], e_unv["owner"], e_unv["lifecycle"]) == ("verified", "agent", "greenlight.md")
-greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", summary="verified end to end")
+greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", summary="verified end to end", **GRADED)
 e = ev(gh_pr(isDraft=True))
 assert (e["step"], e["owner"], e["cmd"]) == ("ready", "greenlight", ["gh", "pr", "ready", "23", "-R", "octo/greenlight"])
 assert e["lifecycle"] == "greenlight.md"
@@ -563,12 +566,12 @@ assert (e["step"], e["owner"]) == ("reviewed", "agent") and "`reviewed`" in e["a
 assert ev(gh_pr(headRefOid="def9999", labels={"nodes": [{"name": "reviewed"}]}))["step"] == "verified"
 greenlight.verify_record("octo/greenlight", 23, "reset")
 with mock.patch.object(greenlight, "lifecycle_opts", return_value={"solo"}):
-    greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc")
+    greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", **GRADED)
     assert ev(gh_pr())["owner"] == "me"  # solo without automerge: the user reviews, then merges
     greenlight.verify_record("octo/greenlight", 23, "reset")
 with mock.patch.object(greenlight, "lifecycle_opts", return_value={"automerge"}):
     assert ev(gh_pr(), gws(project="someone/tool"))["owner"] == "me"  # automerge with no checking steps (default.md) merges nothing by itself
-greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc")
+greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", **GRADED)
 assert ev(gh_pr(), gws("Merge MR for #20 (hold)"))["action"].endswith("merge now?")
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": True, "failed": [], "target_oid": "base1"}):
     e = ev(gh_pr(latestOpinionatedReviews={"nodes": [{"state": "APPROVED", "author": {"login": "alice"}}]}), gws(project="someone/tool"))
@@ -648,7 +651,7 @@ def fake_pr(project, n, forge="gitlab"):
 def fake_gh(*a):
     return [{"number": 9}] if "ws-old" in a else []
 (greenlight.STATE / "last.json").unlink(missing_ok=True)  # the precheck test above leaves a non-JSON snapshot
-greenlight.verify_record("octo/greenlight", 22, "pass", sha="abc")
+greenlight.verify_record("octo/greenlight", 22, "pass", sha="abc", **GRADED)
 with mock.patch.object(greenlight, "orca", side_effect=fake_orca), mock.patch.object(greenlight, "gh_open_prs", return_value=OPEN), \
         mock.patch.object(greenlight, "mr_details", side_effect=fake_pr), mock.patch.object(greenlight, "gh", side_effect=fake_gh), \
         mock.patch.object(greenlight, "gl", side_effect=AssertionError("GitHub rows must not call GitLab")):
@@ -896,7 +899,7 @@ greenlight.verify_record("acme/verified", 1, "fail", sha="aaaaaa3", summary="thi
 e = ev_v("aaaaaa3")  # the third failure: the user's
 assert (e["step"], e["owner"]) == ("verified", "me") and "failed 3/3 rounds" in e["action"], e
 assert ev_v("aaaaaa4")["owner"] == "me"  # a push after the third strike still waits on the user
-greenlight.verify_record("acme/verified", 1, "pass", sha="aaaaaa4", summary="all flows green")
+greenlight.verify_record("acme/verified", 1, "pass", sha="aaaaaa4", summary="all flows green", **GRADED)
 assert greenlight.verifications()["acme/verified#1"]["round"] == 0  # a pass starts the count over
 assert ev_v("aaaaaa4")["step"] == "ready"
 e = ev_v("aaaaaa5")  # a new commit invalidates the pass
@@ -906,17 +909,17 @@ e = ev_v("aaaaaa5")
 assert (e["step"], e["owner"]) == ("verified", "me") and "verifier uncertain: needs prod key" in e["action"], e
 assert ev_v("aaaaaa6")["owner"] == "agent"  # uncertain, then a new commit: try again
 assert greenlight.verify_status("acme/verified", 1, "aaaaaa5")["phase"] == "escalated"  # sanity: same record
-greenlight.verify_record("acme/verified", 7, "pass", sha="abc1234")  # recorded with a short sha: the head it names isn't "new commits"
+greenlight.verify_record("acme/verified", 7, "pass", sha="abc1234", **GRADED)  # recorded with a short sha: the head it names isn't "new commits"
 assert greenlight.verify_status("acme/verified", 7, "abc1234deadbeef")["phase"] == "pass" and greenlight.verify_status("acme/verified", 7, "fff0000")["stale"]
 greenlight.verify_record("acme/verified", 1, "reset")
 assert greenlight.verify_status("acme/verified", 1, "aaaaaa5") is None and ev_v("aaaaaa5")["action"].endswith("(fresh verifier)")
-assert greenlight.verify_record("acme/verified", 2, "pass", sha="s", evidence="https://ci/run/7")["evidence"] == "https://ci/run/7"
+assert greenlight.verify_record("acme/verified", 2, "pass", sha="s", evidence="https://ci/run/7", **GRADED)["evidence"] == "https://ci/run/7"
 try:
     greenlight.verify_record("acme/verified", 1, "maybe")
     raise AssertionError("bad verdict accepted")
 except ValueError:
     pass
-for bad in (["acme/verified", "1", "pass"], ["acme/verified", "1", "pass", "--sha", "HEAD"], ["acme/verified", "1", "maybe", "--sha", "x"], ["acme/verified", "1", "pass", "--sha", "x", "--nope", "y"]):
+for bad in (["acme/verified", "1", "pass"], ["acme/verified", "1", "pass", "--sha", "abcdef1"], ["acme/verified", "1", "pass", "--sha", "abcdef1", "--score", "goal_fit=5"], ["acme/verified", "1", "pass", "--sha", "HEAD"], ["acme/verified", "1", "maybe", "--sha", "x"], ["acme/verified", "1", "pass", "--sha", "x", "--nope", "y"]):
     try:
         with mock.patch("sys.stderr"):
             greenlight.verify_cli(bad)  # no --sha, a bad verdict, an unknown flag: usage, nothing recorded
@@ -934,13 +937,13 @@ for torn in ("{oops", "[]"):
     except ValueError:
         assert vf.read_text() == torn  # the other MRs' receipts, if any, are still there to recover
 vf.unlink()
-rec = greenlight.verify_record("acme/verified", 1, "pass", sha="aaaaaa4", summary="ok")  # report() names the verdict and links its evidence
+rec = greenlight.verify_record("acme/verified", 1, "pass", sha="aaaaaa4", summary="ok", **GRADED)  # report() names the verdict and links its evidence
 rep = greenlight.report({"ts": 1, "skipped": 0, "gone": [], "rows": [
     {"name": "w", "project": "acme/verified", "branch": "feat", "goal": "ship", "agent": {"state": "idle", "idle_h": 1},
      "mr": {"iid": 1, "ref": "!1", "web_url": "https://x/1", "role": "author", "verify": greenlight.verify_status("acme/verified", 1, "aaaaaa4")},
      "next": {"step": "ready", "owner": "greenlight", "action": "ready"}}]})
 assert f'file://{rec["evidence"]}' in rep and "verify: pass" in rep
-greenlight.verify_record("acme/verified", 1, "pass", sha="aaaaaa4", evidence="javascript://x%0aalert(1)")
+greenlight.verify_record("acme/verified", 1, "pass", sha="aaaaaa4", evidence="javascript://x%0aalert(1)", **GRADED)
 rep = greenlight.report({"ts": 1, "skipped": 0, "gone": [], "rows": [
     {"name": "w", "project": "acme/verified", "branch": "feat", "goal": "ship", "agent": {"state": "idle", "idle_h": 1},
      "mr": {"iid": 1, "ref": "!1", "web_url": "https://x/1", "role": "author", "verify": greenlight.verify_status("acme/verified", 1, "aaaaaa4")},
