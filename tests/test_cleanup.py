@@ -571,6 +571,56 @@ def test_idle_prompt_after_merge_is_not_activity(gl_home, monkeypatch):
     assert cleanup.still_busy(r) is True
 
 
+def test_idle_redrawing_agent_on_non_merged_finished_workspaces(gl_home, monkeypatch):
+    # Idle TUI keepalives (e.g. agy emitting bracketed-paste re-arm every ~2s) keep lastOutputAt fresh
+    # even hours after the agent's last turn. Finished workspaces without merged_at (approved reviews,
+    # closed MRs, no-MR merged branches) must still clear when every agent is done and idle past ACTIVE_MINUTES.
+    now_ms = cleanup.NOW_MS
+    old_turn = now_ms - 4 * 3600_000
+    idle_agy = {"state": "done", "agentType": "agy", "updatedAt": now_ms, "stateStartedAt": now_ms}
+    world = World(
+        [_mr(1766, "opened", "bob/fix", sha="h1766", author="bob"),
+         _mr(1767, "closed", "me/abandoned", sha="h1767")],
+        approvals={1766: [cleanup.ME]},
+    )
+    world.tree("/w/review-1766", tip="h1766")
+    world.tree("/w/closed-1767", tip="h1767", merge="me/abandoned")
+    world.tree("/w/nomr-merged", tip="base", merge="nomr-merged")
+
+    turn = {"at": old_turn}
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: turn["at"])
+    rev = {"path": "/w/review-1766", "comment": "Review !1766: x", "agents": [idle_agy]}
+    closed = {"path": "/w/closed-1767", "branch": "refs/heads/me/abandoned", "agents": [idle_agy]}
+    nomr = {"path": "/w/nomr-merged", "branch": "refs/heads/nomr-merged", "agents": [idle_agy]}
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == ("candidate", "MR !1766 approved by me")
+    assert _evaluate(world, closed, busy=["/w/closed-1767"]) == ("candidate", "MR !1767 closed")
+    assert _evaluate(world, nomr, busy=["/w/nomr-merged"]) == ("candidate", "no MR/PR, branch merged into origin/develop")
+
+    # Safety guards fail closed without merged_at: working, waiting, recent transcript, no transcript, busy shell, unknown agent
+    assert _evaluate(world, {**rev, "agents": [{**idle_agy, "state": "working"}]}, busy=["/w/review-1766"])[0] == "skip"
+    assert _evaluate(world, {**rev, "agents": [{**idle_agy, "state": "waiting"}]}, busy=["/w/review-1766"])[0] == "skip"
+    assert _evaluate(world, {**rev, "shell_busy": True}, busy=["/w/review-1766"])[0] == "skip"
+    assert _evaluate(world, {**rev, "agents": [idle_agy, {**idle_agy, "agentType": "gemini"}]}, busy=["/w/review-1766"])[0] == "skip"
+    turn["at"] = now_ms - 5 * 60_000  # recent transcript write: mid-turn
+    assert _evaluate(world, rev, busy=["/w/review-1766"])[0] == "skip"
+    turn["at"] = None  # no transcript found: fail closed
+    assert _evaluate(world, rev, busy=["/w/review-1766"])[0] == "skip"
+
+    # apply's TOCTOU still_busy() applies the same rule when merged_at is None
+    turn["at"] = old_turn
+    row = {"id": "/w/review-1766", "ids": ["/w/review-1766"], "path": "/w/review-1766", "merged_at": None}
+    live = {
+        ("terminal", "list"): {"terminals": [{"worktreeId": "/w/review-1766", "lastOutputAt": time.time() * 1000, "agentIdentity": "agy"}]},
+        ("worktree", "list"): {"worktrees": [{"id": "/w/review-1766", "path": "/w/review-1766", "agents": [idle_agy]}]},
+    }
+    monkeypatch.setattr(cleanup, "orca", lambda *a: live[a[:2]])
+    assert cleanup.still_busy(row) is False
+    live[("worktree", "list")]["worktrees"][0]["agents"] = [{**idle_agy, "state": "working"}]
+    assert cleanup.still_busy(row) is True
+    live[("worktree", "list")]["worktrees"][0]["agents"] = [{**idle_agy, "state": "waiting", "asking": {"text": "Allow?"}}]
+    assert cleanup.still_busy({**row, "merged_at": now_ms - 7.2e6}) is True  # prompt appeared before apply
+
+
 def test_chief_question_goes_through_the_real_outbox(gl_home):
     rows = [{"name": "a", "verdict": "skip", "reason": "MR !1 merged, but has uncommitted/untracked changes"}]
     cleanup.ask_chief(rows)
