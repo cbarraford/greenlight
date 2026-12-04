@@ -27,7 +27,8 @@ let geminiRule = "You are the voice of Chief, an assistant whose answers come fr
 let geminiTool = "ask_chief"
 
 /// The setup message: the model, the voice, the rule, ask_chief, both transcripts, a sliding context window (an audio session
-/// without one ends at 15 minutes) and resumption handles (a connection lasts about 10). `handle` resumes an earlier session.
+/// without one ends at 15 minutes) and resumption handles (Google documents connections of about 10 minutes; an idle one lasted
+/// 12+). `handle` resumes an earlier session.
 func geminiSetup(voice: String, instructions: String = geminiRule, tools: Bool = true, handle: String? = nil) -> [String: Any] {
     var s: [String: Any] = ["model": "models/\(LiveAPI.gemini.model)",
                             "generationConfig": ["responseModalities": ["AUDIO"], "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]],
@@ -106,7 +107,6 @@ struct LiveAPI {
     let previewKick: [String: Any]?  // what makes Settings' preview speak
     let key: () -> String?, env: EnvKey  // the key, and the variable it comes from without one
     var voice: String { ud.string(forKey: voiceKey).flatMap { voices.contains($0) ? $0 : nil } ?? defaultVoice }
-    var aKey: String { ("AEIOU".contains(keyName.first ?? "x") ? "an " : "a ") + keyName + " key" }
     static func of(_ kind: String) -> LiveAPI? { [openAI, gemini].first { $0.kind == kind } }
 
     static let openAI = LiveAPI(

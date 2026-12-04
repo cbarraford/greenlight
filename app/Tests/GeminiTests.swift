@@ -291,13 +291,18 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     // two calls for one thing said: Chief is asked once, the second call is closed
     v.onLive(.said("Review 46."))
     n = fake.seen.frames.count
-    v.onLive(.heard(" Is 47 merged?")); v.onLive(.asked("call_G", "Is 47 merged?")); v.onLive(.asked("call_H", "Is 47 merged?"))
+    v.onLive(.heard(" Is 47 merged?")); v.onLive(.asked("call_G", "Is 47 merged?"))
+    spin(0.2); v.onLive(.asked("call_H", "Is 47 merged?"))  // a twin a little later: G takes the words before H's first look
+    spin(0.3)
+    v.onLive(.heard(" And"))  // your next sentence begins: the twin doesn't take it as a request of its own
     spin(3) { chief.count == 1 && responses(n).count == 1 }
-    let twiceToChief = chief.count + c.queue.count
+    let twiceToChief = chief.count + c.queue.count, nextHeard = v.heard
     answer("47 merged.")
     spin(3) { responses(n).count >= 2 }
     let twice = ids(n)
-    check("gemini: two calls for one request ask Chief once and close the other (\(twice), \(twiceToChief) to Chief)", twice == ["call_H/SILENT/last", "call_G/WHEN_IDLE/last"] && twiceToChief == 1)
+    check("gemini: two calls for one request ask Chief once and close the other at once, leaving your next words (\(twice), \(twiceToChief) to Chief, heard \(nextHeard))",
+          twice == ["call_H/SILENT/last", "call_G/WHEN_IDLE/last"] && twiceToChief == 1 && nextHeard == "And")
+    v.heard = ""
 
     v.onLive(.said("47 merged."))
     // told the connection ends while a call is open, and more than handleWait passes before its reading: once read, it still waits up
@@ -384,9 +389,14 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     spin(5) { fake.seen.requests.count > reqs0 && fake.seen.frames.last?["setup"] != nil }
     let resumed = ((fake.seen.frames.last { $0["setup"] != nil }?["setup"] as? [String: Any])?["sessionResumption"] as? [String: Any])?["handle"] as? String
     spin(0.5)  // its setupComplete
-    v.speaking = 1; v.onLive(.interrupted)
-    check("gemini: told the connection ends, voice mode waits for an open call and its answer, then for a handle from after the reading, and resumes the conversation by it (\(resumed ?? "-")); cutting in stops its audio (waited \(waitedForCall), read first \(readFirst), new handle \(waitedForHandle), speaking \(v.speaking))",
-          waitedForCall && readFirst && waitedForHandle && !v.liveMoving && resumed == "h-10" && v.on && v.speaking == 0)
+    v.speaking = 1; v.newCaption = false
+    let audio0 = v.liveAudioSeq
+    v.onLive(.interrupted)
+    let cutIn = v.speaking == 0 && v.liveAudioSeq > audio0 && v.newCaption  // what's queued is dropped, and a turn's end waiting on it won't fire
+    v.newCaption = false; v.onLive(.interrupted)  // nothing playing: nothing changes
+    let idleCutIn = v.liveAudioSeq == audio0 + 1 && !v.newCaption
+    check("gemini: told the connection ends, voice mode waits for an open call and its answer, then for a handle from after the reading, and resumes the conversation by it (\(resumed ?? "-")); cutting in stops its audio (waited \(waitedForCall), read first \(readFirst), new handle \(waitedForHandle), cut in \(cutIn), idle \(idleCutIn))",
+          waitedForCall && readFirst && waitedForHandle && !v.liveMoving && resumed == "h-10" && v.on && cutIn && idleCutIn)
 
     // Clear while a turn is answered, part of it already read: its call has no turn any more; it's closed before the connection
     // moves, and the next request is answered
@@ -636,6 +646,32 @@ private func runGeminiVoiceTests(_ fake: FakeGemini, check: (String, Bool) -> Vo
     v.onLive(.said("Bee one.")); spin(0.5)
     check("gemini: voice Clear drops a finished turn's waiting tail and closes its call (\(ids(n)))",
           ids(n).contains("call_Q5/SILENT/last") && !ids(n).contains("call_Q5/WHEN_IDLE/last") && !texts(n).contains("Bee two"))
+
+    // cutting in on a finished answer whose later lines wait on its cue: they go unsaid and its call closes, as mid-answer
+    n = fake.seen.frames.count
+    ask("call_T5", "First?"); spin(3) { chief.count == 1 }
+    stream("Tee one. Tee")
+    spin(3) { ids(n).contains("call_T5/WHEN_IDLE/more") }
+    answer("Tee one. Tee two.")
+    spin(0.3)
+    let tailWaits = c.run == nil && !v.reads.isEmpty
+    ask("call_U5", "New question?"); spin(3) { chief.count == 1 }
+    v.onLive(.said("Tee one.")); spin(0.5)
+    let cutInTail = ids(n)
+    answer("You asked anew.")
+    spin(3) { ids(n).contains("call_U5/WHEN_IDLE/last") }
+    check("gemini: a new request after a finished answer drops its waiting lines and closes its call (\(tailWaits); \(cutInTail))",
+          tailWaits && cutInTail == ["call_T5/WHEN_IDLE/more", "call_T5/SILENT/last"] && !texts(n).contains("Tee two"))
+    v.onLive(.said("You asked anew.")); spin(0.3)
+
+    // Clear while a call waits for its hand-off: it closes, and its words don't go to the new conversation
+    n = fake.seen.frames.count
+    v.onLive(.heard(" Old project?")); v.onLive(.asked("call_W5", "Old project?"))
+    spin(0.1)
+    c.clear(); chief = []
+    spin(1.5)
+    let pendingDropped = ids(n) == ["call_W5/SILENT/last"] && chief.isEmpty && c.queue.isEmpty && c.run == nil && v.heard.isEmpty
+    check("gemini: Clear closes a call still waiting for its hand-off; nothing goes to Chief (\(ids(n)), \(chief.count) to Chief, heard \(v.heard))", pendingDropped)
 
     // Google cancels a finished turn's call while its last batch waits on the cue, and the cue never comes: the next turn isn't held up
     n = fake.seen.frames.count
