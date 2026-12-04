@@ -247,6 +247,55 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     print(f"ok  Inbox ping -> openInbox -> inboxConfirm -> clearInbox -> closeInbox verified ({r_ishot['bytes']} bytes)")
 
 
+RESUMED = "Stub Chief: it moved on. Nothing else is blocked."  # the stub's reply to Core.carryOn's turn
+
+
+def _resume_agent(ui1: uitest.UITestSession, st: str) -> None:
+    """The seeded Claude's title glyph: ✳ with a menu waits, a braille spinner works."""
+    title = "✳ Claude" if st == "waiting" else "⠋ Claude"
+    subprocess.run(["tmux", "-L", ui1.tmux_socket, "select-pane", "-t", "mc-uitest-wait", "-T", title], check=True)
+    wait_state(ui1, lambda s: s.get("agentStates", {}).get("fix-auth") == st, f"fix-auth's agent {st} on the board", timeout=30)
+
+
+def _resume_point(ui1: uitest.UITestSession, tag: str, ask: str = "uitest-console") -> None:
+    """Chief's reply says [console: fix-auth]; the user answers with real keys in the pane it opened."""
+    ws_fix = str(ui1.root / "worktrees" / "fix-auth")
+    _resume_agent(ui1, "waiting")
+    # the Basement's own trees (dash.py trees, every 30-60 s while it's hidden, apart from the board's) list the agent's session, as
+    # they would for one not just seeded: openWs only waits for them on a cold start
+    assert ui1.action("pushTrees")["ok"]
+    ui1.wait_for("terminal", "trees.some(w => (w.agentSessions || []).includes('mc-uitest-wait'))", timeout=15)
+    assert ui1.action("sendChat", text=f"{ask} {tag}: walk me through what's blocked")["ok"]
+    wait_state(ui1, lambda s: s.get("pointed", {}).get("name") == "fix-auth" and not s["coreBusy"], f"{tag}: Chief pointed at fix-auth")
+    ui1.wait_for("terminal", f"window.term && term.focusInfo().path === {ws_fix!r}", timeout=10)
+    assert ui1.action("floor", to="basement")["ok"]
+    tagged = ui1.eval("terminal", "(() => { document.getElementById('uitest-pane')?.removeAttribute('id'); cur.focus.box.id = 'uitest-pane'; return true })()")
+    assert tagged["result"] is True, tagged
+    assert ui1.native_click("terminal", "#uitest-pane .t")["ok"]
+    time.sleep(1)  # the attach's terminal replies and the click's focus report are in: none of them is the user answering
+    assert ui1.state().get("pointed", {}).get("typed") is False, f"{tag}: typed before any key"
+    assert ui1.key("terminal", "1")["ok"]
+    wait_state(ui1, lambda s: s.get("pointed", {}).get("typed") is True, f"{tag}: the keys in fix-auth's pane count as answering", timeout=5)
+
+
+def _resume_carried(ui1: uitest.UITestSession, n0: int) -> dict:
+    s = wait_state(ui1, lambda s: s["chatMsgCount"] >= n0 + 2 and s["lastChatText"] == RESUMED and not s["coreBusy"], "Chief carried on", timeout=30)
+    assert not s.get("pointed"), s.get("pointed")
+    time.sleep(12)  # two more snapshots with the agent still working
+    again = ui1.state()
+    assert again["chatMsgCount"] == s["chatMsgCount"], "Chief carried on twice"
+    return again
+
+
+def _resume_silent(ui1: uitest.UITestSession, why: str) -> None:
+    """Let go: the agent works again and Chief says nothing over two more snapshots."""
+    assert not ui1.state().get("pointed"), f"{why}: still pointed"
+    _resume_agent(ui1, "working")
+    time.sleep(12)
+    s = ui1.state()
+    assert s["lastChatText"] != RESUMED and not s["coreBusy"] and not s.get("pointed"), f"{why}: Chief carried on ({s['lastChatText']!r})"
+
+
 def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     """Chief's [console: …] on a waiting agent: the user's real keys in that worktree's pane, then the agent working again,
     and Chief carries on by itself, once; held while voice mode hears the user (Core.carryOn)."""
@@ -258,52 +307,99 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
                    text=True, check=True, capture_output=True)
     ui1._seed_pane("mc-uitest-wait", ws_fix, "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
 
-    def agent(st: str) -> None:  # the seeded Claude's title glyph: ✳ with a menu waits, a braille spinner works
-        title = "✳ Claude" if st == "waiting" else "⠋ Claude"
-        subprocess.run(["tmux", "-L", ui1.tmux_socket, "select-pane", "-t", "mc-uitest-wait", "-T", title], check=True)
-        wait_state(ui1, lambda s: s.get("agentStates", {}).get("fix-auth") == st, f"fix-auth's agent {st} on the board", timeout=30)
-
-    def point(tag: str) -> None:  # Chief's reply says [console: fix-auth]; the user answers with real keys in the pane it opened
-        agent("waiting")
-        assert ui1.action("sendChat", text=f"uitest-console {tag}: walk me through what's blocked")["ok"]
-        wait_state(ui1, lambda s: s.get("pointed", {}).get("name") == "fix-auth" and not s["coreBusy"], f"{tag}: Chief pointed at fix-auth")
-        ui1.wait_for("terminal", f"window.term && term.focusInfo().path === {ws_fix!r}", timeout=10)
-        assert ui1.action("floor", to="basement")["ok"]
-        tagged = ui1.eval("terminal", "(() => { document.getElementById('uitest-pane')?.removeAttribute('id'); cur.focus.box.id = 'uitest-pane'; return true })()")
-        assert tagged["result"] is True, tagged
-        assert ui1.native_click("terminal", "#uitest-pane .t")["ok"]
-        time.sleep(1)  # the attach's terminal replies and the click's focus report are in: none of them is the user answering
-        assert ui1.state().get("pointed", {}).get("typed") is False, f"{tag}: typed before any key"
-        assert ui1.key("terminal", "1")["ok"]
-        wait_state(ui1, lambda s: s.get("pointed", {}).get("typed") is True, f"{tag}: the keys in fix-auth's pane count as answering", timeout=5)
-
-    def carried(n0: int) -> dict:
-        s = wait_state(ui1, lambda s: s["chatMsgCount"] >= n0 + 2 and not s["coreBusy"], "Chief carried on", timeout=30)
-        assert s["lastChatText"] == "Stub Chief: it moved on. Nothing else is blocked.", s["lastChatText"]
-        assert not s.get("pointed"), s.get("pointed")
-        time.sleep(12)  # two more snapshots with the agent still working
-        again = ui1.state()
-        assert again["chatMsgCount"] == s["chatMsgCount"], "Chief carried on twice"
-        return again
-
-    point("plain")
+    _resume_point(ui1, "plain")
     n0 = ui1.state()["chatMsgCount"]
-    agent("working")
-    carried(n0)
+    _resume_agent(ui1, "working")
+    _resume_carried(ui1, n0)
     print("ok  Chief carried on once after the user answered the waiting agent it pointed at")
 
-    point("held")
+    _resume_point(ui1, "held")
     assert ui1.action("voiceDemo", to="stage", text="wait, one more thing\n")["ok"]  # voice mode, mid-sentence
     n0 = ui1.state()["chatMsgCount"]
-    agent("working")
+    _resume_agent(ui1, "working")
     time.sleep(12)
     s = ui1.state()
     assert s["chatMsgCount"] == n0 and s.get("pointed", {}).get("moved") == "working", (s["chatMsgCount"], n0, s.get("pointed"))
     assert ui1.action("voiceDemo", to="off")["ok"]
-    carried(n0)
+    _resume_carried(ui1, n0)
     print("ok  Chief held the carry-on while voice mode heard the user, then went once")
+
+    verify_resume_holds(ui1)
+    verify_resume_lets_go(ui1)
     subprocess.run(["tmux", "-L", ui1.tmux_socket, "kill-session", "-t", "mc-uitest-wait"], capture_output=True)
     assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
+
+
+def verify_resume_holds(ui1: uitest.UITestSession) -> None:
+    """Chief's pointing reply also had a call denied: the carry-on waits while that approval is pending, then while
+    Approve & run's turn runs (a real click in the Decision Queue), and goes once that turn ends."""
+    _resume_point(ui1, "approval", ask="uitest-console-deny")
+    s = wait_state(ui1, lambda s: s.get("pendingApproval") is True, "the denied call waits for approval")
+    n0 = s["chatMsgCount"]
+    _resume_agent(ui1, "working")
+    time.sleep(12)
+    s = ui1.state()
+    assert s["chatMsgCount"] == n0 and s["pendingApproval"] and s.get("pointed", {}).get("moved") == "working", (s["chatMsgCount"], n0, s.get("pointed"))
+    print("ok  the carry-on held while Chief's denied call waited for approval")
+
+    assert ui1.action("floor", to="center")["ok"]
+    press(ui1, "queue")
+    row = '.dqrow[data-key^="a:"]'
+    ui1.wait_for("dashboard", f"ui.dq.open && Boolean(document.querySelector({row!r}))", timeout=10)
+    assert ui1.native_click("dashboard", row)["ok"]
+    ui1.wait_for("dashboard", "(document.getElementById('dq-active')?.dataset.key || '').startsWith('a:')", timeout=5)
+    for _ in range(2):  # a risky call arms first: the second click confirms
+        assert ui1.native_click("dashboard", '#dq-active .dqa button[data-i="0"]')["ok"]
+        time.sleep(0.5)
+        if not ui1.state()["pendingApproval"]:
+            break
+    s = wait_state(ui1, lambda s: s["coreBusy"] and not s["pendingApproval"], "Approve & run's turn runs")
+    time.sleep(8)  # a snapshot or more lands while the stub's turn takes 12 s
+    s = ui1.state()
+    assert s["coreBusy"] and s["lastChatText"] != RESUMED and s.get("pointed", {}).get("moved") == "working", (s["lastChatText"], s.get("pointed"))
+    ui1.eval("dashboard", "dqClose(true)")
+    _resume_carried(ui1, n0)
+    print("ok  the carry-on held behind Approve & run's turn (clicked in the queue), then went once it ended")
+
+
+def verify_resume_lets_go(ui1: uitest.UITestSession) -> None:
+    """Each after the user answered in the pane: a pointer 10 minutes old, a newer message typed in the composer that dwim
+    answers itself, and one spoken (a voice command alone keeps it): Chief never carries on."""
+    _resume_point(ui1, "aged")
+    assert ui1.action("agePointed", secs=601)["pointed"] is True  # the clock, not a real 10-minute wait
+    wait_state(ui1, lambda s: not s.get("pointed"), "a 10-minute-old pointer lets go on the next snapshot")
+    _resume_silent(ui1, "10 minutes on")
+    print("ok  a pointer 10 minutes old lets go: no carry-on")
+
+    nothing = ("Nothing to do", "Applying: unpark")  # dwim.py's own answer (a no-op: add-metrics isn't parked), never Chief's
+    _resume_point(ui1, "composer")
+    assert ui1.action("floor", to="center")["ok"]
+    landed(ui1, True, "Center, at rest")
+    for left in (2, 1, 0):  # a click landing as the ride settles can lose the keys to the page (keysAway's async blur, on main too)
+        try:
+            composer_keys(ui1)
+            break
+        except AssertionError:
+            if not left:
+                raise
+            time.sleep(1)
+    press(ui1, *[f"key:{c}@dashboard" for c in "unpark add-metrics"], "key:return@dashboard")
+    s = wait_state(ui1, lambda s: s["lastChatText"].startswith(nothing), "dwim answered the composer's board command")
+    assert not s["coreBusy"], "the board command went to Chief"
+    _resume_silent(ui1, "a newer message typed in the composer")
+    print("ok  a board command typed in the composer (Return; dwim answers it alone) lets go: no carry-on")
+
+    _resume_point(ui1, "voice")
+    captions = ui1.action("voiceDemo", to="off")["captions"]
+    r = ui1.action("voiceTurn", text="captions off")  # a voice command isn't a newer message
+    assert r["ok"] and ui1.state().get("pointed", {}).get("typed") is True, ui1.state().get("pointed")
+    if r["captions"] != captions:
+        ui1.action("voiceCaptions")
+    assert ui1.action("voiceTurn", text="unpark add-metrics")["ok"]
+    s = wait_state(ui1, lambda s: s["lastChatText"].startswith(nothing), "dwim answered the spoken board command")
+    assert not s["coreBusy"], "the spoken board command went to Chief"
+    _resume_silent(ui1, "a newer message said")
+    print("ok  a voice command keeps the pointer; a spoken board command dwim answers lets go: no carry-on")
 
 
 def verify_dashboard_min_width(ui1: uitest.UITestSession) -> None:
