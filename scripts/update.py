@@ -423,6 +423,10 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
         if why := smoke(root):
             raise UpdateError("smoke", why)
         with drained(wait):
+            for link in (p for p in root.rglob("*") if p.is_symlink()):  # copytree can't overwrite a link (EEXIST): the copy's goes first
+                with contextlib.suppress(FileNotFoundError):
+                    if (old := skill_path() / link.relative_to(root)).is_symlink():
+                        old.unlink()
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
                             ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"])
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
