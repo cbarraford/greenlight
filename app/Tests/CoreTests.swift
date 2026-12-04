@@ -2269,7 +2269,8 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
 /// never beside it (they'd race on a worktree) and never after a failed scan. Stubbed ssh only: nothing real runs.
 func runRescanCleanupUnitTests(check: (String, Bool) -> Void) {
     let prev = sshOverride
-    defer { sshOverride = prev }
+    defer { sshOverride = prev; rescanCleanupStubbed = false }
+    rescanCleanupStubbed = true
     var cmds = [String](), scanExit: ((Int32) -> Void)?
     sshOverride = { remote, _, _, _, onExit in
         cmds.append(remote)
@@ -2290,4 +2291,12 @@ func runRescanCleanupUnitTests(check: (String, Bool) -> Void) {
     spin(until: { false }, secs: 0.2)  // a cleanup would be queued on the main queue: give it the chance
     check("rescan: cleanup.py apply --rescan runs after a successful scan (not beside it: \(notBeside)), never after a failed one",
           scanned && notBeside && ranAfter && cleanups() == 0)
+    // a test run (this process: selftest) whose ssh is overridden by something else, like --uitest's treesHold: no cleanup at all
+    rescanCleanupStubbed = false
+    cmds.removeAll(); scanExit = nil
+    delegate.rescan()
+    scanExit?(0)
+    spin(until: { !delegate.rescanning }, secs: 2)
+    spin(until: { false }, secs: 0.2)
+    check("rescan: a test run never issues cleanup.py, even with an ssh override set (\(cmds.count) command(s))", scanExit != nil && cleanups() == 0)
 }

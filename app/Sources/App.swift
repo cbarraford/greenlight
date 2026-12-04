@@ -1044,6 +1044,10 @@ func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool
         return ["id": id, "name": name, "color": color, "repos": rs, "paths": paths, "busy": busy]
     }
 }
+/// Set only by runRescanCleanupUnitTests, whose sshOverride stubs every command, so a test run's refresh may issue its cleanup.
+/// Not "sshOverride is set": a --uitest hook's override (treesHold) hands every other command to the real ssh.
+var rescanCleanupStubbed = false
+
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuItemValidation, NSPopoverDelegate {
     /// A window with chat docked: 480pt of dashboard, a 320pt chat pane and the thin divider between them.
     static let paneMinWidth: CGFloat = 480 + 320 + 1
@@ -1632,10 +1636,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// A refresh deletes finished workspaces too: cleanup.py apply --rescan (all of its checks; skipped during a tick), after its scan
     /// so the two never race, not waited on, so the spinner doesn't wait and a cleanup error can't fail the refresh. The board drops a
     /// deleted workspace from the live list by itself; the Basement's trees are pushed again once it's done.
-    /// Never from a test run or a dev copy (scripts/dev.py: the real state) over a real ssh: they would delete the machine's real
-    /// workspaces. A unit test's stubbed ssh (sshOverride) runs nothing, so it sees the command.
+    /// Never from a test run or a dev copy (scripts/dev.py: the real state): they would delete the machine's real workspaces.
+    /// Only runRescanCleanupUnitTests opts in (rescanCleanupStubbed), its ssh stubbed for every command.
     private func cleanupOnRescan(on h: String) {
-        guard sshOverride != nil || (!uitest && !selftest && devDir == nil) else { return }
+        guard rescanCleanupStubbed || (!uitest && !selftest && devDir == nil) else { return }
         ssh("\(pyCmd(on: h))/cleanup.py apply --rescan >/dev/null 2>&1", on: h, onExit: { [weak self] _ in
             DispatchQueue.main.async { self?.pushTrees() }
         })
