@@ -12,6 +12,7 @@ from unittest import mock
 import pytest
 
 import audit
+import dash
 import diag
 import greenlight
 import local_gates
@@ -780,11 +781,23 @@ def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(branch, gl_home,
     _commit_ahead(branch)
     ws_state.observe(r)
     out, launched = _act_verified(r)
-    assert out and "push 1 local commit via the gate (no verifier)" in out[0], out
+    head = r["mr"]["sha"][:12]
+    assert out and "dispatched claude to v: Push 1 local commit via the gate (no verifier ran)" in out[0], out
     (_, prompt), = launched
-    assert "Push the 1 local commit via the gate (no verifier ran)" in prompt and "gate push --execute" in prompt
+    assert f"(no verifier ran): the PR head {head} doesn't have it" in prompt and "gate push --execute" in prompt
+    assert "Push those commits as they are; change no code." in prompt and "Verification defect" not in prompt
     assert "Push a fix as a new commit" not in prompt and "independent verifier" not in prompt
     assert ws_state.load("v")["dispatches"][0]["agent"] == "claude"
+
+
+def test_verified_dispatch_under_hold_verifies_the_pr_head_without_pushing(branch, gl_home, monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    r = {**_row(branch), "goal": "Merge #1: tool (hold)"}
+    assert orchestrate.held(r)
+    _commit_ahead(branch)
+    ws_state.observe(r)
+    out, launched = _act_verified(r)
+    assert launched and "independent verifier" in launched[0][1] and "Push 1 local commit" not in out[0], out
 
 
 def test_verified_dispatch_does_nothing_when_ahead_and_dirty(branch, gl_home, monkeypatch):
@@ -817,22 +830,30 @@ def test_verified_dispatch_still_verifies_a_diverged_branch(branch, gl_home, mon
     assert launched and "push" not in out[0] and "independent verifier" in launched[0][1], out
 
 
-def test_fix_briefs_push_via_the_gate_unless_the_goal_holds(branch, gl_home):
+def test_fix_briefs_push_via_the_gate_unless_the_goal_holds(branch, gl_home, monkeypatch):
     r = _row(branch, step="ci_green", pipeline="failed")
     ws_state.observe(r)
     card = ws_state.load("v")
-    text = orchestrate.brief(r, card)
-    assert "until I say so" in text and orchestrate.NO_PUSH not in text
-    assert "Push via the gate when the fix is committed." in text and "gate push --execute" in text
+    text = orchestrate.brief(r, card)  # no Auto-run gate picked: Auto-run's own push gate, as the user's go-ahead
+    assert text.startswith("This run was started automatically by Greenlight; nobody is watching. You have my OK to push")
+    assert "gate push --execute` here" in text
     hr = {**r, "goal": "Merge #1: tool (hold)", "comment": "Merge #1: tool (hold)"}
     hr.pop("_intents", None)  # brief() cached the first row's read of its goal
     held = orchestrate.brief(hr, card)
-    assert orchestrate.NO_PUSH in held and "Push via the gate" not in held
-    conflicts = orchestrate.brief({**_row(branch, step="no_conflicts", conflicts=True)}, card)
-    assert "Push via the gate when the fix is committed (add `--force-with-lease` after a rebase)." in conflicts
+    assert held.startswith("Fix the failed pipeline") and "You have my OK to push" not in held
+    monkeypatch.setattr(dash, "autorun", lambda: {"app": {"ci": 0}})  # the user picked "Stop before push": kept
+    r2 = _row(branch, step="ci_green", pipeline="failed")
+    stop = orchestrate.brief(r2, card)
+    assert "Stop before pushing and wait for me." in stop and "You have my OK to push" not in stop
+    monkeypatch.setattr(dash, "autorun", dict)
+    monkeypatch.setattr(dash, "prompt_of", lambda repo, kind, project: ("My own CI prompt: wait for me.", True))
+    own = orchestrate.brief(_row(branch, step="ci_green", pipeline="failed"), card)
+    assert own.startswith("My own CI prompt: wait for me.")  # a repo's own prompt is the user's words: kept
 
 
 def test_verify_prompt_checks_out_the_pinned_sha_instead_of_asking():
     text = (Path(orchestrate.__file__).resolve().parents[1] / "prompts" / "verify.md").read_text()
     assert "stop and say so if not" not in text
-    assert "never ask which commit" in text and 'git worktree add --detach "$d" {sha}' in text and "git worktree remove" in text
+    tmp = "/tmp/verify-{sha}"
+    assert "never ask which commit" in text and f"git worktree add --detach {tmp} {{sha}}" in text
+    assert f"git worktree remove --force {tmp}" in text

@@ -332,8 +332,9 @@ def brief(r, card, handoff=""):
             extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
             if v.get("push"):
                 import dash  # noqa: PLC0415
-                extra += (f"\nPush those commits as they are; change no code unless the gate blocks it.{dash.PUSH_RULE}"
-                          " A fresh verifier checks the new head. Don't record a verdict yourself.")
+                extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
+                          "commit any that belong to the change and move scratch files out of the worktree. "
+                          "A fresh verifier checks the new head. Don't record a verdict yourself.")
             else:
                 extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
@@ -353,19 +354,15 @@ def brief(r, card, handoff=""):
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
 
 
-NO_PUSH = "Don't push, post, resolve or retry anything until I say so."
-
-
 def _fix_prompt(r, m):
     """A fix move's prompt for an unattended dispatch. With no Auto-run gate picked, the bundled prompt says not to push,
-    so the fix stayed local and the verifier after it found the PR head behind: push via the gate when the fix is
-    committed instead, unless the goal says hold."""
-    if m.get("auto") or m["kind"] not in ("ci", "conflicts", "threads") or held(r):
+    so the fix stayed local and the verifier after it found the PR head behind: it gets Auto-run's push gate instead,
+    unless the goal says hold. A gate the user picked (even "Stop before push") and a repo's own prompt are kept as is."""
+    if m.get("auto") or m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r):
         return m.get("auto") or m["prompt"]
+    import audit  # noqa: PLC0415
     import dash  # noqa: PLC0415
-    ok = ("Push via the gate when the fix is committed" + (" (add `--force-with-lease` after a rebase)" if m["kind"] == "conflicts" else "")
-          + "." + dash.PUSH_RULE + " Don't post, resolve or retry anything until I say so.")
-    return m["prompt"].replace(NO_PUSH, ok) if NO_PUSH in m["prompt"] else f"{m['prompt']}\n\n{ok}"
+    return f"{dash.AUTO_HEAD}{dash.AUTO[m['kind']][1][1][1]} {audit.brief(m['kind'], 1)}\n\n{m['prompt']}"
 
 
 def _tryout_prebake_context(r):
@@ -454,18 +451,18 @@ def local_ahead(r):
         n = git("rev-list", "--count", f"{sha}..HEAD")
         if n.returncode or not int(n.stdout) or git("merge-base", "--is-ancestor", sha, "HEAD").returncode:
             return None
-        st = git("status", "--porcelain", "--untracked-files=no")
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    return int(n.stdout), st.returncode == 0 and not st.stdout.strip()
+    import local_gates  # noqa: PLC0415
+    return int(n.stdout), local_gates.dirty(path) is False
 
 
 def as_push_turn(r, n):
     """The row as the builder's turn to push its n committed commits: no verifier runs on a stale PR head."""
     mr = r.get("mr") or {}
-    v = {"phase": "fix", "push": n,
-         "defects": [f"this branch is {n} commit{'s' * (n != 1)} ahead of the PR head {(mr.get('sha') or '')[:12]}; the PR doesn't have them yet"]}
-    nxt = {**(r.get("next") or {}), "action": f"Push the {n} local commit{'s' * (n != 1)} via the gate (no verifier ran)"}
+    v = {"phase": "fix", "push": n}
+    nxt = {**(r.get("next") or {}), "action": f"Push {n} local commit{'s' * (n != 1)} via the gate (no verifier ran): "
+                                              f"the PR head {(mr.get('sha') or '')[:12]} doesn't have {'them' if n != 1 else 'it'}"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
@@ -2085,7 +2082,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         gate = None
         tryout_failed: list[str] = []
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
-            if ahead := local_ahead(r):  # unpushed commits: the builder pushes them first, never a verifier on the old head
+            if not held(r) and (ahead := local_ahead(r)):  # unpushed commits: the builder pushes them first (a hold waits for you)
                 if not ahead[1]:
                     return [f"left {name}: unpushed commits and uncommitted edits; no push or verifier until the tree is clean"]
                 r = as_push_turn(r, ahead[0])
@@ -2124,9 +2121,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
         agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
         if agent:
-            if pushes := ((r.get("mr") or {}).get("verify") or {}).get("push"):
-                dispatch_desc = f"push {pushes} local commit{'s' * (pushes != 1)} via the gate (no verifier)"
-            elif gate:
+            if gate:
                 dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
             elif tryout_failed:
                 dispatch_desc = f"fix tryout gate {tryout_failed[0]} (no verifier)"
