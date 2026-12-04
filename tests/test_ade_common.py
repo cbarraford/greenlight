@@ -647,3 +647,26 @@ def test_codex_typed_drafts_survive_its_footer():
                 rows = [read(x) for x in screen]
                 assert ade_common.draft(rows) == want, (name, footer, box, ade_common.draft(rows))
                 assert ade_common.screen_state(rows)["state"] == "unsent_draft", (name, footer)
+
+
+def test_codex_footer_under_an_older_bottom_rule():
+    """Codex's update banner (a boxed panel) still on screen put a bottom rule above its box: footer_start took that rule,
+    kept the status and hint rows, and a live spinner read finished, a finished turn's empty box no idle prompt."""
+    banner = ["\x1b[2m╭" + "─" * 47 + "╮\x1b[0m", "\x1b[2m│ \x1b[0;1m✨Update available!\x1b[0m 0.172.0 -> 0.173.0 \x1b[2m│\x1b[0m",
+              "\x1b[2m╰" + "─" * 47 + "╯\x1b[0m", "", "  >_ \x1b[1mOpenAI Codex\x1b[0;2m (v0.172.0)\x1b[0m", ""]
+    turn = ["\x1b[1;2m› \x1b[0mReply with exactly: done.", "", "\x1b[2m• \x1b[0mdone.", "", "\x1b[2m  Worked for 2s • 4:04 AM\x1b[0m",
+            "", "\x1b[1;2m› \x1b[0mReply with exactly: done again.", ""]
+    box = [f"{CODEX_BOX} \x1b[2mAsk Codex to do anything\x1b[0m", "", CODEX_STATUS, CODEX_HINT, "", ""]
+    spinner = ["• \x1b[2mWorking\x1b[0m \x1b[2m(0s • \x1b[0;1mesc\x1b[0;2m to interrupt)\x1b[0m", ""]
+    done = ["\x1b[2m• \x1b[0mdone again.", "", "\x1b[2m  Worked for 1s • 4:05 AM\x1b[0m", ""]
+    for name, read in CODEX_READS.items():
+        working = [read(x) for x in [*banner, *turn, *spinner, *box]]
+        assert ade_common.draft(working) == "", name
+        if name != "no_ghost":  # that read drops dim text, the whole "Working" row with it: it only reads the draft
+            assert ade_common.screen_state(working)["state"] == "working", name
+        finished = [read(x) for x in [*banner, *turn, *done, *box]]
+        rows = [x for x in finished if x.strip()]
+        assert rows[ade_common.footer_start(rows) - 1].startswith("›"), (name, rows[ade_common.footer_start(rows):])
+        assert ade_common.draft(finished) == "" and ade_common.screen_state(finished)["state"] == "finished", name
+    seen, ws = _claude_overlay([*banner, *turn, *done, *box])
+    assert seen["state"] == "finished" and seen["idle_prompt"] is True and ws["next"]["owner"] == "greenlight", (seen, ws)

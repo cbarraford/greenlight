@@ -339,9 +339,10 @@ def footer_start(rows):
     input box isn't the last row. A tail that could be anything else (a prompt row, a spinner, an auth or quota error,
     more rows than a footer) is no footer."""
     rule = max((i for i, t in enumerate(rows) if CLOSE_RE.fullmatch(t.strip().replace(" ", ""))), default=-1)
-    if rule < 0:  # Codex's box has no bottom rule: its status line and hint row sit right under its › row
-        box = max((i for i, t in enumerate(rows) if t.strip()[:1] == "›" and not MENU_ITEM_RE.match(t.strip())), default=-1)
-        rule = box if box >= 0 and any(CODEX_HINT_RE.search(t) for t in rows[box + 1:]) else -1
+    # Codex's box has no bottom rule: its status line and hint row sit right under its › row, below any older rule
+    box = max((i for i, t in enumerate(rows) if t.strip()[:1] == "›" and not MENU_ITEM_RE.match(t.strip())), default=-1)
+    if box > rule and any(CODEX_HINT_RE.search(t) for t in rows[box + 1:]):  # (its update banner's, a boxed tool output)
+        rule = box
     tail = rows[rule + 1:]
     if rule < 0 or len(tail) > FOOTER_MAX or any(t.strip()[:1] in "❯›>" or BUSY_RE.search(t) or LIMIT_RE.search(t) or DEAD_RE.match(t)
                                                  for t in tail):
