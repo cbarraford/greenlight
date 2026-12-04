@@ -993,15 +993,24 @@ def stale_for_full_send(r, cached, answered):
     return bool(m) and (cached.get("ts") or 0) < (m.get("since") or 0)
 
 
+REJUDGE_TRIES = 3  # a full-send model that keeps failing: the pre-join question stays the user's after this many ticks
+
+
 def rejudged(stale, v, ans):
     """The full-send model's verdict on a stale question, keeping the question's key and time (answers to it still count);
     None when the model didn't answer (an error, the local fallback): the one re-judge isn't spent, the next tick retries."""
     if str(ans.get("provider") or "local").startswith(("local", "decide error")):
         return None
     v = v | {"rejudged": True, "ts": stale.get("ts") or v["ts"]}
-    if pk := stale.get("ping_key"):  # still unsure: the open question stays the one, done only if it really went out
-        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1] and bool(stale.get("done")) and pk in greenlight.pinged()}
+    if pk := stale.get("ping_key"):  # still unsure: the open question stays the one, done only while it's really open
+        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1] and pk in greenlight.pinged()}
     return v
+
+
+def left_it(v):
+    """The user answered a re-judged verdict's question with anything but 'dispatch again' since the plan: theirs stands."""
+    ans = fork_answer(v, ws_state.decision_records()) if v and v.get("rejudged") else None
+    return bool(ans and ans.get("choice") != 0)
 
 
 def parked(r, cards, records):
@@ -1013,7 +1022,7 @@ def parked(r, cards, records):
     if not (v.get("done") and v.get("choice") == FORK[-1]):
         return False
     answered = fork_answer(v, records)
-    return not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
+    return not (answered and answered.get("choice") == 0) and (not stale_for_full_send(r, v, answered) or bool(v.get("rejudge_fails")))
 
 
 def plan_tick(rows, cards, judge=True, peers=None):
@@ -1159,8 +1168,10 @@ def plan(rows, cards, judge=True):
                 low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
                           "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
-                if stale and (cached := rejudged(stale, cached, ans)) is None:
-                    act(do="skip", why="the full-send model didn't answer; its question is judged again next tick")
+                if stale and (cached := rejudged(stale, cached, ans)) is None:  # counted, so a model that's down isn't asked forever
+                    fails = stale.get("rejudge_fails", 0) + 1
+                    set_fork(r["card"], s, stale | {"rejudge_fails": fails, "rejudged": fails >= REJUDGE_TRIES}, ws_state.fork_token(card))
+                    act(do="skip", why=f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open")
                     continue
                 if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
                     act(do="skip", why="card changed while judging; retry from the current situation")
@@ -1948,6 +1959,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                         continue
                 if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
                     return [f"left {name}: a newly linked workspace has an active agent for this MR"]
+        if left_it(v):  # before a local gate, a tryout or a docs fast-track can act on the re-judge
+            return [f"left {name}: the user left it"]
         gate = None
         tryout_failed: list[str] = []
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
@@ -1978,8 +1991,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
             return [f"left {name}: workspace goal or link changed before launch"]
         if active_agent_blocks(latest, r, rate_limit_handoff):
             return [f"left {name}: an agent started before launch"]
-        if v and v.get("rejudged") and (ans := fork_answer(v, ws_state.decision_records())) and ans.get("choice") != 0:
-            return [f"left {name}: the user left it"]  # answered since the plan: their answer, not the re-judge, stands
+        if left_it(v):  # again: a tryout pre-bake can take minutes
+            return [f"left {name}: the user left it"]
         assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))  # durable intent before launch
         if assignment is False:
             return [f"left {name}: card assignment changed before launch"]
