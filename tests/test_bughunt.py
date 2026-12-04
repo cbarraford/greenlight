@@ -885,6 +885,8 @@ def test_verification_gates_and_nightly_fault_isolation():
          mock.patch.object(bughunt.sys, "platform", "darwin"):
         py_only = [g[0] for g in bughunt._verification_gates(["scripts/dash.py", "tests/test_dash.py"])]
         assert "test-js" not in py_only and "test-ui" not in py_only, py_only
+        release_cmd = next(cmd for name, cmd, _ in bughunt._verification_gates([]) if name == "test_release")
+        assert "pytest" in release_cmd and "tests/test_release.py" in release_cmd, release_cmd
         app_html = [g[0] for g in bughunt._verification_gates(["app/dashboard.html", "tests/test_dashboard.cjs"])]
         assert "test-js" in app_html and "test-ui" in app_html, app_html
         app_swift = [g[0] for g in bughunt._verification_gates(["app/Sources/Core.swift", "tests/test_uitest.py"])]

@@ -3282,15 +3282,18 @@ def _classify_patch_tier(all_touched: list[str]) -> tuple[str, set[str]]:
 
 def _verification_gates(all_touched: list[str], base_ref: str | None = None) -> list[tuple[str, list[str], int]]:
     """Build the independent host-side verification command list with CI parity based on touched files."""
+    import run_py_tests
+
     py = _python_cmd()
     diff_cmd = [*py, "scripts/check_diff_quality.py", *(["--base", base_ref] if base_ref else [])]
+    release_cmd = run_py_tests.pytest_cmd([Path("tests/test_release.py")])
     gates: list[tuple[str, list[str], int]] = [
         ("check_safety", [*py, "scripts/check_safety.py"], 60),
         ("tokens", [*py, "scripts/tokens.py", "check"], 60),
         ("icons", [*py, "scripts/icons.py", "check"], 60),
         ("js_lint", [*py, "scripts/js_lint.py"], 60),
         ("check_diff_quality", diff_cmd, 120),
-        ("test_release", [*py, "tests/test_release.py"], 60),
+        ("test_release", release_cmd, 60),
         ("test-py", ["make", "test-py"], 300),
     ]
     if shutil.which("ruff"):
