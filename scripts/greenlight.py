@@ -2611,6 +2611,30 @@ def remember_ask(ws_id, text):
         os.replace(tmp, STATE / "asked.json")
 
 
+REPLY_ASKS_RE = re.compile(r"\?|\b(?:tell me|let me know|your call|you decide|up to you|should I|shall I|do you want|want me to|"
+                     r"confirm|approve|which (?:one|option|way)|or I can)\b", re.I)
+REPLY_Q = ("This is an AI coding agent's last message before it stopped and handed back to the developer. Does it end by "
+           "asking the developer to decide, answer, approve or do something before the work can go on? A report of what was "
+           "done, or an optional suggestion the work doesn't wait on, is no.")
+
+
+def reply_ask(ag):
+    """The closing paragraph of an agent's last reply when it asks you something the work waits on, else "": one System One
+    call per reply (decide caches it). ponytail: REPLY_ASKS_RE keeps replies with no ask in them from costing a call; widen it if
+    real asks slip by."""
+    said = (ag.get("said") or "").strip()
+    if not said or not REPLY_ASKS_RE.search(said[-600:]):
+        return ""
+    try:
+        r = decide.bool(said[-3000:], REPLY_Q)
+    except Exception:  # no model answer: the reply stays a plain "done", as before
+        return ""
+    if r.get("provider") == "local" or r.get("prob", 0) < SURE:
+        return ""
+    paras = [x.strip() for x in said.split("\n\n") if x.strip()]
+    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1])[:300]  # the paragraph that asks, not a sign-off after it
+
+
 EXTERNAL_STALE_H = 6  # an agent outside Greenlight running this long (since its process started: idle can't be seen)
                       # is the user's to close, not "working"
 SURE = 0.7  # how sure the screen reading must be before it overrides Orca's state or the step's owner
@@ -2621,6 +2645,12 @@ def agent_overlay(ws, terminals):
     which: logged out, out of usage, looping, a draft left in the box, or a stale "waiting" (a background task's
     or a restored session's alert, while the screen shows it working or done)."""
     nxt, ag, seen = ws["next"], ws["agent"], False  # False: not read yet
+    if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
+        ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": ade_common.clean_prompt_str(q)[:200],
+                                           "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
+        nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
+        remember_ask(ws.get("id"), q)
+        return
     if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
         remember_ask(ws.get("id"), None)
     if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):  # its terminal isn't ours to read or type into
@@ -3174,7 +3204,8 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
                      if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),
                   "pane_key": ag.get("paneKey"),
-                  "last": (ag.get("lastAssistantMessage") or "")[-400:],
+                  "last": (ag.get("lastAssistantMessage") or ag.get("said") or "")[-400:],
+                  **({"said": ag["said"][-3000:]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
     }
