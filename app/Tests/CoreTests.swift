@@ -138,6 +138,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("projects: a pick is never empty: none, or none still listed, is all; a gone one drops out of the rest",
           livePick(nil, known: ["a"]) == nil && livePick([], known: nil) == nil && livePick([], known: ["a"]) == nil && livePick(["gone"], known: ["a", ""]) == nil
           && livePick(["a", "gone"], known: ["a", ""]) == ["a"] && livePick([""], known: ["a", ""]) == [""] && livePick(["gone"], known: nil) == ["gone"])
+    let seedSuite = "gl-test-seed-\(UUID().uuidString)"
+    if let d = UserDefaults(suiteName: seedSuite) {
+        defer { d.removePersistentDomain(forName: seedSuite) }
+        d.set(["pauth"], forKey: "termOnly0"); seedCenterPick(d)
+        let carried = d.array(forKey: "centerOnly") as? [String] == ["pauth"]
+        d.set(["pmetrics"], forKey: "termOnly0"); seedCenterPick(d)
+        let once = d.array(forKey: "centerOnly") as? [String] == ["pauth"]
+        d.removeObject(forKey: "centerOnly"); d.removeObject(forKey: "termOnly0"); seedCenterPick(d)
+        let all = (d.array(forKey: "centerOnly") as? [String]) == [] && livePick(d.array(forKey: "centerOnly") as? [String], known: nil) == nil
+        check("projects: the main Center starts on the pick it shared with its Basement, once; none saved is All, kept as [] so it's never re-seeded",
+              carried && once && all)
+    }
     let savedProjs: [[String: Any]] = [
         ["id": "p1", "name": "Platform", "repos": ["acme/widgets"], "dirs": ["/notes"]],
         ["id": "p2", "name": "Review", "repos": [String](), "dirs": ["/w/review"]],
@@ -1533,6 +1545,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && resolveRepoTargetHost("api", repoHosts: hostMap, defaultHost: "devbox") == "devbox"
           && hostBadgeName("local", defaultHost: "devbox") == "Mac"
           && hostBadgeName("devbox", defaultHost: "devbox") == "devbox")
+    func scoped(up: Bool = false, shown: Bool = true, narrowed: Bool = true, chief: String = "devbox", _ only: [String]) -> Bool {
+        basementScopesChief(upstairs: up, basementShown: shown, centerNarrowed: narrowed, chiefHost: chief,
+                            basementHost: resolveProjectHost(only: only, projList: hostProjs, repoHosts: hostMap, defaultHost: "devbox"))
+    }
+    check("Chief's scope: the Basement's pick only while it's the floor that's up (upstairs, even with the Center shown under it), the Center narrowed, on Chief's host",
+          scoped(["papi"]) && scoped(chief: "local", ["pios"]) && !scoped(["pios"]) && !scoped(chief: "local", ["papi"])
+          && !scoped(up: true, ["papi"]) && !scoped(shown: false, ["papi"]) && !scoped(narrowed: false, ["papi"]))
 
     let mergedSnap = mergeSnapshots(
         ["ts": 10, "scanned": 10, "pucks": [["name": "srv-1", "path": "/srv/1", "nativeHost": true]], "trees": [["path": "/mac/1", "nativeHost": false], ["path": "/srv/tree", "nativeHost": true]]],
