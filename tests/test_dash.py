@@ -1644,3 +1644,10 @@ with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "a
     _exited_ag = dash.snapshot()["pucks"][0]["agent"]
 assert _exited_ag["state"] == "none" and _exited_ag["since"] is None and _exited_ag["run_since"] is None, _exited_ag
 print("dash hardening & backfill ok")
+
+# The app tells an out-of-date host by this (Config.swift ssh → noAnswer): a command dash.py doesn't know exits 1 with its
+# usage, whose last 4 KB of stderr (all the app keeps) lists commands as "\n    dash.py ". Reword the docstring, fix both.
+import subprocess as _sp
+_us = _sp.run([sys.executable, dash.__file__, "no-such-command"], capture_output=True, text=True, env=os.environ, timeout=60)
+assert _us.returncode == 1 and not _us.stdout and "\n    dash.py " in _us.stderr.encode()[-4096:].decode(errors="ignore"), _us
+print("dash usage exit ok")

@@ -1463,7 +1463,7 @@ final class RulesStore: ObservableObject {
         ssh("\(py)/dash.py task \(shellQuote(op)) \(shellQuote(arg))", stdin: stdin, onLine: { out += $0 }, onExit: { [weak self] code in
             guard let self else { return }
             self.pending = max(0, self.pending - 1); self.busy = self.pending > 0
-            let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": "\(host) didn't answer (exit \(code))"]
+            let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": noAnswer(host, code)]
             if let e = j["error"] as? String { self.status = e; onError?() } else { done(j) }
         })
     }
@@ -1878,6 +1878,16 @@ final class PipeReader {
 }
 
 /// Runs <remote> where greenlight lives (remoteArgv), calling onLine (main thread) per stdout line and onExit when it ends.
+/// The ssh call whose onExit is running ended with dash.py's usage text: that host's scripts don't know the command (older than
+/// this app). Set on the main thread just before that onExit, so it's only meaningful inside one; `noAnswer` reads it.
+var sshUsageExit = false
+
+/// The error for a dash.py call that gave no JSON: an out-of-date host says so, anything else gives the exit code.
+func noAnswer(_ h: String, _ code: Int32) -> String {
+    sshUsageExit ? "\(hostDisplayName(h))'s Greenlight scripts are older than this app: update them, then try again"
+        : "\(hostDisplayName(h)) didn't answer (exit \(code))"
+}
+
 @discardableResult
 func ssh(_ remote: String, on h: String = host, stdin: String = "", onLine: @escaping (String) -> Void = { _ in },
          onExit: @escaping (Int32) -> Void = { _ in }) -> Process {
@@ -1921,9 +1931,13 @@ func ssh(_ remote: String, on h: String = host, stdin: String = "", onLine: @esc
             outReader.finish(within: 0.3)
         }
         let leftover = buf.s; buf.s.removeAll()
+        // dash.py lists its commands ("    dash.py snapshot …") only when it doesn't know the one it was given
+        let usage = rc == 1 && String(decoding: tail.s, as: UTF8.self).contains("\n    dash.py ")
         DispatchQueue.main.async {
             for l in String(decoding: leftover, as: UTF8.self).split(separator: "\n") { onLine(String(l)) }
+            sshUsageExit = usage
             onExit(rc)
+            sshUsageExit = false
         }
     }
     do { try p.run() } catch {
