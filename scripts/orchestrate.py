@@ -333,7 +333,7 @@ def brief(r, card, handoff=""):
             if v.get("push"):
                 import dash  # noqa: PLC0415
                 extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
-                          "commit any that belong to the change and move scratch files out of the worktree. "
+                          "move them out of the worktree, and if one looks like part of the change, stop and report it. "
                           "A fresh verifier checks the new head. Don't record a verdict yourself.")
             else:
                 extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
@@ -354,15 +354,25 @@ def brief(r, card, handoff=""):
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
 
 
+NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
+                  "The note above says what you may push, post or resolve; nothing else until I say so."),
+                 ("When I say so: run", "When the note above allows it, run"))
+
+
 def _fix_prompt(r, m):
-    """A fix move's prompt for an unattended dispatch. With no Auto-run gate picked, the bundled prompt says not to push,
-    so the fix stayed local and the verifier after it found the PR head behind: it gets Auto-run's push gate instead,
-    unless the goal says hold. A gate the user picked (even "Stop before push") and a repo's own prompt are kept as is."""
+    """A fix move's prompt for an unattended dispatch. With no Auto-run gate on the move, the bundled prompt says not to
+    push, so the fix stayed local and the verifier after it found the PR head behind: it gets Auto-run's push gate
+    instead, or the gate the user picked (even "Stop before push"), unless the goal says hold. Your per-repo prompt
+    (~/.greenlight/prompts/<repo>/) is kept as written."""
     if m.get("auto") or m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r):
         return m.get("auto") or m["prompt"]
-    import audit  # noqa: PLC0415
     import dash  # noqa: PLC0415
-    return f"{dash.AUTO_HEAD}{dash.AUTO[m['kind']][1][1][1]} {audit.brief(m['kind'], 1)}\n\n{m['prompt']}"
+    g = dash.autorun().get(m["repo"], {}).get(m["kind"])  # moves() drops it when an MR title copied into the goal says "hold"
+    g = g if isinstance(g, int) and 0 <= g < len(dash.AUTO[m["kind"]][1]) else 1
+    text = m["prompt"]  # the bundled prompt's own "don't push" lines defer to the gate instead of contradicting it
+    for old, new in NO_PUSH_LINES if g else ():
+        text = text.replace(old, new)
+    return dash.auto_prompt(m["kind"], g, text)
 
 
 def _tryout_prebake_context(r):
@@ -455,6 +465,14 @@ def local_ahead(r):
         return None
     import local_gates  # noqa: PLC0415
     return int(n.stdout), local_gates.dirty(path) is False
+
+
+def may_push(r):
+    """Whether greenlight may send the builder to push unattended: not when the goal says hold, nor when the repo's
+    Auto-run picked "Stop before push" for a fix or "Report only" for verification. Then the verifier checks the PR head."""
+    import dash  # noqa: PLC0415
+    picked = dash.autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
+    return not held(r) and not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
 
 
 def as_push_turn(r, n):
@@ -2082,7 +2100,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         gate = None
         tryout_failed: list[str] = []
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
-            if not held(r) and (ahead := local_ahead(r)):  # unpushed commits: the builder pushes them first (a hold waits for you)
+            if may_push(r) and (ahead := local_ahead(r)):  # unpushed commits: the builder pushes them first
                 if not ahead[1]:
                     return [f"left {name}: unpushed commits and uncommitted edits; no push or verifier until the tree is clean"]
                 r = as_push_turn(r, ahead[0])

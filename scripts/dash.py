@@ -276,6 +276,11 @@ def _signoff_move(r):
     return {"kind": "signoff", "step": step, "run": st["run"]}
 
 
+def auto_prompt(kind, g, prompt):
+    """An unattended run's prompt: the run's head, its Auto-run gate's words and audit.py's brief, then the move's prompt."""
+    return f"{AUTO_HEAD}{AUTO[kind][1][g][1]} {audit.brief(kind, g)}".rstrip() + f"\n\n{prompt}"
+
+
 def _attach_auto(out, r, mr, mine, on_auto, stuck):
     """Mark moves that Settings › Repositories › Auto-run will run unattended."""
     for m in out:
@@ -287,7 +292,7 @@ def _attach_auto(out, r, mr, mine, on_auto, stuck):
             continue
         if m["kind"] != "merge":  # the run's own gate, then audit.py's: the contracts before it pushes, the outbound scorer before it posts
             body = HOLD_RE.sub("", m["prompt"]).replace("When I say so:", "Then:") if g else m["prompt"]  # gate 0 is "stop before push"
-            m["sha"], m["auto"] = mr.get("sha"), f"{AUTO_HEAD}{AUTO[m['kind']][1][g][1]} {audit.brief(m['kind'], g)}".rstrip() + f"\n\n{body}"
+            m["sha"], m["auto"] = mr.get("sha"), auto_prompt(m["kind"], g, body)
             continue
         tag = audit.ident(r, mr)
         v = audit.cached(r.get("path") or "", mr.get("sha") or "", tag)  # an unattended merge waits on the semantic audit of this head

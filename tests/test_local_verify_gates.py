@@ -800,6 +800,20 @@ def test_verified_dispatch_under_hold_verifies_the_pr_head_without_pushing(branc
     assert launched and "independent verifier" in launched[0][1] and "Push 1 local commit" not in out[0], out
 
 
+@pytest.mark.parametrize("picked", [{"verify": 0}, {"ci": 0}])
+def test_verified_dispatch_keeps_the_verifier_when_auto_run_says_stop_before_push(branch, gl_home, monkeypatch, picked):
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setattr(dash, "autorun", lambda: {"app": picked})  # "Report only" / "Stop before push": no unattended push
+    r = _row(branch)
+    _commit_ahead(branch)
+    ws_state.observe(r)
+    out, launched = _act_verified(r)
+    assert launched and "Push 1 local commit" not in out[0], out
+    assert orchestrate.may_push(r) is False
+    monkeypatch.setattr(dash, "autorun", lambda: {"app": {"ci": 1}})
+    assert orchestrate.may_push(r) is True
+
+
 def test_verified_dispatch_does_nothing_when_ahead_and_dirty(branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = _row(branch)
@@ -848,12 +862,30 @@ def test_fix_briefs_push_via_the_gate_unless_the_goal_holds(branch, gl_home, mon
     monkeypatch.setattr(dash, "autorun", dict)
     monkeypatch.setattr(dash, "prompt_of", lambda repo, kind, project: ("My own CI prompt: wait for me.", True))
     own = orchestrate.brief(_row(branch, step="ci_green", pipeline="failed"), card)
-    assert own.startswith("My own CI prompt: wait for me.")  # a repo's own prompt is the user's words: kept
+    assert own.startswith("My own CI prompt: wait for me.")  # your per-repo prompt is your words: kept
+
+
+def test_fix_brief_keeps_a_picked_gate_when_the_title_says_hold(branch, gl_home, monkeypatch):
+    monkeypatch.setattr(dash, "autorun", lambda: {"app": {"ci": 0}})
+    r = _row(branch, step="ci_green", pipeline="failed", title="Hold inbound txs on halt")
+    r["goal"] = "Merge #1: Hold inbound txs on halt"  # the title, not a hold: dash.moves turns Auto-run off for it anyway
+    assert not orchestrate.held(r)
+    ws_state.observe(r)
+    text = orchestrate.brief(r, ws_state.load("v"))
+    assert "Stop before pushing and wait for me." in text and "You have my OK to push" not in text, text[:300]
+
+
+def test_unattended_fix_brief_defers_the_bundled_dont_push_lines_to_the_gate(branch, gl_home):
+    r = _row(branch, step="ci_green", pipeline="failed")
+    ws_state.observe(r)
+    text = orchestrate.brief(r, ws_state.load("v"))
+    assert "You have my OK to push" in text and "When the note above allows it, run" in text
+    assert "Don't push, post, resolve or retry anything until I say so." not in text and "When I say so: run" not in text
+
 
 
 def test_verify_prompt_checks_out_the_pinned_sha_instead_of_asking():
     text = (Path(orchestrate.__file__).resolve().parents[1] / "prompts" / "verify.md").read_text()
     assert "stop and say so if not" not in text
-    tmp = "/tmp/verify-{sha}"
-    assert "never ask which commit" in text and f"git worktree add --detach {tmp} {{sha}}" in text
-    assert f"git worktree remove --force {tmp}" in text
+    assert "never ask which commit" in text and "mktemp -d" in text
+    assert "git worktree add --detach <that directory> {sha}" in text and "git worktree remove --force <that directory>" in text
