@@ -1200,7 +1200,7 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
   s.pucks[2].activity = Array.from({length: 12}, (_, k) => ({ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}));
   await page.setViewportSize({width: 1300, height: 560});
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
-  const box = sel => page.locator(sel).boundingBox();
+  const box = (sel, pg = page) => pg.evaluate(q => { const r = document.querySelector(q)?.getBoundingClientRect(); return r && {x: r.x, y: r.y, width: r.width, height: r.height} }, sel);  // in one go: a resize re-renders 60 ms later, and a locator box can land between
   const [v, m, l] = [await box(".fsv"), await box(".fsmain"), await box(".fslog")];
   assert.ok(Math.abs(l.width - v.width) < 1 && Math.abs(m.width - v.width) < 1, "the rows and the log don't each take the whole width");
   assert.ok(l.y >= m.y + m.height - 1 && Math.abs(l.y + l.height - (v.y + v.height)) < 1, "the log isn't along the bottom");
@@ -1244,14 +1244,13 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, 520]);
     assert.ok(await p2.evaluate(() => document.querySelector(".fspb").clientHeight) >= 160, "the picked log has no room for its entries");
     assert.equal(await p2.locator(".fspb .fsstat .fsfilt").count(), 1, "the stats and filter sit above the log's scroll");
-    await p2.hover(".fspb"); await p2.mouse.wheel(0, 2000); await p2.waitForTimeout(100);
-    assert.ok(await p2.evaluate(() => { const b = document.querySelector(".fspb").getBoundingClientRect(), l = [...document.querySelectorAll(".fspb .fse")].pop().getBoundingClientRect(); return l.bottom <= b.bottom + 1 && l.top >= b.top }), "the oldest move can't be scrolled to");
+    assert.ok(await p2.evaluate(() => { const pb = document.querySelector(".fspb"); pb.scrollTop = pb.scrollHeight; const b = pb.getBoundingClientRect(), l = [...document.querySelectorAll(".fspb .fse")].pop().getBoundingClientRect(); return l.bottom <= b.bottom + 1 && l.top >= b.top }), "the oldest move can't be scrolled to");  // set the scroll, not a wheel: a wheel can miss a fresh page, or scroll a log the resize re-render then swaps out
     await p2.hover(tog); assert.equal(await p2.getAttribute(tog, "title"), "Hide the log");
     await p2.click(tog); assert.equal(await p2.getAttribute(tog, "title"), "Show the log", "folded, its tooltip still says Hide");
     await p2.click(tog);
     for (const w of [700, 480]) {  // narrow windows: still along the bottom, nothing runs past the edge
       await p2.setViewportSize({width: w, height: 640}); await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, w]);
-      const [v2, l2] = [await p2.locator(".fsv").boundingBox(), await p2.locator(".fslog").boundingBox()];
+      const [v2, l2] = [await box(".fsv", p2), await box(".fslog", p2)];
       assert.ok(Math.abs(l2.width - v2.width) < 1 && Math.abs(l2.y + l2.height - (v2.y + v2.height)) < 1, `at ${w}px the log isn't along the bottom`);
       assert.ok(await p2.evaluate(() => [".fsv", ".fslog", ".fsph"].every(q => { const e = document.querySelector(q); return e.scrollWidth <= e.clientWidth })), `at ${w}px it runs past the edge`);
     }
