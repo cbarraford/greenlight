@@ -1413,10 +1413,11 @@ def _repo_root(path):
 
 
 def _checkout_at(path, sha):
-    """True when `path` is checked out at `sha` with a clean tree (make's inputs are the commit's, whatever they are)."""
+    """True when `path` is checked out at `sha` with no change to a tracked file (make's inputs are the commit's; an
+    untracked file can only add a rule, never take one of the commit's away)."""
     try:
         head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
-        dirty = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
+        dirty = subprocess.run(["git", "-C", path, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
     return bool(head) and head.startswith(sha) and dirty.returncode == 0 and not dirty.stdout.strip()
@@ -1482,7 +1483,8 @@ def verify_cli(args):
         ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
     stale = [s for s in gf.get("shas") or () if not (re.fullmatch(r"[0-9a-f]{7,40}", s) and (a.sha.startswith(s) or s.startswith(a.sha)))]
     if a.verdict not in ("fail", "reset") and stale:  # only a fail can't become a pass (a waiver can lift an uncertain)
-        ap.error(f"a --grade-file was made at {stale[0][:12]}, not {a.sha[:12]}: run the try-out again on this commit")
+        ap.error(f"a --grade-file was made at {stale[0][:12]}, not {a.sha[:12]}: run the try-out again on this commit, or record "
+                 "it without that --grade-file")
     tier, required = _verify_tier_and_gates(a, gf)
     if a.verdict == "pass" and not (scores and gf.get("gates")):
         ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "

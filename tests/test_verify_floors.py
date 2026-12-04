@@ -578,9 +578,13 @@ def test_a_subdirectory_or_an_off_commit_workspace_still_reads_the_repos_targets
     git("add", "-A")
     git("commit", "-qm", "targets")
     git("update-ref", "refs/remotes/origin/main", "HEAD")
+    (wt / "Makefile").write_text("lint test-py test-js test-webkit typecheck:\n\ttrue\n")  # the MR adds typecheck
     sha = commit("web/app/index.html", "a page")
+    want = ["lint", "test-js", "test-py", "test-webkit", "typecheck"]
+    (wt / "web" / "notes.txt").write_text("scratch\n")  # an untracked file doesn't make the tree another commit's
     monkeypatch.chdir(wt / "web")  # the verifier runs from a subdirectory
-    assert greenlight._diff_plan("acme/r", "1", sha)["make_targets"] == ["lint", "test-js", "test-py", "test-webkit"]
+    assert greenlight._diff_plan("acme/r", "1", sha)["make_targets"] == want
     other = tmp_path / "other"
     git("worktree", "add", "-q", "--detach", str(other), "origin/main")  # --workspace at another commit; cwd is at the sha
-    assert greenlight._diff_plan("acme/r", "1", sha, str(other))["make_targets"] == ["lint", "test-js", "test-py", "test-webkit"]
+    assert vg.repo_make_targets(other) != set(want)
+    assert greenlight._diff_plan("acme/r", "1", sha, str(other))["make_targets"] == want
