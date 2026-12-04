@@ -334,7 +334,7 @@ def brief(r, card, handoff=""):
                 import dash  # noqa: PLC0415
                 extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
                           "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and report it. "
-                          "A fresh verifier checks the new head. Don't record a verdict yourself.")
+                          "Then stop: a fresh verifier checks the new head. Don't record a verdict yourself.")
             else:
                 extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
@@ -457,15 +457,9 @@ def local_ahead(r):
     path, sha = r.get("path"), (r.get("mr") or {}).get("sha")
     if not path or not sha or not os.path.isdir(path):
         return None
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
-    try:
-        n = git("rev-list", "--count", f"{sha}..HEAD")
-        if n.returncode or not int(n.stdout) or git("merge-base", "--is-ancestor", sha, "HEAD").returncode:
-            return None
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
     import local_gates  # noqa: PLC0415
-    return int(n.stdout), local_gates.dirty(path) is False
+    behind, ahead = map(int, (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "1 0").split())
+    return (ahead, local_gates.dirty(path) is False) if ahead and not behind else None
 
 
 def may_push(r):
@@ -474,6 +468,16 @@ def may_push(r):
     import dash  # noqa: PLC0415
     picked = dash.autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
     return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
+
+
+def dirty_ahead(r, name, n):
+    """Unpushed commits beside tracked edits: neither push nor verify, and ask once, since no dispatch is recorded to notice the stall."""
+    key = f"@stuck:{r['card']}:dirty-ahead"
+    if key not in greenlight.pinged():
+        greenlight.ping(f"{name}: {n} unpushed commit(s) beside uncommitted edits, so greenlight won't push or verify. "
+                        f"{(r.get('mr') or {}).get('web_url') or ''}\nOptions: commit or revert the edits | leave it",
+                        key=key, ws=[r["id"]], kind="agent-stuck", ask=True)
+    return [f"left {name}: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
 
 
 def as_push_turn(r, n):
@@ -2103,7 +2107,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
             if may_push(r) and (ahead := local_ahead(r)):  # unpushed commits: the builder pushes them first
                 if not ahead[1]:
-                    return [f"left {name}: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
+                    return dirty_ahead(r, name, ahead[0])
                 r = as_push_turn(r, ahead[0])
             elif gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
                 r = as_builder_fix(r, gate)

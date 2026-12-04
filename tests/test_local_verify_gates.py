@@ -825,6 +825,11 @@ def test_verified_dispatch_does_nothing_when_ahead_and_dirty(branch, gl_home, mo
     out, launched = _act_verified(r)
     assert out == ["left v: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
     assert launched == [] and ws_state.load("v")["dispatches"] == []
+    # No dispatch is recorded, so nothing else would notice the stall: ask once, not every tick.
+    assert "@stuck:v:dirty-ahead" in greenlight.pinged()
+    with mock.patch.object(greenlight, "ping") as again:
+        assert _act_verified(r)[0] == out
+    again.assert_not_called()
 
 
 def test_verified_dispatch_does_nothing_while_an_agent_works(branch, gl_home, monkeypatch):
@@ -897,9 +902,18 @@ def test_unattended_threads_brief_pushes_but_leaves_posting_to_the_user(branch, 
     assert "When I say so: run" not in text
 
 
+def test_no_push_lines_match_every_bundled_fix_prompt():
+    # _fix_prompt rewrites these by exact match: a reworded prompt would silently bring back "don't push" beside the gate's go-ahead.
+    prompts = Path(orchestrate.__file__).resolve().parents[1] / "prompts"
+    for kind in ("ci", "conflicts", "threads"):
+        text = (prompts / f"{kind}.md").read_text()
+        assert all(old in text for old, _ in orchestrate.NO_PUSH_LINES), kind
+
 
 def test_verify_prompt_checks_out_the_pinned_sha_instead_of_asking():
     text = (Path(orchestrate.__file__).resolve().parents[1] / "prompts" / "verify.md").read_text()
     assert "stop and say so if not" not in text
     assert "never ask which commit" in text and "mktemp -d" in text
     assert "git worktree add --detach <that directory> {sha}" in text and "git worktree remove --force <that directory>" in text
+    # Pinned scenarios are keyed to this checkout's path: read them before detaching, or the temp worktree's plan drops them.
+    assert text.index("lifestage.py scenarios --json` here") < text.index("git worktree add --detach")
