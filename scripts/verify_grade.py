@@ -91,6 +91,7 @@ DIM_MAP = {d["key"]: d for d in DIMENSIONS}
 DIM_KEYS = tuple(d["key"] for d in DIMENSIONS)
 UI_TIERS = frozenset({"web", "swift", "macos", "full"})
 TIERS = frozenset({"docs", "python", *UI_TIERS})
+_TIER_RANK = {"docs": 0, "python": 1, "web": 2, "macos": 3, "swift": 4, "full": 5}
 # web_env.py's checks: for a web-tier verdict they stand in for the make targets (a web repo has no `make test-js`).
 WEB_ENV_GATES = ("dev_server_health", "screenshots", "console_errors", "page_errors", "network_failures")
 PRODUCER_GATES = {"web": frozenset(WEB_ENV_GATES)}  # tier -> the one producer's exact checks that replace its make targets
@@ -170,9 +171,32 @@ def tier_gates(tier: str) -> list[str]:
 
 
 def stricter_tier(*tiers: Any) -> str:
-    """The tier that asks the most of a verdict (a UI tier first, then more gates); "" when none is given."""
+    """The tier that asks the most of a verdict, ranked as `_pick_tier` picks them; "" when none is given."""
     known = [str(t) for t in tiers if t]
-    return max(known, key=lambda t: (t in UI_TIERS, len(tier_gates(t)))) if known else ""
+    return max(known, key=lambda t: _TIER_RANK.get(t, -1)) if known else ""
+
+
+_MAKEFILE_TRYOUT_GATES = frozenset({"lint", "test-py", "test-js", "test-webkit", "typecheck", "test-swift", "test-ui"})
+
+
+def repo_runs_gates(path: str | Path, gates: Any) -> bool:
+    """True when the worktree declares `.greenlight-tryout.json` or a `Makefile` with every one of these tryout targets:
+    then `classify_diff`'s gates are the repo's own, and tryout can run them."""
+    root = Path(path)
+    if (root / ".greenlight-tryout.json").is_file():
+        return True
+    makefile = root / "Makefile"
+    if not makefile.is_file():
+        return False
+    try:
+        text = makefile.read_text(errors="replace")
+    except OSError:
+        return False
+    req = list(gates or ())
+    if not req:
+        return False
+    targets = [g for g in req if g in _MAKEFILE_TRYOUT_GATES]
+    return len(targets) == len(req) and all(re.search(rf"^{re.escape(t)}\s*:", text, re.M) for t in targets)
 
 
 def producer_profile(declared: Any, tier: str) -> bool:

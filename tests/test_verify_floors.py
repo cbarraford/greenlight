@@ -287,11 +287,18 @@ def test_the_commits_own_diff_sets_the_tier_and_its_gates(gl_home, tmp_path):
 def test_stricter_tier_and_a_verifier_in_its_own_checkout(gl_home, tmp_path, monkeypatch):
     assert vg.stricter_tier("python", "docs") == "python" and vg.stricter_tier("web", "python") == "web"
     assert vg.stricter_tier("full", "swift", "web") == "full" and vg.stricter_tier("", None) == ""
+    assert vg.stricter_tier("web", "macos") == vg.stricter_tier("macos", "web") == "macos"  # never argument order
     wt, _git, commit = _repo(tmp_path)
     sha = commit("scripts/x.py", "python change")
     monkeypatch.chdir(wt)  # no --workspace and no last.json row: the checkout it runs in
     assert greenlight._diff_plan("acme/z", "9", sha)["tier"] == "python"
-    monkeypatch.setattr(greenlight.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 30)))
+    real_run = subprocess.run
+
+    def slow_diff(argv, *a, **k):
+        if "diff" in argv:
+            raise subprocess.TimeoutExpired("git", 30)
+        return real_run(argv, *a, **k)
+    monkeypatch.setattr(greenlight.subprocess, "run", slow_diff)
     assert greenlight._diff_plan("acme/z", "9", sha) == {}  # a slow or missing git never crashes the record
 
 
@@ -321,3 +328,42 @@ def test_hyphenated_words_and_none_entries():
         assert grade(defects=[d])["verdict"] == "fail", d
     for d in ("none", "None.", "n/a", "No defects found"):
         assert grade(defects=[d])["verdict"] == "pass", d
+
+
+def test_in_a_repo_with_the_make_targets_web_evidence_never_hides_the_diffs_gates(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    (wt / "Makefile").write_text("".join(f"{t}:\n\ttrue\n" for t in ("lint", "test-py", "test-js", "test-webkit")))
+    git("add", "-A")
+    git("commit", "-qm", "make targets")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    commit("app/dashboard.html", "a page")
+    sha = commit("scripts/x.py", "and the backend")
+    web = list(vg.WEB_ENV_GATES)
+    body = {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}
+    r = _record(wt, sha, body, gl_home)  # genuine web_env evidence on a mixed greenlight-layout change
+    assert r["verdict"] == "uncertain" and set(r["grade"]["missing_gates"]) == {"lint", "test-py", "test-js", "test-webkit"}
+    assert vg.repo_runs_gates(wt, ["lint", "test-py"]) and not vg.repo_runs_gates(wt, ["lint", "typecheck"])
+
+
+def test_web_env_evidence_never_passes_a_native_change_and_a_tier_tie_keeps_both(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    sha = commit("app/Sources/X.swift", "a native change in a web repo")  # no make targets here
+    web = list(vg.WEB_ENV_GATES)
+    body = {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}
+    r = _record(wt, sha, body, gl_home)
+    assert r["tier"] == "swift" and r["verdict"] == "uncertain" and "test-swift" in r["grade"]["missing_gates"]
+    (tmp_path / "two").mkdir()
+    wt2, _g2, commit2 = _repo(tmp_path / "two")
+    sha2 = commit2("app/x.html", "a page")
+    gates = [{"name": n, "ok": True} for n in ("lint", "test-js", "test-webkit")]
+    r = _record(wt2, sha2, {"tier": "macos", "gates": gates}, gl_home, iid="2")  # web diff, a deliberate macos try-out
+    assert r["verdict"] == "uncertain" and {"macos-test", "macos-snap"} <= set(r["grade"]["missing_gates"])
+
+
+def test_a_rename_counts_both_sides(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    commit("scripts/x.py", "code")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("mv", "scripts/x.py", "docs.md")
+    git("commit", "-qm", "code to docs")
+    assert greenlight._diff_plan("acme/r", "1", git("rev-parse", "HEAD"), str(wt))["tier"] == "python"  # not docs: test-py still runs

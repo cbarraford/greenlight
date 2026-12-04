@@ -1374,18 +1374,35 @@ def _diff_plan(project, iid, sha, workspace=""):
     if not base:
         return {}
     try:
-        p = subprocess.run(["git", "-C", path, "diff", "--name-only", f"{base}...{sha}"],
+        p = subprocess.run(["git", "-C", path, "diff", "--name-only", "--no-renames", f"{base}...{sha}"],
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return {}
     files = [f for f in p.stdout.splitlines() if f.strip()] if p.returncode == 0 else []
-    return verify_grade.classify_diff(files) if files else {}
+    plan = verify_grade.classify_diff(files) if files else {}
+    return {**plan, "runs_make_gates": verify_grade.repo_runs_gates(path, plan["required_gates"])} if plan else {}
+
+
+def _verify_tier_and_gates(a, gf):
+    """(tier, required gates) for a CLI verdict. The commit's own diff, when its worktree is here, sets the floor: its
+    tier (never lower than the flag's or the file's) and every gate it needs, so a grade file can't claim docs for a
+    Swift change. In a repo without those make targets a web_env evidence file's checks stand in for them, unless the
+    diff is native (its tier then outranks web and needs its own gates)."""
+    import verify_grade  # noqa: PLC0415
+    claimed = a.tier or str(gf.get("tier") or "")
+    declared = list(gf.get("required_gates") or ())
+    plan = _diff_plan(a.project, a.iid, a.sha, a.workspace)
+    tier = verify_grade.stricter_tier(plan.get("tier"), claimed)
+    plan_gates = list(plan.get("required_gates") or ())
+    if plan and not plan["runs_make_gates"] and verify_grade.producer_profile(declared, tier):
+        plan_gates = []  # an outside web repo: the classifier's make targets aren't its own
+    tie = verify_grade.tier_gates(claimed) if claimed and claimed != tier and plan_gates else []  # a tie never drops either side
+    return tier, [*plan_gates, *tie, *declared] or None
 
 
 def verify_cli(args):
     """greenlight.py verify <project> <iid> <pass|fail|uncertain|auto|reset> [--sha S] [--summary T] [--score dim=val] [--grade-file F] ..."""
     import argparse
-    import verify_grade  # noqa: PLC0415
     ap = argparse.ArgumentParser(prog="greenlight.py verify", description="Record a verifier's verdict on an MR's head commit.")
     ap.add_argument("project")
     ap.add_argument("iid")
@@ -1408,11 +1425,7 @@ def verify_cli(args):
     scores = a.score if a.score else gf.get("scores")
     if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
         ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
-    # the commit's own diff sets the tier and its gates when its worktree is here (a grade file can't claim docs for a Swift
-    # change); a web_env evidence file keeps its own checks: the classifier's make targets aren't a web repo's
-    plan = {} if verify_grade.producer_profile(gf.get("required_gates"), str(gf.get("tier") or a.tier)) \
-        else _diff_plan(a.project, a.iid, a.sha, a.workspace)
-    required = [*(plan.get("required_gates") or ()), *(gf.get("required_gates") or ())] or None
+    tier, required = _verify_tier_and_gates(a, gf)
     if a.verdict == "pass" and not (scores and gf.get("gates")):
         ap.error("a pass is graded: record auto with every --score and a --grade-file whose required gates ran "
                  "(tryout.py run or web_env.py verify writes one); without them it would only file as uncertain")
@@ -1424,7 +1437,7 @@ def verify_cli(args):
         unproven=[*(gf.get("unproven") or ()), *a.unproven],
         screenshots=[*(gf.get("screenshots") or ()), *a.screenshot],
         scores=scores, gates=gf.get("gates"),
-        tier=verify_grade.stricter_tier(plan.get("tier"), a.tier or str(gf.get("tier") or "")),
+        tier=tier,
         runner=a.runner or str(gf.get("runner") or ""),
         scenarios=gf.get("scenarios") or (),
         telemetry=gf.get("telemetry"),
