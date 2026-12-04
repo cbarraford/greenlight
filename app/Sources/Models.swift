@@ -149,11 +149,20 @@ func newNeeds(_ old: [String: String]?, _ pucks: [[String: Any]]) -> (now: [Stri
 
 /// Chief's [console: …] on an agent waiting on the user (Core.point), by the host whose Chief said it: `typed`, when they last
 /// typed in that workspace's terminal; `moved` (the agent's state) once the board sees it working or done soon after.
-struct Pointed { let path: String, name: String, host: String; var at = Date(), typed: Date? = nil, moved: String? = nil }
+struct Pointed {
+    let path: String, name: String, host: String; var at = Date(), typed: Date? = nil, moved: String? = nil
+    /// Their last keys sent something: Enter, or a menu's digit as the first key. An Esc then a draft reads `done` on the board
+    /// (ade_basement: no menu, no spinner) and isn't an answer until its Enter.
+    var submitted = false
+    mutating func key(_ d: String, now: Date = Date()) {
+        submitted = !d.hasPrefix("\u{1b}[200~") && (d.contains("\r") || (typed == nil && d.count == 1 && d.first?.isNumber == true))
+        typed = now
+    }
+}
 func wsPath(_ p: String) -> String { p.count > 1 && p.hasSuffix("/") ? String(p.dropLast()) : p }
 func agentState(_ p: [String: Any]) -> String { (p["agent"] as? [String: Any])?["state"] as? String ?? "none" }
-/// The board's workspace a [console: …] names, as terminal.html's term.ws finds its tab: an agent's tmux session, the worktree's
-/// path or its last part, or the workspace's name. Two that match: none (term.ws won't guess either).
+/// The board's workspace a [console: …] names, much as terminal.html's term.ws finds its tab (not in lockstep): an agent's tmux
+/// session, the worktree's path or its last part, or the workspace's name. Two that match: none, so nothing is armed.
 func consolePuck(_ w: String, _ pucks: [[String: Any]]) -> [String: Any]? {
     let k = wsPath(w.trimmingCharacters(in: .whitespaces))
     guard !k.isEmpty else { return nil }
@@ -173,6 +182,7 @@ func pointedStep(_ pt: Pointed, _ pucks: [[String: Any]], now: Date = Date()) ->
     let st = agentState(p)
     if pt.moved != nil || st == "waiting" { return pt }
     guard let t = pt.typed, now.timeIntervalSince(t) < 60, ["working", "done"].contains(st) else { return nil }
+    if st == "done" && !pt.submitted { return pt }  // a draft after Esc: wait for its Enter (working, or done once sent)
     var out = pt; out.moved = st
     return out
 }
@@ -264,6 +274,7 @@ final class Run: ObservableObject {
     var approvals: [Approval] = []  // calls it was denied (chat.py's approval event), shown under its reply
     var gotDone = false, checkIn = false, watch = false
     var handOff: String?  // Gemini Live: the hand-off this spoken turn answers (its lines are read under it)
+    var movedOn = false  // a newer message came in while it ran: its [console: …] opens, but arms nothing (Core.movedOn)
     var told: [String] = []  // the buttons this turn told Chief about (Core.acted, chat.py --done): back in the queue if it fails
     var meterStale = false  // Clear or a harness change mid-turn: its usage is the old conversation's, not the meter's
     var files: [ChatFile] = [], text = ""  // what it sent; a failed turn puts them back in the composer

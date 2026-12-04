@@ -344,9 +344,12 @@ final class Core: ObservableObject {
             agentState(p) == "waiting" ? Pointed(path: wsPath(p["path"] as? String ?? ""), name: p["name"] as? String ?? w, host: h) : nil
         }
     }
-    /// Keys typed in a Basement pane on this worktree (App's "in", typedKeys).
+    /// A newer message (submit, send, a spoken turn): drops the pointer, and a reply still running won't arm one when it ends.
+    func movedOn() { pointed = nil; run?.movedOn = true }
+    /// Keys typed in a Basement pane on this worktree (App's "in", typedKeys). Keys before the pointing reply ends don't count
+    /// (nothing is armed yet): they answer once it opens the console.
     /// ponytail: any tab on that worktree counts, a shell beside the agent too; match the pane's session if that misfires
-    func typed(in cwd: String) { if pointed?.path == wsPath(cwd) { pointed?.typed = Date() } }
+    func typed(in cwd: String, keys: String = "\r") { if pointed?.path == wsPath(cwd) { pointed?.key(keys) } }
     /// Each board snapshot (fed) and each turn's end (next): held while a turn runs, something waits to be sent, or voice mode
     /// has the floor (Voice.holdsFloor); the next snapshot tries again.
     func carryOn() {
@@ -942,7 +945,7 @@ final class Core: ObservableObject {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
         guard !t.isEmpty || !fs.isEmpty else { return }  // files alone are a message
         if reading > 0 { return fileSays("Still reading your files: send in a moment.") }
-        pointed = nil  // a newer message, even one dwim answers itself or sends a moment later
+        movedOn()  // a newer message, even one dwim answers itself or sends a moment later
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
@@ -1042,7 +1045,7 @@ final class Core: ObservableObject {
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
     func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil) {
         active()
-        pointed = nil  // a newer message: the user moved on, or told Chief themselves
+        movedOn()  // a newer message: the user moved on, or told Chief themselves
         let h = target ?? chatHost
         if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call)); return }  // after Clear's `new`: it deletes attachments
         expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, h) })
@@ -1476,7 +1479,7 @@ final class Core: ObservableObject {
         run = nil
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
-            if let w = st.console { openConsole(w); point(w, on: r.runHost) }
+            if let w = st.console { openConsole(w); if !r.movedOn { point(w, on: r.runHost) } }
             if let u = st.open ?? r.open { browse(u) }  // the reply's own [open: URL], else one from a block before it
         }
         let doReset = ok && st.reset && onChat

@@ -2869,7 +2869,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let termBridge = TermBridgePool()
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
         ptyCleanup.removeValue(forKey: id)?()
-        ptySize[id] = nil
+        ptySize[id] = nil; ptyWs[id] = nil  // a reused id whose open bails early must not type into the old worktree
         if !keepPendingIn { ptyPendingIn[id] = nil }
         let session = ptySession[id]
         if termBridge.hasPane(id) { termBridge.close(id: id, session: session, kill: killSession) }
@@ -3606,14 +3606,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !termBridge.write(id: id, text: d) { ptys[id]?.write(d) }
             greenlight.active()
-            if typedKeys(d), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
+            if typedKeys(d), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd, keys: d) } }  // answering an agent Chief pointed at
         case "size":
             ptySize[id] = (cols, rows)
             if !termBridge.resize(id: id, cols: cols, rows: rows) { ptys[id]?.resize(cols: cols, rows: rows) }
         case "close":  // you closed it: the session goes too, but an agent's own (keep) only detaches, as quitting the app does
             let kill = App.closeEnds(b, session: session) { self.heldElsewhere($0, except: { $0 == id }) }
             let wasBridged = termBridge.hasPane(id)
-            stopPty(id, killSession: kill); ptySession[id] = nil; ptyWs[id] = nil
+            stopPty(id, killSession: kill); ptySession[id] = nil
             if !wasBridged, kill, let session, let at = paneTarget(b["ws"] as? String ?? ""),
                !termBridge.killSession(host: at.host, session: session) {
                 ssh("\(App.tmux) kill-session -t \(shellQuote("=" + session)) 2>/dev/null", on: at.host)

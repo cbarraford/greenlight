@@ -526,7 +526,7 @@ final class Voice: NSObject, ObservableObject {
         if pttOn && !holding { heard = "" } else { listen() }  // push to talk on release: setMicMuted(true) follows, don't start a doomed recognizer
         guard !t.isEmpty, let c = core else { return }
         if let cmd = voiceCommand(t) { return run(cmd) }  // "stop" cuts Chief off; it isn't a newer message
-        c.pointed = nil  // a newer message (Core.carryOn), even one dwim answers itself
+        c.movedOn()  // a newer message (Core.carryOn), even one dwim answers itself
         lastHeard = t
         caption = ""
         if c.files.isEmpty && c.refused.isEmpty && c.reading == 0 && dwimCandidate(t) { return c.dwim(t, source: "voice") { note in c.spoken(t, note: note) } }  // files go to Chief
@@ -724,10 +724,14 @@ final class Voice: NSObject, ObservableObject {
 
     // speech
 
+    /// Voice mode has the floor: Chief saying something (queued lines count before they play) or you mid-sentence; Core.carryOn waits.
+    /// GPT-Live's `heard` waits for a hand-off that may never come (a cough, a transcript trailing it): 3 s quiet, it stops holding.
+    var holdsFloor: Bool {
+        on && (speaking > 0 || !lines.isEmpty || awaiting != nil || !liveBuf.isEmpty || (!heard.isEmpty && (!isLive || Date().timeIntervalSince(heardAt) < 3)))
+    }
+    var heardAt = Date.distantPast  // GPT-Live's last words of your turn (holdsFloor)
     /// One line to the player: the voice's own audio if there is one, else Apple's.
     /// A filler line (the wait word) is dropped rather than said in Apple's voice when the chosen voice can't make it: one voice per turn.
-    /// Voice mode has the floor: Chief saying something (queued lines count before they play) or you mid-sentence; Core.carryOn waits.
-    var holdsFloor: Bool { on && (speaking > 0 || !lines.isEmpty || !heard.isEmpty || awaiting != nil || !liveBuf.isEmpty) }
     func say(_ text: String, filler: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard on, !muted, !t.isEmpty, t.rangeOfCharacter(from: .alphanumerics) != nil else { return }
@@ -828,7 +832,7 @@ final class Voice: NSObject, ObservableObject {
         switch e {
         case .started: if !liveUp { liveUp = true; listening() }  // a resumed connection is the same conversation
         case .heard where micMuted: break  // still transcribing what it got before the mute: not your turn any more
-        case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date()
+        case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date(); heardAt = Date()
         case .said(let d):
             if let c = awaiting { liveSaid += d; if c.isEmpty || cueHeard(c, liveSaid) { awaiting = nil; flushLive(); moveIfIdle() } }  // its transcript can trail the turn's end
             guard !liveDrop else { return }
