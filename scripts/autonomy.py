@@ -268,7 +268,9 @@ def propose(kind, text, recs=None, s=None, full_send=None):
             for i, c in enumerate(counts)]
     i = max(range(k), key=lambda j: (post[j], counts[j], -j))
     p = post[i]
-    if full_send and m and kind not in GATES:  # full send: the strong model's own confidence stands (the band caps below still apply)
+    # full send: the strong model's pick stands when it is sure itself and your past answers don't say otherwise (band caps still apply)
+    sure = bool(full_send and m and kind not in GATES and m["prob"] >= T1 and counts[m["index"]] == max(counts))
+    if sure:
         i, p = m["index"], max(post[m["index"]], m["prob"])
     why = []
     cal = calibrate(recs).get(kind)
@@ -280,9 +282,9 @@ def propose(kind, text, recs=None, s=None, full_send=None):
             p = b["acc"]
     r = risk(options[i])
     opted = kind in s["auto"] and kind not in GATES
-    # full send answers a sure medium-risk pick too: only on the strong model's own answer (history alone never), never a gate's,
-    # and never one undo can't take back (delete, stop, close...)
-    full = bool(full_send) and bool(m) and kind not in GATES and kind != "delete-workspace" and not GONE_RE.search(options[i])
+    # full send answers a sure medium-risk pick too, never a gate's, and never one undo can't take back (delete, stop, reset, merge...),
+    # whether the option or the question says so ("reset it onto main? yes")
+    full = sure and kind != "delete-workspace" and not any(x.search(t) for x in (GONE_RE, HIGH_RE) for t in (options[i], question))
     t = 3 if kind in GATES else tier_of(p, r, opted, full)
     if full and t == 1:
         why.append(f"full send: answered on {full_send}")

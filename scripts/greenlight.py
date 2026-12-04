@@ -2131,6 +2131,21 @@ def intents(ws, mr=None):
     return out
 
 
+def _full_send_may_merge(ws, mr, proj, checks):
+    """Full send takes the merge that would be yours only as automerge would: a step of your own before merge (`checks`), a
+    lifecycle you trust (a lapsed repo lifecycle falls back to default.md, losing its sign-offs), and into the default branch
+    (a stacked MR lands with its base; GitLab has no _default_branch, so origin/HEAD decides, and an unknown one never merges)."""
+    import fullsend  # noqa: PLC0415
+    if not checks or not fullsend.is_member(ws):
+        return False
+    default = mr.get("_default_branch") or _repo_default_branch(ws.get("path"))
+    if not default or mr.get("target_branch") != default:
+        return False
+    main = repo_main(proj)
+    snap, ok = trust.trusted(main) if main else (None, False)
+    return not (snap and not ok and trust.LIFECYCLE in (snap.get("files") or {}))
+
+
 def _check_custom(step, mr, ws):
     """Evaluate a repo's own custom stage: `label=x`, `check=name`, or `signoff`, respecting optional `Owner:`."""
     proj = ws["project"]
@@ -2257,9 +2272,9 @@ def check(step, mr, ws, milestone):
         checks = [k for k in (keys[:keys.index("merge")] if "merge" in keys else keys) if k not in BUILTIN or k == "verified"]
         auto_approval = "automerge" in opts and bool(checks)
         bot = repo_bot(proj)
+        via = ""  # " (full send)" when the merge is greenlight's only because the workspace is in full send (guard_merge rechecks it)
         if st == "mergeable" and repo_human_approval(opts) and not set(mr.get("_approved_by", [])) - {ME, bot}:
-            import fullsend  # noqa: PLC0415 - full send: you handed Chief the merge that would otherwise be yours
-            full = fullsend.is_member(ws)
+            full = _full_send_may_merge(ws, mr, proj, checks)
             if not auto_approval:
                 # require_human_approval means "a human signs off": a reviewer where the forge requires one, else you, by
                 # merging. Only the repo's own human_approval=true waits for a reviewer the forge doesn't require.
@@ -2271,6 +2286,7 @@ def check(step, mr, ws, milestone):
                     return "reviewers", "mergeable but no human approval yet (only a bot or you approved)", None
                 if not full:  # in full send the merge that would be yours goes on to the semantic audit and merges itself
                     return "me", "mergeable, nothing blocks it: merge it?", merge
+                via = " (full send)"
         if st == "mergeable":
             import audit  # every unattended merge goes through the semantic audit, regardless of approval route
             v = audit.merge_verdict(ws, mr)
@@ -2282,7 +2298,7 @@ def check(step, mr, ws, milestone):
             if not v.get("ok") or not pin:
                 manual_pin = merge + ["--match-head-commit" if github else "--sha", mr["sha"]] if mr.get("sha") else merge
                 return "me", f"automerge held by the semantic audit: {audit.summary(v)}. Merge anyway?", pin or manual_pin
-            return "greenlight", "merge (semantic audit passed)", pin
+            return "greenlight", f"merge (semantic audit passed){via}", pin
         if st == "need_rebase":
             if "auto_rebase" in opts:
                 return "agent", "Rebase Branch (behind target branch)", None
@@ -3563,8 +3579,10 @@ def _full_send_of(keys):
     """(card key, model) when a question is about a workspace in full send (scripts/fullsend.py), else None."""
     try:
         import fullsend  # noqa: PLC0415
-        hit = next((m for k in keys if (m := fullsend.member(name=k))), None)
-        return (hit.get("card") or hit.get("name"), fullsend.conf()["model"]) if hit else None
+        found = [fullsend.member(wid=k) or fullsend.member(card=k) for k in dict.fromkeys(keys)]  # by worktree id or card key only
+        if not found or not all(found) or any(m is not found[0] and m != found[0] for m in found):
+            return None  # one workspace, in full send; a grouped ping (A, B, C) with any of them outside it is asked
+        return (found[0].get("card") or found[0].get("name"), fullsend.model())
     except Exception:  # noqa: BLE001 - a broken full-send file only means the question is asked
         return None
 

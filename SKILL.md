@@ -114,8 +114,8 @@ the title and description and ask `Options: file it | edit | cancel`. Only on "f
 
 A workspace in **full send** (`scripts/fullsend.py`; `fullsend.py on|off <ws>`, `list`) is one the user handed to Chief: drive it to merge without asking.
 - Its agents launch on the full-send model (config `full_send`, default Opus 5.5 · high) ahead of routing and prompt picks, and its forks are judged on that model.
-- It merges itself once green, approved and audit-passed, even with `automerge` off. Never for a sign-off, a held merge or a required human approval.
-- Its questions are answered for the user when the model is sure (tier 1, medium risk included, never a gate) and logged on its card as `decided` with the undo; otherwise ask as usual.
+- The merge that would be the user's becomes greenlight's after the semantic audit, as automerge would take it (a check step before merge, a trusted lifecycle, into the default branch); the action says `(full send)` and the merge is refused if it left full send since. Never for a sign-off, a held merge, a stacked MR or a required human approval. The fresh verifier never runs on the full-send model.
+- Its questions are answered for the user only when the full-send model is sure, past answers agree, and neither question nor answer is a merge, delete, stop or reset (tier 1, never a gate); logged on its card as `decided` with the undo. Otherwise ask as usual. Members match by worktree id or card key, never a bare name.
 - Joining turns Steward mode on; leaving restores it. A merged, cleaned-up workspace leaves on the next tick.
 
 ## Automations

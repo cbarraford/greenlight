@@ -558,8 +558,9 @@ def route_order(r, card, first=None, exhausted=()):
     seq = [*lead_pairs, *routes]
     if pick:  # routing's own (harness, model) entries stay as they are
         seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
-    if fullsend.is_member(r) and not first:  # full send: its model runs the agents, ahead of routing and the prompt picks
-        seq = [fullsend.route()[:2], *seq]
+    fresh_verify = r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+    if fullsend.is_member(r) and not first and not fresh_verify:  # full send: its model runs the agents, ahead of routing and the
+        seq = [fullsend.route()[:2], *seq]                          # prompt picks; never the fresh verifier (no self-grading)
     return [p for p in dict.fromkeys(seq) if p[0] not in exhausted]
 
 
@@ -639,15 +640,16 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
         except Exception as e:  # noqa: BLE001 - a timeout or an adapter's error is a failed launch too
             err = str(e)[:300] or type(e).__name__
             why_fail = harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: "))
-            if i == len(order) - 1 or why_fail not in ("rate_limit", "auth"):
+            fs_pair = fs is not None and (a, model) == fs[:2]  # the full-send model failing to launch: the routed agents still can
+            if i == len(order) - 1 or (why_fail not in ("rate_limit", "auth") and not fs_pair):
                 return None, err
-            note = "hit an auth error" if why_fail == "auth" else "hit its usage limit"
+            note = "hit an auth error" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
             try:
                 card = ws_state.update(r["card"], if_situation=assignment,
                                        decision=f"greenlight: {a} {note}; handed to {_label(order[i + 1])}")
             except SystemExit:
                 return None, "card assignment changed during quota failover"
-            why_text = "failed authentication" if why_fail == "auth" else "hit its usage limit"
+            why_text = "failed authentication" if why_fail == "auth" else "hit its usage limit" if why_fail else "failed to launch"
             handoff = f"You take over from {a}, which {why_text} before starting. The card below is what's known."
             continue
         if model and not mine:  # a prompt's pick isn't config routing
@@ -1102,7 +1104,7 @@ def plan(rows, cards, judge=True):
                          "agent": r.get("agent"), "card": {k: card[k] for k in ws_state.FIELDS}}
                 ans = decide_choice(state, f"Greenlight's next step for workspace {r['name']} is: {nxt['action']}. "
                                            f"It can't be done mechanically because {why}. What should greenlight do?", FORK,
-                                    context=ws_state.brief(card), model=fullsend.conf()["model"] if fullsend.is_member(r) else None)
+                                    context=ws_state.brief(card), model=fullsend.model() if fullsend.is_member(r) else None)
                 low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
                           "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
@@ -1111,7 +1113,7 @@ def plan(rows, cards, judge=True):
                     continue
                 if fullsend.is_member(r):  # the Full send log: what Chief decided, how sure, on which model
                     ws_state.record_activity(r["card"], f"Chief chose: {cached['choice']}", kind="decided", step=nxt["step"],
-                                             detail=why[:200], ok=not low, model=fullsend.conf()["model"], prob=ans.get("confidence"))
+                                             detail=why[:200], ok=not low, model=fullsend.model(), prob=ans.get("confidence"))
             act(do="fork", sig=s, why=why, verdict=cached)
             if cached["choice"] != FORK[-1] and not cached.get("done"):
                 n += 1
@@ -1238,6 +1240,8 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
         return None, "no scanned head commit to pin the merge to"
     if merging and (camp_why := _campaign_hold_reason(r, peers)):
         return None, camp_why
+    if merging and "(full send)" in (r.get("next") or {}).get("action", "") and not fullsend.is_member(r):
+        return None, "left full send since the scan: the merge is the user's again"
     if merging and r.get("card"):
         card = ws_state.load(r["card"])
         target = (r.get("mr") or {}).get("target_branch") or ""
@@ -2094,7 +2098,7 @@ def tick(workspace=None):
         keyed(peers)  # card keys depend on every row's name: assign them fleet-wide before narrowing
     if not workspace and peers:
         with contextlib.suppress(Exception):  # a merged and cleaned-up workspace leaves full send
-            fullsend.prune([r.get("path") for r in peers])
+            fullsend.prune(peers)
     rows = target_rows(peers, workspace)
     if workspace and not rows:
         out["skipped"] = "workspace not in the scan"

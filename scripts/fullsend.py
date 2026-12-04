@@ -42,7 +42,10 @@ def load():
         data = json.loads(FILE.read_text())
     except (OSError, ValueError):
         return {"members": {}}
-    return data if isinstance(data, dict) and isinstance(data.get("members"), dict) else {"members": {}}
+    if not (isinstance(data, dict) and isinstance(data.get("members"), dict)):
+        return {"members": {}}
+    data["members"] = {k: v for k, v in data["members"].items() if isinstance(v, dict)}  # a hand-broken entry is no member
+    return data
 
 
 @contextlib.contextmanager
@@ -64,24 +67,35 @@ def members():
     return load()["members"]
 
 
-def member(path=None, name=None, card=None):
-    """The member entry, or None when it isn't in full send. A worktree path, when known, decides alone, then the card key
-    (unique fleet-wide); a bare name only when that's all there is (a ping names its workspaces), since two repos can
-    share one: a same-named workspace must never inherit another's unattended merge."""
+def _same(v, wid, branch):
+    """The entry is this worktree: a re-created one at the same path (a new id) or one switched to another branch isn't."""
+    return not (wid and v.get("id") and v["id"] != wid) and not (branch and v.get("branch") and v["branch"] != branch)
+
+
+def member(path=None, card=None, wid=None, branch=None):
+    """The member entry, or None when it isn't in full send: by worktree path, else worktree id, else card key (each unique
+    fleet-wide), and only while it is still the same worktree on the same branch. Never by a bare name: two repos can share
+    one, and a same-named workspace must never inherit another's unattended merge."""
     m = members()
     if path:
-        return m.get(norm(path))
-    if card:
-        return next((v for v in m.values() if v.get("card") == card), None)
-    return next((v for v in m.values() if name in (v.get("name"), v.get("card"))), None) if name else None
+        hit = m.get(norm(path))
+    elif wid:
+        hit = next((v for v in m.values() if v.get("id") == wid), None)
+    else:
+        hit = next((v for v in m.values() if card and v.get("card") == card), None)
+    return hit if hit and _same(hit, wid, branch) else None
 
 
 def is_member(row):
-    """A scan row (or puck) is in full send: by its worktree path, else its card key."""
-    return member(row.get("path"), row.get("name"), row.get("card")) is not None
+    """A scan row (or puck) is in full send."""
+    return member(row.get("path"), row.get("card"), row.get("id"), _branch(row)) is not None
 
 
-def set_member(path, name, card, on, prev_steward=False):
+def _branch(row):
+    return ((row.get("mr") or {}).get("source_branch") or row.get("branch") or "").removeprefix("refs/heads/")
+
+
+def set_member(path, name, card, on, prev_steward=False, wid="", branch=""):
     """Add (on) or remove a workspace (by its worktree path, else its card key). Joining needs the path: it's how a
     merged, cleaned-up workspace leaves (prune). Returns (the entry it had or now has, changed)."""
     if on and not path:
@@ -92,9 +106,12 @@ def set_member(path, name, card, on, prev_steward=False):
         key = norm(path) if path and norm(path) in m else next((k for k, v in m.items() if card and v.get("card") == card), None)
         cur = m.get(key) if key else None
         if on:
-            if cur:
+            if cur and _same(cur, wid, branch):
                 return cur, False
-            cur = m[norm(path)] = {"name": name, "card": card or name, "since": int(time.time()), "prev_steward": bool(prev_steward)}
+            if cur:  # a stale entry (a re-created worktree or another branch at this path): replaced
+                del m[key]
+            cur = m[norm(path)] = {"name": name, "card": card or name, "id": wid, "branch": branch, "since": int(time.time()),
+                                   "prev_steward": bool(prev_steward), "local": os.path.isdir(norm(path))}
         else:
             if not cur:
                 return None, False
@@ -104,12 +121,21 @@ def set_member(path, name, card, on, prev_steward=False):
     return cur, True
 
 
-def prune(live_paths):
-    """Drop members whose worktree is gone (cleaned up after merging): not in the scan and not on disk. Returns the dropped keys."""
-    live = {norm(p) for p in live_paths if p}
+def prune(rows):
+    """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
+    or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
+    (an offline host, a detached HEAD). Returns the dropped keys."""
+    by_path = {norm(r.get("path")): r for r in rows if r.get("path")}
+
+    def over(k, v):
+        r = by_path.get(k)
+        if r is not None:
+            return (r.get("mr") or {}).get("state") in ("merged", "closed") or not _same(v, r.get("id"), _branch(r))
+        return bool(v.get("local", True)) and not os.path.exists(k)
+
     with _lock():
         data = load()
-        gone = [k for k in data["members"] if k.startswith("/") and k not in live and not os.path.exists(k)]
+        gone = [k for k, v in data["members"].items() if over(k, v)]
         for k in gone:
             data["members"].pop(k)
         if gone:
@@ -127,6 +153,13 @@ def conf():
     if out["effort"] not in EFFORTS:
         out["effort"] = DEFAULTS["effort"]
     return out
+
+
+def model(c=None):
+    """The configured model id when a harness takes it, else the default's (as route() runs it)."""
+    import guardrails  # noqa: PLC0415
+    c = c or conf()
+    return c["model"] if guardrails.parse(c["model"]) else DEFAULTS["model"]
 
 
 def route(c=None):
@@ -192,7 +225,10 @@ def main(argv=None):
         print(json.dumps(m, indent=1) if a.json else "\n".join(f"{v['name']}\t{k}" for k, v in m.items()) or "(none)")
         return 0
     import dash  # noqa: PLC0415 - resolves the workspace and flips Steward with the card, as the dashboard does
-    out = dash.fullsend_op(a.cmd, a.workspace)
+    try:
+        out = dash.fullsend_op(a.cmd, a.workspace)
+    except (LookupError, ValueError) as e:  # an unknown or ambiguous workspace: said, not a traceback
+        out = {"ok": False, "error": str(e)}
     print(json.dumps(out))
     return 0 if out.get("ok") else 1
 

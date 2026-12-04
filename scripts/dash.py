@@ -940,7 +940,8 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             **({"overlaps": r["overlaps"], "overlap_counts": conflict_radar.counts(r["overlaps"])}
                if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
             **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
-            "activity": ws_state.activity_of(card, limit=25),
+            # a full-send workspace's whole kept log (ws_state.CAPS): its Full send tiles count it, not a recent window
+            "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"] if fullsend.is_member(r) else 25),
             **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
             "puck": page.get("layout", {}).get("puck"),
             "blocking": (block_of(r, blk) or {}).get("reason"),  # the reason I'm blocking its MR, if I am
@@ -3679,7 +3680,7 @@ def _full_send_conf():
 
 def _full_send_fields(r):
     """A puck's full-send flag and since-when (scripts/fullsend.py), for the Full send tab."""
-    m = fullsend.member(r.get("path"), r.get("name"), r.get("card"))
+    m = fullsend.member(r.get("path"), r.get("card"), r.get("id"), fullsend._branch(r))
     return {"full_send": bool(m), "full_send_since": (m or {}).get("since")}
 
 
@@ -3692,7 +3693,7 @@ def fullsend_op(op, arg):
         return {"ok": False, "error": f"{arg}: no such workspace in the last scan"}
     if op == "on":
         prev = bool(ws_state.load(key).get("steward"))
-        _, changed = fullsend.set_member(path, name, key, True, prev_steward=prev)
+        _, changed = fullsend.set_member(path, name, key, True, prev_steward=prev, wid=row.get("id") or "", branch=fullsend._branch(row))
         if changed and not prev:
             ws_state.set_steward(key, True, row=row)
         if changed:
@@ -3708,9 +3709,9 @@ def fullsend_op(op, arg):
     else:
         return {"error": f"unknown fullsend op: {op}"}
     c = ws_state.load(key)
-    m = fullsend.member(path, name, key)
+    m = fullsend.member(path, key, row.get("id"), fullsend._branch(row))
     return {"ok": True, "name": name, "card": key, "full_send": bool(m), "full_send_since": (m or {}).get("since"),
-            "steward": bool(c.get("steward")), "activity": ws_state.activity_of(c, limit=40)}
+            "steward": bool(c.get("steward")), "activity": ws_state.activity_of(c, limit=ws_state.CAPS["activity"])}
 
 
 STATS_WINDOWS = {"7d": 7, "30d": 30}
@@ -3934,13 +3935,10 @@ def main():
             out = {"ok": False, "error": str(e)[:300]}
         print(json.dumps({"op": a[1], "name": a[2], **out}))
     elif a[:2] == ["fullsend", "config"]:
-        f = dict(zip(a[2::2], a[3::2]))
         try:
-            c = fullsend.set_conf(f.get("--model"), f.get("--effort")) if f else fullsend.conf()
-            out = {"ok": True, **c, "label": fullsend.label(c)}
-        except ValueError as e:
-            out = {"ok": False, "error": str(e)[:300], **fullsend.conf()}
-        print(json.dumps(out))
+            fullsend.main(a[1:])  # its argparse: an unknown flag or a missing value is refused, never a silent rewrite
+        except SystemExit:
+            print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E]", **fullsend.conf()}))
     elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
         try:
             op, arg = a[1], a[2]

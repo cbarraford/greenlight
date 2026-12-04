@@ -47,22 +47,44 @@ def test_config_defaults_set_and_label(gl_home: Path) -> None:
         fullsend.set_conf(effort="huge")
 
 
-def test_membership_and_prune(gl_home: Path, tmp_path: Path) -> None:
+def test_membership_identity_and_prune(gl_home: Path, tmp_path: Path) -> None:
     wt = tmp_path / "wt"
     wt.mkdir()
-    entry, changed = fullsend.set_member(str(wt), "ws-7", "ws-7", True, prev_steward=True)
-    assert changed and entry["prev_steward"] is True
-    assert fullsend.set_member(str(wt), "ws-7", "ws-7", True)[1] is False  # already in
-    assert fullsend.is_member({"path": str(wt) + "/"}) and fullsend.member(name="ws-7") and fullsend.member(name="nope") is None
-    # a same-named workspace elsewhere (another repo) never inherits it: its path decides, then its own card key
+    entry, changed = fullsend.set_member(str(wt), "ws-7", "ws-7", True, prev_steward=True, wid="wt-7", branch="b7")
+    assert changed and entry["prev_steward"] is True and entry["local"] is True
+    assert fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")[1] is False  # already in
+    me = {"path": str(wt) + "/", "id": "wt-7", "branch": "b7", "card": "ws-7"}
+    assert fullsend.is_member(me) and fullsend.member(wid="wt-7") and fullsend.member(card="ws-7")
+    # never by a bare name, never a same-named workspace in another repo, a re-created worktree or another branch at the path
     assert not fullsend.is_member({"path": str(tmp_path / "other" / "ws-7"), "name": "ws-7", "card": "ws-7@id-abc"})
-    assert not fullsend.is_member({"name": "ws-7", "card": "ws-7@id-abc"}) and fullsend.is_member({"name": "x", "card": "ws-7"})
+    assert not fullsend.is_member({**me, "id": "wt-NEW"}) and not fullsend.is_member({**me, "branch": "other"})
     with pytest.raises(ValueError):
         fullsend.set_member("", "ghost", "ghost", True)  # never a name alone: a workspace made later under it would inherit it
-    assert fullsend.prune([]) == []  # still on disk: kept, even when a scan misses it
-    wt.rmdir()
-    assert fullsend.prune([]) == [str(wt)]
-    assert fullsend.members() == {}
+    # joining from a re-created worktree replaces the stale entry
+    assert fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-NEW", branch="b7")[1] is True
+    assert fullsend.member(str(wt))["id"] == "wt-NEW"
+    row = {**me, "id": "wt-NEW", "mr": {"state": "opened"}}
+    assert fullsend.prune([row]) == [] and fullsend.prune([]) == []  # in the scan, or still on disk: kept
+    assert fullsend.prune([{**row, "mr": {"state": "merged"}}]) == [str(wt)]  # merged (cleanup may keep the folder): out
+
+
+def test_prune_never_drops_another_hosts_member_for_one_missed_scan(gl_home: Path, tmp_path: Path) -> None:
+    far = "/srv/remote-host/worktrees/ws-9"  # not on this disk
+    fullsend.set_member(far, "ws-9", "ws-9", True, wid="wt-9", branch="b9")
+    assert fullsend.member(far)["local"] is False
+    assert fullsend.prune([]) == []  # an offline host's row missing from a scan is no reason
+    assert fullsend.prune([{"path": far, "id": "wt-OTHER", "branch": "b9"}]) == [far]  # another worktree there now: out
+    local = tmp_path / "wt"
+    local.mkdir()
+    fullsend.set_member(str(local), "ws-8", "ws-8", True, wid="wt-8")
+    local.rmdir()
+    assert fullsend.prune([]) == [str(local)]  # this Mac's folder gone: cleaned up after merging
+
+
+def test_malformed_members_file_is_no_member(gl_home: Path) -> None:
+    (gl_home / "fullsend.json").write_text(json.dumps({"members": {"/x": 1, "/y": "oops", "/z": {"name": "z", "card": "z"}}}))
+    assert list(fullsend.members()) == ["/z"]
+    assert fullsend.member(card="nope") is None and dash._full_send_fields({"path": "/y", "card": "y"})["full_send"] is False
 
 
 def test_dash_op_on_off_restores_steward_and_logs(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,40 +196,118 @@ def test_full_send_answers_sure_medium_risk_but_never_gates(gl_home: Path, monke
     assert blind["tier"] != 1 and "full send" not in blind["why"]  # history alone never answers a medium-risk one for you
 
 
-def test_full_send_model_beats_thin_history_but_band_caps_hold(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _answers(choice: int, n: int) -> list[dict[str, Any]]:
+    return [{"kind": "agent-stuck", "question": "The agent is stuck on CI.", "options": ["Retry the agent", "Wait for CI"],
+             "answer": ["Retry the agent", "Wait for CI"][choice], "choice": choice, "ts": time.time()}] * n
+
+
+def test_full_send_needs_a_sure_model_your_history_agrees_with(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import decisions
-    monkeypatch.setattr(autonomy, "model_choice", lambda q, o, ctx, model=None: {"index": 1, "prob": 0.97, "provider": "haiku"})
-    text = "The agent is stuck on CI.\nOptions: Retry the agent | Wait for CI"
-    recs = [{"kind": "agent-stuck", "question": "The agent is stuck on CI.", "options": ["Retry the agent", "Wait for CI"],
-             "answer": "Retry the agent", "ts": time.time()}] * 2
-    monkeypatch.setattr(decisions, "calibrate", lambda recs=None: {})
     monkeypatch.setattr(autonomy, "calibrate", lambda recs=None: {})
-    p = autonomy.propose("agent-stuck", text, recs=recs, full_send="claude-opus-5-5")
-    assert p["choice"] == "Wait for CI" and p["tier"] == 1  # the strong model's sure pick over two past answers
+    text = "The agent is stuck on CI.\nOptions: Retry the agent | Wait for CI"
+
+    def ask(index: int, prob: float, recs: list[dict[str, Any]], q: str = text) -> dict[str, Any]:
+        monkeypatch.setattr(autonomy, "model_choice", lambda *a, **kw: {"index": index, "prob": prob, "provider": "haiku"})
+        return autonomy.propose("agent-stuck", q, recs=recs, full_send="claude-opus-5-5")
+
+    assert ask(1, 0.97, [])["tier"] == 1  # no history: the sure model answers
+    assert ask(1, 0.97, _answers(1, 2))["tier"] == 1  # history agrees
+    assert ask(1, 0.97, _answers(0, 40))["tier"] != 1  # 40 of your answers the other way: asked
+    assert ask(0, 0.55, _answers(0, 60))["tier"] != 1  # an unsure model isn't "sure", however much history agrees
+    assert ask(0, 0.97, [], "The branch diverged.\nOptions: Reset it onto main | Leave it")["tier"] != 1
+    assert ask(0, 0.97, [], "Branch diverged; reset it onto main?\nOptions: yes | not now")["tier"] != 1  # the question says it
     monkeypatch.setattr(autonomy, "calibrate", lambda recs=None: {"agent-stuck": {"bands": {decisions.band(0.97): {"n": 9, "right": 5, "acc": 0.56}}}})
-    capped = autonomy.propose("agent-stuck", text, recs=recs, full_send="claude-opus-5-5")
+    capped = ask(1, 0.97, [])
     assert capped["tier"] != 1 and "capped" in capped["why"]  # a band that measured wrong still caps it
+
+
+def test_questions_match_members_by_id_or_card_never_by_name(gl_home: Path, tmp_path: Path) -> None:
+    fullsend.set_member(str(tmp_path / "a"), "fix-ci", "fix-ci@a", True, wid="wt-a")
+    assert greenlight._full_send_of(["wt-a"]) == ("fix-ci@a", "claude-opus-5-5")  # the orchestrator's pings: the worktree id
+    assert greenlight._full_send_of(["fix-ci@a", "wt-a"]) == ("fix-ci@a", "claude-opus-5-5")
+    assert greenlight._full_send_of(["fix-ci"]) is None  # a bare name: another repo's fix-ci
+    assert greenlight._full_send_of(["wt-a", "wt-b"]) is None  # a grouped ping with one outside full send is asked
+    assert greenlight._full_send_of([]) is None
 
 
 def test_merge_step_merges_your_merge_in_full_send(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import audit
+    import trust
     row = _row(str(tmp_path), step="merge")
+    row["id"], row["branch"] = "wt-7", "b7"
     mr = {**row["mr"], "_approved_by": [], "_default_branch": "main"}
+    stages = [{"key": "ci_green"}, {"key": "reviewed"}, {"key": "merge"}]  # a step of your own before merge, as automerge needs
     monkeypatch.setattr(greenlight, "lifecycle_opts", lambda p: [])
-    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": "ci_green"}, {"key": "merge"}]})
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": stages})
     monkeypatch.setattr(greenlight, "approvals_needed", lambda mr: 0)
     monkeypatch.setattr(greenlight, "intents", lambda ws, mr: {"is_held": False})
+    monkeypatch.setattr(greenlight, "repo_main", lambda p: None)
     monkeypatch.setattr(audit, "merge_verdict", lambda ws, mr: {"ok": True, "target_oid": "t1"})
     ask = greenlight.check("merge", mr, row, None)
     assert ask[0] == "me" and "merge it?" in ask[1]
-    fullsend.set_member(str(tmp_path), "ws-7", "ws-7", True)
+    fullsend.set_member(str(tmp_path), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
     owner, action, cmd = greenlight.check("merge", mr, row, None)
-    assert owner == "greenlight" and "semantic audit passed" in action and "checked-merge" in " ".join(cmd)
+    assert owner == "greenlight" and action == "merge (semantic audit passed) (full send)" and "checked-merge" in " ".join(cmd)
+    # never: a stacked MR into a side branch; GitLab with an unknown default; a lapsed repo lifecycle; no check step
+    assert greenlight.check("merge", {**mr, "target_branch": "feature-x", "_default_branch": None}, row, None)[0] != "greenlight"
+    monkeypatch.setattr(greenlight, "_repo_default_branch", lambda p: "main")
+    assert greenlight.check("merge", {**mr, "_default_branch": None}, row, None)[0] == "greenlight"  # GitLab: origin/HEAD
+    monkeypatch.setattr(greenlight, "_repo_default_branch", lambda p: "")
+    assert greenlight.check("merge", {**mr, "_default_branch": None}, row, None)[0] == "me"
+    monkeypatch.setattr(greenlight, "repo_main", lambda p: str(tmp_path))
+    monkeypatch.setattr(trust, "trusted", lambda p: ({"repo": str(tmp_path), "files": {trust.LIFECYCLE: "x"}}, False))
+    assert greenlight.check("merge", mr, row, None)[0] == "me"  # its lifecycle (and any sign-off in it) isn't read
+    monkeypatch.setattr(greenlight, "repo_main", lambda p: None)
+    stages[:] = [{"key": "ci_green"}, {"key": "merge"}]
+    assert greenlight.check("merge", mr, row, None)[0] == "me"
+    stages[:] = [{"key": "ci_green"}, {"key": "reviewed"}, {"key": "merge"}]
     monkeypatch.setattr(greenlight, "intents", lambda ws, mr: {"is_held": True})
     assert greenlight.check("merge", mr, row, None)[0] == "me"  # a merge you held stays yours
     monkeypatch.setattr(greenlight, "intents", lambda ws, mr: {"is_held": False})
     monkeypatch.setattr(greenlight, "approvals_needed", lambda mr: 1)
     assert greenlight.check("merge", mr, row, None)[0] == "reviewers"  # a required human approval still waits
+
+
+def test_guard_merge_refuses_once_it_left_full_send(gl_home: Path, tmp_path: Path) -> None:
+    row = _row(str(tmp_path), step="merge")
+    row["id"], row["next"] = "wt-7", {"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed) (full send)"}
+    cmd = [sys.executable, str(ROOT / "scripts" / "audit.py"), "checked-merge", "github", "octo/greenlight", "7"]
+    out = orchestrate.guard_merge(row, cmd)
+    assert out[0] is None and "left full send" in out[1]
+
+
+def test_verifier_and_launch_fallback(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    row = _row(str(tmp_path), step="verified")
+    fullsend.set_member(str(tmp_path), "ws-7", "ws-7", True, wid="wt-7")
+    monkeypatch.setattr(orchestrate, "prompt_pick", lambda r: None)
+    assert orchestrate.route_order(row, ws_state.blank("ws-7"))[0] != ("claude", "claude-opus-5-5")  # no self-grading verifier
+    row = _row(str(tmp_path))
+    tried: list[str] = []
+
+    def launch(a, wid, p, **kw):
+        tried.append(kw.get("model") or a)
+        if kw.get("model") == "claude-opus-5-5":
+            raise RuntimeError("orca agent launch: unknown agent")
+    monkeypatch.setattr(orchestrate, "brief", lambda *a, **kw: "brief")
+    monkeypatch.setattr(orchestrate, "launch", launch)
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snap=None: {"comment": r.get("comment"), "agents": []})
+    for f in ("branch_changed", "link_changed", "active_agent_blocks", "branch_has_open_mr"):
+        monkeypatch.setattr(orchestrate, f, lambda *a, **kw: False)
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: {"worktrees": []})  # never the real Orca
+    monkeypatch.setattr(ws_state, "update", lambda *a, **kw: ws_state.blank("ws-7"))
+    monkeypatch.setattr(orchestrate, "route_order", lambda *a, **kw: [("claude", "claude-opus-5-5"), ("codex", None)])
+    agent, err = orchestrate.dispatch(row, ws_state.blank("ws-7"))
+    assert (tried, agent, err) == (["claude-opus-5-5", "codex"], "codex", "")  # the routed agent takes it
+
+
+def test_cli_errors_are_json(gl_home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}))
+    assert fullsend.main(["on", "nope"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    with pytest.raises(SystemExit):
+        fullsend.main(["config", "--foo", "bar"])  # dash.py turns this into {"ok": false}
+    assert "full_send" not in (json.loads((gl_home / "config.json").read_text()) if (gl_home / "config.json").exists() else {})
 
 
 def test_cli_config_and_list(gl_home: Path, capsys: pytest.CaptureFixture[str]) -> None:

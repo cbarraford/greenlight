@@ -1997,6 +1997,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 chief.acted(name, "full send \(op)", code, out)
                 let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                     ?? ["ok": false, "op": op, "name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                guard (obj["ok"] as? Bool) == true, obj["error"] == nil else { return from.callJS("window.mc && mc.fullsend", [obj]) }  // only the asker's toast
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.callJS("window.mc && mc.fullsend", [obj])
                 }
