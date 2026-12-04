@@ -134,9 +134,18 @@ def get(n=None):
     return importlib.import_module(MODULES[c])
 
 
+class Usage(ValueError):
+    """A call missing a flag its verb needs: the caller's mistake, not a crash."""
+
+
+NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",), ("worktree", "create"): ("repo", "name")}
+
+
 def dispatch(b, *args):
     """An `orca <noun> <verb> --flag v …` call answered through backend b's contract, in Orca's JSON shape."""
     noun, verb, f = *args[:2], ade_common.flags(args[2:])
+    if missing := [k for k in NEEDS.get((noun, verb), ()) if f.get(k) in (None, True)]:  # True: the flag came without a value
+        raise Usage(f"{noun} {verb} needs " + " and ".join(f"--{k} <value>" for k in missing))
     wid = str(f.get("worktree", "")).removeprefix("id:")
     if noun == "worktree" and verb in ("ps", "list"):
         return {"worktrees": b.worktrees()}

@@ -331,6 +331,11 @@ def test_cli_ade_native_end_to_end(home, repo):
     assert json.loads(run("ade", "worktree", "rm", "--worktree", f"id:{path}").stdout) == {"removed": path}
     assert json.loads((home / "goals.json").read_text()) == {}  # its goal went with it
     assert subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/heads/feat-y"]).returncode == 0
+    for args, need in ((("--repo", str(repo)), "--name"), (("--name", "feat-n", "--repo"), "--repo")):  # a flag left off, or left empty
+        bad = run("ade", "worktree", "create", *args, "--change", "test")
+        assert bad.returncode == 2 and need in bad.stderr and "Traceback" not in bad.stderr, bad.stderr
+    bad = run("ade", "terminal", "read")
+    assert bad.returncode == 2 and "--terminal" in bad.stderr and "Traceback" not in bad.stderr, bad.stderr
 
 
 def test_cli_ade_native_finds_wt_off_a_bare_path(home, repo):
