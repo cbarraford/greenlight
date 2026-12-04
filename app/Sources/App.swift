@@ -1714,7 +1714,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let fbs = fallbackCLIArgs(greenlight.activeNextFallbacks, explicit: greenlight.nextFallbacks != nil)
         ssh("\(pyCmd(on: h))/dash.py suggest '\(name)' --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
             self?.suggesting.remove(name)
-            let js = safeJSON(out, fallback: ["name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+            let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
             self?.broadcast("window.mc && mc.suggest(\(js))")
             self?.termWebs.forEach { $0.evaluateJavaScript("window.term && term.suggest(\(js))") }  // the sidebar card's button
         })
@@ -1885,7 +1885,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             ssh("\(pyCmd(on: h))/dash.py transcript '\(name)'\(before.isEmpty ? "" : " --before '\(before)'")", on: h, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSON(out, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(h, code)])
                 from.evaluateJavaScript("mc.transcript(\(js))")
             })
         }
@@ -1896,7 +1896,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost), req = max(0, min(b["req"] as? Int ?? 0, 1_000_000_000))  // a share's answer names its ask
             ssh("\(pyCmd(on: h))/dash.py \(cmd) '\(name)' --req \(req)", on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSON(out, fallback: ["name": name, "req": req, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["name": name, "req": req, "error": noAnswer(h, code)])
                 from.evaluateJavaScript("window.mc && \(cb)(\(js))")  // safety-ok: safeJSON is a JSON literal
             })
         }
@@ -1905,7 +1905,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let window = (b["window"] as? String) == "30d" ? "30d" : "7d"  // an allowlist: nothing the page sends reaches the shell
             var out = ""
             ssh("\(pyCmd(on: winHost))/dash.py stats --since \(window)", on: winHost, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSON(out, fallback: ["window": window, "error": "\(hostDisplayName(winHost)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["window": window, "error": noAnswer(winHost, code)])
                 from.evaluateJavaScript("window.mc && mc.stats(\(js))")  // safety-ok: safeJSON is a JSON literal
             })
         }
@@ -1940,7 +1940,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)") }
             ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
                 if cmd == "answer" { chief.acted(name, "answer its agent", code, out) }
-                let js = safeJSON(out, fallback: ["name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
                 from.evaluateJavaScript("mc.\(cmd == "ask" ? "asked" : "answered")(\(js))")
             })
         }
@@ -1952,7 +1952,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             greenlight.log(.greenlight, name, .action, on ? "parking" : "unparking")
             ssh("\(pyCmd(on: h))/dash.py park '\(name)' \(on ? "on" : "off")", on: h, onLine: { out += $0 }, onExit: { code in
                 chief.acted(name, on ? "park" : "unpark", code, out)
-                let js = safeJSON(out, fallback: ["name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
                 from.evaluateJavaScript("mc.parked(\(js))")
             })
         }
@@ -1964,7 +1964,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             chief.log(.greenlight, who, .action, "setting the goal")
             ssh("\(pyCmd(on: h))/dash.py tree goal '\(path)'", on: h, stdin: goal, onLine: { out += $0 }, onExit: { [weak self] code in
                 chief.acted(who, actedVerb["goal"] ?? "set the goal", code, out)
-                var o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                var o = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": noAnswer(h, code)]
                 o["path"] = path
                 from.callJS("window.mc && mc.goaled", [o])
                 self?.pushTrees()
@@ -1980,7 +1980,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             ssh("\(pyCmd(on: h))/dash.py steward \(op) \(shellQuote(name))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
                 chief.acted(name, "steward \(op)", code, out)
                 let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? ["op": op, "name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                    ?? ["op": op, "name": name, "error": noAnswer(h, code)]
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.callJS("window.mc && mc.steward", [obj])
                 }
@@ -1996,7 +1996,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             ssh("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
                 chief.acted(name, "full send \(op)", code, out)
                 let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? ["ok": false, "op": op, "name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                    ?? ["ok": false, "op": op, "name": name, "error": noAnswer(h, code)]
                 guard (obj["ok"] as? Bool) == true, obj["error"] == nil else { return from.callJS("window.mc && mc.fullsend", [obj]) }  // only the asker's toast
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.callJS("window.mc && mc.fullsend", [obj])
@@ -2010,7 +2010,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let h = op == "new" ? resolveRepoTargetHost(arg, repoHosts: repoHosts, defaultHost: winHost) : winHost
             ssh("\(pyCmd(on: h))/dash.py task \(op) '\(arg)'", on: h, stdin: b["text"] as? String ?? "", onLine: { out += $0 }, onExit: { code in
                 if op == "new" { let made = chief.made(out); chief.acted(made ?? arg, made == nil ? "start a task" : "start a task in \(arg)", code, out) }
-                let js = safeJSON(out, fallback: ["op": op, "arg": arg, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["op": op, "arg": arg, "error": noAnswer(h, code)])
                 from.evaluateJavaScript("mc.tasked(\(js))")
             })
         }
@@ -2026,7 +2026,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             greenlight.log(.greenlight, who, .action, ["merge": "merging", "ready": "marking ready", "signoff": "signing off"][op] ?? op)
             ssh("\(pyCmd(on: h))/dash.py tree \(op) '\(path)'", on: h, onLine: { out += $0 }, onExit: { code in
                 chief.acted(who, actedVerb[op] ?? op, code, out)
-                let js = safeJSON(out, fallback: ["op": op, "path": path, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
                 from.evaluateJavaScript("mc.merged(\(js))")
             })
         }
@@ -2040,7 +2040,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 onLine: { out += $0 }, onExit: { [weak self, weak from] code in
                 if op != "info" && op != "diff" { chief.acted(who, actedVerb[op] ?? op, code, out); self?.pushTrees() }
                 let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? ["op": op, "path": path, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"]
+                    ?? ["op": op, "path": path, "error": noAnswer(h, code)]
                 from?.callJS("window.mc && mc.tree", [obj])
             })
         }
@@ -2089,7 +2089,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             greenlight.log(.greenlight, name, .action, "starting an agent: \(prompt)")
             ssh("\(pyCmd(on: h))/dash.py run '\(name)'\(kindArg)", on: h, stdin: prompt, onLine: { out += $0 }, onExit: { code in
                 chief.acted(name, "start an agent", code, out)
-                let js = safeJSON(out, fallback: ["name": name, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
                 from.evaluateJavaScript("mc.ran(\(js))")
             })
         }
@@ -3645,7 +3645,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)
             ssh("\(pyCmd(on: h))/dash.py tree \(op) '\(path)'\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
                 onLine: { out += $0 }, onExit: { [weak self, weak web] code in
-                let js = safeJSON(out, fallback: ["op": op, "path": path, "error": "\(hostDisplayName(h)) didn't answer (exit \(code))"])
+                let js = safeJSON(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
                 web?.evaluateJavaScript("term.tree(\(js))")
                 if op != "info" && op != "diff" && op != "preview" { self?.pushTrees() }
                 if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }
