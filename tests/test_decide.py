@@ -466,6 +466,8 @@ def test_goal_intents_and_natural_dates(decide_env, monkeypatch):
         "title": "Add a widget",
     } | kw
     ws = lambda goal: {"project": "acme/widgets", "goal": goal, "comment": goal, "branch": "b"}
+    when = greenlight.when  # a yearless date is the next one from today: pin today so "Dec 3" stays 2026-12-03
+    monkeypatch.setattr(greenlight, "when", lambda text, today=None: when(text, today or dt.date(2026, 11, 22)))
 
     def nxt(m, w):
         r = greenlight.evaluate(w, m, None)
