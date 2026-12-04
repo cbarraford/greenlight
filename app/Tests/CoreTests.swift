@@ -2290,7 +2290,7 @@ func runRescanCleanupUnitTests(check: (String, Bool) -> Void) {
     spin(until: { !delegate.rescanning }, secs: 2)
     spin(until: { false }, secs: 0.2)  // a cleanup would be queued on the main queue: give it the chance
     check("rescan: cleanup.py apply --rescan runs after a successful scan (not beside it: \(notBeside)), never after a failed one",
-          scanned && notBeside && ranAfter && cleanups() == 0)
+          scanned && notBeside && ranAfter && scanExit != nil && cleanups() == 0)
     // a test run (this process: selftest) whose ssh is overridden by something else, like --uitest's treesHold: no cleanup at all
     rescanCleanupStubbed = false
     cmds.removeAll(); scanExit = nil

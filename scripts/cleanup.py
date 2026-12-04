@@ -522,12 +522,12 @@ def main():
     a = ap.parse_args()
     if a.rescan and a.cmd != "apply":
         ap.error("--rescan goes with apply")
-    tick_lock = rescan_lock() if a.rescan else None  # held until exit
-    if a.rescan and not tick_lock:
-        print("an orchestrate.py tick is running: it does the cleanup")
-        return
-    if a.rescan:  # a tick's order: a ticket hears about the merge (from the scan just made) before its workspace goes
-        try:
+    if a.rescan:
+        tick_lock = rescan_lock()  # held until exit
+        if not tick_lock:
+            print("an orchestrate.py tick is running: it does the cleanup")
+            return
+        try:  # a tick's order: a ticket hears about the merge (from the scan just made) before its workspace goes
             import intake  # noqa: PLC0415
             intake.sync()
         except Exception as e:  # noqa: BLE001 - like the tick, a failed sync doesn't stop the cleanup; it retries next time

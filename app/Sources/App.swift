@@ -1633,11 +1633,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         })
     }
 
-    /// A refresh deletes finished workspaces too: cleanup.py apply --rescan (all of its checks; skipped during a tick), after its scan
+    /// A refresh deletes finished workspaces too: cleanup.py apply --rescan (all of its checks; skipped during a tick), after its own scan
     /// so the two never race, not waited on, so the spinner doesn't wait and a cleanup error can't fail the refresh. The board drops a
     /// deleted workspace from the live list by itself; the Basement's trees are pushed again once it's done.
     /// Never from a test run or a dev copy (scripts/dev.py: the real state): they would delete the machine's real workspaces.
-    /// Only runRescanCleanupUnitTests opts in (rescanCleanupStubbed), its ssh stubbed for every command.
     private func cleanupOnRescan(on h: String) {
         guard rescanCleanupStubbed || (!uitest && !selftest && devDir == nil) else { return }
         ssh("\(pyCmd(on: h))/cleanup.py apply --rescan >/dev/null 2>&1", on: h, onExit: { [weak self] _ in
