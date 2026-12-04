@@ -333,6 +333,7 @@ def _stale_ask(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
                      "why": f"a claude dispatch for this same situation ({s}) didn't move it", "ts": old,
                      "done": True, "ping_key": "@stuck:ws-7:old", "awaiting_nonagent": False} | verdict
     ws_state.save(c)
+    greenlight.outbox({"text": "ws-7: greenlight won't continue on its own", "key": "@stuck:ws-7:old", "ws": ["wt-7"]})  # asked then
     greenlight.pinged({"@stuck:ws-7:old": old})
     calls: list[str] = []
 
@@ -449,27 +450,27 @@ def test_a_question_given_back_is_sent_if_its_ping_is_gone(gl_home: Path, tmp_pa
     greenlight.pinged({})  # its ping cleared without an answer
     dash.fullsend_op("on", "ws-7")
     monkeypatch.setitem(decide.BACKENDS, "haiku", lambda *a: calls.append("down") or 1 / 0)
-    sent: list[Any] = []
-    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: sent.append(kw.get("key")) or greenlight.pinged({kw["key"]: 1}))
     monkeypatch.setattr(orchestrate, "REJUDGE_EVERY", 0)
     out = [tick() for _ in range(7)]
-    assert calls == ["down"] * 6 and out[6][0].startswith("asked about ws-7")
-    assert len(sent) == 1 and sent[0].startswith("@stuck:ws-7:") and sent[0] != "@stuck:ws-7:old"  # a new key: _ping skips a recent one
+    assert out[5] == ["left ws-7: the full-send model didn't answer (try 6 of 6); its question stays open"]
+    assert out[6][0].startswith("asked about ws-7") and calls[:6] == ["down"] * 6  # 6 tries, then the real ping asks
+    assert [k for k in greenlight.pinged() if k.startswith("@stuck:ws-7:")] != ["@stuck:ws-7:old"] != []
 
 
 def test_an_unsent_question_is_still_sent_after_an_unsure_rejudge(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch, conf=0.5)
     greenlight.pinged({})  # its ping is gone (never published, or cleared without an answer)
     dash.fullsend_op("on", "ws-7")
-    sent: list[Any] = []
-    monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: sent.append(kw.get("key")) or greenlight.pinged({kw["key"]: 1}))
     assert tick() == ["asked about ws-7: a claude dispatch for this same situation (ci_green@abc1234567) didn't move it"]
-    assert calls == ["claude-opus-5-5"] and len(sent) == 1 and sent[0] != "@stuck:ws-7:old"  # sent once: a new key, as _ping skips a recent one
+    assert calls[0] == "claude-opus-5-5" and len(open_ := [k for k in greenlight.pinged() if k.startswith("@stuck:ws-7:")]) == 1
+    assert open_ != ["@stuck:ws-7:old"]  # the real ping sent it: under a new key, as _ping skips one sent in the last day
 
 
-@pytest.mark.parametrize("step", ["ci_green", "verified"])
-def test_leave_it_between_plan_and_launch_stands(step: str, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("step,closed", [("ci_green", False), ("verified", False), ("ci_green", True)])
+def test_leave_it_between_plan_and_launch_stands(step: str, closed: bool, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch, step=step)
+    if closed:  # its ping was closed unanswered; a late reply to it still counts (decisions.heard)
+        greenlight.pinged({})
     dash.fullsend_op("on", "ws-7")
     for f in ("local_gate_failure", "prebake_tryout", "_try_docs_fasttrack"):  # nothing at verified acts on the re-judge either
         monkeypatch.setattr(orchestrate, f, lambda *a, f=f, **kw: pytest.fail(f"{f} ran after the user left it"))
@@ -478,7 +479,7 @@ def test_leave_it_between_plan_and_launch_stands(step: str, gl_home: Path, tmp_p
     assert acts[0]["verdict"]["choice"] == "dispatch again"
     monkeypatch.setattr(ws_state, "decision_records", lambda: [{"key": "@stuck:ws-7:old", "answered": time.time(), "choice": 1}])
     assert orchestrate.act([r], {}, acts) == ["left ws-7: the user left it"]
-    assert "@stuck:ws-7:old" in greenlight.pinged()
+    assert ("@stuck:ws-7:old" in greenlight.pinged()) is not closed
 
 
 @pytest.mark.parametrize("docs", [True, False])

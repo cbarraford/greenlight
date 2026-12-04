@@ -1003,9 +1003,10 @@ def rejudged(stale, v, ans):
     if str(ans.get("provider") or "local").startswith(("local", "decide error")):
         return None
     v = v | {"rejudged": True, "ts": stale.get("ts") or v["ts"]}
-    if (pk := stale.get("ping_key")) and pk in greenlight.pinged():  # still unsure: the open question stays the one
-        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1]}
-    return v  # its question's gone (never sent, cleared): asked under a new key, as _ping skips a key sent in the last day
+    pk = stale.get("ping_key")
+    if pk and (v["choice"] != FORK[-1] or pk in greenlight.pinged()):  # acting: a late answer to it still counts; unsure:
+        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1]}          # the open question stays the one
+    return v  # unsure and its question's gone: asked under a new key, as _ping skips a key sent in the last day
 
 
 def given_back(stale, fails):

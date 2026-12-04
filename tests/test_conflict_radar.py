@@ -389,6 +389,22 @@ def test_a_sibling_parked_on_the_user_holds_no_one(gl_home):
         ws_state.save(c)
         assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["do"] == "dispatch"
 
+def test_one_read_of_the_answers_per_plan(gl_home):
+    """parked() and plan() see the same answers: a reply landing mid-plan can't both release low and launch ver's verifier."""
+    import greenlight
+    import orchestrate
+    ver = row("ver", "/nonexistent", 1, step="verified", at="4.1", overlaps=[overlap("low")])
+    low = row("low", "/nonexistent", 2, at="2.1", overlaps=[overlap("ver")])
+    c = ws_state.load("ver")
+    c["forks"][orchestrate.sig(ver)] = {"choice": "ask the user", "provider": "rule", "ts": 100, "done": True, "ping_key": "@stuck:ver:q"}
+    ws_state.save(c)
+    later = [{"key": "@stuck:ver:q", "answered": 200, "choice": 0}]
+    reads = iter([[]])  # unanswered at the first read, "dispatch again" by any later one
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}), \
+            mock.patch.object(ws_state, "decision_records", lambda: next(reads, later)):
+        acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
+    assert acts["low"]["do"] == "dispatch" and acts["ver"]["verdict"]["choice"] == "ask the user"
+
 def test_parse_hunks_binary_and_malformed_recovery(repo):
     diff = "\n".join([
         "diff --git a/trunc.py b/trunc.py", "--- a/trunc.py", "+++ b/trunc.py", "@@ -1,3 +1,3 @@", "-only-one",
