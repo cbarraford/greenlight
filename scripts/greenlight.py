@@ -1237,14 +1237,32 @@ def waivable(defects, unproven):
         return []
 
 
+def _note_line(x):
+    """A defect or gap as one line: a grade file may hold objects, not strings, and each verifier picks its own keys.
+    `severity: text (place) — key: value …`: text is the first of description/summary/problem/title/what, and every
+    other non-blank field follows, so nothing (repro, expected/actual, introduced) is lost. No text: the other fields' JSON,
+    still behind the severity (`blocking_defects` reads `minor:` there). An object with nothing in it is no defect."""
+    if not isinstance(x, dict):
+        return str(x or "").strip()
+    f = {k: v.strip() if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+         for k, v in x.items() if v not in (None, [], {})}
+    f = {k: v for k, v in f.items() if v}
+    sev = f.pop("severity", None) or f.pop("sev", None)  # ponytail: a second alias stays as a trailing field, never lost
+    where = f.pop("location", None) or f.pop("file", None)
+    body = next((f.pop(k) for k in ("description", "summary", "problem", "title", "what") if k in f), None)
+    if body is None and f:
+        body, f = json.dumps({k: x[k] for k in f}, sort_keys=True, ensure_ascii=False), {}
+    return " ".join(p for p in (sev and f"{sev}:", body, where and f"({where})", *(f"— {k}: {v}" for k, v in f.items())) if p)
+
+
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                       required_gates=None, docs_fasttrack=False):
     """Build a normalized verification receipt. Every pass is graded (all required scores and gates, no blocking
     defect); only a fail or uncertain with no scores or gates is kept as given."""
     import verify_grade
-    defs = [d.strip() for d in defects if d and d.strip()]
-    unp = [u.strip() for u in unproven if u and u.strip()]
+    defs = [t for d in defects if (t := _note_line(d))]
+    unp = [t for u in unproven if (t := _note_line(u))]
     shots = [s.strip() for s in screenshots if s and s.strip()]
     graded = bool(scores or gates or verdict in ("auto", "pass"))
     grade = None

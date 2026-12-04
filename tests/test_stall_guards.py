@@ -15,6 +15,34 @@ GRADED = {"scores": {d: 5 for d in ("goal_fit", "surface_realism", "ergonomics",
           "gates": [{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}], "tier": "python"}
 
 
+def test_verify_cli_takes_a_grade_file_whose_defects_are_objects(tmp_path, capsys):
+    """A verifier's report.json lists defects as {severity, location, description, repro}: `verify --grade-file` crashed
+    on them (AttributeError: 'dict' object has no attribute 'strip'). They're recorded as one line each."""
+    import json
+    gf = tmp_path / "report.json"
+    gf.write_text(json.dumps({"scores": {"goal_fit": 5, "surface_realism": 4, "ergonomics": 4, "proof_completeness": 4},
+                              "defects": [{"severity": "minor", "location": "scripts/x.py:9", "description": "a draft reads working",
+                                           "repro": "type while shells run"}, {"note": "no description"},
+                                          {"description": "  ", "summary": "blank description"},
+                                          {"severity": "major", "summary": "stale card", "file": "app/x.js", "fix": "redraw"},
+                                          {"problem": "lost turn", "location": "chat.py:5", "cause": "no lock"}, "plain string", "",
+                                          {"severity": "major", "title": "wrong total", "location": "b.py", "line": 87,
+                                           "expected": 10, "actual": 100, "fix": "  ", "introduced": False},
+                                          {"sev": "minor", "what": "chip overlaps", "probe": "narrow window"},
+                                          {"severity": "minor", "detail": "chip clips", "location": "a.js"},
+                                          {}, {"description": [], "note": None, "fix": "  "}],
+                              "unproven": ["Native app view", {"description": "live merge"}]}))
+    greenlight.verify_cli(["acme/graded", "3", "auto", "--sha", "abc1234", "--grade-file", str(gf), "--defect", "  cli one  "])
+    r = greenlight.verifications()["acme/graded#3"]
+    assert r["defects"] == ["minor: a draft reads working (scripts/x.py:9) — repro: type while shells run",
+                            '{"note": "no description"}', "blank description", "major: stale card (app/x.js) — fix: redraw",
+                            "lost turn (chat.py:5) — cause: no lock", "plain string",
+                            "major: wrong total (b.py) — line: 87 — expected: 10 — actual: 100 — introduced: false",
+                            "minor: chip overlaps — probe: narrow window", 'minor: {"detail": "chip clips"} (a.js)', "cli one"]
+    assert r["unproven"] == ["Native app view", "live merge"] and r["grade"]["average"] == 4.25
+    assert json.loads(capsys.readouterr().out)["sha"] == "abc1234"
+
+
 def test_waivers_are_opt_in_and_only_for_uncertain_with_waived_gaps_alone(monkeypatch):
     gap = ["No macOS VM to drive the Finder drag-drop"]
     monkeypatch.setitem(greenlight.CONFIG, "verify", {})
