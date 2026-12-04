@@ -919,3 +919,4 @@ def test_verify_prompt_checks_out_the_pinned_sha_instead_of_asking():
     assert text.index("lifestage.py scenarios --json` here") < text.index("git worktree add --detach")
     # ...and pin them again in the temp worktree, so tryout's plan and bundle carry them (a bundle without them can docs-fasttrack).
     assert text.index("git worktree add --detach") < text.index("lifestage.py scenarios --set") < text.index("lifestage.py scenarios --clear")
+    assert "--set '<first>' --set '<second>'" in text  # one call: each `--set` call replaces the whole list
