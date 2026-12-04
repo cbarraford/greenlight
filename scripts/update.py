@@ -7,6 +7,7 @@
     update.py swap V [--wait SECS]      switch `current` to V under the tick lock, smoke-test it, switch back on failure
     update.py rollback [--wait SECS]    swap to the previous version
     update.py adopt [--wait SECS]       turn a copied install (scripts/sync.sh) into the versioned layout
+    update.py deploy [--wait SECS]      bring a copied install up to its source checkout's ref (config "self_update"); auto.py runs it
 
 Layout ($GREENLIGHT_HOME, default ~/.greenlight):
     code/versions/<v>/      one backend per version, each with memory -> ../../memory
@@ -388,6 +389,44 @@ def adopt(wait: float = 120.0) -> dict[str, Any]:
     return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
 
 
+def _git(src: Path, *args: str, out: bool = True) -> str:
+    p = subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True, timeout=120)
+    if p.returncode:
+        raise UpdateError("git", p.stderr.strip()[-200:])
+    return p.stdout.strip() if out else ""
+
+
+def deploy(wait: float = 600.0) -> dict[str, Any]:
+    """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
+    "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
+    tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Off without
+    the setting; never for a git checkout or a versioned install (those update themselves)."""
+    conf = read_json(diag.home() / "config.json", {})
+    conf = conf.get("self_update") if isinstance(conf, dict) else None
+    if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
+        return {"ok": True, "did": "off"}
+    if managed() != "copy":
+        return {"ok": True, "did": "skip", "managed": managed()}
+    src, ref = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main")
+    if "/" in ref:
+        _git(src, "fetch", "-q", ref.split("/", 1)[0], out=False)
+    sha = _git(src, "rev-parse", "--short=8", f"{ref}^{{commit}}")
+    cur = version_info(skill_path())["version"]
+    if cur != "unknown" and (sha.startswith(cur) or cur.startswith(sha)):
+        return {"ok": True, "did": "current", "version": sha}
+    with tempfile.TemporaryDirectory(prefix="gl-deploy-") as t:
+        tar, root = Path(t) / "tree.tar", Path(t) / "tree"
+        _git(src, "archive", "--format=tar", "-o", str(tar), sha, out=False)
+        _unpack(tar, root)
+        (root / "VERSION").write_text(sha + "\n")
+        if why := smoke(root):
+            raise UpdateError("smoke", why)
+        with drained(wait):
+            shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
+                            ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"])
+    return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
+
+
 def run(a: argparse.Namespace) -> dict[str, Any]:
     if a.cmd == "version":
         return version_info()
@@ -399,6 +438,8 @@ def run(a: argparse.Namespace) -> dict[str, Any]:
         return swap(a.ver, a.wait)
     if a.cmd == "rollback":
         return rollback(a.wait)
+    if a.cmd == "deploy":
+        return deploy(a.wait)
     return adopt(a.wait)
 
 
@@ -410,18 +451,18 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("install")
     i.add_argument("src")
     i.add_argument("--version")
-    for name in ("swap", "rollback", "adopt"):
+    for name in ("swap", "rollback", "adopt", "deploy"):
         p = sub.add_parser(name)
         if name == "swap":
             p.add_argument("ver")
-        p.add_argument("--wait", type=float, default=120.0, help="seconds to wait for a running tick")
+        p.add_argument("--wait", type=float, default=600.0 if name == "deploy" else 120.0, help="seconds to wait for a running tick")
     a = ap.parse_args(argv)
     t0 = time.monotonic()
     try:
         out = run(a)
     except UpdateError as e:
         out = {"ok": False, "reason": e.reason, "detail": str(e)}
-    if a.cmd in ("install", "swap", "rollback", "adopt"):
+    if a.cmd in ("install", "swap", "rollback", "adopt") or a.cmd == "deploy" and out.get("did") not in ("off", "skip", "current"):
         kind = "rollback" if a.cmd == "rollback" else "update_apply"
         diag.event(kind, op=a.cmd, outcome="ok" if out.get("ok") else out["reason"], secs=round(time.monotonic() - t0, 2))
     print(json.dumps(out, indent=1))

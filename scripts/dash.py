@@ -373,7 +373,26 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
     if not fix and not stale_forge and sm:
         out.append(sm)
     _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
+    if full_send:
+        for m in out:
+            if m["kind"] == "ci" and isinstance(m.get("auto"), str):
+                m["auto"] = full_send_ci(m["auto"], mr.get("source_branch") or r.get("branch") or "the branch", mr.get("target_branch") or "the target")
     return out
+
+
+FULL_SEND_CI = ("Full send, a failure that isn't this change's (step 3: flaky, infra, or already broken on {target}): don't stop for me. "
+                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, rebase onto {target}, run the "
+                "failed job's own check, and push through the gate with `--force-with-lease`. Otherwise, if it's flaky or infra, retry "
+                "only the failed jobs, once (`gh run rerun <run id> --failed`; GitLab: `glab ci retry <job id>`). Once per commit: "
+                "if this commit's run was already retried, or {target} fails the same job, stop and say so.")
+
+
+def full_send_ci(text, branch, target):
+    """A full-send CI fix's unattended brief: the prompt's own 'retry only when I say so' becomes one rebase or retry when the
+    failure isn't the diff's (a red job nobody may retry otherwise sends every such member back to the user)."""
+    for stop in ("don't retry jobs.", "Retry a flaky job only when I say so."):
+        text = text.replace(stop, "")
+    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target)}"
 
 
 def _live_goal_guard(path, r):

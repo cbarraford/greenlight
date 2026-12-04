@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tarfile
 import time
 from pathlib import Path
@@ -296,3 +297,50 @@ def test_diag_doctor_quick_skips_network_checks_and_version_prints(env, capsys):
     assert "checks" in json.loads(capsys.readouterr().out)
     diag.main(["version"])
     assert json.loads(capsys.readouterr().out)["protocol"] == update.PROTOCOL
+
+
+def _source_repo(at: Path, broken: bool = False) -> Path:
+    """A git checkout of a backend, for `update.py deploy` (self_update.source)."""
+    backend(at, ver=None, broken=broken)
+    shutil.rmtree(at / ".git")
+    git = ["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=tester"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "backend"]):
+        subprocess.run([*git, *args], check=True, capture_output=True)
+    return at
+
+
+def test_deploy_brings_a_copy_up_to_its_source_and_keeps_its_own_files(env):
+    assert update.deploy(wait=1) == {"ok": True, "did": "off"}  # no self_update in config.json: nothing
+    src = _source_repo(env["tmp"] / "src")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    assert update.deploy(wait=1)["did"] == "skip"  # no copy at the skill path: never made one
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("0ld0ld0\n")
+    (env["skill"] / "design.html").write_text("mine\n")  # files only the copy has stay
+    out = update.deploy(wait=1)
+    sha = subprocess.run(["git", "-C", str(src), "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert out == {"ok": True, "did": "deployed", "version": sha, "previous": "0ld0ld0"}, out
+    assert (env["skill"] / "VERSION").read_text().strip() == sha and (env["skill"] / "scripts" / "greenlight.py").exists()
+    assert (env["skill"] / "design.html").exists() and not (env["skill"] / "memory").exists() and not (env["skill"] / ".git").exists()
+    assert update.deploy(wait=1)["did"] == "current"
+
+
+def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
+    src = _source_repo(env["tmp"] / "src", broken=True)
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("0ld0ld0\n")
+    with pytest.raises(update.UpdateError) as e:
+        update.deploy(wait=1)
+    assert e.value.reason == "smoke" and (env["skill"] / "VERSION").read_text().strip() == "0ld0ld0"
+
+
+def test_auto_tick_starts_a_deploy_at_most_every_ten_minutes(env, monkeypatch):
+    started = []
+    monkeypatch.setattr(auto, "STATE", env["gl"])
+    monkeypatch.setattr(auto.subprocess, "Popen", lambda argv, **k: started.append(argv))
+    assert auto.deploy_copy(now=time.time()) is False  # off without the setting
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": "/src"}}))
+    assert auto.deploy_copy(now=time.time()) is True and started[-1][-1] == "deploy"
+    assert auto.deploy_copy(now=time.time()) is False  # within DEPLOY_EVERY of the last one
+    assert auto.deploy_copy(now=time.time() + auto.DEPLOY_EVERY + 1) is True

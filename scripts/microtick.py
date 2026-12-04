@@ -7,7 +7,7 @@
     microtick.py list                           the queue, as JSON (paths shown: it's your own machine)
 
 Triggers (a local agent pane going working → done/waiting or exiting, see pane_log.py; a verified forge webhook,
-see webhooks.py) call enqueue(). Each workspace has one entry in $GREENLIGHT_HOME/microticks/<key>.json, changed
+see webhooks.py; a mechanical step the orchestrator just ran, "step", at most CHAIN_MAX in a row) call enqueue(). Each workspace has one entry in $GREENLIGHT_HOME/microticks/<key>.json, changed
 only under its flock:
   - debounce: a trigger is due `debounce` seconds after the last one; a burst (pane redraws, a webhook storm) folds
     into one run, but never waits more than `max_wait` past its first trigger.
@@ -40,7 +40,8 @@ import diag  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900}
-REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual"})
+REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual", "step"})
+CHAIN_MAX = 6  # "step": a mechanical step that went through queues the next; this many in a row, then a real trigger must come
 LOCK_BUSY = 75  # orchestrate.py's exit when another tick holds orchestrate.lock
 KEEP_SECS = 7 * 86400  # an idle entry (no trigger for a week) is pruned on drain
 _cfg_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
@@ -183,7 +184,12 @@ def enqueue(path: str, reason: str = "manual", now: float | None = None, blockin
         if not got:
             diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="busy")
             return None
-        rec = schedule(_read(k) | {"path": root}, now, config())
+        prev = _read(k)
+        chain = int(prev.get("chain") or 0) + 1 if reason == "step" else 0  # any other trigger starts the count again
+        if chain > CHAIN_MAX:  # a step that "succeeds" without moving the row would otherwise re-queue itself forever
+            diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="chain_cap")
+            return None
+        rec = schedule(prev | {"path": root, "chain": chain}, now, config())
         if immediate:
             rec["due"] = max(now, float(rec["retry_at"])) if rec.get("retry_at") is not None else now
         reasons: dict[str, Any] = rec["reasons"] if isinstance(rec.get("reasons"), dict) else {}

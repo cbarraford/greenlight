@@ -444,6 +444,21 @@ def test_basement_worktrees_and_dash_end_to_end(gl_home):
         assert "make lint" in tr[0]["why"] and "`make lint`" in tr[0]["life"]["do"], tr[0]
 
 
+def test_model_cannot_invent_an_unsent_draft():
+    """System One may read an idle screen as anything but an unsent draft the input box doesn't show: seen live on
+    Claude's dim "Resend your message to try again" after an API error, which parked a full-send workspace on the user."""
+    rule = "─" * 40
+    screen = ["⏺ API Error: The response stopped arriving.", rule, "❯ ", rule, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]
+    assert ade_common.screen_state(screen)["state"] == "finished"
+    said = lambda choice: {"choice": choice, "confidence": 0.82, "probs": {choice: 0.82}, "provider": "haiku"}  # noqa: E731
+    with mock.patch("decide.choice", return_value=said("unsent_draft")):
+        assert ade_common.agent_state(screen)["state"] == "finished"
+    with mock.patch("decide.choice", return_value=said("waiting_for_user")):  # its other reads still count
+        assert ade_common.agent_state(screen)["state"] == "waiting_for_user"
+    typed = [*screen[:2], "❯ ship it", *screen[3:]]  # a real draft stays one, whatever the model says
+    assert ade_common.agent_state(typed)["state"] == "unsent_draft"
+
+
 def test_claude_prompt_suggestion_is_not_an_unsent_draft():
     """Claude Code greys a suggested next prompt into its ❯ box after a turn; read with colours (capture-pane -e) it's empty."""
     rule = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m"
