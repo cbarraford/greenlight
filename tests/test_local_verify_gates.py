@@ -767,9 +767,9 @@ def test_local_ahead_is_strict(branch):
     (branch / "scripts" / "tool.py").write_text("x = 3\n")
     assert orchestrate.local_ahead(r) == (1, False)  # a tracked edit is work in progress
     _git(branch, "checkout", "-q", "--", ".")
-    (branch / "scratch.txt").write_text("new work\n")
-    assert orchestrate.local_ahead(r) == (1, False)  # nor is a new file not yet added: the push gate refuses it too
-    (branch / "scratch.txt").unlink()
+    (branch / "report.xml").write_text("<testsuite/>\n")
+    assert orchestrate.local_ahead(r) == (1, True)  # an untracked file alone (a gate's report) never stalls it: the push turn moves it
+    (branch / "report.xml").unlink()
     assert orchestrate.local_ahead({**r, "mr": {**r["mr"], "sha": "0" * 40}}) is None  # the head isn't here
     _git(branch, "reset", "-q", "--hard", "HEAD~2")
     assert orchestrate.local_ahead(r) is None  # behind the PR head
@@ -787,6 +787,7 @@ def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(branch, gl_home,
     (_, prompt), = launched
     assert f"(no verifier ran): the PR head {head} doesn't have it" in prompt and "gate push --execute" in prompt
     assert "Push those commits as they are; change no code." in prompt and "Verification defect" not in prompt
+    assert "if one looks like part of the change, leave it, stop and report it" in prompt
     assert "Push a fix as a new commit" not in prompt and "independent verifier" not in prompt
     assert ws_state.load("v")["dispatches"][0]["agent"] == "claude"
 
@@ -822,7 +823,7 @@ def test_verified_dispatch_does_nothing_when_ahead_and_dirty(branch, gl_home, mo
     (branch / "scripts" / "tool.py").write_text("x = 3\n")
     ws_state.observe(r)
     out, launched = _act_verified(r)
-    assert out == ["left v: unpushed commits and uncommitted edits; no push or verifier until the tree is clean"]
+    assert out == ["left v: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
     assert launched == [] and ws_state.load("v")["dispatches"] == []
 
 
@@ -852,6 +853,8 @@ def test_fix_briefs_push_via_the_gate_unless_the_goal_holds(branch, gl_home, mon
     text = orchestrate.brief(r, card)  # no Auto-run gate picked: Auto-run's own push gate, as the user's go-ahead
     assert text.startswith("This run was started automatically by Greenlight; nobody is watching. You have my OK to push")
     assert "gate push --execute` here" in text
+    review = orchestrate.brief(_row(branch, step="ci_green", pipeline="failed", role="review"), card)
+    assert "You have my OK to push" not in review  # never a push go-ahead on someone else's MR
     hr = {**r, "goal": "Merge #1: tool (hold)", "comment": "Merge #1: tool (hold)"}
     hr.pop("_intents", None)  # brief() cached the first row's read of its goal
     held = orchestrate.brief(hr, card)
@@ -882,7 +885,7 @@ def test_unattended_fix_brief_defers_the_bundled_dont_push_lines_to_the_gate(bra
     r = _row(branch, step="ci_green", pipeline="failed")
     ws_state.observe(r)
     text = orchestrate.brief(r, ws_state.load("v"))
-    assert text.count("You have my OK to push") == 1 and "Do only what the note above allows: run" in text
+    assert text.count("You have my OK to push") == 1 and "Skip any step below the note above rules out (it wins over this paragraph): run" in text
     assert "Don't push, post, resolve or retry anything until I say so." not in text and "When I say so: run" not in text
 
 
@@ -890,7 +893,7 @@ def test_unattended_threads_brief_pushes_but_leaves_posting_to_the_user(branch, 
     r = _row(branch, step="threads", todo_threads=["t1: rename x"])
     ws_state.observe(r)
     text = orchestrate.brief(r, ws_state.load("v"))
-    assert "Push the fixes, but don't post or resolve anything" in text and "Do only what the note above allows: run" in text
+    assert "Push the fixes, but don't post or resolve anything" in text and "Skip any step below the note above rules out (it wins over this paragraph): run" in text
     assert "When I say so: run" not in text
 
 

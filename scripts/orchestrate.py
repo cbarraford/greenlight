@@ -332,8 +332,9 @@ def brief(r, card, handoff=""):
             extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
             if v.get("push"):
                 import dash  # noqa: PLC0415
-                extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE}"
-                          " A fresh verifier checks the new head. Don't record a verdict yourself.")
+                extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
+                          "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and report it. "
+                          "A fresh verifier checks the new head. Don't record a verdict yourself.")
             else:
                 extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
@@ -355,7 +356,7 @@ def brief(r, card, handoff=""):
 
 NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
                   "The note above says what you may push, post or resolve; nothing else until I say so."),
-                 ("When I say so: run", "Do only what the note above allows: run"))
+                 ("When I say so: run", "Skip any step below the note above rules out (it wins over this paragraph): run"))
 
 
 def _fix_prompt(r, m):
@@ -363,7 +364,7 @@ def _fix_prompt(r, m):
     else Auto-run's push gate, unless the goal says hold. The bundled prompt's own "don't push until I say so" lines
     defer to a push gate: left in, they kept fixes local, and the verifier after them found the PR head behind.
     Your per-repo prompt (~/.greenlight/prompts/<repo>/) is kept as written."""
-    if m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r):
+    if m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r) or (r.get("mr") or {}).get("role") != "author":
         return m.get("auto") or m["prompt"]
     import dash  # noqa: PLC0415
     g = dash.autorun().get(m.get("repo"), {}).get(m["kind"])  # read here: moves() drops it when an MR title in the goal says "hold"
@@ -451,7 +452,8 @@ def local_gate_failure(r, sha=None, phase="verify", target=None):
 def local_ahead(r):
     """(commits, clean) when the workspace's branch is strictly ahead of the PR head, else None (at it, behind, diverged,
     or the head isn't here). A verifier pinned to the PR head can't see those commits, so they're pushed first.
-    Clean is the push gate's own test, untracked files included: anything else may be work in progress, so neither runs."""
+    Clean means no edits to tracked files (they may be work in progress, so neither runs). Untracked files alone don't
+    count: a failed local gate's report would otherwise stall it for good; the push turn moves them out or asks."""
     path, sha = r.get("path"), (r.get("mr") or {}).get("sha")
     if not path or not sha or not os.path.isdir(path):
         return None
@@ -460,10 +462,10 @@ def local_ahead(r):
         n = git("rev-list", "--count", f"{sha}..HEAD")
         if n.returncode or not int(n.stdout) or git("merge-base", "--is-ancestor", sha, "HEAD").returncode:
             return None
-        st = git("status", "--porcelain", "--untracked-files=all")  # as audit.py's push gate
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    return int(n.stdout), st.returncode == 0 and not st.stdout.strip()
+    import local_gates  # noqa: PLC0415
+    return int(n.stdout), local_gates.dirty(path) is False
 
 
 def may_push(r):
@@ -2101,7 +2103,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
             if may_push(r) and (ahead := local_ahead(r)):  # unpushed commits: the builder pushes them first
                 if not ahead[1]:
-                    return [f"left {name}: unpushed commits and uncommitted edits; no push or verifier until the tree is clean"]
+                    return [f"left {name}: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
                 r = as_push_turn(r, ahead[0])
             elif gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
                 r = as_builder_fix(r, gate)
