@@ -571,6 +571,27 @@ def test_idle_prompt_after_merge_is_not_activity(gl_home, monkeypatch):
     assert cleanup.still_busy(r) is True
 
 
+def test_scan_row_carries_merged_at_to_apply_recheck(gl_home, monkeypatch):
+    # evaluate() sees a copy of the worktree (scan adds shell_busy): the row must still carry the merge time it found,
+    # or apply's still_busy() loses the after-merge rule and refuses what the scan called a candidate
+    merged_ms = cleanup.NOW_MS - 7.2e6
+    merged = datetime.datetime.fromtimestamp(merged_ms / 1000, datetime.UTC).isoformat()
+    world = World([{**_mr(308, "merged", "fix/x", sha="t308"), "merged_at": merged}])
+    world.tree("/w/x", tip="t308", merge="fix/x")
+    agent = {"state": "working", "agentType": "claude", "updatedAt": cleanup.NOW_MS}
+    w = {"id": "/w/x", "repoId": "r", "path": "/w/x", "branch": "refs/heads/fix/x", "agents": [agent]}
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: merged_ms - 6e5)  # its last turn: before the merge
+    live = {("worktree", "list"): {"worktrees": [w]}, ("repo", "list"): {"repos": [{"id": "r", "path": "/r"}]},
+            ("terminal", "list"): {"terminals": [{"worktreeId": "/w/x", "lastOutputAt": time.time() * 1000, "agentIdentity": "claude"}]}}
+    monkeypatch.setattr(cleanup, "orca", lambda *a: live[a[:2]])
+    with (mock.patch.object(cleanup, "Repo", return_value=_repo()), mock.patch.object(cleanup, "run", side_effect=world.run),
+          mock.patch.object(cleanup.os.path, "isdir", return_value=True)):
+        [row] = cleanup.scan()
+    assert (row["verdict"], row["reason"]) == ("candidate", "MR !308 merged")
+    assert abs(row["merged_at"] - merged_ms) < 1, row
+    assert cleanup.still_busy(row) is False
+
+
 def test_chief_question_goes_through_the_real_outbox(gl_home):
     rows = [{"name": "a", "verdict": "skip", "reason": "MR !1 merged, but has uncommitted/untracked changes"}]
     cleanup.ask_chief(rows)
