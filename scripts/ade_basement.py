@@ -907,7 +907,13 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
     path = worktrunk.create(main, name, base)
     remember(main)
     if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
-        harness.mark_untrusted_worktree(path)
+        try:
+            harness.mark_untrusted_worktree(path)
+        except Exception:  # fail closed: leave no unflagged branch a child could be based on and auto-trusted
+            with contextlib.suppress(Exception):
+                worktrunk.remove(main, path, force=True)
+            ade_common.git(main, "update-ref", "-d", f"refs/heads/{name}")  # new from `wt switch --create`; no config needed
+            raise
     else:
         harness.mark_own_worktree(path)
     with contextlib.suppress(Exception):

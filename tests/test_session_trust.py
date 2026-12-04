@@ -332,6 +332,28 @@ class SessionTrustTests(unittest.TestCase):
         self.assertTrue(harness.is_untrusted_checkout(own))
         self.assertEqual(harness.trust("codex", own), [])
 
+    def test_untrusted_create_fails_closed_when_the_branch_flag_cannot_be_written(self) -> None:
+        # A concurrent git config writer holds .git/config.lock: the branch flag can't stick, so creating an untrusted
+        # workspace fails and takes its worktree and branch back, and nothing based on that name gets session trust
+        lock = self.repo / ".git" / "config.lock"
+        lock.write_text("")
+        with self.assertRaises(OSError):
+            ade_basement.create(str(self.repo), "external-feature", self.sha, "Try the fork", hooks=False)
+        lock.unlink()
+        self.assertEqual(_git(self.repo, "branch", "--list", "external-feature"), "")
+        self.assertNotIn("external-feature", _git(self.repo, "worktree", "list"))
+        with self.assertRaises(RuntimeError):
+            ade_basement.create(str(self.repo), "followup", "external-feature", "Fix it", hooks=False)
+
+        # With the flag already on the branch, a failed rewrite under the lock still reads as flagged: no error
+        parent = ade_basement.create(str(self.repo), "external-feature", self.sha, "Try the fork", hooks=False)["worktree"]["path"]
+        lock.write_text("")
+        harness.mark_untrusted_worktree(parent)
+        lock.unlink()
+        child = ade_basement.create(str(self.repo), "followup", "external-feature", "Fix it", hooks=False)["worktree"]["path"]
+        self.assertTrue(harness.is_untrusted_checkout(child))
+        self.assertEqual(harness.trust("codex", child), [])
+
     def test_gemini_interactive_skip_trust_gating(self) -> None:
         own_wt = ade_basement.create(str(self.repo), "gem-own", "origin/main", "Own work", hooks=False)["worktree"]["path"]
         rev_wt = ade_basement.create(str(self.repo), "mr-77", self.sha, "Review !77: PR", hooks=False)["worktree"]["path"]

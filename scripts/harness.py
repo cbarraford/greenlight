@@ -358,13 +358,17 @@ def mark_untrusted_worktree(path: str) -> None:
     """Persist an explicit untrusted verdict for a PR/fork/review worktree (never auto-trusted, even with bypass).
     The verdict goes on the checked-out branch's git config first (shared by every worktree of the repo, so it survives a
     `git worktree move`, the workspace's removal, and a new worktree based on that branch), then in the ledger. A ledger
-    write that fails raises: never a silent success that leaves an older `own` entry trusting the checkout."""
+    write that fails raises: never a silent success that leaves an older `own` entry trusting the checkout. So does a
+    branch flag that didn't stick (a held .git/config.lock), after the ledger entry is written: the caller must not leave
+    an unflagged branch a child could be based on and trusted."""
     if not path:
         return
     canon = _canonical_path(path)
     branch = ade_common.git(canon, "symbolic-ref", "--short", "-q", "HEAD") if os.path.isdir(canon) else ""
+    key = f"branch.{branch}.{_UNTRUSTED_KEY}"
     if branch:
-        ade_common.git(canon, "config", f"branch.{branch}.{_UNTRUSTED_KEY}", "true")
+        ade_common.git(canon, "config", key, "true")  # returns "" on success and on failure alike: read it back below
+    flagged = not branch or ade_common.git(canon, "config", "--type=bool", "--get", key) == "true"
     ident = _worktree_identity(canon)
     entry: dict[str, Any] = {"state": "untrusted", "ts": int(time.time()), **(ident or {})}
     store = _own_worktrees_path()
@@ -372,6 +376,8 @@ def mark_untrusted_worktree(path: str) -> None:
         data = _prune_worktree_ledger(_load_worktree_ledger())
         data[canon] = entry
         _save_worktree_ledger(data)
+    if not flagged:
+        raise OSError(f"couldn't mark branch {branch} untrusted in its git config (is .git/config.lock held?)")
 
 
 def unmark_own_worktree(path: str, *, snapshot: tuple[str, dict[str, int] | None] | None = None) -> None:
