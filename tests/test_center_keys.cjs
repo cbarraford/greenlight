@@ -70,9 +70,9 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   assert.equal((await active(page)).name, "billing", "a refresh without focus lost the ring");
   assert.equal(await page.evaluate(() => [mc.ringPath("/w/nope"), mc.ringPath(""), mc.ringPath(null)].join()), "false,false,false");
   assert.equal((await active(page)).name, "billing", "an unknown path leaves the ring");
-  // the keys went to the chat composer or another window (the window's blur): a refresh never focus()es a hex, which would
-  // take the native keys back from the composer; the ring comes back once the page has them again (focus)
-  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 3));
+  // the keys went to the chat composer (the app's keysLeft, at once) or another window (the window's blur, below): a refresh
+  // never focus()es a hex, which would take the native keys back from the composer; the ring comes back once the page has them again (focus)
+  await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP, 3));
   assert.notEqual((await active(page)).name, "billing", "a refresh with the keys in the composer focused the ringed hex");
   await page.evaluate(u => mc.update(u), moved(SNAP, 4));  // another refresh meanwhile keeps it waiting
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "the waiting ring isn't what the floor bar's way down follows");

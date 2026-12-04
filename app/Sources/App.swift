@@ -1295,12 +1295,34 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let cfg = WKWebViewConfiguration()
         cfg.userContentController.add(self, name: "mc")  // dashboard.html → app: ready, page
         UITestServer.installErrorCollector(cfg)
-        let v = WKWebView(frame: .zero, configuration: cfg)
+        let v = CenterWeb(frame: .zero, configuration: cfg)
         v.navigationDelegate = self
         // The canvas, not white or black, while the page repaints during a divider drag or resize (§10.1).
         v.setValue(false, forKey: "drawsBackground")
         v.underPageBackgroundColor = dsDynamic(DS.Palette.bgCanvas)
         return v
+    }
+
+    /// A Center page that hears at once when the keys leave it (a click in the chat composer): WebKit's window `blur` reaches
+    /// the page only later, and a redraw in between would focus() the ringed hex, and WebKit would take the keys back for
+    /// it (dashboard.html keysAway). Until the page has run keysLeft, its CenterWindow won't hand it the keys.
+    final class CenterWeb: WKWebView {
+        private(set) var leaving = 0  // keysLeft calls the page hasn't run yet
+        override func resignFirstResponder() -> Bool {
+            guard super.resignFirstResponder() else { return false }
+            leaving += 1
+            callJS("window.keysLeft") { [weak self] _, _ in self?.leaving -= 1 }  // run, or failed (no page, a crash): done either way
+            return true
+        }
+    }
+    /// The window of a Center with a chat composer (the main one, an L1): a CenterWeb that hasn't heard the keys left yet
+    /// doesn't get them back. WebKit's makeFirstResponder for a focus() made before then would take them from the
+    /// composer (refusing in becomeFirstResponder is too late: the composer has resigned, and the window keeps them).
+    final class CenterWindow: NSWindow {
+        override func makeFirstResponder(_ r: NSResponder?) -> Bool {
+            if let web = r as? CenterWeb, web.leaving > 0, firstResponder !== web { return false }  // ponytail: a page that never answers keeps it refusing; reset on its reload if that bites
+            return super.makeFirstResponder(r)
+        }
     }
 
     // MARK: views in their own windows (agents), so each can live on any display; the hive stays in the main window
@@ -1395,8 +1417,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     func pushMode() { webs.forEach { $0.evaluateJavaScript("window.mc && mc.mode(\(modeJSON(for: $0)))") } }
     lazy var window: NSWindow = {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                         backing: .buffered, defer: false)
+        let w = CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                             backing: .buffered, defer: false)
         w.title = greenlight.name
         w.backgroundColor = dsDynamic(DS.Palette.bgCanvas)  // §10.1: the canvas, never black
         w.titleVisibility = .hidden  // the floor bar says Center; the title stays for the Window menu and Mission Control
@@ -2760,8 +2782,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     @discardableResult
     func makeL1(_ id: Int, only: [String]?, from: NSWindow? = nil) -> L1 {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                         backing: .buffered, defer: false)
+        let w = CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                             backing: .buffered, defer: false)
         w.backgroundColor = dsDynamic(DS.Palette.bgCanvas); w.titleVisibility = .hidden; w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: App.paneMinWidth, height: 520); w.delegate = self
         let c = Core(session: id), l = L1(id, w, makeWeb(), c, only)
