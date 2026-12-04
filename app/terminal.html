@@ -337,8 +337,8 @@ button:focus-visible,.tab:focus-visible,select:focus-visible,summary:focus-visib
 #card .acts{display:flex;flex-wrap:wrap;gap:4px} #card .acts button{display:flex;align-items:center;justify-content:center;gap:4px;height:28px;padding:0 8px;border:0;border-radius:var(--r-sm);background:var(--fill);color:var(--fg);font:500 var(--fs-lbl)/16px var(--font)}
 #card .acts button:hover:not(:disabled){background:var(--fill-h)} #card .acts button:active:not(:disabled){transform:scale(.97)}
 #card .acts button.pri{background:var(--accent);color:var(--on-accent)} #card .acts button.pri:hover:not(:disabled){background:var(--accent-h)} #card .acts button.pri .ic-claude,#card .acts button.pri .ic-agy{color:inherit}
-#card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri{background:var(--fill);color:var(--fg)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri .ic-claude{color:var(--ds-clay-9)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri .ic-agy{color:var(--b)}  /* the move is the primary */
-#card button:disabled{color:var(--faint)} #card .acts button.pri:disabled{background:var(--fill);color:var(--faint)}
+#card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled){background:var(--fill);color:var(--fg)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-claude{color:var(--ds-clay-9)} #card:has(.rv:not(.busy),.mg:not(.ok):not(.no)) .acts button.pri:not(:disabled) .ic-agy{color:var(--b)}  /* the move is the primary */
+#card button:disabled{color:var(--faint)} #card .acts button:disabled :is(.ic-claude,.ic-agy){color:inherit} #card .acts button.pri:disabled{background:var(--fill);color:var(--faint)}
 #card .acts small{margin-left:2px;color:var(--dim);font:400 var(--fs-cap)/14px var(--font);font-variant-numeric:tabular-nums}
 #card .nx{display:flex;align-items:flex-start;gap:8px;width:100%;padding:8px 12px;border:0;border-radius:var(--r-md);background:var(--fill);color:var(--fg);font:inherit;text-align:left} #card .nx[hidden]{display:none}
 #card .nx svg{flex-shrink:0;margin-top:2px;color:var(--dim)} #card .nx span{display:grid;gap:2px;min-width:0} #card .nx b{font:600 var(--fs-body)/16px var(--font)}
@@ -1850,6 +1850,49 @@ function renameLocal(){
   dlgForm("Rename this Mac", inp, "Rename", () => { post({cmd: "localName", name: inp.value.trim()}); return true }, null, {sub: "Empty: its hostname"});
   inp.select();
 }
+// the card's Connect: a NEW tab on the workspace's agent, its live Basement session attached (trees' resume.session, else
+// one of agentSessions), else its session ID resumed (o: tree info's session, dash.py tree_session). An agent still running
+// outside our tmux isn't resumed beside itself (two writers on one session, last_agent.resume's busy): Connect waits for it.
+// A pane Connect resumed it in (p.resumes) counts as live for a minute, until trees list it (agentSessions): a second click
+// attaches, never resumes twice; after that a quit agent's leftover shell isn't mistaken for it
+function connTarget(w, o){  // {live: a session to attach, cmd: else the resume to type, h: harness, busy} or null
+  const s = o?.session, mine = SESSION_ID_OK(s?.id) && [...panes.values()].find(p => p.resumes?.id === s.id && Date.now() - p.resumes.at < 60e3);
+  const live = [w.resume?.session, ...w.agentSessions || [], mine?.session].find(SESSION_OK) || "";
+  if (!live && !(s && SESSION_ID_OK(s.id) && Object.hasOwn(RESUME_ID, s.harness))) return null;
+  // h: the harness only where it's known for that session: its resume record's, else what a pane on it shows running now
+  // (agentOf: its title or OSC 7501, so an agent swapped in that tab is named as itself). agentSessions carry none: "" is "agent"
+  const h = !live ? s.harness : live === w.resume?.session ? w.resume.harness : [...panes.values()].map(p => p.session === live && agentOf(p)).find(Boolean) || "";
+  return {live, id: s?.id, h, cmd: live ? "" : resumeCmd(s.harness, s.id, s.bin),
+    busy: !live && !!(["working", "waiting"].includes(w.agent) || o?.outside)};
+}
+function connBtn(ws, w, o){
+  const t = connTarget(w, o); if (!t) return null;
+  const who = t.h ? agentLabel(t.h) : "agent";
+  const b = el("button", "conn", (["claude", "codex", "agy"].includes(t.h) ? I[t.h](16) : "") + "Connect to agent"); b.type = "button";
+  b.title = t.busy ? `Its agent is still running outside the Basement: Connect when it stops` : t.live ? `Open a new tab on ${t.h ? who + "'s" : "its agent's"} running session` : `Open a new tab and run: ${t.cmd}`;
+  b.setAttribute("aria-label", `Connect to ${w.name || wsName(ws)}'s ${who} session in a new tab`);
+  b.disabled = t.busy;
+  b.onclick = () => {  // again from what's known now: a trees poll while the card stayed open may have started its agent
+    const W = wsInfo(ws), n = W && connTarget(W, facts.get(ws));  // a workspace gone from trees: nothing to resume into
+    if (!n || n.busy) return connSync(ws, true);
+    $("card").hidden = true;
+    if (n.live) { newTab(ws, undefined, false, n.live); cur.focus.keep = true } else { newTab(ws, n.cmd); cur.focus.resumes = {id: n.id, at: Date.now()} }
+  };
+  return b;
+}
+// the open card's Connect redrawn from current trees and facts: a fresh info, a trees poll (an agent that started or
+// stopped), a stale click. A workspace a complete listing no longer has loses it; a partial one (a host still out) leaves it.
+// ponytail: tree info's `outside` (an agent outside the Basement) isn't re-asked while the card stays open: a background
+// info would race Delete's (delAsk takes the first answer). Reopening the card asks again. Re-ask once Delete correlates its answer
+function connSync(ws, force){
+  const c = $("card"), acts = !c.hidden && cardWs === ws && c.querySelector(".acts"); if (!acts) return;
+  const w = wsInfo(ws); if (!w && !force && (!listOk || hostsPending)) return;
+  const old = acts.querySelector(".conn"), cb = w && connBtn(ws, w, facts.get(ws));
+  if (old && cb && old.outerHTML === cb.outerHTML) return;  // the 5 s poll: unchanged, untouched
+  const had = old && document.activeElement === old;
+  if (old) old.replaceWith(...cb ? [cb] : []); else if (cb) acts.append(cb);
+  if (had) (cb && !cb.disabled ? cb : c).focus();
+}
 function wsMenu(e, ws, w){
   clearTimeout(hoverT);
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
@@ -1891,6 +1934,7 @@ function wsMenu(e, ws, w){
   acts.append(asks ? btn("pri", I.shell(16) + "Answer", act(() => openWs(ws))) : btn("", I.shell(16) + "Terminal", act(() => newTab(ws))),
     btn(asks ? "" : "pri", agentIcon(defAgent, 16) + esc(agentLabel(defAgent)), act(() => newTab(ws, agentCmd(defAgent))), busy),
     btn("df", ico("diff", 16) + `Diff<small>${dfn(facts.get(ws))}</small>`, act(() => diffOpen(ws))), btn("", I.edit(16) + esc(EDITOR), act(() => post({cmd: "edit", ws}))));
+  const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
   const ft = el("div", "ft");
   if (m.web_url) ft.append(btn("", `Open ${esc(m.ref || "MR")} ` + IC.ext, act(() => post({cmd: "url", url: m.web_url}))));
   const cp = btn("", IC.copy + "Copy " + I.chev(10), () => { const r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
@@ -2148,6 +2192,8 @@ async function treeDone(o){
       mt.innerHTML = meta(w || {}, o); mt.hidden = !mt.innerHTML;
       const pr = c.querySelector(".ports"); if (pr) portsFill(pr, o.path, o);
       const ds = c.querySelector(".df small"); if (ds) ds.textContent = dfn(o);
+      connSync(o.path);  // the fresh answer's, not the cached one's
+      c.style.top = Math.max(6, Math.min(parseFloat(c.style.top) || 6, innerHeight - c.offsetHeight - 6)) + "px";  // ports or Connect, late: still on screen
     }
   } else if (o.risks) {
     const rows = o.risks.map(s => /uncommitted/.test(s) ? ["r", s, "lost"] : /commit/.test(s) ? ["o", s.replace(/ \(.*\)/, ""), /keeps/.test(s) && "branch keeps it"] : ["dim", s[0].toUpperCase() + s.slice(1)]);
@@ -2385,6 +2431,7 @@ const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  //
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = {claude: id => `claude --resume ${id}`, codex: id => `codex resume ${id}`, opencode: id => `opencode -s ${id}`, gemini: id => `gemini --resume ${id}`, pi: id => `pi --session ${id}`, agy: id => `agy --resume ${id}`};
 const BIN_OK = b => typeof b === "string" && DIR_OK(b);
+const resumeCmd = (h, id, bin) => { const c = RESUME_ID[h](id); return BIN_OK(bin) ? c.replace(/^\S+/, bin) : c };  // r.bin replaces the name
 // a tab running that harness, by its title: only codex's ⌬ (tmux's, from what the pane runs now). A Claude tab is already its
 // session (dash.py records each live one), and a quit Claude leaves its ✳ title behind
 const RUNS = {codex: p => (p.title || "")[0] === "⌬"};
@@ -2399,8 +2446,7 @@ function resumeWs(ws, r){
   if (s) return newTab(ws, undefined, false, s), true;
   if (r.sessionId !== undefined && r.sessionId !== "") {
     if (!SESSION_ID_OK(r.sessionId) || !Object.hasOwn(RESUME_ID, r.harness)) return false;
-    const base = RESUME_ID[r.harness](r.sessionId);
-    newTab(ws, BIN_OK(r.bin) ? base.replace(/^\S+/, r.bin) : base);
+    newTab(ws, resumeCmd(r.harness, r.sessionId, r.bin));
     return cur.resumed = {h: r.harness, at: Date.now()}, true;
   }
   if (!Object.hasOwn(RESUME, r.harness)) return false;
@@ -3961,7 +4007,7 @@ window.term = {
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);
     applyPaneEvents(o?.pane_events);
-    setTitle(); render(); if (!$("pal").hidden) palRender(); autoRun() },
+    setTitle(); render(); if (!$("pal").hidden) palRender(); connSync(cardWs); autoRun() },
   setHostMetrics: m => applyHostMetrics(m, true),
   palette: open => restored && palette(open),
   paletteSnapshot: () => restored ? paletteSnapshot() : null,

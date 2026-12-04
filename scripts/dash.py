@@ -1607,6 +1607,19 @@ def tree_info(path):
             "added": n("insertion"), "removed": n("deletion")}
 
 
+def tree_session(path):
+    """The Basement card's Connect: the worktree's agent session to resume in a new tab (add_sessions), of the harness the
+    Basement last ran there (last_agent: not a deleted workspace's at the same path), else the newest of any. Only `tree info`
+    asks (a card opening, Delete's pre-check), never the trees poll or tree_info's other callers (`rm`)."""
+    rec, born = last_agent.load().get(path) or {}, created(path)
+    ag = {"type": None if born and rec.get("used") and rec["used"] < born else rec.get("harness")}
+    try:
+        add_sessions([{"path": path, "agent": ag}], [(path, None)])
+    except Exception:  # noqa: BLE001 - an unreadable session store hides Connect, never the card's facts
+        return {}
+    return {"session": {"id": ag["session_id"], "harness": ag.get("session_harness") or "", "bin": ag.get("session_bin") or ""}} if ag.get("session_id") else {}
+
+
 def outside_agent(path):
     """cleanup.outside_agent, for the Basement's Delete: an agent outside Greenlight in the tree is a risk to confirm."""
     import cleanup
@@ -3946,7 +3959,7 @@ def main():
     elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
         try:
             op, arg = a[1], a[2]
-            out = tree_info(arg) if op == "info" else tree_merge(arg, automatic=op == "auto-merge") if op in ("merge", "auto-merge") else tree_ready(arg) if op == "ready" else tree_signoff(arg) if op == "signoff" else tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]) if op == "rm" \
+            out = {**tree_info(arg), **tree_session(arg)} if op == "info" else tree_merge(arg, automatic=op == "auto-merge") if op in ("merge", "auto-merge") else tree_ready(arg) if op == "ready" else tree_signoff(arg) if op == "signoff" else tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]) if op == "rm" \
                 else tree_goal(arg, sys.stdin.read()[:2000]) if op == "goal" else tree_diff(arg, sys.stdin.read(20).strip()) if op == "diff" \
                 else tree_new(arg, json.loads(sys.stdin.read(8193) or "{}")) if op == "new" \
                 else tree_attempt(arg, sys.stdin.read(2048)) if op == "attempt" \

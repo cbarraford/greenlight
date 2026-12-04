@@ -1234,6 +1234,140 @@ test("workspace card: the recommendation when it's on you, and the lifecycle bar
   assert.equal(await page.$("#card .rec"), null); assert.equal(await page.$("#card .sbar"), null);
 });
 
+test("workspace card Connect: a new tab resumes the agent's session ID, or attaches its live Basement session", async page => {
+  const row = n => page.locator(".ws", {hasText: n}).first(), open = async () => { await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
+  const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "term-sidebar", main: false, agent: "done", ...x});
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({}));
+  await open();
+  assert.equal(await page.$("#card .acts .conn"), null, "no session known yet: no Connect");
+  // tree info's session lands while the card is open: Connect joins the card's actions, untouched otherwise
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", dirty: 0, unpushed: 0, session: {id: "abababab-abab-abab-abab-abababababab", harness: "codex", bin: ""}}));
+  assert.equal(await page.$eval("#card .acts .conn", b => b.textContent.trim()), "Connect to agent", "a verb and its object (DESIGN.md 10.2)");
+  assert.ok(await page.$("#card .acts .conn [data-icon=openai]"), "the resumed session's harness mark");
+  assert.match(await page.$eval("#card .acts .conn", b => b.title), /codex resume abababab-abab-abab-abab-abababababab$/);
+  const n0 = await page.evaluate(() => tabs.length);
+  await page.click("#card .acts .conn");
+  assert.equal(await page.$eval("#card", c => c.hidden), true, "the click closes the card");
+  assert.equal(await page.evaluate(() => tabs.length), n0 + 1, "a new tab");
+  assert.match((await posts(page, "in")).pop().d, /^codex resume abababab-abab-abab-abab-abababababab\r?$/);
+  // a second Connect before trees list that pane's agent attaches to the pane it resumed in: never two copies of one session
+  const resumedIn = await page.evaluate(() => cur.focus.session), nIn = (await posts(page, "in")).length;
+  await open(); await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "open")).filter(o => o.session === resumedIn).length, 2, "the second tab attaches to the first's session");
+  assert.equal((await posts(page, "in")).length, nIn, "nothing resumed again");
+  // a minute on, trees list it if it still runs: the pane's own mark lapses, so a quit agent's shell is resumed past, not attached to
+  await page.evaluate(() => tabs.forEach(t => paneOf(t).forEach(p => { if (p.resumes) p.resumes.at -= 61e3 })));
+  await open(); await page.click("#card .acts .conn");
+  assert.match((await posts(page, "in")).pop().d, /^codex resume abababab/, "resumed again after the mark lapses");
+  // trees list the first pane's session (no resume record): it's named by what that pane shows running now (codex's ⌬
+  // title), past the minute; once another agent runs there (Claude's ✳), by that one, never the harness it was resumed with
+  const titled = async t => page.evaluate(([s, t]) => { const p = [...panes.values()].find(p => p.session === s);
+    term.feed(p.id, btoa(String.fromCharCode(...new TextEncoder().encode(`\x1b]0;${t}\x07`)))) }, [resumedIn, t]);
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agentSessions: [resumedIn]}));
+  for (const [t, name, mark] of [["⌬ sidebar", "Codex", "openai"], ["✳ sidebar", "Claude", "claude"], ["sidebar", "agent", null]]) {
+    await titled(t); await page.waitForFunction(([s, t]) => [...panes.values()].find(p => p.session === s).title === t, [resumedIn, t]);
+    await open();
+    assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.getAttribute("aria-label").replace(/^.*'s | session.*$/g, ""), b.querySelector("svg")?.dataset.icon ?? null]),
+      [name, mark], "named by what runs there now: " + t);
+    await page.keyboard.press("Escape");
+  }
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({}));
+  // a reopen draws it from the last answer (a hover within 30 s asks for no new one); a bad ID or unknown harness draws none
+  await open(); assert.ok(await page.$("#card .acts .conn"), "from cached facts"); await page.keyboard.press("Escape");
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "--bad; rm -rf", harness: "claude"}}));
+  await open(); assert.equal(await page.$("#card .acts .conn"), null, "bad session ID"); await page.keyboard.press("Escape");
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "abc", harness: "bash"}}));
+  await open(); assert.equal(await page.$("#card .acts .conn"), null, "unknown harness"); await page.keyboard.press("Escape");
+  // the fresh answer replaces the cached one's button: a newer session, then none
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "11111111-2222", harness: "claude"}}));
+  await open();
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "33333333-4444", harness: "claude"}}));
+  assert.deepEqual(await page.$$eval("#card .acts .conn", b => b.map(x => x.title)), ["Open a new tab and run: claude --resume 33333333-4444"], "one button, the fresh session");
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar"}));
+  assert.equal(await page.$("#card .acts .conn"), null, "a fresh answer with no session takes it away"); await page.keyboard.press("Escape");
+  // its agent still runs outside our tmux: no second copy resumed beside it, the button says why
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working"}));
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "33333333-4444", harness: "claude"}}));
+  await open();
+  assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.disabled, /still running/.test(b.title)]), [true, true], "busy elsewhere: disabled");
+  // a move box makes the agent button plain; disabled (its agent working) it goes faint like any other, not full colour
+  assert.equal(await page.evaluate(() => { document.querySelector("#card").append(Object.assign(document.createElement("div"), {className: "mg"}));
+    const b = document.querySelector("#card .acts button.pri:disabled"), p = Object.assign(document.createElement("i"), {style: "color:var(--faint)"});
+    document.body.append(p); const ok = !!b && getComputedStyle(b).color === getComputedStyle(p).color; p.remove(); document.querySelector("#card > .mg:last-child").remove(); return ok }), true, "disabled primary: faint");
+  await page.keyboard.press("Escape");
+  // an outside agent in the tree (tree info's outside) with a stopped state disables it too
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", outside: "claude", session: {id: "33333333-4444", harness: "claude"}}));
+  await open(); assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), true, "outside: disabled");
+  // a poll never asks tree info (a background answer would race Delete's): the outside agent's quit shows on a reopen
+  const infos = async () => (await posts(page, "tree")).filter(o => o.op === "info" && o.path === "/w/sidebar").length, i0 = await infos();
+  await page.evaluate(() => { facts.get("/w/sidebar").at -= 31e3 });
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  assert.equal(await infos(), i0, "no info from a poll");
+  await page.keyboard.press("Escape"); await open();
+  assert.equal(await infos(), i0 + 1, "a reopen asks");
+  // the card stays open while trees polls: its agent starts (Connect waits, saying why), then stops (Connect comes back)
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", session: {id: "33333333-4444", harness: "claude"}}));
+  assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), false);
+  await page.focus("#card .acts .conn");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working"}));
+  assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.disabled, /still running/.test(b.title)]), [true, true], "a poll: the agent started");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "focus stays in the card");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), false, "a poll: the agent stopped");
+  await page.evaluate(() => { window.connEl = document.querySelector("#card .acts .conn") });
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  assert.equal(await page.evaluate(() => document.querySelector("#card .acts .conn") === window.connEl), true, "an unchanged poll leaves the button alone");
+  // the agent starts between polls: a click goes by what's known now, resumes nothing and says why
+  const ins0 = (await posts(page, "in")).length;
+  await page.evaluate(() => { wsInfo("/w/sidebar").agent = "working" });
+  await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "in")).length, ins0, "nothing resumed beside the agent that started");
+  assert.equal(await page.$eval("#card .acts .conn", b => b.disabled), true, "the button now says why");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  // the workspace leaves trees while the card is open: a partial listing (a host still out) keeps Connect, but a click
+  // resumes nothing into the missing worktree; a complete listing takes it away
+  const before = (await posts(page, "in")).length, nTabs = await page.evaluate(() => tabs.length);
+  await page.evaluate(() => term.workspaces({trees: [], listOk: false}));
+  await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "in")).length, before, "nothing resumed into a missing worktree");
+  assert.equal(await page.evaluate(() => tabs.length), nTabs, "no tab opened");
+  assert.equal(await page.$("#card .acts .conn"), null, "the click takes it away");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "done"}));
+  await page.keyboard.press("Escape"); await open();
+  assert.ok(await page.$("#card .acts .conn"), "drawn before the listing drops it");
+  await page.evaluate(() => term.workspaces({trees: []}));
+  assert.equal(await page.$("#card .acts .conn"), null, "a complete listing without it: no Connect");
+  await page.keyboard.press("Escape");
+  // its agent still runs in a Basement session: Connect attaches a new tab to it, nothing typed (resume's, else agentSessions')
+  // a stale resume record (its agent gone) doesn't name the agentSessions one it attaches to
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex"}, agentSessions: ["mc-5e6f7a8b"]}));
+  // nor tree info's session ID (some other session's harness): agentSessions carry none, so it's "agent", never Claude by default
+  await open();
+  await page.evaluate(() => term.tree({op: "info", path: "/w/sidebar", dirty: 0, unpushed: 0, session: {id: "claude-sid-1", harness: "claude", bin: ""}}));
+  assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.getAttribute("aria-label").replace(/^.*'s /, ""), b.title, b.textContent.trim(),
+    b.querySelector("svg")]), ["agent session in a new tab", "Open a new tab on its agent's running session", "Connect to agent", null],
+  "an agentSessions-only session: no harness named or marked");
+  await page.keyboard.press("Escape");
+  // the verifier's repro: no resume record and no tree info answer at all (a fresh worktree, nothing cached)
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({name: "fresh", path: "/w/fresh", agent: "working", agentSessions: ["mc-11223344"]}));
+  await row("fresh").click({button: "right"}); await page.waitForSelector("#card:not([hidden])");
+  assert.deepEqual(await page.$eval("#card .acts .conn", b => [b.title, b.getAttribute("aria-label"), b.querySelector("svg")]),
+    ["Open a new tab on its agent's running session", "Connect to fresh's agent session in a new tab", null], "no harness known: never Claude, no mark");
+  await page.click("#card .acts .conn");
+  assert.equal((await posts(page, "open")).filter(o => o.session === "mc-11223344").length, 1, "attached the agentSessions one");
+  await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", resume: {harness: "codex", session: "mc-5e6f7a8b"}, agentSessions: ["mc-5e6f7a8b"]}));
+  await open(); assert.match(await page.$eval("#card .acts .conn", b => b.getAttribute("aria-label")), /'s Codex session/, "the resume record's own session: its harness");
+  assert.ok(await page.$("#card .acts .conn [data-icon=openai]")); await page.keyboard.press("Escape");
+  for (const [x, s] of [[{resume: {harness: "claude", session: "mc-1a2b3c4d"}}, "mc-1a2b3c4d"], [{agentSessions: ["mc-5e6f7a8b"]}, "mc-5e6f7a8b"]]) {
+    await page.evaluate(t => term.workspaces({trees: [t]}), tree({agent: "working", ...x}));
+    const ins = (await posts(page, "in")).length;
+    await open(); await page.click("#card .acts .conn");
+    assert.equal((await posts(page, "open")).filter(o => o.session === s).length, 1, "attached " + s);
+    assert.equal((await posts(page, "in")).length, ins, "no command typed into an attached session");
+  }
+});
+
 test("workspace card: facts, agent actions, inline goal, delete asks once (or never) and a refusal always asks", async page => {
   const row = n => page.locator(".ws", {hasText: n}).first();
   await page.evaluate(() => { const t = {trees: [{ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "term-sidebar", main: false,

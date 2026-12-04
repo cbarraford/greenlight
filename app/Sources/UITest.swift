@@ -357,7 +357,7 @@ final class UITestServer {
                 done(["ok": true, "result": NSNull()])
             }
 
-        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant
+        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click)
             nativeClick(req, app: app, done: done)
 
         case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space or one character) into the target's page
@@ -593,14 +593,16 @@ final class UITestServer {
         web.callJS(js, [sel], done: { val, _ in
             guard let xy = val as? [Double], xy.count == 2 else { return done(["ok": false, "error": "no element for selector"]) }
             let p = web.convert(NSPoint(x: xy[0], y: web.isFlipped ? xy[1] : web.bounds.height - xy[1]), to: nil)
-            let t = ProcessInfo.processInfo.systemUptime
+            let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false
             func ev(_ type: NSEvent.EventType) -> NSEvent? {
                 NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
-                                   context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+                                   context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
             }
-            guard let down = ev(.leftMouseDown), let up = ev(.leftMouseUp) else { return done(["ok": false, "error": "no event"]) }
+            guard let down = ev(right ? .rightMouseDown : .leftMouseDown), let up = ev(right ? .rightMouseUp : .leftMouseUp) else {
+                return done(["ok": false, "error": "no event"])
+            }
             win.makeFirstResponder(web)
-            web.mouseDown(with: down); web.mouseUp(with: up)
+            if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
             done(["ok": true, "x": xy[0], "y": xy[1]])
         })
     }

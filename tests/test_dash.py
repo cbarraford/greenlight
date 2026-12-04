@@ -1410,6 +1410,46 @@ with tempfile.TemporaryDirectory() as _sd:
     assert "session_id" not in _uby["p-remote"] and "session_bin" not in _uby["p-remote"], "remote workspace must not get local disk session/bin"
 print("dash add_sessions ok")
 
+# dash.tree_session (the Basement card's Connect): the harness the Basement last ran there wins over a newer reviewer's
+# session of another harness; with no record, the newest of any; none found, no key (the card shows no Connect)
+with tempfile.TemporaryDirectory() as _td:
+    _tr = Path(_td)
+    _tw = str(_tr / "ws")
+    Path(_tw).mkdir()
+    _tproj = _tr / "home/.claude/projects" / dash.re.sub(r"[^A-Za-z0-9]", "-", _tw)
+    _tproj.mkdir(parents=True)
+    _tcl = _tproj / "abababab-abab-abab-abab-abababababab.jsonl"
+    _tcl.write_text("{}\n")
+    os.utime(_tcl, (time.time() - 100, time.time() - 100))
+    _tday = _tr / "codex/sessions/2026/12/02"
+    _tday.mkdir(parents=True)
+    (_tday / "rollout-2026-12-02T10-00-00-cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd", "cwd": _tw}}) + "\n")
+    _tla = _tr / "last_agent.json"
+    dash._CODEX_HEAD_CACHE.clear()
+    with mock.patch.object(Path, "home", return_value=_tr / "home"), mock.patch.object(dash.last_agent, "FILE", _tla), \
+         mock.patch.dict(os.environ, {"CODEX_HOME": str(_tr / "codex"), "AGY_HOME": str(_tr / "agy"), "OPENCODE_DATA_HOME": str(_tr / "oc")}), \
+         mock.patch.dict(dash.greenlight.CONFIG, {"harnesses": {"claude": {"bin": "/opt/local/claude"}}}):
+        assert dash.tree_session(_tw)["session"] == {"id": "cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd", "harness": "codex", "bin": ""}, "no record: newest"
+        _tla.write_text(json.dumps({_tw: {"harness": "claude", "session": "mc-ws", "used": 1}}))
+        assert dash.tree_session(_tw)["session"] == {"id": "abababab-abab-abab-abab-abababababab", "harness": "claude", "bin": "/opt/local/claude"}, "recorded harness wins"
+        (Path(_tw) / ".git").write_text("gitdir: x\n")  # the worktree born after the record: a deleted workspace's, ignored
+        os.utime(Path(_tw) / ".git", (time.time() - 50, time.time() - 50))  # and before the codex session
+        assert dash.tree_session(_tw)["session"]["harness"] == "codex", "a stale record falls back to the newest"
+        assert dash.tree_session(str(_tr / "nothing")) == {}
+        with mock.patch.object(dash, "add_sessions", side_effect=RuntimeError("boom")):
+            assert dash.tree_session(_tw) == {}, "a failing lookup hides Connect, never the card's facts"
+    with mock.patch.object(dash, "tree_session", return_value={"session": {"id": "s1", "harness": "claude", "bin": ""}}):
+        assert "session" not in dash.tree_info(_tw), "tree_info itself (rm's check) doesn't look"
+    # the CLI's `tree info` (what the card asks) carries it
+    _ti = _io.StringIO()
+    with mock.patch.object(sys, "argv", ["dash.py", "tree", "info", "/w/x"]), mock.patch.object(sys, "stdout", _ti), \
+         mock.patch.object(dash, "tree_info", return_value={"dirty": 0}), \
+         mock.patch.object(dash, "tree_session", return_value={"session": {"id": "s1", "harness": "claude", "bin": ""}}):
+        dash.main()
+    assert json.loads(_ti.getvalue()) == {"op": "info", "path": "/w/x", "dirty": 0, "session": {"id": "s1", "harness": "claude", "bin": ""}}
+print("dash tree_session ok")
+
 # --- SEC-9, BUG-CORE-4, BUG-CORE-10, settings edge cases, TEST-ADD-7 (forge, facts, git_facts, ask_user) ---
 import contextlib
 import io
