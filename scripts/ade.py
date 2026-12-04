@@ -144,7 +144,7 @@ NEEDS = {("terminal", "read"): ("terminal",), ("terminal", "send"): ("terminal",
 def dispatch(b, *args):
     """An `orca <noun> <verb> --flag v …` call answered through backend b's contract, in Orca's JSON shape."""
     noun, verb, f = *args[:2], ade_common.flags(args[2:])
-    if missing := [k for k in NEEDS.get((noun, verb), ()) if f.get(k) in (None, True)]:  # True: the flag came without a value
+    if missing := [k for k in NEEDS.get((noun, verb), ()) if f.get(k) in (None, True, "")]:  # True: no value after it; "": --k= or --k ''
         raise Usage(f"{noun} {verb} needs " + " and ".join(f"--{k} <value>" for k in missing))
     wid = str(f.get("worktree", "")).removeprefix("id:")
     if noun == "worktree" and verb in ("ps", "list"):
