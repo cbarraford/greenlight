@@ -357,9 +357,13 @@ def _stale_ask(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     return row, calls, tick
 
 
+STUCK = "(a claude dispatch for this same situation (ci_green@abc1234567) didn't move it)"
+WAITING, LEFT = [f"left ws-7: waiting on your answer {STUCK}"], [f"left ws-7: you left it {STUCK}"]  # said, never skipped silently
+
+
 def test_joining_full_send_rejudges_a_stale_ask_once_and_resolves_its_ping(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     row, calls, tick = _stale_ask(gl_home, tmp_path, monkeypatch)
-    assert tick() == [] and calls == []  # before joining: the earlier verdict stands, nothing judged or dispatched
+    assert tick() == WAITING and calls == []  # before joining: the earlier verdict stands, nothing judged or dispatched
     assert dash.fullsend_op("on", "ws-7")["ok"]
     done = tick()
     assert calls == ["claude-opus-5-5"]  # the full-send model judged it
@@ -378,7 +382,7 @@ def test_an_unsure_rejudge_keeps_the_one_open_question(gl_home: Path, tmp_path: 
     dash.fullsend_op("on", "ws-7")
     sent: list[Any] = []
     monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: sent.append(kw.get("key")))
-    assert tick() == [] and calls == ["claude-opus-5-5"] and sent == []
+    assert tick() == WAITING and calls == ["claude-opus-5-5"] and sent == []
     v = ws_state.load("ws-7")["forks"][orchestrate.sig(row)]
     assert (v["choice"], v["provider"], v["ping_key"], v["done"]) == ("ask the user", "haiku", "@stuck:ws-7:old", True)
     assert list(greenlight.pinged()) == ["@stuck:ws-7:old"] and v["rejudged"]
@@ -396,7 +400,7 @@ def test_leave_it_before_a_rejudged_launch_stands(gl_home: Path, tmp_path: Path,
     assert tick() == ["left ws-7: dispatch cap: full"] and calls == ["claude-opus-5-5"]  # judged to act; the launch waits
     monkeypatch.setattr(orchestrate, "dispatch_cap", lambda *a: (5, "dispatch cap: full"))
     monkeypatch.setattr(ws_state, "decision_records", lambda: [{"key": "@stuck:ws-7:old", "answered": time.time(), "choice": 1}])
-    assert tick() == [] and calls == ["claude-opus-5-5"]  # the user said leave it meanwhile: nothing launches
+    assert tick() == LEFT and calls == ["claude-opus-5-5"]  # the user said leave it meanwhile: nothing launches
     v = ws_state.load("ws-7")["forks"][orchestrate.sig(row)]
     assert (v["choice"], v["provider"], v["done"]) == ("ask the user", "user", True)  # kept on the card, not only in the inbox
 
@@ -410,7 +414,7 @@ def test_a_rejudge_never_overrides_a_user_a_rule_or_a_later_verdict(case: str, g
         monkeypatch.setattr(ws_state, "decision_records", lambda: [{"key": "@stuck:ws-7:old", "answered": time.time(), "choice": 1}])
     if case != "not_a_member":
         dash.fullsend_op("on", "ws-7")
-    assert tick() == [] and calls == []
+    assert tick() == (LEFT if case == "answered" else WAITING) and calls == []
     assert ws_state.load("ws-7")["forks"][orchestrate.sig(row)]["ping_key"] == "@stuck:ws-7:old"
     assert "@stuck:ws-7:old" in greenlight.pinged()
 

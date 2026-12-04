@@ -3397,6 +3397,7 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     with ThreadPoolExecutor(8) as ex:
         rows = list(ex.map(scanner.one, [r for r in rows if (r["forge"], r["project"]) not in failed])) + stale
     after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
+    asking_holds(rows)
     scanner.newly_merged = campaigns.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
     scanner.campaigns = (camps, rows, prev_list)
     return rows
@@ -4110,13 +4111,41 @@ def scan_cli(cmd, workspace=None, reuse=True):
     return res
 
 
+def asking_holds(rows):
+    """An agent row whose stuck-agent question (a fork verdict 'ask the user', orchestrate.plan) is still unanswered is the
+    user's: the tick won't dispatch it, so it shows as theirs, not as an agent row nothing moves. next.asked holds the
+    question's key (phase_me doesn't ask it again). Fails open: an unreadable card leaves the row as it was."""
+    idx = [i for i, r in enumerate(rows) if (r.get("next") or {}).get("owner") == "agent" and not r.get("_stale_forge")]
+    if not idx:
+        return
+    try:
+        import orchestrate  # noqa: PLC0415
+        import ws_state  # noqa: PLC0415
+        keys = [r.get("card") for r in rows] if all(r.get("card") for r in rows) else \
+            [k.get("card") for k in ws_state.keyed([dict(r) for r in rows], migrate=False)]  # keys depend on every row's name
+        cards = {keys[i]: ws_state.load(keys[i]) for i in idx if keys[i] and ws_state.path(keys[i]).exists()}
+        records = ws_state.decision_records() if any(c.get("forks") for c in cards.values()) else []
+    except Exception:  # noqa: BLE001
+        return
+    for i in idx:
+        r, card = rows[i], cards.get(keys[i])
+        with contextlib.suppress(Exception):
+            if card and _held_stuck_agent(r, card, records, steward=True):
+                v = card["forks"][orchestrate.sig(r)]
+                why = v.get("why") or "greenlight asked what to do next"
+                left = any(d.get("key") == v.get("ping_key") and d.get("answered") for d in records if isinstance(d, dict))
+                r["next"] = {**r["next"], "owner": "me", "cmd": None, "asked": v.get("ping_key") or "",
+                             "action": f"you left it: {why}" if left else f"waiting on your answer: {why}"}
+
+
 def _is_num(val):
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
-def _held_stuck_agent(row, card, records):
-    """True when an `agent` row already asked the user at this exact step@sha and no redispatch answer arrived."""
-    if not isinstance(card, dict) or card.get("steward") or card.get("steward_drift"):
+def _held_stuck_agent(row, card, records, steward=False):
+    """True when an `agent` row already asked the user at this exact step@sha and no redispatch answer arrived.
+    steward: count a Steward (full send) card too; the precheck leaves those to the tick."""
+    if not isinstance(card, dict) or (not steward and card.get("steward")) or card.get("steward_drift"):
         return False
     dispatches = card.get("dispatches")
     if isinstance(dispatches, list) and any(isinstance(d, dict) and d.get("pending") for d in dispatches):

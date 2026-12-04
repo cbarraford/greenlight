@@ -1215,7 +1215,7 @@ def plan(rows, cards, judge=True):
                 if fullsend.is_member(r):  # the Full send log: what Chief decided, how sure, on which model
                     ws_state.record_activity(r["card"], f"Chief chose: {cached['choice']}", kind="decided", step=nxt["step"],
                                              detail=why[:200], ok=not low, model=fullsend.model(), prob=ans.get("confidence"))
-            act(do="fork", sig=s, why=why, verdict=cached)
+            act(do="fork", sig=s, why=why, verdict=cached, left=bool(answered and answered.get("choice") != 0))
             if cached["choice"] != FORK[-1] and not cached.get("done"):
                 n += 1
     _note_fleet_cap(acts, limit_why, rows, cards)
@@ -1748,8 +1748,8 @@ def phase_me(rows, cards):
 
     asked_repos = _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions)
     for r in rows:
-        if r.get("_watchdog"):
-            continue  # the watchdog asked its own keyed question about this stall
+        if r.get("_watchdog") or r["next"].get("asked"):
+            continue  # the watchdog, or the stuck-agent fork (greenlight.asking_holds), asked its own keyed question
         if r["next"]["owner"] != "me":
             (greenlight.STATE / "me-pings" / ws_state.safe(r["id"])).unlink(missing_ok=True)
             (greenlight.STATE / "me-pings" / (ws_state.safe(r["id"]) + ".generated")).unlink(missing_ok=True)
@@ -1943,8 +1943,9 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     elif a["do"] == "dispatch" or a["do"] == "fork" and a.get("verdict"):
         v = a.get("verdict")
         rate_limit_handoff = bool(r["next"].get("agent") and "out of tokens" in r["next"]["action"])
-        if v and v.get("done"):
-            return done  # judged on an earlier tick and acted on then
+        if v and v.get("done"):  # judged on an earlier tick and acted on then; an open question is said, never skipped silently
+            said = "you left it" if v.get("provider") == "user" or a.get("left") else "waiting on your answer"
+            return [f"left {name}: {said} ({a.get('why')})"] if v.get("choice") == FORK[-1] else done
         try:
             live = live_worktree(r, snapshot) if v and v.get("choice") == FORK[-1] else live_worktree(r)
         except Exception as e:
