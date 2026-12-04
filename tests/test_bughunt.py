@@ -887,7 +887,7 @@ def test_verification_gates_and_nightly_fault_isolation():
         assert "test-js" not in py_only and "test-ui" not in py_only, py_only
         release_cmd = next(cmd for name, cmd, _ in bughunt._verification_gates([]) if name == "test_release")
         assert release_cmd[-1] == "tests/test_release.py" and "pytest" not in release_cmd, release_cmd  # offline: no PyPI fetch
-        release = subprocess.run([sys.executable, "-S", "tests/test_release.py"], capture_output=True, text=True)
+        release = subprocess.run([sys.executable, "-S", "tests/test_release.py"], capture_output=True, text=True, cwd=ROOT)  # proves it runs without pytest
         assert release.returncode == 0, release.stderr
         app_html = [g[0] for g in bughunt._verification_gates(["app/dashboard.html", "tests/test_dashboard.cjs"])]
         assert "test-js" in app_html and "test-ui" in app_html, app_html

@@ -4704,7 +4704,7 @@ def _run_nightly_locked(args: Any, fixtures: tuple[str, ...], home: Path) -> int
     if getattr(args, "pull", False) and _pull_repo_if_clean(ROOT, base_ref) == "pull_failed":
         # A copy that can't fast-forward would hunt stale code and file PRs for bugs main already fixed.
         _emit_bughunt_diag("pull", status="error")
-        print(f"bughunt: {ROOT} can't fast-forward to {base_ref}; reset it (git reset --hard {base_ref}) and rerun.", file=sys.stderr)
+        print(f"bughunt: couldn't pull {ROOT} to {base_ref} (diverged, or the fetch failed); check `git -C {ROOT} pull --ff-only`, and reset only a diverged copy.", file=sys.stderr)
         return 1
 
     commits, recent_files = get_recent_commits(ROOT, since_hours=args.since_hours)
