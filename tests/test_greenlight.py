@@ -1168,6 +1168,13 @@ assert greenlight.paused_on_mr("leave the merge until !12 lands") is None  # abo
 assert greenlight.paused_on_mr("hold until !12 merges") is None  # "hold" is a merge hold (HOLD_RE), never a park
 assert greenlight.paused_on_mr("pause until Friday. Then merge !12") is None
 assert greenlight.paused_on_mr("pause until !12 is reviewed") is None
+# the words people write: "Paused …", "Parked …", "pause all work …"
+for t in ("Paused until !12 merges", "Parked until !12 lands", "Park this until !12 is merged", "Pause all work until !12 merges"):
+    assert greenlight.paused_on_mr(t) == 12, t
+# a part of the work deferred is a step of the goal, never a pause of the whole workspace
+for t in ("Rebase onto main #302; leave the docs until !12 merges", "Add a pause button until !12 merges", "Fix bug; leave tests until !12 merges"):
+    assert greenlight.paused_on_mr(t) is None, t
+assert greenlight.paused_on_mr("leave the docs until !3 merges; pause until !12 merges") == 12
 real_mr_state, real_configured, real_batch = greenlight.mr_state, greenlight.decide.configured, greenlight.decide.batch
 for st, parked in (("opened", True), (None, True), ("merged", False), ("closed", False)):  # a forge that can't say keeps it parked
     greenlight.mr_state = lambda forge, proj, n, st=st: {"state": st} if st else None
@@ -1177,9 +1184,10 @@ for st, parked in (("opened", True), (None, True), ("merged", False), ("closed",
     # the model reading "pause" as a park doesn't outlive the MR it waited on
     greenlight.decide.configured = lambda: "anthropic"
     greenlight.decide.batch = lambda text, asked: {k: {"provider": "anthropic", "prob": 1.0 if k == "is_parked" else 0.0} for k in asked}
-    w = ws("Fix the widget. Pause until !12 merges")
-    assert greenlight.intents(w, mr())["is_parked"] == parked, st
-    assert (greenlight.evaluate(w, mr(), None)["step"] == "parked") == parked, st
+    for goal in ("Fix the widget. Pause until !12 merges", "Fix the widget. Paused until !12 merges", "Fix the widget. Parked until !12 lands"):
+        w = ws(goal)
+        assert greenlight.intents(w, mr())["is_parked"] == parked, (st, goal)
+        assert (greenlight.evaluate(w, mr(), None)["step"] == "parked") == parked, (st, goal)
     greenlight.decide.configured, greenlight.decide.batch = real_configured, real_batch
 greenlight.mr_state = lambda *a: {"state": "merged"}
 e = greenlight.evaluate(ws("Pause until !12 merges (parked)"), mr(), None)
@@ -1187,6 +1195,7 @@ assert e["step"] == "parked" and not e.get("auto") and e["hidden"]  # a park by 
 calls = []
 greenlight.mr_state = lambda *a: calls.append(a) or {"state": "opened"}
 greenlight.evaluate(ws("Fix the widget, then pause"), mr(), None)
-assert not calls  # no pause on an MR: no forge call
+e = greenlight.evaluate(ws("Rebase onto main #302; leave the docs until !12 merges"), mr(), None)
+assert not calls and e["step"] != "parked"  # no pause on an MR (a part of the work deferred is none): no forge call, not parked
 greenlight.mr_state = real_mr_state
 assert greenlight.evaluate(ws("Merge !5008 (stay draft, revisit 2999-01-01)"), mr(draft=True), None)["auto"]  # a dated pause too

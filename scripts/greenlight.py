@@ -119,9 +119,11 @@ REVISIT_RE = re.compile(r"revisit (\d{4}-\d\d-\d\d)", re.I)  # "(revisit 2026-11
 AFTER_RE = re.compile(r"\(after [#!](\d+)\)|\bafter [#!](\d+) (?:merges|lands|is merged)\b|\bland [#!](\d+) first\b", re.I)  # a dependency the user decided
 PARKED_RE = re.compile(r"\(parked\)", re.I)  # parked with no end date, and hidden from the dashboard and report
 # "pause until !12 merges": parked while that MR is open, back when it merges or closes. Not "hold": that is a merge
-# hold (HOLD_RE). Group 1 is the words before "until": a "merg" there ("leave the merge until !12 lands") isn't a pause.
-PAUSE_ON_MR_RE = re.compile(r"\b(?:pause|park|leave|set (?:this |it |the work )?aside|(?:do not|don['’]t) work on (?:this|it|the work))\b"
-                            r"([^.;\n]*?)\buntil\b(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_requests/|pull/)(\d+)\b(?:(?!\.\s)[^;\n])*?\b(?:merg|land)", re.I)
+# hold (HOLD_RE). Between the verb and "until" only words for the whole work ("pause this", "park all work"): a part of
+# it ("leave the docs until …", "a pause button until …") is a step of the goal, not a pause of the workspace.
+PAUSE_ON_MR_RE = re.compile(r"\b(?:pause[ds]?|park(?:ed|s)?|leave|set (?:this |it |the work )?aside|(?:do not|don['’]t) work on (?:this|it|the work))"
+                            r"(?:\s+(?:this|it|all|the|work|everything|here|for now))*\s+until\b"
+                            r"(?:(?!\.\s)[^;\n])*?(?:[!#]|merge_requests/|pull/)(\d+)\b(?:(?!\.\s)[^;\n])*?\b(?:merg|land)", re.I)
 # The same instructions in my own words, asked of System One (decide.py). A model can only add to what the patterns
 # above find, never take a hold or a draft away; the bar is low for the safe direction (hold, stay draft), high for
 # parking (it hides the workspace) and for a date.
@@ -2136,7 +2138,7 @@ def work_resumes_on(text):
 
 def paused_on_mr(text):
     """The MR number a goal pauses the work on ("pause until !12 merges"), or None."""
-    return next((int(m[2]) for m in PAUSE_ON_MR_RE.finditer(text or "") if not re.search(r"\bmerg", m[1], re.I)), None)
+    return (m := PAUSE_ON_MR_RE.search(text or "")) and int(m[1]) or None
 
 
 def mr_pause(ws, mr, text):
