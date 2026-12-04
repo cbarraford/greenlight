@@ -528,26 +528,59 @@ def test_make_targets_come_from_a_checkout_at_the_verified_commit(gl_home, tmp_p
     assert r["verdict"] == "uncertain" and {"lint", "test-py", "test-js", "test-webkit"} <= set(r["grade"]["missing_gates"])
 
 
-def test_a_stale_grade_file_still_records_a_fail(gl_home):
+def test_a_stale_grade_file_still_records_a_fail(gl_home, capsys):
     gf = gl_home / "old.json"
     gf.write_text(json.dumps({"tier": "python", "sha": " 0123456789ABCDEF ", "gates": PY_GATES}))
-    with pytest.raises(SystemExit):  # normalised before the check: still another commit
+    with pytest.raises(SystemExit) as e:  # normalised before the check: still another commit
         greenlight.verify_cli(["acme/f", "1", "auto", "--sha", "fedcba9", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
+    assert e.value.code == 2 and "was made at" in capsys.readouterr().err
     greenlight.verify_cli(["acme/f", "1", "fail", "--sha", "fedcba9", "--grade-file", str(gf), "--defect", "major: broke x"])
     assert greenlight.verifications()["acme/f#1"]["verdict"] == "fail"
+    with pytest.raises(SystemExit) as e:  # an uncertain could still be waived into a pass
+        greenlight.verify_cli(["acme/f", "2", "uncertain", "--sha", "fedcba9", "--grade-file", str(gf)])
+    assert e.value.code == 2 and "was made at" in capsys.readouterr().err and "acme/f#2" not in greenlight.verifications()
 
 
-def test_a_grade_json_keeps_its_commit_and_an_unpinned_one_never_passes(gl_home):
+def test_a_grade_json_keeps_its_commit_and_an_unpinned_one_never_passes(gl_home, capsys):
     rep = vg.grade_bundle({"sha": "0123456789abcdef", "tier": "python", "gates": PY_GATES, "scores": dict.fromkeys(DIMS, 5)},
                           None, {})
     assert rep["sha"] == "0123456789abcdef"
     gf = gl_home / "w.json"
     gf.write_text(json.dumps({"tier": "python", "sha": "working", "gates": PY_GATES}))
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as e:
         greenlight.verify_cli(["acme/u", "1", "auto", "--sha", "0123456", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
+    assert e.value.code == 2 and "was made at" in capsys.readouterr().err and "acme/u#1" not in greenlight.verifications()
+    gf.write_text(json.dumps({"tier": "python", "sha": None, "gates": PY_GATES}))  # no stamp at all: nothing to check
+    greenlight.verify_cli(["acme/u", "2", "auto", "--sha", "0123456", "--grade-file", str(gf), *(f"--score={d}=5" for d in DIMS)])
+    assert greenlight.verifications()["acme/u#2"]["verdict"] == "pass"
 
 
 def test_make_targets_skip_builtin_rules(tmp_path):
     (tmp_path / "Makefile").write_text("dev:\n\ttrue\n")
     (tmp_path / "lint.sh").write_text("echo\n")  # make's built-in %: %.sh would "make" lint
     assert vg.repo_make_targets(tmp_path) == set()
+
+
+def test_a_dirty_checkout_counts_every_make_target(gl_home, tmp_path):
+    wt, git, commit = _repo(tmp_path)
+    (wt / ".greenlight-tryout.json").write_text("{}")
+    sha = commit("app/dashboard.html", "a page")  # the commit opts into every make target
+    (wt / ".greenlight-tryout.json").unlink()  # locally gone: the tree no longer matches the commit
+    assert not greenlight._checkout_at(str(wt), sha)
+    web = list(vg.WEB_ENV_GATES)
+    r = _record(wt, sha, {"tier": "web", "gates": [{"name": n, "ok": True} for n in web], "required_gates": web}, gl_home)
+    assert r["verdict"] == "uncertain" and {"lint", "test-js", "test-webkit"} <= set(r["grade"]["missing_gates"])
+
+
+def test_a_subdirectory_or_an_off_commit_workspace_still_reads_the_repos_targets(gl_home, tmp_path, monkeypatch):
+    wt, git, commit = _repo(tmp_path)
+    (wt / "Makefile").write_text("lint test-py test-js test-webkit:\n\ttrue\n")
+    git("add", "-A")
+    git("commit", "-qm", "targets")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = commit("web/app/index.html", "a page")
+    monkeypatch.chdir(wt / "web")  # the verifier runs from a subdirectory
+    assert greenlight._diff_plan("acme/r", "1", sha)["make_targets"] == ["lint", "test-js", "test-py", "test-webkit"]
+    other = tmp_path / "other"
+    git("worktree", "add", "-q", "--detach", str(other), "origin/main")  # --workspace at another commit; cwd is at the sha
+    assert greenlight._diff_plan("acme/r", "1", sha, str(other))["make_targets"] == ["lint", "test-js", "test-py", "test-webkit"]

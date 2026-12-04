@@ -1379,7 +1379,7 @@ def _load_grade_files(paths):
                 out[k] = [*(out.get(k) or ()), *v]
             elif k == "tier":
                 out[k] = verify_grade.stricter_tier(out.get(k), v)
-            elif k == "sha" and str(v).strip():
+            elif k == "sha" and v is not None and str(v).strip():
                 out["shas"] = [*(out.get("shas") or ()), str(v).strip().lower()]  # each file's commit, checked against --sha
             elif v and not out.get(k):
                 out[k] = v
@@ -1394,21 +1394,29 @@ def _diff_plan(project, iid, sha, workspace=""):
         return {}
     row = _mr_row(project, iid)
     tries = (str(workspace or "").strip(), str(row.get("path") or ""), os.getcwd())  # the flag, last.json's, the verifier's own
-    for path in dict.fromkeys(p for p in tries if p and os.path.isdir(p)):
-        files = _diff_files(path, (row.get("mr") or {}).get("target_branch"), sha)
-        if files:
-            at_sha = _checkout_at(path, sha)  # else the targets it lists may not be the commit's: assume all of them
-            targets = verify_grade.repo_make_targets(path) if at_sha else verify_grade.MAKE_TARGETS
-            return {**verify_grade.classify_diff(files), "make_targets": sorted(targets)}
-    return {}
+    roots = [r for r in dict.fromkeys(_repo_root(p) for p in tries if p and os.path.isdir(p)) if r]
+    files: list[str] = next((f for f in (_diff_files(r, (row.get("mr") or {}).get("target_branch"), sha) for r in roots) if f), [])
+    if not files:
+        return {}
+    at_sha = next((r for r in roots if _checkout_at(r, sha)), "")  # else the targets may not be the commit's: assume all
+    targets = verify_grade.repo_make_targets(at_sha) if at_sha else verify_grade.MAKE_TARGETS
+    return {**verify_grade.classify_diff(files), "make_targets": sorted(targets)}
+
+
+def _repo_root(path):
+    """The top of the git checkout holding `path` ("" when it isn't one)."""
+    try:
+        p = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
 
 
 def _checkout_at(path, sha):
-    """True when `path` is checked out at `sha` with no local change to its makefiles."""
+    """True when `path` is checked out at `sha` with a clean tree (make's inputs are the commit's, whatever they are)."""
     try:
         head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
-        dirty = subprocess.run(["git", "-C", path, "status", "--porcelain", "--", "GNUmakefile", "makefile", "Makefile", "*.mk"],
-                               capture_output=True, text=True, timeout=10)
+        dirty = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
     return bool(head) and head.startswith(sha) and dirty.returncode == 0 and not dirty.stdout.strip()
@@ -1473,7 +1481,7 @@ def verify_cli(args):
     if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
         ap.error(f"--tier {a.tier} conflicts with the grade file's tier {gf['tier']}: rerun the try-out at the tier you mean")
     stale = [s for s in gf.get("shas") or () if not (re.fullmatch(r"[0-9a-f]{7,40}", s) and (a.sha.startswith(s) or s.startswith(a.sha)))]
-    if a.verdict in ("pass", "auto") and stale:  # a fail or uncertain never rides on its gates
+    if a.verdict not in ("fail", "reset") and stale:  # only a fail can't become a pass (a waiver can lift an uncertain)
         ap.error(f"a --grade-file was made at {stale[0][:12]}, not {a.sha[:12]}: run the try-out again on this commit")
     tier, required = _verify_tier_and_gates(a, gf)
     if a.verdict == "pass" and not (scores and gf.get("gates")):
