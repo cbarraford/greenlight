@@ -440,7 +440,7 @@ def test_a_model_that_keeps_failing_gives_the_question_back(gl_home: Path, tmp_p
     for _ in range(7):
         tick()
     v = ws_state.load("ws-7")["forks"][orchestrate.sig(row)]
-    assert calls == ["down"] * 6 and v["rejudged"] and v["ping_key"] == "@stuck:ws-7:old"  # asked 3 times, then left to the user
+    assert calls == ["down"] * 6 and v["rejudged"] and v["ping_key"] == "@stuck:ws-7:old"  # asked 6 times, then left to the user
     assert "@stuck:ws-7:old" in greenlight.pinged()
 
 
@@ -453,7 +453,8 @@ def test_a_question_given_back_is_sent_if_its_ping_is_gone(gl_home: Path, tmp_pa
     monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: sent.append(kw.get("key")) or greenlight.pinged({kw["key"]: 1}))
     monkeypatch.setattr(orchestrate, "REJUDGE_EVERY", 0)
     out = [tick() for _ in range(7)]
-    assert calls == ["down"] * 6 and sent == ["@stuck:ws-7:old"] and out[6][0].startswith("asked about ws-7")
+    assert calls == ["down"] * 6 and out[6][0].startswith("asked about ws-7")
+    assert len(sent) == 1 and sent[0].startswith("@stuck:ws-7:") and sent[0] != "@stuck:ws-7:old"  # a new key: _ping skips a recent one
 
 
 def test_an_unsent_question_is_still_sent_after_an_unsure_rejudge(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -463,7 +464,7 @@ def test_an_unsent_question_is_still_sent_after_an_unsure_rejudge(gl_home: Path,
     sent: list[Any] = []
     monkeypatch.setattr(greenlight, "ping", lambda *a, **kw: sent.append(kw.get("key")) or greenlight.pinged({kw["key"]: 1}))
     assert tick() == ["asked about ws-7: a claude dispatch for this same situation (ci_green@abc1234567) didn't move it"]
-    assert sent == ["@stuck:ws-7:old"] and calls == ["claude-opus-5-5"]  # sent once, under the question's own key
+    assert calls == ["claude-opus-5-5"] and len(sent) == 1 and sent[0] != "@stuck:ws-7:old"  # sent once: a new key, as _ping skips a recent one
 
 
 @pytest.mark.parametrize("step", ["ci_green", "verified"])

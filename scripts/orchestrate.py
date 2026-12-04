@@ -964,6 +964,7 @@ def throttle_hold(r, card, exhausted=()):
         ": background dispatch waits, leaving the headroom to you"
 
 
+_TICK_RECORDS: list = []  # plan_tick's one read of the user's answers (parked()), for the plan() under it
 _REPLAN_CAP: list[tuple[int, str]] = []  # act's re-plan of one row: the (launches left, why) it already counted across the whole fleet
 
 
@@ -1002,8 +1003,17 @@ def rejudged(stale, v, ans):
     if str(ans.get("provider") or "local").startswith(("local", "decide error")):
         return None
     v = v | {"rejudged": True, "ts": stale.get("ts") or v["ts"]}
-    if pk := stale.get("ping_key"):  # still unsure: the open question stays the one, done only while it's really open
-        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1] and pk in greenlight.pinged()}
+    if (pk := stale.get("ping_key")) and pk in greenlight.pinged():  # still unsure: the open question stays the one
+        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1]}
+    return v  # its question's gone (never sent, cleared): asked under a new key, as _ping skips a key sent in the last day
+
+
+def given_back(stale, fails):
+    """A stale verdict after a failed re-judge: counted, and after REJUDGE_TRIES the question is the user's again (asked
+    under a new key if its own isn't open)."""
+    v = stale | {"rejudge_fails": fails, "rejudge_at": int(time.time()), "rejudged": fails >= REJUDGE_TRIES}
+    if fails >= REJUDGE_TRIES and stale.get("ping_key") not in greenlight.pinged():
+        v = {k: x for k, x in v.items() if k != "ping_key"} | {"done": False}
     return v
 
 
@@ -1032,6 +1042,7 @@ def plan_tick(rows, cards, judge=True, peers=None):
     pool = peers if peers is not None else rows
     held_ids = {r["id"] for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "greenlight"
                 and conflict_radar.merging_cmd((r.get("next") or {}).get("cmd")) and held(r)}
+    recs = None  # one read of the user's answers for the whole plan: a mid-tick answer counts for every row next tick
     owed = [r for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "agent" and conflict_radar.landing(r) == "verifying"]
     if owed:  # a verifier owed to a row that's waiting on the user lands nothing: its siblings don't wait behind it
         recs = ws_state.decision_records()
@@ -1040,12 +1051,16 @@ def plan_tick(rows, cards, judge=True, peers=None):
     for r in rows:
         r["_deferred"] = deferred.get(r.get("id"), "")
     ordered = conflict_radar.order_rows(rows)
-    return conflict_radar.order_acts(plan(ordered, cards, judge), rows)
+    _TICK_RECORDS.append(recs)
+    try:
+        return conflict_radar.order_acts(plan(ordered, cards, judge), rows)
+    finally:
+        _TICK_RECORDS.pop()
 
 
 def plan(rows, cards, judge=True):
     """[{ws, do, ...}]: what this tick does, in order. judge=False: forks are reported, not sent to decide.py."""
-    acts, n, records = [], 0, None
+    acts, n, records = [], 0, _TICK_RECORDS[-1] if _TICK_RECORDS else None
     rows = keyed(rows, migrate=False)
     limit, limit_why = _REPLAN_CAP[-1] if _REPLAN_CAP else dispatch_cap(rows, cards)
     for r in rows:
@@ -1172,10 +1187,8 @@ def plan(rows, cards, judge=True):
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
                           "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
                 if stale and (cached := rejudged(stale, cached, ans)) is None:  # counted, so a model that's down isn't asked forever
-                    fails, pk = stale.get("rejudge_fails", 0) + 1, stale.get("ping_key")
-                    back = {"done": bool(pk) and pk in greenlight.pinged()} if fails >= REJUDGE_TRIES else {}  # given back: asked if it isn't open
-                    set_fork(r["card"], s, stale | {"rejudge_fails": fails, "rejudge_at": int(time.time()), "rejudged": fails >= REJUDGE_TRIES} | back,
-                             ws_state.fork_token(card))
+                    fails = stale.get("rejudge_fails", 0) + 1
+                    set_fork(r["card"], s, given_back(stale, fails), ws_state.fork_token(card))
                     act(do="skip", why=f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open")
                     continue
                 if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
