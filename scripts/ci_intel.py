@@ -274,6 +274,8 @@ def outage(led, project, sig, o=None, now=None):
     s = led["sigs"].get(sig)
     if not s or s.get("verified") and s.get("kind") != "infra":
         return None  # a flaky test that hit several branches is a flake (retried), not a broken base
+    if s.get("kind") == "unknown" and not s.get("tests"):
+        return None  # no failing test named (a bare "Traceback ..." in one suite's file): two branches sharing it share nothing provable
     cut = now - o["window_hours"] * 3600
     seen = [x for x in s.get("seen", []) if x["p"] == project and x.get("ts", 0) >= cut]
     branches = {x["b"] for x in seen}

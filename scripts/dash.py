@@ -219,6 +219,8 @@ AUTO = {
                                                 ("Post comments", "Post the findings as review comments; never approve.")]),
     "merge": ("greenlight says it can merge now", []),
 }
+FULL_SEND_AUTO = {"conflicts": 1, "ci": 1, "threads": 2, "verify": 1}  # AUTO's gate per kind for a full-send dispatch: push, post, record
+HOLD_RE = re.compile(r"\s*Don't push, post, resolve or retry anything until I say so\.")  # the prompts' own stop, which an auto run lifts
 AUTO_HEAD = "This run was started automatically by Greenlight; nobody is watching. "
 PUSH_RULE = (f" Before any push, run `python3 {greenlight.HERE / 'greenlight.py'} scan --workspace .` to refresh this workspace's goal "
              f"and MR, then `python3 {audit.HERE / 'audit.py'} gate push --execute` from its clean worktree. "
@@ -284,7 +286,8 @@ def _attach_auto(out, r, mr, mine, on_auto, stuck):
         if not (isinstance(g, int) and 0 <= g < max(1, len(AUTO[m["kind"]][1]))):
             continue
         if m["kind"] != "merge":  # the run's own gate, then audit.py's: the contracts before it pushes, the outbound scorer before it posts
-            m["sha"], m["auto"] = mr.get("sha"), f"{AUTO_HEAD}{AUTO[m['kind']][1][g][1]} {audit.brief(m['kind'], g)}".rstrip() + f"\n\n{m['prompt']}"
+            body = HOLD_RE.sub("", m["prompt"]).replace("When I say so:", "Then:") if g else m["prompt"]  # gate 0 is "stop before push"
+            m["sha"], m["auto"] = mr.get("sha"), f"{AUTO_HEAD}{AUTO[m['kind']][1][g][1]} {audit.brief(m['kind'], g)}".rstrip() + f"\n\n{body}"
             continue
         tag = audit.ident(r, mr)
         v = audit.cached(r.get("path") or "", mr.get("sha") or "", tag)  # an unattended merge waits on the semantic audit of this head
@@ -310,11 +313,12 @@ def _ci_notes(r):
         return []
 
 
-def moves(r, blk=None, card=None, attempts=None):
+def moves(r, blk=None, card=None, attempts=None, full_send=False):
     """Both hover cards' (and the page's) buttons for this row's open MR, most urgent first: conflicts › ci › threads (the MR's fixes) ›
     review (your review is the next move) › merge (greenlight can merge now; never beside a fix) › ready (take it out of
     draft, when that waits on you) › signoff (a custom sign-off stage). None → the card
-    shows greenlight's generated next step instead. Each prompt's {vars} filled in."""
+    shows greenlight's generated next step instead. Each prompt's {vars} filled in. full_send: the orchestrator's dispatch for a
+    full-send workspace (scripts/fullsend.py), whose fixes run unattended at the top gate (FULL_SEND_AUTO); never the dashboard's."""
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
     stale_forge = bool(r.get("_stale_forge"))
     if not mr or mr.get("state") == "merged":
@@ -339,7 +343,7 @@ def moves(r, blk=None, card=None, attempts=None):
         or intents.get("is_held") or intents.get("is_parked")
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
-    on_auto = {} if held_or_parked or r.get("_stale_forge") else autorun().get(repo, {})  # stale forge facts: never auto-run
+    on_auto = {} if held_or_parked or r.get("_stale_forge") else {**autorun().get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
     greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])

@@ -1138,8 +1138,12 @@ def verifications():
     return vs if isinstance(vs, dict) else {}  # torn or foreign: none, rather than a scan that dies on every MR
 
 
-def verify_phase(verdict, stale, rnd):
-    """Where the builder <-> verifier loop stands: pass, verify (a fresh verifier's turn), fix (the builder's) or escalated (the user's)."""
+def verify_phase(verdict, stale, rnd, rec=None):
+    """Where the builder <-> verifier loop stands: pass, verify (a fresh verifier's turn), fix (the builder's) or escalated (the user's).
+    Full send's one send-back (rec's fs_triage, written by orchestrate.fullsend_triage): an uncertain with gaps a builder can prove goes
+    to the builder, and its fix to a fresh verifier whatever the round."""
+    if verdict == "uncertain" and ((rec or {}).get("fs_triage") or {}).get("provable"):
+        return "verify" if stale else "fix"
     if verdict == "pass":
         return "verify" if stale else "pass"
     if verdict == "uncertain":
@@ -1157,7 +1161,27 @@ def verify_status(project, iid, head_sha):
         return None
     sha, rnd = rec.get("sha"), int(rec.get("round") or 0)
     stale = bool(head_sha and sha and not (head_sha.startswith(sha) or sha.startswith(head_sha)))  # a short sha names its commit too
-    return {**rec, "stale": stale, "phase": verify_phase(rec.get("verdict"), stale, rnd), "max_rounds": VERIFY_MAX_ROUNDS}
+    out = {**rec, "stale": stale, "phase": verify_phase(rec.get("verdict"), stale, rnd, rec), "max_rounds": VERIFY_MAX_ROUNDS}
+    if out["phase"] == "fix" and (fs := rec.get("fs_triage") or {}).get("provable"):
+        out["unproven"] = fs["provable"]  # the builder's brief: only the gaps it can prove (the rest stay on the receipt for the user)
+    return out
+
+
+def verify_triage(project, iid, sha, provable):
+    """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove (none: it stays the user's). Once per
+    verdict, and never on one that follows a send-back (fs_sent_back). Returns the record, or None when it no longer applies."""
+    key, f = f"{project}#{iid}", STATE / "verify.json"
+    with (STATE / "verify.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        vs = verifications()
+        rec = vs.get(key)
+        if not rec or rec.get("verdict") != "uncertain" or rec.get("sha") != sha or rec.get("fs_triage") or rec.get("fs_sent_back"):
+            return None
+        rec["fs_triage"] = {"sha": sha, "provable": [u for u in provable if isinstance(u, str) and u.strip()], "ts": int(time.time())}
+        tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(vs, indent=1))
+        os.replace(tmp, f)
+    return rec
 
 
 def verify_html(project, iid, rec):
@@ -1242,6 +1266,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     sum_text = summary.strip() or (grade["reason"] if grade else "")
     rec = {"sha": sha or "", "verdict": final_verdict, "round": rnd, "ts": int(time.time()), "summary": sum_text,
            "evidence": evidence.strip(), "defects": defs, "unproven": unp}
+    if final_verdict != "pass" and ((prev.get("fs_triage") or {}).get("provable") or prev.get("fs_sent_back")):
+        rec["fs_sent_back"] = True  # full send sent it back once: another uncertain is the user's
     if shots:
         rec["screenshots"] = shots
     if waived:
@@ -2189,6 +2215,8 @@ def _check_verify(proj, mr):
         if v["verdict"] == "uncertain":
             return "me", f"verifier uncertain{gtag}: {why}", None
         return "me", f"verification failed {v['round']}/{VERIFY_MAX_ROUNDS} rounds{gtag}: {why}", None
+    if v["phase"] == "fix" and v.get("verdict") == "uncertain":
+        return "agent", f"Prove what the verifier couldn't (full send){gtag}: {'; '.join(v.get('unproven') or [])[:300]}", None
     if v["phase"] == "fix":
         return "agent", f"Fix verification defects (round {v['round']}/{VERIFY_MAX_ROUNDS}){gtag}: {why}", None
     if v["verdict"] == "pass":

@@ -13,6 +13,8 @@ config.json "full_send": {"model": "claude-opus-5-5", "effort": "high"}: the mod
 routing takes (claude-*, gpt-*, gemini-*, `codex:…`); it runs the coding agents dispatched in full-send workspaces
 (ahead of config routing and the prompt picks) and answers Chief's calls for them (decide.py, in place of System One).
 Joining turns Steward mode on (the drift guard and diff re-review); leaving restores what Steward was before.
+Its fixes push unattended (dash.FULL_SEND_AUTO), Chief confirms a head change (still re-reviewed), and an uncertain verify's
+provable gaps go back to the builder once (orchestrate.fullsend_triage); SKILL.md "Full send" lists what stays the user's.
 """
 import argparse
 import contextlib

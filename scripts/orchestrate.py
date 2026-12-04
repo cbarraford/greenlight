@@ -273,7 +273,10 @@ def sig(r):
     nxt = r["next"]
     if nxt["step"] == "freeform":
         return f"freeform:{ws_state.digest(r.get('goal') or '')}"
-    return f"{nxt['step']}@{(r.get('mr') or {}).get('sha') or head(r)}"
+    step = nxt["step"]
+    if step == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+        step = "verified-fix"  # the builder fixing a verdict at this commit is a new situation, not a repeat of the verifier that gave it
+    return f"{step}@{(r.get('mr') or {}).get('sha') or head(r)}"
 
 
 def keyed(rows, migrate=True):
@@ -300,7 +303,7 @@ def brief(r, card, handoff=""):
     body = None
     if (kind := FIX_KIND.get(nxt["step"])) and mr:
         import dash  # noqa: PLC0415 - the dashboard's own buttons' prompts, the user's per-repo ones included
-        body = next((m.get("auto") or m["prompt"] for m in dash.moves(r) if m["kind"] == kind), None)
+        body = next((m.get("auto") or m["prompt"] for m in dash.moves(r, full_send=fullsend.is_member(r)) if m["kind"] == kind), None)
         if body is not None and nxt.get("cascade") == "rebase":
             body = f"Stack cascade rebase: {nxt['action']}\nRun that rebase command (do not merge) so the merged parent's commits are dropped cleanly.\n\n{body}"
     if body is None:
@@ -744,6 +747,8 @@ def _steward_plan_guard(r, card, records=None):
     drift = card.get("steward_drift")
     if drift and _drift_confirmed_in_inbox(drift, ws_state.decision_records() if records is None else records):
         return {"do": "confirm_drift"}
+    if drift and drift.get("kind") == "head_changed" and fullsend.is_member(r):  # full send: Chief takes the new head (a pause from
+        return {"do": "confirm_drift"}  # before it joined, or checked_merge's); the diff re-review still has to pass before merge
     if card.get("steward") or drift:
         if act := _steward_drift_action(card, sha, target, drift):
             return act
@@ -758,20 +763,32 @@ def _steward_plan_guard(r, card, records=None):
 
 
 def _act_confirm_drift(r, name):
-    """Apply a user's inbox confirmation of a pending head/target drift pause."""
+    """Apply a user's inbox confirmation of a pending head/target drift pause (full send: Chief's, for a head change)."""
     c, pk = ws_state.confirm_drift(r["card"])
+    chief = fullsend.is_member(r) and not _drift_confirmed_in_inbox({"ping_key": pk, "ts": 0}, ws_state.decision_records())
     if pk and pk in greenlight.pinged():
         with contextlib.suppress(Exception):
-            greenlight.resolve(pk, "confirmed via inbox")
+            greenlight.resolve(pk, "confirmed by Chief (full send)" if chief else "confirmed via inbox")
+    if chief:  # the Full send log: the new head is taken, and re-reviewed before it can merge
+        ws_state.record_activity(r["card"], f"Chief confirmed new head {(c.get('steward_head') or '')[:7]}", kind="decided",
+                                 step=(r.get("next") or {}).get("step", ""), detail="re-reviewing the diff before merge",
+                                 ok=True, model=fullsend.model())
     log({"ws": name, "mr": ref_of(r), "did": "confirmed drift", "ok": True})
-    return [f"confirmed drift on {name}"]
+    return [f"confirmed drift on {name}" + (" (full send)" if chief else "")]
 
 
 def _act_drift(r, name, a):
-    """Pause the workspace card and ask the user (merge-held, human-only) when head SHA or target branch drifts."""
+    """Pause the workspace card and ask the user (merge-held, human-only) when head SHA or target branch drifts. Full send:
+    a head change is recorded and confirmed at once, with no ping; a target change still asks."""
     key, ref = r["card"], ref_of(r)
     kind, old_val, new_val = a["kind"], a["old_value"], a["new_value"]
     sha, target = a.get("sha") or "", a.get("target") or ""
+    if kind == "head_changed" and fullsend.is_member(r):
+        with ws_state.lock():
+            c = ws_state.load(key)
+            c["steward_drift"] = {"kind": kind, "sha": sha, "target": target, "old_value": old_val, "ping_key": "", "ts": int(time.time())}
+            ws_state.save(c)
+        return _act_confirm_drift(r, name)
     summary = (f"target branch changed ({old_val} → {new_val})" if kind == "target_changed"
                else f"head changed unexpectedly ({old_val[:8]} → {new_val[:8]})")
     ping_key = f"@drift:{key}:{ws_state.digest(f'{kind}:{sha}:{target}')}"
@@ -1675,6 +1692,44 @@ def _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions):
     return asked
 
 
+TRIAGE_Q = ("A fresh verifier couldn't prove this about the change: \"{gap}\". Can a coding agent working in this repo prove it with "
+            "the repo's own tools and test harness (tests, the uitest app on the test Mac, a scripted repro), with no human sign-off, "
+            "no physical hardware or input it can't drive, and no environment the repo doesn't have?")
+
+
+def fullsend_triage(rows):
+    """Full send: an uncertain verify escalated to the user is triaged once on the full-send model. The gaps a builder can prove go
+    back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and the verdict stays the user's. A model that didn't
+    answer leaves it untriaged for the next tick. The row's next step is re-read in place, so this tick dispatches the builder."""
+    out = []
+    for r in rows:
+        mr, nxt = r.get("mr") or {}, r.get("next") or {}
+        v = mr.get("verify") or {}
+        if (nxt.get("step") != "verified" or nxt.get("owner") != "me" or v.get("phase") != "escalated" or v.get("verdict") != "uncertain"
+                or v.get("stale") or v.get("fs_triage") or v.get("fs_sent_back") or not v.get("unproven") or not fullsend.is_member(r)):
+            continue
+        gaps = [u for u in v["unproven"] if isinstance(u, str) and u.strip()][:12]
+        try:
+            import decide  # noqa: PLC0415
+            ans = decide.batch({"workspace": r["name"], "goal": r.get("goal") or mr.get("title") or ""},
+                               {str(i): {"type": "bool", "question": TRIAGE_Q.format(gap=g)} for i, g in enumerate(gaps)}, model=fullsend.model())
+        except Exception:  # noqa: BLE001 - a backend error is a non-answer: the next tick asks again
+            continue
+        if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()):
+            continue
+        provable = [g for i, g in enumerate(gaps) if (ans.get(str(i)) or {}).get("value")]
+        if not greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable):
+            continue
+        mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))
+        if provable and (chk := greenlight._check_verify(r["project"], mr)):
+            r["next"] = {**nxt, "owner": chk[0], "action": chk[1], "cmd": chk[2]}
+        ws_state.record_activity(r["card"], f"Chief: {len(provable)} of {len(gaps)} unproven gaps go back to the builder" if provable
+                                 else "Chief: no unproven gap is one a builder can prove; the verdict is yours", kind="decided",
+                                 step="verified", ok=bool(provable), model=fullsend.model())
+        out.append(f"triaged {r['name']}: {len(provable)}/{len(gaps)} provable")
+    return out
+
+
 def phase_me(rows, cards):
     """Notify once for each new user-owned situation during an unattended tick."""
     sent = []
@@ -2201,6 +2256,10 @@ def tick(workspace=None):
         out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(rows, cards, OPTS)}
     except Exception as e:  # noqa: BLE001 - a watchdog failure never stops the tick
         out["phases"]["watchdog"] = {"ok": False, "error": str(e)[:200]}
+    try:
+        out["phases"]["fs_triage"] = {"ok": True, "triaged": fullsend_triage(rows)}
+    except Exception as e:  # noqa: BLE001 - a triage failure leaves the verdict the user's, never stops the tick
+        out["phases"]["fs_triage"] = {"ok": False, "error": str(e)[:200]}
     try:
         out["phases"]["me"] = {"ok": True, "pinged": phase_me(rows, cards)}
     except Exception as e:

@@ -472,3 +472,58 @@ def test_rereview_uncertain_launch_and_same_sha_ping_stability(
     r_target_drift = _make_row(50, sha="aaaa11110000", target="release", step="ready", owner="me", goal="Third goal #50", path=str(tmp_path))
     orchestrate.phase_cards([r_target_drift])
     assert "@rereview:ws-50:aaaa11110000" not in open_pings and any(k == "@rereview:ws-50:aaaa11110000" for k, _ in resolved)
+
+
+def test_full_send_member_head_drift_is_confirmed_by_chief(
+    gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full send: an unexpected head change on a member is taken at once (no merge-held ping) and re-reviewed before it can
+    merge; a pause left from before it joined clears too. A target change, and any drift off full send, still ask the user."""
+    import fullsend  # noqa: PLC0415
+
+    pings: list[tuple[str, str]] = []
+    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **kw: pings.append((key or "", kind or "")) or {"asked": "1"})
+    monkeypatch.setattr(greenlight, "pinged", dict)
+    monkeypatch.setattr(greenlight, "resolve", lambda *a: None)
+
+    def stewarded(iid: int, member: bool) -> dict[str, Any]:
+        wt = tmp_path / f"wt-{iid}"
+        wt.mkdir()
+        r = _make_row(iid, sha="old1111", path=str(wt))
+        _write_last(gl_home, [r])
+        ws_state.observe(r)
+        ws_state.set_steward(r["card"], True, row=r)
+        if member:
+            fullsend.set_member(str(wt), r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
+        return r
+
+    r = stewarded(60, member=True)
+    moved = {**r, "mr": {**r["mr"], "sha": "new2222"}}
+    card = ws_state.load(r["card"])
+    acts = orchestrate.plan([moved], {r["card"]: card}, judge=False)
+    assert acts[0]["do"] == "drift" and acts[0]["kind"] == "head_changed", acts
+    out = orchestrate.act([moved], {r["card"]: card}, acts)
+    assert any("(full send)" in x for x in out), out
+    c = ws_state.load(r["card"])
+    assert c["steward_drift"] is None and c["steward_head"] == "new2222" and c["steward_pending_rereview_sha"] == "new2222"
+    assert pings == [] and any(a.get("kind") == "decided" and "Chief confirmed new head" in a.get("text", a.get("summary", "")) for a in c["activity"]), c["activity"][:3]
+    assert orchestrate.plan([moved], {r["card"]: c}, judge=False)[0]["do"] == "rereview"  # the new head is still re-reviewed
+
+    # a pause set before it joined (or by checked_merge) is confirmed on the next tick
+    r2 = stewarded(61, member=True)
+    with ws_state.lock():
+        c2 = ws_state.load(r2["card"])
+        c2["steward_drift"] = {"kind": "head_changed", "sha": "new3333", "target": "main", "old_value": "old1111", "ping_key": "@drift:x", "ts": 1}
+        ws_state.save(c2)
+    moved2 = {**r2, "mr": {**r2["mr"], "sha": "new3333"}}
+    assert orchestrate.plan([moved2], {r2["card"]: ws_state.load(r2["card"])}, judge=False)[0]["do"] == "confirm_drift"
+
+    # a target change on a member, and a head change off full send, still ask the user
+    retarget = {**r, "mr": {**r["mr"], "sha": "new2222", "target_branch": "release"}}
+    acts_t = orchestrate.plan([retarget], {r["card"]: ws_state.load(r["card"])}, judge=False)
+    orchestrate.act([retarget], {r["card"]: ws_state.load(r["card"])}, acts_t)
+    assert pings and pings[-1][1] == "merge-held" and ws_state.load(r["card"])["steward_drift"]["kind"] == "target_changed"
+    r3 = stewarded(62, member=False)
+    moved3 = {**r3, "mr": {**r3["mr"], "sha": "new4444"}}
+    orchestrate.act([moved3], {r3["card"]: ws_state.load(r3["card"])}, orchestrate.plan([moved3], {r3["card"]: ws_state.load(r3["card"])}, judge=False))
+    assert pings[-1][1] == "merge-held" and ws_state.load(r3["card"])["steward_drift"]["kind"] == "head_changed"

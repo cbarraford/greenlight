@@ -496,3 +496,87 @@ def test_leave_it_during_the_tryout_prebake_stands(docs: bool, gl_home: Path, tm
     monkeypatch.setattr(orchestrate, "prebake_tryout", prebake)
     monkeypatch.setattr(orchestrate, "_try_docs_fasttrack", lambda *a: pytest.fail("fast-tracked after the user left it"))
     assert tick() == ["left ws-7: the user left it"] and calls == ["claude-opus-5-5"]
+
+
+def _uncertain(sha: str = "abc1234567", unproven: tuple[str, ...] = ("gated push not run", "a real mic")) -> None:
+    greenlight.verify_record("octo/greenlight", 7, "uncertain", sha=sha, summary="unsure", evidence="e", unproven=unproven,
+                             trigger_microtick=False)
+
+
+def _escalated_row(path: str) -> dict[str, Any]:
+    r = _row(path, step="verified")
+    r["mr"]["verify"] = greenlight.verify_status("octo/greenlight", 7, r["mr"]["sha"])
+    r["next"] = {"step": "verified", "owner": "me", "action": "verifier uncertain: unsure", "cmd": None}
+    return r
+
+
+def test_uncertain_verify_goes_back_to_the_builder_once(gl_home: Path) -> None:
+    """Full send's triage: an uncertain verdict with provable gaps is the builder's (only those gaps), then a fresh verifier's whatever
+    the round; a second uncertain is the user's. With no provable gap, or off full send (no triage), it's the user's as before."""
+    _uncertain()
+    assert greenlight.verify_status("octo/greenlight", 7, "abc1234567")["phase"] == "escalated"
+    assert greenlight.verify_triage("octo/greenlight", 7, "abc1234567", ["gated push not run"])
+    assert not greenlight.verify_triage("octo/greenlight", 7, "abc1234567", ["again"])  # once per verdict
+    v = greenlight.verify_status("octo/greenlight", 7, "abc1234567")
+    assert v["phase"] == "fix" and v["unproven"] == ["gated push not run"], v
+    owner, action, _ = greenlight._check_verify("octo/greenlight", {"iid": 7, "sha": "abc1234567"})
+    assert owner == "agent" and action.startswith("Prove what the verifier couldn't (full send)") and "gated push" in action
+    assert greenlight.verify_status("octo/greenlight", 7, "def9999999")["phase"] == "verify"  # the builder pushed: a fresh verifier
+    _uncertain(sha="def9999999")
+    v2 = greenlight.verify_status("octo/greenlight", 7, "def9999999")
+    assert v2["fs_sent_back"] and v2["phase"] == "escalated"  # sent back once: this one is yours
+    assert not greenlight.verify_triage("octo/greenlight", 7, "def9999999", ["x"])
+    # nothing a builder can prove: the verdict stays the user's
+    greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+    _uncertain()
+    assert greenlight.verify_triage("octo/greenlight", 7, "abc1234567", [])
+    assert greenlight.verify_status("octo/greenlight", 7, "abc1234567")["phase"] == "escalated"
+
+
+def test_tick_triage_runs_on_the_full_send_model_and_hands_the_row_to_the_builder(
+        gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wt = tmp_path / "wt7"
+    wt.mkdir()
+    _uncertain()
+    asked: list[Any] = []
+
+    def fake_batch(state: Any, qs: dict[str, Any], model: Any = None, **kw: Any) -> dict[str, Any]:
+        asked.append((model, [q["question"] for q in qs.values()]))
+        return {k: {"value": "gated push" in q["question"], "prob": 0.9, "provider": "haiku"} for k, q in qs.items()}
+
+    monkeypatch.setattr(decide, "batch", fake_batch)
+    r = _escalated_row(str(wt))
+    assert orchestrate.fullsend_triage([r]) == []  # not a member: nothing asked
+    assert asked == []
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+    assert orchestrate.fullsend_triage([r]) == ["triaged ws-7: 1/2 provable"]
+    assert asked[0][0] == fullsend.model() and len(asked[0][1]) == 2
+    assert r["next"]["owner"] == "agent" and r["mr"]["verify"]["phase"] == "fix" and r["mr"]["verify"]["unproven"] == ["gated push not run"]
+    assert orchestrate.sig(r) == "verified-fix@abc1234567"  # not the verifier's verified@abc…: the builder's turn isn't a repeat
+    brief = orchestrate.brief(r, ws_state.load("ws-7"))
+    assert "Could not prove: gated push not run" in brief and "a real mic" not in brief and "push a fix as a new commit" in brief.lower()
+    assert orchestrate.fullsend_triage([_escalated_row(str(wt))]) == []  # once
+
+    # a model that didn't answer leaves it untriaged, for the next tick
+    greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+    _uncertain()
+    monkeypatch.setattr(decide, "batch", lambda state, qs, **kw: {k: {"value": False, "prob": 0.5, "provider": "local"} for k in qs})
+    assert orchestrate.fullsend_triage([_escalated_row(str(wt))]) == []
+    assert "fs_triage" not in greenlight.verifications()["octo/greenlight#7"]
+
+
+def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> None:
+    """The conflicts prompt's "until I say so" stopped every full-send rebase before its push: a member's dispatch gets the
+    unattended variant (with no autorun.json), and a non-member's keeps the prompt as the dashboard shows it."""
+    wt = tmp_path / "wt7"
+    wt.mkdir()
+    r = _row(str(wt), step="no_conflicts")
+    r["mr"] |= {"conflicts": True, "role": "author", "web_url": "https://example.test/pull/7", "title": "T"}
+    r["next"] = {"step": "no_conflicts", "owner": "agent", "action": "Rebase Branch (merge conflicts)", "cmd": None}
+    ws_state.observe(r)
+    plain = orchestrate.brief(r, ws_state.load("ws-7"))
+    assert "until I say so" in plain and dash.AUTO_HEAD not in plain
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+    auto = orchestrate.brief(r, ws_state.load("ws-7"))
+    assert auto.startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease"), auto[:300]
+    assert "until I say so" not in auto and "When I say so" not in auto and "Then: run" in auto
