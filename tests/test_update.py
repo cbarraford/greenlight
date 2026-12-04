@@ -303,6 +303,8 @@ def _source_repo(at: Path, broken: bool = False) -> Path:
     """A git checkout of a backend, for `update.py deploy` (self_update.source)."""
     backend(at, ver=None, broken=broken)
     shutil.rmtree(at / ".git")
+    (at / "AGENTS.md").write_text("# agents\n")
+    (at / "GEMINI.md").symlink_to("AGENTS.md")  # the real repo has one: deploy must keep it, not refuse the tree
     git = ["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=tester"]
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "backend"]):
         subprocess.run([*git, *args], check=True, capture_output=True)
@@ -322,6 +324,7 @@ def test_deploy_brings_a_copy_up_to_its_source_and_keeps_its_own_files(env):
     assert out == {"ok": True, "did": "deployed", "version": sha, "previous": "0ld0ld0"}, out
     assert (env["skill"] / "VERSION").read_text().strip() == sha and (env["skill"] / "scripts" / "greenlight.py").exists()
     assert (env["skill"] / "design.html").exists() and not (env["skill"] / "memory").exists() and not (env["skill"] / ".git").exists()
+    assert (env["skill"] / "GEMINI.md").is_symlink() and (env["skill"] / "GEMINI.md").read_text() == "# agents\n"
     assert update.deploy(wait=1)["did"] == "current"
 
 
