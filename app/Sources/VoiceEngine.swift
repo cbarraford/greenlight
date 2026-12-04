@@ -114,14 +114,14 @@ final class Voice: NSObject, ObservableObject {
     var delegation: String?  // GPT-Live's latest hand-off: Chief's lines are read out under it
     var liveDrop = false  // you said stop: what it was still saying isn't played
     var quietFor = 0.0, newCaption = true, liveOut: AVAudioConverter?, toldLive = Set<String>()
-    var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // GPT-Live's lines not yet handed over; (both) the cue of the last batch it hasn't begun
+    var liveBuf = [String](), awaiting: String?, liveSaid = "", liveSeq = 0  // liveBuf: GPT-Live's lines not yet handed over; awaiting (both voices): the cue of the last batch it hasn't begun
     var awaitCall: String?  // the call that batch went under
     // Gemini Live: each hand-off is a call that stays open until something answers it.
     var calls = Set<String>()  // handed to Chief: each one's queued turn carries it (Run.handOff), and its lines are read under it
     var asking = Set<String>()  // just made, not yet handed off
     var reads = [(call: String, lines: [String], over: Bool)]()  // Chief's lines to read, in order, each under its call; `over`: its reply ends here
     var liveAudioSeq = 0  // its audio so far: a turn's end waits for the newest
-    var liveMoving = false  // it warned the connection ends soon: it moves once no call is open
+    var liveMoving = false  // it warned the connection ends soon: it moves between turns (moveIfIdle)
     var handleFresh = true  // no reading since a handle that came with no call open (one from before a reading goes back to before it)
     var handleWait = 10.0  // how long a move waits for one, then goes with the handle it has (Google's close would use that one too)
     var lastIn = Date.distantPast, inPause = 3.0  // when it last heard you; a move waits this long for what you said to be handed off
@@ -826,7 +826,7 @@ final class Voice: NSObject, ObservableObject {
         case .heard where micMuted: break  // still transcribing what it got before the mute: not your turn any more
         case .heard(let d): heard = heard.isEmpty ? String(d.drop { $0.isWhitespace }) : heard + d; lastIn = Date()
         case .said(let d):
-            if let c = awaiting { liveSaid += d; if c.isEmpty || cueHeard(c, liveSaid) { awaiting = nil; flushLive() } }
+            if let c = awaiting { liveSaid += d; if c.isEmpty || cueHeard(c, liveSaid) { awaiting = nil; flushLive(); moveIfIdle() } }  // its transcript can trail the turn's end
             guard !liveDrop else { return }
             if newCaption { caption = ""; newCaption = false }
             caption = String(liveCaption(caption.isEmpty ? String(d.drop { $0.isWhitespace }) : caption + d).suffix(240))
@@ -856,7 +856,7 @@ final class Voice: NSObject, ObservableObject {
                 return live.resume()
             }
             liveFailed(why == "close_requested" ? "closed the session" : why == "expired" ? "ended the session (it ran out of time)" : why)
-        case .resumable: if calls.isEmpty && asking.isEmpty { handleFresh = true; moveIfIdle() }
+        case .resumable: if calls.isEmpty && asking.isEmpty && awaiting == nil { handleFresh = true; moveIfIdle() }  // not one that came in behind a reading it hasn't begun
         case .other: break
         }
     }
@@ -1002,7 +1002,7 @@ final class Voice: NSObject, ObservableObject {
     }
     /// Gemini Live said its connection ends soon: move to a new one (the same conversation, by its handle) between turns, with no
     /// call open and, once something was read, a handle from after it (a session can't resume while a call is open: it would go back
-    /// to before the call).
+    /// to before the call), waiting up to handleWait for one; and not while you're talking (up to inPause after your last words).
     func moveIfIdle() {
         guard liveMoving else { return }
         sweepCalls()
@@ -1010,7 +1010,7 @@ final class Voice: NSObject, ObservableObject {
         guard handleFresh else {  // only the handle missing: wait a while for one from after the latest reading, then go with the one it has
             let g = startGen, n = liveSeq
             return DispatchQueue.main.asyncAfter(deadline: .now() + handleWait) { [weak self] in
-                guard let self, self.startGen == g, self.liveSeq == n, self.liveMoving, !self.handleFresh else { return }
+                guard let self, self.startGen == g, self.liveSeq == n, self.liveMoving, !self.handleFresh, self.calls.isEmpty, self.asking.isEmpty else { return }  // a call since: its close waits anew
                 self.handleFresh = true; self.moveIfIdle()
             }
         }
