@@ -1242,15 +1242,14 @@ def _note_line(x):
     if not isinstance(x, dict):
         return str(x or "").strip()
     f = {k: v.strip() if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-         for k, v in x.items() if v not in (None, "", [], {})}
+         for k, v in x.items() if v not in (None, [], {})}
     f = {k: v for k, v in f.items() if v}
     sev = f.pop("severity", None) or f.pop("sev", None)  # ponytail: a second alias stays as a trailing field, never lost
     where = f.pop("location", None) or f.pop("file", None)
     body = next((f.pop(k) for k in ("description", "summary", "problem", "title", "what") if k in f), None)
-    rest = [f"— {k}: {v}" for k, v in f.items()]
     if body is None and f:
-        body, rest = json.dumps({k: x[k] for k in f}, sort_keys=True, ensure_ascii=False), []
-    return " ".join(p for p in (sev and f"{sev}:", body, where and f"({where})", *rest) if p)
+        body, f = json.dumps({k: x[k] for k in f}, sort_keys=True, ensure_ascii=False), {}
+    return " ".join(p for p in (sev and f"{sev}:", body, where and f"({where})", *(f"— {k}: {v}" for k, v in f.items())) if p)
 
 
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
