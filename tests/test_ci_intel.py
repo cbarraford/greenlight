@@ -168,6 +168,16 @@ feat = row("feat", branch="feat-x", pipeline="running", step="ci_green")
 feat["mr"]["target_branch"] = "develop"
 ci_intel.phase([rel, feat], run=FakeRun({"15": "FAILED tests/test_a.py::test_a"}))
 assert rel["_ci"]["jobs"][0]["outage"]["class"] == "base_broken"
+# a signature that names no failing test (job + "Traceback ..." in one suite's file) is never an outage, even on a base branch:
+# two unrelated uitest failures shared it and held every branch while main was green
+reset()
+u1 = row("u1", branch="stack-parent", jobs=[{"name": "macos", "stage": "test", "url": "u", "id": 21}])
+u2 = row("u2", branch="other", jobs=[{"name": "macos", "stage": "test", "url": "u", "id": 22}])
+kid = row("kid", branch="kid-x", pipeline="running", step="ci_green")
+kid["mr"]["target_branch"] = "stack-parent"
+ci_intel.phase([u1, u2, kid], run=FakeRun({"21": "Traceback (most recent call last):\n  File \"tests/test_uitest_l1.py\", line 9\nAssertionError", "22": "Traceback (most recent call last):\n  File \"tests/test_uitest_l1.py\", line 9\nAssertionError"}))
+assert u1["_ci"]["jobs"][0]["sig"] == u2["_ci"]["jobs"][0]["sig"] and u1["_ci"]["jobs"][0]["kind"] == "unknown" and u1["_ci"]["jobs"][0]["paths"], u1["_ci"]
+assert not u1["_ci"]["jobs"][0]["outage"] and not u2["_ci"]["jobs"][0]["outage"] and ci_intel.gate(u2, ws_state.load("u2")) is None
 # an ongoing outage past window_hours stays held as long as branches are still failing
 reset()
 t0 = 1_700_000_000.0

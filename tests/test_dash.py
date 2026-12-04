@@ -675,7 +675,9 @@ _sp = lambda v: {"state": "queued", "step": "verified", "owner": "agent", "agent
 assert dash.sig(_sp({"verdict": "fail", "stale": False, "round": 1})) != dash.sig(_sp({"verdict": "pass", "stale": False, "round": 0}))  # a verdict redraws the page
 assert dash.sig(_sp(None)) == dash.sig({**_sp(None), "mr": {"state": "opened"}})
 mv = {m["kind"]: m for m in dash.moves(mine)}
-assert mv["ci"]["auto"].startswith(dash.AUTO_HEAD + "You have my OK to push") and mv["ci"]["prompt"] in mv["ci"]["auto"] and mv["ci"]["sha"] == "abc123"
+assert mv["ci"]["auto"].startswith(dash.AUTO_HEAD + "You have my OK to push") and mv["ci"]["sha"] == "abc123"
+assert "until I say so" in mv["ci"]["prompt"] and "until I say so" not in mv["ci"]["auto"] and "When I say so" not in mv["ci"]["auto"]  # the OK isn't undone below it
+assert dash.HOLD_RE.sub("", mv["ci"]["prompt"]).replace("When I say so:", "Then:") in mv["ci"]["auto"]
 assert "auto" not in mv["conflicts"] and "auto" not in mv["threads"]
 assert not any("auto" in m for m in dash.moves({**mine, "goal": "fix it (hold)"}))
 assert "audit.py gate push --execute`" in mv["ci"]["auto"] and "gate post" not in mv["ci"]["auto"]  # the contracts and exact push in one command
@@ -698,6 +700,13 @@ assert not any("auto" in m for m in dash.moves({**mine, "mr": {**mine["mr"], "ro
 assert not any("auto" in m for m in dash.moves(_rv))  # auto-merge never jumps a pending review
 dash.settings("autorun-set", "greenlight", "{}")
 assert not any("auto" in m for m in dash.moves(mine))
+# full send: the orchestrator's dispatch runs every fix at its top gate with no autorun.json; the dashboard's moves stay as set
+_fs = {m["kind"]: m for m in dash.moves(mine, full_send=True)}
+assert _fs["conflicts"]["auto"].startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease") and _fs["ci"]["auto"].startswith(dash.AUTO_HEAD + "You have my OK")
+assert _fs["threads"]["auto"].startswith(dash.AUTO_HEAD + "Push, post your replies")
+assert not any("until I say so" in m["auto"] or "When I say so" in m["auto"] for m in _fs.values() if m["kind"] in ("conflicts", "ci", "threads")), _fs
+assert dash.moves(vrow, full_send=True)[0]["auto"].startswith(dash.AUTO_HEAD + "Run the verification, save its evidence, and record")
+assert not any("auto" in m for m in dash.moves({**mine, "goal": "fix it (hold)"}, full_send=True))  # a held goal still never runs unattended
 # Merge: greenlight's own cmd, pinned to the head it saw; then the snapshot says merged so the card stops offering it
 _ran, _run = [], dash.greenlight.run
 dash.greenlight.run = lambda cmd, **k: _ran.append(cmd) or ""

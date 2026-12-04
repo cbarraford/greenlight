@@ -1199,6 +1199,8 @@ def attempt_sig(row, sha=None):
     step = (row.get("next") or {}).get("step") or ""
     if step == "freeform":
         return f"freeform:{digest(row.get('goal') or '')}"
+    if step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+        step = "verified-fix"  # the builder's fix of a verdict, as orchestrate.sig keys it
     s = (row.get("mr") or {}).get("sha") if sha is None else sha
     return f"{step}@{s or ''}"
 
@@ -1268,7 +1270,7 @@ def reset_attempts(card_key, *, step=None):
         c["dispatches"] = [d for d in c.get("dispatches") or []
                            if d.get("pending") or (step and d.get("step") != step)]
         if step:
-            c["forks"] = {k: v for k, v in (c.get("forks") or {}).items() if not k.startswith(f"{step}@") and k != step}
+            c["forks"] = {k: v for k, v in (c.get("forks") or {}).items() if not k.startswith((f"{step}@", f"{step}-fix@")) and k != step}
         else:
             c["forks"] = {}
         append_activity(c, f"Reset stage attempts{f' for {step}' if step else ''}", kind="attempt", step=step or "")
