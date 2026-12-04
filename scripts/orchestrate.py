@@ -510,6 +510,10 @@ def _try_docs_fasttrack(r, name, key, ref, bundle):
     if not (proj and iid and sha and gates and all(g.get("ok") for g in gates)
             and bundle.get("ok") and not bundle.get("defects") and not bundle.get("unproven")):
         return None
+    import verify_grade  # noqa: PLC0415 - a gate it needed that didn't run: a fresh verifier's, never an uncertain receipt
+    if verify_grade.evaluate_grade(gates=gates, tier="docs", required_gates=bundle.get("required_gates"),
+                                   docs_fasttrack=True)["verdict"] != "pass":
+        return None
     rec = greenlight.verify_record(
         proj, iid, "auto", sha=sha,
         summary="docs-only fast-track: all hard gates green",

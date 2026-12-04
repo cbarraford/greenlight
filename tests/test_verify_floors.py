@@ -199,3 +199,16 @@ def test_the_grade_files_tier_beats_the_flag(gl_home):
                            *(f"--score={d}=5" for d in DIMS)])
     r = greenlight.verifications()["acme/t#1"]
     assert r["verdict"] == "uncertain" and r["tier"] == "python" and r["grade"]["missing_gates"] == ["test-py"]
+
+
+def test_a_minor_tag_needs_its_delimiter():
+    for d in ("minor version parser crashes on 1.0", "minor/major: Save loses the draft", "nitty-gritty parse fails", "lowered limit drops rows"):
+        assert grade(defects=[d])["verdict"] == "fail", d
+
+
+def test_orchestrate_docs_fasttrack_leaves_no_receipt_when_a_required_gate_is_missing(gl_home):
+    import orchestrate
+    r = {"project": "acme/d", "mr": {"iid": 5, "sha": "abcdef1"}, "path": ""}
+    bundle = {"ok": True, "gates": [{"name": "custom", "ok": True}], "required_gates": ["lint"], "defects": [], "unproven": []}
+    assert orchestrate._try_docs_fasttrack(r, "ws", "k", "#5", bundle) is None
+    assert "acme/d#5" not in greenlight.verifications()  # a fresh verifier's turn, not an uncertain round

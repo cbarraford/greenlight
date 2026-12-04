@@ -651,6 +651,13 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         recorded = tryout.run_tryout(cwd=repo, host="local", compare_base=True, do_grade=True,
                                      record_target="acme/tryout#12", out_dir=str(run_out))
     assert recorded["recorded"]["verdict"] == "pass" and gl.verify_status("acme/tryout", 12, "abc1234567")["phase"] == "pass"
+    assert recorded["required_gates"] == ["lint", "test-py"]  # the plan's, carried on the bundle
+    with mock.patch.object(tryout, "make_plan", return_value=fake_plan), \
+         mock.patch.object(tryout, "exec_local", return_value={**loc_res, "gates": [{"name": "lint", "ok": True}]}):
+        partial = tryout.run_tryout(cwd=repo, host="local", gates_override=["lint"], use_cache=False,
+                                    record_target="acme/tryout#13", out_dir=str(run_out))
+    assert partial["required_gates"] == ["lint", "test-py"]  # --gates narrows what runs, never what a pass needs
+    assert partial["recorded"]["verdict"] == "uncertain" and partial["recorded"]["grade"]["missing_gates"] == ["test-py"]
 
     # CLI entrypoints
     assert tryout.main(["doctor", "--host", "local", "--min-free-gb", "0.01"]) == 0
