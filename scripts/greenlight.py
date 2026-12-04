@@ -4325,7 +4325,11 @@ def main():
             print(why, file=sys.stderr)
             sys.exit(3)
         os.environ.pop("GREENLIGHT_REQUEST", None)  # not for the ADE: a tmux server started here would hand it to every pane
-        out = orca(*[a for a in without_change(sys.argv[2:]) if a != "--json"])
+        try:
+            out = orca(*[a for a in without_change(sys.argv[2:]) if a != "--json"])
+        except ade.Usage as e:  # a mistyped call (an agent's, usually): say what's missing, not a traceback
+            print(f"greenlight.py ade: {e}", file=sys.stderr)
+            sys.exit(2)
         print(json.dumps(out, indent=1))
         if isinstance(out, dict) and out.get("error"):  # done in part (native: made, but its agent didn't start)
             sys.exit(1)
