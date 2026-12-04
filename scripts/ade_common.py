@@ -384,9 +384,14 @@ def claude_turn(path):
         return None, ""
 
 
+SAID_H_TAIL = 2000  # chars of a reply its hash covers: under every copy's cut (the scan row keeps 3000, the live listing 4000)
+
+
 def said_hash(said):
-    """A reply's identity: the same text is the same turn, so a reply ask found by one scan holds until the agent says more."""
-    return hashlib.sha1(str(said or "").strip().encode()).hexdigest()[:12] if str(said or "").strip() else ""
+    """A reply's identity: the same text is the same turn, so a reply ask found by one scan holds until the agent says more.
+    Only its last SAID_H_TAIL chars count, so the scan row's shorter copy and the live listing's longer one hash the same."""
+    s = str(said or "").rstrip()[-SAID_H_TAIL:].strip()
+    return hashlib.sha1(s.encode()).hexdigest()[:12] if s else ""
 
 
 def on_screen(questions, tail):

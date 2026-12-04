@@ -99,6 +99,7 @@ _WS_RE = re.compile(r"\s+")
 _FOOTER_MAX = 10  # max wrapped footer rows beneath Claude's bottom rule (e.g. narrow 40-col panes)
 _SCAN_TAIL = 60  # non-blank rows kept so tall multi-line drafts keep their top rule in view
 _SPIN_WINDOW = 15  # rows inspected for active spinners / menu items
+_PROMPT_ROW_RE = re.compile(r"(?:[│┃|]\s*)?❯(?:\s*[│┃|])?")  # Claude's empty input box (dash.menu's check, Claude's glyph only)
 _MENU_WINDOW = 25  # rows under a Claude picker's highlighted first option: 4 options with 2-row descriptions, its footer
 _INTERRUPT_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)", re.I)
 _OUTPUT_LEAD_RE = re.compile(r"^[⏺●✻⎿✔]")  # Claude agent response/tool/completion rows at column 0
@@ -268,7 +269,8 @@ def state(title, tail=None, cmd="", _ask_checked=False):
         if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in _claude_spin_lines(raw_lines))):
             return "working"
         if g == "✳":
-            return "waiting" if any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_MENU_WINDOW:]) else "done"
+            rows = raw_lines[-_MENU_WINDOW:]  # its empty input box shows: at its prompt, a "● 1." in its reply is no picker
+            return "waiting" if any(MENU_ITEM_RE.search(x.strip()) for x in rows) and not any(_PROMPT_ROW_RE.fullmatch(x.strip()) for x in rows) else "done"
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "working":
         return "working"
