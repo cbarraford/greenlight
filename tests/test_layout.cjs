@@ -236,14 +236,14 @@ async function checkDashboard(browser) {
         ["#bar", "#bar .title", "#main", "#foot"]
       );
 
-      // Full send mode: the table scrolls in its own box, the log panel beside or under it
+      // Full send mode: the rows scroll in their own box, the log panel beside or under it
       await page.click("#bar .seg button[data-view=fullsend]");
       await page.waitForTimeout(40);
-      await page.click(".fstab tbody tr");
+      await page.click(".fsrow");
       await assertLayoutInvariants(
         page,
         `dashboard[fullsend ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
-        ["#bar", "#bar .seg", "#main", "#foot", ".fstab", ".fslog", ".fstile"]
+        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsrow", ".fslog", ".fstile"]
       );
 
       // Switch back to Overview for next viewport

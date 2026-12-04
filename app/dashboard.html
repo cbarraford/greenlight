@@ -498,80 +498,91 @@ body.dockhot #dock .dhint{color:var(--accent-fg)} body.parkhot #park .dhint{colo
 body.dragging .dedge,body.dragging .pedge{opacity:.5} body.dockhot .dedge,body.parkhot .pedge{opacity:1}
 body.haspark main{margin-left:var(--park-w)}
 body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
-/* Full send: the bar's segment, the drop box left of the orb, the view's table and its log panel */
+/* Full send: the bar's segment, the drop box left of the orb, the view's rows and its log panel */
 .seg button[data-view]{display:inline-flex;align-items:center;gap:var(--sp-1)}
-.seg .fsn{font:var(--ds-type-label);font-variant-numeric:tabular-nums;color:var(--text3)}
-.seg .fsn.needs{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;text-align:center;background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
+.seg .fsn{min-width:16px;height:16px;padding:0 5px;border-radius:var(--ds-radius-full);font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center;background:var(--ds-element-active);color:var(--ds-fg-default)}  /* a count badge (§10.5) */
+.seg .fsn.asks{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}  /* one of Chief's asks you: the attention badge (§10.11) */
 @media (max-width:900px){.seg button[data-view=fullsend] .sl{display:none}}  /* narrow: the bolt and its count say it; the button keeps its name */
 #fsbox{position:fixed;right:calc(var(--dock-w) + var(--orb-w, 0px) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
-  max-width:280px;padding:var(--sp-2) var(--sp-3);border:1px solid var(--hair);border-radius:var(--r-2);background:var(--card);box-shadow:var(--shadow-sm);color:var(--text);text-align:left}
+  max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
-#fsbox:hover{background:var(--ds-element-rest)}
-#fsbox .fsbi{color:var(--text2)}
-#fsbox .fsbt{display:flex;flex-direction:column;min-width:0}
-#fsbox .fsbt b{font:var(--ds-type-label);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#fsbox .fsbm{font:var(--ds-type-caption);color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap}
-body.fsdrag #fsbox{border:2px dashed var(--ds-accent-ring);background:var(--accent-subtle);padding:calc(var(--sp-2) - 1px) calc(var(--sp-3) - 1px);box-shadow:none}
-body.fsdrag #fsbox .fsbi,body.fsdrag #fsbox .fsbt b{color:var(--accent-fg)}
+#fsbox:hover{border-color:var(--ds-border-hover)}
+#fsbox .fsbi{color:var(--ds-fg-muted)}
+#fsbox .fsbt{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
+#fsbox .fsbt b{font:var(--ds-type-label);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#fsbox .fsbm{font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+body.fsdrag #fsbox{border:1.5px dashed var(--ds-accent-ring);padding:0 calc(var(--sp-3) - .5px);background:var(--ds-accent-subtle);color:var(--ds-accent-fg)}  /* the drop socket (§10.9) */
+body.fsdrag #fsbox .fsbi{color:var(--ds-accent-fg)}
 body.fshot #fsbox{border-style:solid}
 main.fsmode{overflow:hidden}
 .fsv{display:flex;height:100%;min-height:0}
 .fsv.narrow{flex-direction:column;height:auto}
-.fsmain{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-4)}
-.fshead{display:flex;align-items:center;gap:var(--sp-2);min-height:28px}
-.fshead h2{margin:0;font:var(--ds-type-title-sm);color:var(--text)}
+.fsmain{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--sp-4) var(--sp-5) var(--sp-5)}
+.fshead{display:flex;align-items:center;gap:var(--sp-3);min-height:28px}
+.fshead h2{margin:0;font:var(--ds-type-title);color:var(--ds-fg-default)}
+.fshead .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .fshead .sp{flex-grow:1}
-.fschip .ic:last-child{color:var(--text3)}
-.fstw{min-height:0;overflow:auto}
-.fstab{border-collapse:separate;border-spacing:0 2px;min-width:100%;width:max-content}
-.fstab th{position:sticky;top:0;z-index:1;background:var(--bg);padding:0 var(--sp-2) var(--sp-1);text-align:left;font:var(--ds-type-label);color:var(--text3);white-space:nowrap}
-.fstab th.fsstep,.fstab td.fsstep{text-align:center}
-.fstab td{height:32px;padding:0 var(--sp-2);white-space:nowrap}
-.fstab td:first-child{border-radius:var(--r-1) 0 0 var(--r-1)} .fstab td:last-child{border-radius:0 var(--r-1) var(--r-1) 0}
-.fstab tbody tr:hover td{background:var(--ds-element-rest)}
-.fstab tbody tr.sel td{background:var(--ds-element-active)}
-.fstab tbody tr:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
-.fstab .fsws{display:flex;align-items:center;gap:var(--sp-2);max-width:360px}
-.fstab .fsws b{font:var(--ds-type-strong);overflow:hidden;text-overflow:ellipsis}
-.fstab .fsws .muted{font:var(--ds-type-label);color:var(--text3);font-variant-numeric:tabular-nums}
-.fstab .fsmk{display:inline-flex;vertical-align:middle} .fstab .fsmk.ok{color:var(--ds-status-done-fg)} .fstab .fsmk.later{color:var(--faint)}
-.fstab .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-.fstab .fsact{min-width:28px;text-align:right} .fstab .fsans{margin-right:var(--sp-1)}
+.fstw{min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-4)}
+.fssec{display:flex;flex-direction:column;gap:2px}
+.fssec h3{margin:0 0 var(--sp-1) var(--sp-2);font:var(--ds-type-label);color:var(--ds-fg-muted)} .fssec h3 span{margin-left:var(--sp-1);font-variant-numeric:tabular-nums}
+.fsrow{display:grid;grid-template-columns:16px minmax(96px,180px) minmax(0,1fr) 112px 32px 128px;gap:var(--sp-4);align-items:center;padding:var(--sp-2);border-radius:var(--ds-radius-sm)}  /* a flat row (§10.8), never a card */
+.fsrow:hover{background:var(--ds-element-rest)} .fsrow.sel{background:var(--ds-element-active)}
+.fsrow:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none}
+.fsgl{display:flex;color:var(--ds-fg-muted)} .fsgl.s-needs{color:var(--ds-status-needs-solid)} .fsgl.s-crashed{color:var(--ds-status-crashed-solid)}
+.fsgl.s-working{color:var(--ds-status-working-fg)} .fsgl.s-your-move{color:var(--ds-status-your-move-fg)}
+.fsws{display:flex;flex-direction:column;gap:2px;min-width:0}
+.fsws b{font:var(--ds-type-strong);color:var(--ds-fg-default);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsws .muted,.fsnow{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsws .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.fsnow{font:var(--ds-type-body);color:var(--ds-fg-muted)} .fsrow.asks .fsnow{color:var(--ds-fg-default)}
+.fslc{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.fsseg{display:flex;gap:2px} .fsseg span{flex:1;height:4px;border-radius:var(--ds-radius-xs);background:var(--ds-element-active)}  /* the lifecycle bar (§10.10) */
+.fsrow.sel .fsseg span{background:var(--ds-border-default)}  /* future steps stay apart from the selected row's own fill */
+.fsseg span.d{background:var(--ds-fg-muted)} .fsseg span.c{background:var(--ds-fg-faint)}
+.fsseg span.c.s-needs{background:var(--ds-status-needs-solid)} .fsseg span.c.s-crashed{background:var(--ds-status-crashed-solid)}
+.fsseg span.c.s-working{background:var(--ds-status-working-solid)} .fsseg span.c.s-your-move{background:var(--ds-status-your-move-solid)}
+.fslc small,.fsage{font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fsage{text-align:right}
+.fsact{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-1);min-width:28px}
+.fsact .btn.sec{background:var(--ds-element-hover)} .fsact .btn.sec:hover:not(:disabled){background:var(--ds-element-active)}  /* a step above the hovered row */
 .fsret{opacity:0}
-.fstab tbody tr:hover .fsret,.fstab tbody tr:focus-within .fsret,.fstab tbody tr.sel .fsret{opacity:1}
+.fsrow:hover .fsret,.fsrow:focus-within .fsret,.fsrow.sel .fsret{opacity:1}
+.fsmain{container-type:inline-size}  /* the rows answer the list's own width, not the window's */
+@container (max-width:720px){.fsrow{grid-template-columns:16px minmax(0,1fr) 112px 32px 128px;gap:var(--sp-3)} .fsnow{display:none}}
+@container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
+.fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
+.fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
+.fsempty .ehx{color:var(--ds-fg-faint)}
+.fsempty h2{margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
+.fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
+.fsempty .btn{margin-top:var(--sp-2)}
+.fslog{width:400px;flex-shrink:0;min-height:0;display:flex;flex-direction:column;gap:var(--sp-4);padding-top:var(--sp-4);background:var(--ds-bg-surface);border-left:1px solid var(--ds-border-subtle)}
+.fsv.narrow .fslog{width:auto;border-left:0;border-top:1px solid var(--ds-border-subtle)}
+.fsph{display:flex;flex-direction:column;gap:2px;padding:0 var(--sp-4)}
+.fspt{display:flex;align-items:center;gap:var(--sp-1)}
+.fsph h3{flex:1;min-width:0;margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fsph .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.fsask{display:flex;gap:var(--sp-2);margin:0 var(--sp-4);padding:var(--sp-3);border-radius:var(--ds-radius-md);background:var(--ds-status-needs-bg);font:var(--ds-type-body-copy);color:var(--ds-fg-default);overflow-wrap:anywhere}  /* a banner (§10.21) */
+.fsask .ic{flex-shrink:0;margin-top:2px;color:var(--ds-status-needs-fg)}
+.fstiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);padding:0 var(--sp-4)}
+.fstile{display:flex;flex-direction:column;gap:2px;min-width:0}  /* a stat: the value, then its quieter label (§10.10); no box */
+.fstile .v{font:var(--ds-type-title-sm);color:var(--ds-fg-default);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fstile .k{font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+.fsfilt{padding:0 var(--sp-4)}
+.fskept{margin:calc(-1 * var(--sp-2)) var(--sp-4) 0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+.fspb{flex:1;min-height:0;overflow:auto;padding:0 var(--sp-4) var(--sp-4)}
+.fsfeed{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-3)}
+.fse{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:var(--sp-2);align-items:start}
+.fse .fsg{display:flex;color:var(--ds-fg-muted)} .fse .fsg svg{animation:none}  /* a past dispatch: the working glyph, still */ .fse.err .fsg{color:var(--ds-status-crashed-fg)}
+.fse .fsb{min-width:0;display:flex;flex-direction:column;gap:2px}
+.fse .fss{font:var(--ds-type-body);color:var(--ds-fg-default);overflow-wrap:anywhere}
+.fse .fsd{font:var(--ds-type-caption);color:var(--ds-fg-muted);overflow-wrap:anywhere}
+.fse .fsm,.fse .fswhen{font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
+.fse .fswhen{padding-top:1px;white-space:nowrap}
+.fse .fswsl{align-self:flex-start;border:0;padding:0;background:none;font:var(--ds-type-caption);font-weight:600;color:var(--ds-fg-muted);border-radius:var(--ds-radius-xs)} .fse .fswsl:hover{color:var(--ds-fg-default)}
 .pill.solid.needs{background:var(--ds-status-needs-solid);color:var(--ds-status-needs-on-solid)}
 .pill.solid.crashed{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid)}
-.fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--text3)}
-.fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
-.fsempty .ehx{color:var(--faint)}
-.fsempty h2{margin:0;font:var(--ds-type-title-sm);color:var(--text)}
-.fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body);color:var(--text3)}
-.fsempty .btn{margin-top:var(--sp-2)}
-.fslog{width:420px;flex-shrink:0;min-height:0;display:flex;flex-direction:column;background:var(--bar);border-left:1px solid var(--hair)}
-.fsv.narrow .fslog{width:auto;border-left:0;border-top:1px solid var(--hair)}
-.fsph{display:flex;flex-direction:column;gap:2px;padding:var(--sp-3) var(--sp-4) var(--sp-2)}
-.fspt{display:flex;align-items:center;gap:var(--sp-2)}
-.fsph h3{flex:1;min-width:0;margin:0;font:var(--ds-type-title-sm);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fsph .muted{font:var(--ds-type-label);color:var(--text3);font-variant-numeric:tabular-nums}
-.fstiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);padding:0 var(--sp-4) var(--sp-3)}
-.fstile{display:flex;flex-direction:column;gap:2px;padding:var(--sp-2);border-radius:var(--r-1);background:var(--fill)}
-.fstile .v{font:var(--ds-type-strong);color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}
-.fstile .k{font:var(--ds-type-caption);color:var(--text3)}
-.fsfilt{padding:0 var(--sp-4) var(--sp-2)}
-.fskept{margin:calc(-1 * var(--sp-2)) var(--sp-4) var(--sp-3);font:var(--ds-type-caption);color:var(--text3)}
-.fspb{flex:1;min-height:0;overflow:auto;padding:0 var(--sp-4) var(--sp-3)}
-.fspf{display:flex;justify-content:flex-end;padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--hair)}
 .btn.quiet{background:none;color:var(--text2)} .btn.quiet:hover:not(:disabled){background:var(--fill);color:var(--text)}
-.fsfeed{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-1)}
-.fse{display:grid;grid-template-columns:28px 16px minmax(0,1fr) auto;gap:var(--sp-2);align-items:start;padding:var(--sp-1) 0;font:var(--ds-type-label)}
-.fse .fswhen{color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
-.fse .fsg{display:flex;padding-top:1px;color:var(--text3)} .fse .fsg svg{animation:none}  /* a past dispatch: the working glyph, still */ .fse.err .fsg{color:var(--ds-status-crashed-fg)}
-.fse .fsb{min-width:0;display:flex;flex-direction:column;gap:2px}
-.fse .fss{color:var(--text);overflow-wrap:anywhere}
-.fse .fsd{font:var(--ds-type-caption);color:var(--text2);overflow-wrap:anywhere}
-.fse .fsm{font:var(--ds-type-caption);color:var(--text3)}
-.fse .fsdur{color:var(--text3);font-variant-numeric:tabular-nums;white-space:nowrap}
-.fse .fswsl{align-self:flex-start;border:0;padding:0;background:none;font:var(--ds-type-caption);font-weight:600;color:var(--text2);border-radius:var(--r-0)} .fse .fswsl:hover{color:var(--text)}
 body.parkhot #park .dslot.target .sock polygon{fill:var(--fill-hover)}
 .dslot.more{color:var(--text2);font-size:var(--fs-2);font-weight:600;height:24px}
 
@@ -1951,7 +1962,7 @@ function topBar(){
 function fsSegName(){ const n = fsPucks().length, w = fsPucks().filter(fsNeeds).length; return (n ? `Full send, ${n} driving` : "Full send") + (w ? `, ${w} need${w === 1 ? "s" : ""} you` : "") }  // its name when narrow hides the word
 function fsSegLabel(){  // the Full send segment: its bolt, its name and how many Chief is driving
   const n = fsPucks().length, w = fsPucks().filter(fsNeeds).length;  // one asking you: the count turns into the needs badge, as the title's
-  return [icon("bolt", 14), h("span", {class:"sl"}, "Full send"), n ? h("span", {class: "fsn" + (w ? " needs" : ""), title: w ? `${w} need${w === 1 ? "s" : ""} you` : null}, String(w || n)) : null];
+  return [icon("bolt", 14), h("span", {class:"sl"}, "Full send"), n ? h("span", {class: "fsn" + (w ? " asks" : ""), title: w ? `${w} need${w === 1 ? "s" : ""} you` : null}, String(w || n)) : null];
 }
 function palButton(){
   const b = h("button", {type:"button", id:"pal-btn", class:"pal-btn", title:"Command Palette  ⌘J", "aria-label":"Command Palette"});
@@ -2333,54 +2344,63 @@ function modelLabel(id){  // claude-opus-5-5 → Opus 5.5, gpt-6-astra → GPT 6
   }
   return out.join(" ") || String(id);
 }
-function fsEntry(e, ws){  // one line of a full-send log: when, what kind, what happened, who did it, how long it took
-  const bad = e.ok === false, g = bad ? "crashed-fill" : Object.hasOwn(FS_GLYPH, e.kind) ? FS_GLYPH[e.kind] : "done";
+function fsEntry(e, ws){  // one line of a full-send log: what happened, who did it and how long it took, then when
+  const bad = e.ok === false, g = bad ? "crashed" : Object.hasOwn(FS_GLYPH, e.kind) ? FS_GLYPH[e.kind] : "done";
   const when = num(e.ts) ? ago(Math.max(0, Date.now() / 1000 - num(e.ts)) / 3600) : "";
   const p = e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
   const meta = [e.agent ? (Object.hasOwn(HARNESS, e.agent) ? HARNESS[e.agent] : String(e.agent)) : null, e.model ? modelLabel(e.model) : null,
     e.effort ? String(e.effort) : null, p != null ? `${p}% sure` : null, e.step ? STEP_NAMES[e.step] || String(e.step) : null].filter(Boolean);
+  const d = e.secs != null && isFinite(Number(e.secs)) ? dur(e.secs) : "";
   return h("li", {class: "fse" + (bad ? " err" : ""), "data-kind": String(e.kind || "")},
-    h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when),
-    h("span", {class: "fsg", "aria-hidden": "true"}, icon(g, 14, "")),
+    h("span", {class: "fsg", "aria-hidden": "true"}, icon(g, 16, "")),
     h("div", {class: "fsb"},
       ws ? h("button", {type: "button", class: "fswsl", title: `Show ${ws}'s log`, onclick: () => fsSelect(ws)}, ws) : null,
       h("div", {class: "fss"}, short(e.summary || e.kind || "event", 200)),
       e.detail ? h("div", {class: "fsd"}, short(e.detail, 140)) : null,
-      meta.length ? h("div", {class: "fsm"}, meta.join(" · ")) : null),
-    h("span", {class: "fsdur"}, e.secs != null && isFinite(Number(e.secs)) ? dur(e.secs) : ""));
+      meta.length || d ? h("div", {class: "fsm"}, meta.join(" · "), d && meta.length ? " · " : null, d ? h("span", {class: "fsdur"}, `took ${d}`) : null) : null),
+    h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when));
 }
 function fsSelect(name){ ui.fsSel = name; renderMain(); document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true}) }
-function fsPill(p){  // the step it's on: needs you solid, working tinted, waiting neutral (DESIGN.md §10.5), never colour alone
-  const a = p.agent || {};
-  if (asking(p) || p.state === "needs") return h("span", {class: "pill solid needs"}, icon("needs-fill", 12, "pg"), a.state === "waiting" ? "Answer" : "Needs you");
-  if (p.state === "crashed") return h("span", {class: "pill solid crashed"}, icon("crashed-fill", 12, "pg"), "Crashed");
-  if (p.state === "raised") return statusPill("yellow", "Your move");
-  if (p.state === "working" || a.state === "working") return statusPill("blue", a.state === "working" && a.type ? agentMeta(a.type).name : HEXSUB[p.step] || STEP_NAMES[p.step] || "Working");
-  return p.state === "queued" ? statusPill("gray", "Queued") : statusPill("purple", p.state === "done" ? "Done" : "Waiting");
+function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, class, label]
+  if (asking(p) || p.state === "needs") return ["needs-fill", "needs", "Needs you"];
+  if (p.state === "crashed") return ["crashed-fill", "crashed", "Crashed"];
+  if (p.state === "raised") return ["your-move", "your-move", "Your move"];
+  if (p.state === "done") return ["done", "done", "Done"];
+  if (p.state === "working" || p.agent.state === "working") return ["working", "working", "Working"];
+  return p.state === "queued" ? ["queued", "queued", "Queued"] : ["waiting", "waiting", "Waiting"];
 }
-const fsMark = (name, label, cls) => h("span", {class: "fsmk " + cls, role: "img", "aria-label": label, title: label}, icon(name, 14, ""));
-function fsAnswer(p){  // it waits on you: its agent's question opens the answer sheet; Chief's own (a ping) or a crash opens its page, as its hex does
+function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's latest move, else what the scan says
+  if (asking(p) && p.agent.last) return short(p.agent.last, 200);
+  if (p.asked) return short(p.why, 200);
+  const e = newest(arr(p.activity))[0];
+  return short(e ? e.summary || e.kind : sayOf(p), 200);
+}
+function fsAnswer(p, primary){  // it waits on you: its agent's question opens the answer sheet; Chief's own (a ping) or a crash opens its page, as its hex does
   const sheet = asking(p), l = sheet || p.asked ? "Answer" : askLabel(p);
-  return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn fsans", "aria-label": `${l} ${p.name}`,
+  return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`,
     onclick: e => { e.stopPropagation(); if (sheet) openAnswer(p.name); else openPage(p.name) }}, l);
 }
-function fsRow(p, cols){
-  const sel = ui.fsSel === p.name, steps = arr(p.steps), {i} = stepsOf(p), done = p.state === "done";
-  const cur = done ? steps.length : Math.min(i, steps.length - 1);  // off its lifecycle (a step it doesn't list, or past the end) and not done: the pill takes its last step, never all done
-  const name = k => STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "));
-  const cells = !cols.length || !steps.length ? [h("td", {class: "fsstep", colspan: Math.max(1, cols.length)}, fsPill(p))]
-    : cols.map(k => { const j = steps.indexOf(k);
-      return h("td", {class: "fsstep"}, j < 0 ? null : j < cur ? fsMark("done", `${name(k)}: done`, "ok") : j === cur ? fsPill(p) : fsMark("queued", `${name(k)}: not yet`, "later")) });
-  const nav = e => {  // ↑/↓ between rows, Return or Space opens its log
+function fsRow(p, primary){
+  const sel = ui.fsSel === p.name, steps = arr(p.steps), n = steps.length, {i} = stepsOf(p), done = p.state === "done", g = fsGlyph(p), now = fsNow(p);
+  const cur = done ? n : Math.min(i, n - 1);  // off its lifecycle (a step it doesn't list, or past the end) and not done: its last step is current, never all done
+  const step = done ? "Done" : STEP_NAMES[p.step] || STEP_GOALS[p.step] || cap(String(p.step || "").replace(/_/g, " "));
+  const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
+  const nav = e => {  // ↑/↓ between rows (across the sections), Return or Space opens its log
     if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fsSelect(p.name) }
-    else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); (e.key === "ArrowDown" ? e.currentTarget.nextElementSibling : e.currentTarget.previousElementSibling)?.focus() }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); const rs = [...document.querySelectorAll(".fsrow")], k = rs.indexOf(e.currentTarget); rs[k + (e.key === "ArrowDown" ? 1 : -1)]?.focus() }
   };
-  return h("tr", {id: "fs-" + cssId(p.name), class: sel ? "sel" : null, tabindex: "0", "aria-current": sel ? "true" : null, "data-fs": p.name, onclick: () => fsSelect(p.name), onkeydown: nav},
-    h("td", {}, h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null)),
-    ...cells,
-    h("td", {class: "fsact"}, fsNeeds(p) ? fsAnswer(p) : null, h("button", {type: "button", id: "fsret-" + cssId(p.name), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
-      onclick: e => { e.stopPropagation(); fullSend([p.name], false) }}, icon("undo", 14))));
+  return h("div", {id: "fs-" + cssId(p.name), class: "fsrow" + (sel ? " sel" : "") + (fsNeeds(p) ? " asks" : ""), tabindex: "0", "aria-current": sel ? "true" : null, "data-fs": p.name,
+      onclick: () => fsSelect(p.name), onkeydown: nav},
+    h("span", {class: "fsgl s-" + g[1], role: "img", "aria-label": g[2], title: g[2]}, icon(g[0], 16, "")),
+    h("div", {class: "fsws"}, h("b", {title: p.name}, p.name), fsWhere(p) ? h("span", {class: "muted"}, fsWhere(p)) : null),
+    h("span", {class: "fsnow", title: now}, now),
+    h("div", {class: "fslc"}, n ? h("div", {class: "fsseg", "aria-hidden": "true"}, steps.map((_, k) => h("span", {class: k < cur ? "d" : k === cur ? "c s-" + g[1] : null}))) : null,
+      (t => h("small", {title: t}, t))(n && !done ? `${step} · ${cur + 1} of ${n}` : step)),
+    h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
+    h("div", {class: "fsact"}, fsNeeds(p) ? fsAnswer(p, primary) : null,
+      h("button", {type: "button", id: "fsret-" + cssId(p.name), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
+        onclick: e => { e.stopPropagation(); fullSend([p.name], false) }}, icon("undo", 16))));
 }
 function fsPanel(all){  // the selected workspace's log, or Chief's latest moves across all of them
   const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
@@ -2393,47 +2413,42 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
   const acts = arr(p.activity).filter(e => e && typeof e === "object"), of = k => acts.filter(e => e.kind === k);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
+  const ask = asking(p) && p.agent.last ? p.agent.last : p.asked ? p.why : "";
   const tile = (k, v) => h("div", {class: "fstile"}, h("span", {class: "v"}, v), h("span", {class: "k"}, k));
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all";
   return h("aside", {class: "fslog", "aria-label": `${p.name} log`},
     h("div", {class: "fsph"}, h("div", {class: "fspt"}, h("h3", {title: p.name}, p.name),
-        h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 14))),
+        h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false)}, icon("undo", 14), "Return to the board"),
+        h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))),
       h("span", {class: "muted"}, meta)),
+    ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
     h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
       tile("Chief's calls", String(of("decided").length)), tile("Retries", String(of("attempt").length))),
     arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
     h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
       h("button", {type: "button", id: "fsf-" + k, "aria-pressed": String(f === k), "data-f": k, onclick: () => { ui.fsFilter = k; renderMain() }}, t)))),
     h("div", {class: "fspb"}, activityLogEl(p, {items: newest(acts.filter(FS_FILTER[f][1])), rich: true, label: `${p.name} log`,
-      empty: f === "all" ? "Nothing yet. Chief's moves on this workspace show up here." : "Nothing of this kind yet."})),
-    h("div", {class: "fspf"}, h("button", {type: "button", id: "fs-pret", class: "btn quiet", onclick: () => fullSend([p.name], false)}, icon("undo", 14), "Return to the board")));
-}
-function fsCols(ps){  // the union of their lifecycles, each in its own order: a step not placed yet goes before the next one of its list that is
-  const cols = [];
-  for (const p of ps) { const l = arr(p.steps);
-    l.forEach((k, j) => { if (cols.includes(k)) return; const nx = l.slice(j + 1).find(m => cols.includes(m)); nx ? cols.splice(cols.indexOf(nx), 0, k) : cols.push(k) }) }
-  return cols;
+      empty: f === "all" ? "Nothing yet. Chief's moves on this workspace show up here." : "Nothing of this kind yet."})));
 }
 function renderFullSend(main){
-  const all = fsPucks(), ps = all.filter(matches), conf = fsConf();
+  const all = fsPucks(), ps = all.filter(matches), conf = fsConf(), merged = fsMergedToday(all);
   if (ui.fsSel && !all.some(p => p.name === ui.fsSel)) ui.fsSel = null;
   const narrow = main.clientWidth < 760;
   main.classList.add(narrow ? "fsnarrow" : "fsmode");
-  const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"), h("span", {class: "muted"}, all.length ? `${all.length} driving` : "None driving"), h("span", {class: "sp"}),
-    h("button", {type: "button", id: "fs-model", class: "btn fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
-      icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label)), icon("chevron-down", 12)));
+  const head = h("div", {class: "fshead"}, h("h2", {}, "Full send"),
+    h("span", {class: "muted"}, all.length ? `${all.length} driving` + (merged ? ` · ${merged} merged today` : "") : "None driving"), h("span", {class: "sp"}),
+    h("button", {type: "button", id: "fs-model", class: "btn quiet sm fschip", title: "The model Chief drives full send with. Change it in Settings", onclick: () => post({cmd: "fullsend", op: "settings"})},
+      icon("spark", 14), h("span", {}, String(conf.label || FS_DEFAULT.label))));
   if (!all.length) return main.append(h("div", {class: "fsv"}, h("div", {class: "fsmain"}, head,
     h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
-      h("p", {}, "Drag a workspace onto the Full send box to hand it to Chief."),
+      h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
       h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
-  const cols = fsCols(all);
-  const label = k => STEP_GOALS[k] || STEP_NAMES[k] || cap(String(k).replace(/_/g, " "));  // what each step achieves: a check under it reads "done"
-  const table = h("table", {class: "fstab", "aria-label": "Workspaces in full send"},
-    h("thead", {}, h("tr", {}, h("th", {}, "Workspace"), ...(cols.length ? cols.map(k => h("th", {class: "fsstep"}, label(k))) : [h("th", {class: "fsstep"}, "Step")]),
-      h("th", {}, h("span", {class: "vh"}, "Actions")))),
-    h("tbody", {}, ps.map(p => fsRow(p, cols))));
+  const need = ps.filter(fsNeeds), rest = ps.filter(p => !fsNeeds(p));
+  const sec = (t, xs, row) => xs.length ? h("section", {class: "fssec", "aria-label": t}, h("h3", {}, t, h("span", {}, String(xs.length))), xs.map(row)) : null;
   main.append(h("div", {class: "fsv" + (narrow ? " narrow" : ""), "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
-    h("div", {class: "fsmain"}, head, h("div", {class: "fstw"}, table, ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
+    h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
+      sec("Needs you", need, (p, k) => fsRow(p, k === 0)), sec("Driving", rest, p => fsRow(p, false)),  // the first that needs you holds the view's one primary (§10.7)
+      ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
 }
 /* ---------- the workspace page: fixed parts, plus the designer's Insights slot (≤3 tiles + 1 wide panel) ---------- */
