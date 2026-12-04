@@ -135,10 +135,10 @@ radius:                                  # the "precise" family: tight, concentr
 
 elevation:   # one light source straight above; layered and translucent; never animated
   "0": none
-  "1":       # cards on hover, the dragged item
+  "1":       # cards on hover
     light: "0 0 0 1px oklch(0.235 0 0 / .06), 0 1px 2px -1px oklch(0.235 0 0 / .08), 0 2px 4px oklch(0.235 0 0 / .05)"
     dark:  "0 0 0 1px oklch(1 0 0 / .06), 0 1px 2px oklch(0 0 0 / .4), inset 0 1px 0 oklch(1 0 0 / .04)"
-  "2":       # menus, hover cards, tooltips, toasts
+  "2":       # menus, hover cards, tooltips, toasts, a lifted (dragged) tab
     light: "0 0 0 1px oklch(0.235 0 0 / .07), 0 2px 4px oklch(0.235 0 0 / .06), 0 8px 16px -4px oklch(0.235 0 0 / .10)"
     dark:  "0 0 0 1px oklch(1 0 0 / .08), 0 4px 8px oklch(0 0 0 / .35), 0 12px 24px -6px oklch(0 0 0 / .45), inset 0 1px 0 oklch(1 0 0 / .05)"
   "3":       # sheets, dialogs, the palette
@@ -394,8 +394,8 @@ Only use semantic tokens in UI code: `bg.*`, `element.*`, `border.*`, `fg.*`, `a
   | Level | Role |
   |---|---|
   | 0 | the content plane |
-  | 1 | a hovered card, a dragged item |
-  | 2 | menus, hover cards, tooltips, toasts |
+  | 1 | a hovered card |
+  | 2 | menus, hover cards, tooltips, toasts, a lifted (dragged) tab |
   | 3 | sheets, dialogs, the palette |
 
   Shadows are layered and translucent from one light source, with a 1px ring built in. In dark mode, height comes mostly from lighter surfaces plus an inner top highlight.
@@ -623,7 +623,7 @@ Each recipe lists its tokens, sizes and every state. **R** rest Â· **H** hover Â
   - F: ring.
   - Busy: a 12 working glyph replaces the icon. Needs: the needs glyph, solid.
 - **Close button:** a 16 quiet icon button. It shows on hover, on focus and on the active tab.
-- **Dragging:** the dragged tab gets elevation 1. Tabs reorder instantly, with no slide.
+- **Dragging:** past 4px a press becomes a drag and opens the tab. The tab lifts (3px up, scale 1.04, elevation 2) and follows the pointer 1:1, up to 12px past either end of the strip. The others slide aside at `fast`/`out`, and a sunken well (`bg.sunken`, radius `sm`, an inset shadow in `elevation.scrim`) marks where it will land. Nothing is reordered until the drop, which glides the tab into the well at `fast`/`out` as it settles. Esc, an overlay opening or the window losing focus puts everything back. Near an edge of an overflowing strip, the strip scrolls. Reduced motion: no slide, it cuts.
 
 ### 10.7 Cards and panels
 - **Card:** `bg.surface`, radius `md`, 12 padding, 1px `border.subtle` (light uses the elevation-1 ring instead). Only an interactive card has hover: `border.hover` in light, `element.rest` tint in dark, and the cursor stays default. No lift on hover in dense grids. Selected is `accent.subtle` plus a 1px `accent.ring` border. Focus is a ring.
