@@ -86,9 +86,14 @@ def member(path=None, card=None, wid=None, branch=None):
     return hit if hit and _same(hit, wid, branch) else None
 
 
+def entry(row):
+    """A scan row's (or puck's) member entry, or None when it isn't in full send."""
+    return member(row.get("path"), row.get("card"), row.get("id"), _branch(row))
+
+
 def is_member(row):
     """A scan row (or puck) is in full send."""
-    return member(row.get("path"), row.get("card"), row.get("id"), _branch(row)) is not None
+    return entry(row) is not None
 
 
 def _branch(row):

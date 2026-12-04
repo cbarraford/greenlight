@@ -964,6 +964,7 @@ def throttle_hold(r, card, exhausted=()):
         ": background dispatch waits, leaving the headroom to you"
 
 
+_TICK_RECORDS: list = []  # plan_tick's one read of the user's answers (parked()), for the plan() under it
 _REPLAN_CAP: list[tuple[int, str]] = []  # act's re-plan of one row: the (launches left, why) it already counted across the whole fleet
 
 
@@ -975,6 +976,66 @@ def _note_fleet_cap(acts, why, rows, cards):
                    cap=OPTS.get("max_concurrent_agents"), held=held)
 
 
+def fork_answer(v, records):
+    """The user's answer to a fork verdict's question, given since it was asked, or None."""
+    return next((d for d in records if v.get("ping_key") and d.get("key") == v["ping_key"]
+                 and d.get("answered") and d["answered"] >= v.get("ts", 0)), None)
+
+
+def stale_for_full_send(r, cached, answered):
+    """The fork verdict is judged again by the full-send model: an unanswered 'ask the user' that another model made before
+    the workspace joined full send. Never one the user answered, a rule's verdict (an interrupted launch, or "judged X
+    didn't move it either"), or a non-agent step's gate. Once: the new one
+    is marked rejudged (it keeps the question's key and time, so an answer to it still counts)."""
+    if (not cached or cached.get("choice") != FORK[-1] or answered or cached.get("provider") == "rule"
+            or cached.get("awaiting_nonagent") or cached.get("rejudged")):
+        return False
+    m = fullsend.entry(r)
+    return bool(m) and (cached.get("ts") or 0) < (m.get("since") or 0)
+
+
+REJUDGE_TRIES, REJUDGE_EVERY = 6, 600  # a full-send model that's down: tried every 10 min, then (~1 h) the question stays yours
+
+
+def rejudged(stale, v, ans):
+    """The full-send model's verdict on a stale question, keeping the question's key and time (answers to it still count);
+    None when the model didn't answer (an error, the local fallback): the one re-judge isn't spent, the next tick retries."""
+    if str(ans.get("provider") or "local").startswith(("local", "decide error")):
+        return None
+    v = v | {"rejudged": True, "ts": stale.get("ts") or v["ts"]}
+    pk = stale.get("ping_key")
+    if pk and (v["choice"] != FORK[-1] or pk in greenlight.pinged()):  # acting: a late answer to it still counts; unsure:
+        v |= {"ping_key": pk, "done": v["choice"] == FORK[-1]}          # the open question stays the one
+    return v  # unsure and its question's gone: asked under a new key, as _ping skips a key sent in the last day
+
+
+def given_back(stale, fails):
+    """A stale verdict after a failed re-judge: counted, and after REJUDGE_TRIES the question is the user's again (asked
+    under a new key if its own isn't open)."""
+    v = stale | {"rejudge_fails": fails, "rejudge_at": int(time.time()), "rejudged": fails >= REJUDGE_TRIES}
+    if fails >= REJUDGE_TRIES and stale.get("ping_key") not in greenlight.pinged():
+        v = {k: x for k, x in v.items() if k != "ping_key"} | {"done": False}
+    return v
+
+
+def left_it(v):
+    """The user answered a re-judged verdict's question with anything but 'dispatch again' since the plan: theirs stands."""
+    ans = fork_answer(v, ws_state.decision_records()) if v and v.get("rejudged") else None
+    return bool(ans and ans.get("choice") != 0)
+
+
+def parked(r, cards, records):
+    """An agent row parked on its 'ask the user' fork (asked, not released by an answer, not up for a full-send re-judge):
+    it waits on the user, so its owed verifier isn't verifying anything a sibling should wait for."""
+    if not r.get("card"):
+        return False
+    v = ((cards.get(r["card"]) or ws_state.load(r["card"])).get("forks") or {}).get(sig(r)) or {}
+    if not (v.get("done") and v.get("choice") == FORK[-1]):
+        return False
+    answered = fork_answer(v, records)
+    return not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
+
+
 def plan_tick(rows, cards, judge=True, peers=None):
     """plan() with the overlap radar (conflict_radar.py): a dispatch whose hunk-conflict sibling is merging or verifying
     waits (marked on its row, so act()'s one-row re-plan keeps it), and overlapping siblings act further-along first.
@@ -982,16 +1043,25 @@ def plan_tick(rows, cards, judge=True, peers=None):
     pool = peers if peers is not None else rows
     held_ids = {r["id"] for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "greenlight"
                 and conflict_radar.merging_cmd((r.get("next") or {}).get("cmd")) and held(r)}
+    recs = None  # one read of the user's answers for the whole plan: a mid-tick answer counts for every row next tick
+    owed = [r for r in pool if r.get("id") and (r.get("next") or {}).get("owner") == "agent" and conflict_radar.landing(r) == "verifying"]
+    if owed:  # a verifier owed to a row that's waiting on the user lands nothing: its siblings don't wait behind it
+        recs = ws_state.decision_records()
+        held_ids |= {r["id"] for r in owed if parked(r, cards, recs)}
     deferred = conflict_radar.deferrals(pool, greenlight.CONFIG, held_ids=held_ids)
     for r in rows:
         r["_deferred"] = deferred.get(r.get("id"), "")
     ordered = conflict_radar.order_rows(rows)
-    return conflict_radar.order_acts(plan(ordered, cards, judge), rows)
+    _TICK_RECORDS.append(recs)
+    try:
+        return conflict_radar.order_acts(plan(ordered, cards, judge), rows)
+    finally:
+        _TICK_RECORDS.pop()
 
 
 def plan(rows, cards, judge=True):
     """[{ws, do, ...}]: what this tick does, in order. judge=False: forks are reported, not sent to decide.py."""
-    acts, n, records = [], 0, None
+    acts, n, records = [], 0, _TICK_RECORDS[-1] if _TICK_RECORDS else None
     rows = keyed(rows, migrate=False)
     limit, limit_why = _REPLAN_CAP[-1] if _REPLAN_CAP else dispatch_cap(rows, cards)
     for r in rows:
@@ -1088,16 +1158,25 @@ def plan(rows, cards, judge=True):
             cached = card["forks"].get(s)
             if cached and cached.get("ping_key") and records is None:
                 records = ws_state.decision_records()
-            answered = next((d for d in records or [] if cached and d.get("key") == cached.get("ping_key")
-                             and d.get("answered", 0) and d["answered"] >= cached.get("ts", 0)), None)
+            answered = fork_answer(cached, records or []) if cached else None
             if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
                 cached = {**cached, "choice": FORK[0], "provider": "user", "done": False, "why": "the user chose dispatch again"}
             latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
             if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
                 why = f"greenlight's judged '{cached['choice']}' didn't move it either"  # never a silent stall
                 cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "ts": int(time.time())}
+            if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
+                cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}  # before it launched
+                if judge:
+                    set_fork(r["card"], s, cached, ws_state.fork_token(card))
+            stale = None
+            if stale_for_full_send(r, cached, answered):  # joined full send since: its model judges it, with the first why
+                stale, why, cached = cached, cached.get("why") or why, None
             if not judge and not cached:
                 act(do="fork", sig=s, why=why)
+                continue
+            if stale and time.time() - stale.get("rejudge_at", 0) < REJUDGE_EVERY:
+                act(do="skip", why="the full-send model didn't answer; it's asked again in a few minutes")
                 continue
             if not cached:
                 state = {"workspace": r["name"], "step": nxt["step"], "owner": nxt["owner"], "action": nxt["action"],
@@ -1108,6 +1187,11 @@ def plan(rows, cards, judge=True):
                 low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
                           "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
+                if stale and (cached := rejudged(stale, cached, ans)) is None:  # counted, so a model that's down isn't asked forever
+                    fails = stale.get("rejudge_fails", 0) + 1
+                    set_fork(r["card"], s, given_back(stale, fails), ws_state.fork_token(card))
+                    act(do="skip", why=f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open")
+                    continue
                 if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
                     act(do="skip", why="card changed while judging; retry from the current situation")
                     continue
@@ -1894,6 +1978,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                         continue
                 if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
                     return [f"left {name}: a newly linked workspace has an active agent for this MR"]
+        if left_it(v):  # before a local gate, a tryout or a docs fast-track can act on the re-judge
+            return [f"left {name}: the user left it"]
         gate = None
         tryout_failed: list[str] = []
         if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
@@ -1911,7 +1997,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 elif (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
                       or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
                     pass
-                elif prebake.get("pure_docs") and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
+                elif prebake.get("pure_docs") and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
                     return fast
                 else:
                     r = {**r, "_tryout_prebake": pb}
@@ -1924,6 +2010,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
             return [f"left {name}: workspace goal or link changed before launch"]
         if active_agent_blocks(latest, r, rate_limit_handoff):
             return [f"left {name}: an agent started before launch"]
+        if left_it(v):  # again: a tryout pre-bake can take minutes
+            return [f"left {name}: the user left it"]
         assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))  # durable intent before launch
         if assignment is False:
             return [f"left {name}: card assignment changed before launch"]
@@ -1941,6 +2029,8 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
                 if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
                     done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
                     return done
+                if v and v.get("rejudged") and (old := v.get("ping_key")) and old in greenlight.pinged():
+                    greenlight.resolve(old, "full send: its model judged it again and acted")
                 if gate:
                     log({"ws": name, "mr": ref, "did": "local gate failed before verifier", "ok": False})
                     ws_state.record_activity(key, f"Local gate {gate['failed']['name']} failed; builder fixes before the verifier",

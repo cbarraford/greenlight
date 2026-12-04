@@ -359,6 +359,52 @@ def test_orchestrator_plan_defers_and_orders(gl_home):
         assert orchestrate.plan_tick([low], {}, judge=False)[0]["do"] == "dispatch"  # without peers the sibling is unseen
 
 
+def test_a_sibling_parked_on_the_user_holds_no_one(gl_home):
+    """A sibling owed a verifier (step verified, no agent) that asked the user and got no answer isn't verifying: its
+    hunk-conflict sibling isn't deferred behind it. Answered 'dispatch again', its verifier is on the way: the deferral holds."""
+    import greenlight
+    import orchestrate
+    ver = row("ver", "/nonexistent", 1, step="verified", at="4.1", overlaps=[overlap("low")])
+    low = row("low", "/nonexistent", 2, at="2.1", overlaps=[overlap("ver")])
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}):
+        assert orchestrate.plan_tick([ver, low], {}, judge=False)[-1]["why"].startswith("deferred: hunk conflict with sibling ver")
+        c = ws_state.load("ver")
+        c["forks"][orchestrate.sig(ver)] = {"choice": "ask the user", "provider": "rule", "ts": 100, "done": True, "ping_key": "@stuck:ver:q"}
+        ws_state.save(c)
+        acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
+        assert acts["low"]["do"] == "dispatch" and acts["ver"]["do"] == "fork"
+        with mock.patch.object(ws_state, "decision_records", lambda: [{"key": "@stuck:ver:q", "answered": 200, "choice": 0}]):
+            acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
+        assert acts["low"]["why"].startswith("deferred: hunk conflict with sibling ver")
+        # a model's question from before ver joined full send: its model judges it this tick, so low still waits
+        import fullsend
+        c["forks"][orchestrate.sig(ver)] |= {"provider": "haiku"}
+        ws_state.save(c)
+        fullsend.set_member(ver["path"], "ver", "ver", True, wid="id-ver", branch="ver")
+        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["why"].startswith("deferred: hunk")
+        c["forks"][orchestrate.sig(ver)] |= {"rejudge_fails": 1}  # one model blip: it may still dispatch, low still waits
+        ws_state.save(c)
+        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["why"].startswith("deferred: hunk")
+        c["forks"][orchestrate.sig(ver)] |= {"rejudge_fails": orchestrate.REJUDGE_TRIES, "rejudged": True}  # given back to the user
+        ws_state.save(c)
+        assert {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}["low"]["do"] == "dispatch"
+
+def test_one_read_of_the_answers_per_plan(gl_home):
+    """parked() and plan() see the same answers: a reply landing mid-plan can't both release low and launch ver's verifier."""
+    import greenlight
+    import orchestrate
+    ver = row("ver", "/nonexistent", 1, step="verified", at="4.1", overlaps=[overlap("low")])
+    low = row("low", "/nonexistent", 2, at="2.1", overlaps=[overlap("ver")])
+    c = ws_state.load("ver")
+    c["forks"][orchestrate.sig(ver)] = {"choice": "ask the user", "provider": "rule", "ts": 100, "done": True, "ping_key": "@stuck:ver:q"}
+    ws_state.save(c)
+    later = [{"key": "@stuck:ver:q", "answered": 200, "choice": 0}]
+    reads = iter([[]])  # unanswered at the first read, "dispatch again" by any later one
+    with mock.patch.object(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"]}), \
+            mock.patch.object(ws_state, "decision_records", lambda: next(reads, later)):
+        acts = {a["ws"]: a for a in orchestrate.plan_tick([ver, low], {}, judge=False)}
+    assert acts["low"]["do"] == "dispatch" and acts["ver"]["verdict"]["choice"] == "ask the user"
+
 def test_parse_hunks_binary_and_malformed_recovery(repo):
     diff = "\n".join([
         "diff --git a/trunc.py b/trunc.py", "--- a/trunc.py", "+++ b/trunc.py", "@@ -1,3 +1,3 @@", "-only-one",
