@@ -922,13 +922,15 @@ assert code == 3 and out.startswith("BLOCKED SafeToPublish (no_secrets_or_pii, p
 # merge <path>: the scanned row's head; --escalate pings a block
 (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"name": "feat", "path": wt, "project": "octo/x", "goal": "Merge #1",
                                                                   "mr": {"sha": sha, "target_branch": "main", "iid": 1}}]}))
-assert cli("merge", wt)[0] == 0 and cli("merge", "/nope")[0] == 4
+with mock.patch.object(greenlight, "_trigger_verify_microtick") as wake:  # a pass wakes the merge it held, not the next tick
+    assert cli("merge", wt)[0] == 0 and cli("merge", "/nope")[0] == 4
+assert wake.call_args.args == ("octo/x", 1) and wake.call_args.kwargs == {"workspace": wt, "reason": "mr"}, wake.call_args
 Path(wt, "app.py").write_text("x = 3\n"); g("commit", "-qam", "more"); sha2 = g("rev-parse", "HEAD")
 (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"name": "feat2", "path": wt, "project": "octo/x", "goal": "Merge #2", "mr": {"sha": sha2, "target_branch": "main"}}]}))
 ans[Q["diff_matches_goal"]] = {"value": False, "prob": 0.05, "provider": "jev"}
-with mock.patch.object(greenlight, "ping") as pg:
+with mock.patch.object(greenlight, "ping") as pg, mock.patch.object(greenlight, "_trigger_verify_microtick") as wake:
     code, out = cli("merge", wt, "--escalate")
-assert code == 3 and json.loads(out)["failed"][0]["contract"] == "NoScopeCreep" and pg.call_count == 1
+assert code == 3 and json.loads(out)["failed"][0]["contract"] == "NoScopeCreep" and pg.call_count == 1 and not wake.called
 ans.clear()
 # merge --req: the scan's spec, before last.json has the row; the spec file and the lock are cleaned up
 rq = audit.state_dir() / "r.req.json"

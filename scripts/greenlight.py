@@ -1344,16 +1344,17 @@ def _workspace_path_for_mr(project, iid, workspace=""):
     return str(_mr_row(project, iid).get("path") or "")
 
 
-def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
-    """Queue an immediate non-blocking microtick after recording a verification verdict so the PR advances right away."""
+def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="verify"):
+    """Queue an immediate non-blocking microtick after recording a verification verdict so the PR advances right away.
+    reason "mr": a background merge audit passed (audit.py merge), so the merge it held goes now, not at the next tick."""
     ws_path = _workspace_path_for_mr(project, iid, workspace)
     if not ws_path:
         return False
     try:
         import microtick  # noqa: PLC0415
-        if microtick.config().get("verify") is False:
+        if microtick.config().get(reason) is False:
             return False
-        rec = microtick.enqueue(ws_path, reason="verify", blocking=False, immediate=True)
+        rec = microtick.enqueue(ws_path, reason=reason, blocking=False, immediate=True)
         if not rec:
             return False
         if not spawn or os.environ.get("GREENLIGHT_NO_MICROTICK") or os.environ.get("PYTEST_CURRENT_TEST"):
@@ -1367,7 +1368,7 @@ def _trigger_verify_microtick(project, iid, workspace="", spawn=True):
                 start_new_session=True,
             )
             status = "started"
-        diag.event("microtick", op="spawn", reason="verify", status=status)  # whether a drain was started at all
+        diag.event("microtick", op="spawn", reason=reason, status=status)  # whether a drain was started at all
         return True
     except Exception:  # noqa: BLE001 - microtick is best-effort and never blocks verify_record
         return False

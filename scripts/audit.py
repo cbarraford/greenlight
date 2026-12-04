@@ -1802,6 +1802,9 @@ def main(argv=None):
             (state_dir() / f"{key(row['path'], mr['sha'], tag)}.lock").unlink(missing_ok=True)
         if esc and not res["ok"]:
             escalate(row, res, tag=tag)
+        if res["ok"] and mr.get("iid"):  # the scan saw "auditing": merge now, not at the next tick
+            import greenlight  # noqa: PLC0415
+            greenlight._trigger_verify_microtick(row.get("project"), mr["iid"], workspace=row["path"], reason="mr")
         print(json.dumps(res))
         return 4 if res.get("error") else 0 if res["ok"] else 3
     if args[:1] == ["publish"] and len(args) == 2:
