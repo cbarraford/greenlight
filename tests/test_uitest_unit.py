@@ -593,7 +593,7 @@ def test_rich_forge_fixture_scan_covers_all_mr_states_and_lifestages(tmp_path):
     """`rich-forge` offline glab/gh stubs survive full greenlight.py scan + dash.py snapshot covering all lifestages."""
     home, bindir, _ = uitest._make_fixture(tmp_path, "rich-forge")
     meta = json.loads((tmp_path / "rich-forge.json").read_text())
-    assert set(meta["lifestages"]) == {"needs_you", "waiting", "working", "ready", "merged", "parked", "held"}
+    assert set(meta["lifestages"]) == {"needs_you", "waiting", "working", "ready", "merged", "parked", "held", "auto_parked"}
 
     env = {
         "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
@@ -611,7 +611,7 @@ def test_rich_forge_fixture_scan_covers_all_mr_states_and_lifestages(tmp_path):
     snap = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts" / "dash.py"), "snapshot"],
                                      env=env, capture_output=True, text=True, check=True).stdout)
     by = {p["name"]: p for p in snap["pucks"]}
-    assert len(by) == 8, sorted(by)
+    assert len(by) == 9, sorted(by)
 
     # Draft + pipeline running (waiting)
     assert by["rf-draft-ci"]["mr"]["draft"] is True and by["rf-draft-ci"]["mr"]["pipeline"] == "running"
@@ -633,6 +633,10 @@ def test_rich_forge_fixture_scan_covers_all_mr_states_and_lifestages(tmp_path):
     assert Path(by["rf-merged-stale"]["path"]).is_dir()
     # Parked draft
     assert by["rf-parked-draft"]["hidden"] is True and by["rf-parked-draft"]["life"]["pile"] == "parked"
+    # Stacked on the parked #304 and waiting for it: parked by itself (no "(parked)" in its goal), back once #304 merges
+    sw = by["rf-stacked-waits"]
+    assert sw["owner"] == "dependency" and sw["hidden"] is True and sw["auto_parked"] is True, sw["owner"]
+    assert "auto_parked" not in by["rf-parked-draft"]
 
 
 def test_rich_forge_harness_stubs_approvals_quota_and_insights(tmp_path):

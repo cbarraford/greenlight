@@ -887,6 +887,20 @@ def _normalize_row(r):
     return r
 
 
+def parked_by_hand(w, r):
+    """A "(parked)" in the live goal (not last.json's: a park from the dock shows before the next scan)."""
+    return bool(greenlight.PARKED_RE.search(w.get("comment") or "") and (r.get("mr") or {}).get("state") not in ("merged", "closed"))
+
+
+def auto_parked(r, card):
+    """Parked while it waits (on another MR, or a pause in its goal), back on the floor when the wait ends. Never one
+    that needs you: an agent waiting at a prompt or a steward drift pause stays out where you can see it."""
+    nxt = r.get("next") or {}
+    if (r.get("agent") or {}).get("state") == "waiting" or card.get("steward_drift"):
+        return False
+    return bool(nxt.get("auto") or nxt.get("owner") == "dependency")
+
+
 def snapshot(full=False):  # full: the agent's whole last message (pages); the 5s stream keeps the tail
     try:
         snap = json.loads((greenlight.STATE / "last.json").read_text())
@@ -945,12 +959,13 @@ def snapshot(full=False):  # full: the agent's whole last message (pages); the 5
             if thumbs:
                 mr_out["verify"] = {**mr_out["verify"], "thumbs": thumbs}
         page = cached_page(r["name"])
+        by_hand = parked_by_hand(w, r)
+        auto = not by_hand and auto_parked(r, card)
         pucks.append({
             "name": r["name"], "path": r["path"], "project": r["project"], "repo": r["repo"], "goal": r["goal"], "goal_live": w.get("comment") or "", "state": state, "why": why,
             "progress": prog, "steps": steps, "step_index": idx, "step": r["next"]["step"], **({"step_meta": step_meta} if step_meta else {}),
             # the live goal, not last.json's: a park from the dock shows up before the next scan
-            "owner": r["next"]["owner"], "hidden": bool(greenlight.PARKED_RE.search(w.get("comment") or "")
-                                                        and (r.get("mr") or {}).get("state") not in ("merged", "closed")),
+            "owner": r["next"]["owner"], "hidden": by_hand or auto, **({"auto_parked": True} if auto else {}),
             "action": r["next"].get("action", ""), "changed": r.get("changed"),
             "agent": r["agent"], "mr": mr_out,
             "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
@@ -2302,6 +2317,8 @@ def park(name, on):
     if not w:
         import peers  # noqa: PLC0415
         return {"error": f"no workspace {name}{peers.hint(name)}"}
+    if not on and not greenlight.PARKED_RE.search(w.get("comment") or ""):
+        return {"error": f"{name} has no (parked) in its goal: nothing to unpark (one greenlight parked while it waits comes back by itself)"}
     goal = " ".join(greenlight.PARKED_RE.sub("", w.get("comment") or "").split())
     goal = f"{goal} (parked)".strip() if on else goal
     greenlight.orca("worktree", "set", "--worktree", f"id:{w['worktreeId']}", "--comment", goal)

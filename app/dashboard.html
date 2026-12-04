@@ -2707,7 +2707,8 @@ function pageBar(p){
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
       tog("wp-fullsend", isFS(p), "bolt", isFS(p) ? "In full send" : "Full send", isFS(p) ? "Return to the board: you drive it again" : "Full send: hand it to Chief to drive to merge",
         () => fullSend([p.name], !isFS(p))),
-      tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
+      p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
+        : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
         () => { if (badTreePath(p.path)) return note("Couldn't change the hold", "Greenlight can't act on a workspace at this path (spaces or unusual characters).", true);
           pg.holding = true; post({cmd: "tree", op: "hold", path: p.path, text: held ? "off" : "on"}); render() }, pg.holding),
@@ -4653,20 +4654,22 @@ function renderPark(fromRender){
   if (!fromRender && flip && ui.snap) renderMain();  // the field lays out in the width that's left
   if (d.hidden) return d.replaceChildren();
   d.replaceChildren(h("div", {class: "dhint"}, dr ? [h("span", {class: "idle"}, "Park"), h("span", {class: "hot"}, "Release to park")] : "Parked"),
-    ...ps.map(p => h("button", {type: "button", class: "dslot full", "data-unpark": p.name, "data-name": p.name, "aria-label": `${p.name}, parked`, title: `${p.name}\nParked. Click to open, drag out to unpark.`,
+    ...ps.map(p => h("button", {type: "button", class: "dslot full", ...(p.auto_parked ? {"data-auto": p.name} : {"data-unpark": p.name}), "data-name": p.name,  // auto-parked: it comes back when its wait ends; a drag only takes it to chat
+      "aria-label": `${p.name}, parked${p.auto_parked ? " automatically" : ""}`,
+      title: p.auto_parked ? `${p.name}\nParked automatically: ${p.action || "it waits"}. Click to open, drag to chat.` : `${p.name}\nParked. Click to open, drag out to unpark.`,
       onclick: () => openPage(p.name)},
       hexEl({...p, mr: null}, R, {num: "", sub: "", dock: true}),
       p.mr && p.mr.iid ? h("span", {class: "dlab", style: `height:${2 * R}px`}, mrRef(p.mr)) : "",
       h("span", {class: "dname"}, p.name))),
     more ? h("button", {type: "button", class: "dslot more", title: `${more} more parked`, onclick: () => { ui.showParked = true; render() }}, `+${more}`) : "",  // replaceChildren prints null as "null"
-    ...Array.from({length: socks}, (_, i) => h("div", {class: "dslot" + (i === 0 && dr && !dr.unpark ? " target" : "")},
+    ...Array.from({length: socks}, (_, i) => h("div", {class: "dslot" + (i === 0 && dr && !dr.unpark && !dr.auto ? " target" : "")},
       s("svg", {class: "sock", width: 2 * R, height: 2 * R, viewBox: `${-R} ${-R} ${2 * R} ${2 * R}`, "aria-hidden": "true"}, s("polygon", {points: hpoly(R * .97)})))),
     dr ? "" : h("div", {class: "dcount"}, `${all.length} parked`));
 }
 document.addEventListener("pointerdown", e => {
   if (e.button !== 0) return;
-  const el = e.target.closest("[data-dock],[data-undock],[data-unpark]");
-  const unpark = el && el.dataset.unpark, pk = unpark && ui.snap.pucks.find(p => p.name === unpark);
+  const el = e.target.closest("[data-dock],[data-undock],[data-unpark],[data-auto]");
+  const unpark = el && el.dataset.unpark, auto = el && el.dataset.auto, pk = (unpark || auto) && ui.snap.pucks.find(p => p.name === (unpark || auto));
   const out = el && el.dataset.undock, it = pk || el && (out ? (ui.dock.find(d => d.key === out) || {}).item : ui.dk[el.dataset.dock]);
   if (!it) return;
   const x0 = e.clientX, y0 = e.clientY;
@@ -4674,10 +4677,10 @@ document.addEventListener("pointerdown", e => {
     if (!ui.drag) {
       if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 6) return;  // a click, so far
       const label = dockLabel(it), say = h("span", {class: "gl"});  // the dock's own 44px hex, and what letting go does
-      ui.drag = {it, out, unpark, label, say, ghost: h("div", {class: "ghost"}, h("span", {class: "dslot"},
+      ui.drag = {it, out, unpark, auto, label, say, ghost: h("div", {class: "ghost"}, h("span", {class: "dslot"},
         hexEl(it.members ? it : {...it, mr: null}, DOCK_R, {num: "", sub: "", stacked: !!it.members, dock: true}),
         h("span", {class: "dlab", style: `height:${2 * DOCK_R}px`}, it.members ? `×${it.members.length}` : it.mr && it.mr.iid ? mrRef(it.mr) : "")), say)};
-      ui.drag.fs = !out && !unpark;  // a hex, row or stack off the board can go to Chief; the chat's chips and the parked can't
+      ui.drag.fs = !out && !unpark && !auto;  // a hex, row or stack off the board can go to Chief; the chat's chips and the parked can't
       document.body.append(ui.drag.ghost); document.body.classList.add("dragging"); document.body.classList.toggle("fsdrag", ui.drag.fs); renderDock(); renderPark(); renderFsBox();
     }
     const gw = ui.drag.ghost.offsetWidth || 160, flip = ev.clientX - DOCK_R + gw > innerWidth - 8;  // the hex stays under the pointer; near the right edge its caption goes to its left
@@ -4688,8 +4691,8 @@ document.addEventListener("pointerdown", e => {
       return !!b && ev.clientX >= b.left && ev.clientX <= b.right && ev.clientY >= b.top && ev.clientY <= b.bottom };
     const hot = over("dock"), phot = over("park"), fshot = ui.drag.fs && !hot && !phot && over("fsbox");
     const L = ui.drag.label, inChat = !out && ui.dock.some(x => x.key === it.name);  // what letting go here does, and nothing it doesn't
-    ui.drag.say.textContent = fshot ? `Release to hand ${L} to Chief` : phot ? (unpark ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
-      : out ? `Release to remove ${L} from chat` : unpark ? `Release to unpark ${L}` : "Drag to chat or Park · Esc cancels";
+    ui.drag.say.textContent = fshot ? `Release to hand ${L} to Chief` : phot ? (unpark || auto ? "Already parked" : `Release to park ${L}`) : hot ? (out || inChat ? "Already in chat" : `Release to add ${L} to chat`)
+      : out ? `Release to remove ${L} from chat` : unpark ? `Release to unpark ${L}` : auto ? "Drag to chat · Esc cancels" : "Drag to chat or Park · Esc cancels";
     if (hot !== ui.drag.hot) { ui.drag.hot = hot; document.body.classList.toggle("dockhot", hot) }
     if (phot !== ui.drag.phot) { ui.drag.phot = phot; document.body.classList.toggle("parkhot", phot) }
     if (fshot !== ui.drag.fshot) { ui.drag.fshot = fshot; document.body.classList.toggle("fshot", fshot) }
@@ -4715,7 +4718,7 @@ document.addEventListener("pointerdown", e => {
     ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "fsdrag", "fshot");
     addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0);
     if (d.fshot) { renderDock(); renderPark(); return fullSend((d.it.members || [d.it]).map(p => p.name), true) }  // to Chief: one per workspace, a stack's each
-    if (d.phot && !d.unpark) park((d.it.members || [d.it]).map(p => p.name), true);
+    if (d.phot && !d.unpark && !d.auto) park((d.it.members || [d.it]).map(p => p.name), true);
     else if (!d.phot && !d.hot && d.unpark) park([d.unpark], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
     else if (!d.hot && d.out) ui.dock = ui.dock.filter(x => x.key !== d.out);

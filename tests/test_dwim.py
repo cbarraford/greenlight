@@ -148,6 +148,14 @@ def test_plan_guards_destructive_ambiguous_and_broad(dwim_env):
     assert "more than the fast path" in _plan("fix ci on the red ones", many)["why"]
     assert _plan("a" * 400)["route"] == "chief"
     assert _plan("hold #42", focus=None, source="bogus")["source"] == "chat"
+    # one greenlight parked while it waits (on another MR) can still be named: hold it on the fast path; a park by hand can't
+    waits = [*BOARD, _puck("stacked", 47, goal="Theme tokens", pipeline="failed", moves=["ci"], hidden=True, auto_parked=True,
+                           action="waiting on #46 to merge first")]
+    r = _plan("hold stacked", waits)
+    assert r["route"] == "direct" and [a["ws"] for a in r["actions"]] == ["stacked"], r
+    assert _plan("hold #47", waits)["route"] == "direct"
+    assert "named workspace is parked" in _plan("hold old-thing", waits)["why"]
+    assert "stacked" not in [a["ws"] for a in _plan("fix ci on the red ones", waits).get("actions", [])]  # unnamed: it stays parked
 
 
 def test_plan_with_system_one_and_fallbacks(dwim_env):
@@ -340,6 +348,9 @@ def test_apply_undo_concurrency_and_durability(dwim_env):
         assert dwim._goal_after("unpark", "Investigate (parked) label behavior (parked)") == "Investigate (parked) label behavior (parked)"
         assert dwim._goal_after("release", "Review (hold) marker semantics (hold)") == "Review (hold) marker semantics (hold)"
         assert dwim.applies("unpark", _puck("search", goal="Investigate (parked) label behavior (parked)", hidden=True))
+        # greenlight parked it while it waits: unpark is skipped, with why and that it comes back by itself
+        assert "comes back by itself" in dwim.applies("unpark", _puck("dep", goal="Merge !4", hidden=True, auto_parked=True,
+                                                                      action="waiting on !3 to merge first"))
         assert dwim.applies("release", _puck("search", goal="Review (hold) marker semantics (hold)"))
 
         goals["id3"] = "Search box"

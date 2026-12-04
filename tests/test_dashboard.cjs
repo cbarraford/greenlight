@@ -1755,6 +1755,44 @@ test("an open card whose hex a refresh hides (parked from another window) closes
   assert.equal((await posts(page, "unpick")).length, 0);
 });
 
+test("auto-parked (waiting on another MR): in the dock, but it can't be dragged or toggled out; it says why", async page => {
+  const why = "waiting on !3 to merge first";
+  await page.evaluate(([s, why]) => window.mc.update({...s, ts: 2, pucks: s.pucks.map(p => p.name === "plan-b" ? {...p, hidden: true, auto_parked: true, action: why} : p)}), [SNAP, why]);
+  const slot = "#park .dslot[data-name='plan-b']";
+  await page.waitForSelector(slot);
+  assert.equal(await page.getAttribute(slot, "data-unpark"), null, "no drag-out: it comes back when the wait ends");
+  assert.match(await page.getAttribute(slot, "title"), /Parked automatically: waiting on !3 to merge first/);
+  assert.equal(await page.$(".cell[data-name='plan-b']"), null, "off the floor");
+  await page.evaluate(() => openPage("plan-b"));
+  assert.equal(await page.$eval("#wp-park", b => [b.disabled, b.textContent.trim(), b.title].join("|")),
+    `true|Parked automatically|${why}. It comes back on its own.`);
+  await page.evaluate(s => window.mc.update({...s, ts: 3}), SNAP);  // the wait ended: the next snapshot brings it back
+  assert.equal(await page.$(slot), null, "out of the dock again");
+});
+
+test("auto-parked: a drag takes it to chat, and a drop on the floor or back on Park does nothing", async page => {
+  await page.evaluate(s => window.mc.update({...s, ts: 2, pucks: s.pucks.map(p => p.name === "plan-b" ? {...p, hidden: true, auto_parked: true, action: "waiting on !3 to merge first"} : p)}), SNAP);
+  const slot = "#park .dslot[data-name='plan-b']";
+  await page.waitForSelector(slot);
+  const center = async sel => page.evaluate(s => { const r = document.querySelector(s).getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2} }, sel);
+  const drag = async (to, caption) => {
+    const a = await center(slot);
+    await page.mouse.move(a.x, a.y); await page.mouse.down();
+    await page.mouse.move(a.x + 30, a.y + 30, {steps: 3});
+    await page.mouse.move(to.x, to.y, {steps: 5});
+    if (caption) assert.match(await page.textContent(".ghost .gl"), caption);
+    await page.mouse.up();
+  };
+  const parks = () => posts(page, "park");
+  await drag(await center("#main"), /^Drag to chat · Esc cancels$/);  // the floor: no unpark
+  await drag(await center("#park"), /^Already parked$/);  // back on Park: no park by hand written over it
+  assert.equal((await parks()).length, 0, "a drag unparked or parked it by hand");
+  assert.ok(await page.$(slot), "it left the dock");
+  await drag(await center("#dock"), /^Release to add .* to chat$/);
+  assert.deepEqual(await page.evaluate(() => ui.dock.map(x => x.key)), ["plan-b"]);
+  assert.equal((await parks()).length, 0, "joining the chat changed its park");
+});
+
 const STAGES = ["mr_open", "ci_green", "threads", "merge"];
 const staged = (k, i) => ({...SNAP.pucks[1], name: "stg-" + k, path: "/w/stg-" + k, sig: "s" + k, steps: STAGES, step_index: i, step: STAGES[i] || "merge"});
 test("agent card: hovering (or tabbing to) the progress bar lists every stage: done ones ticked, where it is now, what's next", async page => {

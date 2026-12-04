@@ -269,6 +269,19 @@ assert parked("Merge !5131", True) == "Merge !5131 (parked)"
 assert parked("Merge !5131 (parked)", True) == "Merge !5131 (parked)"
 assert parked("Merge !5131 (Parked) for now", False) == "Merge !5131 for now"
 assert parked("", True) == "(parked)"
+# unpark on a workspace greenlight parked by itself (no "(parked)" in its goal) is refused, and writes nothing
+with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName": "ws", "worktreeId": "w1", "comment": "Merge !5131"}, {})}), \
+        mock.patch.object(dash.greenlight, "orca") as o:
+    assert "nothing to unpark" in dash.park("ws", False)["error"] and not o.called
+# auto-park: waiting on another MR or a pause in the goal parks it; never one that needs you
+assert dash.auto_parked(row(owner="dependency", step="merge"), {})
+assert dash.auto_parked({"next": {"owner": "parked", "step": "parked", "auto": True}, "agent": {}}, {})
+assert not dash.auto_parked(row(owner="dependency", step="merge", agent="waiting"), {})  # an agent waits at a prompt
+assert not dash.auto_parked(row(owner="dependency", step="merge"), {"steward_drift": {"kind": "head_changed"}})
+assert not dash.auto_parked(row(owner="parked", step="parked"), {})  # a park by hand is parked_by_hand's
+assert not dash.auto_parked(row(), {})
+assert dash.parked_by_hand({"comment": "x (parked)"}, {"mr": {"state": "opened"}})
+assert not dash.parked_by_hand({"comment": "x (parked)"}, {"mr": {"state": "merged"}})
 import base64
 # New task: the title is the first line, cut to a sentence or at a word
 T = dash.task_title
