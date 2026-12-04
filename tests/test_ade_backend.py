@@ -338,6 +338,18 @@ def test_cli_ade_native_end_to_end(home, repo):
     assert bad.returncode == 2 and "--terminal" in bad.stderr and "Traceback" not in bad.stderr, bad.stderr
 
 
+def test_ade_missing_flag_is_a_usage_error(home, monkeypatch, capsys):
+    """A verb's needed flag left off (or given no value) is ade.Usage before the backend is touched; the CLI exits 2."""
+    for args, need in ((("worktree", "create", "--repo", "r"), "--name"), (("worktree", "create", "--name", "n", "--repo"), "--repo"),
+                       (("terminal", "read"), "--terminal"), (("terminal", "send", "--text", "hi"), "--terminal")):
+        with pytest.raises(ade.Usage, match=need):
+            ade.dispatch(object(), *args)  # a bare object: any backend call would fail with AttributeError instead
+    monkeypatch.setattr(greenlight.sys, "argv", ["greenlight.py", "ade", "worktree", "create", "--repo", "r", "--change", "test"])
+    with pytest.raises(SystemExit) as ei:
+        greenlight.main()
+    assert ei.value.code == 2 and "worktree create needs --name <value>" in capsys.readouterr().err
+
+
 def test_cli_ade_native_finds_wt_off_a_bare_path(home, repo):
     """The app's backend runs over ssh/launchd with a PATH that lacks ~/.local/bin: wt installed there still works."""
     local_bin = home / ".local" / "bin"
