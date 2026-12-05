@@ -2785,7 +2785,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             l?.web.callJS("window.mc && mc.openPage", [name])
         }
-        c.openBasement = { [weak self, weak w] path in self?.toWorkspace(path, from: w) }
+        c.openBasement = { [weak self] path in self?.toWorkspace(path) }
         c.dockWorkspace = { [weak l] name in
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             l?.web.callJS("window.mc && mc.dock", [name])
@@ -3122,7 +3122,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// The dashboard's Basement buttons: B1 (the sidebar open) on that worktree. resume (a workspace page's button, issue 157):
     /// its last agent's live tmux session, else that agent continuing its last session there; else its latest tab or a new shell.
-    /// `l1`: the second Greenlight Center window it was asked from (its Decision Queue, its Chief): down from there, as its floor bar.
+    /// `l1`: the second Greenlight Center window it was asked from (its Decision Queue, a Basement button): down from there, as its floor bar.
     func toWorkspace(_ path: String, resume: [String: String] = [:], from l1: NSWindow? = nil) {
         wantFloor = "basement"; wantWs = path; wantResume = resume
         (termWindow.contentView as? WKWebView)?.callJS("window.term && ((p, r, c) => (term.opens('basement', c), term.ws(p, r), 1))", [path, resume, !termWindow.isVisible]) { [weak self] r, _ in

@@ -100,6 +100,19 @@ def sidebar_states(ui):
         subprocess.run([sys.executable, "-c", "import sys, ade_basement; ade_basement.set_goal(sys.argv[1], sys.argv[2])", str(path), text],
                        cwd=ROOT / "scripts", env=env, check=True, capture_output=True)
 
+    shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-side-"))
+    shots.mkdir(parents=True, exist_ok=True)
+
+    def shoot(tag, widths):  # never in the public PR: a Basement shows the machine's hosts
+        for mode in ("light", "dark"):
+            assert ui.action("setAppearance", mode=mode)["ok"]
+            for px in widths:
+                assert ui.eval("terminal", f"(sideW = {px}, $('side').style.width = '{px}px', basementFit(), true)")["result"]
+                time.sleep(0.4)
+                out = shots / f"side-{tag}-{mode}-{px}.png"
+                res = ui.screenshot(out, window="terminal")
+                assert res["ok"] and out.read_bytes().startswith(b"\x89PNG"), res
+
     def scan(pred, what):
         def ok():
             assert ui.action("pushTrees")["ok"]
@@ -119,6 +132,7 @@ def sidebar_states(ui):
     r = scan(lambda: (x := side(ui, "fix-auth")) and x["pill"] == "Parked" and x, "fix-auth parked")
     assert r["sec"] == "quiet" and "Steward paused: the head or the target moved" in r["chips"], r
     print("ok  a scanned (parked) workspace waits in Waiting on others, Parked, with its steward's paused chip")
+    shoot("parked", (264,))
 
     with open(home / "outbox.jsonl", "a") as f:  # greenlight's own question naming it: the app's bell, then the Basement's
         f.write(json.dumps({"ts": int(time.time()), "key": "uitest-ask", "ws": ["fix-auth"], "text": "Merge !42 now?\nOptions: Merge | Hold", "kind": "merge"}) + "\n")
@@ -137,17 +151,8 @@ def sidebar_states(ui):
     assert "need you" in ui.eval("terminal", "$('bfoot').textContent")["result"]
     print("ok  an unscanned parked workspace whose agent waits on you is listed as Needs you, not hidden as parked")
 
-    shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-side-"))
-    shots.mkdir(parents=True, exist_ok=True)
-    for mode in ("light", "dark"):
-        assert ui.action("setAppearance", mode=mode)["ok"]
-        for px in (200, 264, 480):
-            assert ui.eval("terminal", f"(sideW = {px}, $('side').style.width = '{px}px', basementFit(), true)")["result"]
-            time.sleep(0.4)
-            out = shots / f"side-{mode}-{px}.png"
-            res = ui.screenshot(out, window="terminal")
-            assert res["ok"] and out.read_bytes().startswith(b"\x89PNG"), res
-    print(f"ok  sidebar shots, light and dark at 200/264/480 px: {shots}")
+    shoot("needs", (200, 264, 480))
+    print(f"ok  sidebar shots, light and dark (Parked at 264 px; Needs you at 200/264/480 px): {shots}")
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-park"], capture_output=True)
 
 
