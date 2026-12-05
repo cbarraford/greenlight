@@ -29,7 +29,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import uitest
 
-SHOWN = "JSON.stringify(arr(ui.snap && ui.snap.pucks).filter(inView).map(p => p.name).sort())"  # what the page's own filter lets through
+# What the page's own filter lets through; null until its first snapshot (projectsLoaded can come first: the trees fetch
+# may beat the stream's first frame, which builds the Basement's payload too), so an empty board isn't read as an answer.
+SHOWN = "ui.snap ? JSON.stringify(arr(ui.snap.pucks).filter(inView).map(p => p.name).sort()) : null"
 CELLS = "JSON.stringify([...document.querySelectorAll('#main .cell')].map(e => e.dataset.name).sort())"  # what it drew
 
 

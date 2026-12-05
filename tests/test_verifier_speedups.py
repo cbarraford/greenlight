@@ -662,13 +662,15 @@ def test_tryout_budget_deadline_edge_cases(tmp_path: Path, monkeypatch: pytest.M
     calls = {"n": 0}
 
     def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-        calls["n"] += 1
-        if "screenshot" in cmd:
+        if "screenshot" in cmd:  # the first shot lands, the second times out
+            calls["n"] += 1
             out = Path(cmd[cmd.index("--out") + 1])
-            if calls["n"] <= 3:
+            if calls["n"] <= 1:
                 out.write_bytes(b"png")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             raise subprocess.TimeoutExpired(cmd, 5)
+        if "resize" in cmd:  # the window takes the width asked for
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "width": int(cmd[cmd.index("--width") + 1])}), "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(tryout.subprocess, "run", fake_run)

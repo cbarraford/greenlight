@@ -78,6 +78,20 @@ func shellPath(_ p: String) -> String {
 
 let py = "GREENLIGHT_HOME=\(shellPath(greenlightHome)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName)) python3 \(shellPath(greenlightCode))/scripts"  // + "/greenlight.py ..."
 let selftest = CommandLine.arguments.contains("--selftest") || CommandLine.arguments.contains("--attachtest") || unittest  // scratch chat session + transcript, see selfTest()
+/// --uitest as a Mac whose greenlight runs on a server (uitest.py's dual-host `server` session): GREENLIGHT_HOST is the
+/// fixture's remote, reached through its offline ssh shim (GREENLIGHT_SSH_BIN), and the Mac's side runs in the fixture's home.
+let uitestOnServer = uitest && ProcessInfo.processInfo.environment["GREENLIGHT_UITEST_SERVER"] == "1"
+/// The ssh every remote command, pane and tunnel runs: under uitestOnServer the fixture's offline shim (it refuses any other host).
+let sshBin = sshBinary(uitestOnServer: uitestOnServer, env: ProcessInfo.processInfo.environment)
+func sshBinary(uitestOnServer: Bool, env: [String: String]) -> String {
+    uitestOnServer ? env["GREENLIGHT_SSH_BIN"] ?? "/usr/bin/false" : "/usr/bin/ssh"
+}
+/// Greenlight runs on a server and this Mac rides beside it: the Mac's own scan, stream and trees. Never in a test run but
+/// uitestOnServer's, whose every command stays in its fixture.
+let macSide = macSideOn(host: host, uitest: uitest, selftest: selftest, uitestOnServer: uitestOnServer)
+func macSideOn(host: String, uitest: Bool, selftest: Bool, uitestOnServer: Bool) -> Bool {
+    !isLocalHost(host) && !selftest && (!uitest || uitestOnServer)
+}
 
 /// Per-repository host configuration (`host=server|mac|auto`, default `server`) and its resolved target.
 struct RepoHostInfo: Equatable {
@@ -357,6 +371,36 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
     out["listOk"] = primary != nil && primary?["listOk"] as? Bool != false && secondary?["listOk"] as? Bool != false
     return out
 }
+/// When the sidebar was last fresh: the last trees fetch's start, or the oldest stream frame among the hosts it lists (needsLocal:
+/// the Mac's too, when greenlight runs on a server).
+func treesFresh(fetch: Date, server: Date, local: Date, needsLocal: Bool) -> Date { max(fetch, needsLocal ? min(server, local) : server) }
+/// A `dash.py trees` answer as its payload: nil unless it's one JSON object (the fetch failed).
+func parsedTrees(_ out: String) -> [String: Any]? {
+    guard out.hasPrefix("{"), let d = out.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          JSONSerialization.isValidJSONObject(o) else { return nil }
+    return o
+}
+/// A host's trees payload after its fetch answered `got`: the newer listing of the two (newerTrees: the current one keeps the
+/// fetch's splits; frameNewer, a frame landed after the fetch started: an older fetch loses however old, as one held across a
+/// sleep or a slow Mac fetch). A failed fetch (nil) marks the current one stale (listOk false), unless frameNewer: that frame is
+/// newer than anything the fetch knew.
+func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) -> [String: Any]? {
+    if let got { return newerTrees(got, over: cur, unbounded: frameNewer) }
+    var c = cur
+    if !frameNewer { c?["listOk"] = false }
+    return c
+}
+/// A host's next trees payload: `b`, unless it was listed before the one it would replace (`listedAt`, on that host's clock: a slow
+/// frame landing after a newer fetch, whose missing new workspace would close its tab and end its session); then the current
+/// one, with `b`'s splits (drained, so nothing else would deliver them).
+func newerTrees(_ b: [String: Any], over cur: [String: Any]?, unbounded: Bool = false) -> [String: Any]? {
+    // ponytail: by under 60 s, so a host clock stepped back can't freeze the sidebar (a slow frame is seconds old); a per-host
+    // sequence number if a step under 60 s ever matters
+    guard let t = (b["listedAt"] as? NSNumber)?.doubleValue, let c = (cur?["listedAt"] as? NSNumber)?.doubleValue, t < c, unbounded || c - t < 60 else { return b }
+    var o = cur
+    if let pe = b["pane_events"] { o?["pane_events"] = pe }
+    return o
+}
 /// The trees payload to publish after one host's `dash.py trees` answered: both hosts' worktrees (merged when greenlight runs on
 /// a server), but each host's pane states only once, from the fetch that read them. Each fetch publishes on its own, so without
 /// this the other host's states from the last refresh ride along: a stale "working" after a turn's ping, then the fresh "done",
@@ -561,6 +605,27 @@ struct PaneReplay {
         o["pane_events"] = nil  // never resurrect already-delivered/closed splits on window reload
         return o
     }
+    /// Splits drained (`dash.py` reads and clears pane.py's queue) while an open terminal window hadn't loaded to take them: each
+    /// window's first `ready` gets every one (a split's target is in one page, the others skip it), inside pane.py's 300 s; a
+    /// reload gets none (it had them), and they're dropped once every open window has.
+    private var held = [[String: Any]](), readied = Set<Int>()
+    mutating func hold(_ events: Any?, open: Set<Int>) {
+        guard open.isEmpty || !open.isSubset(of: readied) else { return }  // every open window loaded: it took them live
+        held = Array((held + ((events as? [[String: Any]]) ?? [])).suffix(50))
+    }
+    /// A closed window: its id may come back as a new one; and if it was the last one still loading, nobody's left to hold for
+    /// (none open at all: held for the next, as hold does).
+    mutating func forget(_ wid: Int, open: Set<Int>) {
+        readied.remove(wid)
+        if !open.isEmpty && open.isSubset(of: readied) { held = [] }
+    }
+    mutating func takeHeld(for wid: Int, open: Set<Int>, now: Date = Date()) -> [[String: Any]] {
+        guard readied.insert(wid).inserted else { return [] }
+        let cutoff = (now.timeIntervalSince1970 - 300) * 1000
+        let fresh = held.filter { (($0["ts"] as? NSNumber)?.doubleValue ?? 0) >= cutoff }
+        if open.isSubset(of: readied) { held = [] }
+        return fresh
+    }
 }
 let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Greenlight"  // "greenlight-<workspace>" in a copy
 /// A dev copy's folder on this Mac (Info.plist's GreenlightDev, from build.sh), nil in Greenlight itself. A copy loads its pages
@@ -619,7 +684,7 @@ func remoteArgv(_ remote: String, on host: String = host) -> (String, [String]) 
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
         return (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh", ["-lc", localBackendPrefix() + remote])
     }
-    return ("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
+    return (sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
 }
 
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git hosts and the -ts (Tailscale) twin of a listed host.
@@ -1771,9 +1836,10 @@ enum Diag {
     }
     /// stderr's class (diag.py's names where they match), never its text.
     static func classify(_ s: String) -> String {
-        for (re, c) in [("Permission denied|publickey|Host key verification", "auth"), ("timed out|Timeout", "timeout"),
+        for (re, c) in [("Traceback", "traceback"),  // first: a script's own crash (PermissionError: …Permission denied) isn't ssh's auth
+                        ("Permission denied|publickey|Host key verification", "auth"), ("timed out|Timeout", "timeout"),
                         ("Could not resolve|Connection refused|No route to host|Network is unreachable|Connection reset|closed by remote", "network"),
-                        ("command not found|No such file", "not_found"), ("rate limit|429", "rate_limit"), ("Traceback", "traceback")]
+                        ("command not found|No such file", "not_found"), ("rate limit|429", "rate_limit")]
         where s.range(of: re, options: [.regularExpression, .caseInsensitive]) != nil { return c }
         return s.isEmpty ? "none" : "other"
     }

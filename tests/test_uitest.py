@@ -989,6 +989,65 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
         assert ui1.action("floor", to="basement")["ok"]
         settle("going down refetches a list over 5 s old", lambda x: x["asks"] == n + 1)
         print("ok  trees: going down refetches a list over 5 s old, not a fresher one")
+
+        # one feed (the stream is quiet while held: these frames are the only ones). A frame's basement is the sidebar, and a fetch
+        # that started before it lands can't overwrite it, not even by failing
+        assert ui1.action("treesEnd")["ok"]
+        settle("no fetch in flight", lambda x: not x["inFlight"])
+        assert ui1.action("pushTrees")["ok"]
+        t = settle("a held fetch in flight", lambda x: x["inFlight"])
+        assert ui1.action("frame", server=True, mark="mid")["ok"]
+        settle("the frame's basement is the sidebar", lambda x: x["mark"] == "mid" and x["listOk"] and x["streamAge"] < 2)
+        assert ui1.action("treesEnd")["ok"]
+        t = settle("the held fetch ends", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        assert t["mark"] == "mid" and t["listOk"], f"a fetch older than the frame overwrote it: {t}"
+        assert ui1.action("pushTrees")["ok"]  # control: no frame since the fetch started: its failure marks the list stale
+        t = settle("a held fetch in flight", lambda x: x["inFlight"])
+        assert ui1.action("treesEnd")["ok"]
+        t = settle("the held fetch ends", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        assert not t["listOk"], f"a failed fetch left the list marked complete: {t}"
+        print("ok  one feed: a frame is the sidebar; a fetch that started before it can't overwrite it")
+
+        assert ui1.action("floor", to="center")["ok"]
+        assert ui1.action("ageTrees", secs=40)["ok"]
+        assert ui1.action("frame", server=True, mark="fresh")["ok"]
+        n = trees()["asks"]
+        assert ui1.action("floor", to="basement")["ok"]
+        time.sleep(2)
+        t = trees()
+        assert t["asks"] == n and t["mark"] == "fresh", f"a fetch while the frames are fresh: {t}"
+        print("ok  one feed: fresh frames keep the fetches away, going down and on the tick")
+
+        assert ui1.action("pushTrees")["ok"]
+        t = settle("a held fetch in flight", lambda x: x["inFlight"])
+        assert ui1.action("ageTrees", secs=61, stream=False)["ok"]
+        assert ui1.action("frame", server=True)["ok"]
+        settle("a fresh frame doesn't keep a hung fetch alive", lambda x: x["ends"] > t["ends"] and not x["inFlight"])
+        print("ok  one feed: a fetch hung over 60 s is still killed while frames come")
+
+        assert ui1.action("frame", server=True)["ok"]
+        t = trees()
+        assert ui1.action("ageTrees", secs=31, stream=False)["ok"]
+        t2 = settle("the tick asks the bridges for metrics every 30 s", lambda x: x["metricsAsks"] > t["metricsAsks"])
+        assert t2["asks"] == t["asks"], f"the metrics ask came with a fetch: {t2}"
+        print("ok  one feed: the bridges' metrics are asked for on the tick, no trees fetch needed")
+
+        # ordered by when each was listed (listedAt, the host's clock), not by when it landed: an older listing landing second
+        # (a slow frame after a tree op's fetch) never replaces the newer one, so its missing workspace can't close a tab
+        now = time.time()
+        assert ui1.action("frame", server=True, mark="listed-new", listedAt=now - 1)["ok"]
+        settle("the newer listing is the sidebar", lambda x: x["mark"] == "listed-new")
+        assert ui1.action("frame", server=True, mark="listed-old", listedAt=now - 5)["ok"]
+        time.sleep(0.5)
+        assert trees()["mark"] == "listed-new", f"an older listing landing second replaced the newer one: {trees()}"
+        assert ui1.action("frame", server=True, mark="listed-newer", listedAt=now)["ok"]  # control: a newer one is taken
+        settle("a newer listing replaces it", lambda x: x["mark"] == "listed-newer")
+        print("ok  one feed: an older listing landing second never replaces the newer one (listedAt)")
+
+        assert ui1.action("frame", server=False, mark="mac")["ok"]
+        t = settle("the Mac's frame lands", lambda x: x["localStreamAge"] < 2)
+        assert t["mark"] != "mac", f"a Mac frame replaced the sidebar on a host that lists only itself: {t}"
+        print("ok  one feed: the Mac's frames take their own path (takeTrees(server: false))")
     finally:
         ui1.action("treesHold", on=False)
         ui1.action("treesEnd")
@@ -1002,6 +1061,61 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
     wait_state(ui1, lambda st: not st["upstairs"], "the ride lands down")
     wait_state(ui1, lambda st: st["upstairs"] and not st["riding"] and st["rideNext"] == "", "then rides up, as asked mid-ride")
     print("ok  ride: a switch asked mid-ride runs when it lands, the last one asked (rideNext)")
+
+
+def verify_two_host_feed(ui: uitest.UITestSession) -> None:
+    """The real App as a Mac whose greenlight runs on a server (dual-host, server=True): the server's stream (through the
+    fixture's ssh shim) and the Mac's own run at once, and Center and the Basement show both hosts' workspaces. Fresh frames
+    from both keep the tick's trees fetch away; a Mac-stream outage brings it back while the server's frames keep coming, and
+    the Mac's stream recovers on its own."""
+    names = {"local": "local-auth", uitest.DUAL_HOST_REMOTE: "remote-payments"}  # one waiting workspace per host
+
+    FRESH = 15  # s: a frame every ~5-7 s on a busy test Mac, well under the tick's 30 s
+
+    def settle(desc: str, pred, timeout: float = 15.0) -> dict:
+        return wait_state(ui, lambda st: pred(st["trees"]), desc, timeout)["trees"]
+
+    assert ui.action("macStream", on=True)["macSide"] is True, "a server's run without the Mac's side"
+    settle("both hosts' streams send frames", lambda x: x["macStreaming"] and x["streamAge"] < FRESH and x["localStreamAge"] < FRESH, 60)
+    settle("the sidebar has both hosts' trees", lambda x: x["hosts"] == sorted(names) and x["listOk"], 20)
+    assert ui.action("floor", to="center")["ok"]
+    cells = "[...document.querySelectorAll('#main .cell')].map(e => e.dataset.name).join(' ')"
+    ui.wait_for("dashboard", f"(c => {json.dumps(list(names.values()))}.every(n => c.includes(n)))({cells})", timeout=20)
+    assert ui.action("floor", to="basement")["ok"]  # the Basement up: the tick's fetch is due 30 s after the list was fresh
+    side = "(document.getElementById('side')?.innerText || '').replace(/[-\\s]+/g, ' ')"
+    ui.wait_for("terminal", f"(t => {json.dumps([n.replace('-', ' ') for n in names.values()])}.every(n => t.includes(n)))({side})",
+                timeout=20)
+    print("ok  two hosts: the server's and the Mac's streams run at once; Center and the Basement show both hosts' workspaces")
+    # the Basement's first pane is on the server: it runs through the fixture's ssh shim (sshBin), never a real ssh on this Mac
+    shim = os.path.realpath(ui.root / "bin" / "ssh")  # the session's GREENLIGHT_SSH_BIN
+    exes = wait_state(ui, lambda st: shim in {os.path.realpath(e) for e in st["ptyExes"]}, "the Basement's server pane is open", 20)["ptyExes"]
+    assert "/usr/bin/ssh" not in exes, f"a pane outside the fixture's shim: {exes}"
+    print("ok  two hosts: the Basement's server pane runs through the fixture's ssh shim, never the real ssh")
+
+    # The tick fetches once the sidebar is 30 s stale (the Basement up): with the last fetch 40 s ago, both hosts' frames
+    # must keep it fresh. Read at once: a rescan's end may ask for a list of its own at any time (its own trigger).
+    assert ui.action("ageTrees", secs=40, stream=False)["ok"]
+    t = ui.state()["trees"]
+    assert t["age"] >= 39 and t["freshAge"] < FRESH, f"the last fetch long ago, yet the sidebar isn't fresh from both hosts' frames: {t}"
+    n = t["asks"]
+    print("ok  two hosts: fresh frames from both keep the tick's fetch away")
+
+    assert ui.action("macStream", on=False)["ok"]
+    settle("the Mac's stream is down", lambda x: not x["macStreaming"])
+    assert ui.action("ageTrees", secs=40, stream="mac")["ok"]  # its last frame 40 s ago, as an outage that long leaves it
+    t = ui.state()["trees"]
+    assert t["freshAge"] >= 39 or t["age"] < 2, f"the Mac's frame 40 s old, yet the sidebar counts as fresh: {t}"  # (or the tick fetched already)
+    t = settle("the Mac's stream down: the tick fetches again", lambda x: x["asks"] > n)
+    assert t["streamAge"] < FRESH, f"the server's frames stopped too: {t}"
+    t = settle("the fetch freshens the sidebar, both hosts in it", lambda x: not x["inFlight"] and x["freshAge"] < FRESH and x["listOk"]
+               and x["hosts"] == sorted(names))
+    assert t["localStreamAge"] > 30 and t["streamAge"] < FRESH, f"the Mac's frames came back during the outage: {t}"
+    print("ok  two hosts: a Mac-stream outage brings the tick's fetch back while the server's frames keep coming")
+
+    assert ui.action("macStream", on=True)["ok"]
+    settle("the Mac's stream recovers on its own", lambda x: x["macStreaming"] and x["localStreamAge"] < FRESH, 30)
+    assert_clean_web(ui, "two hosts")
+    print("ok  two hosts: the Mac's stream restarts on its own after the outage, no page errors")
 
 
 def main() -> None:
@@ -1088,7 +1202,11 @@ def main() -> None:
         print(f"ok  zero WKWebView page/console errors across both parallel instances (shots in {shot_dir})")
         root_1, root_2 = ui1.root, ui2.root
 
-    # 7. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
+    # 7. A Mac whose greenlight runs on a server: both hosts' streams through the real App (#318's one feed)
+    with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
+        verify_two_host_feed(ui3)
+
+    # 8. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
     for sock in (tmux_sock_1, tmux_sock_2):
         check = subprocess.run(["tmux", "-L", sock, "list-sessions"], capture_output=True, text=True)
         assert check.returncode != 0, f"isolated tmux server {sock} survived stop()"

@@ -383,6 +383,53 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               both == ["mc-mac", "mc-srv"] && old == [] && panesOf(inFlight) == [] && ((inFlight?["trees"] as? [[String: Any]]) ?? []).count == 1
               && afterEmpty == [] && lateHost == [] && r.replay(nil) == nil)
     }
+    do {  // splits drained while a window hadn't loaded: each open window's first load gets them all, a reload none
+        let now = Date(), ms = now.timeIntervalSince1970 * 1000
+        func split(_ s: String, _ ts: Double) -> [String: Any] { ["op": "split", "session": s, "ts": ts] }
+        func sessions(_ e: [[String: Any]]) -> [String] { e.compactMap { $0["session"] as? String } }
+        var r = PaneReplay()
+        r.hold([split("mc-new", ms - 1000), split("mc-old", ms - 301_000)], open: [])  // no window yet: held
+        r.hold(nil, open: [])
+        let a = sessions(r.takeHeld(for: 0, open: [0, 2], now: now)), aReload = r.takeHeld(for: 0, open: [0, 2], now: now)
+        r.hold([split("mc-mid", ms)], open: [0, 2])  // window 2 still loading: held for it (0 took it live)
+        let b = sessions(r.takeHeld(for: 2, open: [0, 2], now: now))  // the window still loading when 0 took them
+        r.hold([split("mc-live", ms)], open: [0, 2])  // every open window loaded: delivered live, never held
+        let late = r.takeHeld(for: 3, open: [0, 2, 3], now: now)  // every open window had them: dropped
+        r.forget(2, open: [0, 3]); r.hold([split("mc-next", ms)], open: [0, 2, 3])
+        let reused = sessions(r.takeHeld(for: 2, open: [0, 2, 3], now: now))  // a closed window's id back as a new window: its first load
+        r.hold([split("mc-gone", ms)], open: [0, 2, 3, 4]); r.forget(4, open: [0, 2, 3])  // the one it was held for closed unloaded
+        let after = r.takeHeld(for: 5, open: [0, 2, 3, 5], now: now)
+        var lone = PaneReplay()  // the only window closes before it loads: no window left, the next one to load gets them
+        lone.hold([split("mc-wait", ms)], open: [7]); lone.forget(7, open: [])
+        let next = sessions(lone.takeHeld(for: 8, open: [8], now: now))
+        check("config: PaneReplay gives held splits to each window's first load (never expired ones), a reload none, then drops them",
+              a == ["mc-new"] && aReload.isEmpty && b == ["mc-new", "mc-mid"] && late.isEmpty && reused == ["mc-next"] && after.isEmpty && next == ["mc-wait"]
+              && r.replay(["trees": [], "pane_events": [["op": "split"]]])?["pane_events"] == nil)
+    }
+    do {  // one host's payload after a fetch or a frame: never an older listing over a newer one, never a drained split lost
+        let cur: [String: Any] = ["trees": [["path": "/w/a"], ["path": "/w/new"]], "listOk": true, "listedAt": 200]
+        let older = #"{"trees": [{"path": "/w/a"}], "listOk": true, "listedAt": 190, "pane_events": [{"op": "split", "session": "mc-s"}]}"#
+        let newer = #"{"trees": [{"path": "/w/a"}], "listOk": true, "listedAt": 300}"#, legacy = #"{"trees": [], "listOk": true}"#
+        func paths(_ o: [String: Any]?) -> [String] { ((o?["trees"] as? [[String: Any]]) ?? []).compactMap { $0["path"] as? String } }
+        func parse(_ j: String) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: Data(j.utf8))) as? [String: Any]) ?? [:] }
+        func splits(_ o: [String: Any]?) -> Int { (o?["pane_events"] as? [[String: Any]])?.count ?? 0 }
+        let lateFrame = afterFetch(cur, got: parse(older), frameNewer: true), slowList = afterFetch(cur, got: parse(older), frameNewer: false)
+        let postOp = afterFetch(cur, got: parse(newer), frameNewer: true)  // a tree op's fetch listed after a frame that landed first
+        let failed = afterFetch(cur, got: parsedTrees("Traceback"), frameNewer: false), failedLate = afterFetch(cur, got: parsedTrees(""), frameNewer: true)
+        let olderFrame = newerTrees(parse(older), over: cur), newerFrame = newerTrees(parse(newer), over: cur)
+        let lateFetch = afterFetch(cur, got: ["trees": [], "listedAt": 100, "pane_events": [["op": "split"]]], frameNewer: true)
+        check("config: afterFetch/newerTrees keep the newest listing, mark a failed fetch stale and deliver a dropped payload's splits",
+              paths(lateFrame) == ["/w/a", "/w/new"] && splits(lateFrame) == 1  // listed before the frame: the frame's, the fetch's splits
+              && paths(slowList) == ["/w/a", "/w/new"] && splits(slowList) == 1
+              && paths(postOp) == ["/w/a"]  // listed after it: the fetch's, however they landed
+              && failed?["listOk"] as? Bool == false && paths(failed) == ["/w/a", "/w/new"]
+              && failedLate?["listOk"] as? Bool == true  // a failure after a newer frame leaves the frame's listing as it was
+              && paths(olderFrame) == ["/w/a", "/w/new"] && splits(olderFrame) == 1 && paths(newerFrame) == ["/w/a"]
+              && paths(newerTrees(["trees": [], "listedAt": 50], over: cur)) == []  // its clock stepped back a minute: taken, never frozen
+              && paths(lateFetch) == ["/w/a", "/w/new"] && splits(lateFetch) == 1  // listed over 60 s before a frame that landed first
+              && paths(afterFetch(cur, got: parse(legacy), frameNewer: true)) == [] && afterFetch(nil, got: nil, frameNewer: false) == nil
+              && parsedTrees(#"{"trees": []}"#) != nil && parsedTrees("[1]") == nil)
+    }
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil
           && paneWhere("/w/ok")?.cwd == "/w/ok" && paneWhere("/w/../etc") == nil && paneWhere("")?.cwd == "")
@@ -641,6 +688,27 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("config: RulesStore validates stage done/options and parses payloads",
           badLabelStatus.contains("label") && badCheckStatus.contains("CI check") && badOptStatus.contains("backticks")
           && rs.autoOn["ci"] == 0 && rs.reviewOwn && rs.reviewVars.contains("{mr}") && rs.notes.count == 1 && rs.note.isEmpty)
+    do {
+        let t0 = Date(timeIntervalSince1970: 1000), old = t0, new = t0.addingTimeInterval(60)
+        check("treesFresh: the stream's frames keep the sidebar fresh only while every host it lists sends them; a fetch always does",
+              treesFresh(fetch: old, server: new, local: .distantPast, needsLocal: false) == new  // greenlight on this Mac: its frames
+              && treesFresh(fetch: old, server: new, local: old, needsLocal: true) == old  // the Mac's stream failing: stale, the tick fetches
+              && treesFresh(fetch: old, server: new, local: new, needsLocal: true) == new
+              && treesFresh(fetch: new, server: .distantPast, local: .distantPast, needsLocal: true) == new)  // no stream: the fetch's
+    }
+    check("macSide: the Mac's own scan, stream and trees run beside a server, never in a test run but the uitest server session's",
+          macSideOn(host: "srv", uitest: false, selftest: false, uitestOnServer: false)
+          && !macSideOn(host: "local", uitest: false, selftest: false, uitestOnServer: false)
+          && !macSideOn(host: "", uitest: false, selftest: false, uitestOnServer: false)
+          && !macSideOn(host: "srv", uitest: true, selftest: false, uitestOnServer: false)  // a --uitest run on a server: nothing on the Mac
+          && !macSideOn(host: "srv", uitest: false, selftest: true, uitestOnServer: false)
+          && !macSideOn(host: "srv", uitest: true, selftest: true, uitestOnServer: true)
+          && macSideOn(host: "uitest-remote", uitest: true, selftest: false, uitestOnServer: true)
+          && !macSideOn(host: "local", uitest: true, selftest: false, uitestOnServer: true))
+    check("sshBinary: the uitest server session's panes, tunnels and commands all take the fixture's shim, never the real ssh",
+          sshBinary(uitestOnServer: false, env: ["GREENLIGHT_SSH_BIN": "/x/shim"]) == "/usr/bin/ssh"
+          && sshBinary(uitestOnServer: true, env: ["GREENLIGHT_SSH_BIN": "/x/shim"]) == "/x/shim"
+          && sshBinary(uitestOnServer: true, env: [:]) == "/usr/bin/false")
     check("diag: classify and verb map stderr and scripts safely",
           Diag.classify("Permission denied (publickey)") == "auth"
           && Diag.classify("Connection timed out") == "timeout"
@@ -648,6 +716,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("command not found") == "not_found"
           && Diag.classify("HTTP 429 rate limit") == "rate_limit"
           && Diag.classify("Traceback (most recent)") == "traceback"
+          && Diag.classify("Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: '/Users'") == "traceback"
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)

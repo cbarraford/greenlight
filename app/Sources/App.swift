@@ -213,7 +213,7 @@ final class FloatHost<V: View>: NSHostingView<V> {
 
 /// A pseudo-terminal child process, for the T orb's terminal.
 final class Pty {
-    private(set) var pid: pid_t = 0
+    private(set) var pid: pid_t = 0, exe = ""  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
     private var fd: Int32 = -1, src: DispatchSourceRead?
     private let writeQ = DispatchQueue(label: "greenlight.pty.write")
     var onOutput: (Data) -> Void = { _ in }
@@ -236,6 +236,7 @@ final class Pty {
     /// Runs `exe` directly on a pseudo-terminal without wrapping in a login shell.
     func start(cols: Int, rows: Int, exe: String, args: [String], cwd: String? = nil, argv0: String? = nil) {
         guard pid == 0 else { return }
+        self.exe = exe
         let dir = cwd ?? NSHomeDirectory()
         let env = Self.ptyEnv()
         // Everything the child needs is built before the fork: after it, the child only chdirs and execs (async-signal-safe).
@@ -514,7 +515,7 @@ final class SshMux {
         unlink(sock)
         let slot = Slot(id: nextId, host: targetHost, devArgs: devArgs, sockPath: sock)
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        p.executableURL = URL(fileURLWithPath: sshBin)
         p.arguments = Self.masterArgs(host: targetHost, sockPath: sock, devArgs: devArgs)
         p.environment = Pty.ptyEnv()
         p.standardInput = FileHandle.nullDevice
@@ -656,7 +657,7 @@ final class TermBridgePool {
                     "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
             + devSsh(targetHost) + ["--", targetHost, "exec sh -c " + shellQuote(remote)]
-        return ("/usr/bin/ssh", args, env)
+        return (sshBin, args, env)
     }
 
     func ensure(_ targetHost: String) {
@@ -1620,7 +1621,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         })
         // the Mac's scan isn't waited on: the page waits for its scan time to move (or 15 s past the server's), its failure shows as its scan_error
-        if !isLocalHost(host) && !uitest && !selftest {
+        if macSide {
             localScanned = true
             scanThenCleanUpLocal()
         }
@@ -1654,25 +1655,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var dashProc: Process?, localDashProc: Process?
     func streamDash() {
         serverFrameAt = Date()
-        dashProc = ssh("\(py)/dash.py stream 5", onLine: { [weak self] l in
-            guard let self, l.hasPrefix("{"), let d = l.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  JSONSerialization.isValidJSONObject(obj) else { return }
-            if obj["error"] != nil {
-                if self.serverSnapObj == nil && self.localSnapObj == nil {
-                    for w in self.webs where self.readyDash.contains(ObjectIdentifier(w)) {
-                        w.callJS("window.mc && mc.update", [obj])
-                    }
-                }
-                return
-            }
-            self.serverSnapObj = obj; self.serverFrameAt = Date()
-            self.publishDashSnap()
-        }, onExit: { [weak self] _ in DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.streamDash() } })
+        dashProc = ssh("\(py)/dash.py stream 5 --trees", onLine: { [weak self] l in self?.dashFrame(l, server: true) },
+                       onExit: { [weak self] _ in DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.streamDash() } })
     }
 
     func ensureLocalDashIfNeeded() {
-        guard !isLocalHost(host), localDashProc == nil, !uitest, !selftest else { return }
+        guard macSide, localDashProc == nil else { return }
         if !localScanned {
             localScanned = true
             scanThenCleanUpLocal()
@@ -1681,19 +1669,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func streamLocalDash() {
-        guard !isLocalHost(host), !uitest, !selftest else { return }
+        guard macSide else { return }
         localFrameAt = Date()
-        localDashProc = ssh("\(pyCmd(on: "local"))/dash.py stream 5", on: "local", onLine: { [weak self] l in
-            guard let self, l.hasPrefix("{"), let d = l.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  JSONSerialization.isValidJSONObject(obj) else { return }
-            if obj["error"] != nil { return }  // keep existing snapshots; local scan will populate last.json
-            self.localSnapObj = obj; self.localFrameAt = Date()
-            self.publishDashSnap()
-        }, onExit: { [weak self] _ in
+        localDashProc = ssh("\(pyCmd(on: "local"))/dash.py stream 5 --trees", on: "local",
+                            onLine: { [weak self] l in self?.dashFrame(l, server: false) }, onExit: { [weak self] _ in
             self?.localDashProc = nil
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.ensureLocalDashIfNeeded() }
         })
+    }
+
+    /// One `dash.py stream --trees` line, from the server's stream or (server: false) the Mac's: Center's snapshot, and its `basement`
+    /// for the sidebar (takeTrees).
+    func dashFrame(_ l: String, server: Bool) {
+        guard l.hasPrefix("{"), let d = l.data(using: .utf8), var obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              JSONSerialization.isValidJSONObject(obj) else { return }
+        if let b = obj.removeValue(forKey: "basement") as? [String: Any] { takeTrees(b, server: server) }
+        if obj["error"] != nil {
+            if server && serverSnapObj == nil && localSnapObj == nil {
+                for w in webs where readyDash.contains(ObjectIdentifier(w)) { w.callJS("window.mc && mc.update", [obj]) }
+            }
+            return  // the Mac's: keep existing snapshots; the local scan will populate last.json
+        }
+        if server { serverSnapObj = obj; serverFrameAt = Date() } else { localSnapObj = obj; localFrameAt = Date() }
+        publishDashSnap()
     }
 
     // Background page builds: pucks whose layout is stale, greenlight.designParallel at a time.
@@ -3030,7 +3028,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             for k in Set(Array(self.ptys.keys) + self.termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { self.stopPty(k); self.ptySession[k] = nil }
             self.dropShare(w)
-            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.pendingTermLaunch[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
+            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
             let n = self.termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
             ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).filter { $0["id"] as? Int != wid }, forKey: "termWindows")
             try? FileManager.default.removeItem(at: self.termState(wid))
@@ -3157,7 +3155,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let center = upstairs && window.isVisible ? window : nil
         hand(termWindow, from: from ?? center)
         if from == nil, let center { stepAside(center); hideFloaters() }  // as show() steps the Basement aside: one floor in front (a ride has already)
-        if Date().timeIntervalSince(treesAt) > 5 { pushTrees() }  // the sidebar as Center has it, 2–5 s on (dash.py trees); the last list until then
+        if Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }  // the sidebar as Center has it, 2–5 s on (dash.py trees); the last list until then
         upstairs = false
         if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
         presentWindow(termWindow)
@@ -3333,8 +3331,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let inner = paneCmd(session: session, cwd: cwd, on: "local", run: run, hooksHost: host)
         if host.isEmpty || host == "local" { return ("/bin/sh", ["-c", inner]) }
         let remote = "exec sh -c " + shellQuote(inner)
-        if let muxSocket { return ("/usr/bin/ssh", SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
-        return ("/usr/bin/ssh", SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
+        if let muxSocket { return (sshBin, SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
+        return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }
     static let muxFirstByteTimeout: TimeInterval = 1.5
     func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, keepPendingIn: Bool = false) {
@@ -3489,7 +3487,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
-    var termLoaded = false, treesAgain = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
+    var termLoaded = false, treesAgain = false, treesProc: Process?, localTreesProc: Process?, serverTreesObj: [String: Any]?, localTreesObj: [String: Any]?, treesAt = Date.distantPast, streamTreesAt = Date.distantPast, localStreamTreesAt = Date.distantPast, metricsAt = Date.distantPast, metricsAsks = 0, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:], bridgeHostMetrics: [String: [String: Any]] = [:]
     /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (the page names its buttons after it).
     func editorApp() -> (bid: String, url: URL, name: String)? {
         [("dev.zed.Zed", "Zed"), ("com.todesktop.230313mzl4w4u92", "Cursor"), ("com.microsoft.VSCode", "VS Code")].lazy
@@ -3528,10 +3526,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
+    /// One feed: a stream frame's `basement` (dash.py stream --trees) is the sidebar, built from the same listing as Center's pucks,
+    /// every 5 s. A fresh one keeps the tick's `dash.py trees` away; that fetch stays for a tree op, ↻, and a stream that's down
+    /// or an older host's that sends none.
+    /// Each host's frames stamp their own time (never treesAt, the fetch's start: a hung fetch is still cut off at 60 s).
+    func takeTrees(_ b: [String: Any], server: Bool) {
+        if server { serverTreesObj = newerTrees(b, over: serverTreesObj); initialServerTreesDone = true; streamTreesAt = Date(); paneReplay.start() }
+        else { localTreesObj = newerTrees(b, over: localTreesObj); initialLocalTreesDone = true; localStreamTreesAt = Date() }
+        publishTrees()
+    }
+    /// When the sidebar was last fresh: a trees fetch, or the frames of every host it lists (a Mac whose stream keeps failing
+    /// brings the tick's fetch back, however fresh the server's frames are).
+    var treesFreshAt: Date {
+        treesFresh(fetch: treesAt, server: streamTreesAt, local: localStreamTreesAt, needsLocal: macSide)
+    }
+    /// The terminals' bridges on other hosts report their metrics only when asked: every trees fetch, and every 30 s on the tick
+    /// (a live stream keeps the fetches away). The server's and the Mac's ride in the trees.
+    func askBridgeMetrics() {
+        metricsAt = Date(); metricsAsks += 1
+        termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
+    }
     private func publishTrees() {
         let obj = treesToPublish(server: &serverTreesObj, local: &localTreesObj, merge: !isLocalHost(host), primaryHost: host,
                                  serverPending: !initialServerTreesDone,
-                                 localPending: !initialLocalTreesDone && !uitest && !selftest)  // a Mac fetch that failed or never runs: the server's word
+                                 localPending: !initialLocalTreesDone && macSide)  // a Mac fetch that failed or never runs: the server's word
         if var obj, JSONSerialization.isValidJSONObject(obj) {
             var hm = bridgeHostMetrics
             if let fromTrees = obj["hostMetrics"] as? [String: [String: Any]] {
@@ -3539,6 +3557,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !hm.isEmpty && JSONSerialization.isValidJSONObject(hm) { obj["hostMetrics"] = hm }
             lastTreesObj = obj; paneReplay.add(obj["panes"])
+            paneReplay.hold(obj["pane_events"], open: Set(termWins.keys))  // a window not loaded yet to take its splits: it gets them when it does
             syncHostMetrics(hm)
             refreshProjects()
             termWebs.forEach { $0.callJS("window.term && term.workspaces", [obj]) }
@@ -3550,38 +3569,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Every installed ADE's worktrees (dash.py trees), where greenlight lives (and local Mac when a remote server is configured).
     func pushTrees() {
         guard treesProc == nil else { treesAgain = true; return }  // one in flight: another when it's done (a tree op's refresh is never lost; ponytail: the server's only, a Mac fetch still running then is skipped and has no watchdog)
-        treesAt = Date(); paneReplay.start()
-        termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
+        let started = Date(); treesAt = started; paneReplay.start()
+        askBridgeMetrics()
         var out = ""
         treesProc = ssh("\(py)/dash.py trees", onLine: { out += $0 }, onExit: { [weak self] _ in
             guard let self else { return }
             self.treesProc = nil
             self.initialServerTreesDone = true
-            if out.hasPrefix("{"), let d = out.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-               JSONSerialization.isValidJSONObject(obj) {
-                self.serverTreesObj = obj
-            } else {
-                self.serverTreesObj?["listOk"] = false  // this fetch failed: the last trees are stale, its sessions unknown
-            }
+            self.serverTreesObj = afterFetch(self.serverTreesObj, got: parsedTrees(out), frameNewer: self.streamTreesAt > started)
             self.publishTrees()
             if self.treesAgain { self.treesAgain = false; self.pushTrees() }
         })
-        if !isLocalHost(host) && localTreesProc == nil && !uitest && !selftest {
+        if macSide && localTreesProc == nil {
             var localOut = ""
             localTreesProc = ssh("\(pyCmd(on: "local"))/dash.py trees", on: "local", onLine: { localOut += $0 }, onExit: { [weak self] _ in
                 guard let self else { return }
                 self.localTreesProc = nil
                 self.initialLocalTreesDone = true
-                if localOut.hasPrefix("{"), let d = localOut.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                   JSONSerialization.isValidJSONObject(obj) {
-                    self.localTreesObj = obj
-                    self.publishTrees()
-                } else if self.serverTreesObj != nil {
-                    self.localTreesObj?["listOk"] = false  // stale, as the server's above
-                    self.publishTrees()  // no Mac trees after all: the server's payload again, its own listOk now (localPending over)
-                }
+                let got = parsedTrees(localOut)
+                guard got != nil || self.serverTreesObj != nil else { return }  // no trees from either host: nothing to publish
+                self.localTreesObj = afterFetch(self.localTreesObj, got: got, frameNewer: self.localStreamTreesAt > started)  // as the server's
+                self.publishTrees()  // a failed one: the server's payload again, its own listOk now (localPending over)
             })
         }
     }
@@ -3608,12 +3616,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             web?.evaluateJavaScript("term.projects(\(file(projectsFile)))")
             web?.evaluateJavaScript("term.slide(\(greenlight.sidebarSlide))")
             web?.callJS("window.term && term.opens", [wid != 0 || !opensBasement ? "pipe" : "basement"])  // New windows: always the Pipe
-            if let obj = paneReplay.replay(lastTreesObj) { web?.callJS("window.term && term.workspaces", [obj]) }
+            // every ready marks its window loaded, a payload or not (none held then: holding needs a published one)
+            let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys))
+            if var obj = paneReplay.replay(lastTreesObj) {
+                if !held.isEmpty { obj["pane_events"] = held }
+                web?.callJS("window.term && term.workspaces", [obj])
+            }
             // a Basement button's worktree before the layout: restore opens it (pendingWs) in place of a first shell
             if wid == 0 { wantFloor = nil; if let p = wantWs { wantWs = nil; web?.callJS("term.ws", [p, wantResume]); wantResume = [:] } }
             if let launch = pendingTermLaunch.removeValue(forKey: wid) { web?.callJS("window.term && term.ws", [launch.path, launch.resume]) }
             web?.evaluateJavaScript("term.restore(\(file(termState(wid))))")  // safety-ok: the file only if it parses as JSON
-            if lastTreesObj == nil || Date().timeIntervalSince(treesAt) > 5 { pushTrees() }
+            if lastTreesObj == nil || Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }
         case "painted": break  // its restored layout has drawn: userContentController reveals the window
         case "open":
             guard let session else { return }
@@ -3770,7 +3783,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if at.host.isEmpty || at.host == "local" { NSWorkspace.shared.open(u); return }
             let key = "\(at.host):\(port)"
             if tunnels[key]?.isRunning == true { NSWorkspace.shared.open(u); return tunnelState(key, "open") }
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
             p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
             p.standardError = FileHandle.nullDevice
             // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app
@@ -4112,7 +4125,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.watchTurn()  // one held back by a running turn or the 5-minute gap
         if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }  // hung (a dead link, a sleep): its exit marks the list stale, the next tick asks again
         if lastTreesObj == nil && Date().timeIntervalSince(treesAt) > 10 { pushTrees() }
-        else if termLoaded, Date().timeIntervalSince(treesAt) > (termWins.values.contains(where: \.isVisible) ? 30 : devDir == nil ? 60 : .infinity) { pushTrees() }  // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts)
+        else if termLoaded, Date().timeIntervalSince(treesFreshAt) > (termWins.values.contains(where: \.isVisible) ? 30 : devDir == nil ? 60 : .infinity) { pushTrees() }  // keep workspaces and Basement pane states fresh while hidden (auto-run and background-tab alerts)
+        if Date().timeIntervalSince(metricsAt) > 30 { askBridgeMetrics() }
         syncOrbs()
         let bell = "\(greenlight.waiting.count), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
         if pushedBell != bell { pushedBell = bell; broadcast("window.mc && mc.bell(\(bell))"); glance.update(asked: askedWorkspaces) }

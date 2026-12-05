@@ -546,12 +546,16 @@ def test_dual_host_ssh_shim_toggles_and_host_allowlist(tmp_path):
     assert drop.returncode == 255 and drop.stdout == "line1\n" and "simulated drop" in drop.stderr
 
 
-def test_dual_host_session_env_toggles_and_cleanup(tmp_path, monkeypatch):
-    """UITestSession exposes dual-host env vars, set_ssh_mode(), and tears down both local and remote tmux sockets."""
+@pytest.mark.parametrize("server", [False, True])
+def test_dual_host_session_env_toggles_and_cleanup(tmp_path, monkeypatch, server):
+    """UITestSession exposes dual-host env vars, set_ssh_mode(), and tears down both local and remote tmux sockets.
+    server=True: greenlight's host is the fixture's remote (through its shim) and the app is told so; never otherwise."""
     fake_bin = tmp_path / "Greenlight-fake"
     fake_bin.write_text("#!/bin/sh\nsleep 1\n")
     fake_bin.chmod(0o755)
-    sess = uitest.UITestSession(fixture="dual-host", binary=fake_bin)
+    with pytest.raises(ValueError):
+        uitest.UITestSession(fixture="default", binary=fake_bin, server=True)
+    sess = uitest.UITestSession(fixture="dual-host", binary=fake_bin, server=server)
     captured_env: list[dict[str, str]] = []
     runs: list[list[str]] = []
 
@@ -579,6 +583,8 @@ def test_dual_host_session_env_toggles_and_cleanup(tmp_path, monkeypatch):
         assert captured_env[0]["GREENLIGHT_HOME_REMOTE"] == str(sess.remote_home)
         assert captured_env[0]["GREENLIGHT_REMOTE_HOST"] == uitest.DUAL_HOST_REMOTE
         assert captured_env[0]["GREENLIGHT_SSH_BIN"] == str(sess.root / "bin" / "ssh")
+        assert captured_env[0]["GREENLIGHT_HOST"] == (uitest.DUAL_HOST_REMOTE if server else "local")
+        assert captured_env[0].get("GREENLIGHT_UITEST_SERVER") == ("1" if server else None)
         sess.set_ssh_mode("exit255")
         assert (sess.root / uitest.SSH_TOGGLE_NAME).read_text().strip() == "exit255"
         meta = json.loads((sess.root / "meta.json").read_text())
@@ -739,3 +745,13 @@ def test_rich_forge_session_toggle_and_agent_seeding(tmp_path, monkeypatch):
         assert any("rf-ci-failed" in c[c.index("-c") + 1] for c in new_sess)
         sess.stop()
     assert not sess.root.exists()
+
+
+def test_every_ssh_launch_takes_ssh_bin():
+    """A uitest server session's ssh (panes, tunnels, mux, bridge, commands) goes through `sshBin`, its fixture's shim: a
+    hard-coded /usr/bin/ssh once let the Basement's first pane reach the real ssh on the test Mac."""
+    src = Path(__file__).resolve().parents[1] / "app" / "Sources"
+    hits = [f"{p.name}:{n}" for p in sorted(src.glob("*.swift"))
+            for n, line in enumerate(p.read_text().splitlines(), 1) if '"/usr/bin/ssh"' in line]
+    # sshBinary itself, and localBackendPrefix's shell string (never under --uitest)
+    assert len(hits) == 2 and all(h.startswith("Config.swift:") for h in hits), hits

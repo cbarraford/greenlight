@@ -13,8 +13,36 @@ final class UITestServer {
     private var listenFD: Int32 = -1
     private var stopped = false
     /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
-    final class Trees { var asks = 0, ends = 0, hold = false, held: Process? }
+    /// macDown: the Mac's stream is out (macStream).
+    final class Trees { var asks = 0, ends = 0, hold = false, held: Process?, stream: Process?, macDown = false }
     private let trees = Trees()
+    /// treesHold's and macStream's stand-ins for ssh commands. treesHold holds the server's (on a Mac-only run, the Mac's are
+    /// the server's): its stream a sleep, each `dash.py trees` counted and, while held, a sleep. macStream fails the Mac's stream.
+    private func hookSsh() {
+        sshOverride = { [trees] remote, h, _, _, onExit in
+            let stream = remote.hasSuffix("dash.py stream 5 --trees")
+            if isLocalHost(h) && !isLocalHost(host) {  // the Mac's side of a server's run (uitestOnServer)
+                return trees.macDown && stream ? UITestServer.stub("/usr/bin/false", [], onExit) : nil
+            }
+            if trees.hold, stream {
+                trees.stream = UITestServer.stub("/bin/sleep", ["600"], onExit)
+                return trees.stream
+            }
+            guard remote.hasSuffix("dash.py trees") else { return nil }
+            trees.asks += 1
+            guard trees.hold else { return nil }  // the real fetch
+            trees.held = UITestServer.stub("/bin/sleep", ["600"], onExit) { trees.ends += 1 }
+            return trees.held
+        }
+    }
+    /// A command's stand-in: its exit goes to onExit on the main queue (after `ended`). nil when it can't launch: never hand
+    /// back an unlaunched Process (terminate() on one throws); the real command runs instead.
+    private static func stub(_ exe: String, _ args: [String], _ onExit: @escaping (Int32) -> Void, ended: @escaping () -> Void = {}) -> Process? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+        p.terminationHandler = { p in let rc = p.terminationStatus; DispatchQueue.main.async { ended(); onExit(rc) } }
+        return (try? p.run()) != nil ? p : nil
+    }
     private let q = DispatchQueue(label: "dev.greenlight.uitest.server", qos: .userInitiated)
 
     /// Injected into every WKWebView under `--uitest` to capture uncaught page errors, rejections & console.error.
@@ -301,9 +329,15 @@ final class UITestServer {
                     "upstairs": app.upstairs,
                     "wantFloor": app.wantFloor ?? "",
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
-                              "age": Date().timeIntervalSince(app.treesAt)] as [String: Any],
+                              "age": Date().timeIntervalSince(app.treesAt), "freshAge": Date().timeIntervalSince(app.treesFreshAt),
+                              "streamAge": Date().timeIntervalSince(app.streamTreesAt),
+                              "localStreamAge": Date().timeIntervalSince(app.localStreamTreesAt),
+                              "listOk": app.lastTreesObj?["listOk"] as? Bool ?? false, "mark": app.lastTreesObj?["uitestMark"] as? String ?? "",
+                              "metricsAsks": app.metricsAsks, "rescanning": app.rescanning, "macSide": macSide, "macStreaming": app.localDashProc?.isRunning ?? false,
+                              "hosts": Array(Set((app.lastTreesObj?["trees"] as? [[String: Any]] ?? []).compactMap { $0["_runHost"] as? String })).sorted()] as [String: Any],
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
                     "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over
+                    "ptyExes": Set(app.ptys.values.map(\.exe)).sorted(),  // what the open panes run (a fixture's: never a real ssh)
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
@@ -423,29 +457,39 @@ final class UITestServer {
             case "rescan":
                 app.rescan()
                 done(["ok": true])
-            case "treesHold":  // --on true|false: count dash.py trees fetches (state.trees); while on, each hangs (a sleep) until treesEnd or the app kills it
+            case "treesHold":  // --on true|false: count dash.py trees fetches (state.trees); while on, each hangs (a sleep) until treesEnd or the app kills it,
+                // and the stream is quiet (its frames are `frame`'s): cut now, it comes back in 10 s as a sleep, and real once off
                 trees.hold = req["on"] as? Bool ?? true
-                sshOverride = { [trees] remote, _, _, _, onExit in
-                    guard remote.hasSuffix("dash.py trees") else { return nil }
-                    trees.asks += 1
-                    guard trees.hold else { return nil }  // the real fetch
-                    let p = Process()
-                    p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["600"]
-                    p.terminationHandler = { p in let rc = p.terminationStatus; DispatchQueue.main.async { trees.ends += 1; onExit(rc) } }
-                    guard (try? p.run()) != nil else { return nil }  // never hand back an unlaunched Process: terminate() on one throws
-                    trees.held = p
-                    return p
-                }
+                if trees.hold || trees.stream != nil { app.dashProc?.terminate(); trees.stream = nil }
+                hookSsh()
                 done(["ok": true])
+            case "macStream":  // --on true|false: the Mac's own stream beside a server's (uitestOnServer): off, it's cut now and
+                // every restart (10 s apart) fails at once, an outage the server's frames don't hide; on, the next restart is real
+                trees.macDown = !(req["on"] as? Bool ?? true)
+                if trees.macDown { app.localDashProc?.terminate() }
+                hookSsh()
+                done(["ok": true, "macSide": macSide])
             case "treesEnd":  // the held fetch exits (a failure), as a dead link's would
                 trees.held?.terminate()
                 done(["ok": true])
             case "pushTrees":  // a fetch asked for, as a tree op's refresh asks
                 app.pushTrees()
                 done(["ok": true, "again": app.treesAgain])
-            case "ageTrees":  // --secs N: the last fetch started N s ago (the 5 s refresh going down, the 60 s hung-fetch kill)
-                app.treesAt = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
+            case "ageTrees":  // --secs N: the last fetch started, both streams' last frames landed and the bridges were last asked for
+                // metrics N s ago (the 5 s refresh going down, the 60 s hung-fetch kill, the 30 s metrics ask)
+                let at = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
+                app.treesAt = at; app.metricsAt = at
+                if req["stream"] as? String == "mac" { app.localStreamTreesAt = at }  // --stream mac: the Mac's frame only, the server's stays
+                else if req["stream"] as? Bool ?? true { app.streamTreesAt = at; app.localStreamTreesAt = at }  // --stream false: the frames' stay
                 done(["ok": true])
+            case "frame":  // --server true|false [--mark M]: a stream line through the real handler (dashFrame), its `basement` the
+                // last published trees (marked M, listOk) and no snapshot (an error line: Center's pucks stay)
+                var b = app.lastTreesObj ?? ["trees": []]
+                b["panes"] = nil; b["pane_events"] = nil; b["listOk"] = true; b["uitestMark"] = req["mark"] as? String ?? ""
+                if let at = req["listedAt"] as? Double { b["listedAt"] = at }  // --listedAt T: when its host listed it (newerTrees)
+                let line = (try? JSONSerialization.data(withJSONObject: ["error": "uitest", "basement": b])).map { String(decoding: $0, as: UTF8.self) } ?? ""
+                app.dashFrame(line, server: req["server"] as? Bool ?? true)
+                done(["ok": !line.isEmpty])
             case "ride":  // --up [true, false, …]: app.ride for each in turn, at once; the ones after the first land mid-ride
                 for up in req["up"] as? [Bool] ?? [] { app.ride(up: up) }
                 done(["ok": true, "riding": app.riding, "rideNext": app.rideNextName])

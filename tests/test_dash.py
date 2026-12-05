@@ -948,6 +948,52 @@ with mock.patch.object(dash.os, "replace", side_effect=OSError("fail")), _cl.sup
 assert not list(dash.DASH.glob(".fail.json.*.tmp"))
 print("resilience ok")
 
+# one feed: `dash.py stream 5 --trees`, through main() and the real snapshot/trees code, with only the ADE's `worktree ps` faked:
+# one listing a frame, and Center's puck and the Basement's row agree about the agent
+_wt = {"worktreeId": "w1", "path": "/w/one", "displayName": "one", "branch": "refs/heads/one", "repo": "r", "comment": "do it",
+       "agents": [{"state": "working", "agent": "claude"}]}
+_ps = []
+
+
+def _fake_ade(*a):
+    _ps.append(a)
+    assert a[:2] == ("worktree", "ps"), a
+    return {"worktrees": [_wt]}
+
+
+class _OneFrame(Exception):
+    pass
+
+
+_last_keep = (dash.greenlight.STATE / "last.json").read_text()
+(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
+_out5, _t5 = _io.StringIO(), time.time()
+with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade), mock.patch.object(dash, "ADES", None), \
+     mock.patch.object(sys, "argv", ["dash.py", "stream", "5", "--trees"]), mock.patch.object(dash.time, "sleep", side_effect=_OneFrame), \
+     mock.patch.object(sys, "stdout", _out5), _cl.suppress(_OneFrame):
+    dash.main()
+_n_ps = len(_ps)
+with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade), mock.patch.object(dash, "ADES", None):
+    _alone = dash.trees([])  # what `dash.py trees` lists from the same worktrees
+(dash.greenlight.STATE / "last.json").write_text(_last_keep)
+_f = json.loads(_out5.getvalue().splitlines()[0])
+assert _n_ps == 1, _ps  # Center's snapshot and the Basement's payload: one `worktree ps`
+_b = _f["basement"]
+assert [{k: v for k, v in r.items() if k not in ("agentSessions", "resume")} for r in _b["trees"]] == _alone  # add_resume's
+assert [r["path"] for r in _b["trees"]] == [p["path"] for p in _f["pucks"]] == ["/w/one"], _f
+assert _b["trees"][0]["agent"] == _f["pucks"][0]["state"] == "working", _f
+assert {"listOk", "panes", "repoHosts", "agents", "usage"} <= set(_b), sorted(_b)
+# listedAt: when the frame's own listing ran (before Center's snapshot), on this host's clock: the app keeps the newest listing
+assert _t5 <= _b["listedAt"] <= _f["ts"] + 1, (_t5, _b["listedAt"], _f["ts"])
+with mock.patch.object(dash, "trees", return_value=[]), mock.patch.object(dash, "add_resume", return_value=True):
+    assert dash.trees_payload(listed_at=12.5)["listedAt"] == 12.5 and time.time() - dash.trees_payload()["listedAt"] < 5
+with mock.patch.object(dash, "snapshot", return_value={"pucks": []}) as _snap2:
+    assert dash._frame(False) == {"pucks": []} and _snap2.call_args.kwargs == {}  # without --trees: the stream as before
+with mock.patch.object(dash, "live_agents", return_value={}), mock.patch.object(dash, "snapshot", return_value={"pucks": []}), \
+     mock.patch.object(dash, "trees_payload", side_effect=RuntimeError("tmux gone")), mock.patch.object(dash, "oops") as _oops4:
+    assert dash._frame(True) == {"pucks": []} and _oops4.call_count == 1  # Center's frame still goes out
+print("one feed ok")
+
 # per-repo qualified lifecycles (org/repo) and pre-merge / pre-MR custom signoff moves
 _org = dash.settings("lifecycle-set", "team-a/shared", json.dumps({
     "stages": [{"key": "rfc", "req": "RFC ready.", "done": "signoff"}, {"key": "mr_open", "req": ""},
