@@ -1644,6 +1644,24 @@ with mock.patch.object(dash, "waiting_term", return_value=({"path": "/tmp"}, {"s
     assert dash.ask_user("ws1") == {"name": "ws1", "question": "Deploy now?", "kind": "prompt", "options": [], "suggest": True} and not _m.called  # never waits on the model
     _au = dash.ask_user("ws1", suggest=True)
     assert _au["kind"] == "prompt" and [o["label"] for o in _au["options"]] == ["Yes, deploy", "Hold off"]
+# a permission prompt names the command it asks to run, never the narration before it: Codex's (a menu) and Claude's boxed one
+# (no menu() match), first ask, suggest=True and a reply cache keyed on that narration; a stale cached asking never names it
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("ade_fixtures", Path(__file__).with_name("test_ade_common.py"))
+_fx = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_fx)
+_say = "I will run the checks now."
+dash._write_json(dash.DASH / "ask" / f"{dash.safe('ws1')}.json",
+                 {"key": dash.hashlib.sha1(_say.encode()).hexdigest()[:12], "out": {"name": "ws1", "question": _say, "kind": "prompt", "options": []}})
+for _agent, _tail, _cmd in (("codex", _fx.CODEX_RUN, "make lint"), ("claude", _fx.CLAUDE_BASH, "make test-py")):
+    for _cached in (dash.ade_common.prompt_ask(_tail), {"agent": _agent, "kind": "command", "text": "Run it?", "cmd": "rm -rf old"}):
+        _ag = {"state": "waiting", "agentType": _agent, "lastAssistantMessage": _say, "asking": _cached}
+        with mock.patch.object(dash, "waiting_term", return_value=({"path": "/tmp"}, _ag, "%1", {"tail": _tail, "draft": ""})), \
+             mock.patch.object(dash, "pending_questions", return_value=[]), mock.patch.object(dash, "ask", return_value='["Go ahead"]') as _m:
+            for _sg in (False, True):
+                _au = dash.ask_user("ws1", suggest=_sg)
+                assert _cmd in _au["question"] and _say not in _au["question"] and "rm -rf" not in _au["question"], (_agent, _sg, _au)
+                assert not _m.called and "Go ahead" not in json.dumps(_au), _au  # no replies made up from the narration
 
 # Folded from #258: task repos + repo-remove in settings
 with tempfile.TemporaryDirectory() as _rr_tmp:

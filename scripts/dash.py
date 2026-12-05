@@ -2524,7 +2524,7 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     tail = rd.get("tail") or []
     asking = _live_ask(ag, tail)
-    ask_q = greenlight.prompt_text(ag) or ade_common.format_prompt_text(asking)
+    ask_q = ade_common.format_prompt_text(asking)  # live screen first, then ADE's cached asking (_live_ask): never a stale command
     if isinstance(asking, dict) and asking.get("kind") == "trust":
         return {"name": name, "question": (ask_q or q)[-4000:], "kind": "trust", "options": []}
     opts = menu(tail)
@@ -2533,11 +2533,11 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
         qs = pending_questions(w.get("path") or "", ag.get("agentType"))
-        return {"name": name, "question": (pq or q or ask_q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
+        return {"name": name, "question": (pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
                 "questions": qs if _on_screen(qs, tail) else [],
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if l != "Type something." and k != key]}
-    if not q:
-        return {"name": name, "question": ask_q[-4000:], "kind": "prompt", "options": []}
+    if ask_q or not q:  # a permission prompt names its command, never the narration before it (nor replies made from that)
+        return {"name": name, "question": (ask_q or q)[-4000:], "kind": "prompt", "options": []}
     cache = DASH / "ask" / f"{safe(name)}.json"
     key = hashlib.sha1(q.encode()).hexdigest()[:12]
     try:
