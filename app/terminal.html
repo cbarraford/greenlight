@@ -2504,7 +2504,7 @@ function badge(w){
   const m = w.mr?.state === "opened" ? w.mr : {};
   // Center's words and order (dashboard.html STATE): needs you, crashed, your move, then what's red on the MR, then working
   if (w.agent === "waiting" || w.state === "needs" || ASKED.has(w.puck)) return ["Needs you", "o", G.needs];
-  if (w.parked) return ["Parked", "n", "pause"];  // its goal says (parked): Center hides it until Show parked
+  if (w.parked) return ["Parked", "dim", "pause"];  // its goal says (parked): Center hides it until Show parked
   if (w.external) return ["Elsewhere", "b", G.run];  // an agent another ADE or terminal runs here (issue 195): greenlight keeps off it
   if (w.state === "crashed") return ["Crashed", "r", G.bad];
   if (w.state === "raised") return ["Your move", "y", G.move];
@@ -2534,8 +2534,8 @@ function sideGroups(){
   // a workspace that's gone from every ADE stays while it has open terminals
   const vis = visTrees();
   const all = [...vis, ...[...new Set(tabs.map(x => x.ws))].filter(ws => ws && ws[0] !== "@" && !vis.some(w => w.path === ws)).map(ws => ({project: made.get(ws) || "", name: ws.split("/").pop(), path: ws}))];
-  const sec = w => ASKED.has(w.puck) ? "ws" : w.parked && w.state !== "needs" ? "quiet" : ["quiet", "done"].includes(w.state) ? w.state : "ws";  // as Center: asked lifts, parked waits
-  const mine = w => ASKED.has(w.puck) || w.state === "needs" || w.state === "raised" && !w.parked ? 0 : 1;
+  const sec = w => ASKED.has(w.puck) || w.agent === "waiting" ? "ws" : w.parked && w.state !== "needs" ? "quiet" : ["quiet", "done"].includes(w.state) ? w.state : "ws";  // as Center: asked lifts, parked waits
+  const mine = w => ASKED.has(w.puck) || w.agent === "waiting" || w.state === "needs" || w.state === "raised" && !w.parked ? 0 : 1;
   all.sort((a, b) => mine(a) - mine(b));
   const label = w => projOf(w)?.name || w.project || NML;  // a repo in no project keeps its own header
   return SECS.map(([k, name]) => [k, name, all.filter(w => sec(w) === k)
@@ -3898,7 +3898,7 @@ function ping(p, what, text, why){
   pinged.set(p.id, Date.now());
   const ws = wsName(p.tab.ws);
   if (document.hasFocus()) return toast(done ? `${ws} finished` : what === "says" ? `${ws} says` : why && why !== "Asking" ? `${ws} ${what}` : `${ws} is asking a question`, {sub: String(text).slice(0, 120), act: ["Show", () => focusPane(p)]});
-  post({cmd: "notify", title: `${ws}: ${what}`, body: String(text).slice(0, 300), pane: p.id, ws: p.tab.ws || ""});  // its banner, clicked: this pane (term.showPane)
+  post({cmd: "notify", title: `${ws}: ${what}`, body: String(text).slice(0, 300), pane: p.id, session: p.session, ws: p.tab.ws || ""});  // its banner, clicked: this pane (term.showPane)
 }
 function badgeSync(){ const n = [...panes.values()].filter(p => p.bell && hasStatus(p)).length, w = $("shead")?.querySelector(".wait");
   if (w) { w.hidden = !n; w.innerHTML = g16("bell") + n; w.title = `${n} waiting on you: go to the first`; w.ariaLabel = w.title }  // ponytail: bell + count; the header has no room for "N waiting" beside the title
@@ -3931,7 +3931,10 @@ const FOOT = [["needs", "o", "Needs you", "need you"], ["crashed", "r", "Crashed
 const scanFoot = {at: 0, scanned: 0, skew: 0, err: null, rescanning: false, rescanErr: null};  // at: when trees last came; skew: this Mac's clock less greenlight's host's
 function foot(list = UM.list){
   const f = $("bfoot"), fid = umFocusId(f), um = umMeters(list), S = scanFoot, live = S.at && Date.now() - S.at < 90e3, now = Date.now() / 1000 - S.skew, n = {};
-  for (const w of trees) if (w.state && inView(w)) n[w.state] = (n[w.state] || 0) + 1;
+  for (const w of trees) if (inView(w)) {
+    const state = ASKED.has(w.puck) || w.agent === "waiting" || w.state === "needs" ? "needs" : w.parked ? "quiet" : w.state;
+    if (state) n[state] = (n[state] || 0) + 1;
+  }
   const st = el("span", "live" + (live ? "" : S.at ? " off" : " connecting")); st.textContent = live ? "Live" : S.at ? `Last update ${ago(S.at)}` : "Connecting…";
   const hrs = S.scanned ? (now - S.scanned) / 3600 : NaN, sc = el("span", "scan" + (hrs > 2 ? " bad" : hrs > .75 ? " warn" : ""));
   sc.textContent = S.rescanning ? "Refreshing…" : !S.scanned ? "Not scanned yet" : `Scanned ${ago((S.scanned + S.skew) * 1000)}`;
@@ -3968,7 +3971,7 @@ window.term = {
   font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; panes.forEach(p => { p.t.options.fontFamily = fontStack(); p.fit.fit() }) },  // Settings › Code font, live
   asked: names => { ASKED = new Set(Array.isArray(names) ? names.filter(n => typeof n === "string") : []); render() },  // greenlight's questions' workspaces (the app's bell)
   accent: a => { if (/^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
-  showPane: (id, ws) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace
+  showPane: (id, ws, session) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws) || (session && p.session !== session)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace
   follow: path => {  // a plain switch down (⌘⇧T, the orb, the floor bar): Center's workspace, only if it has a tab here; never a new one
     if (typeof path !== "string" || !path) return false;
     if (!restored) { pendingFollow = path; return false }  // the layout isn't in yet: restore shows its tab

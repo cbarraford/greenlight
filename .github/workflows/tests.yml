@@ -179,6 +179,9 @@ jobs:
       - name: Run macOS --uitest L1 multi-window suite
         timeout-minutes: 5
         run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 tests/test_uitest_l1.py
+      - name: Run macOS --uitest native palette suite
+        timeout-minutes: 5
+        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 tests/test_uitest_palette.py
 
   ci-gate:
     needs: [changes, python-and-lint, js-playwright, macos-swift]

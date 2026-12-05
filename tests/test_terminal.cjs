@@ -758,16 +758,22 @@ test("badges: Center's words and order (your move above a red MR, CI running rea
 test("Center's parked, steward and asked states reach the sidebar", async page => {
   const badge = w => page.evaluate(w => badge(w)?.[0] || "", w);
   assert.equal(await badge({parked: true, state: "raised"}), "Parked", "parked: Center hides it; here it says so");
+  assert.equal(await page.evaluate(() => badge({parked: true})[1]), "dim", "Parked uses the defined neutral tone");
   assert.equal(await badge({parked: true, agent: "waiting"}), "Needs you", "a live question still needs you");
   assert.equal(await badge({puck: "fix-login", state: "quiet"}), "");
   await page.evaluate(() => term.asked(["fix-login", 7]));
   assert.equal(await badge({puck: "fix-login", state: "quiet"}), "Needs you", "greenlight asked about it: lifted, as Center lifts it");
   await page.evaluate(() => term.workspaces({trees: [
     {ade: "orca", project: "p", name: "fix-login", puck: "fix-login", path: "/w/fix-login", branch: "a", state: "quiet"},
-    {ade: "orca", project: "p", name: "later", path: "/w/later", branch: "b", state: "raised", parked: true}]}));
+    {ade: "orca", project: "p", name: "later", path: "/w/later", branch: "b", state: "raised", parked: true},
+    {ade: "orca", project: "p", name: "question", path: "/w/question", branch: "c", agent: "waiting", parked: true}]}));
   const secOf = name => page.evaluate(n => sideGroups().find(([, , m]) => [...m.values()].some(l => l.some(w => w.name === n)))[0], name);
   assert.equal(await secOf("fix-login"), "ws", "asked: listed with your workspaces, not under Waiting on others");
   assert.equal(await secOf("later"), "quiet", "parked: waits, not yours to move now");
+  assert.equal(await secOf("question"), "ws", "a parked agent's live question needs you even before the scan gives it a state");
+  assert.equal(await page.$eval(".s-ws .ws[data-k='w/w/question'] .badge", e => e.textContent), "Needs you");
+  assert.deepEqual(await page.$$eval("#bfoot .fst", es => es.map(e => [e.title, e.firstChild.nextSibling.textContent])),
+    [["Needs you", "2"], ["Waiting on others", "1"]], "footer agrees with asked, live waiting, and parked rows");
   const ch = (w) => page.evaluate(w => chips(w.mr, w), w), mr = {state: "opened", ref: "!1"};
   assert.match(await ch({mr, steward: true}), /Steward watching to merge/);
   assert.match(await ch({mr, steward: true, steward_drift: true}), /Steward paused/);
@@ -1123,12 +1129,21 @@ test("Settings' accent and code font reach an open Basement: chrome accent, ever
 test("a ping's notification names its pane; term.showPane brings that pane back (only if it's still that workspace's)", async page => {
   await page.click("#tree .ws:has-text('fix-login')"); await page.waitForFunction(() => cur?.ws === "/w/fix-login");
   const pid = await page.evaluate(() => cur.focus.id);
+  const session = await page.evaluate(() => cur.focus.session);
   await page.click("#tree .ws:has-text('sidebar')"); await page.waitForFunction(() => cur?.ws === "/w/sidebar");
   await page.evaluate(id => { document.hasFocus = () => false; ping(panes.get(id), "is asking", "Which one?") }, pid);
   const n = (await posts(page, "notify")).pop();
-  assert.deepEqual([n.pane, n.ws], [pid, "/w/fix-login"]);
+  assert.deepEqual([n.pane, n.ws, n.session], [pid, "/w/fix-login", session]);
   assert.equal(await page.evaluate(id => [term.showPane(id, "/w/other"), term.showPane(9999, ""), cur.ws].join(), pid), "false,false,/w/sidebar");
-  assert.equal(await page.evaluate(([id, ws]) => term.showPane(id, ws) && cur.ws, [pid, "/w/fix-login"]), "/w/fix-login");
+  assert.equal(await page.evaluate(id => [term.showPane(id, "/w/fix-login", "mc-old-session"), cur.ws].join(), pid), "false,/w/sidebar", "a reused pane id must not focus another session");
+  assert.equal(await page.evaluate(([id, ws, session]) => term.showPane(id, ws, session) && cur.ws, [pid, "/w/fix-login", session]), "/w/fix-login");
+  await page.keyboard.press("Meta+t");
+  const saved = await page.evaluate(() => ({...JSON.parse(snap()), cur: 1, tabs: JSON.parse(snap()).tabs.filter(t => t.ws === "/w/fix-login")}));
+  await page.reload(); await page.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
+  await page.evaluate(st => term.restore(st), saved);
+  assert.equal(await page.evaluate(id => panes.get(id).tab.ws, n.pane), n.ws, "reload reuses the old pane id in the same workspace");
+  assert.notEqual(await page.evaluate(id => panes.get(id).session, n.pane), n.session);
+  assert.equal(await page.evaluate(n => term.showPane(n.pane, n.ws, n.session), n), false, "a pre-reload notification cannot select a different session");
 });
 
 test("alerts: a spinner that blinks out between tool calls isn't a turn's end", async page => {

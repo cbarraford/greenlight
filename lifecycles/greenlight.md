@@ -28,6 +28,11 @@ Options: `automerge`
 
 ## Checklist
 
+- `app/Sources/*.swift` and `app/terminal.html` (notification pane routing): Close and reuse a terminal window id, and reload a page after closing an earlier pane; an old notification must never select a replacement window or a different session with the same numeric pane id.
+
+- `app/Sources/*.swift` (deferred actions keyed by a window id): Drive the real native palette while its terminal is unrestored, then restore it: each action runs once. Close a window with a held action, reuse its id, and confirm no replay. Palette tests from extra windows include Cmd/Option-Return and keep the main Basement hidden. Floor-return tests hide the main Center first and include a workspace jump downstairs; an already-visible secondary Center alone cannot prove the destination.
+- `app/terminal.html` (sidebar grouping or badges): Include an unscanned parked workspace with a waiting agent and no `state`; its Needs you badge and section must agree.
+
 - `scripts/*.py`: Run `make lint` and `make test-py`.
 - `scripts/greenlight.py` (scan, lifecycle, or `last.json` schema): Check backward compatibility with an existing `~/.greenlight/last.json`, and that `lifecycle_doc` / `lifecycle_md` round-trip.
 - `scripts/term_bridge.py`, `scripts/ade_basement.py`, `scripts/tmux_server.py` or `app/Sources/App.swift` `paneCmd` (anything that starts `tmux -L greenlight`): On the Mac the server must still come from `tmux_server.py ensure` (launchd): after a fresh start `python3 scripts/tmux_server.py status` shows `"launchd": true`, and no test's `gl-*` socket ever gets a LaunchAgent.

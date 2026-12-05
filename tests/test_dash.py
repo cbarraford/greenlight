@@ -550,7 +550,7 @@ _mr = _t[-1].pop("mr")
 assert [m["kind"] for m in _t[-1].pop("moves")] == ["ci"]  # its pipeline failed: Fix CI, though the MR isn't yours
 assert _mr["ref"] == "!7" and _mr["threads"] == 2 and _mr["rebase"] and "author" not in _mr and _mr["by"] == {"name": "x", "avatar": "u"}, _mr  # the card byline
 # the live agent (working) wins over the scan's (waiting): not "needs you"
-assert _t[-1] == {"ade": "cmux", "project": "r", "name": "a", "path": "/r/a", "branch": "x", "main": False, "agent": "working",
+assert _t[-1] == {"ade": "cmux", "project": "r", "name": "a", "path": "/r/a", "branch": "x", "main": False, "agent": "working", "parked": False,
                   "goal": "", "pinned": False, "active": None, "since": None, "created": None,
                   "puck": "r-a", "state": "working", "why": "agent working",
                   "steps": [], "step_index": None, "step": "ci_green", "owner": "agent", "advice": "", "life": {"stage_name": "Review", "sub_name": "Respond"}}, _t[-1]
@@ -998,6 +998,27 @@ with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.objec
                                        {**_wt, "path": "/w/two", "displayName": "two", "branch": "refs/heads/two", "agents": [], "comment": "ship it"}]})
 assert [r.get("parked") for r in _rows] == [True, None], _rows  # the sidebar's Parked: Center's `hidden`
 print("trees parked ok")
+
+# trees reads the saved steward card too: both the watching and drift badges, absent when switched off.
+_steward_last = (dash.greenlight.STATE / "last.json").read_text()
+try:
+    (dash.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"path": "/w/one", "name": "one", "card": "trees-steward"}]}))
+    for _steward, _drift in ((True, None), (True, {"kind": "head_changed"}), (False, None)):
+        dash.ws_state.save({**dash.ws_state.blank("trees-steward"), "steward": _steward, "steward_drift": _drift})
+        with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+            _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": []}]})
+        assert _rows[0].get("steward", False) is _steward, _rows
+        assert _rows[0].get("steward_drift", False) is bool(_drift), _rows
+    for _mr_state in ("opened", "merged", "closed"):
+        (dash.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"path": "/w/one", "name": "one", "mr": {"state": _mr_state},
+            "next": {"step": "done", "owner": "done", "action": ""}}]}))
+        with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+            _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": [], "comment": "later (parked)"}]})
+        assert _rows[0].get("parked", False) is (_mr_state == "opened"), _rows
+        assert _rows[0]["state"] == "done", _rows
+finally:
+    (dash.greenlight.STATE / "last.json").write_text(_steward_last)
+print("trees steward ok")
 
 # per-repo qualified lifecycles (org/repo) and pre-merge / pre-MR custom signoff moves
 _org = dash.settings("lifecycle-set", "team-a/shared", json.dumps({

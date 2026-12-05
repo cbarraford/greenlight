@@ -2393,8 +2393,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// right after its restore (the `ready` handler), not never: `termLoaded` said only that some terminal page had loaded once.
     private func paletteRun(_ web: WKWebView?, _ args: [Any]) {
         guard let web, let wid = termId(web) else { return }
-        web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self] r, _ in
-            guard r as? Int != 1, let self else { return }
+        if let win = web.window, win !== termWindow, win.isVisible { presentWindow(win) }
+        else { upstairs ? ride(up: false) : basement() }
+        web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self, weak web] r, _ in
+            guard r as? Int != 1, let self, let web, termId(web) == wid else { return }
             pendingPalette[wid, default: []].append(args); flushPalette(web)  // restored since it answered: run now; else its ready does
         }
     }
@@ -2402,8 +2404,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func flushPalette(_ web: WKWebView?) {
         guard let web, let wid = termId(web), pendingPalette[wid] != nil else { return }
         web.callJS("() => window.term?.isRestored?.() ? 1 : 0") { [weak self, weak web] r, _ in
-            guard r as? Int == 1, let q = self?.pendingPalette.removeValue(forKey: wid) else { return }
-            q.forEach { web?.callJS("window.term && term.runPaletteAction", $0) }
+            guard r as? Int == 1, let self, let web, termId(web) == wid, let q = pendingPalette.removeValue(forKey: wid) else { return }
+            q.forEach { web.callJS("window.term && term.runPaletteAction", $0) }
         }
     }
     /// The palette's jump to a workspace: in the New window it was opened from (that window's tabs), else the main Basement.
@@ -2437,15 +2439,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func executePaletteAction(_ target: PaletteActionTarget) {
         switch target {
         case let .showTab(key, _, split):
-            let web = paletteTargetTermWeb()
-            if let win = web?.window, win !== termWindow, win.isVisible { presentWindow(win) }
-            else { upstairs ? ride(up: false) : basement() }
-            paletteRun(web, [split ? "showTabSplit" : "showTab", key])
+            paletteRun(paletteTargetTermWeb(), [split ? "showTabSplit" : "showTab", key])
         case let .openWorkspace(path, newSet, split):
             if !newSet && !split {
                 toWorkspaceHere(path)
             } else {
-                upstairs ? ride(up: false) : basement()
                 paletteRun(paletteTargetTermWeb(), [newSet ? "openWsNewSet" : "openWsSplit", path])
             }
         case let .openCenterPage(name):
@@ -2455,7 +2453,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if !newSet && !split {
                 toWorkspaceHere(hostKey)
             } else {
-                upstairs ? ride(up: false) : basement()
                 paletteRun(paletteTargetTermWeb(), [newSet ? "openWsNewSet" : "openWsSplit", hostKey])
             }
         case let .switchProject(id, _):
@@ -2476,10 +2473,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             greenlight.settingsTab = tab
             appSettings()
         case let .termAction(id, arg):
-            let web = paletteTargetTermWeb()
-            if let win = web?.window, win !== termWindow, win.isVisible { presentWindow(win) }
-            else { upstairs ? ride(up: false) : basement() }
-            paletteRun(web, arg.map { [id, $0] } ?? [id])
+            paletteRun(paletteTargetTermWeb(), arg.map { [id, $0] } ?? [id])
         case let .appAction(id):
             switch id {
             case "goCenter": appGoUp()
@@ -2507,7 +2501,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 NSWorkspace.shared.open(u)
             }
         case let .fixCI(wsPath, _, prompt):
-            upstairs ? ride(up: false) : basement()
             paletteRun(paletteTargetTermWeb(), ["fixCI", ["ws": wsPath, "prompt": prompt]])
         case let .dwim(text):
             runPaletteDWIM(text, from: paletteTermWeb)
@@ -3037,6 +3030,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             for k in Set(Array(self.ptys.keys) + self.termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { self.stopPty(k); self.ptySession[k] = nil }
             self.dropShare(w)
+            self.pendingPalette[wid] = nil
             self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
             let n = self.termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
             ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).filter { $0["id"] as? Int != wid }, forKey: "termWindows")
@@ -3168,9 +3162,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var keysOnShow = false
     /// A Basement ping's banner, clicked: the window it came from, on the pane that pinged, or its workspace's latest tab if
     /// that pane has closed since. A window closed since: Center, as any other banner.
-    func toPane(wid: Int, pane: Int, ws: String) {
-        guard let w = termWins[wid], let web = w.contentView as? WKWebView else { return show() }
-        web.callJS("window.term && ((id, ws) => term.showPane(id, ws) || term.follow(ws))", [pane, ws])
+    func toPane(wid: Int, windowNumber: Int, pane: Int, ws: String, session: String) {
+        guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
+        web.callJS("window.term && ((id, ws, session) => term.showPane(id, ws, session) || term.follow(ws))", [pane, ws, session])
         if wid != 0 { return presentWindow(w) }
         upstairs ? ride(up: false) : basement()
     }
@@ -3178,7 +3172,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func basement(from: NSWindow? = nil) {
         let center = upstairs && window.isVisible ? window : nil
         hand(termWindow, from: from ?? center)
-        if from == nil { downFromL1 = nil }  // down from the main Center (or the glance, the palette): up comes back to it
+        if from == nil && upstairs { downFromL1 = nil }  // only a new trip from the main Center replaces the return window
         if from == nil, let center { stepAside(center); hideFloaters() }  // as show() steps the Basement aside: one floor in front (a ride has already)
         if Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }  // the sidebar as Center has it, 2–5 s on (dash.py trees); the last list until then
         upstairs = false
@@ -3780,7 +3774,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let n = String((b["name"] as? String ?? "").trimmingCharacters(in: .whitespaces).prefix(60)); greenlight.localName = n == localDefault ? "" : n
         case "notify":  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
             if let t = b["title"] as? String, let body = b["body"] as? String {
-                let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "pane": $0, "ws": String((b["ws"] as? String ?? "").prefix(300))] }
+                let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": String((b["session"] as? String ?? "").prefix(100)), "ws": String((b["ws"] as? String ?? "").prefix(300))] }
                 greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane)
             }
         case "copy":
@@ -4544,8 +4538,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 let qid = (info["questionID"] as? String).flatMap { UUID(uuidString: $0) }
                 self.greenlight.reply(to: info["text"] as? String ?? "", t.userText, questionID: qid,
                                       freeform: info["freeform"] as? Bool ?? false)
-            } else if let p = r.notification.request.content.userInfo["pane"] as? [String: Any], let wid = p["wid"] as? Int, let id = p["pane"] as? Int {
-                self.toPane(wid: wid, pane: id, ws: p["ws"] as? String ?? "")
+            } else if let p = r.notification.request.content.userInfo["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
+                self.toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
             } else {
                 self.greenlight.inboxOpen = !self.greenlight.waiting.isEmpty
                 self.show()
