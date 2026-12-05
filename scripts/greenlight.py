@@ -2677,6 +2677,15 @@ def agent_overlay(ws, terminals):
         if not seen or seen["state"] != "finished" or not seen.get("idle_prompt") or (seen["prob"] < SURE and not seen.get("idle_complete")):
             nxt["owner"] = "working"  # a mechanical step cannot run while an agent is editing
         return
+    if nxt["owner"] == "greenlight" and ag["state"] == "done":  # Orca says done when a turn ends on running background shells
+        seen = screen(ws, terminals) if seen is False else seen
+        if isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "working":  # no merge or mark-ready under it, and its card shows
+            ag["state"] = nxt["owner"] = "working"
+        elif isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "waiting_for_user":  # nor over its question
+            ag["state"] = "waiting"
+            nxt.update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
+            remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
+        return
     if nxt["owner"] != "agent":
         return
     if ag["state"] == "working":

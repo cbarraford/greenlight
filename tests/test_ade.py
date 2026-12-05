@@ -310,7 +310,13 @@ _NARROW_32 = ["  Ran 1 shell command", "⏺ Waiting.", "✻ Baked for 4s · done
               "─" * 32, "❯\xa0", "─" * 32, "  [Opus 5.5 ⚡high] ░░░░░░░░░…", "  -- INSERT -- ⏵⏵ bypass"]
 _NARROW_AUTO_40 = ["⏺ Waiting for the background shell.", "✻ Cooked for 5s · done 3:03 PM · 1 shell", "  still running",
                    "─" * 40, "❯\xa0", "─" * 40, "  -- INSERT -- ⏵⏵ auto mode on · 1 she"]  # a verifier's capture, auto mode
-# the same pane at 40 columns once the shell ended: Claude redrew the turn's row without "· 1 shell still running"
+# Claude v2.1.336 in bypass mode, Shift-Tab into plan mode while "sleep 120" ran (a verifier's capture, 2026-12-04): its
+# own notice prints a ⏺ row under the turn's "still running" row, and the cut mode line reads "· 1 shel"
+_PLAN_40 = ["⏺ Waiting", "✻ Cooked for 3s · done 7:36 PM · 1 shell", "  still running", "⏺ Session was started with",
+            "  bypass permissions, so plan", "  mode won't ask before most", "  edits or commands. Start a new",
+            "  session without bypass", "  permissions for prompts in", "  plan mode.", "─" * 40, "❯\xa0", "─" * 40,
+            "  -- INSERT -- ⏸ plan mode on · 1 shel", "  ✔ Update installed · /restart to ap…"]
+# the same pane at 40 columns once the shell ended: the shell's notice, then a new turn row without "· 1 shell still running"
 _NARROW_ENDED_40 = ["⏺ Background command \"Sleep for 10", "  minutes\" failed with exit code 143", "⏺ The sleep 600 didn't finish.",
                     "✻ Sautéed for 2s · done 4:30 PM", "─" * 40, "❯\xa0", "─" * 40, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…",
                     "  -- INSERT -- ⏵⏵ bypass permissions"]
@@ -318,7 +324,14 @@ _NARROW_ENDED_40 = ["⏺ Background command \"Sleep for 10", "  minutes\" failed
 
 def test_claude_in_a_narrow_pane_waiting_on_its_background_shells_is_working(gl_home):
     assert ade_common.bg_shells(_NARROW_40, 0) and not ade_common.bg_shells(_NARROW_40, 2 * 3_600_000)  # capped at 2h here too
-    for live in (_NARROW_32, _NARROW_AUTO_40):  # the real clock from here on
+    # another agent's turn under the same plan-mode notice has its own clock: the turn row is in the key
+    other = [_PLAN_40[0], _PLAN_40[1].replace("3s", "9s"), *_PLAN_40[2:]]
+    assert ade_common.bg_shells(_PLAN_40, 0) and not ade_common.bg_shells(_PLAN_40, 3 * 3_600_000)
+    assert ade_common.bg_shells(other, 3 * 3_600_000)
+    # the shell's own notice under the turn's row, with no new turn row (its follow-up interrupted): the shell is done
+    notice = [*_NARROW_40[:3], "⏺ Background command \"Sleep for 10 minutes\" completed (exit code 0)", *_NARROW_40[3:]]
+    assert not ade_common.bg_shells(notice, 0)
+    for live in (_NARROW_32, _NARROW_AUTO_40, _PLAN_40):  # the real clock from here on
         assert ade_common.bg_shells(live), live[-1]
         assert ade_basement.state("✳ Sleep", live, "claude") == "working"
         assert ade_common.agent_state(live, "claude")["state"] == "working"
@@ -370,6 +383,13 @@ def test_claude_waiting_on_its_background_shells_is_working(gl_home):
     assert not ade_common.bg_shells(["─" * 40, "  ◯ general-purpose  waiting on 1 shell · …"], 0)
     (gl_home / "bg-shells.json").write_text("[1, 2]")  # a corrupt store: start over
     assert ade_common.bg_shells(_bg_screen("2:00 PM"), 0)
+    ade_common.bg_shells(_bg_screen("2:01 PM"), 10 ** 15)  # first seen in the future (a broken clock): dropped, so capped
+    assert ade_common.bg_shells(_bg_screen("2:01 PM"), 0) and not ade_common.bg_shells(_bg_screen("2:01 PM"), 3 * h)
+    # a reply that says how to stop its server isn't a running turn's spinner, nor is a rule drawn with nbsp a row of text
+    served = _bg_screen("2:02 PM")
+    served[0] = "⏺ The dev server runs on :3000 (ctrl+c to stop, esc to interrupt)."
+    assert ade_common.bg_shells(served, 0)
+    assert ade_common.bg_shells([r.replace("──", "─\xa0") if r.startswith("─") else r for r in _bg_screen("2:03 PM")], 0)
 
     now = _bg_screen("3:00 PM")
     assert ade_basement.state("✳ Widgets fix", now, "claude") == "working"

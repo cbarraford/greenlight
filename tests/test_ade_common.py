@@ -567,6 +567,16 @@ def test_overlay_counts_an_ade_done_agent_waiting_on_its_shells_as_working():
     ended = [shells[0], "✻ Cogitated for 3s · done 10:50 PM", *shells[2:6], "  -- INSERT -- ⏵⏵ auto mode on (shift+tab to cycle)"]
     seen, ws = _claude_overlay(ended, state="done", owner="agent")  # the shells ended: done, and the agent step goes on
     assert seen["state"] == "finished" and ws["agent"]["state"] == "done" and ws["next"]["owner"] == "agent", (seen, ws)
+    # a mechanical step next (merge): no merge under its shells, and its card shows; once they end, the merge runs
+    seen, ws = _claude_overlay(shells, state="done")
+    assert ws["agent"]["state"] == "working" and ws["next"]["owner"] == "working", ws
+    seen, ws = _claude_overlay(ended, state="done")
+    assert ws["agent"]["state"] == "done" and ws["next"]["owner"] == "greenlight", ws
+    # its turn ended on a question while a shell runs: the model's reading stands, so the question reaches the user
+    asks = [*shells[:1], "⏺ The dev server is up on :3000. Should I also open the PR?", *shells[1:]]
+    for state, owner in (("done", "agent"), ("working", "agent"), ("done", "greenlight"), ("working", "greenlight")):  # Orca, the Basement
+        seen, ws = _claude_overlay(asks, model="waiting_for_user", state=state, owner=owner)
+        assert seen["state"] == "waiting_for_user" and ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me", (seen, ws)
 
 
 def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():
