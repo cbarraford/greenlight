@@ -12,7 +12,7 @@ const puck = (name, goal, state, agent = "idle") => ({name, path: "/w/" + name, 
   mr: null, branch: "b-" + name, puck: null, sig: name + state + agent, built: true});
 const MR = iid => ({iid, ref: "!" + iid, state: "opened", title: "Ship " + iid, target_branch: "main", web_url: "https://gitlab.example/" + iid});
 const SNAP = {ts: 1, scanned: 1, pucks: [
-  puck("ask-ws", "Pick a DB", "needs", "waiting"),
+  {...puck("ask-ws", "Pick a DB", "needs", "waiting"), resume: {harness: "claude", session: "mc-ask-ws"}},
   {...puck("drift-ws", "Steward it", "quiet"), mr: MR(7), steward: true, steward_drift: {kind: "head_changed", sha: "deadbeef1234", target: "main"}},
   {...puck("land-ws", "Land it", "raised"), mr: MR(42), moves: [{kind: "merge", how: "Squash", target: "main"}]},
   puck("idle-ws", "Nothing to do", "working", "working"),
@@ -130,6 +130,8 @@ test("S skips to the end for the session; Z snoozes into localStorage; B goes do
   await page.keyboard.press("j");  // the waiting agent
   await page.keyboard.press("b");
   assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/ask-ws"]);
+  assert.deepEqual((await posts(page, "basement"))[0].resume, {harness: "claude", session: "mc-ask-ws"},
+    "b carries the puck's resume, as its page's Basement button does");
   assert.equal(await page.$("#dq"), null, "the queue closes as the Basement comes up");
 });
 

@@ -19,6 +19,7 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -133,6 +134,46 @@ def full_screen_scope(ui, up, down):
             time.sleep(1.5)
 
 
+def queue_to_basement(ui, a):
+    """The Decision Queue's b on a waiting agent, by real clicks and keys: down to its own tmux session (the puck's resume, not
+    a new tab), and up again to the Center it came from: a second Center window (the main one closed), then the main one."""
+    ws = str(ui.root / "worktrees" / "fix-auth")
+    fake = ui.root / "fake-agent" / "claude"  # a binary named claude: the board lists its session as the agent's (test_uitest.py)
+    fake.parent.mkdir(exist_ok=True)
+    subprocess.run(["xcrun", "clang", "-x", "c", "-", "-o", str(fake)], input="#include <unistd.h>\nint main(void){for(;;)pause();}\n",
+                   text=True, check=True, capture_output=True)
+    ui._seed_pane("mc-uitest-dq", ws, "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
+    resume = f"(p => p?.agent?.state === 'waiting' && p.resume?.session === 'mc-uitest-dq')(ui.snap?.pucks.find(p => p.path === {json.dumps(ws)}))"
+    for t in ("dashboard", f"l1:{a}"):
+        ui.wait_for(t, resume, timeout=40)
+    assert ui.action("pushTrees")["ok"]
+    ui.wait_for("terminal", "trees.some(w => (w.agentSessions || []).includes('mc-uitest-dq'))", timeout=20)
+
+    def down_and_up(target, back):
+        ui.wait_for(target, "Boolean(document.querySelector('.dqbtn'))", timeout=20)
+        assert ui.native_click(target, ".dqbtn")["ok"]
+        ui.wait_for(target, "ui.dq.open", timeout=10)
+        cur = ui.eval(target, "dqCur(dqItems())?.path")["result"]
+        assert cur == ws, (target, cur, ui.eval(target, "dqItems().map(i => i.key)"))
+        assert ui.key(target, "b")["ok"]
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what=f"{target}: the Basement")
+        ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(ws)} && cur.focus.session === 'mc-uitest-dq'", timeout=15)
+        assert ui.eval("terminal", f"tabs.filter(t => t.ws === {json.dumps(ws)}).length")["result"] == 1, "b opened a second tab, not the agent's"
+        assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+        wait(lambda: back(ui.state()), what=f"{target}: up again to the Center b was pressed in")
+
+    def on_a(s):
+        return other(l1(ui), a)["visible"] and not s["windows"]["terminal"]["visible"] and not s["windows"]["dashboard"]["visible"]
+    down_and_up(f"l1:{a}", on_a)
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the ride up landed")
+    down_and_up("dashboard", lambda s: s["upstairs"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"])
+    subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-dq"], capture_output=True)
+    for t in ("dashboard", f"l1:{a}"):  # the board settles before the next step reads it
+        ui.wait_for(t, f"ui.snap?.pucks.find(p => p.path === {json.dumps(ws)})?.agent?.state !== 'waiting'", timeout=40)
+    print("ok  the Decision Queue's b attaches the agent's own session, and up returns to the Center it came from (second, then main)")
+
+
 def main():
     if sys.platform != "darwin":
         print("skip test_uitest_l1.py (macOS only)")
@@ -156,6 +197,25 @@ def main():
         assert shown(ui, "dashboard") == both, "opening L1 windows changed the main one"
         st = l1(ui)
         assert other(st, a)["chip"] == "Auth" and other(st, b)["chip"] == "Metrics" and st["main"]["chip"] == "All projects", st
+
+        # Hide the main Center: the old ride-to-main path must fail even though L1 a stays visible downstairs.
+        assert ui.action("close", window="dashboard")["ok"]
+        wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="main Center hidden")
+        for jump in (False, True):
+            assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+            wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="the Basement")
+            if jump:
+                path = str(ui.root / "worktrees" / "add-metrics")
+                assert ui.action("openWorkspace", path=path)["ok"]
+                ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
+            assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+            def back_on_a():
+                state = ui.state()
+                return (other(l1(ui), a)["visible"] and not state["windows"]["terminal"]["visible"]
+                        and not state["windows"]["dashboard"]["visible"] and not state["upstairs"])
+            wait(back_on_a, what="L1 a back in front, Basement and main Center hidden")
+        print("ok  up returns to L1 a, including after a workspace jump downstairs; main Center stays hidden")
+        queue_to_basement(ui, a)  # leaves the main Center up
         assert other(st, a)["title"].endswith("· Auth") and other(st, b)["title"].endswith("· Metrics"), st
         assert other(st, a)["scope"] and other(st, b)["scope"] and other(st, a)["scope"] != other(st, b)["scope"], "each Chief has its own scope"
         for t, name in (("dashboard", "l1-main.png"), (f"l1:{a}", "l1-auth.png"), (f"l1:{b}", "l1-metrics.png")):

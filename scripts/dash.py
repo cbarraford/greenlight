@@ -1132,6 +1132,7 @@ def trees(failed=None, listings=None):
                         # any outside agent, even behind our own waiting one: the page's auto-run must not start beside it
                         **({"external": True} if any(a.get("external") for a in w.get("agents") or []) else {}),
                         "goal": w.get("comment") or "", "pinned": bool(w.get("isPinned")), "active": w.get("lastOutputAt"),
+                        **({"parked": True} if greenlight.PARKED_RE.search(w.get("comment") or "") else {}),  # Center's `hidden`
                         "since": ag.get("runStartedAt") or ag.get("stateStartedAt"), "created": None if w.get("isMainWorktree") else created(w["path"]),
                         **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {})})
             if out[-1]["main"] and (c := repo_cfg(w["path"])):
@@ -1145,6 +1146,7 @@ def trees(failed=None, listings=None):
                 att = ws_state.stage_attempts(card, r, check_local=True)
                 if att:
                     out[-1]["attempts"] = att
+                out[-1].update({k: True for k in ("steward", "steward_drift") if card.get(k)})  # as Center's puck: watching to merge, or paused
                 out[-1]["state"], out[-1]["why"] = state_of(r, blk)
                 _, out[-1]["steps"], out[-1]["step_index"] = progress(r)  # the card's lifecycle checklist
                 out[-1]["step"], out[-1]["owner"], out[-1]["advice"] = r["next"]["step"], r["next"]["owner"], advice(r, attempts=att)  # and what to do, when it's on you
@@ -1162,6 +1164,7 @@ def trees(failed=None, listings=None):
                         except (OSError, subprocess.TimeoutExpired):
                             out[-1]["pushed"] = None
                 if mr := r.get("mr"):
+                    out[-1]["parked"] = bool(out[-1].get("parked") and mr.get("state") not in ("merged", "closed"))
                     out[-1]["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
                                                              "rebase", "threads", "mergeable", "by", "assignees",
                                                              "target_branch", "labels", "milestone", "description", "sha", "verify")}

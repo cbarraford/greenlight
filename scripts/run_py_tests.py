@@ -39,7 +39,7 @@ os.environ.setdefault("GREENLIGHT_USAGE", "off")  # usage.py: tests never call t
 ROOT = Path(__file__).resolve().parent.parent
 
 
-UI_SUITES = ("test_uitest.py", "test_uitest_l1.py")  # they build and launch the app (macOS); make test-ui and CI's macOS job run them
+UI_SUITES = ("test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py")  # they build and launch the app (macOS); make test-ui and CI's macOS job run them
 
 def _is_main_guard(node):
     return isinstance(node, ast.If) and "__main__" in ast.unparse(node.test)
