@@ -21,6 +21,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from run_py_tests import uv_cached
+
 ROOT = Path(__file__).resolve().parent.parent
 STRICT_RUFF_SELECT = "UP,SIM,PERF,PIE,T10,C901,PLR0912"
 STRICT_RUFF_IGNORE = "SIM108,SIM102"  # allow concise ternaries / readable nested ifs
@@ -214,7 +216,8 @@ def _mypy_cmd(root, py_files):
     if importlib.util.find_spec("mypy") is not None:
         return [sys.executable, "-m", "mypy", *flags, *py_files]
     if shutil.which("uv"):
-        return ["uv", "run", "--no-project", "--with", "mypy", "mypy", *flags, *py_files]
+        offline = ["--offline"] if uv_cached(("--with", "mypy")) else []
+        return ["uv", "run", *offline, "--no-project", "--with", "mypy", "mypy", *flags, *py_files]
     return None
 
 
