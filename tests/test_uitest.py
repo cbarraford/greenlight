@@ -889,12 +889,12 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     def refreshed() -> None:  # a rescan: the snapshot's renderMain, the log rebuilt
         ui1.eval("dashboard", "(() => { document.querySelector('.fsv').__old = 1; return true })()")
         assert ui1.action("rescan")["ok"]
-        ui1.wait_for("dashboard", "Boolean(document.querySelector('.fsv') && !document.querySelector('.fsv').__old)", timeout=10)
+        ui1.wait_for("dashboard", "Boolean(document.querySelector('.fsv') && !document.querySelector('.fsv').__old)", timeout=30)
         time.sleep(0.5)
 
     try:
         assert ui1.action("rescan")["ok"]
-        ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=10)
+        ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)  # one feed (#318): the stream's next frame, ~5 s apart, slower under the suite's load
         assert ui1.native_click("dashboard", "#bar .seg button[data-view=fullsend]")["ok"]
         ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
         for look in ("light", "dark"):
