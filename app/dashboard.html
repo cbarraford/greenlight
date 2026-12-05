@@ -563,6 +563,7 @@ main.fsmode{overflow:hidden}
 .fsph h3{flex:1;min-width:0;margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fsph .muted{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums}
 .fsask{display:flex;gap:var(--sp-2);margin:0 var(--sp-4);padding:var(--sp-3);border-radius:var(--ds-radius-md);background:var(--ds-status-needs-bg);font:var(--ds-type-body-copy);color:var(--ds-fg-default);overflow-wrap:anywhere}  /* a banner (§10.21) */
+.fsans{margin:0 var(--sp-4);flex-shrink:0;max-height:60%;overflow:auto}  /* its agent's question, answered here: a tall picker scrolls, the log keeps its room */
 .fsask .ic{flex-shrink:0;margin-top:2px;color:var(--ds-status-needs-fg)}
 .fstiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2);padding:0 var(--sp-4)}
 .fstile{display:flex;flex-direction:column;gap:2px;min-width:0}  /* a stat: the value, then its quieter label (§10.10); no box */
@@ -1843,7 +1844,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
   const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : short(said || "Working", 160);
   const {n, i} = stepsOf(p), t0 = crash ? null : agentSince(p), title = String(mr.title || p.goal || p.name).replace(/^Draft:\s*/i, ""), steps = p.steps || [];
-  const q = String(a.last || "").trim().replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
+  const q = agentAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
   const curName = curKey ? (STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
@@ -2253,7 +2254,7 @@ function listRow(p){
       h("div", {class:"t"}, h("b", {title: mrTitle(p)}, mrTitle(p)), mr.draft ? h("span", {class:"ltag"}, "Draft") : null,
         stepTag(p) ? h("span", {class:"ltag"}, stepTag(p)) : null),
       h("div", {class:"lmeta"}, h("span", {class:"mono", title: p.name}, p.name), ...[mr.iid && mrRef(mr), p.project, mr.author].filter(Boolean).flatMap(x => [h("span", {}, "·"), h("span", {}, x)])),
-      (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && p.agent.last ? short(p.agent.last, 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
+      (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
     h("div", {class:"lcyc"},
       steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))) : null,
       h("div", {}, h("span", {}, STEP_NAMES[p.step] || p.step || ""), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
@@ -2370,7 +2371,7 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
   return p.state === "queued" ? ["queued", "queued", "Queued"] : ["waiting", "waiting", "Waiting"];
 }
 function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's latest move, else what the scan says
-  if (asking(p) && p.agent.last) return short(p.agent.last, 200);
+  if (asking(p)) return short(agentAsk(p) || p.why, 200);
   if (p.asked) return short(p.why, 200);
   const e = newest(arr(p.activity))[0];
   return short(e ? e.summary || e.kind : sayOf(p), 200);
@@ -2413,7 +2414,7 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
   const acts = arr(p.activity).filter(e => e && typeof e === "object"), of = k => acts.filter(e => e.kind === k);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
-  const ask = asking(p) && p.agent.last ? p.agent.last : p.asked ? p.why : "";
+  const ask = !asking(p) && p.asked ? p.why : "";  // Chief's own question; its agent's comes in full, with its answers, below
   const tile = (k, v) => h("div", {class: "fstile"}, h("span", {class: "v"}, v), h("span", {class: "k"}, k));
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all";
   return h("aside", {class: "fslog", "aria-label": `${p.name} log`},
@@ -2422,6 +2423,7 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
         h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))),
       h("span", {class: "muted"}, meta)),
     ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
+    asking(p) && !ui.answering ? h("section", {class: "needs fsans"}, answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
     h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
       tile("Chief's calls", String(of("decided").length)), tile("Retries", String(of("attempt").length))),
     arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
@@ -2641,7 +2643,7 @@ function activity(r){
 function renderPage(main){
   const p = ui.snap.pucks.find(x => x.name === ui.page.name);
   if (!p) { main.append(h("div", {class:"empty"}, "This workspace was deleted or archived.")); return }
-  const r = ui.page.resp, ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = (st === "needs" && p.agent.state === "waiting") || (p.agent.state === "done" && chatOn(p)), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
+  const r = ui.page.resp, ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
   const pill = wait ? ["Needs you", "wait"] : st === "crashed" ? ["Crashed", "red"] : st === "done" ? ["Done", "green"]
     : p.agent.state === "working" ? [DOING[p.step] || STEP_NAMES[p.step] || p.step, "blue"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
@@ -2845,11 +2847,12 @@ function grow(t){ t.style.height = ""; if (t.scrollHeight > t.clientHeight) t.st
 function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.chat.tried) && Date.now() - st.chat.at < CHAT_KEEP) }  // a message went in (or was tried: its picker may be gone), within CHAT_KEEP of your last word or a reply that ended its turn
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
+function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
 function askState(p){
   const a = p.agent, st = ui.ask[p.name], key = [a.state, a.since, a.last].join("|");  // since: an agent can ask again with no text in between
   if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending))) {  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
+  if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
     ui.ask[p.name] = {key, loading: true, resp: null, draft: st ? st.draft : "", chat};
     post({cmd: "ask", name: p.name});  // a reply too: the stream cuts the agent's message to 400 characters
@@ -2862,15 +2865,16 @@ function askState(p){
    discuss it, not a refusal; at a prompt it's a plain message. Its replies end its turn at its prompt, so a chat goes on through
    "done" as well as "waiting" (chatOn). You answer by choosing an option when the agent asks again, or by just saying it.
    Choosing an option, End chat, a permission prompt, the agent crashing, or a long stretch of work (CHAT_KEEP) ends the chat. */
+const ASK_RETRY = 20000;  // ms before a failed question fetch tries again
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
-function sendAnswer(name, text, said, batch, shown){  // said: in a chat, the agent's messages this one replies to; batch: every question of a picker at once; shown: what to call it (an option's label, not its key)
+function sendAnswer(name, text, said, batch, shown, pick){  // said: in a chat, the agent's messages this one replies to; batch: every question of a picker at once; shown: what to call it (an option's label, not its key); pick: a menu option's key, not typed words
   const st = ui.ask[name];
   if (!st || st.sending || text == null || !String(text).trim()) return;
-  st.sending = true; st.err = null; st.failed = false; st.sentText = text; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
+  st.sending = true; st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const p = ui.answering === name && !ui.page && puckOf(name);  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
-  post({cmd: "answer", name, text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true})});
+  post({cmd: "answer", name, text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
   if (p && !said) moveOn(name, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
 }
@@ -2895,7 +2899,7 @@ function answerNoteEl(){
     h("span", {class: "anm"}, bad ? `${n.name} didn't get ${n.what}: ${short(String(n.err || ""), 160).replace(/\.$/, "")}.` : n.state === "sending" ? `Sending ${n.what} to ${n.name}…` : `Sent ${n.what} to ${n.name}.`),
     bad ? h("button", {type: "button", class: "btn sm", onclick: () => { const st = ui.ask[n.name], p = puckOf(n.name);
       if (!st || st.sending || st.sentText == null || st.key !== n.key || !p || !asking(p)) { ui.answerNote = null; return render() }  // it moved on to another question: nothing to retry
-      ui.answerNote = {...n, state: "sending", err: null}; sendAnswer(n.name, st.sentText, null, st.batch); document.getElementById("ahead")?.focus() }}, "Retry") : null);
+      ui.answerNote = {...n, state: "sending", err: null}; sendAnswer(n.name, st.sentText, null, st.batch, null, st.pick); document.getElementById("ahead")?.focus() }}, "Retry") : null);
 }
 /* Several questions in one picker (Claude Code's AskUserQuestion, agy's ask_question; or one multi-select): a tab each, then
    Review and one Send answers (dash.py answer --batch). A pick on a one-of question opens the next. Digits pick, ←/→ move, ⌘↵ sends. */
@@ -3003,6 +3007,14 @@ function chatThread(st, more){  // the chat so far, newest at the bottom (column
   return t.length ? h("div", {class:"athread", role:"log", "aria-label":"Your chat about this question"},
     t.slice().reverse().map(e => h("p", {class: e.who === "you" ? "you" : "ag"}, (x => x.length > 2000 ? x.slice(0, 1999) + "…" : x)(String(e.text || "").trim())))) : null;  // its line breaks kept
 }
+/* a message over 1600 chars cut to its last paragraphs within 800 (one longer paragraph: its end), never its head: a reply asks
+   at its end, and 800 fits the box's 40vh, so the question shows without a scroll; Full message has the rest */
+function askTail(t){
+  if (t.length <= 1600) return t;
+  const ps = t.split(/\n\s*\n/); let out = ps.pop();
+  while (ps.length && out.length + ps.at(-1).length + 2 <= 800) out = ps.pop() + "\n\n" + out;
+  return out.length > 800 ? "…" + out.slice(-799) : out;
+}
 function answerBox(p, onPage){
   const st = askState(p), a = p.agent, rs = st.resp || {}, open = asking(p), sent = st.sent && open;
   if (a.state === "working" && chatLive(st)) return h("div", {class:"abox"}, chatThread(st, st.sending ? st.pend : null),  // mid-send, the agent is already on its own "Chat about this" turn
@@ -3011,14 +3023,14 @@ function answerBox(p, onPage){
   if (!open) return h("div", {class:"ast"}, st.sent ? "Sent. The agent is back to work." : p.state === "needs" && (p.action || p.why)  // a request with no question: say what it is
     ? `Nothing to answer: ${short(p.action || p.why, 200).replace(/\.$/, "")}. Open the workspace to act on it.` : "The agent isn't waiting on you any more.");
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
-  const q = String(rs.question || a.last || "").trim(), ag = agentMeta(a.type);
+  const q = String(rs.question || agentAsk(p)).trim(), ag = agentMeta(a.type);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
   const said = talking && !fresh && menu && String(rs.said || "").trim(), heard = arr(st.chat && st.chat.thread).filter(e => e.who === "agent").map(e => e.text);
   const more = said && said !== q && !heard.includes(said) ? [{who: "agent", text: said}] : [];  // asked again: its reply came before the picker
-  const full = q ? (t => t.length > 1600 ? t.slice(0, 1599) + "…" : t)(q.split(/\n\s*\n/).slice(-3).join("\n\n")) : "Waiting on you.";
+  const whole = q ? q.split(/\n\s*\n/).slice(-3).join("\n\n") : "Waiting on you.", full = menu ? (whole.length > 1600 ? whole.slice(0, 1599) + "…" : whole) : askTail(whole);  // a picker asks at its top (its options are buttons), a reply at its end
   const LI = /^\s*(\d+[.)]|[-*•])\s+/, items = full.split("\n").filter(l => LI.test(l));
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
-  const folds = lean && lean !== full, mins = waitMins(p), val = o => menu ? o.key : o.label;
+  const folds = lean && (lean !== full || full !== whole), mins = waitMins(p), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
@@ -3028,12 +3040,12 @@ function answerBox(p, onPage){
         disabled: st.sending, onclick: () => endChat(st)}, "End chat") : null,
       folds ? h("button", {type:"button", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
     chatThread(st, more),
-    folds && ui.afull ? h("p", {class:"aq afq", id:"aq"}, full) : h("p", {class:"aq", id:"aq"}, (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
+    folds && ui.afull ? h("p", {class:"aq afq", id:"aq"}, whole) : h("p", {class:"aq", id:"aq"}, (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
     !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
     st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
       : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o);
           return h("button", {class: mine ? "on" : null, disabled: st.sending || sent,  // ponytail: no .first highlight, the data marks no default
-            onclick: () => !justSwapped() && sendAnswer(p.name, val(o), null, null, o.label)}, i < 9 ? h("kbd", {}, String(i + 1)) : null, h("span", {class:"ot"}, h("b", {class:"lbl"}, o.label), o.detail ? h("span", {class:"det"}, o.detail) : null),
+            onclick: () => !justSwapped() && sendAnswer(p.name, val(o), null, null, o.label, menu)}, i < 9 ? h("kbd", {}, String(i + 1)) : null, h("span", {class:"ot"}, h("b", {class:"lbl"}, o.label), o.detail ? h("span", {class:"det"}, o.detail) : null),
             h("span", {class:"osend"}, mine && st.sending ? "Sending…" : mine ? "Sent" : ["Send", svg(UP)])) }))
       : st.suggesting && !talking ? h("div", {class:"asug", role:"status"}, h("span", {class:"ahint"}, icon("sparkles", 12), "Suggesting replies…"), h("div", {class:"askel chips", "aria-hidden":"true"}, h("i"), h("i"), h("i"))) : null,
     canChat ? h("div", {class:"achat"}, chatButton(st, busy)) : null,
@@ -5014,8 +5026,8 @@ function dqAgentItem(p){
   const a = p.agent, on = ui.dq.open && dqSel() === "w:" + p.name, st = on ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p.name);  // its suggested replies, now that it's the one shown
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
-    text: String(rs.question || a.last || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
-    loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label)})),
+    text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
+    loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label, null, null, null, menu)})),
     reply: t => sendAnswer(p.name, t)};
 }
 function dqDriftItem(p){
@@ -5494,7 +5506,7 @@ window.mc = {
       if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
       return render();
     }
-    st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null;
+    st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null; st.errAt = r.error ? Date.now() : 0;
     st.wantSug = !!r.suggest && !r.error;  // a model call: only once it's on screen (render), never for a prefetch
     if (r.kind === "menu" && !r.chat) st.chat = null;  // a permission prompt, not its question asked again: the chat is over
     render();

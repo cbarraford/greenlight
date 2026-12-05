@@ -3,6 +3,7 @@
 storage for ADEs with no comment/description field."""
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -179,6 +180,7 @@ PROMPTS = (
     ("agy", "command", r"Run this command\?"),
     ("claude", "trust", r"Do you trust the files in this folder\?"),
     ("claude", "permission", r"Do you want to (?:proceed|make this edit|create|allow|run)\b.*\?"),
+    ("claude", "plan", r"(?:Claude has written up a plan\b.*)?Would you like to proceed\?"),  # ExitPlanMode's approval
     ("gemini", "command", r"Allow execution of\b.*\?"),
     ("gemini", "edit", r"Apply this change\?"),
 )
@@ -193,7 +195,7 @@ RULE_RE = re.compile(r"[\s╌┄┈─━═\-]+")
 CMD_HEAD_RE = re.compile(r"^\s*(?:Requesting permission for:?|Bash command|Command)\s*$", re.I)
 _BOX_UNI_RE = re.compile(r"^[│┃]\s*|\s*[│┃]$")
 _CTRL_RE = re.compile(r"\x1b(?:P.*?\x1b\\|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)|[\x00-\x1f\x7f-\x9f]")
-_NO_CMD_KINDS = frozenset({"edit", "trust", "update"})
+_NO_CMD_KINDS = frozenset({"edit", "trust", "update", "plan"})
 _CLAUDE_NO_CMD_RE = re.compile(r"Do you want to (?:make this edit|create)\b", re.I)
 _GEMINI_CMD_RE = re.compile(r"Allow execution of:?\s*(.+?)\??$", re.I)
 
@@ -328,6 +330,94 @@ def prompt_ask(lines):
     text = clean_prompt_str(raw_text)[:200]
     cmd = clean_prompt_str(_prompt_cmd(rows, top, start_i, last, agent, kind, raw_text))[:300]
     return {"agent": agent, "kind": kind, "text": text, "cmd": cmd}
+
+
+TABS_RE = re.compile(r"^\s*←.*(?:☐|☒)")  # Claude Code's picker for several questions: "←  ☒ Repo  ☐ Mechanism  ✔ Submit  →"
+TURN_TAIL = 256 << 10  # bytes of a Claude transcript read for its turn's end: a pending question and the last reply sit there
+_TURNS: dict = {}  # (transcript, mtime, size) -> claude_scan's answer: one read per transcript change, however many panes ask
+
+
+def claude_scan(lines):
+    """(the unanswered AskUserQuestion tool_use block or None, the last reply's text) in Claude transcript lines (JSON).
+    A prompt you typed after the reply starts a new turn: its text is no reply to show."""
+    pend, said = None, ""
+    for line in lines:
+        try:
+            d = json.loads(line)
+            content = (d.get("message") or {}).get("content") if isinstance(d, dict) else None
+        except (ValueError, AttributeError):
+            continue
+        if content is None:
+            continue
+        if d.get("type") == "user" and not d.get("isMeta") and (isinstance(content, str) or any(isinstance(b, dict) and b.get("type") == "text" for b in content or [])):
+            said = ""
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                pend = b
+            elif b.get("type") == "tool_result" and pend and b.get("tool_use_id") == pend.get("id"):
+                pend = None
+            elif b.get("type") == "text" and d.get("type") == "assistant" and str(b.get("text") or "").strip():
+                said = str(b["text"]).strip()
+    return pend, said
+
+
+def claude_projects():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+
+
+def claude_turn(path, since_ms=None):
+    """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply).
+    since_ms: one written before then is another session's (the pane's own has said nothing yet)."""
+    try:
+        f = max((claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*.jsonl"), key=lambda f: f.stat().st_mtime)
+        st = f.stat()
+        if since_ms and st.st_mtime * 1000 < since_ms:
+            return None, ""
+        key = (str(f), st.st_mtime, st.st_size)
+        if key not in _TURNS:
+            with f.open("rb") as fh:
+                fh.seek(max(0, st.st_size - TURN_TAIL))
+                lines = fh.read().split(b"\n")[1 if st.st_size > TURN_TAIL else 0:]  # a line cut by the seek is dropped
+            _TURNS.clear()  # ponytail: one entry per process is enough for a listing; keyed by stat, so never stale
+            _TURNS[key] = claude_scan(x.decode("utf-8", "replace") for x in lines if x.strip())
+        return _TURNS[key]
+    except (OSError, ValueError):  # no transcript (max of nothing), or it went away
+        return None, ""
+
+
+SAID_H_TAIL = 2000  # chars of a reply its hash covers: under every copy's cut (the scan row keeps 3000, the live listing 4000)
+
+
+def said_hash(said):
+    """A reply's identity: the same text is the same turn, so a reply ask found by one scan holds until the agent says more.
+    Only its last SAID_H_TAIL chars count, so the scan row's shorter copy and the live listing's longer one hash the same."""
+    s = str(said or "").rstrip()[-SAID_H_TAIL:].strip()
+    return hashlib.sha1(s.encode()).hexdigest()[:12] if s else ""
+
+
+def on_screen(questions, tail):
+    """Whether these (transcript) questions are the picker on screen: its tab bar, or one question's own words, show.
+    A stale question from a session that died waiting must never stand in for a permission prompt."""
+    if not questions:
+        return False
+    if any(TABS_RE.match(str(x)) for x in tail):
+        return True
+    screen = " ".join(" ".join(str(x).lstrip("│ ") for x in tail).split())
+    return any((w := " ".join(str(q.get("question") or "").split())[:40]) and w in screen for q in questions if isinstance(q, dict))
+
+
+def claude_ask(path, tail):
+    """`asking` for the AskUserQuestion picker a Claude pane in path shows, from its transcript; None when the transcript's
+    pending question isn't the one on screen. ponytail: per-worktree transcript, so two Claude panes in one worktree share
+    it; on_screen keeps a stale or sibling question out. Map panes to sessions if that bites."""
+    qs = ((claude_turn(path)[0] or {}).get("input") or {}).get("questions")
+    if not isinstance(qs, list) or not on_screen(qs, [plain(str(x)) for x in tail]):
+        return None
+    first = clean_prompt_str(str((qs[0] if isinstance(qs[0], dict) else {}).get("question") or ""))[:200]
+    more = f" (+{len(qs) - 1} more)" if len(qs) > 1 else ""
+    return {"agent": "claude", "kind": "question", "text": first + more, "cmd": ""} if first else None
 
 
 FOOTER_MAX = 6  # rows a harness draws under its input box's bottom rule (Claude: a status line, its mode line)

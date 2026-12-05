@@ -26,7 +26,7 @@
                                                     agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
                                                     (a "done" agent: its last message in full, for a chat's reply)
-    dash.py answer <ws> [--chat] < text             answer the waiting agent (a menu choice number, or a reply + Enter);
+    dash.py answer <ws> [--chat] [--pick] < text    answer the waiting agent (a menu choice number, or a reply + Enter);
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
     dash.py fullsend on|off <ws>                    hand a workspace to Chief (full send) or give it back (scripts/fullsend.py)
@@ -741,6 +741,13 @@ def live_asking(row_agent, ag):
         row_agent.pop("asking", None)
 
 
+def hold_reply(row_agent, reply, ag):
+    """The scan's reply ask (greenlight.reply_ask: a turn that ended on a question for you) onto the row while the live agent
+    still sits on that same reply; it said more since, or works again: the ask is gone."""
+    if reply and ag and ag.get("state") == "done" and reply.get("said_h") == ade_common.said_hash(ag.get("said")):
+        row_agent.update(state="waiting", asking=reply)
+
+
 def state_of(r, blk=None):
     """(state, why) from greenlight's next step plus the live agent and what I'm blocking."""
     nxt, ag = r["next"], r["agent"]
@@ -941,15 +948,17 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
         if repo and key not in repo_targets:
             repo_targets[key] = greenlight.resolve_repo_host(repo, path=mpath or None, check_mac=False)["target"]
         repo_target = repo_targets.get(key, "server")
+        reply = r["agent"].get("asking") if (r["agent"].get("asking") or {}).get("kind") == "reply" else None  # the scan's reply ask
         if ag:
             r["agent"].update(state=ag.get("state", r["agent"]["state"]), type=greenlight.canonical_agent(ag.get("agentType")) or r["agent"]["type"],
-                              last=(ag.get("lastAssistantMessage") or r["agent"]["last"] or "")[-(20000 if full else 400):],
+                              last=(ag.get("lastAssistantMessage") or ag.get("said") or r["agent"]["last"] or "")[-(20000 if full else 400):],
                               task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
                               input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"),
                               run_since=ag.get("runStartedAt"))
         elif isinstance(w.get("agents"), list):
             r["agent"].update(state="none", since=None, run_since=None)
         live_asking(r["agent"], ag)
+        hold_reply(r["agent"], reply, ag)
         r["agent"]["idle_h"] = w.get("lastOutputAt") and round((now - w["lastOutputAt"]) / 3.6e6, 1)
         r["agent"]["last_output_at"] = w.get("lastOutputAt")
         state, why = state_of(r, blk)
@@ -2439,6 +2448,7 @@ def tree_reset_attempts(path):
 
 
 MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
+MENU_KEY_RE = re.compile(r"\d")  # what an option click sends: its digit, nothing else
 
 
 def waiting_term(name, done_ok=False):
@@ -2465,8 +2475,31 @@ def menu(tail):
     lines = [str(x).rstrip() for x in tail][-30:]
     if any(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip()) for x in lines):  # empty input box: plain end-of-turn question
         return []
-    opts = [(m[1], m[2].strip()) for x in lines if (m := MENU_RE.match(x))]
+    w = rule_width(tail)
+    opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else "")) for i, x in enumerate(lines) if (m := MENU_RE.match(x))]
     return opts if len(opts) >= 2 else []
+
+
+KEY_HINT_RE = re.compile(r"(?:shift\+tab|ctrl\+\w|esc|tab)\s+to\s", re.I)  # "shift+tab to approve…", "ctrl+g to edit in Vim · <plan file>"
+
+
+def rule_width(tail):
+    """The pane's text width, as the picker's last rule spans it (0: no rule on screen, or a line under it outruns it)."""
+    lines = [str(x).rstrip() for x in tail]
+    j = max((i for i, s in enumerate(lines) if is_rule(s)), default=-1)
+    return len(lines[j]) if j >= 0 and len(lines[j]) >= max(map(len, lines[j:])) else 0
+
+
+def is_rule(s):
+    return set(str(s).strip()) == {"─"}
+
+
+def wraps(lines, i, width):
+    """lines[i + 1] carries on option line lines[i]: the pane wrapped its label (the next word didn't fit), not a description.
+    ponytail: a description under a label that fills the width reads as its wrap; no pane says which it is."""
+    nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+    return bool(width and nxt and lines[i + 1][:1].isspace() and not MENU_RE.match(lines[i + 1]) and not is_rule(nxt)
+                and len(lines[i]) + 1 + len(nxt.split()[0]) > width)
 
 
 CHAT_RE = re.compile(r"chat about (?:this|it)\.?", re.I)  # Claude Code's picker: "Chat about this" sets the question aside to talk it over
@@ -2480,14 +2513,18 @@ def chat_key(opts):
 def picker(tail):
     """The on-screen question above a menu and each option's description: (question, {digit: detail})."""
     lines = [str(x).rstrip() for x in tail][-30:]
-    q, details, cur = [], {}, None
-    for x in lines:
-        if x.lstrip().startswith("☐"):
-            q, details, cur = [], {}, None
+    q: list[str] = []
+    details: dict[str, str] = {}
+    cur, opts, top, w = None, False, False, rule_width(tail)
+    for i, x in enumerate(lines):
+        if (i and MENU_RE.match(lines[i - 1]) and wraps(lines, i - 1, w)) or KEY_HINT_RE.match(x.strip()):
+            continue  # its option's wrapped label (menu() has it), or a key hint, never a description
+        if x.lstrip().startswith("☐") or TABS_RE.match(x) or (not opts and x.lstrip().startswith("─")):  # the picker's top
+            q, details, cur, opts, top = [], {}, None, False, not x.lstrip().startswith("─")  # an AskUserQuestion's header chip or tabs
         elif (m := MENU_RE.match(x)):
-            cur = m[1]
-        elif x.startswith("│") and cur is None:
-            q.append(x[1:].strip())
+            cur, opts = m[1], True
+        elif not opts and x.strip() and (top or x.startswith("│")):  # its question: boxed (│) or, under an AskUserQuestion's header as Claude Code draws it now, bare (never a permission prompt's command)
+            q.append(x.strip().removeprefix("│").strip())
         elif cur and x[:1].isspace() and x.strip():
             details[cur] = (details.get(cur, "") + " " + x.strip()).strip()
         elif not x.strip() or x.lstrip().startswith(("─", "Enter to select")):
@@ -2502,18 +2539,22 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     if isinstance(t, str):
         return {"name": name, "error": t}
     w, ag, h, rd = t
-    q = (ag.get("lastAssistantMessage") or "").strip()
+    q = (ag.get("lastAssistantMessage") or ag.get("said") or "").strip()  # said: the native engine's, from the transcript
     if ag.get("state") == "done":
         return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     tail = rd.get("tail") or []
     ask_q = greenlight.prompt_text(ag) or ade_common.format_prompt_text(ade_common.prompt_ask(tail))
+    plan = (ag.get("asking") or {}).get("kind") == "plan"
+    if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
+        i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
+        tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
     opts = menu(tail)
     if opts:  # "Type something." needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = picker(tail)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
         qs = pending_questions(w.get("path") or "", ag.get("agentType"))
-        return {"name": name, "question": (pq or q or ask_q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
+        return {"name": name, "question": (ask_q if plan else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
                 "questions": qs if _on_screen(qs, tail) else [],
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if l != "Type something." and k != key]}
     cache = DASH / "ask" / f"{safe(name)}.json"
@@ -2553,22 +2594,9 @@ def _tail_lines(fh):
 
 
 def _claude_pending_questions(f):
-    pend = None
     try:
         with f.open("rb") as fh:
-            for line in _tail_lines(fh):
-                try:
-                    d = json.loads(line)
-                    content = (d.get("message") or {}).get("content") if isinstance(d, dict) else None
-                except (ValueError, AttributeError):
-                    continue
-                for b in content if isinstance(content, list) else []:
-                    if not isinstance(b, dict):
-                        continue
-                    if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
-                        pend = b
-                    elif b.get("type") == "tool_result" and pend and b.get("tool_use_id") == pend.get("id"):
-                        pend = None
+            pend = ade_common.claude_scan(_tail_lines(fh))[0]
     except OSError:
         return None
     qs = ((pend or {}).get("input") or {}).get("questions")
@@ -2648,7 +2676,7 @@ def _turn_ended(name, before, secs=90):
     return "busy"
 
 
-TABS_RE = re.compile(r"^\s*←.*(?:☐|☒)")  # Claude Code's picker for several questions: "←  ☒ Repo  ☐ Mechanism  ✔ Submit  →"
+TABS_RE = ade_common.TABS_RE
 
 
 def _tab_bar(tail):
@@ -2661,15 +2689,7 @@ def _answered_tabs(tail):
     return None if bar is None else bar.count("☒")
 
 
-def _on_screen(questions, tail):
-    """Whether these (transcript) questions are the picker on screen: its tab bar, or one question's own words, show.
-    A stale question from a session that died waiting must never stand in for a permission prompt."""
-    if not questions:
-        return False
-    if _tab_bar(tail) is not None:
-        return True
-    screen = " ".join(" ".join(str(x).lstrip("│ ") for x in tail).split())
-    return any((w := " ".join(str(q.get("question") or "").split())[:40]) and w in screen for q in questions)
+_on_screen = ade_common.on_screen
 
 
 def clean_batch(answers):
@@ -2755,13 +2775,15 @@ def _note_answer(name, what, text):
         f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
 
 
-def answer(name, text, chat=False):
+def answer(name, text, chat=False, pick=False):
     """Answer the waiting agent. Never types over text the user left unsent in that terminal.
     chat: the text talks its question over instead of answering it. Over a picker that offers "Chat about this", that
     entry closes it (the agent hears you want to discuss it, not that you declined), then the text goes in as a message.
-    A chat also reaches an agent that replied and ended its turn at its prompt ("done"), not only one that's "waiting".
+    An answer or a chat also reaches an agent that replied and ended its turn at its prompt ("done"), not only one that's
+    "waiting": a reply that ends by asking you something (greenlight's reply ask) is answered as a message.
+    pick: the text is a menu option's key (a click), not typed words: refused once the menu is gone.
     since: the agent's state start when the text went in; the page takes a later "done" as the agent's reply."""
-    t = waiting_term(name, done_ok=chat)
+    t = waiting_term(name, done_ok=True)
     if isinstance(t, str):
         return {"error": t}
     w, ag, h, rd = t
@@ -2769,6 +2791,8 @@ def answer(name, text, chat=False):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     opts = [] if ag.get("state") == "done" else menu(rd.get("tail") or [])  # at its prompt, a numbered list in its reply isn't a picker
     text = " ".join(_strip_ctrl(text).split())  # one line: a newline would submit half the answer
+    if pick and MENU_KEY_RE.fullmatch(text) and text not in {k for k, _ in opts}:  # an option click on a picker answered since (whatever state the ADE still reports); a typed "3" answers a reply
+        return {"error": "its agent isn't showing that menu any more; answer it in words"}
     key = chat_key(opts) if chat else None
     if chat and opts and not key:  # a permission prompt, say: Esc would turn it down
         return {"error": "the agent is asking something else now; answer that first"}
@@ -3042,7 +3066,7 @@ def _entry_dict(stem, n, role, text, kind, ts):
 def transcript_files(path):
     """Every agent session that ran in `path`, newest first: Claude Code transcripts, Codex rollouts, and agy transcripts."""
     fs = []
-    for f in (Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*.jsonl"):
+    for f in (ade_common.claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*.jsonl"):
         with contextlib.suppress(OSError):
             fs.append((f.stat().st_mtime, f, "claude"))
     cutoff = time.time() - 30 * 86400
@@ -3180,8 +3204,7 @@ def log_extras(name):
     if not path:
         return {"error": f"no workspace {name}"}
     files = transcript_files(path)
-    proj = Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", path)
-    subs = [(f, "claude-sub") for x, k in files if k == "claude" for f in (proj / x.stem / "subagents").glob("*.jsonl")]  # the counted sessions' subagents
+    subs = [(f, "claude-sub") for x, k in files if k == "claude" for f in (x.with_suffix("") / "subagents").glob("*.jsonl")]  # the counted sessions' subagents
     out = {"usage": log_view.usage(files + subs)}
     try:
         d = tree_diff(path, "branch")
@@ -3930,7 +3953,7 @@ def main():
                     sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
                 print(json.dumps(r))
             else:
-                batch, chat = "--batch" in a[2:], "--chat" in a[2:]
+                batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
                 text = sys.stdin.read().strip()[:200000 if batch else 4000]  # a cut batch is broken JSON: clean_batch caps each field
                 with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
                     if not text:
@@ -3941,7 +3964,7 @@ def main():
                         except (ValueError, AttributeError):
                             r = {"error": "no answers to send"}
                     else:
-                        r = answer(a[1], text, chat=chat)
+                        r = answer(a[1], text, chat=chat, pick=pick)
                     sp["result"] = "fail" if r.get("error") else r.get("via") or "pass"
                 print(json.dumps({"name": a[1], **r}))
         except Exception as e:

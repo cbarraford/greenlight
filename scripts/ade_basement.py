@@ -99,6 +99,7 @@ _WS_RE = re.compile(r"\s+")
 _FOOTER_MAX = 10  # max wrapped footer rows beneath Claude's bottom rule (e.g. narrow 40-col panes)
 _SCAN_TAIL = 60  # non-blank rows kept so tall multi-line drafts keep their top rule in view
 _SPIN_WINDOW = 15  # rows inspected for active spinners / menu items
+_MENU_WINDOW = 25  # rows under a Claude picker's highlighted first option: 4 options with 2-row descriptions, its footer
 _INTERRUPT_RE = re.compile(r"esc to interrupt|esc interrupt|\(esc to cancel\b|ctrl\+c to (?:interrupt|stop|cancel)", re.I)
 _OUTPUT_LEAD_RE = re.compile(r"^[⏺●✻⎿✔]")  # Claude agent response/tool/completion rows at column 0
 _SUBAGENT_RE = re.compile(r"^◯\s+\S")  # Claude subagent tray row (e.g. "◯ general-purpose  waiting on 1 shell · …")
@@ -267,7 +268,8 @@ def state(title, tail=None, cmd="", _ask_checked=False):
         if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in _claude_spin_lines(raw_lines))):
             return "working"
         if g == "✳":
-            return "waiting" if any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_SPIN_WINDOW:]) else "done"
+            picks = any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_MENU_WINDOW:])
+            return "waiting" if picks and _claude_prompt_index(raw_lines) < 0 else "done"  # its input box shows: a "● 1." in its reply is no picker
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "working":
         return "working"
@@ -648,6 +650,9 @@ def worktrees():
                       "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                       "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
                       **({"asking": ask} if ask else {})}
+                if kind == "claude" and s in ("waiting", "done") and (said := ade_common.claude_turn(path, since_ms=ag["createdAt"])[1]):
+                    ag["said"] = said[-4000:]  # its last reply (no ADE here reports one): ponytail: the worktree's newest transcript
+                    # since the pane opened (a fresh session writes none until its first message); a claude restarted in an old pane can still read its predecessor's
                 ags.append(ag)
                 seen_runs.setdefault(key, (s, at_ms, []))[2].append(ag)
                 if s == "working":
@@ -755,6 +760,8 @@ def _pane_agent(p, owner=None, recs=None, now_ms=None):
     s = state(title, tail, kind, _ask_checked=True)
     if s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()):
         s = "working"
+    if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript
+        return kind, s, ade_common.claude_ask(owner, tail or [])
     return kind, s, None
 
 
