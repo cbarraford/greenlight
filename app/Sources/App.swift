@@ -1831,7 +1831,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             fluid.callJS("window.mc && mc.openPage", [name]); show()  // the hive lives in the main window
         }
         // A workspace's Basement button: down to B1, on that worktree.
-        if cmd == "basement", let path = b["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") { toWorkspace(path, resume: resumeOf(b["resume"])) }
+        if cmd == "basement", let path = b["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") { toWorkspace(path, resume: resumeOf(b["resume"]), from: l?.w) }
         // Agents view Connect button: a new Terminal window in the workspace with the session-resume command typed and submitted.
         if cmd == "connectSession", let path = b["path"] as? String,
            path.range(of: #"^/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil, !path.contains("..") {
@@ -2397,15 +2397,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         else { upstairs ? ride(up: false) : basement() }
         web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self, weak web] r, _ in
             guard r as? Int != 1, let self, let web, termId(web) == wid else { return }
-            pendingPalette[wid, default: []].append(args); flushPalette(web)  // restored since it answered: run now; else its ready does
+            pendingPalette[wid, default: []].append((Date(), args)); flushPalette(web)  // restored since it answered: run now; else its ready does
         }
     }
-    var pendingPalette: [Int: [[Any]]] = [:]
+    var pendingPalette: [Int: [(at: Date, args: [Any])]] = [:]
+    static let paletteHoldSecs: TimeInterval = 10  // a page that takes longer to restore (hung, reloading) drops the action: never a jump or a Fix CI minutes on
     func flushPalette(_ web: WKWebView?) {
         guard let web, let wid = termId(web), pendingPalette[wid] != nil else { return }
         web.callJS("() => window.term?.isRestored?.() ? 1 : 0") { [weak self, weak web] r, _ in
             guard r as? Int == 1, let self, let web, termId(web) == wid, let q = pendingPalette.removeValue(forKey: wid) else { return }
-            q.forEach { web.callJS("window.term && term.runPaletteAction", $0) }
+            q.filter { Date().timeIntervalSince($0.at) < App.paletteHoldSecs }.forEach { web.callJS("window.term && term.runPaletteAction", $0.args) }
         }
     }
     /// The palette's jump to a workspace: in the New window it was opened from (that window's tabs), else the main Basement.
@@ -2784,7 +2785,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             l?.web.callJS("window.mc && mc.openPage", [name])
         }
-        c.openBasement = { [weak self] path in self?.toWorkspace(path) }
+        c.openBasement = { [weak self, weak w] path in self?.toWorkspace(path, from: w) }
         c.dockWorkspace = { [weak l] name in
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             l?.web.callJS("window.mc && mc.dock", [name])
@@ -3121,11 +3122,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// The dashboard's Basement buttons: B1 (the sidebar open) on that worktree. resume (a workspace page's button, issue 157):
     /// its last agent's live tmux session, else that agent continuing its last session there; else its latest tab or a new shell.
-    func toWorkspace(_ path: String, resume: [String: String] = [:]) {
+    /// `l1`: the second Greenlight Center window it was asked from (its Decision Queue, its Chief): down from there, as its floor bar.
+    func toWorkspace(_ path: String, resume: [String: String] = [:], from l1: NSWindow? = nil) {
         wantFloor = "basement"; wantWs = path; wantResume = resume
         (termWindow.contentView as? WKWebView)?.callJS("window.term && ((p, r, c) => (term.opens('basement', c), term.ws(p, r), 1))", [path, resume, !termWindow.isVisible]) { [weak self] r, _ in
             if r as? Int == 1 { self?.wantWs = nil; self?.wantResume = [:]; self?.wantFloor = nil }
         }
+        if let l1 { downFromL1 = l1; return basement(from: l1) }  // up comes back to it, not to the main Center
         upstairs ? ride(up: false) : basement()
     }
     /// A plain switch down (⌘⇧T, the orb, the floor bar, the glance, the palette): the Basement shows the tab of the workspace
