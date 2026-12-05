@@ -298,7 +298,7 @@ final class UITestServer {
         let screens = NSScreen.screens.map { s in [Int(s.visibleFrame.minX), Int(s.visibleFrame.minY), Int(s.visibleFrame.width), Int(s.visibleFrame.height)] }
         let others: [[String: Any]] = app.l1s.values.sorted { $0.id < $1.id }.map { l in
             ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
-             "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost]
+             "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web)]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull()] as [String: Any],
@@ -815,8 +815,8 @@ extension UITestServer {
     }
 
     /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, or `glance`): "click:<control>@<window>"
-    /// (a mouse click on it, viewFrame; none: the window's middle, the orb) and "key:<c>@<window>" (one key, or return/tab/escape/space, to whatever has
-    /// that window's keys). An error string when it can't be taken.
+    /// (a mouse click on it, viewFrame; none: the window's middle, the orb), "key:<c>@<window>" (one key, or return/tab/escape/space, to whatever has
+    /// that window's keys) and "keys@<window>" (its page takes the keys). An error string when it can't be taken.
     private func pressMore(_ step: String, app: App) -> String? {
         guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }
         let what = String(step[..<at]), target = String(step[step.index(after: at)...])
@@ -830,6 +830,8 @@ extension UITestServer {
             }
             guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
             win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here
+        } else if what == "keys", let web = webView(for: target, app: app) {
+            win.makeFirstResponder(web)  // "keys@l1:<id>": that Center's page takes the keys back, as "keys" does for the main one
         } else { return "unknown step: \(step)" }
         return nil
     }
