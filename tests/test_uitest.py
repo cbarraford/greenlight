@@ -855,7 +855,7 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     print("ok  the floor bar's way down after a refresh with the keys in the composer: the Basement follows the ring")
 
 
-def verify_composer_keeps_keys(ui1: uitest.UITestSession, rounds: int = 3) -> None:
+def verify_composer_keeps_keys(ui1: uitest.UITestSession, rounds: int = 1) -> None:  # red in round 0 without the fix; CI's 5 min cap
     """A click in the chat composer keeps the keys while Center's page redraws: renders that land before the page hears
     the keys left (its window `blur` comes late) must not focus the ringed hex, which would take them back natively.
     The main Center and an L1's (CenterWindow, each with its own composer)."""
