@@ -17,7 +17,7 @@ Proves:
      Space is shared by every floor too.
   9. Every way between floors carries the workspace: by real clicks (AppKit's hit-testing, in-process) on the floor bars
      (an L1 Center's and an extra Basement window's too), the orb and the glance; Center takes the keys natively, out of
-     the chat composer; ⌘⇧U goes by where a ride is headed.
+     the chat composer, and a click there keeps them through redraws; ⌘⇧U goes by where a ride is headed.
   10. Zero `webErrors`, zero `consoleErrors`, valid non-blank screenshots, and zero leaked tmux servers
      or Greenlight child processes on teardown.
 """
@@ -855,6 +855,45 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     print("ok  the floor bar's way down after a refresh with the keys in the composer: the Basement follows the ring")
 
 
+def verify_composer_keeps_keys(ui1: uitest.UITestSession, rounds: int = 1) -> None:  # red in round 0 without the fix; CI's 5 min cap
+    """A click in the chat composer keeps the keys while Center's page redraws: renders that land before the page hears
+    the keys left (its window `blur` comes late) must not focus the ringed hex, which would take them back natively.
+    The main Center and an L1's (CenterWindow, each with its own composer)."""
+    be_on(ui1, True, "up")
+    names = {p: n for n, p in ui1.eval("dashboard", "ui.snap.pucks.map(p => [p.name, p.path])")["result"]}
+    a = next(iter(names))
+    lid = ui1.action("newL1")["id"]
+    l1 = f"l1:{lid}"
+    ui1.wait_for(l1, f"Boolean(window.mc) && [...document.querySelectorAll('#main .cell')].some(e => e.dataset.name === {names[a]!r})", timeout=15)
+
+    def keys(page: str) -> str:
+        if page == "dashboard":
+            return ui1.state()["keys"]
+        return next(o["keys"] for o in ui1.action("l1State")["l1"]["others"] if o["id"] == lid)
+
+    try:
+        for page, take in (("dashboard", "keys"), (l1, f"keys@{l1}")):
+            for n in range(rounds):
+                assert ui1.eval(page, f"mc.ringPath({a!r})")["result"] is True
+                press(ui1, take)
+                deadline = time.time() + 5
+                while keys(page) != "page":
+                    assert time.time() < deadline, f"{page}: the page never took the keys"
+                    time.sleep(0.1)
+                ui1.wait_for(page, f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+                storm = "(() => { const t = setInterval(renderMain, 0); setTimeout(() => clearInterval(t), 1500); return true })()"
+                assert ui1.eval(page, storm)["result"] is True  # the stream's frames, a rescan, a resize: redraws, all the time
+                press(ui1, f"click:AppKitTextField@{page}")
+                for i in range(12):
+                    k = keys(page)
+                    assert k == "text", f"{page} round {n}, {i / 10:.1f} s: a redraw took the keys out of the composer (to {k})"
+                    time.sleep(0.1)
+                time.sleep(0.5)  # the storm is over
+            print(f"ok  {page}: a click in the composer keeps the keys through a redraw storm ({rounds} rounds)")
+    finally:
+        ui1.action("close", window=l1)
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -1162,6 +1201,7 @@ def main() -> None:
         verify_real_clicks(ui1)
         verify_native_keys(ui1)
         verify_refresh_keys(ui1)
+        verify_composer_keeps_keys(ui1)
         verify_queue_mid_ride(ui1)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
