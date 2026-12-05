@@ -503,7 +503,7 @@ def _shells_first_seen(turn, now_ms):
             except (OSError, ValueError):
                 raw = {}
             seen = {k: v for k, v in (raw if isinstance(raw, dict) else {}).items()
-                    if isinstance(v, int) and now_ms - v < 30 * 86_400_000}
+                    if isinstance(v, int) and 0 <= now_ms - v < 30 * 86_400_000}  # a future one: a broken clock
             if key not in seen:
                 seen[key] = now_ms
                 tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
@@ -518,26 +518,31 @@ def bg_shells(lines, now_ms=None):
     """Claude ended its turn but its own background shells still run: the mode line under the input box shows "· 2 shells"
     only while they do. A narrow pane cuts that line at a word, chip and all, so when it's cut (an ellipsis, or within
     12 columns of the rule's width) the turn's own "✻ … · 2 shells still running" row above the box decides, its
-    wrapped rows joined: Claude redraws it without the suffix once they end. A whole mode line with no chip is no shells.
+    wrapped rows joined: once they end, Claude posts the shell's notice and a new turn row without the suffix. A whole
+    mode line with no chip is no shells.
     It counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev
     server left running doesn't read as work forever. ponytail: the turn's rows rewrap on a resize, which restarts it."""
-    rows = [t for x in lines if (t := plain(str(x)).strip())]
-    rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", t.replace(" ", ""))]
+    raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]  # indented: a reply's prose, never its spinner
+    rows = [t.strip() for t in raw]
+    rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))]
     if not rules or len(rows) - rules[-1] > 10:
         return False
     top = rules[-2] if len(rules) > 1 else rules[-1]  # the box's top rule: a draft in the box isn't the turn
     foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
-    if any(BUSY_RE.search(t) or CLAUDE_SPIN_RE.match(t) for t in rows[max(0, top - 8):top]):
+    if spinner_above(raw[max(0, top - 8):top]):  # a reply saying "ctrl+c to stop" isn't one
         return False  # mid-turn (a spinner): plain working, and no clock keyed on its ticking seconds
+    turn = max((i for i in range(top) if rows[i].startswith("✻")), default=top)
     if not any(_SHELLS_CHIP_RE.search(t) for t in foot):
         cut = bool(foot) and (foot[-1].endswith("…") or len(foot[-1]) > width - 12)  # the mode line: a status line runs wide anyway
-        turn = max((i for i in range(top) if rows[i].startswith("✻")), default=top)
-        if any(rows[i][:1] in "❯>⏺!" for i in range(turn + 1, top)):
-            return False  # the user (or another reply) spoke since that turn ended: its row is history
+        # the user spoke since that turn ended, or a shell's own notice came: its row is history. Not any ⏺ row: Claude's
+        # own notices (plan mode's) print one under it while the shells run
+        if any(rows[i][:1] in "❯>!" or rows[i].startswith("⏺ Background command") for i in range(turn + 1, top)):
+            return False
         if not cut or not re.search(r"·\s*\d+ shells? still running\b", " ".join(rows[turn:top])):
             return False
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    return now_ms - _shells_first_seen("\n".join(rows[max(0, top - 8):top]), now_ms) < BG_SHELLS_MAX_H * 3_600_000
+    key = rows[min(turn, max(0, top - 8)):top]  # the turn's own row too, however long a notice under it
+    return now_ms - _shells_first_seen("\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
 
 
 def agent_state(lines, agent=""):
@@ -546,13 +551,14 @@ def agent_state(lines, agent=""):
     import decide  # here, not at the top: decide's haiku path imports harness → greenlight → the adapters → us
     ls = _trim_tail(lines)
     h = screen_state(ls)
-    if h["state"] == "finished" and bg_shells(ls):  # its turn ended, its background shells didn't: still at it
-        h = _state_result("working", HEURISTIC_P)
     if ls and h["state"] not in ("unsent_draft", "waiting_for_user", "working", "logged_out", "rate_limited", "stuck_looping"):  # observable gates cannot be released by a model
         r = decide.choice("\n".join(ls), QUESTION, STATES, context=f"The agent is {agent}." if agent else "")
         invented = r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
+    # its turn ended, its background shells didn't: still at it. After the model, so a question it ended on reaches you
+    if h["state"] == "finished" and bg_shells(ls):
+        h = _state_result("working", HEURISTIC_P)
     if h["state"] == "unsent_draft":
         h["draft"] = draft(ls)
     return h

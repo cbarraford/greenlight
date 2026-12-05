@@ -887,16 +887,14 @@ def test_basement_panes_carry_their_session_start():
 def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_home):
     """A turn that ended on running background shells ("· 2 shells" under the box) is working everywhere: worktree ps,
     the scan row and its primary pane (over a newer idle agent in the same worktree), the step's owner, the merge block,
-    and cleanup. Once the shells end, the scrollback's "2 shells still running" row doesn't keep it working."""
-    import datetime
-
-    import cleanup
+    and the `shells` flag cleanup skips on (tests/test_cleanup.py drives that). Once the shells end, the scrollback's
+    "2 shells still running" row doesn't keep it working."""
     import decide
     import greenlight
     import orchestrate
 
     ade_basement.ade_common.set_goal("/w/widgets-fix", "Fix widgets")
-    rule, done = "─" * 100, datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
+    rule, done = "─" * 100, "11:52 AM"
     shells = "\n".join(["⏺ Waiting on the test loop and the coverage rerun.", f"✻ Cooked for 14s · done {done} · 2 shells still running",
                         rule, "❯ ", rule, "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 dev-host1 | 📁 widgets-fix | ✏️ +3 -0",
                         "  -- INSERT -- ⏵⏵ bypass permissions on · PR #12 · 2 shells · ← 1 agent"]) + "\n"
@@ -938,9 +936,6 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
         assert (row["agent"]["state"], row["agent"]["pane_key"], row["next"]["owner"]) == ("working", "basement:%8", "working")
         live = orchestrate.live_worktree(row)
         assert orchestrate.merge_agent_blocks(live, row) is True
-        wt = {"id": "/w/widgets-fix", "agents": list(ags.values())}
-        assert any(a.get("shells") for a in wt["agents"])  # cleanup.evaluate's skip (tests/test_cleanup.py drives it)
-        assert cleanup.in_use(wt, set()) is False  # why cleanup needs it: the pane is quiet
 
         screens["%8"] = ended  # the shells ended: the "2 shells still running" row stays in the scrollback
         ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
