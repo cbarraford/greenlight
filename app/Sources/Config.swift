@@ -608,10 +608,17 @@ struct PaneReplay {
     /// Splits drained (`dash.py` reads and clears pane.py's queue) while an open terminal window hadn't loaded to take them: each
     /// window's first `ready` gets every one (a split's target is in one page, the others skip it), inside pane.py's 300 s; a
     /// reload gets none (it had them), and they're dropped once every open window has.
-    private var held = [[String: Any]]()
-    private(set) var readied = Set<Int>()
-    mutating func hold(_ events: Any?) { held = Array((held + ((events as? [[String: Any]]) ?? [])).suffix(50)) }
-    mutating func forget(_ wid: Int) { readied.remove(wid) }  // a closed window: its id may come back as a new one
+    private var held = [[String: Any]](), readied = Set<Int>()
+    mutating func hold(_ events: Any?, open: Set<Int>) {
+        guard open.isEmpty || !open.isSubset(of: readied) else { return }  // every open window loaded: it took them live
+        held = Array((held + ((events as? [[String: Any]]) ?? [])).suffix(50))
+    }
+    /// A closed window: its id may come back as a new one; and if it was the last one still loading, nobody's left to hold for
+    /// (none open at all: held for the next, as hold does).
+    mutating func forget(_ wid: Int, open: Set<Int>) {
+        readied.remove(wid)
+        if !open.isEmpty && open.isSubset(of: readied) { held = [] }
+    }
     mutating func takeHeld(for wid: Int, open: Set<Int>, now: Date = Date()) -> [[String: Any]] {
         guard readied.insert(wid).inserted else { return [] }
         let cutoff = (now.timeIntervalSince1970 - 300) * 1000
