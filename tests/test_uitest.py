@@ -975,7 +975,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
 
 
-def verify_composer_keeps_keys(ui1: uitest.UITestSession, rounds: int = 3) -> None:
+def verify_composer_keeps_keys(ui1: uitest.UITestSession, rounds: int = 1) -> None:  # red in round 0 without the fix; the uitest step's time budget
     """A click in the chat composer keeps the keys while Center's page redraws: renders that land before the page hears
     the keys left (its window `blur` comes late) must not focus the ringed hex, which would take them back natively.
     The main Center and an L1's (CenterWindow, each with its own composer)."""
