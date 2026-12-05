@@ -667,6 +667,31 @@ w_card = {"dispatches": [{"step": "verified", "sig": f"verified@{h}", "sha": h, 
 w_row = {"next": {"step": "verified", "owner": "agent"}, "agent": {"state": "working"},
          "mr": {"iid": 372, "sha": "a2a2a2a2", "verify": {"verdict": "fail", "sha": "a2a2a2a2", "ts": T0 + 90}}}
 assert ws_state.stage_attempts(w_card, w_row)["count"] == 1
+# a verdict or fix in the same second as the dispatch says nothing about it (whole-second stamps can't order them)
+assert not ws_state.moved_on(w_card["dispatches"][0] | {"ts": T0 + 90}, w_row)
+assert not ws_state.moved_on({"sig": "verified@9e9e9e9e", "ts": T0}, w_row, [{"sig": "verified-fix@9e9e9e9e", "ts": T0}])
+# full send: uncertain at A, a verifier re-sent there that records nothing, then the triage's fixer at A answers the old verdict, not the re-send
+f1 = verified_row("verify-fs", "f3f3f3f3", 373)
+launch(f1, T0)
+greenlight.verify_record("octo/app", 373, "uncertain", sha="f3f3f3f3", unproven=["survives a relaunch"], trigger_microtick=False)
+assert launch(verified_row("verify-fs", "f3f3f3f3", 373), int(time.time()) + 100) == "verified@f3f3f3f3"
+assert greenlight.verify_triage("octo/app", 373, "f3f3f3f3", ["survives a relaunch"])
+assert launch(verified_row("verify-fs", "f3f3f3f3", 373), int(time.time()) + 200) == "verified-fix@f3f3f3f3"
+f4 = verified_row("verify-fs", "f4f4f4f4", 373)
+assert ws_state.stage_attempts(ws_state.load(f4["card"]), f4)["count"] == 1
+# a verdict recorded by hand with a short sha still names the full-sha dispatch's commit
+launch(verified_row("verify-short", "d" * 40, 374), T0)
+greenlight.verify_record("octo/app", 374, "fail", sha="d" * 8, defects=["x"], trigger_microtick=False)
+k2 = verified_row("verify-short", "e" * 40, 374)
+assert ws_state.stage_attempts(ws_state.load(k2["card"]), k2) is None
+# `checked` carries older history forward: three verdicts on, the first verifier's still counts as recorded
+for i, s in enumerate(("1" * 8, "2" * 8)):
+    launch(verified_row("verify-deep", s, 375), T0 + 60 * i)
+    greenlight.verify_record("octo/app", 375, "fail" if i else "uncertain", sha=s, defects=["x"], trigger_microtick=False)
+greenlight.verify_record("octo/app", 375, "uncertain", sha="3" * 8, trigger_microtick=False)
+k3 = verified_row("verify-deep", "4" * 8, 375)
+assert [c[0] for c in k3["mr"]["verify"]["checked"]] == ["2" * 8, "1" * 8]
+assert ws_state.stage_attempts(ws_state.load(k3["card"]), k3) is None
 print("plan ok")
 
 # ---- act: templated dispatch with the card, failover on a usage limit, forks to decide.py

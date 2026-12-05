@@ -1207,8 +1207,8 @@ def attempt_sig(row, sha=None):
 
 def moved_on(d, row, dispatches=()):
     """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
-    recorded after it was sent (the receipt is at its commit, or the receipt's `checked` history has a verdict there, or a fix for
-    that commit followed: the one trace left after a `reset` or on a receipt older than `checked`) or a fixer whose commit landed
+    recorded after it was sent (the receipt, or its `checked` history, has a verdict at its commit; with none left there, after a
+    `reset` or on a receipt older than `checked`, a fix for that commit that followed it) or a fixer whose commit landed
     (the head moved off it). VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch."""
     kind, _, at = str(d.get("sig") or "").partition("@")
     mr = row.get("mr") or {}
@@ -1217,10 +1217,12 @@ def moved_on(d, row, dispatches=()):
     if kind == "verified-fix":
         return bool(at and head) and not same(at, head)
     if kind == "verified" and at:
-        t = int(d.get("ts") or 0)  # a verdict or fix from before this dispatch says nothing about it (a re-send that recorded nothing)
-        return (bool(v.get("verdict")) and same(at, v.get("sha") or "") and int(v.get("ts") or 0) >= t
-                or any(same(at, str(s)) and int(ts or 0) >= t for s, ts in v.get("checked") or [])  # a verdict a later receipt replaced
-                or any(x.get("sig") == f"verified-fix@{at}" and int(x.get("ts") or 0) >= t for x in dispatches))
+        t = int(d.get("ts") or 0)  # a verdict or fix from before this dispatch (or its second) says nothing about it (a re-send that recorded nothing)
+        verdicts = [(v.get("sha"), v.get("ts")) if v.get("verdict") else (None, 0), *(v.get("checked") or [])]  # + the ones it replaced
+        seen = [int(ts or 0) for s, ts in verdicts if same(at, str(s or ""))]
+        if seen:  # one verdict per commit is kept, so its time is the answer: a fix sent off an older one excuses nothing
+            return max(seen) > t
+        return any(x.get("sig") == f"verified-fix@{at}" and int(x.get("ts") or 0) > t for x in dispatches)
     return False
 
 
