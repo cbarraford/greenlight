@@ -191,6 +191,89 @@ def test_a_reply_the_screen_sees_waiting_holds_its_ask_on_the_dashboard():
     assert ws["agent"]["state"] == "waiting" and "asking" not in ws["agent"]
 
 
+def test_a_long_reply_ending_on_a_question_waits_on_the_models_yes():
+    said = "Seconds suit Prometheus and give a wide range. " * 80 + "\n\nWhich units do you choose for queue latency metrics: milliseconds or seconds?"
+    seen = {"state": "finished", "prob": 0.7, "provider": "haiku", "idle_prompt": True}  # the live run: reply_ask 0.65, screen finished 0.70
+    with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.65, "provider": "haiku"}) as d, \
+            mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask"):
+        ws = _ws(said[-3000:])
+        greenlight.agent_overlay(ws, {})
+    assert len(d.call_args.args[0]) <= 1000 and d.call_args.args[0].endswith("or seconds?")  # the model reads its end, not the essay
+    assert ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me"
+    assert ws["agent"]["asking"]["text"] == "Which units do you choose for queue latency metrics: milliseconds or seconds?"
+    row = dict(ws["agent"], state="done")  # dash.snapshot: the live listing's "done" over the scan's
+    dash.hold_reply(row, ws["agent"]["asking"], {"state": "done", "said": said})
+    assert row["state"] == "waiting" and row["asking"]["kind"] == "reply"
+    for text, value, prob in ((said, False, 0.35), (said + "\n\nI saved a note.", True, 0.65), ("Should I go on? I'll wait. " * 3, True, 0.65)):
+        with mock.patch.object(greenlight.decide, "bool", return_value={"value": value, "prob": prob, "provider": "haiku"}), \
+                mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask"):
+            ws = _ws(text[-3000:])
+            greenlight.agent_overlay(ws, {})
+        assert ws["agent"]["state"] == "done" and "asking" not in ws["agent"], (text[-30:], prob)  # a no, or an ask not at its end, still needs SURE
+
+
+PLAN80 = [  # a real capture of Claude Code's plan approval in an 80-column pane, the whole screen
+    '',
+    '  ⎿ \xa0/plan to preview',
+    '▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔',
+    '',
+    '  ────────────────────────────────────────────────────────────────────────────',
+    '   Ready to code?',
+    "   Here is Claude's plan:",
+    '',
+    '  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    '   Plan: add README.md',
+    '',
+    '   Context',
+    '',
+    '   Repo has no README. Add a one-line one.',
+    '',
+    '   Steps',
+    '',
+    '   1. Create README.md at repo root with a single line: # plan80',
+    '',
+    '   Verification',
+    '',
+    '   cat README.md shows the one line.',
+    '  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '  ────────────────────────────────────────────────────────────────────────────',
+    '   Would you like to proceed?',
+    '',
+    '   ❯ 1. Yes, and switch to BYPASS PERMISSIONS (no further prompts) for this',
+    '        session',
+    '     2. Yes, manually approve edits',
+    '     3. Tell Claude what to change',
+    '        shift+tab to approve with this feedback',
+    '',
+    '   ctrl+g to edit in Nvim · …finch-of-3490ae33-bb6d-4557-968a-437e48be87f2.md',
+]
+
+
+def test_a_plan_at_80_columns_keeps_whole_labels_and_no_key_hints():
+    ag = {"state": "waiting", "agentType": "claude", "asking": ade_common.prompt_ask(PLAN80)}
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": PLAN80})), \
+            mock.patch.object(dash, "pending_questions", return_value=None):
+        r = dash.ask_user("a")
+    assert [(o["key"], o["label"], o["detail"]) for o in r["options"]] == [
+        ("1", "Yes, and switch to BYPASS PERMISSIONS (no further prompts) for this session", ""),
+        ("2", "Yes, manually approve edits", ""), ("3", "Tell Claude what to change", "")]
+    assert dash.picker(ASK)[1]["1"].startswith("A clean white background")  # a description under a short label stays one
+    wide = ["  " + "─" * 30, "Which one?", "❯ 1. Keep the current retry policy and its limits", "  2. Type something.", "  " + "─" * 30, "  3. Chat about this"]
+    assert dash.menu(wide)[1] == ("2", "Type something.")  # a rule under an option is never its label's wrap
+
+
 def test_a_stale_option_click_never_types_into_a_done_agent():
     ag = {"state": "done", "agentType": "claude", "said": ENDS_ON_ASK}
     with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": ["❯ "]})), \
