@@ -1176,9 +1176,28 @@ def verify_status(project, iid, head_sha):
     return out
 
 
+SIGNOFF_GAP_RE = re.compile(r"sign[- ]?off|maintainer|owner'?s|user'?s (ok|approval|review)|approv", re.I)
+
+
+def fs_acceptable(rec):
+    """Full send may take an uncertain verdict as a pass itself: graded at or over the ship bar, gates run and all green, every
+    required score and gate there, none under the floor, no defect but minor ones. Only its unproven gaps held it back, and none
+    of them is a sign-off: that one is always the user's."""
+    import verify_grade  # noqa: PLC0415
+    g = rec.get("grade") if isinstance(rec.get("grade"), dict) else {}
+    avg, bar = g.get("average"), (g.get("thresholds") or {}).get("pass_avg") or verify_grade.thresholds(CONFIG)["pass_avg"]
+    # ponytail: a regex over free-text gaps; a sign-off worded some other way slips past it, so the gap list goes on the receipt
+    if any(SIGNOFF_GAP_RE.search(str(u)) for u in rec.get("unproven") or ()):
+        return False
+    return (isinstance(avg, int | float) and avg >= bar and bool(rec.get("gates")) and bool(rec.get("tier"))
+            and not any(g.get(k) for k in ("failed_gates", "below_floor", "missing_dims", "missing_gates"))
+            and not verify_grade.blocking_defects(rec.get("defects") or []))
+
+
 def verify_triage(project, iid, sha, provable):
-    """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove (none: it stays the user's). Once per
-    verdict, and never on one that follows a send-back (fs_sent_back). Returns the record, or None when it no longer applies."""
+    """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove. None, and it's a pass when
+    fs_acceptable (accepted by fullsend), else the user's. Once per verdict, and never on one that follows a send-back
+    (fs_sent_back). Returns the record, or None when it no longer applies."""
     key, f = f"{project}#{iid}", STATE / "verify.json"
     with (STATE / "verify.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1187,6 +1206,9 @@ def verify_triage(project, iid, sha, provable):
         if not rec or rec.get("verdict") != "uncertain" or rec.get("sha") != sha or rec.get("fs_triage") or rec.get("fs_sent_back"):
             return None
         rec["fs_triage"] = {"sha": sha, "provable": [u for u in provable if isinstance(u, str) and u.strip()], "ts": int(time.time())}
+        if not rec["fs_triage"]["provable"] and fs_acceptable(rec):  # no builder can prove any gap and the grade clears the bar
+            rec["accepted"] = {"by": "fullsend", "ts": int(time.time()), "was": "uncertain", "gaps": list(rec.get("unproven") or [])}
+            rec["verdict"] = "pass"
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(vs, indent=1))
         os.replace(tmp, f)

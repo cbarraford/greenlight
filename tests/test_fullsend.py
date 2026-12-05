@@ -569,6 +569,60 @@ def test_tick_triage_runs_on_the_full_send_model_and_hands_the_row_to_the_builde
     assert "fs_triage" not in greenlight.verifications()["octo/greenlight#7"]
 
 
+def _graded_uncertain(avg: float = 4.5, unproven: tuple[str, ...] = ("a real mic",), defects: tuple[str, ...] = ()) -> None:
+    import verify_grade  # noqa: PLC0415
+    greenlight.verify_record("octo/greenlight", 7, "auto", sha="abc1234567", unproven=unproven, defects=defects, tier="python",
+                             scores={d: avg for d in verify_grade.DIM_KEYS}, gates=[{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}],
+                             trigger_microtick=False)
+    assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain"
+
+
+def test_full_send_accepts_an_uncertain_whose_gaps_no_builder_can_prove(
+        gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most full-send stops were an uncertain verify held only by rig limits (a mic, real SSH): with no gap a builder can prove and a
+    grade over the ship bar, full send takes it as a pass. Under the bar, a blocking defect or a sign-off gap: still the user's."""
+    wt = tmp_path / "wt7"
+    wt.mkdir()
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+    monkeypatch.setattr(decide, "batch", lambda state, qs, **kw: {k: {"value": False, "prob": 0.9, "provider": "haiku"} for k in qs})
+    _graded_uncertain()
+    r = _escalated_row(str(wt))
+    assert orchestrate.fullsend_triage([r]) == ["triaged ws-7: 0/1 provable, accepted"]
+    rec = greenlight.verifications()["octo/greenlight#7"]
+    assert rec["verdict"] == "pass" and rec["accepted"]["by"] == "fullsend" and rec["accepted"]["gaps"] == ["a real mic"]
+    assert r["next"]["owner"] == "working" and r["mr"]["verify"]["phase"] == "pass"
+    assert greenlight._check_verify("octo/greenlight", {"iid": 7, "sha": "abc1234567"}) is None
+    assert greenlight.verify_status("octo/greenlight", 7, "def9999999")["phase"] == "verify"  # a new commit is verified again
+
+    for kw in ({"avg": 3.8}, {"unproven": ("the maintainer's sign-off on the screenshots",)}):
+        greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+        _graded_uncertain(**kw)  # type: ignore[arg-type]
+        r = _escalated_row(str(wt))
+        assert orchestrate.fullsend_triage([r]) == ["triaged ws-7: 0/1 provable"], kw
+        assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain" and r["next"]["owner"] == "me", kw
+    ok = {**greenlight.verifications()["octo/greenlight#7"], "unproven": ["a real mic"]}
+    ok["grade"] = {**ok["grade"], "average": 4.5}
+    assert greenlight.fs_acceptable(ok) and not greenlight.fs_acceptable({**ok, "defects": ["major: drops the queue"]})
+    assert not greenlight.fs_acceptable({**ok, "gates": []}) and greenlight.fs_acceptable({**ok, "defects": ["minor: a typo"]})
+
+
+def test_a_ci_rerun_that_fails_again_is_a_new_situation(gl_home: Path, tmp_path: Path) -> None:
+    """A Fix CI agent that re-runs a flaky job leaves the head alone: a re-run that failed again (new job URLs) isn't the same
+    situation, so it's no "didn't move it" fork. The same failed jobs still are, and a dispatch from before (no `ci`) still counts."""
+    r = _row(str(tmp_path))
+    r["mr"]["failed_jobs"] = [{"name": "tests", "url": "https://github.com/o/r/actions/runs/1/job/11"}]
+    ws_state.observe(r)
+    assert orchestrate.record_dispatch(r, orchestrate.sig(r))
+    card = ws_state.load("ws-7")
+    assert card["dispatches"][0]["ci"] == orchestrate.ci_jobs(r) != ""
+    assert orchestrate.fork(r, card) and "didn't move it" in orchestrate.fork(r, card)  # the same failure: a repeat
+    r["mr"]["failed_jobs"] = [{"name": "tests", "url": "https://github.com/o/r/actions/runs/1/job/12"}]  # re-run, failed again
+    assert orchestrate.fork(r, card) is None
+    del card["dispatches"][0]["ci"]  # recorded before jobs were kept: still a repeat
+    assert orchestrate.fork(r, card)
+    assert orchestrate.ci_jobs({"mr": {}}) == ""  # no failed jobs listed: nothing to tell runs apart, so every dispatch counts
+
+
 def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> None:
     """The conflicts prompt's "until I say so" stopped every full-send rebase before its push: a member's dispatch gets the
     unattended variant (with no autorun.json). A non-member's dispatch pushes via the gate too (orchestrate._fix_prompt, #351),
