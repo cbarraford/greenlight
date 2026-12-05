@@ -1205,6 +1205,28 @@ def attempt_sig(row, sha=None):
     return f"{step}@{s or ''}"
 
 
+def moved_on(d, row, dispatches=()):
+    """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
+    recorded after it was sent, with no other verifier sent to its commit between (the receipt, or its `checked` history, has a
+    verdict there; with none left, after a `reset` or on a receipt older than `checked`, a fix for that commit stands in for it),
+    or a fixer whose commit landed (the head moved off it). VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps
+    counting each dispatch."""
+    kind, _, at = str(d.get("sig") or "").partition("@")
+    mr = row.get("mr") or {}
+    head, v = mr.get("sha") or "", mr.get("verify") or {}
+    same = lambda a, b: bool(a and b) and (a.startswith(b) or b.startswith(a))  # noqa: E731 - a short sha names its commit too
+    if kind == "verified-fix":
+        return bool(at and head) and not same(at, head)
+    if kind == "verified" and at:
+        t = int(d.get("ts") or 0)  # a verdict or fix stamped before this dispatch, or in its second, says nothing about it (a re-send that recorded nothing)
+        stamps = lambda sig: [int(x.get("ts") or 0) for x in dispatches if x.get("sig") == sig]  # noqa: E731
+        seen = [int(ts or 0) for s, ts in [(v.get("sha"), v.get("ts")), *(v.get("checked") or [])] if same(at, s)]  # the receipt + the ones it replaced
+        # a verdict at the commit answers (a fix sent off an older one excuses nothing); with none left, a fixer there stands in for it.
+        # Each credits one verifier, the newest sent there before it: it can't tell which one recorded
+        return any(e > t and not any(t < y < e for y in stamps(d.get("sig"))) for e in seen or stamps(f"verified-fix@{at}"))
+    return False
+
+
 def local_work(path, mr_sha=""):
     """Check whether a worktree has uncommitted files or unpushed local commits."""
     if not path:
@@ -1312,7 +1334,8 @@ def stage_attempts(card, row, *, check_local=False):
     cur_sig = attempt_sig(row, sha)
     matching = _matching_attempts(card, step, mr_iid, cur_sig)
     ag_state = (row.get("agent") or {}).get("state") or "none"
-    failed = matching[1:] if ag_state in ("working", "waiting") else matching
+    # drop the running dispatch first: filtering first would make [1:] drop an older real failure instead
+    failed = [d for d in (matching[1:] if ag_state in ("working", "waiting") else matching) if not moved_on(d, row, card.get("dispatches") or [])]
     if not failed:
         return None
     count = len(failed)

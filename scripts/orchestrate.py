@@ -78,7 +78,7 @@ LOCK_BUSY = 75  # EX_TEMPFAIL: `tick --workspace` found another tick holding the
 GATE_BUDGET = 360  # seconds one workspace's local gates may take in a tick; a gate that doesn't fit is skipped and the step runs
 TICK_GATE_BUDGET = 600  # seconds all of a tick's local gates may take (microtick kills a tick at 900, auto.py at 1800)
 _gate_deadline = None  # this tick's: set by the first local_gate_failure
-MAX_SAME_STEP = 3  # the third dispatch for one step is a fork, whatever the commit
+MAX_SAME_STEP = 3  # the third dispatch for one step is a fork, whatever the commit (a `verified` one that moved its loop on doesn't count)
 FORK = ["dispatch again", "hand it to the next agent", "ask the user"]
 BRIEF = """/goal {goal}
 
@@ -292,7 +292,7 @@ def fork(r, card):
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
     if same:
         return f"a {same[0]['agent']} dispatch for this same situation ({s}) didn't move it"
-    if sum(d.get("step") == step for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
+    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
         return f"{MAX_SAME_STEP - 1} dispatches for step {step} haven't passed it"
     return None
 
@@ -1294,7 +1294,7 @@ def failed_dispatches(r, card):
     d = card["dispatches"][0] if card["dispatches"] else None
     if not d or d.get("pending") or d.get("judged") or (r.get("agent") or {}).get("state") == "working" or r["next"]["owner"] != "agent":
         return None
-    if d.get("step") != r["next"]["step"] or time.time() - d.get("ts", 0) < 120:
+    if d.get("step") != r["next"]["step"] or time.time() - d.get("ts", 0) < 120 or ws_state.moved_on(d, r, card["dispatches"]):
         return None
     return d
 
