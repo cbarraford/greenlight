@@ -1044,6 +1044,10 @@ func buildProjectList(saved: [[String: Any]], trees: [[String: Any]], dark: Bool
         return ["id": id, "name": name, "color": color, "repos": rs, "paths": paths, "busy": busy]
     }
 }
+/// Set only by runRescanCleanupUnitTests, whose sshOverride stubs every command, so a test run's refresh may issue its cleanup.
+/// Not "sshOverride is set": a --uitest hook's override (treesHold) hands every other command to the real ssh.
+var rescanCleanupStubbed = false
+
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuItemValidation, NSPopoverDelegate {
     /// A window with chat docked: 480pt of dashboard, a 320pt chat pane and the thin divider between them.
     static let paneMinWidth: CGFloat = 480 + 320 + 1
@@ -1606,18 +1610,38 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         rescanning = true
         greenlight.log(.greenlight, "Greenlight", .action, "rescanning every workspace")
         restartSilentStreams()
+        let h = host
         ssh("\(py)/greenlight.py scan >/dev/null", onExit: { [weak self] code in
             self?.greenlight.acted("Greenlight", "rescan", code, "", tell: false)  // the board, not a workspace: nothing for Chief
             DispatchQueue.main.async {
                 self?.rescanning = false; self?.broadcast("window.mc && mc.rescanned(\(code))")
                 self?.termWebs.forEach { $0.callJS("window.term && term.rescanned", [code]) }; self?.pushTrees()  // the Basement's footer: its ↻ stops, the new scan time follows
+                if code == 0 { self?.cleanupOnRescan(on: h) }
             }
         })
         // the Mac's scan isn't waited on: the page waits for its scan time to move (or 15 s past the server's), its failure shows as its scan_error
         if !isLocalHost(host) && !uitest && !selftest {
             localScanned = true
-            ssh("\(pyCmd(on: "local"))/greenlight.py scan >/dev/null", on: "local")
+            scanThenCleanUpLocal()
         }
+    }
+
+    /// The Mac's own refresh, not waited on: its scan, then (if it worked) its cleanup.
+    private func scanThenCleanUpLocal() {
+        ssh("\(pyCmd(on: "local"))/greenlight.py scan >/dev/null", on: "local", onExit: { [weak self] code in
+            if code == 0 { DispatchQueue.main.async { self?.cleanupOnRescan(on: "local") } }
+        })
+    }
+
+    /// A refresh deletes finished workspaces too: cleanup.py apply --rescan (all of its checks; skipped during a tick), after its own scan
+    /// so the two never race, not waited on, so the spinner doesn't wait and a cleanup error can't fail the refresh. The board drops a
+    /// deleted workspace from the live list by itself; the Basement's trees are pushed again once it's done.
+    /// Never from a test run or a dev copy (scripts/dev.py: the real state): they would delete the machine's real workspaces.
+    private func cleanupOnRescan(on h: String) {
+        guard rescanCleanupStubbed || (!uitest && !selftest && devDir == nil) else { return }
+        ssh("\(pyCmd(on: h))/cleanup.py apply --rescan >/dev/null 2>&1", on: h, onExit: { [weak self] _ in
+            DispatchQueue.main.async { self?.pushTrees() }
+        })
     }
 
     /// Refresh restarts a stream that sent no snapshot for 30 s (a hung ssh, a dash.py that only errs; a healthy one sends every ~8 s): its onExit starts it again.
@@ -1651,7 +1675,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard !isLocalHost(host), localDashProc == nil, !uitest, !selftest else { return }
         if !localScanned {
             localScanned = true
-            ssh("\(pyCmd(on: "local"))/greenlight.py scan >/dev/null", on: "local")
+            scanThenCleanUpLocal()
         }
         streamLocalDash()
     }
