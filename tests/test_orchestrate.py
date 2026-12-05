@@ -651,6 +651,19 @@ launch(verified_row("verify-reset", "a1a1a1a1", 370), T0 + 120)
 launch(r3, T0 + 180)
 r4 = verified_row("verify-reset", "c3c3c3c3", 370)
 assert "2 dispatches for step verified haven't passed it" in orchestrate.fork(r4, ws_state.load(r4["card"]))
+# nor, after a `reset`, a verifier re-sent to A before that fixer: the fixer stands in for one verdict, not for every verifier there
+g1 = verified_row("verify-reset2", "a5a5a5a5", 376)
+launch(g1, T0)
+greenlight.verify_record("octo/app", 376, "uncertain", sha="a5a5a5a5", unproven=["x"], trigger_microtick=False)
+launch(verified_row("verify-reset2", "a5a5a5a5", 376), T0 + 60)  # re-sent from the Center, records nothing
+assert greenlight.verify_triage("octo/app", 376, "a5a5a5a5", ["x"])
+assert launch(verified_row("verify-reset2", "a5a5a5a5", 376), T0 + 120) == "verified-fix@a5a5a5a5"
+greenlight.verify_record("octo/app", 376, "reset")
+launch(verified_row("verify-reset2", "b5b5b5b5", 376), T0 + 180)  # records nothing
+g4 = verified_row("verify-reset2", "c5c5c5c5", 376)
+g4_card = ws_state.load(g4["card"])
+assert [d["sig"] for d in g4_card["dispatches"]][1:] == ["verified-fix@a5a5a5a5", "verified@a5a5a5a5", "verified@a5a5a5a5"], g4_card["dispatches"]
+assert ws_state.stage_attempts(g4_card, g4)["count"] == 2 and "haven't passed it" in orchestrate.fork(g4, g4_card)
 # a verifier sent again (from the Center) to a commit whose verdict is older than it, that records nothing, still counts
 u1 = verified_row("verify-resend", "c1c1c1c1", 371)
 launch(u1, T0)
@@ -670,6 +683,18 @@ assert ws_state.stage_attempts(w_card, w_row)["count"] == 1
 # a verdict or fix in the same second as the dispatch says nothing about it (whole-second stamps can't order them)
 assert not ws_state.moved_on(w_card["dispatches"][0] | {"ts": T0 + 90}, w_row)
 assert not ws_state.moved_on({"sig": "verified@9e9e9e9e", "ts": T0}, w_row, [{"sig": "verified-fix@9e9e9e9e", "ts": T0}])
+# a fixer at another commit says nothing about a verifier at this one
+assert not ws_state.moved_on({"sig": "verified@9e9e9e9e", "ts": T0}, w_row, [{"sig": "verified-fix@8e8e8e8e", "ts": T0 + 60}])
+# one verdict at a commit credits one verifier there, the newest before it: a re-send went because the first recorded nothing
+n1 = verified_row("verify-twice", "a6a6a6a6", 377)
+launch(n1, T0)  # records nothing
+launch(verified_row("verify-twice", "a6a6a6a6", 377), T0 + 20)
+greenlight.verify_record("octo/app", 377, "fail", sha="a6a6a6a6", defects=["x"], trigger_microtick=False)
+assert launch(verified_row("verify-twice", "a6a6a6a6", 377), int(time.time()) + 100) == "verified-fix@a6a6a6a6"
+launch(verified_row("verify-twice", "b6b6b6b6", 377), int(time.time()) + 200)  # records nothing
+n4 = verified_row("verify-twice", "c6c6c6c6", 377)
+assert ws_state.stage_attempts(ws_state.load(n4["card"]), n4)["count"] == 2
+assert "haven't passed it" in orchestrate.fork(n4, ws_state.load(n4["card"]))
 # full send: uncertain at A, a verifier re-sent there that records nothing, then the triage's fixer at A answers the old verdict, not the re-send
 f1 = verified_row("verify-fs", "f3f3f3f3", 373)
 launch(f1, T0)
