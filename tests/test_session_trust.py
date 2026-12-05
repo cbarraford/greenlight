@@ -376,6 +376,22 @@ class SessionTrustTests(unittest.TestCase):
             ade_basement.remove(os.path.realpath(mine), force=True, hooks=False)
         (self.home / "last.json").write_text("{}")
         self.assertFalse(harness.is_untrusted_create(str(self.repo), "", name="fix-patch", base="patch-1"))
+        # A colleague's branch Greenlight checked out as "own" that the scan then finds is a same-repo review MR (or a
+        # fork MR at that very head) keeps the verdict: "own" says how it was made, not whose code it is
+        for name, mr in (("colleague", {"role": "review", "fork": False}), ("fork-head", {"role": "review", "fork": True})):
+            wt = ade_basement.create(str(self.repo), name, "origin/main", "", hooks=False)["worktree"]["path"]
+            mr = {**mr, "iid": 9, "state": "opened", "sha": _git(Path(wt), "rev-parse", "HEAD")}
+            (self.home / "last.json").write_text(json.dumps({"rows": [{"path": wt, "branch": name, "goal": "", "mr": mr}]}))
+            with mock.patch.object(ade_basement, "outside", return_value=None):
+                ade_basement.remove(os.path.realpath(wt), force=True, hooks=False)
+            (self.home / "last.json").write_text("{}")
+            self.assertTrue(harness.is_untrusted_create(str(self.repo), "", name=f"fix-{name}", base=name), name)
+        # ...and so does a review goal set later on one made as your own
+        wt = ade_basement.create(str(self.repo), "later-review", "origin/main", "Mine", hooks=False)["worktree"]["path"]
+        ade_common.set_goal(wt, "Review !44: theirs")
+        with mock.patch.object(ade_basement, "outside", return_value=None):
+            ade_basement.remove(os.path.realpath(wt), force=True, hooks=False)
+        self.assertTrue(harness.is_untrusted_create(str(self.repo), "", name="fix-later-review", base="later-review"))
         # ...and through a local branch tracking it, its origin twin, or a branch tracking that twin
         _git(self.repo, "branch", "--track", "followup", "feature")
         _git(self.repo, "branch", "--track", "twin", "origin/feature")

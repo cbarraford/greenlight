@@ -394,12 +394,14 @@ def flag_untrusted_branch(repo: str, branch: str) -> None:
 
 def keep_untrusted_verdict(path: str) -> None:
     """Before removing a worktree (its branch stays), put an untrusted verdict held only by its goal, scan or ledger
-    on its branch, so a later workspace cut from that branch isn't trusted. Raises when the flag can't stick. One the
-    ledger records as your own keeps its name clean: a scan row matched by branch name (a fork PR's `patch-1`) is
-    only a passing verdict there, never one to make permanent."""
-    if is_own_worktree(path) and not _match_ledger_state(path, "untrusted"):
+    on its branch, so a later workspace cut from that branch isn't trusted. Raises when the flag can't stick. The scan
+    matches MRs to workspaces by branch name, so a fork MR row on a workspace Greenlight made as your own, not at that
+    MR's head, may just share its name (a fork's `patch-1`): that passing verdict is never made permanent."""
+    if not (branch := ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")):
         return
-    if is_untrusted_checkout(path) and (branch := ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")):
+    own, head = is_own_worktree(path), ade_common.git(path, "rev-parse", "HEAD")
+    if _match_ledger_state(path, "untrusted") or any(
+            not own or not v or not v.get("fork") or v.get("sha") == head for v in _untrusted_verdicts(path)):
         flag_untrusted_branch(path, branch)
 
 
@@ -520,32 +522,36 @@ def _matches_any_path(candidate: str, targets: list[str]) -> bool:
     return any(_same_path(exp, t) for t in targets)
 
 
-def _untrusted_scan_or_goal(cwd: str) -> bool:
-    """True when Greenlight's goal store or latest scan marks this worktree as a review workspace or fork MR."""
+def _untrusted_verdicts(cwd: str) -> list[dict]:
+    """The goal store's and latest scan's reasons this worktree is a review workspace or fork MR: a {} for a review
+    goal, else the scan row's MR."""
     targets = _worktree_candidates(cwd)
+    out: list[dict] = []
     goals = ade_common.goals()
     if isinstance(goals, dict):
         for k, goal in goals.items():
             if isinstance(k, str) and isinstance(goal, str) and _REVIEW_GOAL_RE.match(goal) and _matches_any_path(k, targets):
-                return True
+                out.append({})
     try:
         with open(greenlight.STATE / "last.json") as f:
             raw = json.load(f)
     except (OSError, ValueError):
-        return False
+        return out
     rows = raw.get("rows") if isinstance(raw, dict) else None
-    if not isinstance(rows, list):
-        return False
-    for r in rows:
+    for r in rows if isinstance(rows, list) else []:
         if not isinstance(r, dict) or not isinstance(r.get("path"), str):
             continue
         raw_mr = r.get("mr")
         mr = raw_mr if isinstance(raw_mr, dict) else {}
-        if not (mr.get("role") == "review" or mr.get("fork") is True or _REVIEW_GOAL_RE.match(str(r.get("goal") or ""))):
-            continue
-        if _matches_any_path(r["path"], targets):
-            return True
-    return False
+        review_goal = bool(_REVIEW_GOAL_RE.match(str(r.get("goal") or "")))
+        if (mr.get("role") == "review" or mr.get("fork") is True or review_goal) and _matches_any_path(r["path"], targets):
+            out.append({} if review_goal else mr)
+    return out
+
+
+def _untrusted_scan_or_goal(cwd: str) -> bool:
+    """True when Greenlight's goal store or latest scan marks this worktree as a review workspace or fork MR."""
+    return bool(_untrusted_verdicts(cwd))
 
 
 def is_untrusted_create(main: str, path: str, *, name: str = "", base: str | None = None, comment: str = "") -> bool:
