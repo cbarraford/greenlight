@@ -2528,7 +2528,7 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
         qs = pending_questions(w.get("path") or "", ag.get("agentType"))
-        return {"name": name, "question": (ask_q if plan else pq or q or ask_q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
+        return {"name": name, "question": (ask_q if plan else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
                 "questions": qs if _on_screen(qs, tail) else [],
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if l != "Type something." and k != key]}
     cache = DASH / "ask" / f"{safe(name)}.json"
@@ -2765,7 +2765,7 @@ def answer(name, text, chat=False, pick=False):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     opts = [] if ag.get("state") == "done" else menu(rd.get("tail") or [])  # at its prompt, a numbered list in its reply isn't a picker
     text = " ".join(_strip_ctrl(text).split())  # one line: a newline would submit half the answer
-    if pick and ag.get("state") == "done" and MENU_KEY_RE.fullmatch(text):  # an option click on a picker answered since; a typed "3" answers a reply
+    if pick and MENU_KEY_RE.fullmatch(text) and text not in {k for k, _ in opts}:  # an option click on a picker answered since (whatever state the ADE still reports); a typed "3" answers a reply
         return {"error": "its agent isn't showing that menu any more; answer it in words"}
     key = chat_key(opts) if chat else None
     if chat and opts and not key:  # a permission prompt, say: Esc would turn it down
