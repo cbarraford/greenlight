@@ -316,6 +316,12 @@ _PLAN_40 = ["⏺ Waiting", "✻ Cooked for 3s · done 7:36 PM · 1 shell", "  st
             "  bypass permissions, so plan", "  mode won't ask before most", "  edits or commands. Start a new",
             "  session without bypass", "  permissions for prompts in", "  plan mode.", "─" * 40, "❯\xa0", "─" * 40,
             "  -- INSERT -- ⏸ plan mode on · 1 shel", "  ✔ Update installed · /restart to ap…"]
+# Claude v2.1.337 in plan mode, then "/plan" typed while "sleep 240" ran (a verifier's capture, 2026-12-05): the turn row
+# is redrawn without its "still running" suffix, a ❯ row follows it, and only the cut chip "· 1 shel" is left
+_SLASH_PLAN_40 = ["⏺ The background sleep is running", "  (ctrl+c to stop).", "✻ Brewed for 4s · done 10:35 AM",
+                  "⏺ Session was started with", "  bypass permissions, so plan", "  mode won't ask before most",
+                  "  edits or commands.", "❯ /plan", "  ⎿  Already in plan mode. No plan", "     written yet.",
+                  "─" * 40, "❯\xa0", "─" * 40, "  [Sonnet 5.5 ⚡medium] ░░░░░░░░░░ 5%…", "  -- INSERT -- ⏸ plan mode on · 1 shel"]
 # the same pane at 40 columns once the shell ended: the shell's notice, then a new turn row without "· 1 shell still running"
 _NARROW_ENDED_40 = ["⏺ Background command \"Sleep for 10", "  minutes\" failed with exit code 143", "⏺ The sleep 600 didn't finish.",
                     "✻ Sautéed for 2s · done 4:30 PM", "─" * 40, "❯\xa0", "─" * 40, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…",
@@ -331,7 +337,12 @@ def test_claude_in_a_narrow_pane_waiting_on_its_background_shells_is_working(gl_
     # the shell's own notice under the turn's row, with no new turn row (its follow-up interrupted): the shell is done
     notice = [*_NARROW_40[:3], "⏺ Background command \"Sleep for 10 minutes\" completed (exit code 0)", *_NARROW_40[3:]]
     assert not ade_common.bg_shells(notice, 0)
-    for live in (_NARROW_32, _NARROW_AUTO_40, _PLAN_40):  # the real clock from here on
+    # after /plan the cut chip alone decides, capped like the rest; the same screen with no chip (the shell ended) is done
+    assert ade_common.bg_shells(_SLASH_PLAN_40, 0) and not ade_common.bg_shells(_SLASH_PLAN_40, 2 * 3_600_000)
+    for gone in ("  -- INSERT -- ⏸ plan mode on", "  -- INSERT -- ⏸ plan mode on · 1", "  -- INSERT -- ⏸ plan mode on · 1 s"):
+        assert not ade_common.bg_shells([*_SLASH_PLAN_40[:-1], gone], 0), gone
+    assert not ade_common.bg_shells([*_SLASH_PLAN_40[:-1], "  -- INSERT -- · 1 shel"], 0)  # not cut: no chip says "shel"
+    for live in (_NARROW_32, _NARROW_AUTO_40, _PLAN_40, _SLASH_PLAN_40):  # the real clock from here on
         assert ade_common.bg_shells(live), live[-1]
         assert ade_basement.state("✳ Sleep", live, "claude") == "working"
         assert ade_common.agent_state(live, "claude")["state"] == "working"

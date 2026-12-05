@@ -516,10 +516,10 @@ def _shells_first_seen(turn, now_ms):
 
 def bg_shells(lines, now_ms=None):
     """Claude ended its turn but its own background shells still run: the mode line under the input box shows "· 2 shells"
-    only while they do. A narrow pane cuts that line at a word, chip and all, so when it's cut (an ellipsis, or within
-    12 columns of the rule's width) the turn's own "✻ … · 2 shells still running" row above the box decides, its
-    wrapped rows joined: once they end, Claude posts the shell's notice and a new turn row without the suffix. A whole
-    mode line with no chip is no shells.
+    only while they do, or the start of it ("· 1 shel") where a narrow pane cuts the line mid-chip. It can cut the chip
+    whole, so when it's cut (an ellipsis, or within 12 columns of the rule's width) the turn's own "✻ … · 2 shells still
+    running" row above the box decides, its wrapped rows joined: once they end, Claude posts the shell's notice and a new
+    turn row without the suffix. A whole mode line with no chip is no shells.
     It counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev
     server left running doesn't read as work forever. ponytail: the turn's rows rewrap on a resize, which restarts it."""
     raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]  # indented: a reply's prose, never its spinner
@@ -532,7 +532,10 @@ def bg_shells(lines, now_ms=None):
     if spinner_above(raw[max(0, top - 8):top]):  # a reply saying "ctrl+c to stop" isn't one
         return False  # mid-turn (a spinner): plain working, and no clock keyed on its ticking seconds
     turn = max((i for i in range(top) if rows[i].startswith("✻")), default=top)
-    if not any(_SHELLS_CHIP_RE.search(t) for t in foot):
+    # a chip the cut took mid-word ("· 1 shel") is still the chip: after /plan, Claude redraws the turn row without its
+    # "still running" suffix and adds a ❯ row, so at 40 columns the cut chip is all that's left
+    part = any(re.search(r"·\s*\d+ sh(?:e(?:l(?:ls?)?)?)?…?$", t) and (t.endswith("…") or len(t) > width - 12) for t in foot)
+    if not part and not any(_SHELLS_CHIP_RE.search(t) for t in foot):
         cut = bool(foot) and (foot[-1].endswith("…") or len(foot[-1]) > width - 12)  # the mode line: a status line runs wide anyway
         # the user spoke since that turn ended, or a shell's own notice came: its row is history. Not any ⏺ row: Claude's
         # own notices (plan mode's) print one under it while the shells run
