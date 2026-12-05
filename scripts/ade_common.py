@@ -102,14 +102,21 @@ def _codex_footer(rows, typed):
 def draft(lines):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
-    box = []
+    box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()
-        inner = BOX_RE.sub("", t).strip() if BOX_RE.search(t) else None
+        raw = BOX_RE.sub("", t) if BOX_RE.search(t) else None
+        inner = raw.strip() if raw is not None else None
+        if open_ and (raw if raw is not None else x)[:1].isspace():
+            continue  # an indented row right under the prompt row ("  > ", "  ❯ ") is the draft's own line, not a newer prompt
         if t and t[:1] in "❯›>":
             box.append((i, t))
+            open_ = True
         elif inner is not None and inner.startswith(">"):
             box.append((i, inner))
+            open_ = True
+        elif t and raw is None:
+            open_ = False  # a rule or newer output at the left edge: the box is closed
     if not box or MENU_ITEM_RE.match(box[-1][1]) or re.match(r"^>\s*\d\.", box[-1][1]):
         return ""
     parts = [box[-1][1][1:].strip()]
