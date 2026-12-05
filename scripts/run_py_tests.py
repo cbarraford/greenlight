@@ -19,6 +19,7 @@ import argparse
 import ast
 import contextlib
 import fcntl
+import functools
 import importlib.util
 import json
 import os
@@ -71,6 +72,16 @@ def classify_test_file(path):
     return "script" if has_top_exec else "empty"
 
 
+@functools.cache
+def uv_cached(pkgs):
+    """True when uv's cache already holds `pkgs`: `--offline` then skips PyPI (an offline host hung ~55 s per job, then failed)."""
+    try:
+        probe = ["uv", "run", "--offline", "--no-project", *pkgs, "python", "-c", ""]
+        return subprocess.run(probe, capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _tool_prefix(needs_pytest=False, needs_cov=False):
     has_pytest = not needs_pytest or importlib.util.find_spec("pytest") is not None
     has_cov = not needs_cov or importlib.util.find_spec("coverage") is not None
@@ -82,7 +93,8 @@ def _tool_prefix(needs_pytest=False, needs_cov=False):
             pkgs.extend(["--with", "pytest"])
         if needs_cov:
             pkgs.extend(["--with", "coverage"])
-        return ["uv", "run", "--no-project", *pkgs, "python"]
+        offline = ["--offline"] if uv_cached(tuple(pkgs)) else []
+        return ["uv", "run", *offline, "--no-project", *pkgs, "python"]
     return [sys.executable]
 
 

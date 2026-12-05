@@ -127,6 +127,27 @@ with tempfile.TemporaryDirectory() as td:
         js_errs = check_safety.check_js_syntax(root)
         assert len(js_errs) == 2, js_errs
 
+# 7b. Without pytest importable, uv runs it from its cache (`--offline`) when it can: no PyPI hang on an offline host
+with mock.patch.object(run_py_tests.importlib.util, "find_spec", return_value=None), \
+     mock.patch.object(run_py_tests.shutil, "which", return_value="/usr/bin/uv"), \
+     mock.patch.object(run_py_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as probe:
+    prefix = run_py_tests.pytest_cmd(["t.py"])
+    assert prefix[:3] == ["uv", "run", "--offline"] and "pytest" in prefix, prefix
+    assert probe.call_count == 1 and "--offline" in probe.call_args.args[0], probe.call_args
+    run_py_tests.pytest_cmd(["t.py"])
+    assert probe.call_count == 1, "the cache probe runs once per package set"
+    run_py_tests.uv_cached.cache_clear()
+    probe.return_value = subprocess.CompletedProcess([], 1)  # not cached yet: fetch from PyPI as before
+    assert "--offline" not in run_py_tests.pytest_cmd(["t.py"])
+    run_py_tests.uv_cached.cache_clear()
+    probe.side_effect = subprocess.TimeoutExpired("uv", 60)  # a hung probe counts as not cached
+    assert run_py_tests.uv_cached(("--with", "pytest")) is False
+    run_py_tests.uv_cached.cache_clear()
+    probe.side_effect, probe.return_value = None, subprocess.CompletedProcess([], 0)
+    mypy = check_diff_quality._mypy_cmd(".", ["scripts/x.py"])  # check-diff's mypy goes offline the same way
+    assert mypy[:3] == ["uv", "run", "--offline"] and "mypy" in mypy and mypy[-1] == "scripts/x.py", mypy
+    run_py_tests.uv_cached.cache_clear()
+
 # 8. run_py_tests classifies and executes script, pytest, hybrid ('both'), syntax-error, and empty suites + coverage
 with tempfile.TemporaryDirectory() as td:
     d = Path(td)
