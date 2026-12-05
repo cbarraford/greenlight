@@ -392,8 +392,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let a = sessions(r.takeHeld(for: 0, open: [0, 2], now: now)), aReload = r.takeHeld(for: 0, open: [0, 2], now: now)
         let b = sessions(r.takeHeld(for: 2, open: [0, 2], now: now))  // the window still loading when A took them
         let late = r.takeHeld(for: 3, open: [0, 2, 3], now: now)  // every open window had them: dropped
+        r.forget(2); r.hold([["op": "split", "session": "mc-next", "ts": ms]])
+        let reused = sessions(r.takeHeld(for: 2, open: [0, 2, 3], now: now))  // a closed window's id back as a new window: its first load
         check("config: PaneReplay gives held splits to each window's first load (never expired ones), a reload none, then drops them",
-              a == ["mc-new"] && aReload.isEmpty && b == ["mc-new"] && late.isEmpty && r.readied == [0, 2, 3]
+              a == ["mc-new"] && aReload.isEmpty && b == ["mc-new"] && late.isEmpty && reused == ["mc-next"] && r.readied == [0, 2, 3]
               && r.replay(["trees": [], "pane_events": [["op": "split"]]])?["pane_events"] == nil)
     }
     do {  // one host's payload after a fetch or a frame: never an older listing over a newer one, never a drained split lost

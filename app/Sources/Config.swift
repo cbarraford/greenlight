@@ -611,6 +611,7 @@ struct PaneReplay {
     private var held = [[String: Any]]()
     private(set) var readied = Set<Int>()
     mutating func hold(_ events: Any?) { held = Array((held + ((events as? [[String: Any]]) ?? [])).suffix(50)) }
+    mutating func forget(_ wid: Int) { readied.remove(wid) }  // a closed window: its id may come back as a new one
     mutating func takeHeld(for wid: Int, open: Set<Int>, now: Date = Date()) -> [[String: Any]] {
         guard readied.insert(wid).inserted else { return [] }
         let cutoff = (now.timeIntervalSince1970 - 300) * 1000

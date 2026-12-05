@@ -3028,7 +3028,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             for k in Set(Array(self.ptys.keys) + self.termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { self.stopPty(k); self.ptySession[k] = nil }
             self.dropShare(w)
-            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.pendingTermLaunch[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
+            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.paneReplay.forget(wid); self.pendingTermLaunch[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
             let n = self.termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
             ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).filter { $0["id"] as? Int != wid }, forKey: "termWindows")
             try? FileManager.default.removeItem(at: self.termState(wid))
@@ -3618,8 +3618,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             web?.evaluateJavaScript("term.projects(\(file(projectsFile)))")
             web?.evaluateJavaScript("term.slide(\(greenlight.sidebarSlide))")
             web?.callJS("window.term && term.opens", [wid != 0 || !opensBasement ? "pipe" : "basement"])  // New windows: always the Pipe
+            // every ready marks its window loaded, a payload or not (none held then: holding needs a published one)
+            let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys))
             if var obj = paneReplay.replay(lastTreesObj) {
-                let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys)); if !held.isEmpty { obj["pane_events"] = held }
+                if !held.isEmpty { obj["pane_events"] = held }
                 web?.callJS("window.term && term.workspaces", [obj])
             }
             // a Basement button's worktree before the layout: restore opens it (pendingWs) in place of a first shell

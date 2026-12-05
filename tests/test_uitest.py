@@ -1087,9 +1087,9 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
                 timeout=20)
     print("ok  two hosts: the server's and the Mac's streams run at once; Center and the Basement show both hosts' workspaces")
     # the Basement's first pane is on the server: it runs through the fixture's ssh shim (sshBin), never a real ssh on this Mac
-    exes = wait_state(ui, lambda st: st["ptyExes"], "the Basement's first pane is open", 20)["ptyExes"]
     shim = os.path.realpath(ui.root / "bin" / "ssh")  # the session's GREENLIGHT_SSH_BIN
-    assert "/usr/bin/ssh" not in exes and shim in {os.path.realpath(e) for e in exes}, f"a pane outside the fixture's shim: {exes}"
+    exes = wait_state(ui, lambda st: shim in {os.path.realpath(e) for e in st["ptyExes"]}, "the Basement's server pane is open", 20)["ptyExes"]
+    assert "/usr/bin/ssh" not in exes, f"a pane outside the fixture's shim: {exes}"
     print("ok  two hosts: the Basement's server pane runs through the fixture's ssh shim, never the real ssh")
 
     # The tick fetches once the sidebar is 30 s stale (the Basement up): with the last fetch 40 s ago, both hosts' frames
