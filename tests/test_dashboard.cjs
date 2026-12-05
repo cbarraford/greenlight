@@ -1255,21 +1255,27 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), wheeled, "folding lost the wheel's place");
     await p2.evaluate(([s, w]) => mc.update({...s, ts: w, pucks: s.pucks.map(p => ({...p, sig: p.sig + "w"}))}), [s, 521]);
     assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), wheeled, "a refresh lost the wheel's place");
-    await p2.hover(tog); assert.equal(await p2.getAttribute(tog, "title"), "Hide the log");
-    await p2.click(tog); assert.equal(await p2.getAttribute(tog, "title"), "Show the log", "folded, its tooltip still says Hide");
-    await p2.click(tog);
+    await p2.hover(".fstog span"); assert.equal(await p2.getAttribute(tog, "title"), "plan-c · Hide the log");
+    assert.equal(await p2.evaluate(() => document.querySelector(".fstog span").title), "", "the name's own tooltip hides the toggle's");
+    await p2.click(tog); assert.equal(await p2.getAttribute(tog, "title"), "plan-c · Show the log", "folded, its tooltip still says Hide");
+    await p2.click("#fs-close"); await p2.click(".fsrow[data-fs='plan-c']");  // folded, closed and picked again: its log from the top
+    assert.equal(await p2.getAttribute(tog, "aria-expanded"), "true");
+    assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), 0, "a pick reopened its log at the place kept through the fold");
     for (const w of [700, 480]) {  // narrow windows: still along the bottom, nothing runs past the edge
       await p2.setViewportSize({width: w, height: 640}); await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, w]);
       const [v2, l2] = [await box(".fsv", p2), await box(".fslog", p2)];
       assert.ok(Math.abs(l2.width - v2.width) < 1 && Math.abs(l2.y + l2.height - (v2.y + v2.height)) < 1, `at ${w}px the log isn't along the bottom`);
       assert.ok(await p2.evaluate(() => [".fsv", ".fslog", ".fsph"].every(q => { const e = document.querySelector(q); return e.scrollWidth <= e.clientWidth })), `at ${w}px it runs past the edge`);
     }
-    const long = "plan-c-" + "really-long-workspace-name-".repeat(5);  // a long name at the narrowest: its header cuts it, the actions stay in
-    await p2.evaluate(([s, n]) => mc.update({...s, ts: 600, pucks: s.pucks.map(p => p.name === "plan-c" ? {...p, name: n, sig: p.sig + "n"} : p)}), [s, long]);
+    const long = "plan-c-" + "really-long-workspace-name-".repeat(5);  // a long name at the narrowest, both rails out: its header cuts it, the actions stay in
+    await p2.evaluate(([s, n]) => mc.update({...s, ts: 600, pucks: [...s.pucks.map(p => p.name === "plan-c" ? {...p, name: n, sig: p.sig + "n"} : p), {...s.pucks[1], name: "parked-one", hidden: true, sig: "parked"}]}), [s, long]);
+    assert.ok(await p2.evaluate(() => document.body.matches(".hasdock.haspark")), "the rails aren't both out");
     await p2.click(`.fsrow[data-fs='${long}']`);
     assert.equal(await p2.textContent(".fslog h3"), long);
     assert.ok(await p2.evaluate(() => { const ph = document.querySelector(".fsph"), b = ph.getBoundingClientRect(), t = document.querySelector(".fstog span");
       return ph.scrollWidth <= ph.clientWidth && t.scrollWidth > t.clientWidth && ["#fs-pret", "#fs-close"].every(q => document.querySelector(q).getBoundingClientRect().right <= b.right + 1) }), "a long name pushes the log's header past its edge, or isn't cut");
+    await p2.click("#fs-close");  // a real click at its centre: not under the dock, not squeezed
+    assert.equal(await p2.textContent(".fslog h3"), "Chief's moves", "the close button can't be clicked beside a long name");
     assert.deepEqual(p2._errs, []);
   } finally { await p2.close() }
 });

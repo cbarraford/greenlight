@@ -897,7 +897,6 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=10)
         assert ui1.native_click("dashboard", "#bar .seg button[data-view=fullsend]")["ok"]
         ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
-        fs_click(ui1, False)  # an earlier run's fold: start open
         for look in ("light", "dark"):
             ui1.action("setAppearance", mode=look)
             time.sleep(0.4)
@@ -906,9 +905,6 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                 shot = shot_dir / f"fullsend-panel-{'folded' if folded else 'open'}-{look}.png"
                 assert ui1.screenshot(shot, window="dashboard")["ok"]
                 assert_png(shot)
-        ui1.action("setAppearance", mode="system")
-        fs_click(ui1, False)
-        fs_click(ui1, True)
         assert ui1.state()["keys"] == "page"
         print("ok  real clicks open and fold Full send's log")
 
@@ -935,9 +931,9 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         print("ok  refresh in Full send with the keys in the composer: they stay there")
 
         press(ui1, "keys")
-        ui1.eval("dashboard", "(() => { document.querySelector('.fsv').__old = 1; return true })()")
+        ui1.eval("dashboard", "(() => { window.__old = 1; return true })()")  # on window, not .fsv: only a reload clears it, never a re-render
         press(ui1, "reload")  # ⌘R: Window › Reload Dashboard
-        ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog') && !document.querySelector('.fsv').__old)", timeout=15)
+        ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog') && !window.__old)", timeout=15)
         assert fs_folded(ui1) is True, "a reload opened the folded log"
         print("ok  ⌘R reloads Center on Full send with the log still folded")
         fs_click(ui1, False)

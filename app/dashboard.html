@@ -556,10 +556,9 @@ main.fsmode{overflow:hidden}
 .fsempty p{margin:0;max-width:44ch;font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 .fsempty .btn{margin-top:var(--sp-2)}
 .fslog{flex-shrink:0;height:clamp(200px,50%,560px);min-height:0;display:flex;flex-direction:column;background:var(--ds-bg-surface);border-top:1px solid var(--ds-border-subtle)}
-.fslog.shut{height:auto}  /* collapsed: its header bar alone */
-.fslb[hidden]{display:none} .fslb{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--sp-3)}
-.fsph{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ds-layout-bar-height);padding:0 var(--sp-2) 0 var(--sp-3)}
-.fsph h3{flex-shrink:0;max-width:50%;margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
+.fslog:has(> .fspb[hidden]){height:auto}  /* folded: its header bar alone */
+.fsph{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--ds-layout-bar-height);padding:0 var(--sp-2) 0 var(--sp-3)} .fsph>.btn{flex-shrink:0}  /* narrow, the name gives way: the actions keep their size */
+.fsph h3{min-width:0;max-width:50%;margin:0;font:var(--ds-type-title-sm);color:var(--ds-fg-default)}
 .fstog{display:flex;align-items:center;gap:var(--sp-1);max-width:100%;height:var(--ds-layout-control-height-md);padding:0 var(--sp-2) 0 var(--sp-1);border:0;border-radius:var(--ds-radius-sm);background:none;font:inherit;color:inherit;cursor:default}
 .fstog:hover{background:var(--ds-element-hover)} .fstog:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .fstog .ic{flex-shrink:0;color:var(--ds-fg-muted)} .fstog span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -572,7 +571,7 @@ main.fsmode{overflow:hidden}
 .fstile .v{font:var(--ds-type-title-sm);color:var(--ds-fg-default);font-variant-numeric:tabular-nums;white-space:nowrap}
 .fstile .k{font:var(--ds-type-caption);color:var(--ds-fg-muted)}
 .fskept{margin:calc(-1 * var(--sp-2)) 0 0;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
-.fspb{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-3);padding:0 var(--sp-4) var(--sp-4)}  /* a picked workspace's question, stats and filter scroll with its log: the panel is short */
+.fspb[hidden]{display:none} .fspb{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp-3);padding:0 var(--sp-4) var(--sp-4)}  /* a picked workspace's question, stats and filter scroll with its log: the panel is short */
 .fsfeed{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--sp-3)}
 .fse{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:var(--sp-2);align-items:start}
 .fse .fsg{display:flex;color:var(--ds-fg-muted)} .fse .fsg svg{animation:none}  /* a past dispatch: the working glyph, still */ .fse.err .fsg{color:var(--ds-status-crashed-fg)}
@@ -2362,7 +2361,7 @@ function fsEntry(e, ws){  // one line of a full-send log: what happened, who did
       meta.length || d ? h("div", {class: "fsm"}, meta.join(" · "), d && meta.length ? " · " : null, d ? h("span", {class: "fsdur"}, `took ${d}`) : null) : null),
     h("span", {class: "fswhen", title: num(e.ts) ? new Date(num(e.ts) * 1000).toLocaleString() : null}, when));
 }
-function fsSelect(name){ ui.fsSel = name; ui.fsLogOpen = true; localSet("fsLog", ""); renderMain(); document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true}) }
+function fsSelect(name){ ui.fsSel = name; ui.fsLogOpen = true; ui.fsPb = null; localSet("fsLog", ""); renderMain(); document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true}) }  // its log from the top, never a place kept through a fold (an open log's renderMain reads again)
 function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, class, label]
   if (asking(p) || p.state === "needs") return ["needs-fill", "needs", "Needs you"];
   if (p.state === "crashed") return ["crashed-fill", "crashed", "Crashed"];
@@ -2404,27 +2403,27 @@ function fsRow(p, primary){
       h("button", {type: "button", id: "fsret-" + cssId(p.name), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
         onclick: e => { e.stopPropagation(); fullSend([p.name], false) }}, icon("undo", 16))));
 }
+function fsTip(name, open){ return `${name} · ${open ? "Hide" : "Show"} the log` }
 function fsLogToggle(e){  // in place, not a re-render: the button keeps the keys, and the log its scroll
-  const log = e.currentTarget.closest(".fslog"), pb = log.querySelector(".fspb"), open = log.classList.contains("shut");
-  if (!open && pb) ui.fsPb = [log.closest(".fsv").dataset.k, pb.scrollTop];  // a hidden log reads 0: keep where it was
-  ui.fsLogOpen = open; localSet("fsLog", open ? "" : "0");
-  log.classList.toggle("shut", !open); log.querySelector(".fslb").hidden = !open;
-  e.currentTarget.setAttribute("aria-expanded", String(open)); e.currentTarget.title = open ? "Hide the log" : "Show the log"; e.currentTarget.querySelector(".ic").replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
-  if (open && pb && ui.fsPb && ui.fsPb[0] === log.closest(".fsv").dataset.k) pb.scrollTop = ui.fsPb[1];
+  const b = e.currentTarget, pb = document.getElementById("fslog-b"), k = b.closest(".fsv").dataset.k, open = pb.hidden;
+  if (!open) ui.fsPb = [k, pb.scrollTop];  // a hidden log reads 0: keep where it was
+  ui.fsLogOpen = open; localSet("fsLog", open ? "" : "0"); pb.hidden = !open;
+  b.setAttribute("aria-expanded", String(open)); b.title = fsTip(b.querySelector("span").textContent, open); b.querySelector(".ic").replaceWith(icon(open ? "chevron-down" : "chevron-up", 16));
+  if (open && ui.fsPb && ui.fsPb[0] === k) pb.scrollTop = ui.fsPb[1];
 }
-function fsLog(label, title, head, body){  // the panel along the bottom: a header bar that folds it away, then its body
+function fsLog(label, title, head, body){  // the panel along the bottom: a header bar that folds it away, then its log
   const open = ui.fsLogOpen;
-  return h("aside", {class: "fslog" + (open ? "" : " shut"), "aria-label": label},
+  return h("aside", {class: "fslog", "aria-label": label},
     h("div", {class: "fsph"}, h("h3", {}, h("button", {type: "button", id: "fs-logtog", class: "fstog", "aria-expanded": String(open), "aria-controls": "fslog-b",
-      title: open ? "Hide the log" : "Show the log", onclick: fsLogToggle}, icon(open ? "chevron-down" : "chevron-up", 16), h("span", {title}, title))), ...head),
-    h("div", {id: "fslog-b", class: "fslb", hidden: !open}, ...body));
+      title: fsTip(title, open), onclick: fsLogToggle}, icon(open ? "chevron-down" : "chevron-up", 16), h("span", {}, title))), ...head),
+    h("div", {id: "fslog-b", class: "fspb", hidden: !open}, ...body));
 }
 function fsPanel(all){  // the selected workspace's log, or Chief's latest moves across all of them
   const p = ui.fsSel && all.find(x => x.name === ui.fsSel);
   if (!p) {
     const feed = newest(all.flatMap(x => arr(x.activity).map(e => e && typeof e === "object" ? {...e, ws: x.name} : null))).slice(0, 12);
     return fsLog("Chief's moves", "Chief's moves", [h("span", {class: "muted"}, "The latest across every workspace in full send")],
-      [h("div", {class: "fspb"}, activityLogEl(null, {items: feed, rich: true, ws: true, label: "Chief's moves", empty: "Nothing yet. Chief's moves show up here as it works."}))]);
+      [activityLogEl(null, {items: feed, rich: true, ws: true, label: "Chief's moves", empty: "Nothing yet. Chief's moves show up here as it works."})]);
   }
   const acts = arr(p.activity).filter(e => e && typeof e === "object"), of = k => acts.filter(e => e.kind === k);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
@@ -2435,14 +2434,14 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false)}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))], [
-    h("div", {class: "fspb"}, ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
+    ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
       h("div", {class: "fsstat"}, h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
           tile("Chief's calls", String(of("decided").length)), tile("Retries", String(of("attempt").length))),
         h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
           h("button", {type: "button", id: "fsf-" + k, "aria-pressed": String(f === k), "data-f": k, onclick: () => { ui.fsFilter = k; renderMain() }}, t))))),
       arr(p.activity).length >= FS_KEPT ? h("p", {class: "fskept"}, `From the last ${FS_KEPT} moves`) : null,  // the host keeps that many: older ones aren't counted
       activityLogEl(p, {items: newest(acts.filter(FS_FILTER[f][1])), rich: true, label: `${p.name} log`,
-        empty: f === "all" ? "Nothing yet. Chief's moves on this workspace show up here." : "Nothing of this kind yet."}))]);
+        empty: f === "all" ? "Nothing yet. Chief's moves on this workspace show up here." : "Nothing of this kind yet."})]);
 }
 function renderFullSend(main){
   const all = fsPucks(), ps = all.filter(matches), conf = fsConf(), merged = fsMergedToday(all);
@@ -4131,7 +4130,7 @@ function renderMain(){
   const keep = main.scrollTop, acardsEl = main.querySelector(".acards"), keepAgents = acardsEl ? acardsEl.scrollTop : 0, inner = [...main.querySelectorAll(".w-log")].map(e => e.scrollTop);  // a refresh rebuilds them at the top; keepAgents is the detached window's own scroll (the docked strip never scrolls)
   const fe = document.activeElement, fid = document.hasFocus() && fe && main.contains(fe) && fe.id, fsel = fid && [fe.selectionStart, fe.selectionEnd];
   const fname = !fid && fe && fe.matches && fe.matches(`#main :is(${NAV})`) && fe.dataset.name;  // j/k's ring: the same workspace after a refresh, focused or not (followUp rings it before Center is up)
-  const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fslog:not(.shut) .fspb");  // Full send: its table and log, as .w-log
+  const fsv = main.querySelector(".fsv"), fsKeep = fsv && {tw: fsv.querySelector(".fstw")?.scrollTop || 0}, fsPb = fsv?.querySelector(".fspb:not([hidden])");  // Full send: its table and log, as .w-log
   if (fsPb) ui.fsPb = [fsv.dataset.k, fsPb.scrollTop];  // a folded log keeps the place it was folded at
   main.replaceChildren(); main.classList.remove("ov", "fsmode"); main.style.overflowY = ""; ui.dk = {};
   document.body.classList.toggle("nohex", !shows("hex"));
