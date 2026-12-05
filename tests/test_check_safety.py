@@ -140,6 +140,13 @@ with mock.patch.object(run_py_tests.importlib.util, "find_spec", return_value=No
     probe.return_value = subprocess.CompletedProcess([], 1)  # not cached yet: fetch from PyPI as before
     assert "--offline" not in run_py_tests.pytest_cmd(["t.py"])
     run_py_tests.uv_cached.cache_clear()
+    probe.side_effect = subprocess.TimeoutExpired("uv", 60)  # a hung probe counts as not cached
+    assert run_py_tests.uv_cached(("--with", "pytest")) is False
+    run_py_tests.uv_cached.cache_clear()
+    probe.side_effect, probe.return_value = None, subprocess.CompletedProcess([], 0)
+    mypy = check_diff_quality._mypy_cmd(".", ["scripts/x.py"])  # check-diff's mypy goes offline the same way
+    assert mypy[:3] == ["uv", "run", "--offline"] and "mypy" in mypy and mypy[-1] == "scripts/x.py", mypy
+    run_py_tests.uv_cached.cache_clear()
 
 # 8. run_py_tests classifies and executes script, pytest, hybrid ('both'), syntax-error, and empty suites + coverage
 with tempfile.TemporaryDirectory() as td:
