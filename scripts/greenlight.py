@@ -2635,15 +2635,16 @@ def reply_ask(ag):
 
 
 def ask_para(said):
-    """The paragraph of a reply that asks, not a sign-off after it (else its last)."""
+    """The paragraph of a reply that asks, not a sign-off after it (else its last); its end, where the question is."""
     paras = [x.strip() for x in str(said or "").split("\n\n") if x.strip()]
-    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1] if paras else "")[:300]
+    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1] if paras else "")[-300:]
 
 
 def reply_asking(ag, q):
     """An agent that stopped on a reply asking q waits as a prompt would: its ask, tied to that reply (said_h) so the
     dashboard holds it until the agent says more."""
-    ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": ade_common.clean_prompt_str(q)[:200],
+    t = ade_common.clean_prompt_str(q)
+    ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": "…" + t[-199:] if len(t) > 200 else t,  # its end: the question
                                        "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
 
 
@@ -2660,7 +2661,7 @@ def agent_overlay(ws, terminals):
     if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
         reply_asking(ag, q)
         nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
-        remember_ask(ws.get("id"), q)
+        remember_ask(ws.get("id"), prompt_text(ag))
         return
     if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
         remember_ask(ws.get("id"), None)

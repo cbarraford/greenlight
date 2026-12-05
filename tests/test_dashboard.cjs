@@ -948,7 +948,7 @@ test("answer: Chat about this opens a chat in the answer box, keeps the sheet op
   assert.match(await page.textContent(".athread p:first-child"), /Tests stay as they are/, "its reply before the picker is in the thread");
   assert.ok(await page.$("#areply") && !(await page.isDisabled("#areply")), "you can keep chatting over the picker");
   await page.click(".aopts button:has-text('Port it')");
-  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "2"});
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "2", pick: true});
   await page.evaluate(() => window.mc.answered({name: "plan-a", ok: true}));
   assert.equal(await page.evaluate(() => ui.ask["plan-a"].chat), null, "an option ends the chat");
   assert.deepEqual(page._errs, []);
@@ -1279,6 +1279,30 @@ test("full send: its agent's question shows in the row with no last words, and i
   assert.equal(await page.locator(".fslog .fsask").count(), 0, "the question shows twice");
   await page.click("#fsans-plan-c");  // Answer still opens the sheet: then it's the one box, never two with the same ids
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
+});
+test("full send: a click is a pick, typed words aren't; a failed send keeps its error, and the sheet on another workspace is the one box", async page => {
+  const s = fsSnap(), q = "Which colour theme should the demo page use?";
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c'] .fsws");
+  await page.evaluate(q => mc.asked({name: "plan-c", kind: "menu", question: q, options: [{key: "1", label: "Light"}, {key: "2", label: "Dark"}]}), q);
+  await page.click(".fslog .fsans .aopts button:has-text('Dark')");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "2", pick: true}, "an option's key goes as a pick");
+  const asks = (await posts(page, "ask")).length;
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't showing that menu any more; answer it in words"}));
+  await page.evaluate(() => mc.update(window.__lastSnap || ui.snap));  // a later render
+  assert.match(await page.textContent(".fslog .fsans .ast.err"), /isn't showing that menu/, "the failed send's error was wiped");
+  assert.equal((await posts(page, "ask")).length, asks, "a failed answer refetched the question (the user's picks gone with it)");
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now
+  await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "3"}, "typed words are no pick");
+  const s2 = JSON.parse(JSON.stringify(s));  // plan-a's agent asks too: the sheet opens on it while plan-c stays selected
+  Object.assign(s2.pucks[0], {state: "needs", full_send: true, full_send_since: s2.pucks[2].full_send_since, agent: {...s2.pucks[0].agent, state: "waiting", last: "Ship it now?"}});
+  await page.evaluate(s => mc.update(s), s2);
+  await page.click("#fsans-plan-a");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+  assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
+  assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
 });
 test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
