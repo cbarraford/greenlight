@@ -365,10 +365,12 @@ def mark_untrusted_worktree(path: str) -> None:
         return
     canon = _canonical_path(path)
     branch = ade_common.git(canon, "symbolic-ref", "--short", "-q", "HEAD") if os.path.isdir(canon) else ""
-    key = f"branch.{branch}.{_UNTRUSTED_KEY}"
+    unflagged = None
     if branch:
-        ade_common.git(canon, "config", key, "true")  # returns "" on success and on failure alike: read it back below
-    flagged = not branch or ade_common.git(canon, "config", "--type=bool", "--get", key) == "true"
+        try:
+            flag_untrusted_branch(canon, branch)
+        except OSError as e:
+            unflagged = e
     ident = _worktree_identity(canon)
     entry: dict[str, Any] = {"state": "untrusted", "ts": int(time.time()), **(ident or {})}
     store = _own_worktrees_path()
@@ -376,8 +378,23 @@ def mark_untrusted_worktree(path: str) -> None:
         data = _prune_worktree_ledger(_load_worktree_ledger())
         data[canon] = entry
         _save_worktree_ledger(data)
-    if not flagged:
+    if unflagged:
+        raise unflagged
+
+
+def flag_untrusted_branch(repo: str, branch: str) -> None:
+    """Put the untrusted verdict on `branch`'s git config (it needn't exist yet: a create flags its branch first, so
+    one that fails partway can't leave it unflagged). Raises when it didn't stick (a held .git/config.lock)."""
+    key = f"branch.{branch}.{_UNTRUSTED_KEY}"
+    ade_common.git(repo, "config", key, "true")  # returns "" on success and on failure alike: read it back
+    if ade_common.git(repo, "config", "--type=bool", "--get", key) != "true":
         raise OSError(f"couldn't mark branch {branch} untrusted in its git config (is .git/config.lock held?)")
+
+
+def unflag_missing_branch(repo: str, branch: str) -> None:
+    """Undo flag_untrusted_branch when the create it guarded made no branch; a branch that exists keeps its flag."""
+    if not ade_common.git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
+        ade_common.git(repo, "config", "--unset", f"branch.{branch}.{_UNTRUSTED_KEY}")
 
 
 def unmark_own_worktree(path: str, *, snapshot: tuple[str, dict[str, int] | None] | None = None) -> None:

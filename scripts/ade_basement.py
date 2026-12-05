@@ -904,7 +904,18 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
         repo = named[0]
     if not (main := main_checkout(repo)):
         raise RuntimeError(f"not a git checkout: {repo}")
-    path = worktrunk.create(main, name, base)
+    # An untrusted verdict goes on the branch before it exists: a create that fails partway (Worktrunk under a held
+    # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
+    pre = not ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}") \
+        and harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
+    if pre:
+        harness.flag_untrusted_branch(main, name)
+    try:
+        path = worktrunk.create(main, name, base)
+    except Exception:
+        if pre:
+            harness.unflag_missing_branch(main, name)
+        raise
     remember(main)
     if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
         try:

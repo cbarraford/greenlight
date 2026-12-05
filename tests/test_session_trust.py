@@ -85,10 +85,10 @@ CODEX_REAL_TRUST = """\
 """.splitlines()
 
 
-def _git(cwd: Path, *args: str) -> str:
+def _git(cwd: Path, *args: str, check: bool = True) -> str:
     env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-    p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env)
+    p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=check, env=env)
     return p.stdout.strip()
 
 
@@ -353,6 +353,66 @@ class SessionTrustTests(unittest.TestCase):
         child = ade_basement.create(str(self.repo), "followup", "external-feature", "Fix it", hooks=False)["worktree"]["path"]
         self.assertTrue(harness.is_untrusted_checkout(child))
         self.assertEqual(harness.trust("codex", child), [])
+
+    def test_author_fork_adoption_under_config_lock_leaves_no_trusted_descendant(self) -> None:
+        # The verifier's repro: real git and adopt.create with a local origin. Worktrunk's `git worktree add -b` from a
+        # remote branch makes the branch, then can't write its upstream under a held .git/config.lock, and fails
+        origin = self.tmp / "origin.git"
+        _git(self.tmp, "init", "-q", "--bare", str(origin))
+        _git(self.repo, "remote", "set-url", "origin", str(origin))
+        _git(self.repo, "push", "-q", "origin", "main", "main:feature-from-fork")
+        fork = {"role": "author", "iid": 1, "title": "Fork", "source_branch": "feature-from-fork",
+                "repo": {"id": str(self.repo), "path": str(self.repo)}, "forge": "github", "fork": True}
+        lock = self.repo / ".git" / "config.lock"
+
+        def leftover_child(name: str) -> str:
+            self.assertEqual(_git(self.repo, "branch", "--list", "feature-from-fork").strip(), "feature-from-fork")
+            self.assertNotIn("[feature-from-fork]", _git(self.repo, "worktree", "list"))
+            out = ade_basement.create(str(self.repo), name, "feature-from-fork", "Fix it", hooks=False)
+            return out["worktree"]["path"]
+
+        # 1. Lock held from the start: the branch flag goes on first, so adoption fails before anything is created
+        lock.write_text("")
+        with self.assertRaises(OSError):
+            adopt.create(fork)
+        lock.unlink()
+        self.assertEqual(_git(self.repo, "branch", "--list", "feature-from-fork"), "")
+        self.assertNotIn("feature-from-fork", _git(self.repo, "worktree", "list"))
+
+        # 2. The lock arrives after the flag, inside Worktrunk: the branch it leaves behind is already flagged
+        locking_wt = self.home / "locking-wt"
+        locking_wt.write_text(f"#!/bin/sh\n[ \"$3\" = switch ] && : > '{lock}'\n"  # git's default autoSetupMerge, whatever ~/.gitconfig says
+                              f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.autoSetupMerge GIT_CONFIG_VALUE_0=true exec '{self.fake_wt}' \"$@\"\n")
+        locking_wt.chmod(0o755)
+        with mock.patch.dict(os.environ, {"WORKTRUNK_BIN": str(locking_wt)}), self.assertRaises(RuntimeError):
+            adopt.create(fork)
+        lock.unlink()
+        child = leftover_child("fork-child-2")
+        self.assertTrue(harness.is_untrusted_checkout(child))
+        self.assertEqual(harness.trust("codex", child), [])
+        self.cfg["harnesses"] = {"codex": {"bypass": True}}
+        self.assertEqual(harness.trust("codex", child), [])
+        self.cfg["harnesses"] = {}
+
+        # 3. A create that fails without making the branch takes its flag back; an existing own branch is untouched
+        _git(self.repo, "worktree", "remove", "--force", child)
+        _git(self.repo, "branch", "-D", "fork-child-2", "feature-from-fork")
+        with mock.patch.object(greenlight, "orca", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            adopt.create(fork)
+        self.assertEqual(_git(self.repo, "config", "--get-regexp", "greenlightUntrusted", check=False), "")
+        # A flagged branch adoption clears (an ancestor of the new base) and restores after a failure keeps its flag,
+        # even when the lock lands before the create can flag it again
+        _git(self.repo, "branch", "feature-from-fork", "main")
+        _git(self.repo, "config", "branch.feature-from-fork.greenlightUntrusted", "true")
+        with mock.patch.object(harness, "flag_untrusted_branch", side_effect=OSError("locked")), self.assertRaises(OSError):
+            adopt.create(fork)
+        self.assertEqual(_git(self.repo, "rev-parse", "feature-from-fork"), self.sha)
+        self.assertTrue(harness.trust("codex", leftover_child("fork-child-3")) == [])
+        _git(self.repo, "branch", "keep-me", "main")
+        with self.assertRaises(RuntimeError):
+            ade_basement.create(str(self.repo), "keep-me", self.sha, "Try the fork", hooks=False)
+        self.assertEqual(_git(self.repo, "rev-parse", "keep-me"), self.sha)
+        self.assertEqual(_git(self.repo, "config", "--get", "branch.keep-me.greenlightUntrusted", check=False), "")
 
     def test_gemini_interactive_skip_trust_gating(self) -> None:
         own_wt = ade_basement.create(str(self.repo), "gem-own", "origin/main", "Own work", hooks=False)["worktree"]["path"]

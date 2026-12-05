@@ -396,7 +396,8 @@ def _prepare_branch(path, want, base):
     anc = subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", old_sha, base],
                          capture_output=True, text=True, timeout=60)
     if anc.returncode == 0:
-        subprocess.run(["git", "-C", path, "branch", "-D", "--", want],
+        # update-ref, not `branch -D`: the branch's config (its greenlightUntrusted flag) stays for the restore
+        subprocess.run(["git", "-C", path, "update-ref", "-d", f"refs/heads/{want}", old_sha],
                        capture_output=True, text=True, timeout=60, check=True)
         return want, old_sha
     n = 2
@@ -429,6 +430,8 @@ def ensure_branch(path, want, upstream=None):
 
 
 def create(c):
+    import harness  # noqa: PLC0415
+
     path = c["repo"]["path"]
     tmp_ref = None
     try:
@@ -445,9 +448,16 @@ def create(c):
             git(path, "fetch", "--", "origin", f"+{head}:{tmp_ref}")
             base = git(path, "rev-parse", tmp_ref)
         create_name, restore_sha = _prepare_branch(path, want, base)
+        untrusted = c["role"] != "author" or c.get("fork")
+        flagged = False
         try:
+            if untrusted and os.path.isdir(path) and not _ref_sha(path, create_name):  # flag first: a partial create can't leave it bare
+                harness.flag_untrusted_branch(path, create_name)
+                flagged = True
             res = greenlight.orca(*create_args(c, base, name=create_name))
         except Exception:
+            if flagged and not restore_sha:
+                harness.unflag_missing_branch(path, create_name)
             if restore_sha:
                 subprocess.run(["git", "-C", path, "branch", "--", want, restore_sha],
                                capture_output=True, text=True, timeout=60)
@@ -456,9 +466,7 @@ def create(c):
         if tmp_ref:
             git(path, "update-ref", "-d", tmp_ref, check=False)
     wt = (res.get("worktree") or res)
-    if wt.get("path") and (c["role"] != "author" or c.get("fork")):
-        import harness  # noqa: PLC0415
-
+    if wt.get("path") and untrusted:
         harness.mark_untrusted_worktree(wt["path"])
     branch = ensure_branch(wt["path"], want, upstream) if wt.get("path") else None
     return {"path": wt.get("path"), "branch": branch, **({"setup_error": str(res["error"])[-300:]} if res.get("error") else {})}
