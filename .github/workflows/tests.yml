@@ -137,7 +137,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.app == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS"]') || 'macos-latest' }}
-    timeout-minutes: 10  # ~3 min when healthy; a hung audio/UI test must not hold the only macOS runner
+    timeout-minutes: 13  # ~8 min when healthy; a hung audio/UI test must not hold the only macOS runner
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Typecheck & compile Swift sources
@@ -171,7 +171,7 @@ jobs:
           "$RUNNER_TEMP/Greenlight-ci" --vimtest
           "$RUNNER_TEMP/Greenlight-ci" --attachtest
       - name: Run parallel background macOS --uitest E2E suite
-        timeout-minutes: 5
+        timeout-minutes: 7  # ~4.5 min when healthy
         run: |
           if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! command -v tmux >/dev/null 2>&1; then brew install tmux; fi
           command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path); install it on the host, CI does not"; exit 1; }

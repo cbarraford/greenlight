@@ -1195,6 +1195,90 @@ test("full send: a selected row shows its log, with times, models and how sure C
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["off", "plan-c"]]);
 });
+test("full send: Chief's moves sit in a panel along the bottom that folds to its header bar, kept across a refresh and a reload", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap();
+  s.pucks[2].activity = Array.from({length: 12}, (_, k) => ({ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}));
+  await page.setViewportSize({width: 1300, height: 560});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const box = (sel, pg = page) => pg.evaluate(q => { const r = document.querySelector(q)?.getBoundingClientRect(); return r && {x: r.x, y: r.y, width: r.width, height: r.height} }, sel);  // in one go: a resize re-renders 60 ms later, and a locator box can land between
+  const [v, m, l] = [await box(".fsv"), await box(".fsmain"), await box(".fslog")];
+  assert.ok(Math.abs(l.width - v.width) < 1 && Math.abs(m.width - v.width) < 1, "the rows and the log don't each take the whole width");
+  assert.ok(l.y >= m.y + m.height - 1 && Math.abs(l.y + l.height - (v.y + v.height)) < 1, "the log isn't along the bottom");
+  const tog = "#fs-logtog";
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "true", "open by default");
+  assert.equal(await page.getAttribute(tog, "aria-controls"), "fslog-b");
+  assert.ok(await page.evaluate(() => document.querySelector(".fspb").clientHeight) > 40, "the open log has no room");
+  await page.evaluate(() => { document.querySelector(".fspb").scrollTop = 60 });
+  await page.click(tog);  // fold it
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "false");
+  assert.ok(await page.locator("#fslog-b").isHidden(), "folded, the body still shows");
+  assert.equal(await page.evaluate(() => localStorage.getItem("fsLog")), "0");
+  const shut = await box(".fslog");
+  assert.ok(shut.height <= 48, `folded, it's more than its header bar (${shut.height}px)`);
+  assert.ok((await box(".fsmain")).height > m.height + 100, "the rows didn't take the room the log gave up");
+  assert.equal(await page.textContent(".fslog h3"), "Chief's moves", "folded, the header bar lost its title");
+  await page.evaluate(s => mc.update({...s, ts: 9, pucks: s.pucks.map(p => ({...p, sig: p.sig + "x"}))}), s);  // a refresh while folded
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "false", "a refresh opened it");
+  assert.ok(await page.locator("#fslog-b").isHidden());
+  await page.focus(tog); await page.keyboard.press("Enter");  // the keyboard opens it again, at the place it was folded
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "true");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-logtog", "the toggle lost the keys");
+  assert.equal(await page.evaluate(() => localStorage.getItem("fsLog")), "");
+  assert.equal(await page.evaluate(() => document.querySelector(".fspb").scrollTop), 60, "opening it lost the log's place");
+  await page.evaluate(() => { document.querySelector(".fspb").scrollTop = 30 });
+  await page.evaluate(s => mc.update({...s, ts: 10, pucks: s.pucks.map(p => ({...p, sig: p.sig + "y"}))}), s);  // a refresh while open
+  assert.equal(await page.evaluate(() => document.querySelector(".fspb").scrollTop), 30, "a refresh lost the open log's place");
+  await page.keyboard.press(" ");  // Space folds it, and the keys stay on the toggle
+  assert.equal(await page.getAttribute(tog, "aria-expanded"), "false");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-logtog");
+  const p2 = await boot(page.context().browser(), {view: "fullsend", fsLog: "0"});  // a reload keeps it folded
+  try {
+    await p2.evaluate(s => mc.update(s), s);
+    assert.equal(await p2.getAttribute(tog, "aria-expanded"), "false", "a reload opened it");
+    assert.ok(await p2.locator("#fslog-b").isHidden());
+    await p2.click(".fsrow[data-fs='plan-c']");  // a row opens its log, folded or not
+    assert.equal(await p2.textContent(".fslog h3"), "plan-c");
+    assert.equal(await p2.getAttribute(tog, "aria-expanded"), "true", "picking a row left its log folded");
+    assert.equal(await p2.evaluate(() => localStorage.getItem("fsLog")), "");
+    await p2.setViewportSize({width: 1280, height: 520});  // the app's shortest window: a picked log's stats and filter scroll with it, never starving it
+    await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, 520]);
+    assert.ok(await p2.evaluate(() => document.querySelector(".fspb").clientHeight) >= 160, "the picked log has no room for its entries");
+    assert.equal(await p2.locator(".fspb .fsstat .fsfilt").count(), 1, "the stats and filter sit above the log's scroll");
+    await p2.waitForTimeout(150);  // the resize's re-render (60 ms) first: a wheel before it scrolls a log that's then swapped out
+    const pbBox = await box(".fspb", p2); await p2.mouse.move(pbBox.x + pbBox.width / 2, pbBox.y + pbBox.height / 2);
+    for (let i = 0; i < 40 && await p2.evaluate(() => { const pb = document.querySelector(".fspb"); return pb.scrollTop + pb.clientHeight < pb.scrollHeight - 1 }); i++) {
+      await p2.mouse.wheel(0, 120); await p2.waitForTimeout(30);  // the user's wheel, down to the oldest move
+    }
+    assert.ok(await p2.evaluate(() => { const pb = document.querySelector(".fspb"), b = pb.getBoundingClientRect(), l = [...document.querySelectorAll(".fspb .fse")].pop().getBoundingClientRect(); return pb.scrollTop > 0 && l.bottom <= b.bottom + 1 && l.top >= b.top }), "the wheel can't reach the oldest move");
+    const wheeled = await p2.evaluate(() => document.querySelector(".fspb").scrollTop);
+    await p2.click(tog); await p2.click(tog);  // fold and open it again by mouse: back where the wheel left it
+    assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), wheeled, "folding lost the wheel's place");
+    await p2.evaluate(([s, w]) => mc.update({...s, ts: w, pucks: s.pucks.map(p => ({...p, sig: p.sig + "w"}))}), [s, 521]);
+    assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), wheeled, "a refresh lost the wheel's place");
+    await p2.hover(".fstog span"); assert.equal(await p2.getAttribute(tog, "title"), "plan-c · Hide the log");
+    assert.equal(await p2.evaluate(() => document.querySelector(".fstog span").title), "", "the name's own tooltip hides the toggle's");
+    await p2.click(tog); assert.equal(await p2.getAttribute(tog, "title"), "plan-c · Show the log", "folded, its tooltip still says Hide");
+    await p2.click("#fs-close"); await p2.click(".fsrow[data-fs='plan-c']");  // folded, closed and picked again: its log from the top
+    assert.equal(await p2.getAttribute(tog, "aria-expanded"), "true");
+    assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), 0, "a pick reopened its log at the place kept through the fold");
+    for (const w of [700, 480]) {  // narrow windows: still along the bottom, nothing runs past the edge
+      await p2.setViewportSize({width: w, height: 640}); await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, w]);
+      const [v2, l2] = [await box(".fsv", p2), await box(".fslog", p2)];
+      assert.ok(Math.abs(l2.width - v2.width) < 1 && Math.abs(l2.y + l2.height - (v2.y + v2.height)) < 1, `at ${w}px the log isn't along the bottom`);
+      assert.ok(await p2.evaluate(() => [".fsv", ".fslog", ".fsph"].every(q => { const e = document.querySelector(q); return e.scrollWidth <= e.clientWidth })), `at ${w}px it runs past the edge`);
+    }
+    const long = "plan-c-" + "really-long-workspace-name-".repeat(5);  // a long name at the narrowest, both rails out: its header cuts it, the actions stay in
+    await p2.evaluate(([s, n]) => mc.update({...s, ts: 600, pucks: [...s.pucks.map(p => p.name === "plan-c" ? {...p, name: n, sig: p.sig + "n"} : p), {...s.pucks[1], name: "parked-one", hidden: true, sig: "parked"}]}), [s, long]);
+    assert.ok(await p2.evaluate(() => document.body.matches(".hasdock.haspark")), "the rails aren't both out");
+    await p2.click(`.fsrow[data-fs='${long}']`);
+    assert.equal(await p2.textContent(".fslog h3"), long);
+    assert.ok(await p2.evaluate(() => { const ph = document.querySelector(".fsph"), b = ph.getBoundingClientRect(), t = document.querySelector(".fstog span");
+      return ph.scrollWidth <= ph.clientWidth && t.scrollWidth > t.clientWidth && ["#fs-pret", "#fs-close"].every(q => document.querySelector(q).getBoundingClientRect().right <= b.right + 1) }), "a long name pushes the log's header past its edge, or isn't cut");
+    await p2.click("#fs-close");  // a real click at its centre: not under the dock, not squeezed
+    assert.equal(await p2.textContent(".fslog h3"), "Chief's moves", "the close button can't be clicked beside a long name");
+    assert.deepEqual(p2._errs, []);
+  } finally { await p2.close() }
+});
 test("full send: when Chief stops to ask, the segment shows the needs badge and the row's Answer opens the answer sheet", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "needs"}); Object.assign(s.pucks[2].agent, {state: "waiting", last: "Rebase or merge main?"});

@@ -1359,13 +1359,14 @@ def _reap_session_processes(root_dir: Path, pgid: int | None = None) -> None:
 class UITestSession:
     """Context manager for an isolated background Greenlight --uitest instance."""
 
-    def __init__(self, fixture="default", binary=None, timeout=20.0, record_trace=True, keep_defaults=False, server=False):
+    def __init__(self, fixture="default", binary=None, timeout=20.0, record_trace=True, keep_defaults=False, server=False, args=()):
         if server and fixture != "dual-host":
             raise ValueError("server=True needs the dual-host fixture (its remote is the server)")
         self.fixture = fixture
         # server: greenlight runs on the fixture's remote (GREENLIGHT_HOST, through its offline ssh shim) and this Mac rides
         # beside it, as a Mac set up with a server does: both hosts' streams and trees
         self.server = server
+        self.args = list(args)  # extra launch arguments: ["-AppleKeyboardUIMode", "2"] is Full Keyboard Access (Tab reaches buttons)
         self.binary = Path(binary) if binary else None
         self.timeout = timeout
         self.record_trace = record_trace
@@ -1487,7 +1488,7 @@ class UITestSession:
         log = open(self.root / "app.log", "ab")  # noqa: SIM115 -- the app's stdout for its whole run; _quit() closes it
         self._log: Any = log
         self.proc = subprocess.Popen(
-            [str(binary), "--uitest", "--uitest-socket", str(self.socket_path)],
+            [str(binary), "--uitest", "--uitest-socket", str(self.socket_path), *self.args],
             env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
         deadline = time.time() + self.timeout
