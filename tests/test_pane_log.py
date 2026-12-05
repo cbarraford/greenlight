@@ -23,7 +23,7 @@ import pane_log
 def test_valid_session_rejects_unsafe_names():
     assert pane_log.valid_session("mc-abc123") == "mc-abc123"
     assert pane_log.valid_session("sess_1.test") == "sess_1.test"
-    for bad in ("", ".", "..", ".hidden", "a..b", "a/b", "a b", "s;rm", "x" * 200):
+    for bad in ("", ".", "..", ".hidden", "-evil", "a..b", "a/b", "a b", "s;rm", "x" * 200):
         with pytest.raises(ValueError):
             pane_log.valid_session(bad)
 

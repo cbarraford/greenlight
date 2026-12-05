@@ -94,7 +94,7 @@ def default_log_dir(home: Path | str | None = None) -> Path:
 
 
 def valid_session(name: str) -> str:
-    if not name or name.startswith(".") or ".." in name or not SESSION_RE.fullmatch(name):
+    if not name or name[0] in ".-" or ".." in name or not SESSION_RE.fullmatch(name):
         raise ValueError(f"invalid session name: {name!r}")
     return name
 
