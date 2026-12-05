@@ -1032,6 +1032,18 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
         assert t2["asks"] == t["asks"], f"the metrics ask came with a fetch: {t2}"
         print("ok  one feed: the bridges' metrics are asked for on the tick, no trees fetch needed")
 
+        # ordered by when each was listed (listedAt, the host's clock), not by when it landed: an older listing landing second
+        # (a slow frame after a tree op's fetch) never replaces the newer one, so its missing workspace can't close a tab
+        now = time.time()
+        assert ui1.action("frame", server=True, mark="listed-new", listedAt=now - 1)["ok"]
+        settle("the newer listing is the sidebar", lambda x: x["mark"] == "listed-new")
+        assert ui1.action("frame", server=True, mark="listed-old", listedAt=now - 5)["ok"]
+        time.sleep(0.5)
+        assert trees()["mark"] == "listed-new", f"an older listing landing second replaced the newer one: {trees()}"
+        assert ui1.action("frame", server=True, mark="listed-newer", listedAt=now)["ok"]  # control: a newer one is taken
+        settle("a newer listing replaces it", lambda x: x["mark"] == "listed-newer")
+        print("ok  one feed: an older listing landing second never replaces the newer one (listedAt)")
+
         assert ui1.action("frame", server=False, mark="mac")["ok"]
         t = settle("the Mac's frame lands", lambda x: x["localStreamAge"] < 2)
         assert t["mark"] != "mac", f"a Mac frame replaced the sidebar on a host that lists only itself: {t}"
@@ -1074,6 +1086,11 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     ui.wait_for("terminal", f"(t => {json.dumps([n.replace('-', ' ') for n in names.values()])}.every(n => t.includes(n)))({side})",
                 timeout=20)
     print("ok  two hosts: the server's and the Mac's streams run at once; Center and the Basement show both hosts' workspaces")
+    # the Basement's first pane is on the server: it runs through the fixture's ssh shim (sshBin), never a real ssh on this Mac
+    exes = wait_state(ui, lambda st: st["ptyExes"], "the Basement's first pane is open", 20)["ptyExes"]
+    shim = os.path.realpath(ui.root / "bin" / "ssh")  # the session's GREENLIGHT_SSH_BIN
+    assert "/usr/bin/ssh" not in exes and shim in {os.path.realpath(e) for e in exes}, f"a pane outside the fixture's shim: {exes}"
+    print("ok  two hosts: the Basement's server pane runs through the fixture's ssh shim, never the real ssh")
 
     # The tick fetches once the sidebar is 30 s stale (the Basement up): with the last fetch 40 s ago, both hosts' frames
     # must keep it fresh. Read at once: a rescan's end may ask for a list of its own at any time (its own trigger).

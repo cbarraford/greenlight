@@ -336,7 +336,7 @@ final class UITestServer {
                               "metricsAsks": app.metricsAsks, "rescanning": app.rescanning, "macSide": macSide, "macStreaming": app.localDashProc?.isRunning ?? false,
                               "hosts": Array(Set((app.lastTreesObj?["trees"] as? [[String: Any]] ?? []).compactMap { $0["_runHost"] as? String })).sorted()] as [String: Any],
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
-                    "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over
+                    "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown, "ptyExes": Set(app.ptys.values.map(\.exe)).sorted(),  // who has Center's keys (natively); how often show() handed them over
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
@@ -485,6 +485,7 @@ final class UITestServer {
                 // last published trees (marked M, listOk) and no snapshot (an error line: Center's pucks stay)
                 var b = app.lastTreesObj ?? ["trees": []]
                 b["panes"] = nil; b["pane_events"] = nil; b["listOk"] = true; b["uitestMark"] = req["mark"] as? String ?? ""
+                if let at = req["listedAt"] as? Double { b["listedAt"] = at }  // --listedAt T: when its host listed it (newerTrees)
                 let line = (try? JSONSerialization.data(withJSONObject: ["error": "uitest", "basement": b])).map { String(decoding: $0, as: UTF8.self) } ?? ""
                 app.dashFrame(line, server: req["server"] as? Bool ?? true)
                 done(["ok": !line.isEmpty])

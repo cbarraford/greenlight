@@ -399,18 +399,20 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         func paths(_ o: [String: Any]?) -> [String] { ((o?["trees"] as? [[String: Any]]) ?? []).compactMap { $0["path"] as? String } }
         func parse(_ j: String) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: Data(j.utf8))) as? [String: Any]) ?? [:] }
         func splits(_ o: [String: Any]?) -> Int { (o?["pane_events"] as? [[String: Any]])?.count ?? 0 }
-        let lateFrame = afterFetch(cur, out: older, frameNewer: true), slowList = afterFetch(cur, out: older, frameNewer: false)
-        let fresh = afterFetch(cur, out: newer, frameNewer: false), failed = afterFetch(cur, out: "Traceback", frameNewer: false)
-        let failedLate = afterFetch(cur, out: "", frameNewer: true)
+        let lateFrame = afterFetch(cur, got: parse(older), frameNewer: true), slowList = afterFetch(cur, got: parse(older), frameNewer: false)
+        let postOp = afterFetch(cur, got: parse(newer), frameNewer: true)  // a tree op's fetch listed after a frame that landed first
+        let failed = afterFetch(cur, got: parsedTrees("Traceback"), frameNewer: false), failedLate = afterFetch(cur, got: parsedTrees(""), frameNewer: true)
         let olderFrame = newerTrees(parse(older), over: cur), newerFrame = newerTrees(parse(newer), over: cur)
         check("config: afterFetch/newerTrees keep the newest listing, mark a failed fetch stale and deliver a dropped payload's splits",
-              paths(lateFrame) == ["/w/a", "/w/new"] && splits(lateFrame) == 1  // a frame landed mid-fetch: its listing, the fetch's splits
-              && paths(slowList) == ["/w/a", "/w/new"] && splits(slowList) == 1  // listed before the current one, landed after it
-              && paths(fresh) == ["/w/a"] && failed?["listOk"] as? Bool == false && paths(failed) == ["/w/a", "/w/new"]
+              paths(lateFrame) == ["/w/a", "/w/new"] && splits(lateFrame) == 1  // listed before the frame: the frame's, the fetch's splits
+              && paths(slowList) == ["/w/a", "/w/new"] && splits(slowList) == 1
+              && paths(postOp) == ["/w/a"]  // listed after it: the fetch's, however they landed
+              && failed?["listOk"] as? Bool == false && paths(failed) == ["/w/a", "/w/new"]
               && failedLate?["listOk"] as? Bool == true  // a failure after a newer frame leaves the frame's listing as it was
               && paths(olderFrame) == ["/w/a", "/w/new"] && splits(olderFrame) == 1 && paths(newerFrame) == ["/w/a"]
               && paths(newerTrees(["trees": [], "listedAt": 50], over: cur)) == []  // its clock stepped back a minute: taken, never frozen
-              && paths(afterFetch(cur, out: legacy, frameNewer: false)) == [] && afterFetch(nil, out: "x", frameNewer: false) == nil)
+              && paths(afterFetch(cur, got: parse(legacy), frameNewer: true)) == [] && afterFetch(nil, got: nil, frameNewer: false) == nil
+              && parsedTrees(#"{"trees": []}"#) != nil && parsedTrees("[1]") == nil)
     }
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil

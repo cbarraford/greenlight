@@ -213,7 +213,7 @@ final class FloatHost<V: View>: NSHostingView<V> {
 
 /// A pseudo-terminal child process, for the T orb's terminal.
 final class Pty {
-    private(set) var pid: pid_t = 0
+    private(set) var pid: pid_t = 0, exe = ""  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
     private var fd: Int32 = -1, src: DispatchSourceRead?
     private let writeQ = DispatchQueue(label: "greenlight.pty.write")
     var onOutput: (Data) -> Void = { _ in }
@@ -236,6 +236,7 @@ final class Pty {
     /// Runs `exe` directly on a pseudo-terminal without wrapping in a login shell.
     func start(cols: Int, rows: Int, exe: String, args: [String], cwd: String? = nil, argv0: String? = nil) {
         guard pid == 0 else { return }
+        self.exe = exe
         let dir = cwd ?? NSHomeDirectory()
         let env = Self.ptyEnv()
         // Everything the child needs is built before the fork: after it, the child only chdirs and execs (async-signal-safe).
@@ -3575,8 +3576,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let self else { return }
             self.treesProc = nil
             self.initialServerTreesDone = true
-            // a frame landed meanwhile: newer than this listing (or, by ~1 s, one taken just before a tree op: the next frame has it, 5 s on)
-            self.serverTreesObj = afterFetch(self.serverTreesObj, out: out, frameNewer: self.streamTreesAt > started)
+            self.serverTreesObj = afterFetch(self.serverTreesObj, got: parsedTrees(out), frameNewer: self.streamTreesAt > started)
             self.publishTrees()
             if self.treesAgain { self.treesAgain = false; self.pushTrees() }
         })
@@ -3586,7 +3586,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 guard let self else { return }
                 self.localTreesProc = nil
                 self.initialLocalTreesDone = true
-                self.localTreesObj = afterFetch(self.localTreesObj, out: localOut, frameNewer: self.localStreamTreesAt > started)  // as the server's
+                let got = parsedTrees(localOut)
+                guard got != nil || self.serverTreesObj != nil else { return }  // no trees from either host: nothing to publish
+                self.localTreesObj = afterFetch(self.localTreesObj, got: got, frameNewer: self.localStreamTreesAt > started)  // as the server's
                 self.publishTrees()  // a failed one: the server's payload again, its own listOk now (localPending over)
             })
         }

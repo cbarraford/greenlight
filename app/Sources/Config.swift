@@ -374,18 +374,19 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
 /// When the sidebar was last fresh: the last trees fetch's start, or the oldest stream frame among the hosts it lists (needsLocal:
 /// the Mac's too, when greenlight runs on a server).
 func treesFresh(fetch: Date, server: Date, local: Date, needsLocal: Bool) -> Date { max(fetch, needsLocal ? min(server, local) : server) }
-/// A host's trees payload after its `dash.py trees` fetch answered `out`: the fetch's listing, or the last one marked stale (listOk
-/// false) when it failed. frameNewer (a stream frame landed after the fetch started): the frame's, newer, with only the fetch's
-/// splits, which it drained from pane.py's queue and nothing else would deliver.
-func afterFetch(_ cur: [String: Any]?, out: String, frameNewer: Bool) -> [String: Any]? {
+/// A `dash.py trees` answer as its payload: nil unless it's one JSON object (the fetch failed).
+func parsedTrees(_ out: String) -> [String: Any]? {
+    guard out.hasPrefix("{"), let d = out.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          JSONSerialization.isValidJSONObject(o) else { return nil }
+    return o
+}
+/// A host's trees payload after its fetch answered `got`: the newer listing of the two (newerTrees: the current one keeps the
+/// fetch's splits). A failed fetch (nil) marks the current one stale (listOk false), unless a frame landed after the fetch
+/// started (frameNewer): that one is newer than anything the fetch knew.
+func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) -> [String: Any]? {
+    if let got { return newerTrees(got, over: cur) }
     var c = cur
-    guard out.hasPrefix("{"), let d = out.data(using: .utf8), let got = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-          JSONSerialization.isValidJSONObject(got) else {
-        if !frameNewer { c?["listOk"] = false }
-        return c
-    }
-    if !frameNewer { return newerTrees(got, over: cur) }
-    if let pe = got["pane_events"] { c?["pane_events"] = pe }
+    if !frameNewer { c?["listOk"] = false }
     return c
 }
 /// A host's next trees payload: `b`, unless it was listed before the one it would replace (`listedAt`, on that host's clock: a slow
