@@ -130,14 +130,15 @@ def project_of(m):
 def cand(m):
     proj = project_of(m)
     mine = m["author"]["username"] == ME
+    fork = bool(m.get("source_project_id") and m.get("target_project_id") and m["source_project_id"] != m["target_project_id"])
     return {"key": f"{proj}!{m['iid']}", "project": proj, "project_id": m["project_id"], "iid": m["iid"], "forge": "gitlab",
             "title": m["title"], "source_branch": m["source_branch"], "draft": bool(m.get("draft")),
-            "role": "author" if mine else "review", "author": m["author"]["username"],
+            "role": "author" if mine else "review", "author": m["author"]["username"], "fork": fork,
             "updated_at": m.get("updated_at") or "", "sha": m.get("sha"), "web_url": m["web_url"]}
 
 
 GH_SEARCH = """query($q: String!) { search(type: ISSUE, first: 100, query: $q) { nodes { ... on PullRequest {
-  number title isDraft headRefName headRefOid updatedAt url author { login } repository { nameWithOwner } } } } }"""
+  number title isDraft isCrossRepository headRefName headRefOid updatedAt url author { login } repository { nameWithOwner } } } } }"""
 GH_ROLES = {"author": "author:@me", "reviewer": "review-requested:@me"}
 gh_login = functools.cache(lambda: greenlight.gh("api", "user")["login"])  # ME may be the GitLab name
 
@@ -149,6 +150,7 @@ def gh_cands(role):
     return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
              "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"], "source_branch": p["headRefName"],
              "draft": p["isDraft"], "role": "author" if role == "author" else "review", "author": (p["author"] or {}).get("login"),
+             "fork": bool(p.get("isCrossRepository")),
              "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"]}
             for p in d["data"]["search"]["nodes"] if p]
 
@@ -394,7 +396,8 @@ def _prepare_branch(path, want, base):
     anc = subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", old_sha, base],
                          capture_output=True, text=True, timeout=60)
     if anc.returncode == 0:
-        subprocess.run(["git", "-C", path, "branch", "-D", "--", want],
+        # update-ref, not `branch -D`: the branch's config (its greenlightUntrusted flag) stays for the restore
+        subprocess.run(["git", "-C", path, "update-ref", "-d", f"refs/heads/{want}", old_sha],
                        capture_output=True, text=True, timeout=60, check=True)
         return want, old_sha
     n = 2
@@ -427,6 +430,8 @@ def ensure_branch(path, want, upstream=None):
 
 
 def create(c):
+    import harness  # noqa: PLC0415
+
     path = c["repo"]["path"]
     tmp_ref = None
     try:
@@ -443,9 +448,16 @@ def create(c):
             git(path, "fetch", "--", "origin", f"+{head}:{tmp_ref}")
             base = git(path, "rev-parse", tmp_ref)
         create_name, restore_sha = _prepare_branch(path, want, base)
+        untrusted = c["role"] != "author" or c.get("fork")
+        flagged = False
         try:
+            if untrusted and os.path.isdir(path) and not _ref_sha(path, create_name):  # flag first: a partial create can't leave it bare
+                harness.flag_untrusted_branch(path, create_name)
+                flagged = True
             res = greenlight.orca(*create_args(c, base, name=create_name))
         except Exception:
+            if flagged and not restore_sha:
+                harness.unflag_missing_branch(path, create_name)
             if restore_sha:
                 subprocess.run(["git", "-C", path, "branch", "--", want, restore_sha],
                                capture_output=True, text=True, timeout=60)
@@ -454,6 +466,8 @@ def create(c):
         if tmp_ref:
             git(path, "update-ref", "-d", tmp_ref, check=False)
     wt = (res.get("worktree") or res)
+    if wt.get("path") and untrusted:
+        harness.mark_untrusted_worktree(wt["path"])
     branch = ensure_branch(wt["path"], want, upstream) if wt.get("path") else None
     return {"path": wt.get("path"), "branch": branch, **({"setup_error": str(res["error"])[-300:]} if res.get("error") else {})}
 
