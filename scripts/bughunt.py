@@ -3044,8 +3044,16 @@ def _verify_llm_repro_steps(
     return True, str(trace_p), verify_fp
 
 
-def _mark_own_worktree(wt_dir: Path) -> None:
-    if harness and hasattr(harness, "mark_own_worktree"):
+def _mark_own_worktree(wt_dir: Path, repo_dir: Path, src_ref: str) -> None:
+    """Mark a temp worktree cut from `src_ref` in `repo_dir`: own only when that source is; an untrusted source (review,
+    fork or flagged branch, a foreign ref, a detached HEAD) keeps its verdict on the copy, so no agent gets session trust
+    for the same commits. Raises OSError when the untrusted flag can't be written (the caller removes the worktree)."""
+    if not harness or not hasattr(harness, "mark_own_worktree"):
+        return
+    repo = str(repo_dir)
+    if harness.is_untrusted_create(repo, "", base=src_ref) or (src_ref == "HEAD" and harness.is_untrusted_checkout(repo)):
+        harness.mark_untrusted_worktree(str(wt_dir))
+    else:
         harness.mark_own_worktree(str(wt_dir))
 
 
@@ -3080,7 +3088,7 @@ def _detached_explore_worktree(repo_dir: Path):
             err = (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()
             raise RuntimeError(f"git worktree add failed: {err[:200]}")
         added = True
-        _mark_own_worktree(explore_wt)
+        _mark_own_worktree(explore_wt, repo_dir, "HEAD")
         yield explore_wt
     finally:
         rm_ok = _remove_own_worktree(repo_dir, explore_wt)
@@ -3960,7 +3968,11 @@ def patch_and_open_draft_pr(
         if add.returncode != 0:
             result["status"], result["note"] = "failed", f"git worktree add failed: {add.stderr.strip()}"
             return result
-        _mark_own_worktree(wt_dir)
+        try:
+            _mark_own_worktree(wt_dir, repo_dir, base_ref)
+        except OSError as e:
+            result["status"], result["note"] = "failed", f"couldn't keep the untrusted verdict on {branch}: {e}"
+            return result
 
         local_replay = f"python3 scripts/bughunt.py replay {finding['trace_path']}" if finding.get("trace_path") else str(finding.get("repro_cmd") or "See details below")
         patch_add_dirs = [Path(finding["trace_path"]).parent] if finding.get("trace_path") else None

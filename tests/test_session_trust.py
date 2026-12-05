@@ -667,11 +667,42 @@ class SessionTrustTests(unittest.TestCase):
         # Patch worktree helper marks own and unmarks cleanly on removal
         patch_wt = self.tmp / "gl-bughunt-patch"
         _git(self.repo, "worktree", "add", "-q", "-B", "bughunt/2026-test", str(patch_wt), "HEAD")
-        bughunt._mark_own_worktree(patch_wt)
+        bughunt._mark_own_worktree(patch_wt, self.repo, "origin/main")
         self.assertTrue(harness.is_own_worktree(str(patch_wt)))
         self.assertTrue(harness.trust("codex", str(patch_wt)))
         self.assertTrue(bughunt._remove_own_worktree(self.repo, patch_wt))
         self.assertFalse(harness.is_own_worktree(str(patch_wt)))
+
+    def test_bughunt_temp_worktrees_keep_an_untrusted_source_untrusted(self) -> None:
+        # The checkout bughunt copies is someone else's code: every explore/repro/patch copy keeps that verdict
+        _git(self.repo, "checkout", "-q", "-b", "external-feature")
+        harness.mark_untrusted_worktree(str(self.repo))
+        self.cfg["harnesses"] = {"agy": {"bypass": True}, "codex": {"bypass": True}, "gemini": {"bypass": True}}
+        with bughunt._detached_explore_worktree(self.repo) as explore_wt:
+            self.assertEqual(_git(explore_wt, "rev-parse", "HEAD"), self.sha)
+            self.assertFalse(harness.is_own_worktree(str(explore_wt)))
+            self.assertTrue(harness.is_untrusted_checkout(str(explore_wt)))
+            for agent in ("codex", "agy", "gemini"):
+                self.assertEqual(harness.trust(agent, str(explore_wt)), [], agent)
+            self.assertNotIn("trustedWorkspaces", " ".join(bughunt._augment_agent_cmd("agy", ["agy"], mode="explore", cwd=explore_wt)))
+            self.assertNotIn("trust_level", " ".join(bughunt._augment_agent_cmd("codex", ["codex"], mode="explore", cwd=explore_wt)))
+            branch = _git(explore_wt, "symbolic-ref", "--short", "-q", "HEAD")
+        self.assertFalse(explore_wt.exists())
+        self.assertEqual(_git(self.repo, "config", "--get", f"branch.{branch}.greenlightUntrusted", check=False), "")
+
+        # Patch worktrees: HEAD or the flagged local branch as base stay untrusted; origin/main is the user's own
+        for i, base in enumerate(("HEAD", "external-feature")):
+            wt = self.tmp / f"gl-bughunt-patch-{i}"
+            _git(self.repo, "worktree", "add", "-q", "-B", f"bughunt/2026-untrusted-{i}", str(wt), base)
+            bughunt._mark_own_worktree(wt, self.repo, base)
+            self.assertFalse(harness.is_own_worktree(str(wt)), base)
+            self.assertEqual(harness.trust("codex", str(wt)), [], base)
+            self.assertTrue(bughunt._remove_own_worktree(self.repo, wt))
+        wt = self.tmp / "gl-bughunt-patch-main"
+        _git(self.repo, "worktree", "add", "-q", "-B", "bughunt/2026-own", str(wt), "origin/main")
+        bughunt._mark_own_worktree(wt, self.repo, "origin/main")
+        self.assertTrue(harness.is_own_worktree(str(wt)))
+        self.assertTrue(bughunt._remove_own_worktree(self.repo, wt))
 
     def test_codex_toml_quoting_and_hardening(self) -> None:
         # 1. Non-BMP Unicode (emoji) and DEL (\x7f) produce valid TOML parseable by tomllib
