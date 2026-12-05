@@ -381,10 +381,11 @@ func parsedTrees(_ out: String) -> [String: Any]? {
     return o
 }
 /// A host's trees payload after its fetch answered `got`: the newer listing of the two (newerTrees: the current one keeps the
-/// fetch's splits). A failed fetch (nil) marks the current one stale (listOk false), unless a frame landed after the fetch
-/// started (frameNewer): that one is newer than anything the fetch knew.
+/// fetch's splits; frameNewer, a frame landed after the fetch started: an older fetch loses however old, as one held across a
+/// sleep or a slow Mac fetch). A failed fetch (nil) marks the current one stale (listOk false), unless frameNewer: that frame is
+/// newer than anything the fetch knew.
 func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) -> [String: Any]? {
-    if let got { return newerTrees(got, over: cur) }
+    if let got { return newerTrees(got, over: cur, unbounded: frameNewer) }
     var c = cur
     if !frameNewer { c?["listOk"] = false }
     return c
@@ -392,10 +393,10 @@ func afterFetch(_ cur: [String: Any]?, got: [String: Any]?, frameNewer: Bool) ->
 /// A host's next trees payload: `b`, unless it was listed before the one it would replace (`listedAt`, on that host's clock: a slow
 /// frame landing after a newer fetch, whose missing new workspace would close its tab and end its session); then the current
 /// one, with `b`'s splits (drained, so nothing else would deliver them).
-func newerTrees(_ b: [String: Any], over cur: [String: Any]?) -> [String: Any]? {
+func newerTrees(_ b: [String: Any], over cur: [String: Any]?, unbounded: Bool = false) -> [String: Any]? {
     // ponytail: by under 60 s, so a host clock stepped back can't freeze the sidebar (a slow frame is seconds old); a per-host
     // sequence number if a step under 60 s ever matters
-    guard let t = (b["listedAt"] as? NSNumber)?.doubleValue, let c = (cur?["listedAt"] as? NSNumber)?.doubleValue, t < c, c - t < 60 else { return b }
+    guard let t = (b["listedAt"] as? NSNumber)?.doubleValue, let c = (cur?["listedAt"] as? NSNumber)?.doubleValue, t < c, unbounded || c - t < 60 else { return b }
     var o = cur
     if let pe = b["pane_events"] { o?["pane_events"] = pe }
     return o
@@ -604,14 +605,18 @@ struct PaneReplay {
         o["pane_events"] = nil  // never resurrect already-delivered/closed splits on window reload
         return o
     }
-    /// Splits drained (`dash.py` reads and clears pane.py's queue) while no terminal page had loaded to take them: the first page
-    /// that loads gets them once, inside pane.py's 300 s. Never ones a page already had: those stay delivered.
-    private(set) var held = [[String: Any]]()
+    /// Splits drained (`dash.py` reads and clears pane.py's queue) while an open terminal window hadn't loaded to take them: each
+    /// window's first `ready` gets every one (a split's target is in one page, the others skip it), inside pane.py's 300 s; a
+    /// reload gets none (it had them), and they're dropped once every open window has.
+    private var held = [[String: Any]]()
+    private(set) var readied = Set<Int>()
     mutating func hold(_ events: Any?) { held = Array((held + ((events as? [[String: Any]]) ?? [])).suffix(50)) }
-    mutating func takeHeld(now: Date = Date()) -> [[String: Any]] {
+    mutating func takeHeld(for wid: Int, open: Set<Int>, now: Date = Date()) -> [[String: Any]] {
+        guard readied.insert(wid).inserted else { return [] }
         let cutoff = (now.timeIntervalSince1970 - 300) * 1000
-        defer { held = [] }
-        return held.filter { (($0["ts"] as? NSNumber)?.doubleValue ?? 0) >= cutoff }
+        let fresh = held.filter { (($0["ts"] as? NSNumber)?.doubleValue ?? 0) >= cutoff }
+        if open.isSubset(of: readied) { held = [] }
+        return fresh
     }
 }
 let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Greenlight"  // "greenlight-<workspace>" in a copy

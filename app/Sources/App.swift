@@ -3557,7 +3557,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !hm.isEmpty && JSONSerialization.isValidJSONObject(hm) { obj["hostMetrics"] = hm }
             lastTreesObj = obj; paneReplay.add(obj["panes"])
-            if !termLoaded { paneReplay.hold(obj["pane_events"]) }  // no page to take its splits yet: the first that loads gets them
+            if termWins.isEmpty || !Set(termWins.keys).isSubset(of: paneReplay.readied) {
+                paneReplay.hold(obj["pane_events"])  // a window not loaded yet to take its splits: it gets them when it does
+            }
             syncHostMetrics(hm)
             refreshProjects()
             termWebs.forEach { $0.callJS("window.term && term.workspaces", [obj]) }
@@ -3617,7 +3619,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             web?.evaluateJavaScript("term.slide(\(greenlight.sidebarSlide))")
             web?.callJS("window.term && term.opens", [wid != 0 || !opensBasement ? "pipe" : "basement"])  // New windows: always the Pipe
             if var obj = paneReplay.replay(lastTreesObj) {
-                let held = paneReplay.takeHeld(); if !held.isEmpty { obj["pane_events"] = held }
+                let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys)); if !held.isEmpty { obj["pane_events"] = held }
                 web?.callJS("window.term && term.workspaces", [obj])
             }
             // a Basement button's worktree before the layout: restore opens it (pendingWs) in place of a first shell

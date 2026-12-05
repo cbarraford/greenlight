@@ -383,14 +383,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               both == ["mc-mac", "mc-srv"] && old == [] && panesOf(inFlight) == [] && ((inFlight?["trees"] as? [[String: Any]]) ?? []).count == 1
               && afterEmpty == [] && lateHost == [] && r.replay(nil) == nil)
     }
-    do {  // a split drained while no terminal page had loaded: the first page to load gets it, once, inside pane.py's 300 s
+    do {  // splits drained while a window hadn't loaded: each open window's first load gets them all, a reload none
         let now = Date(), ms = now.timeIntervalSince1970 * 1000
         var r = PaneReplay()
         r.hold([["op": "split", "session": "mc-new", "ts": ms - 1000], ["op": "split", "session": "mc-old", "ts": ms - 301_000]])
         r.hold(nil)
-        let first = r.takeHeld(now: now).compactMap { $0["session"] as? String }, again = r.takeHeld(now: now)
-        check("config: PaneReplay holds splits no page could take for the first page that loads, once and never expired ones",
-              first == ["mc-new"] && again.isEmpty && r.replay(["trees": [], "pane_events": [["op": "split"]]])?["pane_events"] == nil)
+        func sessions(_ e: [[String: Any]]) -> [String] { e.compactMap { $0["session"] as? String } }
+        let a = sessions(r.takeHeld(for: 0, open: [0, 2], now: now)), aReload = r.takeHeld(for: 0, open: [0, 2], now: now)
+        let b = sessions(r.takeHeld(for: 2, open: [0, 2], now: now))  // the window still loading when A took them
+        let late = r.takeHeld(for: 3, open: [0, 2, 3], now: now)  // every open window had them: dropped
+        check("config: PaneReplay gives held splits to each window's first load (never expired ones), a reload none, then drops them",
+              a == ["mc-new"] && aReload.isEmpty && b == ["mc-new"] && late.isEmpty && r.readied == [0, 2, 3]
+              && r.replay(["trees": [], "pane_events": [["op": "split"]]])?["pane_events"] == nil)
     }
     do {  // one host's payload after a fetch or a frame: never an older listing over a newer one, never a drained split lost
         let cur: [String: Any] = ["trees": [["path": "/w/a"], ["path": "/w/new"]], "listOk": true, "listedAt": 200]
@@ -411,6 +415,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && failedLate?["listOk"] as? Bool == true  // a failure after a newer frame leaves the frame's listing as it was
               && paths(olderFrame) == ["/w/a", "/w/new"] && splits(olderFrame) == 1 && paths(newerFrame) == ["/w/a"]
               && paths(newerTrees(["trees": [], "listedAt": 50], over: cur)) == []  // its clock stepped back a minute: taken, never frozen
+              && paths(afterFetch(cur, got: ["trees": [], "listedAt": 100, "pane_events": [["op": "split"]]], frameNewer: true))
+                 == ["/w/a", "/w/new"]  // a fetch listed over 60 s before a frame that landed first: still the frame's
+              && splits(afterFetch(cur, got: ["trees": [], "listedAt": 100, "pane_events": [["op": "split"]]], frameNewer: true)) == 1
               && paths(afterFetch(cur, got: parse(legacy), frameNewer: true)) == [] && afterFetch(nil, got: nil, frameNewer: false) == nil
               && parsedTrees(#"{"trees": []}"#) != nil && parsedTrees("[1]") == nil)
     }

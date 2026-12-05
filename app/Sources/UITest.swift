@@ -336,7 +336,8 @@ final class UITestServer {
                               "metricsAsks": app.metricsAsks, "rescanning": app.rescanning, "macSide": macSide, "macStreaming": app.localDashProc?.isRunning ?? false,
                               "hosts": Array(Set((app.lastTreesObj?["trees"] as? [[String: Any]] ?? []).compactMap { $0["_runHost"] as? String })).sorted()] as [String: Any],
                     "riding": app.riding, "rideNext": app.rideNextName, "keysOnShow": app.keysOnShow,
-                    "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown, "ptyExes": Set(app.ptys.values.map(\.exe)).sorted(),  // who has Center's keys (natively); how often show() handed them over
+                    "keys": UITestServer.responder(app.window, app.fluid), "keysShown": app.keysShown,  // who has Center's keys (natively); how often show() handed them over
+                    "ptyExes": Set(app.ptys.values.map(\.exe)).sorted(),  // what the open panes run (a fixture's: never a real ssh)
                     "termSide": app.termSide,
                     "chatShown": app.chatShown,
                     "settingsOpen": app.greenlight.settingsOpen,
