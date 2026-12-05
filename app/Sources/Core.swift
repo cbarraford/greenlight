@@ -1572,7 +1572,8 @@ final class Core: ObservableObject {
     }
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
-    func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false) {
+    func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
+                pane: [String: Any]? = nil) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
         if selftest || uitest || devDir != nil { return }  // fake pings / --uitest shouldn't pop banners on the real Mac, nor a copy repeat Greenlight's
         if ud.bool(forKey: "quiet") { return }  // every window's chat: the glance's Quiet: the inbox and the menu bar count still say what waits
         let c = UNMutableNotificationContent()
@@ -1584,6 +1585,7 @@ final class Core: ObservableObject {
         var info: [String: Any] = ["text": body]
         if let questionID { info["questionID"] = questionID.uuidString }
         if freeform { info["freeform"] = true }
+        if let pane { info["pane"] = pane }
         c.userInfo = info
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: c, trigger: nil))
     }

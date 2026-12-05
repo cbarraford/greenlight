@@ -5100,7 +5100,8 @@ function dqPick(i){
 }
 function dqSkip(){ const it = dqCur(dqItems()); if (!it) return; ui.dq.skip = [...ui.dq.skip.filter(k => k !== it.key), it.key]; ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; syncQueue(); dqFocus() }
 function dqSnoozeCur(){ const it = dqCur(dqItems()); if (!it) return; dqSnooze(it.key, it.sig); ui.dq.sel = null; ui.dq.armed = null; ui.dq.reply = false; render(); dqFocus() }
-function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose(); post({cmd: "basement", path: it.path}) }
+function dqBasement(){ const it = dqCur(dqItems()); if (!it || !it.path) return; dqClose()  // as the page's Basement button: its agent's session first
+  const r = ui.snap?.pucks.find(p => p.path === it.path)?.resume; post({cmd: "basement", path: it.path, resume: r && typeof r === "object" ? r : {}}) }
 function dqReply(){ const it = dqCur(dqItems()); if (!it || !it.reply) return; ui.dq.reply = true; syncQueue(); const i = document.getElementById("dq-reply"); if (i) i.focus() }
 function dqSend(it, text){ if (!String(text).trim()) return; delete ui.dq.drafts[it.key]; it.reply(String(text).trim()); dqResolve(it) }
 const KBD = k => h("kbd", {class: "dqk"}, k);

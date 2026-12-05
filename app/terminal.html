@@ -843,6 +843,8 @@ const sid = () => "mc-" + Date.now().toString(36) + Math.random().toString(36).s
 // font size: ⌘= / ⌘- / ⌘0, remembered; starts at your Ghostty font-size, else 15 (WKWebView px read smaller than Orca's xterm at 13)
 const store = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v) } catch { } };
 let px = +(store("termSize") || size || 15);
+let FONT = font;  // the code font (Ghostty's, else Settings'): term.font changes it in every open terminal
+const fontStack = () => `"${FONT || "SF Mono"}", "Symbols Nerd Font", "Hack Nerd Font", "MesloLGS Nerd Font", "MesloLGS NF", Menlo, monospace`;
 function zoom(n){
   px = Math.max(8, Math.min(32, n)); store("termSize", px);
   panes.forEach(p => { p.t.options.fontSize = px; p.fit.fit() });
@@ -892,7 +894,7 @@ function newPane(tab, cmd, session = sid()){
   box.append(head, host);
   const t = new GhosttyWeb.Terminal({fontSize: px,
     // non-Mono Nerd Fonts: their icons are full-size like Orca's; the Mono variants squeeze each icon into one cell
-    fontFamily: `"${font || "SF Mono"}", "Symbols Nerd Font", "Hack Nerd Font", "MesloLGS Nerd Font", "MesloLGS NF", Menlo, monospace`,
+    fontFamily: fontStack(),
     cursorBlink: true, scrollback: 10000, theme: {cursor: fg, ...colors, background: bg, foreground: fg}});
   const fit = new GhosttyWeb.FitAddon();
   t.loadAddon(fit);
@@ -2495,10 +2497,12 @@ const dotEl = st => { const d = el("span", "dot " + (st || "")), g = AGENT_G[st]
 const FILLED = {needs: "needs-fill", crashed: "crashed-fill", done: "done-fill"};
 const pillHTML = (b, cls = "badge") => `<span class="${cls} k-${b[1]}">${g16(FILLED[b[2]] || b[2])}${esc(b[0])}</span>`;
 // the one most urgent thing about a workspace: [label, colour, glyph]
+let ASKED = new Set();  // workspaces greenlight's own questions name (term.asked): they need you, as Center lifts them
 function badge(w){
   const m = w.mr?.state === "opened" ? w.mr : {};
   // Center's words and order (dashboard.html STATE): needs you, crashed, your move, then what's red on the MR, then working
-  if (w.agent === "waiting" || w.state === "needs") return ["Needs you", "o", G.needs];
+  if (w.agent === "waiting" || w.state === "needs" || ASKED.has(w.puck)) return ["Needs you", "o", G.needs];
+  if (w.parked) return ["Parked", "n", "pause"];  // its goal says (parked): Center hides it until Show parked
   if (w.external) return ["Elsewhere", "b", G.run];  // an agent another ADE or terminal runs here (issue 195): greenlight keeps off it
   if (w.state === "crashed") return ["Crashed", "r", G.bad];
   if (w.state === "raised") return ["Your move", "y", G.move];
@@ -2508,10 +2512,12 @@ function badge(w){
   if (m.mergeable && !m.draft) return ["Ready", "g", G.ok];
 }
 const CI = {success: ["g", G.ok, "CI passed"], failed: ["r", G.bad, "CI failed"], running: ["b", G.run, "CI running"], pending: ["b", "queued", "CI pending"], created: ["b", "queued", "CI queued"]};
-function chips(m){
+function chips(m, w = {}){
   const c = [], chip = (k, glyph, text, label) => c.push(`<span class="chip k-${k}" title="${label}">${g16(glyph, "", text ? "" : label)}${text}</span>`);
   chip({opened: m.draft ? "dim" : "g", merged: "p"}[m.state] || "dim", G.mr, esc(m.ref || ""), `${m.draft ? "Draft " : ""}${esc(m.state || "")}: ${esc(m.title || "")}`);
   if (m.state !== "opened") return c.join("");
+  if (w.steward_drift) chip("o", "alert", "", "Steward paused: the head or the target moved");  // Center's steward badge, as a chip
+  else if (w.steward) chip("p", "flag", "", "Steward watching to merge");
   if (CI[m.pipeline]) { const [k, glyph, label] = CI[m.pipeline]; chip(k, glyph, "", label) }
   const thN = Number(m.threads) | 0;
   if (thN > 0) chip("o", G.thread, thN, `${thN} unresolved thread${thN > 1 ? "s" : ""}`);
@@ -2526,10 +2532,11 @@ function sideGroups(){
   // a workspace that's gone from every ADE stays while it has open terminals
   const vis = visTrees();
   const all = [...vis, ...[...new Set(tabs.map(x => x.ws))].filter(ws => ws && ws[0] !== "@" && !vis.some(w => w.path === ws)).map(ws => ({project: made.get(ws) || "", name: ws.split("/").pop(), path: ws}))];
-  const mine = w => ["needs", "raised"].includes(w.state) ? 0 : 1;
+  const sec = w => ASKED.has(w.puck) ? "ws" : w.parked && w.state !== "needs" ? "quiet" : ["quiet", "done"].includes(w.state) ? w.state : "ws";  // as Center: asked lifts, parked waits
+  const mine = w => ASKED.has(w.puck) || w.state === "needs" || w.state === "raised" && !w.parked ? 0 : 1;
   all.sort((a, b) => mine(a) - mine(b));
   const label = w => projOf(w)?.name || w.project || NML;  // a repo in no project keeps its own header
-  return SECS.map(([k, name]) => [k, name, all.filter(w => (["quiet", "done"].includes(w.state) ? w.state : "ws") === k)
+  return SECS.map(([k, name]) => [k, name, all.filter(w => sec(w) === k)
     .reduce((m, w) => m.set(label(w), [...(m.get(label(w)) || []), w]), new Map())]).filter(x => x[2].size);
 }
 // open the section and project a workspace is listed under (a new one must not land in a collapsed group)
@@ -2581,7 +2588,7 @@ function renderSide(){
     if (wsTabs(ws).some(x => x !== cur && paneOf(x).some(p => p.bell))) l1.insertAdjacentHTML("beforeend", I.bell(12));
     l1.append(iconBtn("ib", I.plus(13), "New set of tabs here", () => newTab(ws, undefined, true)));
     r.append(l1);
-    if (w?.branch || w?.mr) r.append(el("span", "l2", `<span class="br">${w.branch ? g16(G.branch) + `<span>${esc(w.branch)}</span>` : ""}</span><span class="chips">${w.mr ? chips(w.mr) : ""}</span>`));
+    if (w?.branch || w?.mr) r.append(el("span", "l2", `<span class="br">${w.branch ? g16(G.branch) + `<span>${esc(w.branch)}</span>` : ""}</span><span class="chips">${w.mr ? chips(w.mr, w) : ""}</span>`));
     if (w?.ade) r._ws = ws;
     r.onclick = () => openWs(ws); r.oncontextmenu = e => { e.preventDefault(); wsMenu(e, ws, w) };
     if ((!ws || ws[0] === "@") && hostOf(ws) === "local") r.ondblclick = e => { if (!e.target.closest(".ib")) renameLocal() };
@@ -3889,7 +3896,7 @@ function ping(p, what, text, why){
   pinged.set(p.id, Date.now());
   const ws = wsName(p.tab.ws);
   if (document.hasFocus()) return toast(done ? `${ws} finished` : what === "says" ? `${ws} says` : why && why !== "Asking" ? `${ws} ${what}` : `${ws} is asking a question`, {sub: String(text).slice(0, 120), act: ["Show", () => focusPane(p)]});
-  post({cmd: "notify", title: `${ws}: ${what}`, body: String(text).slice(0, 300)});
+  post({cmd: "notify", title: `${ws}: ${what}`, body: String(text).slice(0, 300), pane: p.id, ws: p.tab.ws || ""});  // its banner, clicked: this pane (term.showPane)
 }
 function badgeSync(){ const n = [...panes.values()].filter(p => p.bell && hasStatus(p)).length, w = $("shead")?.querySelector(".wait");
   if (w) { w.hidden = !n; w.innerHTML = g16("bell") + n; w.title = `${n} waiting on you: go to the first`; w.ariaLabel = w.title }  // ponytail: bell + count; the header has no room for "N waiting" beside the title
@@ -3956,6 +3963,10 @@ window.term = {
   localName: v => { LOCALNAME = v || "Local"; render() },
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
   ws: (path, r) => { if (typeof path !== "string") return; if (restored) openWs(path, r, true); else pendingWs = [path, r] },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
+  font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; panes.forEach(p => { p.t.options.fontFamily = fontStack(); p.fit.fit() }) },  // Settings › Code font, live
+  asked: names => { ASKED = new Set(Array.isArray(names) ? names.filter(n => typeof n === "string") : []); render() },  // greenlight's questions' workspaces (the app's bell)
+  accent: a => { if (/^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
+  showPane: (id, ws) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace
   follow: path => {  // a plain switch down (⌘⇧T, the orb, the floor bar): Center's workspace, only if it has a tab here; never a new one
     if (typeof path !== "string" || !path) return false;
     if (!restored) { pendingFollow = path; return false }  // the layout isn't in yet: restore shows its tab
@@ -4028,6 +4039,7 @@ window.term = {
   palette: open => restored && palette(open),
   paletteSnapshot: () => restored ? paletteSnapshot() : null,
   runPaletteAction: (id, arg) => restored ? runPaletteAction(id, arg) : false,
+  isRestored: () => restored,  // the app holds a palette action for a page that isn't yet (App.paletteRun)
 };
 // Auto-run (Settings › Repositories › Auto-run): dash.py marks a move `auto` (its prompt plus what the run may do; merge: true).
 // The main window runs it once per workspace, job and head commit, in a tab of its own that doesn't take focus; one job per workspace,
