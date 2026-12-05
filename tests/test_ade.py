@@ -290,3 +290,112 @@ def test_basement_claude_layout_and_ansi_edge_cases():
         ["✻ Cooked for 26s", rule, "❯ ", rule, "  ● 1 MCP server · …"],
         "claude",
     ) == "done"
+
+
+def _bg_screen(done, chip=" · 2 shells", mode="  -- INSERT -- ⏵⏵ bypass permissions on · PR #12{chip} · ← 1 agent"):
+    """Claude's screen after a turn that ended with background shells running (captured 2026-12-03, names scrubbed)."""
+    rule = "─" * 100
+    return ["⏺ Waiting on the test loop and the coverage rerun.",
+            f"✻ Cooked for 14s · done {done} · 2 shells still running",
+            rule, "❯ ", rule,
+            "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 dev-host1 | 📁 widgets-fix (widgets-fix) | ✏️ +3 -0 | 🚀 110.0 tok/s",
+            mode.format(chip=chip)]
+
+
+# Claude v2.1.336 after "sleep 600" in the background, tmux resized under it (captured 2026-12-03, host scrubbed): the
+# mode line is cut at a word, chip and all, and the turn's "1 shell still running" row wraps.
+_NARROW_40 = ["⏺ Waiting.", "✻ Baked for 4s · done 4:29 PM · 1 shell", "  still running", "  tmux focus-events off · add 'set -g…",
+              "─" * 40, "❯\xa0", "─" * 40, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…", "  -- INSERT -- ⏵⏵ bypass permissions"]
+_NARROW_32 = ["  Ran 1 shell command", "⏺ Waiting.", "✻ Baked for 4s · done 4:29 PM ·", "  1 shell still running",
+              "─" * 32, "❯\xa0", "─" * 32, "  [Opus 5.5 ⚡high] ░░░░░░░░░…", "  -- INSERT -- ⏵⏵ bypass"]
+_NARROW_AUTO_40 = ["⏺ Waiting for the background shell.", "✻ Cooked for 5s · done 3:03 PM · 1 shell", "  still running",
+                   "─" * 40, "❯\xa0", "─" * 40, "  -- INSERT -- ⏵⏵ auto mode on · 1 she"]  # a verifier's capture, auto mode
+# Claude v2.1.336 in bypass mode, Shift-Tab into plan mode while "sleep 120" ran (a verifier's capture, 2026-12-04): its
+# own notice prints a ⏺ row under the turn's "still running" row, and the cut mode line reads "· 1 shel"
+_PLAN_40 = ["⏺ Waiting", "✻ Cooked for 3s · done 7:36 PM · 1 shell", "  still running", "⏺ Session was started with",
+            "  bypass permissions, so plan", "  mode won't ask before most", "  edits or commands. Start a new",
+            "  session without bypass", "  permissions for prompts in", "  plan mode.", "─" * 40, "❯\xa0", "─" * 40,
+            "  -- INSERT -- ⏸ plan mode on · 1 shel", "  ✔ Update installed · /restart to ap…"]
+# the same pane at 40 columns once the shell ended: the shell's notice, then a new turn row without "· 1 shell still running"
+_NARROW_ENDED_40 = ["⏺ Background command \"Sleep for 10", "  minutes\" failed with exit code 143", "⏺ The sleep 600 didn't finish.",
+                    "✻ Sautéed for 2s · done 4:30 PM", "─" * 40, "❯\xa0", "─" * 40, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…",
+                    "  -- INSERT -- ⏵⏵ bypass permissions"]
+
+
+def test_claude_in_a_narrow_pane_waiting_on_its_background_shells_is_working(gl_home):
+    assert ade_common.bg_shells(_NARROW_40, 0) and not ade_common.bg_shells(_NARROW_40, 2 * 3_600_000)  # capped at 2h here too
+    # another agent's turn under the same plan-mode notice has its own clock: the turn row is in the key
+    other = [_PLAN_40[0], _PLAN_40[1].replace("3s", "9s"), *_PLAN_40[2:]]
+    assert ade_common.bg_shells(_PLAN_40, 0) and not ade_common.bg_shells(_PLAN_40, 3 * 3_600_000)
+    assert ade_common.bg_shells(other, 3 * 3_600_000)
+    # the shell's own notice under the turn's row, with no new turn row (its follow-up interrupted): the shell is done
+    notice = [*_NARROW_40[:3], "⏺ Background command \"Sleep for 10 minutes\" completed (exit code 0)", *_NARROW_40[3:]]
+    assert not ade_common.bg_shells(notice, 0)
+    for live in (_NARROW_32, _NARROW_AUTO_40, _PLAN_40):  # the real clock from here on
+        assert ade_common.bg_shells(live), live[-1]
+        assert ade_basement.state("✳ Sleep", live, "claude") == "working"
+        assert ade_common.agent_state(live, "claude")["state"] == "working"
+    assert not ade_common.bg_shells(_NARROW_ENDED_40, 0)
+    # the user spoke after that turn: its "still running" row is history, not the live shells
+    spoke = [*_NARROW_40[:4], "❯ thanks", "⏺ You're welcome.", *_NARROW_40[4:]]
+    assert not ade_common.bg_shells(spoke, 0)
+    assert ade_basement.state("✳ Sleep", _NARROW_ENDED_40, "claude") == "done"
+    with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.9, "probs": {}, "provider": "local"}):
+        assert ade_common.agent_state(_NARROW_ENDED_40, "claude")["state"] == "finished"
+
+
+def test_claude_waiting_on_its_background_shells_is_working(gl_home):
+    h = 3_600_000
+    live, stale = _bg_screen("11:52 AM"), _bg_screen("11:52 AM", chip="")
+    assert ade_common.bg_shells(live, 0) and not ade_common.bg_shells(stale, 0)
+    # singular, an 80-col mode line
+    assert ade_common.bg_shells(_bg_screen("11:53 AM", mode="  -- INSERT -- ⏵⏵ bypass permissions on{chip} · ← 1 agent", chip=" · 1 shell"), 0)
+    # a mode line cut at the chip: the turn's "2 shells still running" row decides (a whole mode line with no chip, `stale`, doesn't)
+    assert ade_common.bg_shells(_bg_screen("11:54 AM", mode="  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #12 · 2 sh…"), 0)
+    # a dev server left running: work for BG_SHELLS_MAX_H from the turn's first sighting, then done, and an unchanged
+    # screen stays done a day or two later (no time-of-day clock to wrap)
+    for t in (h, 2 * h - 1):
+        assert ade_common.bg_shells(live, t)
+    for t in (2 * h, 3 * h, 24 * h, 26 * h, 48 * h):
+        assert not ade_common.bg_shells(live, t), t
+    assert ade_common.bg_shells(_bg_screen("1:52 PM"), 48 * h)  # a new turn, its own clock
+    # another agent whose turn ended the same minute after the same time: its own output, its own clock
+    other = ["⏺ Started the dev server on :3000.", *live[1:]]
+    assert ade_common.bg_shells(other, 48 * h) and not ade_common.bg_shells(other, 50 * h)
+    # nobody looked for two days: still the first sighting's clock, never re-armed
+    quiet = ["⏺ Watching the deploy.", *live[1:]]
+    assert ade_common.bg_shells(quiet, h) and not ade_common.bg_shells(quiet, 49 * h)
+    # no turn-end row on screen: the output above the box is the turn, capped the same way; a draft in the box isn't
+    no_row = [r for r in live if "Cooked" not in r]
+    assert ade_common.bg_shells(no_row, 0) and not ade_common.bg_shells(no_row, 2 * h) and not ade_common.bg_shells(no_row, 24 * h)
+    drafted = [("❯ how are the runs looking?" if r == "❯ " else r) for r in no_row]
+    assert not ade_common.bg_shells(drafted, 2 * h)
+    # mid-turn (a spinner over the box) with the chip: plain working, never a shells clock keyed on its ticking seconds
+    before = (gl_home / "bg-shells.json").read_text()
+    for sec in range(3):
+        spin = [live[0], f"✶ Cooking… ({sec + 5}s · esc to interrupt)", *live[2:]]
+        assert not ade_common.bg_shells(spin, 0)
+    assert (gl_home / "bg-shells.json").read_text() == before
+    stored = (gl_home / "bg-shells.json").read_text()
+    assert "Cooked" not in stored and "widgets" not in stored  # hashes only, never screen text
+    # the chip only counts under the box, and a subagent tray's "waiting on 1 shell" isn't it
+    assert not ade_common.bg_shells(["❯ ask about · 2 shells · please", "─" * 40, "  ? for shortcuts"], 0)
+    assert not ade_common.bg_shells(["─" * 40, "  ◯ general-purpose  waiting on 1 shell · …"], 0)
+    (gl_home / "bg-shells.json").write_text("[1, 2]")  # a corrupt store: start over
+    assert ade_common.bg_shells(_bg_screen("2:00 PM"), 0)
+    ade_common.bg_shells(_bg_screen("2:01 PM"), 10 ** 15)  # first seen in the future (a broken clock): dropped, so capped
+    assert ade_common.bg_shells(_bg_screen("2:01 PM"), 0) and not ade_common.bg_shells(_bg_screen("2:01 PM"), 3 * h)
+    # a reply that says how to stop its server isn't a running turn's spinner, nor is a rule drawn with nbsp a row of text
+    served = _bg_screen("2:02 PM")
+    served[0] = "⏺ The dev server runs on :3000 (ctrl+c to stop, esc to interrupt)."
+    assert ade_common.bg_shells(served, 0)
+    assert ade_common.bg_shells([r.replace("──", "─\xa0") if r.startswith("─") else r for r in _bg_screen("2:03 PM")], 0)
+
+    now = _bg_screen("3:00 PM")
+    assert ade_basement.state("✳ Widgets fix", now, "claude") == "working"
+    assert ade_basement.state("✳ Widgets fix", _bg_screen("3:00 PM", chip=""), "claude") == "done"
+    assert ade_basement.state("widgets", now, "claude") == "working"  # a wrapped pane's own title
+    seen = ade_common.agent_state(now, "claude")
+    assert (seen["state"], seen["provider"]) == ("working", "local") and seen["prob"] >= 0.7
+    with mock.patch("decide.choice", return_value={"choice": "finished", "confidence": 0.9, "probs": {}, "provider": "local"}):
+        assert ade_common.agent_state(_bg_screen("3:00 PM", chip=""), "claude")["state"] == "finished"

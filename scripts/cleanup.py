@@ -339,6 +339,8 @@ def evaluate(wt, repo, busy):
     # reply. Another ADE's "waiting" is its own prompt signal: kept.
     if any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or []):
         return "skip", f"{reason}, but its agent is stopped on a prompt waiting for you"  # quiet, so the busy check misses it
+    if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
+        return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
     wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
     if in_use(wt, busy, wt["merged_at"]):
         return "skip", f"{reason}, but a terminal was active in the last {ACTIVE_MINUTES}m"
@@ -458,8 +460,9 @@ CHIEF_KEY = "@cleanup"
 
 def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
-    none is left. A failed lookup or an agent mid-turn isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
-    left = [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"] and "terminal was active" not in r["reason"]]
+    none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
+    left = [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"] and "terminal was active" not in r["reason"]
+            and "background shells" not in r["reason"]]  # both pass on their own: the next tick retries
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
