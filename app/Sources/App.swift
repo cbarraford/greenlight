@@ -514,7 +514,7 @@ final class SshMux {
         unlink(sock)
         let slot = Slot(id: nextId, host: targetHost, devArgs: devArgs, sockPath: sock)
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        p.executableURL = URL(fileURLWithPath: sshBin)
         p.arguments = Self.masterArgs(host: targetHost, sockPath: sock, devArgs: devArgs)
         p.environment = Pty.ptyEnv()
         p.standardInput = FileHandle.nullDevice
@@ -656,7 +656,7 @@ final class TermBridgePool {
                     "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
             + devSsh(targetHost) + ["--", targetHost, "exec sh -c " + shellQuote(remote)]
-        return ("/usr/bin/ssh", args, env)
+        return (sshBin, args, env)
     }
 
     func ensure(_ targetHost: String) {
@@ -3330,8 +3330,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let inner = paneCmd(session: session, cwd: cwd, on: "local", run: run, hooksHost: host)
         if host.isEmpty || host == "local" { return ("/bin/sh", ["-c", inner]) }
         let remote = "exec sh -c " + shellQuote(inner)
-        if let muxSocket { return ("/usr/bin/ssh", SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
-        return ("/usr/bin/ssh", SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
+        if let muxSocket { return (sshBin, SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
+        return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }
     static let muxFirstByteTimeout: TimeInterval = 1.5
     func openPane(wid: Int, tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, web: WKWebView?, allowMux: Bool = true, allowBridge: Bool = true, keepPendingIn: Bool = false) {
@@ -3530,8 +3530,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// or an older host's that sends none.
     /// Each host's frames stamp their own time (never treesAt, the fetch's start: a hung fetch is still cut off at 60 s).
     func takeTrees(_ b: [String: Any], server: Bool) {
-        if server { serverTreesObj = b; initialServerTreesDone = true; streamTreesAt = Date(); paneReplay.start() }
-        else { localTreesObj = b; initialLocalTreesDone = true; localStreamTreesAt = Date() }
+        if server { serverTreesObj = newerTrees(b, over: serverTreesObj); initialServerTreesDone = true; streamTreesAt = Date(); paneReplay.start() }
+        else { localTreesObj = newerTrees(b, over: localTreesObj); initialLocalTreesDone = true; localStreamTreesAt = Date() }
         publishTrees()
     }
     /// When the sidebar was last fresh: a trees fetch, or the frames of every host it lists (a Mac whose stream keeps failing
@@ -3556,6 +3556,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !hm.isEmpty && JSONSerialization.isValidJSONObject(hm) { obj["hostMetrics"] = hm }
             lastTreesObj = obj; paneReplay.add(obj["panes"])
+            if !termLoaded { paneReplay.hold(obj["pane_events"]) }  // no page to take its splits yet: the first that loads gets them
             syncHostMetrics(hm)
             refreshProjects()
             termWebs.forEach { $0.callJS("window.term && term.workspaces", [obj]) }
@@ -3574,15 +3575,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let self else { return }
             self.treesProc = nil
             self.initialServerTreesDone = true
-            if self.streamTreesAt > started {  // a frame landed meanwhile: newer than this listing (or, by ~1 s, one taken just
-                                                // before a tree op: the next frame has it, 5 s on)
-            } else if out.hasPrefix("{"), let d = out.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-               JSONSerialization.isValidJSONObject(obj) {
-                self.serverTreesObj = obj
-            } else {
-                self.serverTreesObj?["listOk"] = false  // this fetch failed: the last trees are stale, its sessions unknown
-            }
+            // a frame landed meanwhile: newer than this listing (or, by ~1 s, one taken just before a tree op: the next frame has it, 5 s on)
+            self.serverTreesObj = afterFetch(self.serverTreesObj, out: out, frameNewer: self.streamTreesAt > started)
             self.publishTrees()
             if self.treesAgain { self.treesAgain = false; self.pushTrees() }
         })
@@ -3592,16 +3586,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 guard let self else { return }
                 self.localTreesProc = nil
                 self.initialLocalTreesDone = true
-                if self.localStreamTreesAt > started {  // a Mac frame landed meanwhile, as the server's above
-                } else if localOut.hasPrefix("{"), let d = localOut.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                   JSONSerialization.isValidJSONObject(obj) {
-                    self.localTreesObj = obj
-                    self.publishTrees()
-                } else if self.serverTreesObj != nil {
-                    self.localTreesObj?["listOk"] = false  // stale, as the server's above
-                    self.publishTrees()  // no Mac trees after all: the server's payload again, its own listOk now (localPending over)
-                }
+                self.localTreesObj = afterFetch(self.localTreesObj, out: localOut, frameNewer: self.localStreamTreesAt > started)  // as the server's
+                self.publishTrees()  // a failed one: the server's payload again, its own listOk now (localPending over)
             })
         }
     }
@@ -3628,7 +3614,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             web?.evaluateJavaScript("term.projects(\(file(projectsFile)))")
             web?.evaluateJavaScript("term.slide(\(greenlight.sidebarSlide))")
             web?.callJS("window.term && term.opens", [wid != 0 || !opensBasement ? "pipe" : "basement"])  // New windows: always the Pipe
-            if let obj = paneReplay.replay(lastTreesObj) { web?.callJS("window.term && term.workspaces", [obj]) }
+            if var obj = paneReplay.replay(lastTreesObj) {
+                let held = paneReplay.takeHeld(); if !held.isEmpty { obj["pane_events"] = held }
+                web?.callJS("window.term && term.workspaces", [obj])
+            }
             // a Basement button's worktree before the layout: restore opens it (pendingWs) in place of a first shell
             if wid == 0 { wantFloor = nil; if let p = wantWs { wantWs = nil; web?.callJS("term.ws", [p, wantResume]); wantResume = [:] } }
             if let launch = pendingTermLaunch.removeValue(forKey: wid) { web?.callJS("window.term && term.ws", [launch.path, launch.resume]) }
@@ -3790,7 +3779,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if at.host.isEmpty || at.host == "local" { NSWorkspace.shared.open(u); return }
             let key = "\(at.host):\(port)"
             if tunnels[key]?.isRunning == true { NSWorkspace.shared.open(u); return tunnelState(key, "open") }
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
             p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
             p.standardError = FileHandle.nullDevice
             // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app

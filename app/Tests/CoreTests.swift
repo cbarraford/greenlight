@@ -383,6 +383,35 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               both == ["mc-mac", "mc-srv"] && old == [] && panesOf(inFlight) == [] && ((inFlight?["trees"] as? [[String: Any]]) ?? []).count == 1
               && afterEmpty == [] && lateHost == [] && r.replay(nil) == nil)
     }
+    do {  // a split drained while no terminal page had loaded: the first page to load gets it, once, inside pane.py's 300 s
+        let now = Date(), ms = now.timeIntervalSince1970 * 1000
+        var r = PaneReplay()
+        r.hold([["op": "split", "session": "mc-new", "ts": ms - 1000], ["op": "split", "session": "mc-old", "ts": ms - 301_000]])
+        r.hold(nil)
+        let first = r.takeHeld(now: now).compactMap { $0["session"] as? String }, again = r.takeHeld(now: now)
+        check("config: PaneReplay holds splits no page could take for the first page that loads, once and never expired ones",
+              first == ["mc-new"] && again.isEmpty && r.replay(["trees": [], "pane_events": [["op": "split"]]])?["pane_events"] == nil)
+    }
+    do {  // one host's payload after a fetch or a frame: never an older listing over a newer one, never a drained split lost
+        let cur: [String: Any] = ["trees": [["path": "/w/a"], ["path": "/w/new"]], "listOk": true, "listedAt": 200]
+        let older = #"{"trees": [{"path": "/w/a"}], "listOk": true, "listedAt": 190, "pane_events": [{"op": "split", "session": "mc-s"}]}"#
+        let newer = #"{"trees": [{"path": "/w/a"}], "listOk": true, "listedAt": 300}"#, legacy = #"{"trees": [], "listOk": true}"#
+        func paths(_ o: [String: Any]?) -> [String] { ((o?["trees"] as? [[String: Any]]) ?? []).compactMap { $0["path"] as? String } }
+        func parse(_ j: String) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: Data(j.utf8))) as? [String: Any]) ?? [:] }
+        func splits(_ o: [String: Any]?) -> Int { (o?["pane_events"] as? [[String: Any]])?.count ?? 0 }
+        let lateFrame = afterFetch(cur, out: older, frameNewer: true), slowList = afterFetch(cur, out: older, frameNewer: false)
+        let fresh = afterFetch(cur, out: newer, frameNewer: false), failed = afterFetch(cur, out: "Traceback", frameNewer: false)
+        let failedLate = afterFetch(cur, out: "", frameNewer: true)
+        let olderFrame = newerTrees(parse(older), over: cur), newerFrame = newerTrees(parse(newer), over: cur)
+        check("config: afterFetch/newerTrees keep the newest listing, mark a failed fetch stale and deliver a dropped payload's splits",
+              paths(lateFrame) == ["/w/a", "/w/new"] && splits(lateFrame) == 1  // a frame landed mid-fetch: its listing, the fetch's splits
+              && paths(slowList) == ["/w/a", "/w/new"] && splits(slowList) == 1  // listed before the current one, landed after it
+              && paths(fresh) == ["/w/a"] && failed?["listOk"] as? Bool == false && paths(failed) == ["/w/a", "/w/new"]
+              && failedLate?["listOk"] as? Bool == true  // a failure after a newer frame leaves the frame's listing as it was
+              && paths(olderFrame) == ["/w/a", "/w/new"] && splits(olderFrame) == 1 && paths(newerFrame) == ["/w/a"]
+              && paths(newerTrees(["trees": [], "listedAt": 50], over: cur)) == []  // its clock stepped back a minute: taken, never frozen
+              && paths(afterFetch(cur, out: legacy, frameNewer: false)) == [] && afterFetch(nil, out: "x", frameNewer: false) == nil)
+    }
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil
           && paneWhere("/w/ok")?.cwd == "/w/ok" && paneWhere("/w/../etc") == nil && paneWhere("")?.cwd == "")
@@ -658,6 +687,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && !macSideOn(host: "srv", uitest: true, selftest: true, uitestOnServer: true)
           && macSideOn(host: "uitest-remote", uitest: true, selftest: false, uitestOnServer: true)
           && !macSideOn(host: "local", uitest: true, selftest: false, uitestOnServer: true))
+    check("sshBinary: the uitest server session's panes, tunnels and commands all take the fixture's shim, never the real ssh",
+          sshBinary(uitestOnServer: false, env: ["GREENLIGHT_SSH_BIN": "/x/shim"]) == "/usr/bin/ssh"
+          && sshBinary(uitestOnServer: true, env: ["GREENLIGHT_SSH_BIN": "/x/shim"]) == "/x/shim"
+          && sshBinary(uitestOnServer: true, env: [:]) == "/usr/bin/false")
     check("diag: classify and verb map stderr and scripts safely",
           Diag.classify("Permission denied (publickey)") == "auth"
           && Diag.classify("Connection timed out") == "timeout"

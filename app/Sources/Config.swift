@@ -81,6 +81,11 @@ let selftest = CommandLine.arguments.contains("--selftest") || CommandLine.argum
 /// --uitest as a Mac whose greenlight runs on a server (uitest.py's dual-host `server` session): GREENLIGHT_HOST is the
 /// fixture's remote, reached through its offline ssh shim (GREENLIGHT_SSH_BIN), and the Mac's side runs in the fixture's home.
 let uitestOnServer = uitest && ProcessInfo.processInfo.environment["GREENLIGHT_UITEST_SERVER"] == "1"
+/// The ssh every remote command, pane and tunnel runs: under uitestOnServer the fixture's offline shim (it refuses any other host).
+let sshBin = sshBinary(uitestOnServer: uitestOnServer, env: ProcessInfo.processInfo.environment)
+func sshBinary(uitestOnServer: Bool, env: [String: String]) -> String {
+    uitestOnServer ? env["GREENLIGHT_SSH_BIN"] ?? "/usr/bin/false" : "/usr/bin/ssh"
+}
 /// Greenlight runs on a server and this Mac rides beside it: the Mac's own scan, stream and trees. Never in a test run but
 /// uitestOnServer's, whose every command stays in its fixture.
 let macSide = macSideOn(host: host, uitest: uitest, selftest: selftest, uitestOnServer: uitestOnServer)
@@ -369,6 +374,31 @@ func mergeTreesPayload(_ primary: [String: Any]?, _ secondary: [String: Any]?, p
 /// When the sidebar was last fresh: the last trees fetch's start, or the oldest stream frame among the hosts it lists (needsLocal:
 /// the Mac's too, when greenlight runs on a server).
 func treesFresh(fetch: Date, server: Date, local: Date, needsLocal: Bool) -> Date { max(fetch, needsLocal ? min(server, local) : server) }
+/// A host's trees payload after its `dash.py trees` fetch answered `out`: the fetch's listing, or the last one marked stale (listOk
+/// false) when it failed. frameNewer (a stream frame landed after the fetch started): the frame's, newer, with only the fetch's
+/// splits, which it drained from pane.py's queue and nothing else would deliver.
+func afterFetch(_ cur: [String: Any]?, out: String, frameNewer: Bool) -> [String: Any]? {
+    var c = cur
+    guard out.hasPrefix("{"), let d = out.data(using: .utf8), let got = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          JSONSerialization.isValidJSONObject(got) else {
+        if !frameNewer { c?["listOk"] = false }
+        return c
+    }
+    if !frameNewer { return newerTrees(got, over: cur) }
+    if let pe = got["pane_events"] { c?["pane_events"] = pe }
+    return c
+}
+/// A host's next trees payload: `b`, unless it was listed before the one it would replace (`listedAt`, on that host's clock: a slow
+/// frame landing after a newer fetch, whose missing new workspace would close its tab and end its session); then the current
+/// one, with `b`'s splits (drained, so nothing else would deliver them).
+func newerTrees(_ b: [String: Any], over cur: [String: Any]?) -> [String: Any]? {
+    // ponytail: by under 60 s, so a host clock stepped back can't freeze the sidebar (a slow frame is seconds old); a per-host
+    // sequence number if a step under 60 s ever matters
+    guard let t = (b["listedAt"] as? NSNumber)?.doubleValue, let c = (cur?["listedAt"] as? NSNumber)?.doubleValue, t < c, c - t < 60 else { return b }
+    var o = cur
+    if let pe = b["pane_events"] { o?["pane_events"] = pe }
+    return o
+}
 /// The trees payload to publish after one host's `dash.py trees` answered: both hosts' worktrees (merged when greenlight runs on
 /// a server), but each host's pane states only once, from the fetch that read them. Each fetch publishes on its own, so without
 /// this the other host's states from the last refresh ride along: a stale "working" after a turn's ping, then the fresh "done",
@@ -573,6 +603,15 @@ struct PaneReplay {
         o["pane_events"] = nil  // never resurrect already-delivered/closed splits on window reload
         return o
     }
+    /// Splits drained (`dash.py` reads and clears pane.py's queue) while no terminal page had loaded to take them: the first page
+    /// that loads gets them once, inside pane.py's 300 s. Never ones a page already had: those stay delivered.
+    private(set) var held = [[String: Any]]()
+    mutating func hold(_ events: Any?) { held = Array((held + ((events as? [[String: Any]]) ?? [])).suffix(50)) }
+    mutating func takeHeld(now: Date = Date()) -> [[String: Any]] {
+        let cutoff = (now.timeIntervalSince1970 - 300) * 1000
+        defer { held = [] }
+        return held.filter { (($0["ts"] as? NSNumber)?.doubleValue ?? 0) >= cutoff }
+    }
 }
 let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Greenlight"  // "greenlight-<workspace>" in a copy
 /// A dev copy's folder on this Mac (Info.plist's GreenlightDev, from build.sh), nil in Greenlight itself. A copy loads its pages
@@ -631,8 +670,7 @@ func remoteArgv(_ remote: String, on host: String = host) -> (String, [String]) 
         if uitest || selftest { return ("/bin/sh", ["-c", remote]) }
         return (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh", ["-lc", localBackendPrefix() + remote])
     }
-    let ssh = uitestOnServer ? ProcessInfo.processInfo.environment["GREENLIGHT_SSH_BIN"] ?? "/usr/bin/false" : "/usr/bin/ssh"  // the shim refuses any other host
-    return (ssh, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
+    return (sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devSsh(host) + ["--", host, remote])
 }
 
 /// The terminal sidebar's Hosts: ~/.ssh/config's Host names, minus wildcards, git hosts and the -ts (Tailscale) twin of a listed host.

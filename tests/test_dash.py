@@ -967,7 +967,7 @@ class _OneFrame(Exception):
 
 _last_keep = (dash.greenlight.STATE / "last.json").read_text()
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
-_out5 = _io.StringIO()
+_out5, _t5 = _io.StringIO(), time.time()
 with mock.patch.object(dash.ade.get("native"), "call", side_effect=_fake_ade), mock.patch.object(dash, "ADES", None), \
      mock.patch.object(sys, "argv", ["dash.py", "stream", "5", "--trees"]), mock.patch.object(dash.time, "sleep", side_effect=_OneFrame), \
      mock.patch.object(sys, "stdout", _out5), _cl.suppress(_OneFrame):
@@ -983,6 +983,10 @@ assert [{k: v for k, v in r.items() if k not in ("agentSessions", "resume")} for
 assert [r["path"] for r in _b["trees"]] == [p["path"] for p in _f["pucks"]] == ["/w/one"], _f
 assert _b["trees"][0]["agent"] == _f["pucks"][0]["state"] == "working", _f
 assert {"listOk", "panes", "repoHosts", "agents", "usage"} <= set(_b), sorted(_b)
+# listedAt: when the frame's own listing ran (before Center's snapshot), on this host's clock: the app keeps the newest listing
+assert _t5 <= _b["listedAt"] <= _f["ts"] + 1, (_t5, _b["listedAt"], _f["ts"])
+with mock.patch.object(dash, "trees", return_value=[]), mock.patch.object(dash, "add_resume", return_value=True):
+    assert dash.trees_payload(listed_at=12.5)["listedAt"] == 12.5 and time.time() - dash.trees_payload()["listedAt"] < 5
 with mock.patch.object(dash, "snapshot", return_value={"pucks": []}) as _snap2:
     assert dash._frame(False) == {"pucks": []} and _snap2.call_args.kwargs == {}  # without --trees: the stream as before
 with mock.patch.object(dash, "live_agents", return_value={}), mock.patch.object(dash, "snapshot", return_value={"pucks": []}), \

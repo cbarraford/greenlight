@@ -3820,14 +3820,17 @@ def oops(a, e):
     diag.event("dash_error", op=a[0], sub=a[1] if a[0] in ("task", "tree", "steward") else None, **diag.failure(e))
 
 
-def trees_payload(listings=None):
-    """The Basement's sidebar: every worktree with its live agent and greenlight's state, the tmux panes' states, usage."""
+def trees_payload(listings=None, listed_at=None):
+    """The Basement's sidebar: every worktree with its live agent and greenlight's state, the tmux panes' states, usage.
+    listedAt: when its worktrees were listed, on this host's clock (listed_at: the stream's, taken before its listing), so the app
+    never takes an older listing over a newer one that landed first."""
+    at = time.time() if listed_at is None else listed_at
     failed: list[str] = []
     ts = trees(failed, listings)
     tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts])
     bp, rh, ug, hm, sf, pe = basement_panes(), repo_hosts(ts), usage_now(), host_metrics_now(), scan_facts(), pane_events()
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
-    return {"trees": ts, "listOk": tmux_ok and not failed, "panes": bp, "repoHosts": rh,
+    return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
             "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
             **({"hostMetrics": hm} if hm else {}), **({"pane_events": pe} if pe else {}), **sf}
 
@@ -3837,11 +3840,12 @@ def _frame(with_trees):
     Center's pucks, so the two floors never disagree about an agent (one feed, one cadence)."""
     if not with_trees:
         return snapshot()
+    at = time.time()
     live = live_agents()
     s = snapshot(live=live)
     try:
         native = ADES is None and ade.is_native()
-        s["basement"] = trees_payload({"native": [w for w, _ in live.values()]} if native else None)
+        s["basement"] = trees_payload({"native": [w for w, _ in live.values()]}, at) if native else trees_payload()
     except Exception as e:  # Center's frame still goes out; the app falls back to `dash.py trees` for the sidebar
         oops(["stream"], e)
     return s

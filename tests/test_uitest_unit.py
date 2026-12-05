@@ -745,3 +745,13 @@ def test_rich_forge_session_toggle_and_agent_seeding(tmp_path, monkeypatch):
         assert any("rf-ci-failed" in c[c.index("-c") + 1] for c in new_sess)
         sess.stop()
     assert not sess.root.exists()
+
+
+def test_every_ssh_launch_takes_ssh_bin():
+    """A uitest server session's ssh (panes, tunnels, mux, bridge, commands) goes through `sshBin`, its fixture's shim: a
+    hard-coded /usr/bin/ssh once let the Basement's first pane reach the real ssh on the test Mac."""
+    src = Path(__file__).resolve().parents[1] / "app" / "Sources"
+    hits = [f"{p.name}:{n}" for p in sorted(src.glob("*.swift"))
+            for n, line in enumerate(p.read_text().splitlines(), 1) if '"/usr/bin/ssh"' in line]
+    # sshBinary itself, and localBackendPrefix's shell string (never under --uitest)
+    assert len(hits) == 2 and all(h.startswith("Config.swift:") for h in hits), hits
