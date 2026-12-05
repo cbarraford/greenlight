@@ -172,13 +172,18 @@ def _install_stub_harnesses(bindir: Path):
         "#!/bin/sh\n"
         "case \" $* \" in\n"
         "  *' stream-json '*)\n"
-        "    BODY=$(cat 2>/dev/null || true)\n"
+        "    BODY=$(cat 2>/dev/null || true); D=''\n"
         "    case \"$BODY\" in\n"  # a prompt asking for a table gets one (the chat canvas, #208)
         "      *uitest-table*) R='Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !12 | passed |\\n| !13 | failed |' ;;\n"
+        "      *'no longer waiting on them'*) R='Stub Chief: it moved on. Nothing else is blocked.' ;;\n"  # Core.carryOn's turn
+        "      *'they approved what your last turn was denied'*) sleep 12; R='Stub Chief: ran it.' ;;\n"  # Approve & run's turn, long enough to hold behind
+        "      *uitest-console-deny*) R='Type 1 in its terminal, then approve the check.\\n[console: mc-uitest-wait]'\n"  # pointed, with a call to approve
+        "        D=',\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_use_id\":\"uitest-deny\",\"tool_input\":{\"command\":\"echo uitest-approved\"}}]' ;;\n"
+        "      *uitest-console*) R='Type 1 in its terminal.\\n[console: mc-uitest-wait]' ;;\n"  # Chief points at a waiting agent
         "      *) R='Stub Chief reply (uitest offline).' ;;\n"
         "    esac\n"
         "    printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\\n' \"$R\"\n"
-        "    printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\",\"session_id\":\"uitest-stub-sid\"}\\n' \"$R\"\n"
+        "    printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"%s\",\"session_id\":\"uitest-stub-sid\"%s}\\n' \"$R\" \"$D\"\n"
         "    ;;\n"
         "  *)\n"
         "    BODY=$(cat 2>/dev/null || true)\n"
@@ -1403,8 +1408,8 @@ class UITestSession:
         self.harness_toggle = p
         return p
 
-    def _seed_pane(self, session: str, ws_path: str, title: str, body: str, wait_for: str | None = None) -> None:
-        cmd = f"printf '\\033]2;{title}\\007{body}'; exec sleep 600"
+    def _seed_pane(self, session: str, ws_path: str, title: str, body: str, wait_for: str | None = None, exe: str = "sleep") -> None:
+        cmd = f"printf '\\033]2;{title}\\007{body}'; exec {shlex.quote(exe)} 600"  # exe: a binary named claude reads as an agent's command
         subprocess.run([
             "tmux", "-f", "/dev/null", "-L", self.tmux_socket, "new-session", "-d", "-s", session, "-c", ws_path,
             "sh", "-c", cmd,

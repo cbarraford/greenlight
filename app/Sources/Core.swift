@@ -49,6 +49,7 @@ final class Core: ObservableObject {
     var chief: String { chief(on: chatHost) }
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }  // Chief's [open: URL]: a forge page in the default browser
+    var openConsole: (String) -> Void = { delegate.toConsole($0) }  // Chief's [console: …]: that terminal tab, in front
     var subs = Set<AnyCancellable>(), mirroring = false
     /// A second window's chat keeps the main one's settings, both ways: Settings (the main chat's) and this chat's own name agree.
     func follow(_ m: Core) {
@@ -332,6 +333,41 @@ final class Core: ObservableObject {
         let (now, lines) = feedDiff(fedFrom, pucks)
         fedFrom = now
         for l in lines { log(l.0, l.1, l.2, l.3) }
+        carryOn()
+    }
+
+    // Chief's [console: …] on an agent waiting on the user: once they answer it there (type in that workspace's terminal) and the
+    // board sees it work again, Chief carries on by itself, once: no "I did that". Never typed for them; a newer message drops it.
+    var pointed: Pointed?
+    func point(_ w: String, on h: String) {
+        pointed = consolePuck(w, pucks).flatMap { p in
+            agentState(p) == "waiting" ? Pointed(path: wsPath(p["path"] as? String ?? ""), name: p["name"] as? String ?? w, host: h) : nil
+        }
+    }
+    /// A newer message (submit, send, a spoken turn): drops the pointer, and a reply still running won't arm one when it ends.
+    func newerMessage() { pointed = nil; run?.superseded = true }
+    var keyAt = Date.distantPast  // the last key in any Basement pane (Run.carry)
+    /// Keys typed in a Basement pane on this worktree (App's "in", typedKeys). Keys before the pointing reply ends don't count
+    /// (nothing is armed yet): they answer once it opens the console.
+    /// ponytail: any tab on that worktree counts, a shell beside the agent too; match the pane's session if that misfires
+    func typed(in cwd: String) { keyAt = Date(); if pointed?.path == wsPath(cwd), pointed?.moved == nil { pointed?.typed = keyAt } }
+    /// Each board snapshot (fed) and each turn's end (next): held while a turn runs, something waits to be sent, or voice mode
+    /// has the floor (Voice.holdsFloor); the next snapshot tries again.
+    func carryOn() {
+        guard let pt = pointed else { return }
+        guard let p = pointedStep(pt, pucks) else { pointed = nil; return }
+        pointed = p
+        guard let st = p.moved, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval, !voice.holdsFloor else { return }
+        pointed = nil
+        msgs.append(Msg(.note, "\(p.name)'s agent is \(st == "done" ? "done" : "working") again: carrying on."))
+        let body = "(Greenlight, not typed by the user: after your [console: …] they typed in \(p.name)'s terminal, and its agent is now "
+            + "\(st), no longer waiting on them.) Read its screen and confirm in a line that it moved on (if it's asking again, say what"
+            + (st == "done" ? "; if it was interrupted and asks what to do instead, or has an unsent draft, they're still on it: say so" : "") + "). "
+            + "Then carry on to the next workspace blocked on the user, as you were; if none is left, say so."
+        let onChat = sameHost(p.host, chatHost), r = Run("Carry on: \(p.name) resumed", on: p.host)  // the Chief that pointed: it has the walk-through
+        if !onChat { r.meterStale = true }
+        r.carry = p
+        start(r, chatSend(on: p.host, scoped: onChat), tellDone: onChat, stdin: onChat && voice.on ? voiceNote + body : body)
     }
     @Published var lastTps = 0.0
     @Published var connected = false
@@ -912,6 +948,7 @@ final class Core: ObservableObject {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
         guard !t.isEmpty || !fs.isEmpty else { return }  // files alone are a message
         if reading > 0 { return fileSays("Still reading your files: send in a moment.") }
+        newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
@@ -1000,7 +1037,7 @@ final class Core: ObservableObject {
             if clearingCount(on: h) > 0 || blockedHosts.contains(h) { return false }
             if q.waits && reading > 0 { blockedHosts.insert(h); return false }
             return true
-        }) else { return }
+        }) else { return carryOn() }  // nothing to send: one held back by the turn that just ended
         let q = queue.remove(at: i)
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
         if q.waits { files = []; refused = [] }
@@ -1011,6 +1048,7 @@ final class Core: ObservableObject {
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
     func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil) {
         active()
+        newerMessage()  // a newer message: the user moved on, or told Chief themselves
         let h = target ?? chatHost
         if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call)); return }  // after Clear's `new`: it deletes attachments
         expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, h) })
@@ -1135,6 +1173,7 @@ final class Core: ObservableObject {
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
         chatEpoch += 1
+        pointed = nil
         canvas.reset()  // a new conversation starts without the last one's canvas, its cards included (#208)
         cancelPlans()
         for work in launchWorks.values { work.cancel() }
@@ -1443,7 +1482,12 @@ final class Core: ObservableObject {
         run = nil
         tps = 0
         if ok && !r.stopping && !r.watch && !r.checkIn {
-            if let w = st.console { delegate.toConsole(w) }
+            if let w = st.console {
+                if let c = r.carry, keyAt > c.typed ?? .distantPast || c.moved == "done" {
+                    msgs.append(Msg(.note, "Next: \(w), not opened: you may still be typing in \(c.name)'s terminal."))
+                } else { openConsole(w) }
+                if !r.superseded { point(w, on: r.runHost) }
+            }
             if let u = st.open ?? r.open { browse(u) }  // the reply's own [open: URL], else one from a block before it
         }
         let doReset = ok && st.reset && onChat

@@ -34,6 +34,24 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("!! and !$ expand as whole words only", expandBang("cat !$ again: !!", "open x/y.go") == "cat x/y.go again: open x/y.go" && expandBang("now!! !4521", "z") == "now!! !4521")
     check("fuzzy: in-order letters match, best start wins: \(fz?.pos ?? [])", fz?.pos.first == 8 && fuzzy("evm test", "open an MR") == nil && fuzzy("ETS", "unit tests") != nil)
     let w0 = newNeeds(nil, [["name": "a", "state": "needs", "why": "x"]]), w1 = newNeeds(w0.now, [["name": "a", "state": "needs"], ["name": "b", "state": "needs", "why": "ci"], ["name": "c", "state": "working"]])
+    let cp: [[String: Any]] = [["name": "acme/fix-ci", "path": "/w/widgets/fix-ci/", "resume": ["session": "mc-r1"]], ["name": "other", "path": "/w/other"]]
+    check("console: [console: …] finds its workspace by session, path or its last part, or name; typed keys aren't the wheel, a focus report or an arrow",
+          ["mc-r1", "/w/widgets/fix-ci", "fix-ci", "acme/fix-ci"].allSatisfy { consolePuck($0, cp)?["path"] as? String == "/w/widgets/fix-ci/" }
+          && consolePuck("ci", cp) == nil && consolePuck(" ", cp) == nil
+          && consolePuck("fix-ci", cp + [["name": "b", "path": "/w/gadgets/fix-ci"]]) == nil  // two worktrees end in fix-ci: no guess
+          && typedKeys("y") && typedKeys("\r") && typedKeys("\u{1b}[<93;1;1My") && typedKeys("\u{1b}[200~yes\u{1b}[201~") && !typedKeys("\u{1b}[<65;10;5M\u{1b}[<65;10;5M")
+          && !typedKeys("\u{1b}]11;rgb:0000/0000/0000\u{1b}\\") && !typedKeys("\u{1b}P>|tmux\u{1b}\\") && !typedKeys("\u{1b}[I") && !typedKeys("\u{1b}[B") && !typedKeys("\u{1b}OA") && !typedKeys("")
+          && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", at: Date(timeIntervalSinceNow: -601), typed: Date()), [["path": "/w/x", "agent": ["state": "working"]]]) == nil
+          && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", typed: Date(timeIntervalSinceNow: -61)), [["path": "/w/x", "agent": ["state": "working"]]]) == nil  // typed a while ago: a timeout, not their answer
+          && pointedStep(Pointed(path: "/w/x", name: "x", host: "local", typed: Date(timeIntervalSinceNow: -5)), [["path": "/w/x", "agent": ["state": "working"]]])?.moved == "working"
+          && !typedKeys("\u{7f}\u{7f}"))
+    // Esc or a menu's "No, tell it what to do" leaves a draft box the board reads `done`: not an answer while they type (#350 review)
+    let doneAt: [[String: Any]] = [["path": "/w/x", "agent": ["state": "done"]]], typedAt = Date()
+    let quiet = Pointed(path: "/w/x", name: "x", host: "local", typed: typedAt)
+    check("console: done counts once the pane is quiet (8 s), working at once",
+          pointedStep(quiet, doneAt, now: typedAt.addingTimeInterval(5)).map { $0.moved == nil } == true  // still typing, maybe: held, not let go
+          && pointedStep(quiet, doneAt, now: typedAt.addingTimeInterval(9))?.moved == "done"
+          && pointedStep(quiet, [["path": "/w/x", "agent": ["state": "working"]]], now: typedAt.addingTimeInterval(1))?.moved == "working")
     check("watch: launch isn't news, a newly-needing workspace is", w0.new.isEmpty && w1.new == ["b": "ci"] && w1.now.count == 2)
     let wp: [[String: Any]] = [["name": "ana/rsi-loop", "path": "/w/ledger/rsi-loop", "repo": "ledger", "state": "needs"],
                                ["name": "chat-scope", "path": "/w/greenlight/chat-scope", "repo": "greenlight", "state": "needs"],
@@ -960,6 +978,135 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.send("Pop up PR 8")
     check("core: [open: URL] opens once a reply finishes, even from a block a later one replaced; a failed reply opens nothing",
           carried == [URL(string: "https://github.com/acme/widgets/pull/7")!] && openMsg == "It's open." && browsed == carried)
+
+    // Chief's [console: …] on a waiting agent: the user answers it in its terminal, the board sees it work, Chief carries on, once
+    var consoled: [String] = [], carryOns = 0
+    mainC.openConsole = { consoled.append($0) }
+    let agentAt = { (st: String) -> [[String: Any]] in
+        [["name": "ws-wait", "path": "/w/ws-wait", "agentSessions": ["mc-wait1"], "agent": ["state": st]], ["name": "ws-b", "path": "/w/ws-b", "agent": ["state": "waiting"]]]
+    }
+    let snap = { (st: String) in mainC.pucks = agentAt(st); mainC.fed(mainC.pucks) }  // as App.queueBuilds: the board, then fed
+    responder = { r, _, s in
+        if r.contains("dwim.py plan") {  // a board command dwim does alone: nothing reaches Chief, so send() never runs
+            return ([#"{"route":"direct","verb":"park","toast":"Parked ws-b","say":"Parked ws-b","actions":[{"verb":"park","ws":"ws-b"}]}"#], 0)
+        }
+        if r.contains("dwim.py apply") { return ([#"{"done":["ws-b"],"errors":[],"unchanged":[],"undo":"u9","ms":3}"#], 0) }
+        guard r.contains("chat.py send") else { return r.contains("autonomy.py gate") ? ([#"{"ok": true}"#], 0) : ([], 0) }
+        if s.contains("no longer waiting on them") { carryOns += 1; return ([#"{"e":"done","ok":true,"text":"It moved on. Next, ws-b."}"#], 0) }
+        if s.contains("[point]") { return ([#"{"e":"done","ok":true,"text":"Type yes in its terminal.\n[console: mc-wait1]"}"#], 0) }
+        return ([#"{"e":"done","ok":true,"text":"ok"}"#], 0)
+    }
+    snap("working"); mainC.send("[point] not waiting")
+    let notWaiting = consoled == ["mc-wait1"] && mainC.pointed == nil  // opened, but nothing to answer
+    snap("waiting"); mainC.send("[point] walk me through the blocked ones")
+    let armed = consoled.count == 2 && mainC.pointed?.path == "/w/ws-wait"
+    mainC.typed(in: "/w/ws-b"); snap("waiting"); snap("working")  // keys in another worktree; then it moves on its own (a prompt timing out)
+    let noClaim = carryOns == 0 && mainC.pointed == nil
+    snap("waiting"); mainC.send("[point] again")
+    mainC.typed(in: "/w/ws-wait/"); snap("waiting")
+    let typedWaiting = carryOns == 0 && mainC.pointed?.typed != nil
+    snap("working")
+    let fired = carryOns == 1 && mainC.pointed == nil && mainC.msgs.contains { $0.text == "ws-wait's agent is working again: carrying on." }
+        && sshLog.last { $0.stdin.contains("no longer waiting") }?.stdin.contains("they typed in ws-wait's terminal, and its agent is now working") == true
+    snap("working"); snap("done")
+    let once = carryOns == 1
+    snap("waiting"); mainC.send("[point] newer"); mainC.typed(in: "/w/ws-wait"); mainC.send("never mind, next one")
+    snap("working")
+    let newerDrops = carryOns == 1 && mainC.pointed == nil
+    snap("waiting"); mainC.send("[point] typed one"); mainC.typed(in: "/w/ws-wait")
+    let chatSends = sshLog.filter { $0.remote.contains("chat.py send") }.count
+    mainC.questions.removeAll()  // no open question for the words to answer
+    mainC.input = "park ws-b"; mainC.submit()  // the composer: a board command dwim does alone drops it too
+    let submitDrops = mainC.pointed == nil && sshLog.filter { $0.remote.contains("chat.py send") }.count == chatSends
+    snap("working")
+    let submitNoFire = carryOns == 1
+    // a board command dwim does alone while the pointing reply still runs: that reply opens its console but arms nothing (#350 review)
+    let unparked = sshOverride
+    var pointing: ((String) -> Void)?
+    sshOverride = { remote, h, stdin, onLine, onExit in
+        if stdin.contains("[point] slow") { pointing = onLine; return Process() }
+        return unparked?(remote, h, stdin, onLine, onExit)
+    }
+    snap("waiting"); mainC.send("[point] slow")
+    let opened = consoled.count
+    mainC.input = "park ws-b"; mainC.submit()
+    sshOverride = unparked
+    pointing?(#"{"e":"done","ok":true,"text":"Type yes in its terminal.\n[console: mc-wait1]"}"#)
+    let staleNoArm = pointing != nil && mainC.run == nil && consoled.count == opened + 1 && mainC.pointed == nil
+    snap("waiting"); mainC.send("[point] by voice"); mainC.typed(in: "/w/ws-wait")
+    mainC.voice.ptt = true  // the turn ends without starting a recognizer
+    mainC.voice.heard = "captions off"; mainC.voice.turn()
+    let commandKeeps = mainC.pointed != nil  // a voice command ("stop" cutting Chief off) isn't a newer message
+    mainC.voice.heard = "park ws-b"; mainC.voice.turn()
+    let spokenDrops = mainC.pointed == nil
+    mainC.voice.ptt = false; mainC.voice.captions = true
+    snap("waiting"); mainC.send("[point] asked on the server", on: "devbox"); mainC.typed(in: "/w/ws-wait")  // an inbox answer to another host's Chief
+    let armedThere = mainC.pointed?.host == "devbox"
+    snap("working")
+    let carriedThere = carryOns == 2 && sshLog.last { $0.stdin.contains("no longer waiting") }?.host == "devbox"
+    // held: voice mode speaking, then a watch turn in flight; each goes once it's free
+    snap("waiting"); mainC.send("[point] voice"); mainC.typed(in: "/w/ws-wait")
+    mainC.voice.on = true; mainC.voice.isLive = false; mainC.voice.speaking = 1
+    snap("working")
+    let heldSpeaking = carryOns == 2 && mainC.pointed?.moved == "working"
+    mainC.voice.speaking = 0; mainC.voice.lines = ["The question it just asked, not yet playing"]; snap("working")
+    let heldLines = carryOns == 2  // a reply queued to be said holds it too, before `speaking` counts it
+    mainC.voice.lines = []; snap("working")
+    let afterSpeaking = carryOns == 3 && sshLog.last { $0.stdin.contains("no longer waiting") }?.stdin.hasPrefix(voiceNote) == true
+    mainC.voice.isLive = true; mainC.voice.lines = []  // drop the carry-on's own reply, queued to be said
+    let liveFree = !mainC.voice.holdsFloor
+    mainC.voice.heard = "um"; mainC.voice.lastIn = Date()
+    let liveHeld = liveFree && mainC.voice.holdsFloor  // GPT-Live mid-sentence holds it, but not words it never hands off
+    mainC.voice.lastIn = Date(timeIntervalSinceNow: -11)
+    let liveLetGo = !mainC.voice.holdsFloor
+    mainC.voice.heard = ""; mainC.voice.isLive = false
+    mainC.voice.on = false
+    var parked: ((String) -> Void)?
+    let plain = sshOverride
+    sshOverride = { remote, h, stdin, onLine, onExit in
+        if stdin.contains("Greenlight's watch") { parked = onLine; return Process() }  // in flight until the test finishes it
+        return plain?(remote, h, stdin, onLine, onExit)
+    }
+    snap("waiting"); mainC.send("[point] held by a turn"); mainC.typed(in: "/w/ws-wait")
+    mainC.watch = true; mainC.watchedAt = .distantPast; mainC.needs = [:]
+    mainC.watched(agentAt("waiting").map { var p = $0; p["state"] = "needs"; return p })
+    let watching = parked != nil && mainC.run?.watch == true
+    snap("working")
+    let heldTurn = carryOns == 3 && mainC.pointed?.moved == "working"
+    parked?(#"{"e":"done","ok":true,"text":"(nothing)"}"#)
+    sshOverride = plain
+    let afterTurn = carryOns == 4 && mainC.pointed == nil
+    // a carry-on's next [console: …] waits if they typed in a pane since their answer (it would take their keys); it opens when they didn't
+    var carrying: ((String) -> Void)?, carryStdin = ""
+    sshOverride = { remote, h, stdin, onLine, onExit in
+        if stdin.contains("no longer waiting") { carrying = onLine; carryStdin = stdin; return Process() }
+        return plain?(remote, h, stdin, onLine, onExit)
+    }
+    let nextOne = #"{"e":"done","ok":true,"text":"It moved on. Next, ws-b.\n[console: ws-b]"}"#
+    snap("waiting"); mainC.send("[point] guard"); mainC.typed(in: "/w/ws-wait")
+    mainC.voice.on = true; mainC.voice.speaking = 1; snap("working")  // moved, but held while voice mode speaks
+    let shownBefore = consoled.count
+    mainC.typed(in: "/w/ws-wait")  // typing again in its pane (a draft for it) before the carry-on even starts
+    mainC.voice.speaking = 0; mainC.voice.on = false; snap("working")
+    carrying?(nextOne)
+    let keptKeys = carrying != nil && consoled.count == shownBefore && mainC.msgs.last?.text == "Next: ws-b, not opened: you may still be typing in ws-wait's terminal."
+        && mainC.pointed?.name == "ws-b"  // still armed: they can open it themselves
+    carrying = nil
+    snap("waiting"); mainC.send("[point] guard, quiet"); mainC.typed(in: "/w/ws-wait"); snap("working")
+    carrying?(nextOne)
+    let openedNext = carrying != nil && consoled.last == "ws-b"
+    carrying = nil
+    snap("waiting"); mainC.send("[point] guard, done")
+    mainC.keyAt = Date(timeIntervalSinceNow: -9); mainC.pointed?.typed = mainC.keyAt  // answered 9 s ago, quiet since
+    let shownDone = consoled.count
+    snap("done")
+    let askedDone = carryStdin.contains("has an unsent draft") && carryStdin.contains("is now done")
+    carrying?(nextOne)  // done reads like a draft after Esc too: named, not opened
+    let namedNext = carrying != nil && askedDone && consoled.count == shownDone && mainC.msgs.last?.text == "Next: ws-b, not opened: you may still be typing in ws-wait's terminal." && mainC.pointed?.name == "ws-b"
+    sshOverride = plain
+    check("core: [console:] on a waiting agent carries on once the user answers it there (not on its own, another worktree, or after a newer message), once, held while speaking or a turn runs: "
+          + "\(notWaiting) \(armed) \(noClaim) \(typedWaiting) \(fired) \(once) \(newerDrops) \(submitDrops) \(submitNoFire) \(staleNoArm) \(commandKeeps) \(spokenDrops) \(armedThere) \(carriedThere) \(heldSpeaking) \(heldLines) \(afterSpeaking) \(liveHeld) \(liveLetGo) \(watching) \(heldTurn) \(afterTurn) \(keptKeys) \(openedNext) \(namedNext)",
+          notWaiting && armed && noClaim && typedWaiting && fired && once && newerDrops && submitDrops && submitNoFire && staleNoArm && commandKeeps && spokenDrops && armedThere && carriedThere && heldSpeaking && heldLines && afterSpeaking && liveHeld && liveLetGo && watching && heldTurn && afterTurn && keptKeys && openedNext && namedNext)
 
     // 6. Watch turn & ping auto/suggest/start
     mainC.pucks = [["name": "ws-watch", "state": "needs", "why": "ci"]]

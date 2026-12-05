@@ -316,6 +316,9 @@ final class UITestServer {
                     "lastChatFailed": app.greenlight.msgs.last?.failed ?? false,
                     "lastChatCanvas": app.greenlight.msgs.last?.canvas ?? false,
                     "canvasShown": app.greenlight.canvas.has, "canvasCollapsed": app.greenlight.canvas.collapsed,
+                    "pointed": app.greenlight.pointed.map { ["name": $0.name, "typed": $0.typed != nil, "moved": $0.moved ?? ""] } ?? [:],  // Core.point's agent
+                    "pendingApproval": app.greenlight.hasPendingApproval,
+                    "agentStates": Dictionary(app.greenlight.pucks.compactMap { p in (p["name"] as? String).map { ($0, agentState(p)) } }, uniquingKeysWith: { a, _ in a }),
                     "inboxOpen": app.greenlight.inboxOpen,
                     "inboxConfirm": app.greenlight.inboxConfirm,
                     "waitingCount": app.greenlight.waiting.count,
@@ -463,6 +466,13 @@ final class UITestServer {
                 v.on = to != "off"; v.transcript = to == "transcript"
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
+            case "agePointed":  // --secs N: Chief pointed at its agent N s ago (Core.pointed: the 10-minute cutoff)
+                app.greenlight.pointed?.at = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
+                done(["ok": true, "pointed": app.greenlight.pointed != nil])
+            case "voiceTurn":  // --text: the recognizer's last words as push to talk lets go (Voice.turn); no mic, nothing starts listening
+                let v = app.greenlight.voice, was = v.ptt
+                v.ptt = true; v.heard = req["text"] as? String ?? ""; v.turn(); v.ptt = was
+                done(["ok": true, "captions": v.captions])
             case "voiceCaptions":  // the header's captions knob
                 app.greenlight.voice.captions.toggle()
                 done(["ok": true, "captions": app.greenlight.voice.captions])
@@ -753,7 +763,7 @@ extension UITestServer {
     }
 
     /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, or `glance`): "click:<control>@<window>"
-    /// (a mouse click on it, viewFrame; none: the window's middle, the orb) and "key:<c>@<window>" (one key to whatever has
+    /// (a mouse click on it, viewFrame; none: the window's middle, the orb) and "key:<c>@<window>" (one key, or return/tab/escape/space, to whatever has
     /// that window's keys). An error string when it can't be taken.
     private func pressMore(_ step: String, app: App) -> String? {
         guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }
@@ -761,11 +771,10 @@ extension UITestServer {
         guard let win = target == "glance" ? UITestServer.glanceWin : window(for: target, app: app) else { return "no window: \(target)" }
         if what.hasPrefix("click:") {
             return click(win, String(what.dropFirst(6)))
-        } else if what.hasPrefix("key:"), what.count == 5 {
-            let c = String(what.suffix(1))
+        } else if what.hasPrefix("key:"), let (code, c) = UITestServer.nativeKeys[String(what.dropFirst(4))] ?? (what.count == 5 ? (0, String(what.suffix(1))) : nil) {
             func ev(_ t: NSEvent.EventType) -> NSEvent? {
                 NSEvent.keyEvent(with: t, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
-                                 context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: 0)
+                                 context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)
             }
             guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
             win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here

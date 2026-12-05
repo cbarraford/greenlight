@@ -2884,6 +2884,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return p
     }()
     var ptys = [String: Pty]()  // one shell per tab, by "window:tab"
+    var ptyWs = [String: String]()  // the worktree each pane opened on ("window:tab" → its ws): Core.typed hears keys by worktree
     var ptySession = [String: String]()  // the tmux session each of those attached ("window:tab" → mc-…)
     var ptyCleanup = [String: () -> Void]()  // cancels mux/bridge watchdog & releases SshMux slot when a pane stops
     var ptySize = [String: (cols: Int, rows: Int)]()  // latest grid size per pane, kept for direct fallback retries
@@ -2892,7 +2893,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let termBridge = TermBridgePool()
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
         ptyCleanup.removeValue(forKey: id)?()
-        ptySize[id] = nil
+        ptySize[id] = nil; ptyWs[id] = nil  // every stop (close, reload, a window closing) forgets the pane's worktree
         if !keepPendingIn { ptyPendingIn[id] = nil }
         let session = ptySession[id]
         if termBridge.hasPane(id) { termBridge.close(id: id, session: session, kill: killSession) }
@@ -3340,6 +3341,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let at = paneTarget(ws) else { return }
         let id = "\(wid):\(tid)"
         stopPty(id, keepPendingIn: keepPendingIn)
+        ptyWs[id] = ws
         let isRemote = !isLocalHost(at.host)
         if allowBridge && runsScripts(ws) && termBridge.isReady(on: at.host) {
             let t0 = Date()
@@ -3628,6 +3630,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if !termBridge.write(id: id, text: d) { ptys[id]?.write(d) }
             greenlight.active()
+            if typedKeys(d), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
         case "size":
             ptySize[id] = (cols, rows)
             if !termBridge.resize(id: id, cols: cols, rows: rows) { ptys[id]?.resize(cols: cols, rows: rows) }
