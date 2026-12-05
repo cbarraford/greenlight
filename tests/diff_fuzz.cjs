@@ -290,10 +290,7 @@ function findChromiumExecutable(pw) {
     return fs.existsSync(process.env.DIFF_FUZZ_CHROMIUM_EXE) ? process.env.DIFF_FUZZ_CHROMIUM_EXE : null;
   }
   if (process.env.CHROME && fs.existsSync(process.env.CHROME)) return process.env.CHROME;
-  try {
-    const def = pw.chromium.executablePath();
-    if (def && fs.existsSync(def)) return def;
-  } catch {}
+  // The headless shell first, as js_harness.cjs: full Chrome for Testing's first page load took 2-15 s offline, past ACTION_TIMEOUT_MS
   const rels = [
     "chrome-headless-shell-linux64/chrome-headless-shell",
     "chrome-linux64/chrome",
