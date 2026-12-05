@@ -312,6 +312,18 @@ class SessionTrustTests(unittest.TestCase):
         with mock.patch.object(ade_basement, "outside", return_value=None):
             ade_basement.remove(parent, force=True, hooks=False)
         self.assertTrue(harness.is_untrusted_create(str(self.repo), "", name="fix-again", base="external-feature"))
+        # A local branch tracking the flagged one (`git branch --track`), or tracking that tracker, keeps the verdict;
+        # an upstream cycle ends
+        _git(self.repo, "branch", "--track", "followup", "external-feature")
+        _git(self.repo, "branch", "--track", "followup2", "followup")
+        tracked = ade_basement.create(str(self.repo), "fix-followup", "followup2", "Fix it", hooks=False)["worktree"]["path"]
+        self.assertFalse(harness.is_own_worktree(tracked))
+        self.assertEqual(harness.trust("codex", tracked), [])
+        _git(self.repo, "branch", "loopa", "main")
+        _git(self.repo, "branch", "--set-upstream-to=loopa", "main")
+        _git(self.repo, "branch", "--set-upstream-to=main", "loopa")
+        self.assertFalse(harness.is_untrusted_create(str(self.repo), "", name="fix-loop", base="loopa"))
+        _git(self.repo, "branch", "--unset-upstream", "main")
 
         # A `git worktree move` keeps the verdict (the ledger is keyed by path; the branch isn't), even with bypass on
         moved = str(self.tmp / "moved-child")
@@ -331,6 +343,54 @@ class SessionTrustTests(unittest.TestCase):
             harness.mark_untrusted_worktree(own)
         self.assertTrue(harness.is_untrusted_checkout(own))
         self.assertEqual(harness.trust("codex", own), [])
+
+    def test_child_of_a_checkout_untrusted_by_its_goal_or_scan_is_untrusted(self) -> None:
+        # A colleague's branch checked out plainly (no branch flag) is untrusted by its goal or scanned MR alone; a child
+        # cut from that branch is the same code, so it gets no own-worktree session trust either
+        origin = self.tmp / "origin.git"
+        _git(self.tmp, "init", "-q", "--bare", str(origin))
+        _git(self.repo, "remote", "set-url", "origin", str(origin))
+        _git(self.repo, "push", "-q", "origin", "main:feature")
+        _git(self.repo, "fetch", "-q", "origin")
+        parent = str(self.tmp / "widgets.feature")
+        _git(self.repo, "worktree", "add", "-q", "--track", "-b", "feature", parent, "origin/feature")
+        self.assertFalse(harness.is_untrusted_create(str(self.repo), "", name="fix-feature", base="feature"))
+        ade_common.set_goal(parent, "Review !42: Colleague's feature")
+        child = ade_basement.create(str(self.repo), "fix-feature", "feature", "Fix the flaky test", hooks=False)["worktree"]["path"]
+        self.assertFalse(harness.is_own_worktree(child))
+        self.assertEqual(harness.trust("codex", child), [])
+        ade_common.set_goal(parent, "")
+        (self.home / "last.json").write_text(json.dumps({"rows": [{"path": parent, "branch": "feature", "goal": "",
+            "mr": {"iid": 42, "role": "review", "fork": False, "state": "opened"}}]}))
+        self.assertTrue(harness.is_untrusted_create(str(self.repo), "", name="fix-again", base="feature"))
+        # Removing that checkout keeps its branch, and the verdict goes with the branch
+        with mock.patch.object(ade_basement, "outside", return_value=None):
+            ade_basement.remove(os.path.realpath(parent), force=True, hooks=False)
+        self.assertTrue(harness.is_untrusted_create(str(self.repo), "", name="fix-later", base="feature"))
+        # ...but your own workspace whose branch name a fork PR shares (a scan row matched by name) keeps its name clean
+        mine = ade_basement.create(str(self.repo), "patch-1", "origin/main", "Mine", hooks=False)["worktree"]["path"]
+        (self.home / "last.json").write_text(json.dumps({"rows": [{"path": mine, "branch": "patch-1", "goal": "",
+            "mr": {"iid": 7, "role": "review", "fork": True, "state": "opened"}}]}))
+        self.assertTrue(harness.is_untrusted_checkout(mine))
+        with mock.patch.object(ade_basement, "outside", return_value=None):
+            ade_basement.remove(os.path.realpath(mine), force=True, hooks=False)
+        (self.home / "last.json").write_text("{}")
+        self.assertFalse(harness.is_untrusted_create(str(self.repo), "", name="fix-patch", base="patch-1"))
+        # ...and through a local branch tracking it, its origin twin, or a branch tracking that twin
+        _git(self.repo, "branch", "--track", "followup", "feature")
+        _git(self.repo, "branch", "--track", "twin", "origin/feature")
+        for base in ("followup", "origin/feature", "twin"):
+            self.assertTrue(harness.is_untrusted_create(str(self.repo), "", name="fix-" + base.replace("/", "-"), base=base), base)
+        self.assertFalse(harness.is_untrusted_create(str(self.repo), "", name="fix-main", base="origin/main"))
+        # A fork setup (local main tracks upstream/main) doesn't make origin/main, or a branch tracking it, untrusted:
+        # the twin counts only for its own verdict, never for where that local copy points
+        _git(self.repo, "push", "-q", "origin", "main")
+        _git(self.repo, "remote", "add", "upstream", str(origin))
+        _git(self.repo, "fetch", "-q", "upstream")
+        _git(self.repo, "branch", "-u", "upstream/main", "main")
+        _git(self.repo, "branch", "--track", "fix-up", "origin/main")
+        self.assertFalse(harness.is_untrusted_create(str(self.repo), "", name="fix-main", base="origin/main"))
+        self.assertFalse(harness.is_untrusted_create(str(self.repo), "", name="fix-up2", base="fix-up"))
 
     def test_untrusted_create_fails_closed_when_the_branch_flag_cannot_be_written(self) -> None:
         # A concurrent git config writer holds .git/config.lock: the branch flag can't stick, so creating an untrusted
@@ -663,6 +723,11 @@ class SessionTrustTests(unittest.TestCase):
         # Temporary explore branch is cleaned up from repo_dir
         branches = _git(self.repo, "branch", "--list", "bughunt/explore-*")
         self.assertEqual(branches, "")
+        # A failed `worktree remove` (the agent deleted .git) still leaves no explore branch behind
+        with bughunt._detached_explore_worktree(self.repo) as explore_wt:
+            (explore_wt / ".git").unlink()
+        self.assertFalse(explore_wt.exists())
+        self.assertEqual(_git(self.repo, "branch", "--list", "bughunt/explore-*"), "")
 
         # Patch worktree helper marks own and unmarks cleanly on removal
         patch_wt = self.tmp / "gl-bughunt-patch"

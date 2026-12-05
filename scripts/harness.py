@@ -53,7 +53,8 @@ H: dict[str, dict[str, Any]] = {
     "pi": {"safe": None, "bypass": [], "system": True},
     # Gemini CLI: headless when stdin isn't a TTY (the text rides on stdin); no system-prompt or effort flag. Headless in a
     # folder it doesn't trust it refuses to start, so both modes pass --skip-trust (trust loads the folder's .gemini
-    # settings; what the agent may do is still the approval mode).
+    # settings; what the agent may do is still the approval mode). An interactive session drops it unless `trust()`
+    # gives it back (an own worktree, or bypass on): there Gemini asks, and the board shows the trust prompt.
     "gemini": {"safe": ["--approval-mode", "auto_edit", "--skip-trust"], "bypass": ["--approval-mode", "yolo", "--skip-trust"], "system": False},
     "agy": {"safe": ["--mode", "accept-edits"], "bypass": ["--dangerously-skip-permissions"], "system": False},
 }
@@ -391,6 +392,17 @@ def flag_untrusted_branch(repo: str, branch: str) -> None:
         raise OSError(f"couldn't mark branch {branch} untrusted in its git config (is .git/config.lock held?)")
 
 
+def keep_untrusted_verdict(path: str) -> None:
+    """Before removing a worktree (its branch stays), put an untrusted verdict held only by its goal, scan or ledger
+    on its branch, so a later workspace cut from that branch isn't trusted. Raises when the flag can't stick. One the
+    ledger records as your own keeps its name clean: a scan row matched by branch name (a fork PR's `patch-1`) is
+    only a passing verdict there, never one to make permanent."""
+    if is_own_worktree(path) and not _match_ledger_state(path, "untrusted"):
+        return
+    if is_untrusted_checkout(path) and (branch := ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")):
+        flag_untrusted_branch(path, branch)
+
+
 def unflag_missing_branch(repo: str, branch: str) -> None:
     """Undo flag_untrusted_branch when the create it guarded made no branch; a branch that exists keeps its flag."""
     if not ade_common.git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
@@ -434,11 +446,29 @@ def is_own_worktree(path: str) -> bool:
     return _match_ledger_state(path, "own")
 
 
-def _untrusted_branch(repo_path: str, branch: str) -> bool:
-    """True when `branch` is a review branch or its git tracking config points outside origin/refs/heads."""
-    if not branch or _REVIEW_BRANCH_RE.match(branch):
-        return True
-    if ade_common.git(repo_path, "config", "--type=bool", "--get", f"branch.{branch}.{_UNTRUSTED_KEY}") == "true":
+def _checked_out_untrusted(repo_path: str, branch: str) -> bool:
+    """True when `branch` is checked out in a worktree its ledger, goal or scan verdict marks untrusted (no branch flag
+    needed), so a child cut from that branch doesn't get the session trust its checkout is denied."""
+    path = ""
+    for line in ade_common.git(repo_path, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = line.removeprefix("worktree ")
+        elif line == f"branch refs/heads/{branch}" and path and (
+                _match_ledger_state(path, "untrusted") or _untrusted_scan_or_goal(path)):
+            return True
+    return False
+
+
+def _marked_untrusted(repo_path: str, branch: str) -> bool:
+    """`branch`'s own verdict: a review-style name, the untrusted flag, or an untrusted checkout of it."""
+    return bool(_REVIEW_BRANCH_RE.match(branch)) or _checked_out_untrusted(repo_path, branch) or ade_common.git(
+        repo_path, "config", "--type=bool", "--get", f"branch.{branch}.{_UNTRUSTED_KEY}") == "true"
+
+
+def _untrusted_branch(repo_path: str, branch: str, _seen: frozenset[str] = frozenset()) -> bool:
+    """True when `branch` is a review branch, flagged, checked out in an untrusted worktree, its git tracking config
+    points outside origin/refs/heads, or it tracks a local branch (`git branch --track`) that is itself untrusted."""
+    if not branch or _marked_untrusted(repo_path, branch):
         return True
     remote = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.remote")
     if remote and remote not in ("origin", "."):
@@ -451,7 +481,10 @@ def _untrusted_branch(repo_path: str, branch: str) -> bool:
         return False
     if not merge_ref.startswith("refs/heads/"):
         return True
-    return bool(_REVIEW_BRANCH_RE.match(merge_ref.removeprefix("refs/heads/")))
+    up, seen = merge_ref.removeprefix("refs/heads/"), _seen | {branch}
+    if remote == "origin":  # origin/<up>: only its local twin's own verdict, never where that copy tracks
+        return up != branch and _marked_untrusted(repo_path, up)
+    return up not in seen and _untrusted_branch(repo_path, up, seen)  # `git branch --track <local>`: that branch's verdict
 
 
 def _is_foreign_base(main: str, base: str | None) -> bool:
@@ -466,8 +499,8 @@ def _is_foreign_base(main: str, base: str | None) -> bool:
                 return True
             if full.startswith("refs/heads/"):
                 return _untrusted_branch(main, full.removeprefix("refs/heads/"))
-            if full.startswith("refs/remotes/origin/"):
-                return bool(_REVIEW_BRANCH_RE.match(full.removeprefix("refs/remotes/origin/")))
+            if full.startswith("refs/remotes/origin/"):  # a review name, or its local twin is marked untrusted (same code)
+                return _marked_untrusted(main, full.removeprefix("refs/remotes/origin/"))
             return True
         if ade_common.git(main, "rev-parse", "--verify", "-q", f"{base}^{{commit}}"):
             return True

@@ -870,6 +870,7 @@ def remove(worktree_id, force=False, hooks=True):
         raise RuntimeError(f"{worktree_id} is a repo's main checkout: it is never removed")
     if out := outside(ws["path"], [w["path"] for w in trees], idle_ok=True):
         raise RuntimeError(f"{out} runs in {worktree_id} outside Greenlight: it isn't removed under it")
+    harness.keep_untrusted_verdict(ws["path"])  # its branch stays: so does a goal- or scan-only verdict
     if hooks:
         _teardown(ws["repoId"], ws["path"])
     rm_snap = harness.worktree_snapshot(ws["path"])

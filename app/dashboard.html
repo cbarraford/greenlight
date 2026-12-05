@@ -2846,10 +2846,11 @@ function grow(t){ t.style.height = ""; if (t.scrollHeight > t.clientHeight) t.st
 function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.chat.tried) && Date.now() - st.chat.at < CHAT_KEEP) }  // a message went in (or was tried: its picker may be gone), within CHAT_KEEP of your last word or a reply that ended its turn
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
-const trustSheet = p => trustAsking(p) || ((ui.ask[p.name] || {}).resp || {}).kind === "trust";  // known from the puck, or from the ask reply
+const askKey = a => [a.state, a.since, a.last, a.asking && a.asking.kind, a.asking && a.asking.text].join("|");  // since: an agent can ask again with no text in between
+const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p.agent) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
-  const a = p.agent, st = ui.ask[p.name], key = [a.state, a.since, a.last, a.asking && a.asking.kind, a.asking && a.asking.text].join("|");  // since: an agent can ask again with no text in between
+  const a = p.agent, st = ui.ask[p.name], key = askKey(a);
   if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
@@ -2985,7 +2986,7 @@ function batchReview(st, qs, busy){
    click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
 function answerKeys(e){
   const p = ui.answering && puckOf(ui.answering); if (!p || e.altKey) return;
-  const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) ? batchQs(st) : null, b = qs && bState(st);
+  const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) && !trustSheet(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
   if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return openPage(p.name) }  // its one action: answered in the workspace, never sent from here
@@ -5028,6 +5029,11 @@ function dqApprovalItem(a){
       {label: live.length ? "Deny" : "Dismiss", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
 }
 function dqAgentItem(p){
+  if (trustSheet(p)) { const a = p.agent;  // answered in the workspace, never from here: no reply, and the item stays until it's done
+    return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
+      text: String((trustAsking(p) ? a.asking.text : ui.ask[p.name].resp.question) || a.last || "Trust prompt"),  // the trust prompt's own text, as its sheet shows
+      meta: `${agentMeta(a.type).name} is waiting on a trust prompt · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
+      actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPage(p.name) }}]} }
   const a = p.agent, on = ui.dq.open && dqSel() === "w:" + p.name, st = on ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p.name);  // its suggested replies, now that it's the one shown
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),

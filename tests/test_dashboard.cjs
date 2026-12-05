@@ -3941,6 +3941,49 @@ test("trust prompt: the hex says Open and the list row's Open button leaves its 
   assert.equal((await posts(page, "answer")).length, 0);
 });
 
+test("trust prompt: a stale picker gets no keys and the queue offers only Open workspace", async page => {
+  // An earlier two-question picker for the same workspace is still in ui.ask when a trust prompt comes up
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0].state = "needs";
+  snap.pucks[0].agent = {state: "waiting", type: "claude", last: "Pick", since: Date.now() - 600000};
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.evaluate(() => window.mc.asked({name: "plan-a", question: "Pick", kind: "menu", options: [{key: "1", label: "Old A"}, {key: "2", label: "Old B"}],
+    questions: [{header: "Q1", question: "First?", options: ["A", "B"]}, {header: "Q2", question: "Second?", options: ["C", "D"]}]}));
+  snap.pucks[0].agent = {state: "waiting", type: "claude", last: "", since: Date.now() - 60000,
+    asking: {agent: "claude", kind: "trust", text: "Do you trust the files in this folder?", cmd: ""}};
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.evaluate(() => { __posts.length = 0; openAnswer("plan-a"); ui.answerAt = 0 });
+  await page.click(".sheet #ahead");
+  await page.evaluate(() => { ui.answerAt = 0 });
+  for (const k of ["1", "2", "Meta+Enter"]) await page.keyboard.press(k);
+  assert.equal((await posts(page, "answer")).length, 0, "digits and ⌘↵ on a trust sheet send nothing");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".sheet", {state: "detached"});
+  // The decision queue: the trust item has no reply box and no stale options, only Open workspace, and stays queued
+  await page.evaluate(() => dqOpen());
+  await page.waitForSelector("#dq .dqsel");
+  assert.equal(await page.$("#dq .dqsel #dq-reply"), null, "a trust item has no reply box");
+  const btns = await page.$$eval("#dq .dqsel .dqa button", xs => xs.map(x => x.innerText.replace(/\s+/g, " ").trim()));
+  assert.ok(btns.length === 1 && /Open workspace/.test(btns[0]), `only Open workspace, got ${JSON.stringify(btns)}`);
+  assert.match(await page.textContent("#dq .dqsel"), /trust prompt/);
+  await page.keyboard.press("1");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
+  assert.equal((await posts(page, "answer")).length, 0);
+  assert.ok(await page.evaluate(() => dqItems().some(i => i.key === "w:plan-a")), "the trust item stays in the queue");
+  // A trust verdict known only from the ask reply ends with that wait: the agent's next question gets its reply box back
+  await page.evaluate(() => { closePage(); dqClose() });
+  snap.pucks[0].agent = {state: "waiting", type: "codex", last: "", since: Date.now() - 30000};
+  await page.evaluate(s => { ui.ask = {}; window.mc.update(s); openAnswer("plan-a") }, snap);
+  await page.evaluate(() => window.mc.asked({name: "plan-a", question: "Trust this folder?", kind: "trust", options: []}));
+  assert.ok(await page.evaluate(() => trustSheet(puckOf("plan-a"))));
+  await page.keyboard.press("Escape");
+  snap.pucks[0].agent = {state: "waiting", type: "codex", last: "Which file?", since: Date.now() - 1000};
+  await page.evaluate(s => { __posts.length = 0; window.mc.update(s) }, snap);
+  assert.equal(await page.evaluate(() => trustSheet(puckOf("plan-a"))), false, "a cached trust reply doesn't outlive its wait");
+  await page.evaluate(() => dqOpen());
+  await page.waitForSelector("#dq .dqsel #dq-reply");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

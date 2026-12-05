@@ -3092,15 +3092,16 @@ def _detached_explore_worktree(repo_dir: Path):
         yield explore_wt
     finally:
         rm_ok = _remove_own_worktree(repo_dir, explore_wt)
-        if added:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(["git", "-C", str(repo_dir), "branch", "-D", "--", branch], capture_output=True, timeout=30)
+        # Prune first: git refuses to delete a branch a registered (even missing) worktree still has checked out.
         if not added or not rm_ok:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
                     ["git", "-C", str(repo_dir), "worktree", "prune"],
                     capture_output=True, timeout=30,
                 )
+        if added:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["git", "-C", str(repo_dir), "branch", "-D", "--", branch], capture_output=True, timeout=30)
 
 
 def _build_llm_findings(
