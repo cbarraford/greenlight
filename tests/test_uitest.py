@@ -857,24 +857,41 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
 
 def verify_composer_keeps_keys(ui1: uitest.UITestSession, rounds: int = 3) -> None:
     """A click in the chat composer keeps the keys while Center's page redraws: renders that land before the page hears
-    the keys left (its window `blur` comes late) must not focus the ringed hex, which would take them back natively."""
+    the keys left (its window `blur` comes late) must not focus the ringed hex, which would take them back natively.
+    The main Center and an L1's (CenterWindow, each with its own composer)."""
     be_on(ui1, True, "up")
     names = {p: n for n, p in ui1.eval("dashboard", "ui.snap.pucks.map(p => [p.name, p.path])")["result"]}
     a = next(iter(names))
-    for n in range(rounds):
-        assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
-        press(ui1, "keys")
-        wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
-        ui1.wait_for("dashboard", f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
-        storm = "(() => { const t = setInterval(renderMain, 0); setTimeout(() => clearInterval(t), 1500); return true })()"
-        assert ui1.eval("dashboard", storm)["result"] is True  # the stream's frames, a rescan, a resize: redraws, all the time
-        press(ui1, "click:AppKitTextField@dashboard")
-        for i in range(12):
-            k = ui1.state()["keys"]
-            assert k == "text", f"round {n}, {i / 10:.1f} s: a redraw took the keys out of the composer (to {k})"
-            time.sleep(0.1)
-        time.sleep(0.5)  # the storm is over
-    print(f"ok  a click in the composer keeps the keys through a redraw storm ({rounds} rounds)")
+    lid = ui1.action("newL1")["id"]
+    l1 = f"l1:{lid}"
+    ui1.wait_for(l1, f"Boolean(window.mc) && [...document.querySelectorAll('#main .cell')].some(e => e.dataset.name === {names[a]!r})", timeout=15)
+
+    def keys(page: str) -> str:
+        if page == "dashboard":
+            return ui1.state()["keys"]
+        return next(o["keys"] for o in ui1.action("l1State")["l1"]["others"] if o["id"] == lid)
+
+    try:
+        for page, take in (("dashboard", "keys"), (l1, f"keys@{l1}")):
+            for n in range(rounds):
+                assert ui1.eval(page, f"mc.ringPath({a!r})")["result"] is True
+                press(ui1, take)
+                deadline = time.time() + 5
+                while keys(page) != "page":
+                    assert time.time() < deadline, f"{page}: the page never took the keys"
+                    time.sleep(0.1)
+                ui1.wait_for(page, f"document.activeElement?.dataset?.name === {names[a]!r}", timeout=5)
+                storm = "(() => { const t = setInterval(renderMain, 0); setTimeout(() => clearInterval(t), 1500); return true })()"
+                assert ui1.eval(page, storm)["result"] is True  # the stream's frames, a rescan, a resize: redraws, all the time
+                press(ui1, f"click:AppKitTextField@{page}")
+                for i in range(12):
+                    k = keys(page)
+                    assert k == "text", f"{page} round {n}, {i / 10:.1f} s: a redraw took the keys out of the composer (to {k})"
+                    time.sleep(0.1)
+                time.sleep(0.5)  # the storm is over
+            print(f"ok  {page}: a click in the composer keeps the keys through a redraw storm ({rounds} rounds)")
+    finally:
+        ui1.action("close", window=l1)
 
 
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
