@@ -963,6 +963,15 @@ test("ssh couldn't connect (255): the pane and layout stay, a key reconnects to 
   assert.equal((await posts(page, "close")).pop().session, o.session);
 });
 
+test("a terminal's deferred refocus doesn't take focus back from what took it next (⌘J, then Find… from the palette)", async page => {
+  const after = js => page.evaluate(js => { eval(js); return new Promise(r => setTimeout(() => r(document.activeElement.id), 20)) }, js);
+  assert.equal(await after("cur.focus.t.focus(); palette(true)"), "pq", "⌘J right after a pane took focus keeps the palette's input");
+  await page.keyboard.press("Escape");
+  assert.equal(await after("palette(true); palRun(() => find(true))"), "fq", "the palette's Find… keeps the find box");
+  assert.equal(await after("find(false); cur.focus.t.focus()"), "", "a terminal's own focus still lands");
+  assert.ok(await page.evaluate(() => cur.focus.box.contains(document.activeElement)));
+});
+
 test("⌘J: fuzzy jump to a workspace", async page => {
   await page.keyboard.press("Meta+j");
   assert.equal(await page.$eval("#pal", p => p.hidden), false);
