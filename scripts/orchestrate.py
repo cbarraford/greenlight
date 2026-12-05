@@ -279,6 +279,13 @@ def sig(r):
     return f"{step}@{(r.get('mr') or {}).get('sha') or head(r)}"
 
 
+def ci_jobs(r):
+    """Which run failed: a re-run's jobs get new ids (GitLab) or run URLs (GitHub). '' when none are listed."""
+    keys = sorted(str(j.get("id") or j.get("url") or j.get("name")) for j in (r.get("mr") or {}).get("failed_jobs") or []
+                  if isinstance(j, dict))
+    return ws_state.digest(" ".join(keys)) if keys else ""
+
+
 def keyed(rows, migrate=True):
     return ws_state.keyed(rows, migrate=migrate)
 
@@ -286,7 +293,9 @@ def keyed(rows, migrate=True):
 def fork(r, card):
     """Why this dispatch needs judgment, or None when it's mechanical."""
     s, step = sig(r), r["next"]["step"]
-    same = [d for d in card["dispatches"] if d.get("sig") == s]
+    ci = ci_jobs(r) if step == "ci_green" else ""
+    # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
+    same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)]
     nxt_agent = r["next"].get("agent")
     if same and "out of tokens" in r["next"]["action"] and nxt_agent and nxt_agent not in {d["agent"] for d in same}:
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
@@ -1310,7 +1319,8 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None):
             mr = r.get("mr") or {}
             c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
-                                "assignment": assignment, "pending": True}] + c["dispatches"]
+                                "assignment": assignment, "pending": True,
+                                **({"ci": ci} if r["next"]["step"] == "ci_green" and (ci := ci_jobs(r)) else {})}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
                 return False
@@ -1766,7 +1776,7 @@ TRIAGE_Q = ("A fresh verifier couldn't prove this about the change: \"{gap}\". C
 
 def fullsend_triage(rows):
     """Full send: an uncertain verify escalated to the user is triaged once on the full-send model. The gaps a builder can prove go
-    back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and the verdict stays the user's. A model that didn't
+    back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and it's a pass when greenlight.fs_acceptable, else the user's. A model that didn't
     answer leaves it untriaged for the next tick. The row's next step is re-read in place, so this tick dispatches the builder."""
     out = []
     for r in rows:
@@ -1785,15 +1795,19 @@ def fullsend_triage(rows):
         if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()):
             continue
         provable = [g for i, g in enumerate(gaps) if (ans.get(str(i)) or {}).get("value")]
-        if not greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable):
+        if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))
+        accepted = rec.get("verdict") == "pass"
         if provable and (chk := greenlight._check_verify(r["project"], mr)):
             r["next"] = {**nxt, "owner": chk[0], "action": chk[1], "cmd": chk[2]}
+        elif accepted:  # off the user's queue now (phase_me runs next); the next scan finds the step after verified
+            r["next"] = {**nxt, "owner": "working", "action": "full send took the verdict as a pass: no gap is one a builder can prove", "cmd": None}
         ws_state.record_activity(r["card"], f"Chief: {len(provable)} of {len(gaps)} unproven gaps go back to the builder" if provable
+                                 else "Chief: no unproven gap is one a builder can prove and the grade clears the bar; verified" if accepted
                                  else "Chief: no unproven gap is one a builder can prove; the verdict is yours", kind="decided",
-                                 step="verified", ok=bool(provable), model=fullsend.model())
-        out.append(f"triaged {r['name']}: {len(provable)}/{len(gaps)} provable")
+                                 step="verified", ok=bool(provable) or accepted, model=fullsend.model())
+        out.append(f"triaged {r['name']}: {len(provable)}/{len(gaps)} provable" + (", accepted" if accepted else ""))
     return out
 
 
