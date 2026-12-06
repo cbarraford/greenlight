@@ -311,9 +311,12 @@ def test_claude_fixture_streams_reply_before_stdin_closes(tmp_path):
         ready, _, _ = select.select([proc.stdout], [], [], 1)
         assert ready, "fixture Claude waited for the app to close stdin"
         assert "Stub Chief reply" in proc.stdout.readline()
+        proc.stdin.close()
+        assert proc.wait(timeout=1) == 0
     finally:
-        proc.terminate()
-        proc.wait(timeout=2)
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=2)
 
 
 def test_adversarial_fixture_seeds_waiting_agent_and_keeps_xss_name_across_rescan(tmp_path):
