@@ -1,6 +1,7 @@
 """Unit tests for scripts/uitest.py (cross-platform: RPC framing, session lifecycle, CLI, fixtures)."""
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -294,6 +295,25 @@ def test_default_fixture_survives_native_rescan_with_visible_pucks(tmp_path):
     for name in ("fix-auth", "add-metrics"):
         assert by_name[name]["project"] == "acme/widgets", by_name[name]
         assert by_name[name]["state"] not in ("quiet", "done"), by_name[name]
+
+
+def test_claude_fixture_streams_reply_before_stdin_closes(tmp_path):
+    """A chat request keeps stdin open, so the offline Claude shim must not wait for EOF."""
+    _, bindir, _ = uitest._make_fixture(tmp_path, "default")
+    proc = subprocess.Popen(
+        [str(bindir / "claude"), "-p", "--output-format", "stream-json"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert proc.stdin and proc.stdout
+        proc.stdin.write("hello from the open chat pipe\n")
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stdout], [], [], 1)
+        assert ready, "fixture Claude waited for the app to close stdin"
+        assert "Stub Chief reply" in proc.stdout.readline()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=2)
 
 
 def test_adversarial_fixture_seeds_waiting_agent_and_keeps_xss_name_across_rescan(tmp_path):
