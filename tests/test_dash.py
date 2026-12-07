@@ -947,6 +947,16 @@ with mock.patch.object(dash.os, "replace", side_effect=OSError("fail")), _cl.sup
     dash._write_json(dash.DASH / "fail.json", {"a": 1})
 assert not list(dash.DASH.glob(".fail.json.*.tmp"))
 print("resilience ok")
+import signal as _sig
+assert _sig.getsignal(_sig.SIGUSR1) is dash._poke  # _stream took it above
+os.kill(os.getpid(), _sig.SIGUSR1)  # a poke: the next nap ends at once, and only that one
+_t6 = time.monotonic()
+dash._nap(30)
+assert time.monotonic() - _t6 < 2 and not dash._poked
+_t6 = time.monotonic()
+dash._nap(0.3)
+assert time.monotonic() - _t6 >= 0.3
+print("stream poke ok")
 
 # one feed: `dash.py stream 5 --trees`, through main() and the real snapshot/trees code, with only the ADE's `worktree ps` faked:
 # one listing a frame, and Center's puck and the Basement's row agree about the agent

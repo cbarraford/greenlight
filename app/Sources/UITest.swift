@@ -490,6 +490,13 @@ final class UITestServer {
                 let line = (try? JSONSerialization.data(withJSONObject: ["error": "uitest", "basement": b])).map { String(decoding: $0, as: UTF8.self) } ?? ""
                 app.dashFrame(line, server: req["server"] as? Bool ?? true)
                 done(["ok": !line.isEmpty])
+            case "snapshots":  // --n N: the stream's last snapshot again, N times, through the real handler (dashFrame): the next N
+                // snapshots with nothing changed, landed now, not 5 s apart (Core.carryOn's "nothing happens over two more snapshots")
+                let server = app.serverSnapObj != nil
+                let line = (app.serverSnapObj ?? app.localSnapObj).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+                    .map { String(decoding: $0, as: UTF8.self) } ?? ""
+                for _ in 0..<(req["n"] as? Int ?? 1) { app.dashFrame(line, server: server) }
+                done(["ok": !line.isEmpty])
             case "ride":  // --up [true, false, …]: app.ride for each in turn, at once; the ones after the first land mid-ride
                 for up in req["up"] as? [Bool] ?? [] { app.ride(up: up) }
                 done(["ok": true, "riding": app.riding, "rideNext": app.rideNextName])
