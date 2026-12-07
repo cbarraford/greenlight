@@ -4,7 +4,9 @@ NATIVE := $(shell [ "$$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo 
 # The app needs the macOS 27 SDK, whose @State is a macro from SwiftUIMacros: a plugin only Xcode ships, so use its
 # toolchain when it's installed (its license accepted). Otherwise the Command Line Tools, with an SDK sdk.sh picks
 XCODE_DEV := $(patsubst %/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib,%,$(wildcard /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib))
-SWIFTC = $(if $(XCODE_DEV),DEVELOPER_DIR=$(XCODE_DEV) $(NATIVE) xcrun --sdk macosx swiftc,DEVELOPER_DIR=/Library/Developer/CommandLineTools SDKROOT="$$(app/sdk.sh)" $(NATIVE) swiftc)
+# Without -j swiftc runs its frontend jobs one at a time: the test binary's compile took 61 s on one core, 26 s with -j
+SWIFT_J := -j$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+SWIFTC = $(if $(XCODE_DEV),DEVELOPER_DIR=$(XCODE_DEV) $(NATIVE) xcrun --sdk macosx swiftc $(SWIFT_J),DEVELOPER_DIR=/Library/Developer/CommandLineTools SDKROOT="$$(app/sdk.sh)" $(NATIVE) swiftc $(SWIFT_J))
 SWIFT_MODULE_CACHE ?= $(or $(GREENLIGHT_SWIFT_MODULE_CACHE),$(HOME)/.cache/greenlight-swift-module-cache)
 SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
