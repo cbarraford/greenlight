@@ -232,6 +232,10 @@ const { launchBrowser, ENGINE } = require("./js_harness.cjs");
   }
   // a long stream keeps its scroll: no jump back to the top while it grows
   await p.evaluate(() => stage.text({ lead: "Long.", md: Array.from({ length: 40 }, (_, i) => `- item ${i}`).join("\n"), live: true }));
+  // the card has landed before you scroll: on a loaded runner its entrance (#s's `in`, the list's `rise`: translateY 4px → 0)
+  // can still be running at the next patch, and WebKit's scroll anchoring follows it 1–2px up. Finish them on the page's
+  // animation clock, not real time
+  await p.evaluate(() => document.getElementById("s").getAnimations({ subtree: true }).forEach(a => a.finish()));
   await p.evaluate(() => { document.body.scrollTop = 200; window.scrollTo(0, 200); });
   const before = await p.evaluate(() => Math.max(window.scrollY, document.body.scrollTop));
   await p.evaluate(() => stage.text({ lead: "Long.", md: Array.from({ length: 44 }, (_, i) => `- item ${i}`).join("\n"), live: true }));
