@@ -965,3 +965,20 @@ def test_run_require_rejects_empty_gates_and_preserves_existing_errors(isolated_
     assert fail_out["ok"] is False and "insufficient disk space" in fail_out["error"]
     saved_fail = json.loads(Path(fail_out["bundle_path"]).read_text())
     assert saved_fail["ok"] is False and saved_fail["error"] == fail_out["error"]
+
+
+def test_unwind_on_kill_raises_once_then_restores():
+    """Screenshot capture turns SIGTERM into SystemExit (its `finally` stops the app and tmux server `start` left);
+    a second signal mid-unwind is ignored, and the old handler is back afterwards."""
+    import signal
+
+    import tryout
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as e, tryout._unwind_on_kill():
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        finally:
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    assert e.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) is before

@@ -1303,6 +1303,10 @@ def _on_kill(signum, _frame):
     global _KILLED
     if _KILLED:
         return
+    if not _LIVE:  # no session to stop: die as the signal would have
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        return
     _KILLED = True
     for s in list(_LIVE):
         s._cut()
@@ -1644,21 +1648,24 @@ class UITestSession:
         _reap_session_processes(self.root, pgid)
 
     def _cut(self):
-        """Kill now, no quit asked: the tmux servers and the app's group."""
+        """Kill now, no quit asked: the tmux servers, the app's group and the tempdir (the unwinding may not get there)."""
         _kill_servers((self.tmux_socket, self.remote_tmux_socket))
-        if self.proc is not None:
+        if self.proc is not None and self.proc.poll() is None:  # a reaped pid may be someone else's group now
             with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
+        shutil.rmtree(self.root, ignore_errors=True)
 
     def stop(self):
-        _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # first: nothing else reaches them, and a kill may cut what follows
-        self._quit()
-        _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # again: the app may have started one anew as it quit
-        _LIVE.discard(self)
-        if self.suite:  # the kept defaults: macOS keeps a plist per suite
-            subprocess.run(["defaults", "delete", self.suite], capture_output=True, timeout=5)
-            (Path.home() / "Library" / "Preferences" / f"{self.suite}.plist").unlink(missing_ok=True)  # `defaults delete` leaves it, empty
-        shutil.rmtree(self.root, ignore_errors=True)
+        try:
+            _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # first: nothing else reaches them, and a kill may cut what follows
+            self._quit()
+        finally:  # a kill mid-quit (it already cut this session) still leaves nothing behind
+            _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # again: the app may have started one anew as it quit
+            if self.suite:  # the kept defaults: macOS keeps a plist per suite
+                subprocess.run(["defaults", "delete", self.suite], capture_output=True, timeout=5)
+                (Path.home() / "Library" / "Preferences" / f"{self.suite}.plist").unlink(missing_ok=True)  # `defaults delete` leaves it, empty
+            shutil.rmtree(self.root, ignore_errors=True)
+            _LIVE.discard(self)  # last: until then a second signal is ignored, not the default death
 
     def _quit(self):
         pgid = self.proc.pid if self.proc is not None else None

@@ -1,4 +1,5 @@
 """Unit tests for scripts/uitest.py (cross-platform: RPC framing, session lifecycle, CLI, fixtures)."""
+import contextlib
 import json
 import os
 import shutil
@@ -784,10 +785,12 @@ with uitest.UITestSession(fixture="adversarial", binary=sys.argv[2]) as a, uites
 '''
 
 
-def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path):
+@pytest.mark.parametrize("how", ["gate", "driver"])
+def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path, how):
     """A timed-out tryout gate stops its driver with run_py_tests._stop_group (SIGTERM to its tree, SIGKILL after 5 s),
     and make may forward a second SIGTERM. The session's tmux server daemonizes, out of every group and tree kill, so
-    only the driver's own teardown reaches it: once a default SIGTERM skipped it and mini piled up 3-day-old servers."""
+    only the driver's own teardown reaches it: once a default SIGTERM skipped it and mini piled up 3-day-old servers.
+    "driver": only the driver gets SIGTERM, then SIGKILL after 5 s, so nothing but its handler stops the hung apps."""
     if not uitest.shutil.which("tmux"):
         pytest.skip("tmux not installed")
     from run_py_tests import _stop_group
@@ -797,22 +800,31 @@ def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path):
     app.chmod(0o755)
     p = subprocess.Popen([sys.executable, "-c", DRIVER, str(ROOT / "scripts"), str(app)],
                          stdout=subprocess.PIPE, text=True, start_new_session=True)
-    with p.stdout:
-        live = json.loads(p.stdout.readline() or "[]")
     up = lambda s: subprocess.run(["tmux", "-L", s["sock"], "has-session"], capture_output=True).returncode == 0  # noqa: E731
-    assert len(live) == 2 and all(map(up, live)), live
-    os.kill(p.pid, uitest.signal.SIGTERM)
-    _stop_group(p)
-    left = [s["sock"] for s in live if up(s)]
-    apps = [s["pid"] for s in live if subprocess.run(["kill", "-0", str(s["pid"])], capture_output=True).returncode == 0]
-    dirs = [s["root"] for s in live if Path(s["root"]).exists()]
-    for s in live:  # never leak from a failing run
-        subprocess.run(["tmux", "-L", s["sock"], "kill-server"], capture_output=True)
-        shutil.rmtree(s["root"], ignore_errors=True)
-    for pid in apps:
-        os.kill(pid, uitest.signal.SIGKILL)
+    live: list[dict] = []
+    try:
+        with p.stdout:
+            live = json.loads(p.stdout.readline() or "[]")
+        started = len(live) == 2 and all(map(up, live))
+        assert started, f"driver didn't start two sessions: {[s['sock'] for s in live]}"
+        os.kill(p.pid, uitest.signal.SIGTERM)
+        if how == "driver":
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(5)
+            p.kill()
+            p.wait()
+    finally:
+        _stop_group(p)  # "gate": the second SIGTERM and the tree's SIGKILL; "driver": only a failing run's cleanup
+        left = [s["sock"] for s in live if up(s)]
+        apps = [s["pid"] for s in live if subprocess.run(["kill", "-0", str(s["pid"])], capture_output=True).returncode == 0]
+        dirs = [Path(s["root"]).name for s in live if Path(s["root"]).exists()]
+        for s in live:  # never leak from a failing run
+            subprocess.run(["tmux", "-L", s["sock"], "kill-server"], capture_output=True)
+            shutil.rmtree(s["root"], ignore_errors=True)
+        for pid in apps:
+            os.kill(pid, uitest.signal.SIGKILL)
     assert not left, f"tmux servers outlived their killed driver: {left}"
-    assert not apps, f"apps outlived their killed driver: {apps}"
+    assert not apps, f"apps outlived their killed driver: {len(apps)}"
     assert not dirs, f"tempdirs left: {dirs}"
 
 
@@ -826,3 +838,36 @@ def test_on_kill_cuts_every_live_session_once(monkeypatch):
         uitest._on_kill(uitest.signal.SIGTERM, None)
     assert e.value.code == 128 + uitest.signal.SIGTERM and cut == [1]
     assert uitest._on_kill(uitest.signal.SIGTERM, None) is None and cut == [1]  # a second signal doesn't cut the unwinding
+
+
+def test_second_kill_at_the_end_of_stop_is_still_ignored(monkeypatch):
+    """The first signal empties `_LIVE` as the last session stops; a second one there must not kill the process
+    before stop() removes the tempdir."""
+    sess = uitest.UITestSession(fixture="default", binary=Path("/nonexistent"))
+    monkeypatch.setattr(uitest, "_LIVE", {sess})
+    monkeypatch.setattr(uitest, "_KILLED", True)
+    monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
+    monkeypatch.setattr(sess, "_quit", lambda: None)
+    real_rmtree = uitest.shutil.rmtree
+    monkeypatch.setattr(uitest.shutil, "rmtree", lambda *a, **k: (uitest._on_kill(uitest.signal.SIGTERM, None), real_rmtree(*a, **k)))
+    sess.stop()
+    assert not sess.root.exists() and not uitest._LIVE
+
+
+def test_kill_mid_stop_still_removes_the_session(monkeypatch):
+    """A signal while stop() waits on a hung app's quit cuts the session, then stop()'s own cleanup still runs."""
+    sess = uitest.UITestSession(fixture="default", binary=Path("/nonexistent"))
+    monkeypatch.setattr(uitest, "_LIVE", {sess})
+    monkeypatch.setattr(uitest, "_KILLED", False)
+    monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
+    monkeypatch.setattr(sess, "_quit", lambda: uitest._on_kill(uitest.signal.SIGTERM, None))
+    with pytest.raises(SystemExit):
+        sess.stop()
+    assert not sess.root.exists() and sess not in uitest._LIVE
+
+
+def test_on_kill_with_no_live_session_dies_as_the_signal_would():
+    """The handler outlives its sessions: once they're all stopped, SIGTERM kills the process as it did before."""
+    code = (f"import os, signal, sys, time; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import uitest; "
+            "uitest._catch_kills(); os.kill(os.getpid(), signal.SIGTERM); time.sleep(5); sys.exit(3)")
+    assert subprocess.run([sys.executable, "-c", code], timeout=20).returncode == -uitest.signal.SIGTERM

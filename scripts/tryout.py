@@ -26,6 +26,7 @@ import re
 import shlex
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -570,6 +571,28 @@ def _capture_theme_shots(
     return shots, tel, unp
 
 
+@contextlib.contextmanager
+def _unwind_on_kill():
+    """SIGTERM/SIGHUP unwind through `finally` instead of dying on the spot; once (a second can't cut that short);
+    the old handlers come back after. Off the main thread it's a no-op."""
+    prev: dict[int, Any] = {}
+
+    def once(signum, _frame):
+        for caught in prev:
+            signal.signal(caught, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        with contextlib.suppress(ValueError):
+            prev[sig] = signal.signal(sig, once)
+    try:
+        yield
+    finally:
+        for num, h in prev.items():
+            signal.signal(num, h)
+
+
+@_unwind_on_kill()  # once `start` returns, the app and its tmux server outlive it: only the `stop` below ends them
 def _capture_uitest_shots(
     cwd: Path, out_dir: Path, extra_env: dict[str, str] | None = None, deadline: float | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
