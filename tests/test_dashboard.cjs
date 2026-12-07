@@ -1262,7 +1262,8 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     assert.equal(await p2.getAttribute(tog, "aria-expanded"), "true");
     assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), 0, "a pick reopened its log at the place kept through the fold");
     for (const w of [700, 480]) {  // narrow windows: still along the bottom, nothing runs past the edge
-      await p2.setViewportSize({width: w, height: 640}); await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, w]);
+      await p2.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });  // after the page's own resize re-render (its timer, 60 ms, fires first): one landing mid-click below swaps the row out between press and release, and the click is lost
+      await p2.setViewportSize({width: w, height: 640}); await p2.evaluate(() => window.__rz); await p2.evaluate(([s, w]) => mc.update({...s, ts: w}), [s, w]);
       const [v2, l2] = [await box(".fsv", p2), await box(".fslog", p2)];
       assert.ok(Math.abs(l2.width - v2.width) < 1 && Math.abs(l2.y + l2.height - (v2.y + v2.height)) < 1, `at ${w}px the log isn't along the bottom`);
       assert.ok(await p2.evaluate(() => [".fsv", ".fslog", ".fsph"].every(q => { const e = document.querySelector(q); return e.scrollWidth <= e.clientWidth })), `at ${w}px it runs past the edge`);
