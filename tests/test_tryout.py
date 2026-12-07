@@ -578,9 +578,29 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
             return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "width": int(argv[argv.index("--width") + 1])}), "")
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
-    with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=fake_mac_sub):
+    def fake_group(argv, timeout=None, **kw):
+        r = fake_mac_sub(argv, **kw)
+        return r.returncode, r.stdout, r.stderr, False
+
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=fake_mac_sub),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
         shots, tel, unp = tryout._capture_uitest_shots(repo, shot_out)
     assert len(shots) == 3 and tel["page_errors"] == 0 and not unp
+
+    # a `start` past its timeout is stopped through its group (SIGTERM first, so it cuts what it began); a failed stop is said
+    def hung_start(argv, timeout=None, **kw):
+        return -15, "", "", True
+
+    def failing_stop(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, "", "no socket") if "stop" in argv else fake_mac_sub(argv, **kw)
+
+    with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("run_py_tests.run_in_group", side_effect=hung_start):
+        _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert any("uitest screenshot timeout" in u for u in unp), unp
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=failing_stop),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
+        _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert any("uitest stop failed (1): no socket" in u for u in unp), unp
 
     # exec_local low-disk guard & unknown gate
     low = tryout.exec_local(repo, tmp_path / "low", ["lint"], "python", locks, min_free_gb=999999.0)

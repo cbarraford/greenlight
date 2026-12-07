@@ -1,6 +1,7 @@
 """Unit tests for scripts/uitest.py (cross-platform: RPC framing, session lifecycle, CLI, fixtures)."""
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -755,3 +756,73 @@ def test_every_ssh_launch_takes_ssh_bin():
             for n, line in enumerate(p.read_text().splitlines(), 1) if '"/usr/bin/ssh"' in line]
     # sshBinary itself, and localBackendPrefix's shell string (never under --uitest)
     assert len(hits) == 2 and all(h.startswith("Config.swift:") for h in hits), hits
+
+
+# A hung --uitest app: deaf to SIGTERM, answers ping, never answers quit (a timed-out gate usually means one)
+FAKE_APP = r'''
+import json, signal, socket, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(sys.argv[sys.argv.index("--uitest-socket") + 1])
+srv.listen(8)
+held = []
+while True:
+    c, _ = srv.accept()
+    if json.loads(c.makefile().readline() or "{}").get("cmd") == "ping":
+        c.sendall(b'{"ok": true}\n')
+    held.append(c)
+'''
+
+# A driver holding two sessions (each with a seeded tmux pane) when it's killed mid-run
+DRIVER = r'''
+import json, sys, time
+sys.path.insert(0, sys.argv[1])
+import uitest
+with uitest.UITestSession(fixture="adversarial", binary=sys.argv[2]) as a, uitest.UITestSession(fixture="adversarial", binary=sys.argv[2]) as b:
+    print(json.dumps([{"sock": s.tmux_socket, "root": str(s.root), "pid": s.proc.pid} for s in (a, b)]), flush=True)
+    time.sleep(600)
+'''
+
+
+def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path):
+    """A timed-out tryout gate stops its driver with run_py_tests._stop_group (SIGTERM to its tree, SIGKILL after 5 s),
+    and make may forward a second SIGTERM. The session's tmux server daemonizes, out of every group and tree kill, so
+    only the driver's own teardown reaches it: once a default SIGTERM skipped it and mini piled up 3-day-old servers."""
+    if not uitest.shutil.which("tmux"):
+        pytest.skip("tmux not installed")
+    from run_py_tests import _stop_group
+
+    app = tmp_path / "Greenlight-fake"
+    app.write_text(f"#!{sys.executable}\n{FAKE_APP}")
+    app.chmod(0o755)
+    p = subprocess.Popen([sys.executable, "-c", DRIVER, str(ROOT / "scripts"), str(app)],
+                         stdout=subprocess.PIPE, text=True, start_new_session=True)
+    with p.stdout:
+        live = json.loads(p.stdout.readline() or "[]")
+    up = lambda s: subprocess.run(["tmux", "-L", s["sock"], "has-session"], capture_output=True).returncode == 0  # noqa: E731
+    assert len(live) == 2 and all(map(up, live)), live
+    os.kill(p.pid, uitest.signal.SIGTERM)
+    _stop_group(p)
+    left = [s["sock"] for s in live if up(s)]
+    apps = [s["pid"] for s in live if subprocess.run(["kill", "-0", str(s["pid"])], capture_output=True).returncode == 0]
+    dirs = [s["root"] for s in live if Path(s["root"]).exists()]
+    for s in live:  # never leak from a failing run
+        subprocess.run(["tmux", "-L", s["sock"], "kill-server"], capture_output=True)
+        shutil.rmtree(s["root"], ignore_errors=True)
+    for pid in apps:
+        os.kill(pid, uitest.signal.SIGKILL)
+    assert not left, f"tmux servers outlived their killed driver: {left}"
+    assert not apps, f"apps outlived their killed driver: {apps}"
+    assert not dirs, f"tempdirs left: {dirs}"
+
+
+def test_on_kill_cuts_every_live_session_once(monkeypatch):
+    cut = []
+    s = mock.MagicMock()
+    s._cut = lambda: cut.append(1)
+    monkeypatch.setattr(uitest, "_LIVE", {s})
+    monkeypatch.setattr(uitest, "_KILLED", False)
+    with pytest.raises(SystemExit) as e:
+        uitest._on_kill(uitest.signal.SIGTERM, None)
+    assert e.value.code == 128 + uitest.signal.SIGTERM and cut == [1]
+    assert uitest._on_kill(uitest.signal.SIGTERM, None) is None and cut == [1]  # a second signal doesn't cut the unwinding

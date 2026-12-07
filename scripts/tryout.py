@@ -597,11 +597,14 @@ def _capture_uitest_shots(
         if start_to is not None and start_to <= 0:
             telemetry["budget_exceeded"] = True
             return shots, telemetry, ["screenshots skipped (tryout budget exhausted)"]
-        st = subprocess.run(start_cmd, cwd=str(cwd), capture_output=True, text=True, timeout=start_to,
-                            **({"env": run_env} if run_env else {}))
-        if st.returncode != 0:
-            return shots, telemetry, [f"uitest start failed: {(st.stderr or st.stdout).strip()[:160]}"]
-        sock = str(json.loads(st.stdout).get("socket") or "")
+        from run_py_tests import run_in_group  # its timeout SIGTERMs `start`, which then stops the app and tmux server it began
+
+        rc, out, err, timed_out = run_in_group(start_cmd, timeout=start_to, cwd=str(cwd), **({"env": run_env} if run_env else {}))
+        if timed_out:
+            raise subprocess.TimeoutExpired(start_cmd, start_to or 0)
+        if rc != 0:
+            return shots, telemetry, [f"uitest start failed: {(err or out).strip()[:160]}"]
+        sock = str(json.loads(out).get("socket") or "")
         if not sock:
             return shots, telemetry, ["uitest start returned no socket"]
         t_shots, t_tel, t_unp = _capture_theme_shots(prefix, sock, cwd, shot_dir, deadline)
@@ -619,9 +622,13 @@ def _capture_uitest_shots(
     except Exception as e:  # noqa: BLE001
         unproven.append(f"uitest screenshot error: {type(e).__name__}: {str(e)[:140]}")
     finally:
-        if sock:
-            with contextlib.suppress(Exception):
-                subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20)
+        if sock:  # a failed stop may leave the app and its tmux server running: say so
+            try:
+                sp = subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20)
+                if sp.returncode != 0:
+                    unproven.append(f"uitest stop failed ({sp.returncode}): {(sp.stderr or sp.stdout).strip()[:120]}")
+            except (OSError, subprocess.SubprocessError) as e:
+                unproven.append(f"uitest stop failed: {type(e).__name__}")
     return shots, telemetry, unproven
 
 
