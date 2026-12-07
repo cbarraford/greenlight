@@ -835,3 +835,19 @@ def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path
 
     shots, _tel, unp = capture(toggles=False)  # the chat wouldn't go out: the window stays 801 wide
     assert len(shots) == 2 and unp == ["screenshot dark-480x760: the window stayed 801 wide"], unp
+
+
+def test_run_require_fails_an_unproven_gate_and_passes_a_cached_one(isolated_env, tmp_path, capsys):
+    """`run --require` (make typecheck off a Mac) fails closed when the gate never ran; a cached pass still counts."""
+    _home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
+    unproven = {"ok": True, "gates": [], "unproven": ["gate `typecheck` requires macOS (ran on Linux)"]}
+    cached = {"ok": True, "gates": [{"name": "typecheck", "ok": True, "cached": True}], "unproven": []}
+    argv = ["run", "--cwd", str(tmp_path), "--gates", "typecheck"]
+    with mock.patch.object(tryout, "run_tryout", return_value=dict(unproven)):
+        assert tryout.main([*argv, "--require"]) == 1
+        assert "typecheck" in json.loads(capsys.readouterr().out)["error"]
+    with mock.patch.object(tryout, "run_tryout", return_value=dict(unproven)):
+        assert tryout.main(argv) == 0  # without --require, unproven stays a pass for verifiers
+    capsys.readouterr()
+    with mock.patch.object(tryout, "run_tryout", return_value=dict(cached)):
+        assert tryout.main([*argv, "--require"]) == 0

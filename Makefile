@@ -8,11 +8,18 @@ SWIFTC = $(if $(XCODE_DEV),DEVELOPER_DIR=$(XCODE_DEV) $(NATIVE) xcrun --sdk maco
 SWIFT_MODULE_CACHE ?= $(or $(GREENLIGHT_SWIFT_MODULE_CACHE),$(HOME)/.cache/greenlight-swift-module-cache)
 SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
+DARWIN := $(filter Darwin,$(shell uname -s))
 
 .PHONY: help test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
+
+# Off a Mac, the Swift targets run on tryout.host (e.g. mini) and fail closed when they can't (--require); there they run for real
+ifeq ($(DARWIN),)
+typecheck test-swift:
+	$(PY) scripts/tryout.py run --require --gates $@
+endif
 
 test: lint test-py test-js typecheck ## lint, test-py, test-js and typecheck
 
@@ -56,6 +63,7 @@ test-js: ## page tests on Chromium, side by side (need playwright-core)
 test-webkit: ## page tests on WebKit (matches macOS WKWebView), side by side
 	BROWSER=webkit $(PY) scripts/run_js_tests.py
 
+ifneq ($(DARWIN),)
 test-swift: ## compile and run offline Swift unit + vim tests (macOS)
 	@set -e; mkdir -p "$(SWIFT_MODULE_CACHE)"; \
 	if [ -n "$${UITEST_BINARY:-}" ] && [ -x "$${UITEST_BINARY:-}" ]; then \
@@ -72,6 +80,8 @@ test-swift: ## compile and run offline Swift unit + vim tests (macOS)
 	"$$bin" --unittest && \
 	"$$bin" --vimtest
 
+endif
+
 test-ui: ## parallel background macOS --uitest end-to-end suite
 	$(PY) tests/test_uitest.py
 	$(PY) tests/test_uitest_l1.py
@@ -79,6 +89,7 @@ test-ui: ## parallel background macOS --uitest end-to-end suite
 bughunt: ## dry-run nightly bug hunter locally (fast Track A fuzz + ranking)
 	$(PY) scripts/bughunt.py run --dry-run --skip-baseline --skip-llm --soak-secs 15 --fuzz-steps 25
 
+ifneq ($(DARWIN),)
 typecheck: ## compile-check Swift app and test sources (strict concurrency, warnings as errors)
 	@mkdir -p "$(SWIFT_MODULE_CACHE)"
 	$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS)
@@ -88,6 +99,8 @@ typecheck: ## compile-check Swift app and test sources (strict concurrency, warn
 	else \
 		$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted -module-cache-path "$(SWIFT_MODULE_CACHE)" -DGREENLIGHT_TESTS $(SWIFT_SRCS) $(SWIFT_TEST_SRCS); \
 	fi
+
+endif
 
 build: ## build and install ~/Applications/Greenlight.app
 	$(NATIVE) app/build.sh
