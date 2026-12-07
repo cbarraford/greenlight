@@ -3068,13 +3068,18 @@ test("Hover card: a hex answers at its outline, the next card swaps in fast, a r
   assert.equal(await page.$("#hcard"), null, "a hex crossed in passing doesn't open a card");
   await page.waitForSelector(`#hcard[data-name='${a.n}']`);
   assert.ok((await swaps())[0].t - t0 >= 200, "the first card waits for the pointer to settle");
-  // warm: the next hex's card replaces it at once (a hex nowhere near the way to the card)
+  // warm: the next hex's card replaces it at once (a hex nowhere near the way to the card). The page's clock holds still while the
+  // pointer crosses, so a loaded runner's slow steps can't rest on a hex between for HC.warm (40 ms) of real time and open its card
+  await page.clock.install();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
   const t1 = await page.evaluate(() => performance.now());
   await page.mouse.move(far.x, far.y, {steps: 4});
+  await page.clock.runFor(200);
   await page.waitForSelector(`#hcard[data-name='${far.n}']`, {timeout: 1000});
   const sw = (await swaps()).filter(s => s.t > t1);
   assert.deepEqual(sw.map(s => s.n), [far.n], "one card changing, never none between");
   assert.ok(sw[0].t - t1 < 200, `the next card comes quicker than the first (${Math.round(sw[0].t - t1)}ms)`);
+  await page.clock.resume();
   assert.equal(await page.locator("#hcard").count(), 1);
   // a refresh redraws the hive under a still pointer: the card stays the same card
   await page.evaluate(() => { window.__card = document.getElementById("hcard") });
