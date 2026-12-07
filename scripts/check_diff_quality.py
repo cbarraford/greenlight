@@ -13,7 +13,6 @@ requiring a massive legacy rewrite:
 import argparse
 import ast
 import importlib.metadata
-import importlib.util
 import json
 import re
 import shutil
@@ -213,7 +212,11 @@ def _mypy_cmd(root, py_files):
     flags = (["--config-file", str(cfg)] if cfg.is_file() else
              ["--python-version", "3.12", "--ignore-missing-imports", "--check-untyped-defs"])
     flags += ["--show-column-numbers", "--no-error-summary", "--hide-error-context"]
-    if importlib.util.find_spec("mypy") is not None and importlib.metadata.version("mypy") == MYPY_VERSION:
+    try:
+        have = importlib.metadata.version("mypy")
+    except importlib.metadata.PackageNotFoundError:
+        have = None
+    if have == MYPY_VERSION or (have and not shutil.which("uv")):  # another version beats skipping mypy
         return [sys.executable, "-m", "mypy", *flags, *py_files]
     if shutil.which("uv"):
         return ["uv", "run", "--no-project", "--with", f"mypy=={MYPY_VERSION}", "mypy", *flags, *py_files]
