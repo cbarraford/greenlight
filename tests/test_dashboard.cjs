@@ -1362,6 +1362,81 @@ test("full send: rows group by lifecycle under their own column heads; the heads
   assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]]);
   assert.deepEqual(page._errs || [], []);
 });
+test("full send: stage matrix keeps Now readable on 8-10 step lifecycles, draws clean first/last and selected rails, separates head labels, and titles reviewed", async page => {
+  const S8 = ["mr_open", "ci_green", "no_conflicts", "verified", "reviewed", "ready", "threads", "merge"];
+  const S10 = ["mr_open", "ci_green", "no_conflicts", "verified", "reviewed", "review_bot", "ready", "threads", "tried", "deploy"];
+  const s = fsSnap();
+  Object.assign(s.pucks[0], {full_send: true, steps: S8, step_index: 0, step: "mr_open", project: "octo/greenlight"});  // first step current
+  Object.assign(s.pucks[1], {full_send: true, steps: S8, step_index: 4, step: "reviewed", project: "octo/greenlight", state: "working", agent: {state: "working", type: "claude", last: "Checking review"}});  // middle step current
+  Object.assign(s.pucks[2], {full_send: true, steps: S8, step_index: 7, step: "merge", project: "octo/greenlight"});  // last step current
+  s.pucks.push({...puck("plan-ten", "Ten steps", "working"), full_send: true, steps: S10, step_index: 3, step: "verified", project: "octo/ship", why: "Verifying ten-step lifecycle"});
+  s.pucks.push({...puck("plan-rev", "Review card", "working"), full_send: false, steps: S8, step_index: 4, step: "reviewed", project: "octo/greenlight", agent: {state: "working", type: "claude", last: "Addressing review"}});
+  await page.evaluate(s => { mc.update(s) }, s);
+  assert.equal(await page.textContent(".acard[data-name='plan-rev'] .astep b"), "Reviewed", "agent card fell back from STEP_GOALS.reviewed");
+
+  await page.click("#bar .seg button[data-view=fullsend]");
+  for (const width of [1004, 1095, 1120]) {
+    await page.setViewportSize({width, height: 900}); await page.waitForTimeout(120);
+    assert.ok(await page.isVisible(".fssec .fscols"), `matrix mode inactive at ${width}px`);
+    const metrics = await page.evaluate(() => {
+      const tw = document.querySelector(".fstw");
+      const nows = [...document.querySelectorAll(".fsrow .fsnow")].map(e => e.getBoundingClientRect().width);
+      const ghns = [...document.querySelectorAll(".fsghn")].map(e => ({ov: getComputedStyle(e).overflow, sw: e.scrollWidth, cw: e.clientWidth}));
+      const minGap = [...document.querySelectorAll(".fscols")].reduce((m, c) => {
+        const bs = [...c.querySelectorAll("span b")].map(b => b.getBoundingClientRect());
+        for (let i = 1; i < bs.length; i++) m = Math.min(m, bs[i].left - bs[i - 1].right);
+        return m;
+      }, Infinity);
+      return {twOverflow: tw.scrollWidth - tw.clientWidth, nows, ghns, minGap};
+    });
+    assert.ok(metrics.twOverflow <= 1, `horizontal overflow (${metrics.twOverflow}px) in .fstw at ${width}px`);
+    for (const w of metrics.nows) assert.ok(w >= 118, `.fsnow starved to ${w}px at ${width}px`);
+    for (const g of metrics.ghns) {
+      assert.equal(g.ov, "hidden", `.fsghn overflow is ${g.ov} at ${width}px`);
+      assert.ok(g.sw <= g.cw + 1, `.fsghn overflows its track (${g.sw} > ${g.cw}) at ${width}px`);
+    }
+    assert.ok(metrics.minGap >= 3, `adjacent .fscols labels touch (min gap ${metrics.minGap}px) at ${width}px`);
+  }
+
+  assert.equal(await page.getAttribute(".fssec:first-child .fscols span:nth-child(5)", "title"), "Reviewed", "reviewed column head tooltip should be Reviewed");
+
+  const rail = async (ws, nth) => page.evaluate(([ws, nth]) => {
+    const el = document.querySelector(`.fsrow[data-fs='${ws}'] .fsseg span:nth-child(${nth})`);
+    const st = getComputedStyle(el, "::before");
+    const resolve = tok => {
+      const d = document.createElement("div"); d.style.color = `var(${tok})`; document.body.append(d);
+      const col = getComputedStyle(d).color; d.remove(); return col;
+    };
+    return {
+      bg: st.backgroundColor, img: st.backgroundImage,
+      rowBg: getComputedStyle(document.querySelector(`.fsrow[data-fs='${ws}']`)).backgroundColor,
+      active: resolve("--ds-element-active"), border: resolve("--ds-border-default"), muted: resolve("--ds-fg-muted"),
+    };
+  }, [ws, nth]);
+
+  const first = await rail("plan-a", 1);
+  assert.equal(first.img, "none", "first-child active rail should not use a split gradient");
+  assert.equal(first.bg, first.active, "first-child active rail should match future rail");
+
+  const mid = await rail("plan-b", 5);
+  assert.match(mid.img, /linear-gradient/, "middle active rail should split done and future colors");
+
+  const last = await rail("plan-c", 8);
+  assert.equal(last.img, "none", "last-child active rail should not use a split gradient");
+  assert.equal(last.bg, last.muted, "last-child active rail should match done rail");
+
+  await page.click(".fsrow[data-fs='plan-a']");  // select row with future steps
+  const selFirst = await rail("plan-a", 1), selFuture = await rail("plan-a", 2);
+  assert.equal(selFirst.rowBg, selFirst.active, "selected row should use element-active background");
+  assert.equal(selFirst.bg, selFirst.border, "selected first-child active rail should step up to border-default");
+  assert.equal(selFuture.bg, selFuture.border, "selected future rail should stay visible above element-active row fill");
+  assert.notEqual(selFuture.bg, selFuture.rowBg, "selected future rail blends into the selected row fill");
+
+  await page.click(".fsrow[data-fs='plan-b']");  // select row with middle active step
+  const selMid = await rail("plan-b", 5);
+  assert.ok(selMid.img.includes(selMid.border), "selected middle active rail should use border-default on its future half");
+  assert.deepEqual(page._errs || [], []);
+});
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
   assert.equal(await page.evaluate(() => puckOf("plan-c").agent.state), "working", "the fixture's agent is waiting");
