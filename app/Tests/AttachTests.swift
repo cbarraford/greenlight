@@ -232,6 +232,11 @@ func attachOnly() {
             Thread.sleep(forTimeInterval: 0.5)
         }
     }
+    // `import greenlight` asks glab/gh who you are when the home has no me.json (CI's is fresh): a forge that hung or
+    // rate-limited held the first `chat.py new` past "initial clear"'s 30 s. Say who, and tag our scripts' trail to prove it.
+    setenv("GREENLIGHT_ME", "octo", 0)
+    let run = String(format: "%08x", UInt32.random(in: .min ... .max))
+    setenv("GREENLIGHT_RUN", run, 1)
     let keep = ["model", "effort", "verboseActivity", "sent"].map { ($0, ud.object(forKey: $0)) }
     let c = Core()
     Thread.detachNewThread {
@@ -239,6 +244,12 @@ func attachOnly() {
         wait("initial clear", 30) { c.clearing == 0 }
         attachTest(c, check: check, wait: wait)
         DispatchQueue.main.sync { c.clear() }
+        wait("last clear", 30) { c.clearing == 0 }
+        let trail = (try? String(contentsOfFile: (hostPaths(for: host).home as NSString).expandingTildeInPath + "/diag/events.jsonl", encoding: .utf8)) ?? ""
+        let mine = trail.split(separator: "\n").compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            .filter { $0["run"] as? String == run }  // its turns' chat_turn events: the trail was read
+        let forge = mine.filter { $0["kind"] as? String == "cmd" && ["glab", "gh"].contains($0["tool"] as? String ?? "") }
+        check("attach: the chat's scripts never call glab or gh (\(forge.count) of \(mine.count) events)", !mine.isEmpty && forge.isEmpty)
         for (k, v) in keep { ud.set(v, forKey: k) }
         try? FileManager.default.removeItem(at: transcript)
         try? FileManager.default.removeItem(at: questionsFile)
