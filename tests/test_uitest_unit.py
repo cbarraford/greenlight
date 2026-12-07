@@ -759,12 +759,19 @@ def test_every_ssh_launch_takes_ssh_bin():
     assert len(hits) == 2 and all(h.startswith("Config.swift:") for h in hits), hits
 
 
-# A hung --uitest app: deaf to SIGTERM, answers ping, never answers quit (a timed-out gate usually means one)
+# A hung --uitest app: deaf to SIGTERM, answers ping, never answers quit (a timed-out gate usually means one). Like the
+# real app's dash.py stream, it starts a child in a session of its own that keeps writing into the session's home
+# (its argv doesn't name the tempdir): a tempdir removed under it came back. The child's pid goes to $FAKE_KIDS.
 FAKE_APP = r'''
-import json, signal, socket, sys
+import json, os, signal, socket, subprocess, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sock = sys.argv[sys.argv.index("--uitest-socket") + 1]
+writer = "import os, time\nfor _ in range(1200):\n    os.makedirs(os.environ['GREENLIGHT_HOME'], exist_ok=True)\n    time.sleep(0.05)"
+kid = subprocess.Popen([sys.executable, "-c", writer], start_new_session=True)
+with open(os.environ["FAKE_KIDS"], "a") as f:
+    f.write(f"{kid.pid}\n")
 srv = socket.socket(socket.AF_UNIX)
-srv.bind(sys.argv[sys.argv.index("--uitest-socket") + 1])
+srv.bind(sock)
 srv.listen(8)
 held = []
 while True:
@@ -798,8 +805,10 @@ def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path, how):
     app = tmp_path / "Greenlight-fake"
     app.write_text(f"#!{sys.executable}\n{FAKE_APP}")
     app.chmod(0o755)
+    kids_file = tmp_path / "kids"
+    kids_file.touch()
     p = subprocess.Popen([sys.executable, "-c", DRIVER, str(ROOT / "scripts"), str(app)],
-                         stdout=subprocess.PIPE, text=True, start_new_session=True)
+                         stdout=subprocess.PIPE, text=True, start_new_session=True, env={**os.environ, "FAKE_KIDS": str(kids_file)})
     up = lambda s: subprocess.run(["tmux", "-L", s["sock"], "has-session"], capture_output=True).returncode == 0  # noqa: E731
     live: list[dict] = []
     try:
@@ -815,6 +824,11 @@ def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path, how):
             p.wait()
     finally:
         _stop_group(p)  # "gate": the second SIGTERM and the tree's SIGKILL; "driver": only a failing run's cleanup
+        uitest.time.sleep(0.3)  # a surviving writer would have put a removed tempdir back by now
+        kids = [int(x) for x in kids_file.read_text().split()]
+        kids = [k for k in kids if subprocess.run(["kill", "-0", str(k)], capture_output=True).returncode == 0]
+        for k in kids:
+            os.kill(k, uitest.signal.SIGKILL)
         left = [s["sock"] for s in live if up(s)]
         apps = [s["pid"] for s in live if subprocess.run(["kill", "-0", str(s["pid"])], capture_output=True).returncode == 0]
         dirs = [Path(s["root"]).name for s in live if Path(s["root"]).exists()]
@@ -826,6 +840,7 @@ def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path, how):
     assert not left, f"tmux servers outlived their killed driver: {left}"
     assert not apps, f"apps outlived their killed driver: {len(apps)}"
     assert not dirs, f"tempdirs left: {dirs}"
+    assert not kids, f"the apps' detached children outlived their killed driver: {len(kids)}"
 
 
 def test_on_kill_cuts_every_live_session_once(monkeypatch):
@@ -901,6 +916,7 @@ def test_kill_during_popen_cuts_the_app_it_returns(tmp_path, monkeypatch):
     monkeypatch.setattr(uitest, "_KILLED", False)
     monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
     monkeypatch.setattr(uitest.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
+    monkeypatch.setattr(uitest, "_find_session_pids", lambda root: set())
     monkeypatch.setattr(uitest.subprocess, "Popen", popen)
     with pytest.raises(RuntimeError, match="killed"):
         sess._launch(tmp_path / "fake", tmp_path, tmp_path)

@@ -1654,11 +1654,19 @@ class UITestSession:
         _reap_session_processes(self.root, pgid)
 
     def _cut(self):
-        """Kill now, no quit asked: the tmux servers, the app's group and the tempdir (the unwinding may not get there)."""
+        """Kill now, no quit asked: the tmux servers, the app's group, everything else of the session (the app's children
+        in sessions of their own, like dash.py's stream, which write into the tempdir), then the tempdir: the unwinding
+        may not get there. The session's processes are taken first, while the app still links its children to it."""
         _kill_servers((self.tmux_socket, self.remote_tmux_socket))
+        rest: set[int] = set()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            rest = _find_session_pids(self.root)
         if self.proc is not None and self.proc.poll() is None:  # a reaped pid may be someone else's group now
             with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
+        for pid in rest:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
         shutil.rmtree(self.root, ignore_errors=True)
 
     def stop(self):
