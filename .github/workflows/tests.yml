@@ -38,6 +38,8 @@ jobs:
           else
             range="HEAD~1..HEAD"
           fi
+          # scripts/ stays whole: the app and uitest run scripts that import 58 of its 81 .py files (dash.py alone pulls
+          # most), so a derived list would have skipped the Mac on 2 of 84 PRs (Dec 2-7). nightly.yml covers the rest.
           if ! changed="$(git diff --name-only "$range" 2>/dev/null)"; then
             echo "app=true" >> "$GITHUB_OUTPUT"
           elif printf '%s\n' "$changed" | grep -qE '^(app/|\.github/workflows/tests\.yml$|scripts/|tests/test_uitest(_l1)?\.py$)'; then
