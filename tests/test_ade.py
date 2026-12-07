@@ -402,7 +402,22 @@ def test_claude_waiting_on_its_background_shells_is_working(gl_home):
     assert ade_common.bg_shells(served, 0)
     assert ade_common.bg_shells([r.replace("──", "─\xa0") if r.startswith("─") else r for r in _bg_screen("2:03 PM")], 0)
 
+    # trailing notice below the mode line never fools the cut check (wide ended + truncated notice = False; narrow cut + short notice = True)
+    assert not ade_common.bg_shells([*stale, "  ✔ Update installed · /restart to …"], 0)
+    assert ade_common.bg_shells([*_NARROW_40, "  ✔ Update installed"], 0)
+    # mid-turn spinner above >= 8 indented task rows still beats the footer chip and never pollutes bg-shells.json
+    before_tall = (gl_home / "bg-shells.json").read_text()
+    tall_spin = [live[0], "✶ Cooking… (9s · esc to interrupt)", *[f"     ☐ step {i}" for i in range(12)], *live[2:]]
+    assert not ade_common.bg_shells(tall_spin, 0)
+    assert (gl_home / "bg-shells.json").read_text() == before_tall
+    # bg_shells is Claude-only: non-Claude harnesses (Codex markdown rule + "1 shell") and non-finished states never trigger it
+    codex_rule = ["• Checked scripts.", "─" * 40, "1 shell", "› "]
+    assert ade_common.agent_state(codex_rule, "codex")["state"] == "finished"
+    assert ade_basement.state("⌬ fix", codex_rule, "codex") == "done"
     now = _bg_screen("3:00 PM")
+    rate_lim = ["You've hit your usage limit · resets 5pm (UTC)", *now[2:]]
+    assert ade_common.screen_state(rate_lim)["state"] == "rate_limited"
+    assert ade_basement.state("widgets", rate_lim, "claude") == "done"
     assert ade_basement.state("✳ Widgets fix", now, "claude") == "working"
     assert ade_basement.state("✳ Widgets fix", _bg_screen("3:00 PM", chip=""), "claude") == "done"
     assert ade_basement.state("widgets", now, "claude") == "working"  # a wrapped pane's own title

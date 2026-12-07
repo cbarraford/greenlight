@@ -488,6 +488,7 @@ def screen_state(lines, _ask_checked=False):
 BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work this long after its shells were first seen,
 # then done; the shells' own pids would tell a server from a slow test run if 2h proves wrong
 _SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
+_MODE_LINE_RE = re.compile(r"^(?:-- (?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE) --|⏵⏵|⏸|\? for shor)")
 
 
 def _shells_first_seen(turn, now_ms):
@@ -529,14 +530,15 @@ def bg_shells(lines, now_ms=None):
         return False
     top = rules[-2] if len(rules) > 1 else rules[-1]  # the box's top rule: a draft in the box isn't the turn
     foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
-    if spinner_above(raw[max(0, top - 8):top]):  # a reply saying "ctrl+c to stop" isn't one
+    if spinner_above(raw[:top]):  # a reply saying "ctrl+c to stop" isn't one; full prefix catches spinners above tall task lists
         return False  # mid-turn (a spinner): plain working, and no clock keyed on its ticking seconds
     turn = max((i for i in range(top) if rows[i].startswith("✻")), default=top)
     # a chip the cut took mid-word ("· 1 shel") is still the chip: after /plan, Claude redraws the turn row without its
     # "still running" suffix and adds a ❯ row, so at 40 columns the cut chip is all that's left
     part = any(re.search(r"·\s*\d+ sh(?:e(?:l(?:ls?)?)?)?…?$", t) and (t.endswith("…") or len(t) > width - 12) for t in foot)
     if not part and not any(_SHELLS_CHIP_RE.search(t) for t in foot):
-        cut = bool(foot) and (foot[-1].endswith("…") or len(foot[-1]) > width - 12)  # the mode line: a status line runs wide anyway
+        mode = next((t for t in foot if _MODE_LINE_RE.search(t)), foot[-1] if foot else "")  # notices ("✔ Update installed…") can sit below it
+        cut = bool(mode) and (mode.endswith("…") or len(mode) > width - 12)
         # the user spoke since that turn ended, or a shell's own notice came: its row is history. Not any ⏺ row: Claude's
         # own notices (plan mode's) print one under it while the shells run
         if any(rows[i][:1] in "❯>!" or rows[i].startswith("⏺ Background command") for i in range(turn + 1, top)):
@@ -560,7 +562,7 @@ def agent_state(lines, agent=""):
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
     # its turn ended, its background shells didn't: still at it. After the model, so a question it ended on reaches you
-    if h["state"] == "finished" and bg_shells(ls):
+    if h["state"] == "finished" and (not agent or "claude" in agent.lower()) and bg_shells(ls):
         h = _state_result("working", HEURISTIC_P)
     if h["state"] == "unsent_draft":
         h["draft"] = draft(ls)

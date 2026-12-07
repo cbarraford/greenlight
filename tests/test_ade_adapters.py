@@ -938,6 +938,12 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
         live = orchestrate.live_worktree(row)
         assert orchestrate.merge_agent_blocks(live, row) is True
 
+        # a stale OSC 7501 "done" sidecar cannot demote a pane with live background shells to {"state": "done", "shells": True}
+        with mock.patch.object(ade_basement.osc, "load_all_states", return_value={"mc-shells": {"status": {"state": "done", "app": "claude"}}}):
+            ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+            assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("working", True)
+            assert ade_basement.pane_states()["mc-shells"]["state"] == "working"
+
         screens["%8"] = ended  # the shells ended: the "2 shells still running" row stays in the scrollback
         ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
         assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)
@@ -983,10 +989,14 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
                 assert orchestrate.active_agent_blocks(live, stale) is True
                 with mock.patch.object(ade_basement.ade_common, "BG_SHELLS_MAX_H", 0):  # a server left running: capped
                     assert not ade_basement._live_shells("%8")
+                # pane pid from panes() avoids per-pane tmux display-message; external.TTL = 0 forces a fresh ps snapshot
+                panes[0]["pid"], panes[1]["pid"] = pid, "1"
+                with mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else (_ for _ in ()).throw(AssertionError(a))):
+                    assert ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]["shells"] is True
                 sh.kill()
                 sh.wait()
-                ade_basement._KIDS = (0.0, {})  # the next listing reads ps again
-                ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+                with mock.patch.object(ade_basement.external, "TTL", 0):  # fresh re-check (orchestrate.py) never serves stale _KIDS
+                    ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
                 assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)  # the shell ended
         finally:
             sh.kill()

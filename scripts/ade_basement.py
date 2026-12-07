@@ -80,7 +80,7 @@ def panes(cmd=False):
     """Every pane: handle (%id), session, folder, title, last activity (s; a redraw counts), cmd: also what runs in it
     (#{pane_current_command}), created: when its session started (s), the one thing a redraw can't move."""
     f = SEP.join(("#{pane_id}", "#{session_name}", "#{pane_current_path}", "#{pane_title}", "#{window_activity}",
-                  "#{pane_current_command}", "#{session_created}"))
+                  "#{pane_current_command}", "#{session_created}", "#{pane_pid}"))
     out = []
     for l in tmux("list-panes", "-a", "-F", f).splitlines():
         parts = l.split(SEP)
@@ -88,8 +88,10 @@ def panes(cmd=False):
             parts.append("")
         if len(parts) == 6:
             parts.append("")
-        if len(parts) == 7 and not parts[1].startswith("gl-warm-"):
-            out.append(dict(zip(("handle", "session", "cwd", "title", "at", "cmd", "created"), parts)))
+        if len(parts) == 7:
+            parts.append("")
+        if len(parts) == 8 and not parts[1].startswith("gl-warm-"):
+            out.append(dict(zip(("handle", "session", "cwd", "title", "at", "cmd", "created", "pid"), parts)))
     return out
 
 
@@ -254,26 +256,35 @@ def agent_type(title, cmd=""):
     return None
 
 
-def state(title, tail=None, cmd="", _ask_checked=False):
-    """Agent title/command and screen → Orca's agent state; None when the pane isn't an agent."""
+def _state(title, tail=None, cmd="", _ask_checked=False):
+    """Return (state, shells) for an agent pane; shells is True only when Claude's turn ended on live background shells."""
     kind = agent_type(title, cmd)
     if not kind:
-        return None
+        return None, False
     if not _ask_checked and tail and prompt_ask(tail):  # a known permission/trust/approval prompt (ade_common.PROMPTS): stopped on the user
-        return "waiting"
+        return "waiting", False
     if kind == "claude":
         g = (title or "")[:1]
         raw_lines = [s for x in (tail or []) if (s := _claude_line(x))][-_SCAN_TAIL:]
         if "⠀" <= g <= "⣿" or (g == "✳" and any(SPIN.match(x) for x in _claude_spin_lines(raw_lines))):
-            return "working"
+            return "working", False
         if g == "✳" and any(MENU_ITEM_RE.search(x.strip()) for x in raw_lines[-_SPIN_WINDOW:]):
-            return "waiting"
+            return "waiting", False
         if g == "✳":
-            return "working" if bg_shells(raw_lines) else "done"  # an ended turn whose background shells still run
+            return ("working", True) if bg_shells(raw_lines) else ("done", False)  # an ended turn whose background shells still run
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "waiting_for_user":
-        return "waiting"
-    return "working" if seen == "working" or bg_shells(tail or []) else "done"
+        return "waiting", False
+    if seen == "working":
+        return "working", False
+    if kind == "claude" and seen == "finished" and bg_shells(tail or []):
+        return "working", True
+    return "done", False
+
+
+def state(title, tail=None, cmd="", _ask_checked=False):
+    """Agent title/command and screen → Orca's agent state; None when the pane isn't an agent."""
+    return _state(title, tail, cmd, _ask_checked)[0]
 
 
 def screen(handle):
@@ -305,12 +316,17 @@ def pane_states():
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     rec_paths = _path_map(recs) if recs else None
     osc_states = osc.load_all_states(HOME)
+    global _KIDS
+    if external.TTL == 0:
+        _KIDS = (0.0, {})
     for p in panes():
         owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
-        detected, det_s, _ask, _shells = _pane_agent(p, owner, recs, now_ms)
+        detected, det_s, _ask, shells = _pane_agent(p, owner, recs, now_ms)
         osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
         kind = detected or osc_app
         s = osc_st or det_s
+        if shells and s == "done":
+            s = "working"
         if not s or (not kind and not osc_st):
             continue
         pref = _TITLE_PREFIX.get(kind or "", "")
@@ -627,6 +643,9 @@ def worktrees():
         if (owner := _owner_of(p["cwd"], pm)) is not None:
             owned.setdefault(owner, []).append(p)
     out, ext, osc_states = [], external.by_worktree_safe(paths), osc.load_all_states(HOME)  # agents another ADE or a plain terminal runs in these worktrees
+    global _KIDS
+    if external.TTL == 0:
+        _KIDS = (0.0, {})
     recs, now_ms = _load_recs(), int(time.time() * 1000)
     kept: dict[str, int] = {}
     working: dict[str, tuple[int, list[dict]]] = {}
@@ -640,6 +659,8 @@ def worktrees():
             # Never promote a bare interactive shell into worktrees()["agents"] via a stale/spoofed OSC 7501 sidecar
             kind = detected or (osc_app if osc_app in ("claude", "codex", "agy", "gemini", "opencode", "pi") else None)
             s = osc_st or det_s
+            if shells and s == "done":
+                s = "working"
             if kind and s:
                 at_ms = int(p["at"] or 0) * 1000
                 key = f"{p.get('session')}:{p['handle']}"
@@ -753,11 +774,10 @@ def _pane_agent(p, owner=None, recs=None, now_ms=None):
     tail = screen(p["handle"]) if needs_tail else None
     if ask := prompt_ask(tail or []):
         return kind, "waiting", ask, False
-    s = state(title, tail, kind, _ask_checked=True)
+    s, shells = _state(title, tail, kind, _ask_checked=True)
     if s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()):
         s = "working"
-    shells = s == "working" and bool(tail) and bg_shells(tail)
-    if s == "done" and kind == "claude" and _live_shells(p["handle"]):  # a narrow pane can hide every shell marker
+    if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
         s, shells = "working", True
     return kind, s, None, shells
 
@@ -780,11 +800,12 @@ def _kids():
     return _KIDS[1]
 
 
-def _live_shells(handle):
+def _live_shells(handle, pid=None):
     """The pane's processes include a Claude Bash call's shell started under BG_SHELLS_MAX_H ago: once its turn has ended,
     a background shell. The screen can't say so after /plan in a 32-column pane (the chip and the turn's suffix are gone)."""
     try:
-        root, kids = int(tmux("display-message", "-p", "-t", handle, "#{pane_pid}").strip()), _kids()
+        raw_pid = str(pid).strip() if pid is not None and str(pid).strip() else tmux("display-message", "-p", "-t", handle, "#{pane_pid}").strip()
+        root, kids = int(raw_pid), _kids()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
     todo, seen = [root] if root > 1 else [], set()
