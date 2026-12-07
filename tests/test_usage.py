@@ -143,6 +143,7 @@ def test_providers_happy_near_and_failures(provider_home, monkeypatch):
     assert [(w["label"], w["pct"]) for w in c["windows"]] == [("Week", 64.0), ("Fable", 15.0)]
     assert c["windows"][0]["resets"] == int(datetime(2026, 11, 28, 7, 0, 0, 418281, tzinfo=UTC).timestamp())
     assert calls[-1][1]["Authorization"] == "Bearer tok-c" and calls[-1][1]["anthropic-beta"]
+    assert c["next"] - c["tried"] == usage.RATE_WAIT and not usage.due(c, c["tried"] + 20, c["tried"] + 20)  # every 5 min, ↻ or not: 60 s polls hit its 429
 
     x = usage.fetch("codex")
     assert x["state"] == "ok" and x["plan"] == "ChatGPT Pro"
@@ -391,6 +392,7 @@ def test_pi_providers_and_plan_preservation(provider_home, monkeypatch):
     monkeypatch.setattr(usage, "_get", get)
     p = usage.fetch("pi")
     assert p["state"] == "ok" and p["windows"][0]["pct"] == 64.0 and calls[-1][1]["Authorization"] == "Bearer tok-p"
+    assert p["next"] - p["tried"] == usage.RATE_WAIT
 
     (provider_home / "pi" / "settings.json").write_text(json.dumps({"defaultProvider": "openrouter"}))
     p = usage.fetch("pi")

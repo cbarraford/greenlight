@@ -5,8 +5,8 @@
     pct: 0-100 used; resets: epoch seconds or None; at: when the windows were read (a failed refresh keeps the last ones)
   `usage.py [--force]` prints it as JSON.
 
-Each answer is cached in $GREENLIGHT_HOME/usage.json for a minute (5 when rate-limited); a scan that started after the last
-fetch (the footer's ↻) fetches again. Credentials stay where each CLI keeps them: read, never copied, never refreshed.
+Each answer is cached in $GREENLIGHT_HOME/usage.json for a minute (5 for Claude's endpoint, and when rate-limited); a scan
+that started after the last fetch (the footer's ↻) fetches again, except during a 5-minute wait. Credentials stay where each CLI keeps them: read, never copied, never refreshed.
 
   claude    GET api.anthropic.com/api/oauth/usage with Claude Code's OAuth token (~/.claude/.credentials.json, or the
             macOS Keychain's "Claude Code-credentials"): 5h, week and per-model weekly pools (Fable, Opus, Sonnet)
@@ -191,7 +191,9 @@ def _keychain():
 
 
 def _claude_api(token):
-    return claude_windows(_get(CLAUDE_URL, {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"}))
+    """Read at most every RATE_WAIT: the endpoint answers ~5 calls per 5 min per account, so a 60 s poll hit 429 every ~5 min."""
+    return {"windows": claude_windows(_get(CLAUDE_URL, {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})),
+            "src": "api", "wait": RATE_WAIT}
 
 
 def claude():
@@ -205,7 +207,7 @@ def claude():
         raise Failed("token expired: Claude Code renews it on its next run", "expired")
     sub = o.get("subscriptionType")
     plan = {"plan": f"Claude {sub.title()}"} if isinstance(sub, str) and sub else {}
-    return {"windows": _claude_api(o["accessToken"]), "src": "api", **plan}
+    return {**_claude_api(o["accessToken"]), **plan}
 
 
 # codex ----------------------------------------------------------------------------------------------------------------
@@ -335,7 +337,7 @@ def pi():
     if live:
         p, a = live[0]
         if p == "anthropic":
-            return {"windows": _claude_api(a["access"]), "src": "api", "plan": "Claude plan"}
+            return {**_claude_api(a["access"]), "plan": "Claude plan"}
         return {"plan": "ChatGPT plan", **_codex_api(a["access"], a.get("accountId"))}
     raise Unavailable(f"pi's provider ({prov}) reports no plan usage" if prov
                       else "pi isn't signed in to a Claude or ChatGPT plan")
