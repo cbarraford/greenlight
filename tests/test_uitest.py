@@ -23,6 +23,7 @@ Proves:
 """
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -250,10 +251,31 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 RESUMED = "Stub Chief: it moved on. Nothing else is blocked."  # the stub's reply to Core.carryOn's turn
 
 
+def poke_stream(ui1: uitest.UITestSession) -> None:
+    """The board's next snapshot now, not up to 5 s on: SIGUSR1 to this app's own `dash.py stream` (dash._poke)."""
+    rows = [r.split(None, 2) for r in subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout.splitlines()]
+    mine = {ui1.proc.pid}
+    for _ in range(4):  # the app, its sh -c, python
+        mine |= {int(r[0]) for r in rows if len(r) == 3 and int(r[1]) in mine}
+    streams = [int(r[0]) for r in rows if len(r) == 3 and int(r[0]) in mine and "dash.py stream" in r[2]
+               and os.path.basename(r[2].split()[0]).lower().startswith("python")]  # never its sh -c: USR1 would end it
+    assert streams, "no dash.py stream under this app"
+    for pid in streams:
+        os.kill(pid, signal.SIGUSR1)
+
+
+def rescan(ui: uitest.UITestSession) -> None:
+    """A refresh (the footer's ↻): its greenlight.py scan, then the stream's frame that carries it now, not up to 5 s on."""
+    assert ui.action("rescan")["ok"]
+    wait_state(ui, lambda st: not st["trees"]["rescanning"], "the refresh's scan ends", timeout=30)
+    poke_stream(ui)
+
+
 def _resume_agent(ui1: uitest.UITestSession, st: str) -> None:
     """The seeded Claude's title glyph: ✳ with a menu waits, a braille spinner works."""
     title = "✳ Claude" if st == "waiting" else "⠋ Claude"
     subprocess.run(["tmux", "-L", ui1.tmux_socket, "select-pane", "-t", "mc-uitest-wait", "-T", title], check=True)
+    poke_stream(ui1)
     wait_state(ui1, lambda s: s.get("agentStates", {}).get("fix-auth") == st, f"fix-auth's agent {st} on the board", timeout=30)
 
 
@@ -281,17 +303,22 @@ def _resume_point(ui1: uitest.UITestSession, tag: str, ask: str = "uitest-consol
 def _resume_carried(ui1: uitest.UITestSession, n0: int) -> dict:
     s = wait_state(ui1, lambda s: s["chatMsgCount"] >= n0 + 2 and s["lastChatText"] == RESUMED and not s["coreBusy"], "Chief carried on", timeout=30)
     assert not s.get("pointed"), s.get("pointed")
-    time.sleep(12)  # two more snapshots with the agent still working
+    _two_more_snapshots(ui1)  # with the agent still working
     again = ui1.state()
     assert again["chatMsgCount"] == s["chatMsgCount"], "Chief carried on twice"
     return again
+
+
+def _two_more_snapshots(ui1: uitest.UITestSession) -> None:
+    """The board's next two snapshots with nothing changed, through the real handler at once (they'd land 5 s apart)."""
+    assert ui1.action("snapshots", n=2)["ok"]
 
 
 def _resume_silent(ui1: uitest.UITestSession, why: str) -> None:
     """Let go: the agent works again and Chief says nothing over two more snapshots."""
     assert not ui1.state().get("pointed"), f"{why}: still pointed"
     _resume_agent(ui1, "working")
-    time.sleep(12)
+    _two_more_snapshots(ui1)
     s = ui1.state()
     assert s["lastChatText"] != RESUMED and not s["coreBusy"] and not s.get("pointed"), f"{why}: Chief carried on ({s['lastChatText']!r})"
 
@@ -317,10 +344,11 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     assert ui1.action("voiceDemo", to="stage", text="wait, one more thing\n")["ok"]  # voice mode, mid-sentence
     n0 = ui1.state()["chatMsgCount"]
     _resume_agent(ui1, "working")
-    time.sleep(12)
+    _two_more_snapshots(ui1)
     s = ui1.state()
     assert s["chatMsgCount"] == n0 and s.get("pointed", {}).get("moved") == "working", (s["chatMsgCount"], n0, s.get("pointed"))
     assert ui1.action("voiceDemo", to="off")["ok"]
+    poke_stream(ui1)  # the next snapshot tries again
     _resume_carried(ui1, n0)
     print("ok  Chief held the carry-on while voice mode heard the user, then went once")
 
@@ -337,7 +365,7 @@ def verify_resume_holds(ui1: uitest.UITestSession) -> None:
     s = wait_state(ui1, lambda s: s.get("pendingApproval") is True, "the denied call waits for approval")
     n0 = s["chatMsgCount"]
     _resume_agent(ui1, "working")
-    time.sleep(12)
+    _two_more_snapshots(ui1)
     s = ui1.state()
     assert s["chatMsgCount"] == n0 and s["pendingApproval"] and s.get("pointed", {}).get("moved") == "working", (s["chatMsgCount"], n0, s.get("pointed"))
     print("ok  the carry-on held while Chief's denied call waited for approval")
@@ -354,9 +382,10 @@ def verify_resume_holds(ui1: uitest.UITestSession) -> None:
         if not ui1.state()["pendingApproval"]:
             break
     s = wait_state(ui1, lambda s: s["coreBusy"] and not s["pendingApproval"], "Approve & run's turn runs")
-    time.sleep(8)  # a snapshot or more lands while the stub's turn takes 12 s
+    _two_more_snapshots(ui1)  # while the stub's turn waits for its release file
     s = ui1.state()
     assert s["coreBusy"] and s["lastChatText"] != RESUMED and s.get("pointed", {}).get("moved") == "working", (s["lastChatText"], s.get("pointed"))
+    (ui1.root / "bin" / "approved").touch()  # the turn ends
     ui1.eval("dashboard", "dqClose(true)")
     _resume_carried(ui1, n0)
     print("ok  the carry-on held behind Approve & run's turn (clicked in the queue), then went once it ended")
@@ -367,6 +396,7 @@ def verify_resume_lets_go(ui1: uitest.UITestSession) -> None:
     answers itself, and one spoken (a voice command alone keeps it): Chief never carries on."""
     _resume_point(ui1, "aged")
     assert ui1.action("agePointed", secs=601)["pointed"] is True  # the clock, not a real 10-minute wait
+    poke_stream(ui1)
     wait_state(ui1, lambda s: not s.get("pointed"), "a 10-minute-old pointer lets go on the next snapshot")
     _resume_silent(ui1, "10 minutes on")
     print("ok  a pointer 10 minutes old lets go: no carry-on")
@@ -824,7 +854,7 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
 
     def refreshed() -> None:  # #main rebuilt, not just asked to be
         ui1.eval("dashboard", "document.querySelectorAll('#main .cell').forEach(e => e.__old = 1)")
-        assert ui1.action("rescan")["ok"]
+        rescan(ui1)
         ui1.wait_for("dashboard", "[...document.querySelectorAll('#main .cell')].some(e => !e.__old)", timeout=10)
         time.sleep(0.5)
 
@@ -888,12 +918,12 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 
     def refreshed() -> None:  # a rescan: the snapshot's renderMain, the log rebuilt
         ui1.eval("dashboard", "(() => { document.querySelector('.fsv').__old = 1; return true })()")
-        assert ui1.action("rescan")["ok"]
+        rescan(ui1)
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.fsv') && !document.querySelector('.fsv').__old)", timeout=30)
         time.sleep(0.5)
 
     try:
-        assert ui1.action("rescan")["ok"]
+        rescan(ui1)
         ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)  # one feed (#318): the stream's next frame, ~5 s apart, slower under the suite's load
         assert ui1.native_click("dashboard", "#bar .seg button[data-view=fullsend]")["ok"]
         ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
@@ -941,7 +971,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         fs.unlink(missing_ok=True)
         ui1.action("setAppearance", mode="system")
         ui1.eval("dashboard", "(() => { if (ui.dq?.open) dqClose(true); return mc.paletteAction('view', 'overview') })()")
-        assert ui1.action("rescan")["ok"]
+        rescan(ui1)
         ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
 
 
@@ -1208,6 +1238,11 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     print("ok  two hosts: the Mac's stream restarts on its own after the outage, no page errors")
 
 
+# Settings › Ride animation, shorter than the 0.6 s default: the same animated ride (riding, rideNext, a press mid-ride), in a
+# quarter of the time; the suite rides ~60 times
+RIDE = ["-rideTime", "<real>0.15</real>"]  # typed: a bare 0.15 is a string, which `as? Double` drops
+
+
 def main() -> None:
     if sys.platform != "darwin":
         print("skip test_uitest.py (macOS only)")
@@ -1220,7 +1255,7 @@ def main() -> None:
 
     # Launch TWO concurrent instances simultaneously (default + adversarial) to verify parallel isolation
     with (
-        uitest.UITestSession(fixture="default", binary=binary) as ui1,
+        uitest.UITestSession(fixture="default", binary=binary, args=RIDE) as ui1,
         uitest.UITestSession(fixture="adversarial", binary=binary) as ui2,
     ):
         p1, p2 = ui1.ping(), ui2.ping()
@@ -1307,7 +1342,7 @@ def main() -> None:
     print("ok  isolated tmux servers, child processes & temp directories cleaned up")
 
     # 8. Full send's log panel by mouse and keyboard, in an instance with Full Keyboard Access (Tab reaches buttons)
-    with uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2"]) as ui3:
+    with uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3:
         assert ui3.action("floor", to="center")["ok"]
         ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
         verify_fullsend_panel(ui3, shot_dir)

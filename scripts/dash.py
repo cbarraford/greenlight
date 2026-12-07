@@ -52,6 +52,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -3851,7 +3852,25 @@ def _frame(with_trees):
     return s
 
 
+_poked = False  # a SIGUSR1 since the last nap: the stream's next frame now (the --uitest suite's, after it changes what a frame reads)
+
+
+def _poke(*_):
+    global _poked
+    _poked = True
+
+
+def _nap(every):
+    """time.sleep(every), cut short by a poke: one during the frame before it ends it at once, so that next frame is fresh."""
+    global _poked
+    end = time.monotonic() + every
+    while not _poked and time.monotonic() < end:
+        time.sleep(0.1)
+    _poked = False
+
+
 def _stream(every, with_trees=False):
+    signal.signal(signal.SIGUSR1, _poke)
     while True:
         try:
             s = _frame(with_trees)
@@ -3869,7 +3888,7 @@ def _stream(every, with_trees=False):
                 record(s["pucks"])
             except Exception as e:
                 oops(["stream"], e)
-        time.sleep(every)
+        _nap(every)
 
 
 def _model_opts(a):
