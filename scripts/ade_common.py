@@ -82,21 +82,25 @@ BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borde
 CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+")$', re.I)  # exact known placeholders only
 CODEX_HINT_RE = re.compile(r"^\s*(?:[^\w\s] for agents|\? for shortcuts)(?:\s|$)")  # Codex's hint row under its box ("← for agents · ? for shortcuts"): drawn only while the box is empty
+CODEX_STATUS_RE = re.compile(r"\bcontext\s+\d+%\s+left\b|\b\d+%\s+context\s+left\b", re.I)  # Codex's status line, even wrapped on a narrow pane
 
 
 def _codex_footer(rows, typed):
     """Where Codex's footer starts in the rows under its › row, len(rows) when none: the last block after a blank row,
-    when it holds the hint row, or when text is typed above it and every row joins items with " · " (the status line).
+    when it holds the hint row, or when text is typed above it and every row joins items with " · " (the status line) or,
+    joined, the rows name its context left (the status line wrapped on a narrow pane, a row with no " · ").
     A bare › with text under it and no hint row (a draft begun with Ctrl+J) keeps every row. ponytail: with Codex's status
-    line off, a typed last paragraph with a " · " in it reads as footer; the draft still counts, minus that paragraph."""
+    line off, a typed last paragraph with a " · " in it (or naming "context 82% left") reads as footer; the draft still
+    counts, minus that paragraph."""
     end = max((i for i, x in enumerate(rows) if x.strip()), default=-1)
     gap = max((i for i in range(end) if not rows[i].strip()), default=-1)
     block = rows[gap + 1:end + 1]
-    if gap < 0 or len(block) > 3:
+    status = CODEX_STATUS_RE.search(" ".join(x.strip() for x in block))
+    if gap < 0 or (len(block) > 3 and not status):
         return len(rows)
     if any(CODEX_HINT_RE.search(x) for x in block):
         return gap
-    return gap if (typed or any(x.strip() for x in rows[:gap])) and all(" · " in x for x in block) else len(rows)
+    return gap if (typed or any(x.strip() for x in rows[:gap])) and (status or all(" · " in x for x in block)) else len(rows)
 
 
 def draft(lines):

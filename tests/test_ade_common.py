@@ -478,6 +478,7 @@ def test_claude_prompt_suggestion_is_not_an_unsent_draft():
     for mark in (">", "❯", "›"):
         assert ade_common.draft(["⏺ Done.", "─" * 20, "❯ Please update the tests:", f"  {mark} ", "─" * 20]) == f"Please update the tests:\n{mark}"
     assert ade_common.draft(["│ > fix tests │", "│   > quoted │", "╰" + "─" * 20 + "╯"]) == "fix tests\n> quoted"
+    assert ade_common.draft(["› Please update the tests:", "  > 1. first"]) == "Please update the tests:\n> 1. first"  # Codex: a quoted list
     # a blank row inside a draft keeps the box open: the quote after it is still the draft's line
     assert ade_common.draft(["❯ fix", "", "  > q", "─" * 20]) == "fix\n> q"
     # only while the box is open: after a rule or newer output, an indented prompt is a new box (a picker, a draft)
@@ -675,6 +676,26 @@ def test_codex_typed_drafts_survive_its_footer():
                 rows = [read(x) for x in screen]
                 assert ade_common.draft(rows) == want, (name, footer, box, ade_common.draft(rows))
                 assert ade_common.screen_state(rows)["state"] == "unsent_draft", (name, footer)
+
+
+def test_codex_status_line_wrapped_on_a_narrow_pane_is_not_in_the_draft():
+    """On a narrow pane Codex wraps its status line: a wrapped row ("branch") has no " · ", and the block runs past 3 rows.
+    Captured with capture-pane -e from a real Codex 0.172 pane (from #326's workspace, branch made generic)."""
+    narrow = ["  \x1b[38;2;246;226;183mGPT-6.1-Sol medium\x1b[39m · \x1b[38;2;242;181;144mContext",
+              "\x1b[39m  \x1b[38;2;242;181;144m100% left\x1b[39m · \x1b[38;2;143;179;239mfeature-\x1b[39m",
+              "  \x1b[38;2;143;179;239mbranch\x1b[39m", " " * 20 + "⚠ \x1b[38;2;196;167;103m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"]
+    typed = [f"{CODEX_BOX} line one", "", "  line three after a blank", "  - a bullet", ""]
+    for name, read in CODEX_READS.items():
+        rows = [read(x) for x in [*CODEX_TURN, *typed, *narrow]]
+        assert ade_common.draft(rows) == "line one\nline three after a blank\n- a bullet", (name, ade_common.draft(rows))
+        assert ade_common.screen_state(rows)["state"] == "unsent_draft", name
+    # a typed last paragraph past 3 rows that doesn't name the context left stays in the draft
+    long = [f"{CODEX_BOX} intro", "", "  one", "  two", "  three", "  four"]
+    assert ade_common.draft([ade_common.plain(x) for x in [*CODEX_TURN, *long]]) == "intro\none\ntwo\nthree\nfour"
+    # a box with a bottom rule (Claude's) never cuts Codex's footer: a paragraph naming its words is typed text
+    rule = "─" * 20
+    claude = ["Done.", rule, "❯ hi", "", "  Fix the Context 82% left indicator.", rule, "  [Opus 5.5] ░░░ 5% | feat"]
+    assert ade_common.draft(claude) == "hi\nFix the Context 82% left indicator."
 
 
 def test_codex_footer_under_an_older_bottom_rule():
