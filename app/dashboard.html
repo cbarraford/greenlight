@@ -4117,13 +4117,16 @@ function renderNone(main){  // no workspaces at all: start one; all hidden by th
 // can't tell, as it stays false while Center's window isn't key (behind a ride, --uitest) even when the page has the keys.
 // A refresh meanwhile can't focus() the ring back (that takes the keys natively): it's rung again once they're back.
 // Meanwhile ringNow() is the ring for whoever asks (the floor bar's way down, a page's or a sheet's way back).
-let keysAway = false, ringLater = "";
+// A dialog's refresh (the Decision Queue, an answer sheet) waits the same way: keysHere(f) runs its refocus f now, or once they're back.
+let keysAway = false, ringLater = "", focusLater = null;
+const keysHere = f => { if (keysAway) focusLater = f; else f() };
 function keysLeft(){ keysAway = true }  // the app says so the moment they leave (CenterWeb): WebKit's window blur only comes later
 addEventListener("blur", keysLeft);
-addEventListener("focusin", () => { ringLater = "" });  // something else took the focus: the ring isn't waiting any more
+addEventListener("focusin", () => { ringLater = ""; focusLater = null });  // something else took the focus: nothing waits any more
 addEventListener("focus", () => {
-  const n = ringLater; keysAway = false; ringLater = "";
-  if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false);  // never scrolled: a click may be landing
+  const n = ringLater, f = focusLater; keysAway = false; ringLater = ""; focusLater = null;
+  if (f && document.activeElement === document.body) f();  // f looks its element up now: a refresh meanwhile rebuilt it
+  else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false);  // never scrolled: a click may be landing
 });
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 function renderMain(){
@@ -4200,7 +4203,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       if (newSh && sTop) newSh.scrollTop = sTop;
       const aq = fresh.querySelector(".aq"); if (aq && qTop) aq.scrollTop = qTop;
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
-      if (own(inside) && !fresh.contains(document.activeElement)) (fresh.querySelector("#" + CSS.escape(inside || "ahead")) || fresh.querySelector("#ahead"))?.focus({preventScroll: true});  // a pick rebuilt it: the keys still reach the sheet
+      if (own(inside) && !fresh.contains(document.activeElement)) keysHere(() => (document.getElementById(inside || "ahead") || document.getElementById("ahead"))?.focus({preventScroll: true}));  // a pick rebuilt it: the keys still reach the sheet
       return true;
     }
   }
@@ -4209,7 +4212,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
   if (sh) {
     sh.dataset.sheetKey = spec.key; sh._sheetSig = spec.sig;
     if (oldBg) { const s2 = sh.querySelector(".sheet"); if (s2) s2.style.animation = "none" }  // on to the next agent: a swap, not a fresh open
-    document.body.append(sh); if (inside !== false) sh.querySelector("#ahead")?.focus({preventScroll: true});
+    document.body.append(sh); if (inside !== false) keysHere(() => document.getElementById("ahead")?.focus({preventScroll: true}));
   }
   return true;
 }
@@ -5169,8 +5172,8 @@ function syncQueue(){
   if (old) { fresh.querySelector(".dqp").style.animation = "none"; old.replaceWith(fresh) } else document.body.append(fresh);
   const nl = fresh.querySelector(".dqlist"); if (nl) nl.scrollTop = top;
   const s = fresh.querySelector(".dqsel"); if (s && s.scrollIntoView) s.scrollIntoView({block: "nearest"});
-  if (typing) { const i = document.getElementById("dq-reply"); if (i) { i.focus(); try { i.setSelectionRange(sel[0], sel[1]) } catch {} } }
-  else if (old && old.contains(ae)) dqFocus();
+  if (typing) keysHere(() => { const i = document.getElementById("dq-reply"); if (i) { i.focus(); try { i.setSelectionRange(sel[0], sel[1]) } catch {} } });
+  else if (old && old.contains(ae)) keysHere(dqFocus);  // with the keys in the composer, never now: focus() takes them back natively
 }
 function dqKeys(e){
   if (ui.out) return;  // All output covers everything: its keys are its own

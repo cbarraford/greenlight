@@ -17,7 +17,7 @@ Proves:
      Space is shared by every floor too.
   9. Every way between floors carries the workspace: by real clicks (AppKit's hit-testing, in-process) on the floor bars
      (an L1 Center's and an extra Basement window's too), the orb and the glance; Center takes the keys natively, out of
-     the chat composer, and a click there keeps them through redraws; ⌘⇧U goes by where a ride is headed.
+     the chat composer, and a click there keeps them through redraws (the Decision Queue open too); ⌘⇧U goes by where a ride is headed.
   10. Zero `webErrors`, zero `consoleErrors`, valid non-blank screenshots, and zero leaked tmux servers
      or Greenlight child processes on teardown.
 """
@@ -1014,6 +1014,27 @@ def verify_composer_keeps_keys(ui1: uitest.UITestSession, rounds: int = 1) -> No
         ui1.action("close", window=l1)
 
 
+def verify_queue_keeps_composer_keys(ui1: uitest.UITestSession) -> None:
+    """With the Decision Queue open, a click in the chat composer keeps the keys through snapshots: syncQueue's rebuild
+    never focus()es the queue (which would take them back natively); the queue gets its focus back with the keys."""
+    be_on(ui1, True, "up")
+    press(ui1, "queue")
+    ui1.wait_for("dashboard", "ui.dq.open && document.getElementById('dq').contains(document.activeElement)", timeout=5)
+    try:
+        composer_keys(ui1)
+        assert ui1.action("snapshots", n=2)["ok"]  # the stream's frames, through the real handler: the queue rebuilt twice
+        for i in range(10):
+            k = ui1.state()["keys"]
+            assert k == "text", f"{i / 10:.1f} s: a Decision Queue refresh took the keys out of the composer (to {k})"
+            time.sleep(0.1)
+        press(ui1, "keys")
+        wait_state(ui1, lambda st: st["keys"] == "page", "the page has the keys")
+        ui1.wait_for("dashboard", "ui.dq.open && document.getElementById('dq').contains(document.activeElement)", timeout=5)
+        print("ok  the Decision Queue open: a click in the composer keeps the keys through snapshots; the queue's focus comes back with them")
+    finally:
+        ui1.eval("dashboard", "dqClose(true)")
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -1327,6 +1348,7 @@ def main() -> None:
         verify_native_keys(ui1)
         verify_refresh_keys(ui1)
         verify_composer_keeps_keys(ui1)
+        verify_queue_keeps_composer_keys(ui1)
         verify_queue_mid_ride(ui1)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
