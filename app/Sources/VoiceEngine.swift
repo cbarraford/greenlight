@@ -126,6 +126,7 @@ final class Voice: NSObject, ObservableObject {
     var handleFresh = true  // no reading since a handle that came with no call open (one from before a reading goes back to before it)
     var handleWait = 10.0  // how long a move waits for one, then goes with the handle it has (Google's close would use that one too)
     var lastIn = Date.distantPast, inPause = 3.0  // when it last heard you; a move waits this long for what you said to be handed off
+    var handOffDelay = 0.4  // how long handOffSoon waits for trailing input transcription (up to 3 tries)
     var lastResume = Date.distantPast  // when a close last sent it to a new connection: another close within a minute ends voice mode
     static let best: AVSpeechSynthesisVoice? = {
         let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
@@ -873,7 +874,7 @@ final class Voice: NSObject, ObservableObject {
     private func handOffSoon(_ id: String, tries: Int = 1, since: (gen: Int, mutes: Int, muted: Bool, took: Int?)? = nil) {
         // as it was when the call came: a mute since then makes it the muted turn's
         let s = since ?? (startGen, mutes, micMuted, heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : heardTakes)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + handOffDelay) { [weak self] in
             guard let self, self.startGen == s.gen else { return }
             if let w = s.took, self.heardTakes != w, self.asking.contains(id) { return self.endCall(id) }
             if tries < 3, self.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, self.asking.contains(id) {
