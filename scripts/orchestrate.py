@@ -27,7 +27,7 @@ Each phase is the same step SKILL.md describes, done the same way:
              next action, MR, the lifecycle's Rules verbatim), and always the workspace's state card. The agent is
              next.agent or config agents[0]; on a usage limit the next one takes it with the card and a handoff note.
   cleanup    `cleanup.py apply`
-`tick --workspace <path>` is a micro-tick (microtick.py queues them on a pane finishing or a forge webhook): the same
+`tick --workspace <path>` is a micro-tick (microtick.py queues them on an agent stopping, CI finishing, an answer, a forge webhook): the same
 scan, then cards, me, plan and act for that one workspace only; adopt is left to the scheduled tick, and cleanup too
 unless that scan found the workspace finished (merged or closed).
 It shares orchestrate.lock with the scheduled tick and exits 75 when that lock is held, so the queue retries it.
@@ -1909,6 +1909,8 @@ def act(rows, cards, acts):
             done += result
             if a["do"] in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
                 chain_step(r)
+            elif any(x.startswith("left ") and any(s in x for s in STALE) for x in result):
+                chain_step(r, "stale")  # its plan was stale: re-plan from a fresh scan now, not at the next scheduled tick
             if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
@@ -1943,16 +1945,18 @@ def join_bases(rows):
 
 
 STEP_WENT = ("ran ", "re-reviewed ", "confirmed drift ")  # act_one's word for a mechanical step that went through
+STALE = ("changed since scan", "opened since scan")  # act_one's "left <ws>: …": the plan was stale (an agent that started
+                                                     # since the scan isn't: microtick.poll queues its workspace when it stops)
 
 
-def chain_step(r):
-    """A mechanical step went through (mark ready, a re-review, a confirmed head): queue a micro-tick, so the next step
-    runs within a minute instead of at the next scheduled tick (microtick.CHAIN_MAX in a row)."""
+def chain_step(r, reason="step"):
+    """A mechanical step went through (mark ready, a re-review, a confirmed head), or "stale": a step left because the scan
+    went stale. Queue a micro-tick, so it runs within a minute instead of at the next scheduled tick (microtick.CHAIN_MAX in a row)."""
     if not r.get("path"):
         return
     with contextlib.suppress(Exception):  # best effort: the scheduled tick still comes
         import microtick  # noqa: PLC0415
-        microtick.enqueue(r["path"], reason="step", blocking=False)
+        microtick.enqueue(r["path"], reason=reason, blocking=False)
 
 
 def act_one(r, name, a, cards, snapshot=None, peers=()):

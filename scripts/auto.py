@@ -13,7 +13,7 @@
   auto.py show <name>       # its JSON
   auto.py run <name>        # now, in the background, skipping the schedule (not the precheck)
   auto.py runs [name]       # last 20 runs
-  auto.py tick              # the timer calls this every minute (it also drains due micro-ticks, see microtick.py)
+  auto.py tick              # the timer calls this every minute (it also polls for and drains micro-ticks, see microtick.py)
   auto.py watch [--interval S]   # micro-ticks within seconds: drain the queue every S s (default 2) until killed
   auto.py install           # writes and starts the timer: a systemd user timer, or a launchd agent on macOS
 
@@ -394,7 +394,8 @@ def tick(now=None):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
-    drain_microticks(now)
+    if not poll_microticks():
+        drain_microticks(now)
     deploy_copy(now)
 
 
@@ -417,6 +418,21 @@ def deploy_copy(now=None):
         return True
     except Exception as e:  # noqa: BLE001 - a self-update never stops the scheduled tick
         diag.event("update_apply", op="deploy", **diag.failure(e))
+        return False
+
+
+def poll_microticks():
+    """`microtick.py poll` in the background: an agent that stopped working or a pipeline that finished queues its workspace's
+    micro-tick, and the poll drains the queue itself. False when config "microticks": {"poll": false} (or it couldn't start)."""
+    try:
+        import microtick
+        if microtick.config().get("poll") is False:
+            return False
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "microtick.py"), "poll"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception as e:  # noqa: BLE001 - the poll never stops the scheduled tick
+        diag.event("microtick", op="poll", **diag.failure(e))
         return False
 
 

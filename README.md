@@ -69,9 +69,13 @@ Then run `/greenlight` in Claude Code, or add a scheduled run with `auto.py add`
 with no LLM session, `auto.py add greenlight --schedule "*/30 * * * *" --orchestrator` runs `orchestrate.py tick`.
 
 Between scheduled ticks, micro-ticks act on one workspace within seconds (`orchestrate.py tick --workspace <path>`).
-They are off by default. Set `"microticks": {"local": true}` in `config.json` to queue one when a local agent pane
-goes from working to done or waiting, or exits. Then run `auto.py watch`; without it, the minute timer drains the
-queue. Bursts within the debounce window run once, and each workspace has a cooldown. Forge CI and review events
+Every minute the timer runs `microtick.py poll`, which queues one when a scanned workspace's agent stops working
+(any harness, any ADE; once it has stayed stopped for `settle` seconds, default 120, so a pause isn't taken for the
+end) or a pipeline it was waiting on finishes, then drains the queue. Answering one of greenlight's
+questions queues one too, and so does a dispatch the orchestrator left because its scan went stale. Set
+`"microticks": {"poll": false}` in `config.json` to turn the poll off. Set `"microticks": {"local": true}` to also
+queue one the moment a local agent pane goes from working to done or waiting, or exits, and run `auto.py watch` to
+drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown. Forge CI and review events
 can queue micro-ticks too, through `webhooks.py serve`, a signed listener on 127.0.0.1 (see its docstring).
 
 Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch), or set `GREENLIGHT_HOST`. `scripts/sync.sh` copies a local checkout to that host.
@@ -207,7 +211,7 @@ can't run, nothing is exported. `diag.py bundle` writes the same data to a file 
 | `scripts/cleanup.py` | deletes finished workspaces when nothing can be lost |
 | `scripts/decisions.py` | the decision record: every question Greenlight asked you, the situation, and your answer (`~/.greenlight/decisions.jsonl`) |
 | `scripts/auto.py` | Greenlight's own cron-style automations (`--orchestrator`: the deterministic tick instead of an agent) |
-| `scripts/microtick.py` | the micro-tick queue: debounced, cooled-down single-workspace ticks (`enqueue`, `drain`, `watch`) |
+| `scripts/microtick.py` | the micro-tick queue: debounced, cooled-down single-workspace ticks (`enqueue`, `drain`, `poll`, `watch`) |
 | `scripts/webhooks.py` | opt-in GitHub/GitLab webhook listener (HMAC / token verified, loopback by default) that queues micro-ticks |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
 | `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |

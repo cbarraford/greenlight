@@ -197,7 +197,8 @@ def test_spawn_tick_alive_and_auto_candidates(gl_home, monkeypatch, capsys):
         "off-job": {"schedule": "* * * * *", "prompt": "skip", "enabled": False},
         "bad name!": {"schedule": "* * * * *", "prompt": "ignored", "enabled": True},
     })
-    with mock.patch.object(auto.subprocess, "Popen") as m_popen, mock.patch.object(auto, "alive", return_value=False):
+    with mock.patch.object(auto.subprocess, "Popen") as m_popen, mock.patch.object(auto, "alive", return_value=False), \
+            mock.patch.object(auto, "poll_microticks", return_value=True):  # its own Popen: test_micro_ticks covers it
         auto.tick(now=1700000000)
     assert m_popen.call_count == 1
     assert (auto.DIR / "last_tick").exists()
