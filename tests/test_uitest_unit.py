@@ -957,19 +957,27 @@ def test_stop_of_a_hung_app_leaves_no_detached_child(tmp_path):
     kids_file.touch()
     code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import uitest\n"
             "with uitest.UITestSession(fixture='adversarial', binary=sys.argv[2]) as s:\n"
-            "    print(json.dumps({'sock': s.tmux_socket, 'root': str(s.root)}), flush=True)")
-    r = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts"), str(app)], capture_output=True, text=True,
-                       timeout=60, env={**os.environ, "FAKE_KIDS": str(kids_file)})
-    s = json.loads(r.stdout or "{}")
-    uitest.time.sleep(0.3)  # a surviving writer would have put the removed tempdir back by now
-    kids = [int(x) for x in kids_file.read_text().split()]
-    kids = [k for k in kids if subprocess.run(["kill", "-0", str(k)], capture_output=True).returncode == 0]
-    for k in kids:
-        os.kill(k, uitest.signal.SIGKILL)
-    if s:
-        subprocess.run(["tmux", "-L", s["sock"], "kill-server"], capture_output=True)
-        root_left = Path(s["root"]).exists()
-        shutil.rmtree(s["root"], ignore_errors=True)
-    assert r.returncode == 0 and s, r.stderr[-400:]
+            "    print(json.dumps({'sock': s.tmux_socket, 'root': str(s.root), 'pid': s.proc.pid}), flush=True)")
+    p = subprocess.Popen([sys.executable, "-c", code, str(ROOT / "scripts"), str(app)], stdout=subprocess.PIPE, text=True,
+                         env={**os.environ, "FAKE_KIDS": str(kids_file)})
+    s: dict = {}
+    try:
+        with p.stdout:
+            s = json.loads(p.stdout.readline() or "{}")
+        rc = p.wait(60)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        uitest.time.sleep(0.3)  # a surviving writer would have put the removed tempdir back by now
+        alive = lambda pid: subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0  # noqa: E731
+        kids = [k for k in map(int, kids_file.read_text().split()) if alive(k)]
+        for pid in [*kids, *([s["pid"]] if s and alive(s["pid"]) else [])]:  # never leak from a failing run
+            os.kill(pid, uitest.signal.SIGKILL)
+        root_left = bool(s) and Path(s["root"]).exists()
+        if s:
+            subprocess.run(["tmux", "-L", s["sock"], "kill-server"], capture_output=True)
+            shutil.rmtree(s["root"], ignore_errors=True)
+    assert rc == 0 and s, "driver didn't start and stop a session"
     assert not kids, f"the hung app's detached children outlived stop(): {len(kids)}"
     assert not root_left, "tempdir left"
