@@ -969,6 +969,7 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
                 screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else pid if a[-1] == "#{pane_pid}" and a[3] == "%8" else ""))
             with tmux:
                 for _ in range(50):  # ps lists the child once it has exec'd
+                    ade_basement._KIDS = (0.0, {})
                     if ade_basement._live_shells("%8"):
                         break
                     time.sleep(0.05)
@@ -976,10 +977,15 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
                 assert (ags["%8"]["state"], ags["%8"].get("shells"), ags["%9"]["state"]) == ("working", True, "done")
                 row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
                 assert (row["agent"]["state"], row["agent"].get("shells"), row["next"]["owner"]) == ("working", True, "working")
+                live = orchestrate.live_worktree(row)
+                assert orchestrate.merge_agent_blocks(live, row) is True  # its screen alone reads an idle box
+                stale = {**row, "agent": {**row["agent"], "state": "done"}}  # a tick's scan from before: no dispatch over it
+                assert orchestrate.active_agent_blocks(live, stale) is True
                 with mock.patch.object(ade_basement.ade_common, "BG_SHELLS_MAX_H", 0):  # a server left running: capped
                     assert not ade_basement._live_shells("%8")
                 sh.kill()
                 sh.wait()
+                ade_basement._KIDS = (0.0, {})  # the next listing reads ps again
                 ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
                 assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)  # the shell ended
         finally:

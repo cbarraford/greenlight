@@ -233,7 +233,7 @@ def active_agent_blocks(live, r, rate_limit_handoff=False):
         return True
     for a in active:
         pane = a.get("paneKey")
-        if not pane:
+        if not pane or a.get("shells"):  # its background shells run on: an idle-looking screen can't clear it
             return True
         probe = r | {"agent": {"state": a["state"], "type": a.get("agentType") or a.get("type"), "pane_key": pane}}
         try:
@@ -257,6 +257,8 @@ def merge_agent_blocks(live, r):
         return False
     if any(a.get("state") == "waiting" for a in active):
         return True  # a stale user prompt is never sufficient evidence to merge
+    if any(a.get("shells") for a in active):
+        return True  # its background shells run on (ade_basement's process check): an idle-looking screen can't clear it
     pane = (r.get("agent") or {}).get("pane_key")
     if not pane or any(a.get("paneKey") != pane for a in active):
         return True
