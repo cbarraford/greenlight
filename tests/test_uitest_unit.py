@@ -920,5 +920,5 @@ def test_kill_during_popen_cuts_the_app_it_returns(tmp_path, monkeypatch):
     monkeypatch.setattr(uitest.subprocess, "Popen", popen)
     with pytest.raises(RuntimeError, match="killed"):
         sess._launch(tmp_path / "fake", tmp_path, tmp_path)
-    assert killed == [(4242, uitest.signal.SIGSTOP), (4242, uitest.signal.SIGKILL)] and not sess.root.exists()
+    assert killed == [(4242, uitest.signal.SIGKILL)] and not sess.root.exists()
     sess._log.close()

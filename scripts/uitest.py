@@ -1664,14 +1664,13 @@ class UITestSession:
         if self.proc is not None and self.proc.poll() is None:  # a reaped pid may be someone else's group now
             from run_py_tests import _tree
 
-            with contextlib.suppress(OSError):
-                os.killpg(self.proc.pid, signal.SIGSTOP)  # starts nothing more while its tree is taken
-            kids = _tree(self.proc.pid)[1:]
+            kids = _tree(self.proc.pid)[1:]  # ponytail: no SIGSTOP first: a stalled ps would leave the app stopped for good
             with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
             for pid in kids:
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGKILL)
+                for kill in (os.killpg, os.kill):  # killpg: a child leading a session of its own takes what it began since
+                    with contextlib.suppress(OSError):
+                        kill(pid, signal.SIGKILL)
         shutil.rmtree(self.root, ignore_errors=True)
 
     def stop(self):
