@@ -698,6 +698,24 @@ def test_codex_status_line_wrapped_on_a_narrow_pane_is_not_in_the_draft():
     assert ade_common.draft(claude) == "hi\nFix the Context 82% left indicator."
 
 
+def test_codex_escape_hint_at_an_empty_prompt_is_not_an_unsent_draft():
+    """One Escape at Codex's empty box swaps its shortcuts hint for "esc again to edit previous message": draft() read the
+    status line and that row as typed text, and an idle finished turn held for the user as an unsent draft.
+    Captured with capture-pane -e from a real Codex 0.174.0 pane (verify run 380, cancelled-turn.ansi)."""
+    esc = ["", "  GPT-6.1-Sol medium · Context 98% left", "  \x1b[1mesc\x1b[0m again to edit previous message", ""]
+    for box in (f"{CODEX_BOX} \x1b[2mAsk Codex to do anything\x1b[0m", f"{CODEX_BOX} "):
+        for name, read in CODEX_READS.items():
+            rows = [read(x) for x in [*CODEX_TURN, box, *esc]]
+            assert ade_common.draft(rows) == "", (name, ade_common.draft(rows))
+            assert ade_common.screen_state(rows)["state"] == "finished", name
+    # a typed draft over the same footer stays the user's draft, footer left out
+    for box, want in (([f"{CODEX_BOX} fix it"], "fix it"), ([CODEX_BOX, "  second line only"], "second line only")):
+        for name, read in CODEX_READS.items():
+            rows = [read(x) for x in [*CODEX_TURN, *box, *esc]]
+            assert ade_common.draft(rows) == want, (name, ade_common.draft(rows))
+            assert ade_common.screen_state(rows)["state"] == "unsent_draft", name
+
+
 def test_codex_footer_under_an_older_bottom_rule():
     """Codex's update banner (a boxed panel) still on screen put a bottom rule above its box: footer_start took that rule,
     kept the status and hint rows, and a live spinner read finished, a finished turn's empty box no idle prompt."""
