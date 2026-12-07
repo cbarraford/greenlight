@@ -1194,10 +1194,11 @@ def fs_acceptable(rec):
             and not verify_grade.blocking_defects(rec.get("defects") or []))
 
 
-def verify_triage(project, iid, sha, provable):
+def verify_triage(project, iid, sha, provable, checked=None):
     """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove. None, and it's a pass when
     fs_acceptable (accepted by fullsend), else the user's. Once per verdict, and never on one that follows a send-back
-    (fs_sent_back). Returns the record, or None when it no longer applies."""
+    (fs_sent_back). checked: the gaps the model was asked about; it's accepted only when that was every one of them.
+    Returns the record, or None when it no longer applies."""
     key, f = f"{project}#{iid}", STATE / "verify.json"
     with (STATE / "verify.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1206,7 +1207,8 @@ def verify_triage(project, iid, sha, provable):
         if not rec or rec.get("verdict") != "uncertain" or rec.get("sha") != sha or rec.get("fs_triage") or rec.get("fs_sent_back"):
             return None
         rec["fs_triage"] = {"sha": sha, "provable": [u for u in provable if isinstance(u, str) and u.strip()], "ts": int(time.time())}
-        if not rec["fs_triage"]["provable"] and fs_acceptable(rec):  # no builder can prove any gap and the grade clears the bar
+        gaps = {u for u in rec.get("unproven") or () if isinstance(u, str) and u.strip()}
+        if not rec["fs_triage"]["provable"] and gaps <= set(checked or ()) and fs_acceptable(rec):  # no gap, of all, is provable
             rec["accepted"] = {"by": "fullsend", "ts": int(time.time()), "was": "uncertain", "gaps": list(rec.get("unproven") or [])}
             rec["verdict"] = "pass"
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")

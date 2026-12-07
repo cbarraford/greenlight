@@ -286,6 +286,15 @@ def ci_jobs(r):
     return ws_state.digest(" ".join(keys)) if keys else ""
 
 
+def ci_superseded(r, card, f, records):
+    """An automatic fork verdict on a CI run that has since been re-run: the new failure is judged afresh, not held by the old
+    one. Never a verdict the user gave or answered. The run it was about is the newest same-situation dispatch made before it."""
+    if r["next"]["step"] != "ci_green" or not f or f.get("provider") == "user" or not (ci := ci_jobs(r)) or fork_answer(f, records):
+        return False
+    was = f.get("ci") or next((d.get("ci") for d in card["dispatches"] if d.get("sig") == sig(r) and d.get("ts", 0) <= f.get("ts", 0)), None)
+    return bool(was) and was != ci
+
+
 def keyed(rows, migrate=True):
     return ws_state.keyed(rows, migrate=migrate)
 
@@ -1210,6 +1219,10 @@ def plan(rows, cards, judge=True):
                 act(do="cmd", cmd=cmd, action=nxt["action"])
         elif nxt["owner"] == "agent":
             s, why = sig(r), fork(r, card)
+            if (f := card["forks"].get(s)) and f.get("ping_key") and records is None:
+                records = ws_state.decision_records()
+            if ci_superseded(r, card, f, records or []):  # this tick only: the card keeps it until a new verdict replaces it
+                card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
             pending = next((d for d in card["dispatches"] if d.get("pending")), None)
             if pending:
                 if time.time() - pending.get("ts", 0) < 120:
@@ -1774,6 +1787,9 @@ TRIAGE_Q = ("A fresh verifier couldn't prove this about the change: \"{gap}\". C
             "no physical hardware or input it can't drive, and no environment the repo doesn't have?")
 
 
+TRIAGE_MAX = 12  # gaps asked about in one call; a verdict with more is never accepted on triage alone (greenlight.verify_triage)
+
+
 def fullsend_triage(rows):
     """Full send: an uncertain verify escalated to the user is triaged once on the full-send model. The gaps a builder can prove go
     back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and it's a pass when greenlight.fs_acceptable, else the user's. A model that didn't
@@ -1785,7 +1801,7 @@ def fullsend_triage(rows):
         if (nxt.get("step") != "verified" or nxt.get("owner") != "me" or v.get("phase") != "escalated" or v.get("verdict") != "uncertain"
                 or v.get("stale") or v.get("fs_triage") or v.get("fs_sent_back") or not v.get("unproven") or not fullsend.is_member(r)):
             continue
-        gaps = [u for u in v["unproven"] if isinstance(u, str) and u.strip()][:12]
+        gaps = [u for u in v["unproven"] if isinstance(u, str) and u.strip()][:TRIAGE_MAX]
         try:
             import decide  # noqa: PLC0415
             ans = decide.batch({"workspace": r["name"], "goal": r.get("goal") or mr.get("title") or ""},
@@ -1795,7 +1811,7 @@ def fullsend_triage(rows):
         if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()):
             continue
         provable = [g for i, g in enumerate(gaps) if (ans.get(str(i)) or {}).get("value")]
-        if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable)):
+        if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, checked=gaps)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))
         accepted = rec.get("verdict") == "pass"

@@ -600,6 +600,12 @@ def test_full_send_accepts_an_uncertain_whose_gaps_no_builder_can_prove(
         r = _escalated_row(str(wt))
         assert orchestrate.fullsend_triage([r]) == ["triaged ws-7: 0/1 provable"], kw
         assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain" and r["next"]["owner"] == "me", kw
+    # more gaps than one triage call asks about: the unasked ones were never classified, so it's never accepted on triage
+    greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+    _graded_uncertain(unproven=tuple(f"a real mic {i}" for i in range(orchestrate.TRIAGE_MAX)) + ("run the Python tests",))
+    r = _escalated_row(str(wt))
+    assert orchestrate.fullsend_triage([r]) == [f"triaged ws-7: 0/{orchestrate.TRIAGE_MAX} provable"]
+    assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain" and r["next"]["owner"] == "me"
     ok = {**greenlight.verifications()["octo/greenlight#7"], "unproven": ["a real mic"]}
     ok["grade"] = {**ok["grade"], "average": 4.5}
     assert greenlight.fs_acceptable(ok) and not greenlight.fs_acceptable({**ok, "defects": ["major: drops the queue"]})
@@ -621,6 +627,39 @@ def test_a_ci_rerun_that_fails_again_is_a_new_situation(gl_home: Path, tmp_path:
     del card["dispatches"][0]["ci"]  # recorded before jobs were kept: still a repeat
     assert orchestrate.fork(r, card)
     assert orchestrate.ci_jobs({"mr": {}}) == ""  # no failed jobs listed: nothing to tell runs apart, so every dispatch counts
+
+
+def test_a_ci_rerun_drops_an_automatic_fork_but_not_the_users(gl_home: Path, tmp_path: Path) -> None:
+    """The "didn't move it" verdict for one run asked the user again after a re-run failed with new jobs: through plan, an automatic
+    verdict on a superseded run is judged afresh (here: dispatched). The same run, or a verdict the user gave, still holds."""
+    r = _row(str(tmp_path))
+    r["mr"]["failed_jobs"] = [{"name": "tests", "url": "https://github.com/o/r/actions/runs/1/job/11"}]
+    ws_state.observe(r)
+    s = orchestrate.sig(r)
+    a = orchestrate.record_dispatch(r, s)
+    assert orchestrate.record_dispatch(r, s, "claude", expected=a)
+    card = ws_state.load("ws-7")
+    card["dispatches"][0]["ts"] -= 600
+    card["forks"][s] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "rule", "why": "same", "ts": int(time.time()) - 300}
+    with ws_state.lock():
+        ws_state.save(card)
+
+    def did() -> str:
+        return orchestrate.plan([r], {}, judge=False)[0]["do"]
+    assert did() == "fork"  # the same run: its verdict holds
+    r["mr"]["failed_jobs"][0]["url"] = "https://github.com/o/r/actions/runs/1/job/12"  # re-run, failed again
+    assert did() == "dispatch"
+    card = ws_state.load("ws-7")
+    del card["dispatches"][0]["ci"]  # a card from before runs were kept: nothing says the verdict was for another run
+    with ws_state.lock():
+        ws_state.save(card)
+    assert did() == "fork"
+    card = ws_state.load("ws-7")
+    card["dispatches"][0]["ci"] = "old-run"
+    card["forks"][s]["provider"] = "user"  # the user's own call stays, re-run or not
+    with ws_state.lock():
+        ws_state.save(card)
+    assert did() == "fork"
 
 
 def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> None:
