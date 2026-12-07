@@ -11,7 +11,4 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY G
 # Lint and typecheck only: CI runs every test suite on the PR, and test-py here took minutes on a loaded Mac
 # (a gated push timed out at 900 s). Run `make test-py` yourself when a change needs it before CI sees it.
 make lint
-
-if [ "$(uname -s)" = "Darwin" ]; then
-  make typecheck
-fi
+make typecheck  # off a Mac it runs on tryout.host and fails if that host can't

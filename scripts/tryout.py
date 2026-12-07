@@ -1737,6 +1737,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-cache", action="store_true", help="Bypass the persistent tree-keyed gate cache")
     p_run.add_argument("--fail-fast", dest="fail_fast", action="store_true", default=None, help="Abort remaining gates on first failure (default)")
     p_run.add_argument("--no-fail-fast", dest="fail_fast", action="store_false", help="Run all gates even after an earlier failure")
+    p_run.add_argument("--require", action="store_true", help="Fail unless every --gates gate ran and passed (unproven counts as a failure)")
     p_run.add_argument("--json", action="store_true")
 
     p_ex = sub.add_parser("_exec-local")
@@ -1754,6 +1755,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--no-fail-fast", dest="fail_fast", action="store_false", default=True)
     p_ex.add_argument("--split-pools", action="store_true")
     return ap
+
+
+def _require_gates(res: dict[str, Any], gates: list[str]) -> None:
+    """`run --require`: a gate that didn't run (no Mac host, so it went unproven) fails instead of passing silently."""
+    ran = {r.get("name"): r.get("ok") for r in res.get("gates") or () if isinstance(r, dict)}
+    missing = [g for g in gates if ran.get(g) is not True]
+    if missing and res.get("ok", True) is not False:
+        res["ok"] = False
+        res["error"] = f"required gates did not pass: {', '.join(missing)}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1798,6 +1808,8 @@ def main(argv: list[str] | None = None) -> int:
                 do_grade=a.grade, record_target=a.record, goal=a.goal, out_dir=a.out,
                 use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast,
             )
+            if a.require:
+                _require_gates(res, gates_ov or [])
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
         res = {"ok": False, "error": str(e)}
     print(json.dumps(res, indent=2))
