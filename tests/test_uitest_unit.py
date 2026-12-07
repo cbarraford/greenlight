@@ -884,3 +884,25 @@ def test_on_kill_with_no_live_session_dies_as_the_signal_would():
     code = (f"import os, signal, sys, time; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import uitest; "
             "uitest._catch_kills(); os.kill(os.getpid(), signal.SIGTERM); time.sleep(5); sys.exit(3)")
     assert subprocess.run([sys.executable, "-c", code], timeout=20).returncode == -uitest.signal.SIGTERM
+
+
+def test_kill_during_popen_cuts_the_app_it_returns(tmp_path, monkeypatch):
+    """bughunt launches in worker threads: a kill handled while one is inside Popen finds no app to cut, so the launch
+    cuts it itself once Popen returns."""
+    sess = uitest.UITestSession(fixture="default", binary=tmp_path / "fake")
+    proc = mock.MagicMock(pid=4242)
+    proc.poll.return_value = None
+    killed = []
+
+    def popen(*_a, **_k):
+        uitest._KILLED = True  # the main thread's handler ran meanwhile
+        return proc
+
+    monkeypatch.setattr(uitest, "_KILLED", False)
+    monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
+    monkeypatch.setattr(uitest.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
+    monkeypatch.setattr(uitest.subprocess, "Popen", popen)
+    with pytest.raises(RuntimeError, match="killed"):
+        sess._launch(tmp_path / "fake", tmp_path, tmp_path)
+    assert killed == [(4242, uitest.signal.SIGKILL)] and not sess.root.exists()
+    sess._log.close()

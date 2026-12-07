@@ -1532,6 +1532,9 @@ class UITestSession:
             [str(binary), "--uitest", "--uitest-socket", str(self.socket_path), *self.args],
             env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
+        if _KILLED:  # killed while this (worker thread's) launch was in Popen: _cut couldn't see the app yet
+            self._cut()
+            raise RuntimeError("uitest run was killed")
         deadline = time.time() + self.timeout
         last_err = None
         while time.time() < deadline:
