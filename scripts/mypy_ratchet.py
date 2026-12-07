@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from check_diff_quality import _mypy_cmd
+from check_diff_quality import MYPY_VERSION, _mypy_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "scripts/mypy_baseline.json"
@@ -23,7 +23,7 @@ def run_mypy(root=ROOT):
     """mypy's output on scripts/; raises RuntimeError when mypy can't run or crashed."""
     cmd = _mypy_cmd(root, ["--platform", "linux", "scripts"])  # CI is Linux: the Mac hook counts the same
     if not cmd:
-        raise RuntimeError("mypy not found (pip install mypy==1.20.2, or install uv)")
+        raise RuntimeError(f"mypy not found (pip install mypy=={MYPY_VERSION}, or install uv)")
     p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=300)
     if p.returncode >= 2 or (p.returncode and not parse(p.stdout or "")):
         raise RuntimeError(f"mypy failed (exit {p.returncode}): {(p.stderr or p.stdout).strip()[:400]}")
@@ -46,7 +46,8 @@ def compare(rows, base):
     for rel, found in sorted(rows.items()):
         allowed = base.get(rel, 0)
         if len(found) > allowed:
-            errs.append(f"{rel}: {len(found)} mypy errors (baseline {allowed}); fix the new ones:")
+            errs.append(f"{rel}: {len(found)} mypy errors (baseline {allowed}); fix the new ones "
+                        "(a renamed file: move its entry in the baseline):")
             errs.extend(f"  {row}" for row in found)
     fell = [f"{rel} {n}→{len(rows.get(rel, []))}" for rel, n in sorted(base.items()) if len(rows.get(rel, [])) < n]
     return errs, fell

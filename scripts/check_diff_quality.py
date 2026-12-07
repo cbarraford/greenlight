@@ -12,6 +12,7 @@ requiring a massive legacy rewrite:
 """
 import argparse
 import ast
+import importlib.metadata
 import importlib.util
 import json
 import re
@@ -24,6 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STRICT_RUFF_SELECT = "UP,SIM,PERF,PIE,T10,C901,PLR0912"
 STRICT_RUFF_IGNORE = "SIM108,SIM102"  # allow concise ternaries / readable nested ifs
+MYPY_VERSION = "1.20.2"  # CI installs the same (.github/workflows/tests.yml); mypy_baseline.json counts depend on it
 
 
 def _resolve_base_ref(root, base=None):
@@ -211,10 +213,10 @@ def _mypy_cmd(root, py_files):
     flags = (["--config-file", str(cfg)] if cfg.is_file() else
              ["--python-version", "3.12", "--ignore-missing-imports", "--check-untyped-defs"])
     flags += ["--show-column-numbers", "--no-error-summary", "--hide-error-context"]
-    if importlib.util.find_spec("mypy") is not None:
+    if importlib.util.find_spec("mypy") is not None and importlib.metadata.version("mypy") == MYPY_VERSION:
         return [sys.executable, "-m", "mypy", *flags, *py_files]
     if shutil.which("uv"):
-        return ["uv", "run", "--no-project", "--with", "mypy==1.20.2", "mypy", *flags, *py_files]
+        return ["uv", "run", "--no-project", "--with", f"mypy=={MYPY_VERSION}", "mypy", *flags, *py_files]
     return None
 
 

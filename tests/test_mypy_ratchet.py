@@ -28,7 +28,7 @@ def test_compare_rise_fails_and_fall_passes():
     rows = {"scripts/a.py": ["scripts/a.py:1: error: x  [misc]", "scripts/a.py:2: error: y  [misc]"],
             "scripts/new.py": ["scripts/new.py:3: error: z  [misc]"]}
     errs, fell = mypy_ratchet.compare(rows, {"scripts/a.py": 1, "scripts/b.py": 4})
-    assert errs[0] == "scripts/a.py: 2 mypy errors (baseline 1); fix the new ones:"
+    assert errs[0].startswith("scripts/a.py: 2 mypy errors (baseline 1); fix the new ones")
     assert "  scripts/a.py:2: error: y  [misc]" in errs
     assert any(e.startswith("scripts/new.py: 1 mypy errors (baseline 0)") for e in errs)
     assert fell == ["scripts/b.py 4→0"]

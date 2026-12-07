@@ -70,6 +70,7 @@ jobs:
         timeout-minutes: 5
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
+          # mypy matches check_diff_quality.MYPY_VERSION (scripts/mypy_baseline.json counts depend on it)
           "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6" "mypy==1.20.2" coverage diff-cover
           cat > "$RUNNER_TEMP/worktrunk.req" <<'EOF'
           worktrunk==0.83.0 \
