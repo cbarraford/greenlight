@@ -1308,7 +1308,10 @@ def _on_kill(signum, _frame):
         os.kill(os.getpid(), signum)
         return
     _KILLED = True
-    for s in list(_LIVE):
+    live = list(_LIVE)
+    for s in live:  # every server first: nothing else reaches them, and a slow cut below mustn't hold them up
+        _kill_servers((s.tmux_socket, s.remote_tmux_socket))
+    for s in live:
         s._cut()
     raise SystemExit(128 + signum)
 
@@ -1654,19 +1657,21 @@ class UITestSession:
         _reap_session_processes(self.root, pgid)
 
     def _cut(self):
-        """Kill now, no quit asked: the tmux servers, the app's group, everything else of the session (the app's children
-        in sessions of their own, like dash.py's stream, which write into the tempdir), then the tempdir: the unwinding
-        may not get there. The session's processes are taken first, while the app still links its children to it."""
+        """Kill now, no quit asked: the tmux servers, the app's group and everything else under the app (children in
+        sessions of their own, like dash.py's stream, write into the tempdir), then the tempdir: the unwinding may not
+        get there. The app's tree is taken first: once it dies, nothing links its children to it."""
         _kill_servers((self.tmux_socket, self.remote_tmux_socket))
-        rest: set[int] = set()
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            rest = _find_session_pids(self.root)
         if self.proc is not None and self.proc.poll() is None:  # a reaped pid may be someone else's group now
+            from run_py_tests import _tree
+
+            with contextlib.suppress(OSError):
+                os.killpg(self.proc.pid, signal.SIGSTOP)  # starts nothing more while its tree is taken
+            kids = _tree(self.proc.pid)[1:]
             with contextlib.suppress(OSError):
                 os.killpg(self.proc.pid, signal.SIGKILL)
-        for pid in rest:
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
+            for pid in kids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
         shutil.rmtree(self.root, ignore_errors=True)
 
     def stop(self):
