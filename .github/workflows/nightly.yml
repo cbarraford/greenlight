@@ -32,7 +32,7 @@ jobs:
       - run: ruff check scripts/ tests/ app/kokoro.py
       - run: python3 scripts/check_safety.py
       - run: python3 scripts/js_lint.py
-      - run: shellcheck -S warning app/build.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
+      - run: shellcheck -S warning app/*.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
       - run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/py-coverage.xml" --json "$RUNNER_TEMP/py-cov.json" --fail-under 85
 
   js-full-coverage:

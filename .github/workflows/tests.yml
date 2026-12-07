@@ -88,7 +88,7 @@ jobs:
       - name: JS static linter (inline HTML scripts & CJS tests)
         run: python3 scripts/js_lint.py
       - name: shellcheck
-        run: shellcheck -S warning app/build.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
+        run: shellcheck -S warning app/*.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
       - name: diff quality ratchet (PRs)
         if: github.event_name == 'pull_request'
         run: python3 scripts/check_diff_quality.py --base "origin/$GITHUB_BASE_REF"
