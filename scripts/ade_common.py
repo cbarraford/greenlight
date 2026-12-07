@@ -107,8 +107,8 @@ def draft(lines):
         t = x.strip()
         raw = BOX_RE.sub("", t) if BOX_RE.search(t) else None
         inner = raw.strip() if raw is not None else None
-        if open_ and (raw if raw is not None else x)[:1].isspace():
-            continue  # an indented row right under the prompt row ("  > ", "  ❯ ") is the draft's own line, not a newer prompt
+        if open_ and (raw or x)[:1].isspace():
+            continue  # an indented row inside the open box ("  > ", "  ❯ "), until a rule or left-edge output closes it, is the draft's own line
         if t and t[:1] in "❯›>":
             box.append((i, t))
             open_ = True

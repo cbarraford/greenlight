@@ -478,7 +478,9 @@ def test_claude_prompt_suggestion_is_not_an_unsent_draft():
     for mark in (">", "❯", "›"):
         assert ade_common.draft(["⏺ Done.", "─" * 20, "❯ Please update the tests:", f"  {mark} ", "─" * 20]) == f"Please update the tests:\n{mark}"
     assert ade_common.draft(["│ > fix tests │", "│   > quoted │", "╰" + "─" * 20 + "╯"]) == "fix tests\n> quoted"
-    # only rows right under the prompt row: after a rule or newer output, an indented prompt is a new box (a picker, a draft)
+    # a blank row inside a draft keeps the box open: the quote after it is still the draft's line
+    assert ade_common.draft(["❯ fix", "", "  > q", "─" * 20]) == "fix\n> q"
+    # only while the box is open: after a rule or newer output, an indented prompt is a new box (a picker, a draft)
     assert ade_common.draft(["❯ /model", "─" * 20, " ❯ 1. Opus", "   2. Sonnet"]) == ""
     assert ade_common.draft(["❯ sent", "⏺ Done.", "─" * 20, " ❯ real text", "─" * 20]) == "real text"
 
