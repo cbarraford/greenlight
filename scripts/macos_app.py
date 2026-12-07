@@ -78,7 +78,7 @@ def isolated_bundle_id(base_bundle_id: str, ws_path: str | Path) -> str:
     """Derive a deterministic, LaunchServices-safe per-worktree bundle identifier."""
     raw = (base_bundle_id or "dev.greenlight.app").strip()
     parts = [re.sub(r"[^A-Za-z0-9-]+", "-", seg).strip("-") for seg in raw.split(".")]
-    base = ".".join(p for p in parts if p) or "dev.greenlight.app"
+    base = (".".join(p for p in parts if p) or "dev.greenlight.app")[:128]
     slug = re.sub(r"[^A-Za-z0-9-]+", "-", ios.workspace_slug(ws_path)).strip("-") or "ws"
     return f"{base}.gl.{slug}"
 
