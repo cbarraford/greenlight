@@ -368,8 +368,9 @@ def ci_settled(r: dict[str, Any]) -> str | None:
         return None
     if (mr.get("forge") or r.get("forge")) == "github":
         p = greenlight.gh("pr", "view", str(mr["iid"]), "-R", project, "--json", "statusCheckRollup,headRefOid")
-        checks = p.get("statusCheckRollup") or []  # CheckRun: status; StatusContext: state
-        busy = any(c.get("status", "COMPLETED") != "COMPLETED" or c.get("state") in ("PENDING", "EXPECTED") for c in checks)
+        checks = p.get("statusCheckRollup") or []  # CheckRun: status/conclusion (GitHub can leave status!=COMPLETED after conclusion); StatusContext: state
+        busy = any(((c.get("status") or "COMPLETED") != "COMPLETED" and not c.get("conclusion"))
+                   or c.get("state") in ("PENDING", "EXPECTED") for c in checks)
         return p.get("headRefOid") if checks and not busy else None
     m = greenlight.gl(f"projects/{greenlight.pid(project)}/merge_requests/{mr['iid']}")
     st = (m.get("head_pipeline") or {}).get("status")

@@ -712,7 +712,11 @@ def test_poll_off_and_ci_settled_per_forge(gl_home, tmp_path, monkeypatch):
     monkeypatch.setattr(greenlight, "gh", lambda *a: gh)
     row = {"project": "o/r", "forge": "github", "mr": {"iid": 7}}
     assert microtick.ci_settled(row) == "h1"  # finished, whatever the result
-    gh["statusCheckRollup"].append({"status": "IN_PROGRESS"})
+    gh["statusCheckRollup"].append({"status": "IN_PROGRESS", "conclusion": "SUCCESS", "completedAt": "2026-12-07T23:00:35Z"})
+    assert microtick.ci_settled(row) == "h1"  # GitHub can leave status IN_PROGRESS once conclusion is set
+    gh["statusCheckRollup"].append({"status": "IN_PROGRESS", "conclusion": ""})
+    assert microtick.ci_settled(row) is None
+    gh["statusCheckRollup"][-1] = {"status": "IN_PROGRESS"}
     assert microtick.ci_settled(row) is None
     gh["statusCheckRollup"] = [{"state": "PENDING"}]
     assert microtick.ci_settled(row) is None
