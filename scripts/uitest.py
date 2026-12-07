@@ -1660,7 +1660,6 @@ class UITestSession:
         """Kill now, no quit asked: the tmux servers, the app's group and everything else under the app (children in
         sessions of their own, like dash.py's stream, write into the tempdir), then the tempdir: the unwinding may not
         get there. The app's tree is taken first: once it dies, nothing links its children to it."""
-        _kill_servers((self.tmux_socket, self.remote_tmux_socket))
         if self.proc is not None and self.proc.poll() is None:  # a reaped pid may be someone else's group now
             from run_py_tests import _tree
 
@@ -1671,6 +1670,7 @@ class UITestSession:
                 for kill in (os.killpg, os.kill):  # killpg: a child leading a session of its own takes what it began since
                     with contextlib.suppress(OSError):
                         kill(pid, signal.SIGKILL)
+        _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # after: the app may start one while its tree is taken
         shutil.rmtree(self.root, ignore_errors=True)
 
     def stop(self):
