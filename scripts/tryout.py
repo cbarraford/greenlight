@@ -1479,7 +1479,7 @@ def _execute_pending_gates(
             gc_hours=gc_hours, runner_label="local", fail_fast=fail_fast,
             slot_wait_secs=slot_wait, gate_timeout=gate_to, budget_secs=eff_budget,
         )
-        if plan["needs_mac"] and sys.platform != "darwin" and not configured_hosts(cfg):
+        if (plan["needs_mac"] or any(g in MAC_ONLY_GATES for g in pending) or want_screenshots or want_fuzz) and sys.platform != "darwin" and not configured_hosts(cfg):
             bundle.setdefault("unproven", []).append("macOS verification host not configured (set tryout.host or --host mini)")
         return bundle
     loc_gates = [g for g in pending if g not in MAC_ONLY_GATES]
@@ -1554,6 +1554,7 @@ def run_tryout(
     reuse_ci: bool | None = None,
     fail_fast: bool | None = None,
     budget_secs: float | None = None,
+    require: bool = False,
 ) -> dict[str, Any]:
     """Orchestrate a full local or remote (`mini`) try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
@@ -1583,6 +1584,8 @@ def run_tryout(
             if isinstance(res, dict):
                 gate_cache_store(tree_hash, base_sha, res)
     bundle = _merge_cached_into_bundle(bundle, gates, cached_map)
+    if require:
+        _require_gates(bundle, gates)
     bundle["required_gates"] = list(plan["required_gates"])  # the diff's own, never --gates': a verdict must cover these
 
     bundle["goal"] = goal
@@ -1737,7 +1740,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-cache", action="store_true", help="Bypass the persistent tree-keyed gate cache")
     p_run.add_argument("--fail-fast", dest="fail_fast", action="store_true", default=None, help="Abort remaining gates on first failure (default)")
     p_run.add_argument("--no-fail-fast", dest="fail_fast", action="store_false", help="Run all gates even after an earlier failure")
-    p_run.add_argument("--require", action="store_true", help="Fail unless every --gates gate ran and passed (unproven counts as a failure)")
+    p_run.add_argument("--require", action="store_true", help="Fail unless every requested/required gate ran and passed (unproven counts as a failure)")
     p_run.add_argument("--json", action="store_true")
 
     p_ex = sub.add_parser("_exec-local")
@@ -1757,11 +1760,26 @@ def _build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _parse_gates_override(raw: str) -> list[str] | None:
+    if not raw:
+        return None
+    gates = [g.strip() for g in raw.split(",") if g.strip()]
+    if not gates:
+        raise ValueError("--gates must name at least one gate")
+    return gates
+
+
 def _require_gates(res: dict[str, Any], gates: list[str]) -> None:
     """`run --require`: a gate that didn't run (no Mac host, so it went unproven) fails instead of passing silently."""
+    if res.get("ok", True) is False:
+        return
+    if not gates:
+        res["ok"] = False
+        res["error"] = "no required gates specified"
+        return
     ran = {r.get("name"): r.get("ok") for r in res.get("gates") or () if isinstance(r, dict)}
     missing = [g for g in gates if ran.get(g) is not True]
-    if missing and res.get("ok", True) is not False:
+    if missing:
         res["ok"] = False
         res["error"] = f"required gates did not pass: {', '.join(missing)}"
 
@@ -1801,15 +1819,13 @@ def main(argv: list[str] | None = None) -> int:
                 slot_wait_secs=env_wait, budget_secs=env_budget,
             )
         else:
-            gates_ov = [g.strip() for g in a.gates.split(",") if g.strip()] if a.gates else None
+            gates_ov = _parse_gates_override(a.gates)
             res = run_tryout(
                 cwd=a.cwd, host=a.host, base=a.base, tier_override=a.tier, gates_override=gates_ov,
                 want_fuzz=a.fuzz, want_screenshots=a.screenshots, compare_base=a.compare_base,
                 do_grade=a.grade, record_target=a.record, goal=a.goal, out_dir=a.out,
-                use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast,
+                use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
             )
-            if a.require:
-                _require_gates(res, gates_ov or [])
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
         res = {"ok": False, "error": str(e)}
     print(json.dumps(res, indent=2))

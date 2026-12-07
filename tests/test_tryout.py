@@ -837,17 +837,56 @@ def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path
     assert len(shots) == 2 and unp == ["screenshot dark-480x760: the window stayed 801 wide"], unp
 
 
-def test_run_require_fails_an_unproven_gate_and_passes_a_cached_one(isolated_env, tmp_path, capsys):
-    """`run --require` (make typecheck off a Mac) fails closed when the gate never ran; a cached pass still counts."""
+def test_run_require_fails_unproven_persists_bundle_and_allows_cache(isolated_env, tmp_path, monkeypatch, capsys):
+    """`run --require` fails closed across real `run_tryout` + `exec_local` off macOS, persists `ok: false` in
+    `bundle.json`, emits the `tryout.host` config hint on non-app diffs, handles omitted/empty `--gates`,
+    preserves genuine failures, and still passes a real cached gate."""
     _home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
-    unproven = {"ok": True, "gates": [], "unproven": ["gate `typecheck` requires macOS (ran on Linux)"]}
-    cached = {"ok": True, "gates": [{"name": "typecheck", "ok": True, "cached": True}], "unproven": []}
-    argv = ["run", "--cwd", str(tmp_path), "--gates", "typecheck"]
-    with mock.patch.object(tryout, "run_tryout", return_value=dict(unproven)):
-        assert tryout.main([*argv, "--require"]) == 1
-        assert "typecheck" in json.loads(capsys.readouterr().out)["error"]
-    with mock.patch.object(tryout, "run_tryout", return_value=dict(unproven)):
-        assert tryout.main(argv) == 0  # without --require, unproven stays a pass for verifiers
-    capsys.readouterr()
-    with mock.patch.object(tryout, "run_tryout", return_value=dict(cached)):
-        assert tryout.main([*argv, "--require"]) == 0
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["scripts/diag.py"])
+    monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
+    monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc1234567")
+    monkeypatch.setattr(tryout, "_tree_and_base", lambda _r, _b: ("tree123", "base456"))
+
+    base_argv = ["run", "--cwd", str(tmp_path), "--gates", "typecheck", "--out", str(tmp_path / "out1")]
+    with mock.patch.object(tryout.sys, "platform", "linux"):
+        # 1. Explicit Mac gate on Linux with no tryout.host: --require fails closed, persists bundle.json, adds hint.
+        assert tryout.main([*base_argv, "--require"]) == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False and "typecheck" in out["error"]
+        assert any("tryout.host" in u for u in out["unproven"]), out["unproven"]
+        saved = json.loads(Path(out["bundle_path"]).read_text())
+        assert saved["ok"] is False and saved["error"] == out["error"]
+
+        # 2. Without --require, unproven stays a pass for verifiers.
+        assert tryout.main(base_argv) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+
+        # 3. Real cached pass satisfies --require without spurious unproven hints.
+        tryout.gate_cache_store("tree123", "base456", {"name": "typecheck", "ok": True})
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "typecheck", "--out", str(tmp_path / "out2"), "--require"]) == 0
+        cached_out = json.loads(capsys.readouterr().out)
+        assert cached_out["ok"] is True and cached_out["unproven"] == []
+        assert cached_out["gates"][0]["cached"] is True
+
+        # 4. --require without --gates checks plan["required_gates"] instead of silently passing.
+        plan_mac = {
+            "sha": "abc1234567", "tier": "swift", "files": ["app/Sources/Glance.swift"],
+            "needs_mac": True, "required_gates": ["typecheck"], "scenarios": [], "host": "local",
+        }
+        with mock.patch.object(tryout, "make_plan", return_value=plan_mac):
+            assert tryout.main(["run", "--cwd", str(tmp_path), "--no-cache", "--out", str(tmp_path / "out3"), "--require"]) == 1
+            no_gates_out = json.loads(capsys.readouterr().out)
+            assert no_gates_out["ok"] is False and "typecheck" in no_gates_out["error"]
+
+        # 5. Empty --gates (",") fails closed instead of running 0 gates and passing.
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", ",", "--require"]) == 1
+        assert "at least one gate" in json.loads(capsys.readouterr().out)["error"]
+
+    # 6. Genuine gate failure preserves original ok/error and empty gates list fails closed programmatically.
+    failed = {"ok": False, "error": "ssh failed", "gates": []}
+    tryout._require_gates(failed, ["typecheck"])
+    assert failed["error"] == "ssh failed"
+    empty_req: dict[str, object] = {"ok": True, "gates": []}
+    tryout._require_gates(empty_req, [])
+    assert empty_req["ok"] is False and "no required gates" in str(empty_req["error"])
