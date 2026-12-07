@@ -646,6 +646,9 @@ def _capture_uitest_shots(
         unproven.append(f"uitest screenshot error: {type(e).__name__}: {str(e)[:140]}")
     finally:
         if sock:  # a failed stop may leave the app and its tmux server running: say so
+            for sig in (signal.SIGTERM, signal.SIGHUP):  # a kill now would cut `stop` short (the decorator restores them)
+                with contextlib.suppress(ValueError):
+                    signal.signal(sig, signal.SIG_IGN)
             try:
                 sp = subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20)
                 if sp.returncode != 0:

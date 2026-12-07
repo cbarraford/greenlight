@@ -1421,6 +1421,9 @@ class UITestSession:
         self.suite = f"dev.greenlight.uitest.s{self.id}" if keep_defaults else None
 
     def start(self):
+        if _KILLED:  # the run is being killed (bughunt's pool may still start a queued session): start nothing more
+            shutil.rmtree(self.root, ignore_errors=True)
+            raise RuntimeError("uitest run was killed")
         _LIVE.add(self)
         _catch_kills()
         try:
@@ -1665,7 +1668,7 @@ class UITestSession:
                 subprocess.run(["defaults", "delete", self.suite], capture_output=True, timeout=5)
                 (Path.home() / "Library" / "Preferences" / f"{self.suite}.plist").unlink(missing_ok=True)  # `defaults delete` leaves it, empty
             shutil.rmtree(self.root, ignore_errors=True)
-            _LIVE.discard(self)  # last: until then a second signal is ignored, not the default death
+            _LIVE.discard(self)  # last: until then a first signal here still cuts this session, not the default death
 
     def _quit(self):
         pgid = self.proc.pid if self.proc is not None else None

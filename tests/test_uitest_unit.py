@@ -840,18 +840,31 @@ def test_on_kill_cuts_every_live_session_once(monkeypatch):
     assert uitest._on_kill(uitest.signal.SIGTERM, None) is None and cut == [1]  # a second signal doesn't cut the unwinding
 
 
-def test_second_kill_at_the_end_of_stop_is_still_ignored(monkeypatch):
-    """The first signal empties `_LIVE` as the last session stops; a second one there must not kill the process
-    before stop() removes the tempdir."""
+def test_first_kill_at_the_end_of_stop_still_cuts_the_session(monkeypatch):
+    """A first signal as stop() removes the tempdir finds the session still live: it's cut and unwinds (SystemExit),
+    never the default death `_on_kill` gives a process with no live session."""
     sess = uitest.UITestSession(fixture="default", binary=Path("/nonexistent"))
+    died = []
     monkeypatch.setattr(uitest, "_LIVE", {sess})
-    monkeypatch.setattr(uitest, "_KILLED", True)
+    monkeypatch.setattr(uitest, "_KILLED", False)
     monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
+    monkeypatch.setattr(uitest.os, "kill", lambda *a: died.append(a))
+    monkeypatch.setattr(uitest.signal, "signal", lambda *a: None)
     monkeypatch.setattr(sess, "_quit", lambda: None)
     real_rmtree = uitest.shutil.rmtree
     monkeypatch.setattr(uitest.shutil, "rmtree", lambda *a, **k: (uitest._on_kill(uitest.signal.SIGTERM, None), real_rmtree(*a, **k)))
-    sess.stop()
-    assert not sess.root.exists() and not uitest._LIVE
+    with pytest.raises(SystemExit):
+        sess.stop()
+    assert not died and not sess.root.exists()  # cut (tempdir gone), never the default death
+
+
+def test_start_after_kill_starts_nothing(monkeypatch):
+    sess = uitest.UITestSession(fixture="default", binary=Path("/nonexistent"))
+    monkeypatch.setattr(uitest, "_KILLED", True)
+    monkeypatch.setattr(uitest, "_LIVE", set())
+    with pytest.raises(RuntimeError, match="killed"):
+        sess.start()
+    assert not uitest._LIVE and not sess.root.exists()
 
 
 def test_kill_mid_stop_still_removes_the_session(monkeypatch):

@@ -602,6 +602,24 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
     assert any("uitest stop failed (1): no socket" in u for u in unp), unp
 
+    # killed mid-capture (a timed-out gate's SIGTERM): it unwinds, and `stop` still runs with further kills held off
+    import signal
+    stops = []
+
+    def killed_mid_shot(argv, **kw):
+        if "screenshot" in argv:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        if "stop" in argv:
+            stops.append(signal.getsignal(signal.SIGTERM))
+        return fake_mac_sub(argv, **kw)
+
+    before = signal.getsignal(signal.SIGTERM)
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=killed_mid_shot),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group), pytest.raises(SystemExit)):
+        tryout._capture_uitest_shots(repo, shot_out)
+    assert stops == [signal.SIG_IGN] and signal.getsignal(signal.SIGTERM) is before
+
     # exec_local low-disk guard & unknown gate
     low = tryout.exec_local(repo, tmp_path / "low", ["lint"], "python", locks, min_free_gb=999999.0)
     assert not low["ok"] and "insufficient disk space" in low["error"]
