@@ -57,10 +57,11 @@ jobs:
           JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
         run: |
           # A healthy run starts every slot within a minute; 15 min covers a slot busy with a PR job.
-          for _ in $(seq 30); do
+          # 31 polls, 30 s apart: the last one lands at the 15 min mark, so a slot that starts in the final interval passes.
+          for i in $(seq 31); do
             queued=$(gh api "$JOBS?per_page=100" --jq '[.jobs[] | select(.status == "queued" or .status == "waiting") | .name] | join(", ")' || echo "(jobs API failed)")
             [ -z "$queued" ] && { echo "every slot picked up its job"; exit 0; }
-            sleep 30
+            [ "$i" -lt 31 ] && sleep 30
           done
           echo "::error::still queued after 15 min, so its runner is offline, wedged or backed up: $queued"
           exit 1
