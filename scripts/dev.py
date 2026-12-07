@@ -92,7 +92,9 @@ def watch(repo, tool="", have=None, out=sys.stdout, period=0.1, passes=None):
     def emit(**ev):
         out.write(json.dumps(ev) + "\n")
         out.flush()
-    trees, sent, prev, told = {}, dict(have or {}), {}, set()
+    trees: dict = {}
+    prev: dict = {}
+    sent, told = dict(have or {}), set()
     names = toolsha = None
     main_head, listed, ticked, n = "", -1e9, time.monotonic(), 0
     while passes is None or n < passes:
@@ -415,7 +417,8 @@ def run():
     (HOME / "ws").mkdir(parents=True, exist_ok=True)
     if (HOME / "log").is_file() and (HOME / "log").stat().st_size > 4 << 20:
         os.truncate(HOME / "log", 0)
-    pending, cv, busy, skipped = {}, threading.Condition(), threading.Lock(), set()
+    pending: dict = {}
+    cv, busy, skipped = threading.Condition(), threading.Lock(), set()
 
     def builder():
         while True:

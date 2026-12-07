@@ -128,7 +128,7 @@ def check(proj, mr):
 def open_mrs(proj, prefix):
     p = greenlight.pid(proj)
     if prefix:
-        mrs = {}
+        mrs: dict = {}
         for s in greenlight.gl_all(f"projects/{p}/milestones?state=active"):
             if s["title"].startswith(prefix):
                 for m in greenlight.gl_all(f"projects/{p}/milestones/{s['id']}/merge_requests"):

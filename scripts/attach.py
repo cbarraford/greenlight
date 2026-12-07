@@ -182,7 +182,8 @@ def needles(chat_dir):
     text file still kept, as the events show it (whitespace collapsed) and as JSON shows it (a tool's input), indexed by
     its first and last KEY characters: (by start, by end). A heuristic: shorter lines, or text an agent rewrites, aren't
     recognised; a line identical to an attached one is hidden wherever it shows."""
-    starts, ends = {}, {}
+    starts: dict = {}
+    ends: dict = {}
     for d, _, names in os.walk(root(chat_dir)):
         for n in names:
             try:

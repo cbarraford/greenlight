@@ -248,7 +248,7 @@ def selftest(cmd, cwd="."):
         tree, sha = worktree_tree(root), _git(root, "rev-parse", "HEAD")
     except subprocess.SubprocessError:  # no commit yet: nothing a PR could hold
         tree, sha = None, None
-    tail = collections.deque(maxlen=15)
+    tail: collections.deque = collections.deque(maxlen=15)
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     for line in p.stdout:
         sys.stdout.write(line)

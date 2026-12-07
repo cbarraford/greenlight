@@ -3148,7 +3148,7 @@ def _scan_inputs():
     """Orca's live worktrees, the forge project of each repo, and each worktree's terminals."""
     wts = orca("worktree", "ps", "--limit", "10000")["worktrees"]
     full = {w["id"]: w for w in orca("worktree", "list", "--limit", "10000")["worktrees"]}
-    terminals = {}
+    terminals: dict = {}
     for t in orca("terminal", "list", "--limit", "10000")["terminals"]:
         terminals.setdefault(t["worktreeId"], []).append(t)
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}

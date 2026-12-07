@@ -562,7 +562,7 @@ def board(only=None, with_ids=False):
         if not isinstance(only, (list, dict)):
             raise ValueError("GREENLIGHT_ONLY must be a JSON list or object")
     rows, blk, scanned = _board_rows()
-    identity_counts = {}
+    identity_counts: dict = {}
     for r in rows:
         ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
         identity_counts[ident] = identity_counts.get(ident, 0) + 1
@@ -2070,7 +2070,8 @@ def tree_hold(path, on):
 
 def listeners(lsof):
     """`lsof -Fpcn` output → {pid: (command, {port})}."""
-    out, pid, cmd = {}, None, ""
+    out: dict = {}
+    pid, cmd = None, ""
     for l in lsof.splitlines():
         if l[:1] == "p":
             pid, cmd = int(l[1:]), ""
@@ -2083,7 +2084,8 @@ def listeners(lsof):
 
 def under(pairs, roots):
     """pids in the process trees under roots, from (pid, ppid) pairs."""
-    kids, seen, todo = {}, set(), list(roots)
+    kids: dict = {}
+    seen, todo = set(), list(roots)
     for p, pp in pairs:
         kids.setdefault(pp, []).append(p)
     while todo:
@@ -2176,7 +2178,8 @@ def git_facts(path):
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return {}
-    commits, files = [], {}
+    commits: list = []
+    files: dict = {}
     for line in out.splitlines():
         if line.startswith("@"):
             h, ts, subj = line[1:].split("\t", 2)
@@ -2481,7 +2484,9 @@ def chat_key(opts):
 def picker(tail):
     """The on-screen question above a menu and each option's description: (question, {digit: detail})."""
     lines = [str(x).rstrip() for x in tail][-30:]
-    q, details, cur = [], {}, None
+    q: list = []
+    details: dict = {}
+    cur = None
     for x in lines:
         if x.lstrip().startswith("☐"):
             q, details, cur = [], {}, None
@@ -3243,7 +3248,8 @@ def _free(base, taken):
 
 def _files(files):
     """[(safe basename, bytes)] from [{name, data: data URL}], or an error string. Names are the user's; the bytes stay opaque."""
-    out, seen, total = [], set(), 0
+    out: list = []
+    seen, total = set(), 0
     for f in files or []:
         m = FILE_RE.match(str((f or {}).get("data") or ""))
         if not m:

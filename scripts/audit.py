@@ -414,7 +414,7 @@ def redact_diff_pii(text):
 def secrets(text, diff=False):
     """[(what, line)] for credential shapes in the text (a diff: its added lines only), the secret itself masked. A value that
     is an exact, known published example isn't one."""
-    hits = []
+    hits: list = []
     for line in published_lines(text) if diff else _lf_lines(text):
         found = [what for rx, what in (*SECRET_RES, *GATE_PERSONAL_RES)
                  if any(m[0] not in EXAMPLE_VALUES and not (what == "an email address" and public_email(m[0]))
@@ -594,7 +594,7 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
         if kind == "reply":
             qs[f"{i}:thread_truly_addressed"] = {"type": "bool", "question": CONTRACTS["thread_truly_addressed"][1], "context": ctx}
     ans = ask(state, qs)
-    out = {"post": [], "draft": [], "drop": [], "failed": []}
+    out: dict[str, list] = {"post": [], "draft": [], "drop": [], "failed": []}
     for i, cm in enumerate(comments):
         sc = {r: max(0.0, min(1.0, float(ans[f"{i}:{r}"]["score"]))) for r in rub}
         checks = ("no_secrets_or_pii", "thread_truly_addressed") if kind == "reply" else ("no_secrets_or_pii",)
@@ -1705,7 +1705,7 @@ def main(argv=None):
             return code
         return 0
     if args[:2] == ["gate", "post"] and len(args) == 3:
-        posted = []
+        posted: list = []
         try:
             if kind not in ("review", "reply"):
                 raise ValueError("--kind must be review or reply")

@@ -314,7 +314,8 @@ def failure(e, tb=None):
 @contextlib.contextmanager
 def span(kind, **fields):
     """Time a block: yields a dict the block can add fields to (rc, rows, ...); records secs and ok, or the failure."""
-    extra, t = {}, time.monotonic()
+    extra: dict = {}
+    t = time.monotonic()
     try:
         yield extra
     except BaseException as e:
@@ -370,7 +371,7 @@ def failed(e):
 
 
 def errors(events):
-    groups = {}
+    groups: dict = {}
     for e in filter(failed, events):
         k = (e.get("comp"), e.get("kind"), e.get("err"), e.get("msg_class"), (e.get("where") or [None])[-1])
         g = groups.setdefault(k, {"comp": k[0], "kind": k[1], "err": k[2], "msg_class": k[3], "where": e.get("where"),
@@ -387,7 +388,7 @@ def pct(xs, p):
 
 def spans(events):
     """Timing and failure rate per span kind (cmd split by tool, phase by name, audit by gate)."""
-    groups = {}
+    groups: dict = {}
     for e in events:
         if not isinstance(e.get("secs"), (int, float)) or isinstance(e.get("secs"), bool):
             continue
@@ -656,7 +657,7 @@ def _doctor_ios(add, quick=False):
 
 def usage(events):
     """Chat turns and automation runs per harness.model: counts, tokens in and out, cost (Claude's; the others report none)."""
-    out = {}
+    out: dict = {}
     for e in events:
         if e.get("kind") in ("chat_turn", "automation") and (e["kind"] == "chat_turn" or e.get("engine") not in (None, "orchestrator")):
             key = f"{e.get('harness') or e.get('engine') or '?'}.{e.get('model') or 'default'}"

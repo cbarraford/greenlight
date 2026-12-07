@@ -29,7 +29,7 @@ def cmux(*args, js=True):
 
 def sessions():
     """Live agent sessions by surface id."""
-    out = {}
+    out: dict = {}
     for f in HOOKS.glob("*-hook-sessions.json"):
         try:
             d = json.loads(f.read_text())

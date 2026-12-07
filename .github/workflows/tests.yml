@@ -70,7 +70,8 @@ jobs:
         timeout-minutes: 5
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6" "mypy<2" coverage diff-cover
+          # mypy matches check_diff_quality.MYPY_VERSION (scripts/mypy_baseline.json counts depend on it)
+          "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6" "mypy==1.20.2" coverage diff-cover
           cat > "$RUNNER_TEMP/worktrunk.req" <<'EOF'
           worktrunk==0.83.0 \
             --hash=sha256:d924ec99ba4beba040ca2517c32f6495064cc1cccb304f07ba251ecd30e2ab8b \
@@ -91,6 +92,8 @@ jobs:
       - name: diff quality ratchet (PRs)
         if: github.event_name == 'pull_request'
         run: python3 scripts/check_diff_quality.py --base "origin/$GITHUB_BASE_REF"
+      - name: mypy ratchet (all of scripts/; per-file counts in scripts/mypy_baseline.json may only fall)
+        run: python3 scripts/mypy_ratchet.py
       - name: Python test suites (scripts + pytest + coverage >= 85%, per-file >= 80%)
         run: python3 scripts/run_py_tests.py --coverage "$RUNNER_TEMP/coverage.xml" --fail-under 85 --min-file 80
       - name: diff coverage gate (PRs)

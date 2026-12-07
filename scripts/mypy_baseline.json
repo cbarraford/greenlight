@@ -1,0 +1,15 @@
+{
+ "scripts/audit.py": 13,
+ "scripts/auto.py": 1,
+ "scripts/autonomy.py": 5,
+ "scripts/blocking.py": 1,
+ "scripts/chat.py": 36,
+ "scripts/dash.py": 3,
+ "scripts/decide.py": 1,
+ "scripts/dev.py": 2,
+ "scripts/dwim.py": 6,
+ "scripts/greenlight.py": 15,
+ "scripts/lifestage.py": 1,
+ "scripts/orchestrate.py": 1,
+ "scripts/ws_state.py": 4
+}

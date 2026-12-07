@@ -1623,7 +1623,8 @@ def _script(name, *args, timeout=900):
 
 def phase_cards(rows):
     recs = ws_state.decision_records()
-    by_id, by_name = {}, {}
+    by_id: dict = {}
+    by_name: dict = {}
     for rec in recs:
         targets = [rec] + (rec.get("workspaces") or [])
         ids = {t.get("worktree_id") for t in targets if t.get("worktree_id")}
@@ -1799,7 +1800,7 @@ def fullsend_triage(rows):
 
 def phase_me(rows, cards):
     """Notify once for each new user-owned situation during an unattended tick."""
-    sent = []
+    sent: list = []
     open_keys = greenlight.pinged()
     try:
         live_snapshot = {w["worktreeId"]: w for w in greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]}
@@ -2380,7 +2381,7 @@ def tick(workspace=None):
                                   ([f"card refresh failed for {len(card_failures)} workspace(s)"] if card_failures else []) +
                                   failures[:3] + (["cleanup failed"] if code else []) +
                                   (["me notification failed"] if not out["phases"]["me"]["ok"] else []))
-    owners = {}
+    owners: dict = {}
     for r in rows:
         owners[r["next"]["owner"]] = owners.get(r["next"]["owner"], 0) + 1
     out["owners"] = owners

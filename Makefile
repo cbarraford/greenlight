@@ -12,7 +12,7 @@ SWIFT_SRCS = $(wildcard app/Sources/*.swift)
 SWIFT_TEST_SRCS = $(wildcard app/Tests/*.swift)
 DARWIN := $(filter Darwin,$(shell uname -s))
 
-.PHONY: help test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck build restart deploy report sync dev-status
+.PHONY: help test lint check-diff coverage coverage-py coverage-js coverage-swift coverage-all setup-hooks test-py test-js test-webkit test-swift test-ui bughunt typecheck typecheck-py build restart deploy report sync dev-status
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -33,6 +33,12 @@ lint: ## ruff bug/security lint, static safety checks, design tokens, JS static 
 	$(PY) scripts/diffjs.py check
 	$(PY) scripts/js_lint.py
 	shellcheck -S warning app/build.sh app/bundle.sh app/release.sh app/sdk.sh scripts/*.sh .githooks/pre-commit .githooks/pre-push
+
+# The Swift typecheck (below, or on tryout.host off a Mac) runs after the whole-tree mypy ratchet, here on any host
+typecheck: typecheck-py
+
+typecheck-py: ## mypy on all of scripts/, per-file error counts may only fall (scripts/mypy_baseline.json)
+	$(PY) scripts/mypy_ratchet.py
 
 check-diff: ## diff-scoped quality ratchet (stricter lint, mypy, function size, Swift evalJS)
 	$(PY) scripts/check_diff_quality.py
@@ -92,7 +98,7 @@ bughunt: ## dry-run nightly bug hunter locally (fast Track A fuzz + ranking)
 	$(PY) scripts/bughunt.py run --dry-run --skip-baseline --skip-llm --soak-secs 15 --fuzz-steps 25
 
 ifneq ($(DARWIN),)
-typecheck: ## compile-check Swift app and test sources (strict concurrency, warnings as errors)
+typecheck: ## typecheck-py, then compile-check Swift app and test sources (strict concurrency, warnings as errors)
 	@mkdir -p "$(SWIFT_MODULE_CACHE)"
 	$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS)
 	@if [ "$${GREENLIGHT_SWIFT_EMIT_BIN:-}" = "1" ] && [ -n "$${UITEST_BINARY:-}" ]; then \

@@ -273,7 +273,7 @@ def calibrate(recs=None):
             if isinstance(e, dict) and e.get("undone"):
                 reasked[e.get("record")] = e.get("reasked_record")
     by_id = {r["id"]: r for r in recs}
-    out = {}
+    out: dict = {}
     for r in recs:
         prop = r.get("proposal")
         if not prop or r["answer"] is None:
