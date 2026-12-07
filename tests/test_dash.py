@@ -638,7 +638,16 @@ assert g["own"] and g["text"].startswith("Mine") and "{last_review_sha}" in g["d
 assert not dash.settings("prompt-set", "greenlight/review", "  ")["own"] and not dash.settings("prompt-get", "greenlight/review", "")["own"]
 assert dash.settings("prompt-get", "../x/review", "")["error"] and dash.settings("prompt-get", "greenlight/nope", "")["error"]
 # each prompt's own agent: harness + model + effort (Settings › Repositories › Prompts); unset: the default agent, as before
-assert g["model"] == "" and g["effort"] == "" and "agent" not in dash.moves(r)[0]
+mv = dash.moves(r)[0]
+assert g["model"] == "" and g["effort"] == "" and mv["agent"] == "claude", mv  # unset: the default agent
+assert mv["flags"] == dash.harness.interactive("claude", None, cwd="/w/b")[1:] and mv["flags"][:2] == ["--permission-mode", "acceptEdits"], mv["flags"]
+with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["antigravity"], "harnesses": {"agy": {"bypass": True, "model": "gemini-4-neon-high"}}}):
+    mv = dash.moves(r)[0]  # the default agent with bypass on: the same args as orchestrate's launch, never a bare `agy -i`
+    assert mv["agent"] == "agy" and mv["flags"][0] == "--dangerously-skip-permissions", mv
+    assert mv["flags"][1] == "--settings" and json.loads(mv["flags"][2]) == {"trustedWorkspaces": ["/w/b"]}, mv["flags"]
+    assert mv["flags"][3:] == ["--model", "gemini-4-neon-high"], mv["flags"]
+with mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["nope"]}):
+    assert dash.moves(r)[0]["agent"] == "claude"  # an unknown default runs Claude, as the Basement does
 assert dash.settings("prompt-agent-set", "greenlight/review", '{"model": "claude:--evil"}')["error"] == "bad model id"
 assert dash.settings("prompt-agent-set", "greenlight/review", '{"model": "-x"}')["error"] and dash.settings("prompt-agent-set", "greenlight/review", "[1]")["error"]
 ga = dash.settings("prompt-agent-set", "greenlight/review", json.dumps({"model": "claude-opus-5-5", "effort": "high"}))
