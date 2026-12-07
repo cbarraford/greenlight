@@ -20,6 +20,12 @@ def _cp(argv, rc=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(argv, rc, stdout, stderr)
 
 
+def test_isolated_bundle_id_truncates_long_base_for_validation():
+    bundle_id = macos_app.isolated_bundle_id("a" * 180, "/worktrees/ws-1")
+
+    assert macos_app._ISOLATED_BID_RE.fullmatch(bundle_id)
+
+
 def test_inspect_isolation_env_and_lifecycle(gl_home, tmp_path):
     # Pure SwiftPM macOS package
     spm = tmp_path / "DeskTool"
