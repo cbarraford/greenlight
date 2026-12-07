@@ -1962,12 +1962,16 @@ test("Basement supports Codex and agy: tab icons, configured default agent launc
   await page.evaluate(() => term.workspaces({
     agents: ["agy", "codex", "claude"],
     trees: [{ade: "orca", project: "octo/greenlight", name: "fix-agy", path: "/w/fix-agy", branch: "fix-agy", main: false, agent: "none",
-      mr: {ref: "!99", state: "opened", sha: "s1"}, moves: [{kind: "ci", prompt: "Fix CI now", jobs: ["lint"]}]}],
+      flags: ["--dangerously-skip-permissions"], mr: {ref: "!99", state: "opened", sha: "s1"}, moves: [{kind: "ci", prompt: "Fix CI now", jobs: ["lint"]}]}],
   }));
   await page.locator(".ws", {hasText: "fix-agy"}).first().click({button: "right"});
   assert.ok(await page.$("#card button:text-is('Antigravity')"), "primary agent button follows configured default agent");
   await page.click("#card .rv .go");
   assert.equal((await posts(page, "in")).pop().d, "agy -i $'Fix CI now'\r", "agy launches with -i");
+  // the default agent's own buttons carry the workspace's launch args (dash.py trees `flags`), as moves do: never a bare agy
+  assert.equal(await page.evaluate(() => defCmd("/w/fix-agy", "Next step")), "agy $'--dangerously-skip-permissions' -i $'Next step'");
+  await page.evaluate(() => term.runPaletteAction("fixCI", {ws: "/w/fix-agy", prompt: "Fix it"}));
+  assert.equal((await posts(page, "in")).pop().d, "agy $'--dangerously-skip-permissions' -i $'Fix it'\r", "Fix CI from the menu bar carries the flags");
   await page.evaluate(() => term.workspaces({
     agents: ["codex", "claude"],
     trees: [{ade: "orca", project: "octo/greenlight", name: "fix-agy", path: "/w/fix-agy", branch: "fix-agy", main: false, agent: "none",

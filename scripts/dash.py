@@ -1143,7 +1143,8 @@ def trees(failed=None, listings=None):
                         **({"external": True} if any(a.get("external") for a in w.get("agents") or []) else {}),
                         "goal": w.get("comment") or "", "pinned": bool(w.get("isPinned")), "active": w.get("lastOutputAt"),
                         "since": ag.get("runStartedAt") or ag.get("stateStartedAt"), "created": None if w.get("isMainWorktree") else created(w["path"]),
-                        **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {})})
+                        **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
+                        "flags": move_launch(w, None)[1]})  # the default agent's launch args, for the Basement's own buttons
             if out[-1]["main"] and (c := repo_cfg(w["path"])):
                 out[-1]["cfg"] = c
             if not w.get("isMainWorktree") and not greenlight.on_base(w, bases) and (r := scan.get(w["path"])):

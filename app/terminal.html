@@ -1223,6 +1223,7 @@ const agentCmd = (a, prompt, flags) => {  // flags: a move's own model and effor
   return `${c} -- ${ansi(prompt)}`;
 };
 const moveCmd = (x, text = x.prompt) => agentCmd(x.agent || defAgent, text, x.flags);  // a move runs on its prompt's own agent, else the default
+const defCmd = (ws, prompt) => agentCmd(defAgent, prompt, wsInfo(ws)?.flags);  // the default agent with its permission, trust and model args (dash.py trees)
 const paneIcon = (p, w) => isClaude(p) ? I.claude(w) : isCodex(p) ? I.codex(w) : isAgy(p) ? I.agy(w) : I.shell(w);  // ⌬: codex, ◈: agy (tmux set-titles-string)
 const tabName = tab => tab.name || paneTitle(tab.focus);
 const shown = t => t === "~" || t === HOME ? "Session" : /^[~/]\S*\/\S/.test(t) ? t.split("/").filter(Boolean).pop() : t;  // display only: "~" reads as noise, a path by its last folder (the tooltip has it all)
@@ -1936,7 +1937,7 @@ function wsMenu(e, ws, w){
   // waiting on you: the one primary goes to its agent to answer; otherwise it's a new default agent here
   const asks = w.agent === "waiting" && wsTabs(ws).length;
   acts.append(asks ? btn("pri", I.shell(16) + "Answer", act(() => openWs(ws))) : btn("", I.shell(16) + "Terminal", act(() => newTab(ws))),
-    btn(asks ? "" : "pri", agentIcon(defAgent, 16) + esc(agentLabel(defAgent)), act(() => newTab(ws, agentCmd(defAgent))), busy),
+    btn(asks ? "" : "pri", agentIcon(defAgent, 16) + esc(agentLabel(defAgent)), act(() => newTab(ws, defCmd(ws))), busy),
     btn("df", ico("diff", 16) + `Diff<small>${dfn(facts.get(ws))}</small>`, act(() => diffOpen(ws))), btn("", I.edit(16) + esc(EDITOR), act(() => post({cmd: "edit", ws}))));
   const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
   const ft = el("div", "ft");
@@ -1975,12 +1976,12 @@ function wsMenu(e, ws, w){
       const go = btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${stepName(w.step || "step")} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)));
       go.title = `Inspect workspace (${att.reason})`;
       const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = sugg.get(pk); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
-        ...(s?.prompt ? [["Retry next step anyway", "", act(() => { recordAttempt("suggest"); newTab(ws, agentCmd(defAgent, s.prompt)) })]] : []),
+        ...(s?.prompt ? [["Retry next step anyway", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })]] : []),
         ["Reset attempts", "", act(resetAttempts)]]) });
       mn.setAttribute("aria-label", "Inspect workspace options");
       const box = el("div", "rv or stuck"); box.append(go, mn); top.push(box);
     } else {
-      const nx = btn("nx", "", act(() => { recordAttempt("suggest"); newTab(ws, agentCmd(defAgent, sugg.get(pk).prompt)) }));
+      const nx = btn("nx", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, sugg.get(pk).prompt)) }));
       nx.dataset.pk = pk; if (busy) nx.dataset.busy = busy;
       top.push(nx);
     }
@@ -3259,7 +3260,7 @@ function runPaletteAction(id, arg){
     case "openWs": { if (typeof arg === "string") { openWs(arg); return true } return false }
     case "openWsNewSet": { if (typeof arg === "string") { newTab(arg, undefined, true); return true } return false }
     case "openWsSplit": { if (typeof arg === "string") { const had = wsTabs(arg).length > 0; openWs(arg); if (had && cur) split(cur.focus); return true } return false }
-    case "fixCI": { if (arg && typeof arg.ws === "string" && typeof arg.prompt === "string") { newTab(arg.ws, agentCmd(defAgent, arg.prompt)); return true } return false }
+    case "fixCI": { if (arg && typeof arg.ws === "string" && typeof arg.prompt === "string") { newTab(arg.ws, defCmd(arg.ws, arg.prompt)); return true } return false }
     case "splitRight": if (cur) { split(cur.focus); return true } return false;
     case "splitDown": if (cur) { split(cur.focus, true); return true } return false;
     case "renameTab": if (cur) { rename(cur); return true } return false;

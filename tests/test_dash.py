@@ -546,6 +546,9 @@ dash.ADES = None
 (dash.greenlight.STATE / "last.json").write_text(_last)
 dash.greenlight.orca_cli = _orca
 assert [(t["ade"], t["path"]) for t in _t] == [("cmux", "/cmux"), ("herdr", "/herdr"), ("t3", "/t3"), ("cmux", "/r/a")], _t
+assert all(t["flags"] == dash.harness.interactive("claude", None, cwd=t["path"])[1:] for t in _t), _t  # the Basement's own agent buttons launch with these
+for _x in _t:
+    _x.pop("flags")
 _mr = _t[-1].pop("mr")
 assert [m["kind"] for m in _t[-1].pop("moves")] == ["ci"]  # its pipeline failed: Fix CI, though the MR isn't yours
 assert _mr["ref"] == "!7" and _mr["threads"] == 2 and _mr["rebase"] and "author" not in _mr and _mr["by"] == {"name": "x", "avatar": "u"}, _mr  # the card byline
