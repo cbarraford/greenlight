@@ -141,10 +141,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Typecheck & compile Swift sources
+        # The test build's compile is its typecheck too (same flags), and -j uses every core: this step was three
+        # single-core passes (~79 s) on the only macOS runner, the critical path of most PRs
         run: |
-          swiftc -typecheck -warnings-as-errors -strict-concurrency=targeted app/Sources/*.swift
-          swiftc -typecheck -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift
-          swiftc -Onone -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
+          j="-j$(sysctl -n hw.ncpu)"
+          swiftc "$j" -typecheck -warnings-as-errors -strict-concurrency=targeted app/Sources/*.swift
+          swiftc "$j" -Onone -warnings-as-errors -strict-concurrency=targeted -DGREENLIGHT_TESTS app/Sources/*.swift app/Tests/*.swift -o "$RUNNER_TEMP/Greenlight-ci"
       - name: Run Swift --unittest, --vimtest and --attachtest
         timeout-minutes: 5
         env:
@@ -175,10 +177,11 @@ jobs:
         run: |
           if [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] && ! command -v tmux >/dev/null 2>&1; then brew install tmux; fi
           command -v tmux >/dev/null 2>&1 || { echo "::error::tmux is not on the runner PATH (actions-runner/.path); install it on the host, CI does not"; exit 1; }
-          UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 tests/test_uitest.py
+          # -u: each "ok" line lands when its check ends, so the log's timestamps show which check is slow
+          UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u tests/test_uitest.py
       - name: Run macOS --uitest L1 multi-window suite
         timeout-minutes: 5
-        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 tests/test_uitest_l1.py
+        run: UITEST_BINARY="$RUNNER_TEMP/Greenlight-ci" python3 -u tests/test_uitest_l1.py
 
   ci-gate:
     needs: [changes, python-and-lint, js-playwright, macos-swift]
