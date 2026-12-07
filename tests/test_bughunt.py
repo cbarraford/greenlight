@@ -599,6 +599,22 @@ def test_agent_llm_vm_and_patcher_pipeline():
             creates = [c for c in m_run.call_args_list if c[0][0][:3] == ["gh", "pr", "create"]]
             assert len(creates) == 3 and "--label" not in creates[-1][0][0], creates
 
+        # A hung `gh label create` (TimeoutExpired) must not abort the run: the unlabelled fallback still opens the PR.
+        def fake_subproc_hang(cmd, **kw):
+            if cmd[0] == "gh" and cmd[1:3] == ["label", "create"]:
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout") or 30)
+            return fake_subproc(cmd, **kw)
+
+        with mock.patch.object(bughunt, "bq", None), \
+             mock.patch.object(bughunt.subprocess, "run", side_effect=fake_subproc_hang) as m_run, \
+             mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "claude")), \
+             mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "ruff: PASS\ntest-py: PASS")), \
+             mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
+            res = bughunt.patch_and_open_draft_pr(finding, repo_dir=ROOT, base_ref="origin/main", run_dir=run_dir, dry_run=False)
+            assert res["status"] == "opened" and res["pr_url"].endswith("/pull/99"), res
+            creates = [c for c in m_run.call_args_list if c[0][0][:3] == ["gh", "pr", "create"]]
+            assert len(creates) == 3 and "--label" not in creates[-1][0][0], creates
+
         # A missing label gets created, and the retry keeps the label so later runs can find the PR. Another run
         # creating it first ("already exists", gh's real stderr) must not drop the label either.
         for create_rc, create_err in ((0, ""), (1, 'label with name "nightly-bug-hunter" already exists; use `--force` to update its color and description')):
@@ -1514,6 +1530,21 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
         assert sup2 == set(), sup2
         sup3 = bughunt.sync_closed_pr_suppressions(repo, home_dir=ledger_home, now=now_ts + 86400)
         assert sup3 == set(), sup3
+
+    # An unlabelled bughunt PR (label missing or refused) closed unmerged is suppressed too, found by its body marker.
+    unlabelled = json.dumps([{"number": 12, "mergedAt": None, "closedAt": iso_recent, "body": "bughunt-fingerprint: feedface0003",
+                              "headRefName": "bughunt/2026-11-28-feedface0003", "files": [{"path": "scripts/calc.py"}]}])
+
+    def fake_closed_list(cmd, **_kw):
+        out = closed_prs if "--label" in cmd else unlabelled if "--search" in cmd else "[]"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/gh"), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]), \
+         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v1"), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=fake_closed_list):
+        sup4 = bughunt.sync_closed_pr_suppressions(repo, home_dir=tmp_path / "ledger_unlabelled", now=now_ts)
+        assert sup4 == {"deadbeef0001", "feedface0003"}, sup4
 
     # 5. Soft-import wiring for fuzz_backend and bughunt_diag (+ single-bullet diag context injected into Track B prompt)
     fake_fb = mock.Mock()
