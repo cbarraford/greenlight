@@ -549,6 +549,30 @@ main.fsmode{overflow:hidden}
 .fsmain{container-type:inline-size}  /* the rows answer the list's own width, not the window's */
 @container (max-width:720px){.fsrow{grid-template-columns:16px minmax(0,1fr) 112px 32px 128px;gap:var(--sp-3)} .fsnow{display:none}}
 @container (max-width:480px){.fsrow{grid-template-columns:16px minmax(0,1fr) 72px 128px} .fsage{display:none}}
+.fsgh h3 span{margin-left:var(--sp-1);font-variant-numeric:tabular-nums} .fscols,.fsghn{display:none}  /* narrow: a group's name alone, each row keeps its bar */
+@container (min-width:880px){  /* wide: the stage matrix. Each lifecycle's steps are columns; a row's bar becomes a rail with a dot per step */
+  .fsrow,.fsgh{grid-template-columns:16px minmax(128px,220px) minmax(calc(var(--fsn) * 32px),calc(var(--fsn) * 48px)) minmax(0,1fr) 32px 128px}
+  .fsgh{display:grid;gap:var(--sp-4);align-items:end;padding:0 var(--sp-2) var(--sp-1);position:sticky;top:0;z-index:1;background:var(--ds-bg-canvas)}
+  .fssec .fsgh h3{grid-column:1 / 3;margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .fscols{grid-column:3;display:grid;grid-template-columns:repeat(var(--fsn),minmax(0,1fr))}
+  .fscols span{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0}
+  .fscols b{max-width:100%;font:var(--ds-type-caption);color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .fscols i{min-height:14px;font:var(--ds-type-label-sm);font-style:normal;color:var(--ds-fg-default);font-variant-numeric:tabular-nums}
+  .fsghn{display:block;grid-column:4;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
+  .fsrow .fsnow{order:1} .fsrow .fsage{order:2} .fsrow .fsact{order:3}  /* the rail before Now, as the heads read */
+  .fslc small{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}  /* the column says the step; a screen reader still hears it */
+  .fsv .fsrow .fsseg{display:grid;grid-template-columns:repeat(var(--fsn),minmax(0,1fr));gap:0;height:24px}
+  .fsv .fsrow .fsseg span{position:relative;height:auto;border-radius:0;background:none;display:flex;align-items:center;justify-content:center}
+  .fsv .fsrow .fsseg span::before{content:"";position:absolute;left:0;right:0;top:50%;height:1.5px;margin-top:-.75px;background:var(--ds-element-active)}
+  .fsv .fsrow .fsseg span:first-child::before{left:50%} .fsv .fsrow .fsseg span:last-child::before{right:50%}
+  .fsv .fsrow .fsseg span.d::before{background:var(--ds-fg-muted)}
+  .fsv .fsrow .fsseg span.c::before{background:linear-gradient(to right,var(--ds-fg-muted) 50%,var(--ds-element-active) 50%)}
+  .fsv .fsrow .fsseg span::after{content:"";position:relative;width:6px;height:6px;border-radius:var(--ds-radius-full);background:var(--ds-border-default)}
+  .fsv .fsrow .fsseg span.d::after{width:8px;height:8px;background:var(--ds-fg-muted)}
+  .fsv .fsrow .fsseg span.c::after{width:12px;height:12px;background:var(--ds-fg-faint)}
+  .fsv .fsrow .fsseg span.c.s-needs::after{background:var(--ds-status-needs-solid)} .fsv .fsrow .fsseg span.c.s-crashed::after{background:var(--ds-status-crashed-solid)}
+  .fsv .fsrow .fsseg span.c.s-working::after{background:var(--ds-status-working-solid)} .fsv .fsrow .fsseg span.c.s-your-move::after{background:var(--ds-status-your-move-solid)}
+}
 .fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
 .fsempty .ehx{color:var(--ds-fg-faint)}
@@ -1365,7 +1389,7 @@ const STATE = {
 const ORDER = Object.keys(STATE);
 const TONE = {ok:"--green", warn:"--orange", bad:"--red", info:"--blue", idle:"--track"};
 const STEP_GOALS = {mr_open:"MR open", ci_green:"CI green", no_conflicts:"No conflicts", verified:"Verified", review_bot:"Review bot", milestone:"Milestone",
-  ready:"Out of draft", threads:"Threads", approved:"Approval", merge:"Merge", reviewed:"Reviewed", tried:"Tried out", deploy:"Deployed"};  // the page's step checklist: what each step achieves
+  ready:"Out of draft", threads:"Threads", approved:"Approval", merge:"Merge", tried:"Tried out", deploy:"Deployed"};  // the page's step checklist: what each step achieves
 // everywhere else: what the MR still needs, not the step's goal ("No conflicts" read as a status when it meant "has conflicts")
 const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conflicts", verified:"Verify", review_bot:"Add review bot", milestone:"Set milestone",
   ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
@@ -2381,9 +2405,25 @@ function fsAnswer(p, primary){  // it waits on you: its agent's question opens t
   return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`,
     onclick: e => { e.stopPropagation(); if (sheet) openAnswer(p.name); else openPage(p.name) }}, l);
 }
+function fsCur(p){  // where it is on its own lifecycle: off it (a step it doesn't list, or past the end) and not done, its last step is current, never all done
+  const steps = arr(p.steps), n = steps.length, done = p.state === "done";
+  return {steps, n, done, cur: done ? n : Math.min(stepsOf(p).i, n - 1)};
+}
+const FS_COL = {mr_open:"MR", no_conflicts:"Conflicts", reviewed:"Review", review_bot:"Bot", ready:"Undraft", approved:"Approval", tried:"Try out", deploy:"Deploy"};
+const fsCol = k => HEXSUB[k] || FS_COL[k] || cap(String(k).replace(/_/g, " "));  // a matrix column's head: the hex's one word, else a short name
+const fsRank = p => fsNeeds(p) ? 0 : p.state === "crashed" ? 1 : p.state === "done" ? 3 : 2;  // who waits on you first, finished last
+function fsGroup(xs, first){  // one lifecycle's rows under its own column heads: who is at which step, and how many are there
+  const {steps, n} = fsCur(xs[0]), at = steps.map(() => 0);
+  for (const p of xs) { const c = fsCur(p); if (!c.done && n) at[c.cur]++ }
+  const who = [...new Set(xs.map(repoOf).filter(Boolean))].join(", ") || "Workspaces";
+  return h("section", {class: "fssec", "aria-label": who, style: `--fsn:${n}`},
+    h("div", {class: "fsgh"}, h("h3", {title: who}, who, h("span", {}, String(xs.length))),
+      n ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
+      h("span", {class: "fsghn", "aria-hidden": "true"}, "Now")),
+    xs.map(p => fsRow(p, p === first)));
+}
 function fsRow(p, primary){
-  const sel = ui.fsSel === p.name, steps = arr(p.steps), n = steps.length, {i} = stepsOf(p), done = p.state === "done", g = fsGlyph(p), now = fsNow(p);
-  const cur = done ? n : Math.min(i, n - 1);  // off its lifecycle (a step it doesn't list, or past the end) and not done: its last step is current, never all done
+  const sel = ui.fsSel === p.name, {steps, n, done, cur} = fsCur(p), g = fsGlyph(p), now = fsNow(p);
   const step = done ? "Done" : STEP_NAMES[p.step] || STEP_GOALS[p.step] || cap(String(p.step || "").replace(/_/g, " "));
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const nav = e => {  // ↑/↓ between rows (across the sections), Return or Space opens its log
@@ -2455,11 +2495,11 @@ function renderFullSend(main){
     h("div", {class: "fsempty"}, icon("bolt", 20, "ehx"), h("h2", {}, "Nothing in full send"),
       h("p", {}, "Drag a workspace onto Full send, or turn it on from its page. Chief drives it to merge and asks you only when it has to."),
       h("button", {type: "button", class: "btn", onclick: () => toView("overview")}, "Go to Overview")))));
-  const need = ps.filter(fsNeeds), rest = ps.filter(p => !fsNeeds(p));
-  const sec = (t, xs, row) => xs.length ? h("section", {class: "fssec", "aria-label": t}, h("h3", {}, t, h("span", {}, String(xs.length))), xs.map(row)) : null;
+  const order = ps.map((p, k) => [p, k]).sort((a, b) => fsRank(a[0]) - fsRank(b[0]) || a[1] - b[1]).map(x => x[0]), groups = new Map();
+  for (const p of order) { const k = arr(p.steps).join(" "); groups.set(k, [...groups.get(k) || [], p]) }  // the group with the first ask leads
   main.append(h("div", {class: "fsv", "data-k": `${ui.fsSel || ""}\n${ui.fsFilter}`},
     h("div", {class: "fsmain"}, head, h("div", {class: "fstw"},
-      sec("Needs you", need, (p, k) => fsRow(p, k === 0)), sec("Driving", rest, p => fsRow(p, false)),  // the first that needs you holds the view's one primary (§10.7)
+      [...groups.values()].map(xs => fsGroup(xs, order.find(fsNeeds))),  // the first that needs you holds the view's one primary (§10.7)
       ps.length ? null : h("p", {class: "fsnone"}, "Nothing matches the search"))),
     fsPanel(all)));
 }

@@ -1334,7 +1334,33 @@ test("full send: a step off the lifecycle, or past its end, still shows the pill
   assert.ok(await page.isVisible("#fsans-plan-b"), "and it has no Answer");
   assert.match(await page.getAttribute("#fsans-plan-b", "class"), /\bprimary\b/, "the first that needs you holds the view's primary");
   assert.deepEqual(await marks("plan-c"), ["d", "d", "d", "Done", "Done"], "a done one is all done");
-  assert.deepEqual(await page.$$eval(".fssec h3", es => es.map(e => e.textContent)), ["Needs you1", "Driving1"], "the rows aren't grouped by who they wait on");
+  assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)])),
+    [["widgets2", ["plan-b", "plan-c"]]], "one lifecycle isn't one group with the one that needs you first");
+});
+test("full send: rows group by lifecycle under their own column heads; the heads count who is at each step and line up with the rails", async page => {
+  const A = ["mr_open", "ci_green", "verified", "merge"], s = fsSnap();
+  Object.assign(s.pucks[0], {full_send: true, steps: A, step_index: 2, step: "verified"});  // plan-a needs you
+  Object.assign(s.pucks[1], {full_send: true, steps: ["mr_open", "ci_green", "merge"], step_index: 1, step: "ci_green", project: "octo/greenlight"});
+  Object.assign(s.pucks[2], {steps: A, step_index: 1, step: "ci_green"});
+  s.pucks.push({...puck("plan-d", "Delta", "working"), state: "done", full_send: true, steps: A, step_index: 4, step: "merge"});
+  s.pucks.unshift(s.pucks.pop());  // the done one first in the snapshot: it still goes last
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const groups = () => page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)]));
+  assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]], "not one group per lifecycle, the ask's first, needs you, working, done");
+  assert.ok(await page.isVisible(".fssec .fscols"), "a wide pane draws no column heads");
+  const heads = await page.$$eval(".fssec", es => es.map(e => [...e.querySelectorAll(".fscols span")].map(c => [c.querySelector("b").textContent, c.querySelector("i").textContent, c.title])));
+  assert.deepEqual(heads, [[["MR", "", "MR open"], ["CI", "1", "CI green"], ["Verify", "1", "Verified"], ["Merge", "", "Merge"]], [["MR", "", "MR open"], ["CI", "1", "CI green"], ["Merge", "", "Merge"]]], "the heads miscount who is at each step (done counts nowhere)");
+  assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "the first that needs you lost the view's primary");
+  const mid = async q => { const b = await page.locator(q).boundingBox(); return b.x + b.width / 2 };
+  assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(3)") - await mid(".fsrow[data-fs='plan-a'] .fsseg span:nth-child(3)")) < 1, "the Verify head isn't over plan-a's dot");
+  assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(2)") - await mid(".fsrow[data-fs='plan-d'] .fsseg span:nth-child(2)")) < 1, "the rows of a group don't share columns");
+  assert.ok(await page.isHidden(".fsrow[data-fs='plan-a'] .fsgl") === false, "the row lost its status glyph");
+  assert.equal(await page.textContent(".fsrow[data-fs='plan-a'] .fslc small"), "Verify · 3 of 4", "a screen reader lost the step");
+  await page.setViewportSize({width: 760, height: 900}); await page.waitForTimeout(120);  // narrow: each row's own bar and step, a group's name alone
+  assert.equal(await page.isVisible(".fssec .fscols"), false, "a narrow pane still draws the matrix");
+  assert.ok(await page.isVisible(".fsrow[data-fs='plan-a'] .fslc small"), "a narrow row lost its step");
+  assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]]);
+  assert.deepEqual(page._errs || [], []);
 });
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
