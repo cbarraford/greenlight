@@ -48,15 +48,13 @@ jobs:
       GIT_COMMITTER_EMAIL: ci@localhost
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-        with:
-          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: "22"
       - timeout-minutes: 5
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q pytest coverage
+          "$RUNNER_TEMP/venv/bin/pip" install -q pytest "ruff==0.17.6"  # pinned like Linux; suites shell out to ruff
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - run: python3 scripts/run_py_tests.py
 
