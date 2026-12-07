@@ -4,7 +4,8 @@ name: runner-health
 # Runner names can't live in the repo, so each Linux runner carries a neutral `slot-N` label (added via
 # the runners API; re-registering a runner drops it, so re-add it). ponytail: hardcoded slot list, add a
 # slot here when you add a runner. An offline runner leaves its job queued, never red (GitHub drops it after
-# 24 h), so `queued` fails the run, naming each slot nobody picked up.
+# 24 h), so the `queued` job goes red at 15 min naming each slot nobody picked up. The run itself stays in
+# progress until that slot's job ends: cancelling it would turn the run grey (`cancelled`), not red.
 on:
   schedule:
     - cron: "30 6 * * *"
@@ -58,10 +59,18 @@ jobs:
         run: |
           # A healthy run starts every slot within a minute; 15 min covers a slot busy with a PR job.
           # 31 polls, 30 s apart: the last one lands at the 15 min mark, so a slot that starts in the final interval passes.
+          queued="" ok="" at=0
           for i in $(seq 31); do
-            queued=$(gh api "$JOBS?per_page=100" --jq '[.jobs[] | select(.status == "queued" or .status == "waiting") | .name] | join(", ")' || echo "(jobs API failed)")
-            [ -z "$queued" ] && { echo "every slot picked up its job"; exit 0; }
+            # Any status but in_progress/completed (queued, waiting, pending, requested) is a slot not yet picked up.
+            if q=$(gh api "$JOBS?per_page=100" --jq '[.jobs[] | select(.status != "in_progress" and .status != "completed") | .name] | join(", ")'); then
+              [ -z "$q" ] && { echo "every slot picked up its job"; exit 0; }
+              queued=$q ok=1 at=$(( (i - 1) / 2 ))
+            else
+              ok=""
+            fi
             [ "$i" -lt 31 ] && sleep 30
           done
+          [ -z "$queued" ] && { echo "::error::the jobs API failed on every poll for 15 min, so no slot was checked"; exit 1; }
+          [ -z "$ok" ] && queued="$queued (as of minute $at; the polls after it failed)"
           echo "::error::still queued after 15 min, so its runner is offline, wedged or backed up: $queued"
           exit 1
