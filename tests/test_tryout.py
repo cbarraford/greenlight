@@ -620,6 +620,17 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         tryout._capture_uitest_shots(repo, shot_out)
     assert stops == [signal.SIG_IGN] and signal.getsignal(signal.SIGTERM) is before
 
+    # a first kill while `stop` runs is held off: `stop` finishes and the shots come back (no unwind cuts it short)
+    def killed_mid_stop(argv, **kw):
+        if "stop" in argv:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return fake_mac_sub(argv, **kw)
+
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=killed_mid_stop),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
+        shots, _, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert len(shots) == 3 and not unp and signal.getsignal(signal.SIGTERM) is before
+
     # exec_local low-disk guard & unknown gate
     low = tryout.exec_local(repo, tmp_path / "low", ["lint"], "python", locks, min_free_gb=999999.0)
     assert not low["ok"] and "insufficient disk space" in low["error"]

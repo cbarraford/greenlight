@@ -1284,6 +1284,23 @@ def _make_fixture(root: Path, fixture: str):
     return home, bindir, webdir
 
 
+def _kill_tree(proc: "subprocess.Popen | None") -> None:
+    """SIGKILL the app's group and everything under it: its children in sessions of their own (dash.py's stream,
+    chat.py) write into the tempdir and outlive a group kill. The tree is taken first: once the app dies, nothing
+    links its children to it."""
+    if proc is None or proc.poll() is not None:  # a reaped pid may be someone else's group now
+        return
+    from run_py_tests import _tree
+
+    kids = _tree(proc.pid)[1:]  # ponytail: no SIGSTOP first: a stalled ps would leave the app stopped for good
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    for pid in kids:
+        for kill in (os.killpg, os.kill):  # killpg: a child leading a session of its own takes what it began since
+            with contextlib.suppress(OSError):
+                kill(pid, signal.SIGKILL)
+
+
 _LIVE: set["UITestSession"] = set()  # started and not yet stopped: what a killed driver cuts first
 _KILLED = False
 
@@ -1659,17 +1676,8 @@ class UITestSession:
     def _cut(self):
         """Kill now, no quit asked: the tmux servers, the app's group and everything else under the app (children in
         sessions of their own, like dash.py's stream, write into the tempdir), then the tempdir: the unwinding may not
-        get there. The app's tree is taken first: once it dies, nothing links its children to it."""
-        if self.proc is not None and self.proc.poll() is None:  # a reaped pid may be someone else's group now
-            from run_py_tests import _tree
-
-            kids = _tree(self.proc.pid)[1:]  # ponytail: no SIGSTOP first: a stalled ps would leave the app stopped for good
-            with contextlib.suppress(OSError):
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            for pid in kids:
-                for kill in (os.killpg, os.kill):  # killpg: a child leading a session of its own takes what it began since
-                    with contextlib.suppress(OSError):
-                        kill(pid, signal.SIGKILL)
+        get there."""
+        _kill_tree(self.proc)  # read once: a worker thread's _quit may set it to None while _tree's ps runs
         _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # after: the app may start one while its tree is taken
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -1695,7 +1703,8 @@ class UITestSession:
         if self.proc is not None:
             try:
                 self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired:  # hung: its detached children outlive a plain kill
+                _kill_tree(self.proc)
                 self.proc.kill()
                 self.proc.wait(timeout=2)
             self.proc = None

@@ -645,17 +645,22 @@ def _capture_uitest_shots(
     except Exception as e:  # noqa: BLE001
         unproven.append(f"uitest screenshot error: {type(e).__name__}: {str(e)[:140]}")
     finally:
-        if sock:  # a failed stop may leave the app and its tmux server running: say so
-            for sig in (signal.SIGTERM, signal.SIGHUP):  # a kill now would cut `stop` short (the decorator restores them)
-                with contextlib.suppress(ValueError):
-                    signal.signal(sig, signal.SIG_IGN)
-            try:
-                sp = subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20)
-                if sp.returncode != 0:
-                    unproven.append(f"uitest stop failed ({sp.returncode}): {(sp.stderr or sp.stdout).strip()[:120]}")
-            except (OSError, subprocess.SubprocessError) as e:
-                unproven.append(f"uitest stop failed: {type(e).__name__}")
+        if sock:
+            unproven.extend(_stop_shot_app(prefix, sock, cwd))
     return shots, telemetry, unproven
+
+
+def _stop_shot_app(prefix: list[str], sock: str, cwd: Path) -> list[str]:
+    """`uitest.py stop` the screenshot app, with kills held off (a kill now would cut it short; `_unwind_on_kill`
+    restores them). A failed stop may leave the app and its tmux server running: say so."""
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        with contextlib.suppress(ValueError):
+            signal.signal(sig, signal.SIG_IGN)
+    try:
+        sp = subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [f"uitest stop failed: {type(e).__name__}"]
+    return [f"uitest stop failed ({sp.returncode}): {(sp.stderr or sp.stdout).strip()[:120]}"] if sp.returncode else []
 
 
 def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | None:

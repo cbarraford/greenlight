@@ -849,6 +849,7 @@ def test_on_kill_cuts_every_live_session_once(monkeypatch):
     s._cut = lambda: cut.append(1)
     monkeypatch.setattr(uitest, "_LIVE", {s})
     monkeypatch.setattr(uitest, "_KILLED", False)
+    monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
     with pytest.raises(SystemExit) as e:
         uitest._on_kill(uitest.signal.SIGTERM, None)
     assert e.value.code == 128 + uitest.signal.SIGTERM and cut == [1]
@@ -922,3 +923,53 @@ def test_kill_during_popen_cuts_the_app_it_returns(tmp_path, monkeypatch):
         sess._launch(tmp_path / "fake", tmp_path, tmp_path)
     assert killed == [(4242, uitest.signal.SIGKILL)] and not sess.root.exists()
     sess._log.close()
+
+
+def test_cut_survives_a_worker_clearing_proc_mid_tree(monkeypatch):
+    """bughunt: a worker's _quit sets proc to None while the main thread's handler waits on _tree's ps; _cut must
+    still kill the app it saw and remove the tempdir, never raise out of the handler."""
+    sess = uitest.UITestSession(fixture="default", binary=Path("/nonexistent"))
+    sess.proc = mock.MagicMock(pid=4242)
+    sess.proc.poll.return_value = None
+    killed = []
+
+    def tree(pid):
+        sess.proc = None
+        return [pid]
+
+    monkeypatch.setattr("run_py_tests._tree", tree)
+    monkeypatch.setattr(uitest, "_kill_servers", lambda names: None)
+    monkeypatch.setattr(uitest.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
+    sess._cut()
+    assert killed == [(4242, uitest.signal.SIGKILL)] and not sess.root.exists()
+
+
+def test_stop_of_a_hung_app_leaves_no_detached_child(tmp_path):
+    """No signal: a test's `with` block ends on a hung app (deaf to SIGTERM, never answers quit). stop() kills it after
+    its grace, and must take its detached children with it: their argv doesn't name the tempdir, so only the app's
+    tree links them, and a plain kill left them running (writing the removed tempdir back)."""
+    if not uitest.shutil.which("tmux"):
+        pytest.skip("tmux not installed")
+    app = tmp_path / "Greenlight-fake"
+    app.write_text(f"#!{sys.executable}\n{FAKE_APP}")
+    app.chmod(0o755)
+    kids_file = tmp_path / "kids"
+    kids_file.touch()
+    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import uitest\n"
+            "with uitest.UITestSession(fixture='adversarial', binary=sys.argv[2]) as s:\n"
+            "    print(json.dumps({'sock': s.tmux_socket, 'root': str(s.root)}), flush=True)")
+    r = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts"), str(app)], capture_output=True, text=True,
+                       timeout=60, env={**os.environ, "FAKE_KIDS": str(kids_file)})
+    s = json.loads(r.stdout or "{}")
+    uitest.time.sleep(0.3)  # a surviving writer would have put the removed tempdir back by now
+    kids = [int(x) for x in kids_file.read_text().split()]
+    kids = [k for k in kids if subprocess.run(["kill", "-0", str(k)], capture_output=True).returncode == 0]
+    for k in kids:
+        os.kill(k, uitest.signal.SIGKILL)
+    if s:
+        subprocess.run(["tmux", "-L", s["sock"], "kill-server"], capture_output=True)
+        root_left = Path(s["root"]).exists()
+        shutil.rmtree(s["root"], ignore_errors=True)
+    assert r.returncode == 0 and s, r.stderr[-400:]
+    assert not kids, f"the hung app's detached children outlived stop(): {len(kids)}"
+    assert not root_left, "tempdir left"
