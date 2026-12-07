@@ -2128,6 +2128,9 @@ test("issue 236: spinner titles and refreshes keep tab close button & basement w
   const id = await page.evaluate(() => cur.focus.id);
   const feed = s => page.evaluate(([i, d]) => term.feed(i, d), [id, Buffer.from(s).toString("base64")]);
   await feed("\x1b]0;⠋ Working on fix\x07");
+  // The spinner makes the pane "work" on its next scan (up to 500 ms on), and that render adds the Working section above the rows.
+  // Let it land first: on a loaded CI runner it landed mid-test and moved the hovered row out from under the pointer.
+  await page.waitForFunction(i => panes.get(i)?.st === "work", id);
   // Pin references to the active tab's close button and another workspace's sidebar row.
   await page.evaluate(() => {
     window.__x = document.querySelector("#tabs .tab.on .x");
