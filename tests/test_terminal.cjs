@@ -902,10 +902,13 @@ test("drag a tab along the strip to reorder it (issue 331): the sidebar, ⌘1–
   await ov.evaluate(() => { $("tabs").scrollLeft = $("tabs").scrollWidth });
   const t14b = await (await ov.$('#tabs .tab:has(.nm:text-is("t14"))')).boundingBox();
   const barB = await (await ov.$("#tabs")).boundingBox();
+  // the edge scroll steps once a frame: on the page's clock, so 3 s is 3 s of frames however starved a loaded runner's WebKit is
+  await ov.clock.install(); await ov.clock.pauseAt(await ov.evaluate(() => Date.now()) + 1000);
   await ov.mouse.move(t14b.x + t14b.width / 2, t14b.y + t14b.height / 2); await ov.mouse.down();
   await ov.mouse.move(barB.x + 6, t14b.y + t14b.height / 2, {steps: 10});
-  await ov.waitForFunction(() => $("tabs").scrollLeft === 0 && parseFloat($("tabs").style.getPropertyValue("--well-x")) === $("tabs").querySelector(".tab").offsetLeft, null, {timeout: 3000});  // scrolled to the start, the well first
-  await ov.mouse.up(); await ov.waitForTimeout(250);  // the drop settles over fast (150ms)
+  await ov.clock.runFor(3000);
+  assert.equal(await ov.evaluate(() => $("tabs").scrollLeft === 0 && parseFloat($("tabs").style.getPropertyValue("--well-x")) === $("tabs").querySelector(".tab").offsetLeft), true, "within 3 s the strip scrolls to the start, the well first");
+  await ov.mouse.up(); await ov.clock.resume(); await ov.waitForTimeout(250);  // the drop settles over fast (150ms)
   const vis = await ov.evaluate(() => { const b = $("tabs").getBoundingClientRect(), t = $("tabs").querySelector(".tab.on").getBoundingClientRect();
     return t.left >= b.left - 1 && t.right <= b.right + 1 && $("tabs").querySelector(".tab .nm").textContent === "t14" });
   assert.equal(vis, true, "overflow drag to left edge auto-scrolls t14 to first and keeps it in view");
