@@ -383,7 +383,7 @@ def window_allow(board):
     """Exact card keys in this window. Display names alone cannot distinguish same-name worktrees in other windows."""
     try:
         import ws_state
-        lines_by_name = {}
+        lines_by_name: dict = {}
         for line in board.splitlines():
             if name := board_name(line):
                 lines_by_name.setdefault(name, []).append(line)
@@ -401,7 +401,7 @@ def window_allow(board):
             if exact or any(line.startswith(f"- {r['name']} ({shown_ref}, {r['project']}): ")
                             for shown_ref in refs for line in lines_by_name[r["name"]]):
                 selected.append((r, exact))
-        counts = {}
+        counts: dict = {}
         for r, _ in selected:
             ident = (r["name"], r["project"], (r.get("mr") or {}).get("ref"))
             counts[ident] = counts.get(ident, 0) + 1
@@ -524,8 +524,8 @@ def board_note(query="", key="", seen=None, snapshot=None):
     removed = [k for k in seen["lines"] if k not in current_keys]
     # A changed status line is an update to the same workspace, not a removal.
     prefix = lambda line: (m[1] if (m := re.match(r"(- .+? \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ", line)) else line)
-    old_by_prefix = {}
-    new_by_prefix = {}
+    old_by_prefix: dict = {}
+    new_by_prefix: dict = {}
     for line in removed:
         old_by_prefix.setdefault(prefix(line), []).append(line)
     for line in current_keys:
@@ -945,7 +945,7 @@ class Norm:
                         res = " ".join(x.get("text", "") for x in res if isinstance(x, dict))
                     out.append(self.more({"e": "step_done", "id": c.get("tool_use_id"), "ok": not c.get("is_error"), "out": short(res or "", 120)}, full=clip(res, tail=True)))
         elif t == "result":
-            mu = next(iter((d.get("modelUsage") or {}).values()), {})
+            mu: dict = next(iter((d.get("modelUsage") or {}).values()), {})
             self.window = (mu.get("contextWindow") if isinstance(mu, dict) else None) or self.window
             u = d.get("usage") or {}
             self.tin, self.tout = self.tin + self.usage(u), self.tout + ((u.get("output_tokens") or 0) if isinstance(u, dict) else 0)  # +=: a retry's run adds to the first's
@@ -1752,7 +1752,7 @@ def stop_shell(task_id):
     except (OSError, subprocess.TimeoutExpired):
         return False
     rows = [l.split(None, 2) for l in ps_out.splitlines()]
-    kids = {}
+    kids: dict = {}
     for r in rows:
         if len(r) == 3 and r[0].isdigit() and r[1].isdigit():
             kids.setdefault(int(r[1]), []).append((int(r[0]), r[2]))

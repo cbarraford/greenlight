@@ -122,7 +122,8 @@ def ask(state, questions, deadline=DEADLINE):
     if not questions:
         return {}, "none", 0
     t = time.monotonic()
-    got, provider = {}, "none"
+    got: dict = {}
+    provider = "none"
     if decide is not None and hasattr(decide, "batch"):
         def _call():
             try:

@@ -94,7 +94,7 @@ def parse_remote(url):
 def repo_map():
     """{project path: {"id", "path", "forge"}} for every gitlab.com/github.com repo the ADE knows, worktrees or not.
     ponytail: keyed by path alone, so the same owner/repo on both forges collides (first one wins)"""
-    out = {}
+    out: dict = {}
     for r in greenlight.local_first(greenlight.orca("repo", "list")["repos"]):  # first one wins: this machine's (#160)
         if r.get("path") and not os.path.isdir(r["path"]):  # a moved/renamed checkout Orca still lists shares its remote
             continue
@@ -173,7 +173,7 @@ def candidates(forges=("gitlab", "github")):
     """-> (open MRs/PRs I wrote, was asked to review, or am blocking, deduped, newest activity first; whether the
     blocking scan answered). Each MR I'm blocking carries c["block"] = its reason. Only the forges the ADE has
     repos on are asked, so a GitHub-only setup never needs glab (and vice versa)."""
-    seen = {}
+    seen: dict = {}
     for r in greenlight.CONFIG["adopt"].get("roles", ROLES):
         for c in ([cand(m) for m in greenlight.gl_all(f"merge_requests?scope=all&state=opened&{ROLES[r]}={ME}")]
                   if "gitlab" in forges else []) + (gh_cands(r) if "github" in forges else []):
@@ -277,7 +277,8 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     cur = row_keys(rows)
     ids = {r["id"] for r in rows}
     covered_branch = {(r["project"], r["branch"]) for r in rows}
-    repos, busy_cache, items, create = repo_map(), {}, [], []
+    repos, busy_cache, items = repo_map(), {}, []
+    create: list = []
     cands, blocks_ok = candidates({r["forge"] for r in repos.values()})
     if renamed := (gh_renamed(repos) if any(c["forge"] == "github" and c["project"] not in repos for c in cands) else {}):
         for c in cands:  # back to the ADE's name, the one greenlight's rows use, so a renamed repo's PR still reads as covered
@@ -341,7 +342,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
         items.append(c)
 
     pings = []
-    no_repo = {}
+    no_repo: dict = {}
     for i in items:
         if i["verdict"] == "no-repo":
             no_repo.setdefault(i["project"], []).append(i)

@@ -232,7 +232,8 @@ def kill_process_tree(root, nonce=None):
     descendants = []
     try:
         listing = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
-        children, groups = {}, {}
+        children: dict = {}
+        groups: dict = {}
         for line in listing.splitlines():
             pid, parent, group = map(int, line.split()[:3])
             children.setdefault(parent, []).append(pid)

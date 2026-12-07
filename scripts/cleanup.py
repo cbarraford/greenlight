@@ -251,7 +251,7 @@ def post_merge_left(path, project):
         rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
     except (OSError, ValueError, KeyError):
         rows = []
-    nxt = next((r["next"] for r in rows if os.path.normpath(r["path"]) == os.path.normpath(path)), {})
+    nxt: dict = next((r["next"] for r in rows if os.path.normpath(r["path"]) == os.path.normpath(path)), {})
     if nxt.get("owner") == "done":
         return None
     return nxt["step"] if nxt.get("step") in post else ", ".join(post)  # not scanned since the merge: all of them
@@ -371,7 +371,7 @@ def outside_agent(path, fresh=False, paths=None, quiet=None):
 def dedupe(wts):
     """One entry per worktree path. Orca can list a worktree twice, one entry without its linked MR; merge
     the twins so the richer facts win (linked MR, comment, pinned) and every id counts for terminal activity."""
-    groups = {}
+    groups: dict = {}
     for w in wts:
         groups.setdefault(os.path.normpath(w["path"]), []).append(w)
     out = []

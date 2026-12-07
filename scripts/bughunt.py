@@ -3178,7 +3178,9 @@ def run_llm_explorer(
 
     # Never extract findings from echoed prompt text when the agent exited non-zero.
     if rc != 0:
-        has_json, raw_items, meta = False, [], {}
+        has_json = False
+        raw_items: list = []
+        meta: dict = {}
     else:
         has_json, raw_items, meta = parse_bughunt_result(out)
     run_status = _classify_llm_explorer_run(out, rc, eng, has_json, raw_items, meta)

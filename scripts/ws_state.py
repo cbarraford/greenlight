@@ -1042,7 +1042,7 @@ def stats(db):
 def put(db, doc, kind, text, stamp=""):
     drop(db, doc)
     toks = tokens(text)
-    tf = {}
+    tf: dict = {}
     for t in toks:
         tf[t] = tf.get(t, 0) + 1
     db.executemany("INSERT INTO postings VALUES (?, ?, ?)", [(t, doc, n) for t, n in tf.items()])
@@ -1107,7 +1107,7 @@ def search(db, query, k=5, kinds=("card", "note"), allow=None):
     df = {t: db.execute("SELECT count(*) FROM postings WHERE term = ?", (t,)).fetchone()[0] for t in terms}  # O(log P + p_t) each
     useful = ([t for t in terms if df[t]] if allow is not None else
               [t for t in terms if df[t] and df[t] <= n / 2] or [t for t in terms if df[t]])  # scoped matches come first
-    scores = {}
+    scores: dict = {}
     for t in useful:
         idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
         for doc, tf, ln, kind in db.execute("SELECT p.doc, p.tf, d.len, d.kind FROM postings p JOIN docs d ON d.id = p.doc WHERE p.term = ?", (t,)):

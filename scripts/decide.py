@@ -462,7 +462,8 @@ def batch(state, questions, timeout=None, model=None):
     if not questions:
         return {}
     qs = {str(n): norm_q(q) for n, q in questions.items()}
-    c, errors = conf(), []
+    c = conf()
+    errors: list = []
     if model:
         c = {**c, "provider": "haiku", "fallback": None, "haiku_model": model, "timeout": max(c["timeout"], 60)}  # a strong model thinks longer
     if timeout is not None:

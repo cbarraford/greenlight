@@ -214,7 +214,7 @@ def _mypy_cmd(root, py_files):
     if importlib.util.find_spec("mypy") is not None:
         return [sys.executable, "-m", "mypy", *flags, *py_files]
     if shutil.which("uv"):
-        return ["uv", "run", "--no-project", "--with", "mypy", "mypy", *flags, *py_files]
+        return ["uv", "run", "--no-project", "--with", "mypy==1.20.2", "mypy", *flags, *py_files]
     return None
 
 
