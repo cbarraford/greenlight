@@ -59,7 +59,8 @@ def test_real_mypy_rise_fails_fall_passes_and_update_only_lowers():
 
         (root / "scripts" / "a.py").write_text(BAD + "\n\ndef h() -> int:\n    return None\n")  # three now
         base.write_text(json.dumps({"scripts/a.py": 2, "scripts/gone.py": 5}))
-        assert run(root, "--update")[0] == 0
+        rc, out, _ = run(root, "--update")
+        assert rc == 0 and "1 file(s) still above the baseline" in out
         assert json.loads(base.read_text()) == {"scripts/a.py": 2}  # never raised; a file at 0 drops out
         assert run(root, "--update", "--allow-raise")[0] == 0
         assert json.loads(base.read_text()) == {"scripts/a.py": 3}

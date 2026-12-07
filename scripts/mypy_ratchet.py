@@ -78,6 +78,10 @@ def main(argv=None, root=ROOT):
         return 1
     if "--update" in args:
         print(f"ok  wrote {update(root, rows, '--allow-raise' in args).relative_to(root)}")
+        above = compare(rows, load(root))[0]
+        if above:
+            print(f"note: {sum(not e.startswith(' ') for e in above)} file(s) still above the baseline: --update never "
+                  "raises a count (--allow-raise does)")
         return 0
     base = load(root)
     if base is None:

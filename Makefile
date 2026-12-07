@@ -98,7 +98,7 @@ bughunt: ## dry-run nightly bug hunter locally (fast Track A fuzz + ranking)
 	$(PY) scripts/bughunt.py run --dry-run --skip-baseline --skip-llm --soak-secs 15 --fuzz-steps 25
 
 ifneq ($(DARWIN),)
-typecheck: ## compile-check Swift app and test sources (strict concurrency, warnings as errors)
+typecheck: ## typecheck-py, then compile-check Swift app and test sources (strict concurrency, warnings as errors)
 	@mkdir -p "$(SWIFT_MODULE_CACHE)"
 	$(SWIFTC) -typecheck -warnings-as-errors -strict-concurrency=targeted -module-cache-path "$(SWIFT_MODULE_CACHE)" $(SWIFT_SRCS)
 	@if [ "$${GREENLIGHT_SWIFT_EMIT_BIN:-}" = "1" ] && [ -n "$${UITEST_BINARY:-}" ]; then \
