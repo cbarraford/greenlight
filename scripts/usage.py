@@ -5,8 +5,8 @@
     pct: 0-100 used; resets: epoch seconds or None; at: when the windows were read (a failed refresh keeps the last ones)
   `usage.py [--force]` prints it as JSON.
 
-Each answer is cached in $GREENLIGHT_HOME/usage.json for a minute (5 for Claude's endpoint, and when rate-limited); a scan that started after the last
-fetch (the footer's ↻) fetches again. Credentials stay where each CLI keeps them: read, never copied, never refreshed.
+Each answer is cached in $GREENLIGHT_HOME/usage.json for a minute (5 for Claude's endpoint, and when rate-limited); a scan
+that started after the last fetch (the footer's ↻) fetches again, except during a 5-minute wait. Credentials stay where each CLI keeps them: read, never copied, never refreshed.
 
   claude    GET api.anthropic.com/api/oauth/usage with Claude Code's OAuth token (~/.claude/.credentials.json, or the
             macOS Keychain's "Claude Code-credentials"): 5h, week and per-model weekly pools (Fable, Opus, Sonnet)
