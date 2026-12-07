@@ -756,7 +756,38 @@ def _pane_agent(p, owner=None, recs=None, now_ms=None):
     s = state(title, tail, kind, _ask_checked=True)
     if s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()):
         s = "working"
-    return kind, s, None, s == "working" and bool(tail) and bg_shells(tail)
+    shells = s == "working" and bool(tail) and bg_shells(tail)
+    if s == "done" and kind == "claude" and _live_shells(p["handle"]):  # a narrow pane can hide every shell marker
+        s, shells = "working", True
+    return kind, s, None, shells
+
+
+_SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as `zsh -c source ~/.claude/shell-snapshots/snapshot-… && eval '…'`
+
+
+def _live_shells(handle):
+    """The pane's processes include a Claude Bash call's shell started under BG_SHELLS_MAX_H ago: once its turn has ended,
+    a background shell. The screen can't say so after /plan in a 32-column pane (the chip and the turn's suffix are gone).
+    ponytail: one ps per idle Claude pane per listing; read the table once per worktrees() if many idle panes make it slow."""
+    try:
+        root = int(tmux("display-message", "-p", "-t", handle, "#{pane_pid}").strip())
+        rows = [r for line in external._ps("pid=,ppid=,etime=,args=") if len(r := line.split(None, 3)) == 4]
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+    kids: dict[int, list[tuple[int, str, str]]] = {}
+    for pid, ppid, up, args in rows:
+        if pid.isdigit() and ppid.isdigit():
+            kids.setdefault(int(ppid), []).append((int(pid), up, args))
+    todo, seen = [root] if root > 1 else [], set()
+    while todo:
+        for pid, up, args in kids.get(todo.pop(), []):
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if _SNAPSHOT_SHELL in args and (external.etime_secs(up) or 0) < ade_common.BG_SHELLS_MAX_H * 3600:
+                return True
+            todo.append(pid)
+    return False
 
 
 def outside(path, paths=None, idle_ok=False):

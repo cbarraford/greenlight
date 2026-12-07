@@ -541,8 +541,9 @@ CLAUDE_FOOTER = [RULE, "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 0% |
 CLAUDE_IDLE = ["⏺ Pushed the fix and CI is green.", "", "✻ Compacted while idle", "", RULE, "❯ ", *CLAUDE_FOOTER]
 
 
-def _claude_overlay(lines, model="finished", state="working", owner="greenlight"):
-    ws = {"id": "w", "agent": {"state": state, "type": "claude", "pane_key": "basement:%7", "last": ""},
+def _claude_overlay(lines, model="finished", state="working", owner="greenlight", shells=False):
+    ws = {"id": "w", "agent": {"state": state, "type": "claude", "pane_key": "basement:%7", "last": "",
+                               **({"shells": True} if shells else {})},
           "next": {"step": "merge", "owner": owner, "action": "merge"}}
     terms = {"w": [{"tabId": "basement", "leafId": "%7", "handle": "%7", "agentIdentity": "claude", "lastOutputAt": 1}]}
     verdict = {"choice": model, "confidence": 0.9, "probs": {model: 0.9}, "provider": "test"}
@@ -587,6 +588,22 @@ def test_overlay_counts_an_ade_done_agent_waiting_on_its_shells_as_working():
     for state, owner in (("done", "agent"), ("working", "agent"), ("done", "greenlight"), ("working", "greenlight")):  # Orca, the Basement
         seen, ws = _claude_overlay(asks, model="waiting_for_user", state=state, owner=owner)
         assert seen["state"] == "waiting_for_user" and ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me", (seen, ws)
+
+
+def test_overlay_holds_the_merge_while_the_basement_sees_live_shells_the_screen_hides():
+    """/plan in a 32-column pane hides every shell marker, so the screen reads an idle box; the Basement's process check
+    (worktree ps `shells`) still says its background shell runs: no merge or mark-ready, and no new dispatch, under it."""
+    bare = ["⏺ Waiting.", "✻ Baked for 4s · done 11:52 AM", "❯ /plan", "  ⎿  Enabled plan mode", "─" * 32, "❯ ", "─" * 32,
+            "  [Opus 5.5 ⚡high] ░░░░░░░…", "  ⏸ plan mode on (shift+tab…"]
+    seen, ws = _claude_overlay(bare, shells=True)
+    assert seen["state"] == "finished" and seen["idle_prompt"] is True, seen  # the screen alone would let the merge run
+    assert ws["agent"]["state"] == "working" and ws["next"]["owner"] == "working", ws
+    seen, ws = _claude_overlay(bare, owner="agent", shells=True)
+    assert ws["agent"]["state"] == "working" and ws["next"]["owner"] == "working", ws
+    # the shell ended: the merge runs, and the agent step goes on
+    assert _claude_overlay(bare)[1]["next"]["owner"] == "greenlight"
+    seen, ws = _claude_overlay(bare, owner="agent")
+    assert ws["agent"]["state"] == "done" and ws["next"]["owner"] == "agent", ws
 
 
 def test_claude_footer_never_hides_a_draft_a_prompt_or_a_running_turn():

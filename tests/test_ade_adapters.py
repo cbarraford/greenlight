@@ -4,6 +4,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -954,4 +955,34 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
         screens["%8"] = "\n".join([narrow[0], f"✻ Baked for 4s · done {done}", *narrow[3:]]) + "\n"  # ended: the row redrawn bare
         ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
         assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)
+
+        # /plan in a 32-column pane: Claude redraws the turn's row without its suffix and the cut takes the chip whole, so
+        # nothing on screen says shells. The pane's processes do: Claude's Bash call shell (a real child of this test)
+        bare = ["⏺ Waiting.", f"✻ Baked for 4s · done {done}", "❯ /plan", "  ⎿  Enabled plan mode", "─" * 32, "❯\xa0",
+                "─" * 32, "  [Opus 5.5 ⚡high] ░░░░░░░…", "  ⏸ plan mode on (shift+tab…"]
+        screens["%8"] = "\n".join(bare) + "\n"
+        assert not ade_basement.bg_shells(bare)
+        sh = subprocess.Popen(["/bin/sh", "-c", "sleep 30; : /tmp/.claude/shell-snapshots/snapshot-zsh-1.sh"])
+        try:
+            pid = str(os.getpid())
+            tmux = mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: (
+                screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else pid if a[-1] == "#{pane_pid}" and a[3] == "%8" else ""))
+            with tmux:
+                for _ in range(50):  # ps lists the child once it has exec'd
+                    if ade_basement._live_shells("%8"):
+                        break
+                    time.sleep(0.05)
+                ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+                assert (ags["%8"]["state"], ags["%8"].get("shells"), ags["%9"]["state"]) == ("working", True, "done")
+                row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+                assert (row["agent"]["state"], row["agent"].get("shells"), row["next"]["owner"]) == ("working", True, "working")
+                with mock.patch.object(ade_basement.ade_common, "BG_SHELLS_MAX_H", 0):  # a server left running: capped
+                    assert not ade_basement._live_shells("%8")
+                sh.kill()
+                sh.wait()
+                ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+                assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)  # the shell ended
+        finally:
+            sh.kill()
+            sh.wait()
     assert not any(c[:2] in (("agent", "launch"), ("terminal", "send")) for c in calls)

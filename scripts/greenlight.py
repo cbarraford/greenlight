@@ -2674,7 +2674,8 @@ def agent_overlay(ws, terminals):
             if isinstance(seen, dict) and seen.get("state") == "waiting_for_user":
                 remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
             return
-        if not seen or seen["state"] != "finished" or not seen.get("idle_prompt") or (seen["prob"] < SURE and not seen.get("idle_complete")):
+        if (ag.get("shells") or not isinstance(seen, dict) or seen["state"] != "finished" or not seen.get("idle_prompt")  # an idle prompt over
+                or (seen["prob"] < SURE and not seen.get("idle_complete"))):  # live background shells is still at work
             nxt["owner"] = "working"  # a mechanical step cannot run while an agent is editing
         return
     if nxt["owner"] == "greenlight" and ag["state"] == "done":  # Orca says done when a turn ends on running background shells
@@ -2690,7 +2691,8 @@ def agent_overlay(ws, terminals):
         return
     if ag["state"] == "working":
         seen = screen(ws, terminals) if seen is False else seen
-        if seen and seen["state"] == "finished" and seen.get("idle_prompt") and (seen["prob"] >= SURE or seen.get("idle_complete")):
+        if (isinstance(seen, dict) and seen["state"] == "finished" and seen.get("idle_prompt")
+                and (seen["prob"] >= SURE or seen.get("idle_complete")) and not ag.get("shells")):
             ag["state"] = "done"
         elif not seen or seen["prob"] < SURE or seen["state"] in ("working", "finished"):
             nxt["owner"] = "working"
@@ -3185,6 +3187,7 @@ def workspace_row(w, branch, forge, project, backfills):
                   "pane_key": ag.get("paneKey"),
                   "last": (ag.get("lastAssistantMessage") or "")[-400:],
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
+                  **({"shells": True} if ag.get("shells") else {}),  # its turn ended on background shells still running
                   "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
     }
     return row, superseded
