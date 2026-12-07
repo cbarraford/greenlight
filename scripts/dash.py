@@ -176,6 +176,15 @@ def prompt_agent(repo, kind):
     return pick_of(prompt_agents(repo).get(kind))
 
 
+def move_launch(r, pick):
+    """(agent, flags) a move's Basement tab starts with: its prompt's pick, else the default agent. The flags are what
+    orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree, then
+    the pick's model and effort. Model and effort alone once started agy with neither, and it stopped on every command."""
+    agent, model, effort = pick or (harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0]), None, None)
+    agent = agent if agent in harness.H else "claude"  # as the Basement's normAgent: an unknown name runs Claude
+    return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:]
+
+
 def launch_flags(pick):
     """`agent launch`'s --model/--effort for a pick (nothing for an unset part: the harness's own default)."""
     _, m, e = pick or (None, None, None)
@@ -372,8 +381,8 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
             out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": [j["name"] for j in mr.get("failed_jobs") or []]})
-            if pick := pick_of(picks.get(kind)):  # agent: the harness the Basement starts; flags: its model and effort args
-                out[-1].update(agent=pick[0], flags=harness.model_args(*pick))
+            agent, flags = move_launch(r, pick_of(picks.get(kind)))  # agent: the harness the Basement starts; flags: its launch args
+            out[-1].update(agent=agent, flags=flags)
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
     if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
         out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})
