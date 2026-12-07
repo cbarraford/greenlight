@@ -568,7 +568,8 @@ def fetch_open_pr_fingerprints(repo_dir: Path = ROOT) -> set[str]:
         return set()
     try:
         p = subprocess.run(
-            ["gh", "pr", "list", *_gh_repo_args(repo_dir), "--state", "open", "--label", PR_LABEL,
+            # No --label filter: a PR opened while the label was missing (#384/#387/#389) must still count.
+            ["gh", "pr", "list", *_gh_repo_args(repo_dir), "--state", "open", "--limit", "200",
              "--json", "number,body,headRefName"],
             cwd=str(repo_dir), capture_output=True, text=True, timeout=20,
         )
@@ -3726,6 +3727,11 @@ def _push_and_create_draft_pr(
     repo_args = _gh_repo_args(wt_dir)
     pr_cmd = ["gh", "pr", "create", *repo_args, "--draft", "--title", safe_title, "--body", pr_body, "--head", branch, "--label", PR_LABEL]
     pr = subprocess.run(pr_cmd, cwd=str(wt_dir), capture_output=True, text=True, timeout=60)
+    if pr.returncode != 0 and "label" in (pr.stderr or "").lower():
+        # The label is how later runs find this PR (dedup, closed-PR suppression, reaper): create it, then retry.
+        subprocess.run(["gh", "label", "create", *repo_args, PR_LABEL, "--description", "Opened by scripts/bughunt.py"],
+                       cwd=str(wt_dir), capture_output=True, text=True, timeout=30)
+        pr = subprocess.run(pr_cmd, cwd=str(wt_dir), capture_output=True, text=True, timeout=60)
     if pr.returncode != 0 and "label" in (pr.stderr or "").lower():
         pr = subprocess.run(
             ["gh", "pr", "create", *repo_args, "--draft", "--title", safe_title, "--body", pr_body, "--head", branch],
