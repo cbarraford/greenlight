@@ -1782,9 +1782,15 @@ def _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions):
     return asked
 
 
-TRIAGE_Q = ("A fresh verifier couldn't prove this about the change: \"{gap}\". Can a coding agent working in this repo prove it with "
-            "the repo's own tools and test harness (tests, the uitest app on the test Mac, a scripted repro), with no human sign-off, "
-            "no physical hardware or input it can't drive, and no environment the repo doesn't have?")
+TRIAGE_Q = "A fresh verifier couldn't prove this about the change: \"{gap}\". Who can close this gap?"
+TRIAGE_WHO = {  # the user's first: the catch-all, and what a model that didn't answer says (decide.local)
+    "person": "a person must decide, approve, confirm, review or give a go-ahead on something; or it's not clearly one of the other two "
+              "(pick this when a gap is mixed)",
+    "builder": "a coding agent working in this repo can prove it with the repo's own tools and test harness (tests, the uitest app on "
+               "the test Mac, a scripted repro), with no person's input",
+    "rig": "only physical hardware, real-world input or an environment the repo doesn't have could prove it, and no person needs to "
+           "decide or approve anything",
+}
 
 
 TRIAGE_MAX = 12  # gaps asked about in one call; a verdict with more is never accepted on triage alone (greenlight.verify_triage)
@@ -1792,7 +1798,8 @@ TRIAGE_MAX = 12  # gaps asked about in one call; a verdict with more is never ac
 
 def fullsend_triage(rows):
     """Full send: an uncertain verify escalated to the user is triaged once on the full-send model. The gaps a builder can prove go
-    back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and it's a pass when greenlight.fs_acceptable, else the user's. A model that didn't
+    back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and every gap named as one only a missing rig holds back
+    (never a person's call), it's a pass when greenlight.fs_acceptable, else the user's. A model that didn't
     answer leaves it untriaged for the next tick. The row's next step is re-read in place, so this tick dispatches the builder."""
     out = []
     for r in rows:
@@ -1805,22 +1812,24 @@ def fullsend_triage(rows):
         try:
             import decide  # noqa: PLC0415
             ans = decide.batch({"workspace": r["name"], "goal": r.get("goal") or mr.get("title") or ""},
-                               {str(i): {"type": "bool", "question": TRIAGE_Q.format(gap=g)} for i, g in enumerate(gaps)}, model=fullsend.model())
+                               {str(i): {"type": "choice", "question": TRIAGE_Q.format(gap=g), "options": TRIAGE_WHO} for i, g in enumerate(gaps)}, model=fullsend.model())
         except Exception:  # noqa: BLE001 - a backend error is a non-answer: the next tick asks again
             continue
         if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()):
             continue
-        provable = [g for i, g in enumerate(gaps) if (ans.get(str(i)) or {}).get("value")]
-        if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, checked=gaps)):
+        who = [(ans.get(str(i)) or {}).get("choice") for i in range(len(gaps))]
+        provable = [g for g, w in zip(gaps, who) if w == "builder"]
+        rig = [g for g, w in zip(gaps, who) if w == "rig"]
+        if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, rig_only=rig)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))
         accepted = rec.get("verdict") == "pass"
         if provable and (chk := greenlight._check_verify(r["project"], mr)):
             r["next"] = {**nxt, "owner": chk[0], "action": chk[1], "cmd": chk[2]}
         elif accepted:  # off the user's queue now (phase_me runs next); the next scan finds the step after verified
-            r["next"] = {**nxt, "owner": "working", "action": "full send took the verdict as a pass: no gap is one a builder can prove", "cmd": None}
+            r["next"] = {**nxt, "owner": "working", "action": "full send took the verdict as a pass: only a rig the repo doesn't have holds back each gap", "cmd": None}
         ws_state.record_activity(r["card"], f"Chief: {len(provable)} of {len(gaps)} unproven gaps go back to the builder" if provable
-                                 else "Chief: no unproven gap is one a builder can prove and the grade clears the bar; verified" if accepted
+                                 else "Chief: only a rig the repo doesn't have holds back each unproven gap and the grade clears the bar; verified" if accepted
                                  else "Chief: no unproven gap is one a builder can prove; the verdict is yours", kind="decided",
                                  step="verified", ok=bool(provable) or accepted, model=fullsend.model())
         out.append(f"triaged {r['name']}: {len(provable)}/{len(gaps)} provable" + (", accepted" if accepted else ""))

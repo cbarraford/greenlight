@@ -1182,11 +1182,11 @@ SIGNOFF_GAP_RE = re.compile(r"sign[- ]?off|maintainer|owner'?s|user'?s (ok|appro
 def fs_acceptable(rec):
     """Full send may take an uncertain verdict as a pass itself: graded at or over the ship bar, gates run and all green, every
     required score and gate there, none under the floor, no defect but minor ones. Only its unproven gaps held it back, and none
-    of them is a sign-off: that one is always the user's."""
+    of them is a sign-off: that one is always the user's (verify_triage also needs the model to name every gap a rig's)."""
     import verify_grade  # noqa: PLC0415
     g = rec.get("grade") if isinstance(rec.get("grade"), dict) else {}
     avg, bar = g.get("average"), (g.get("thresholds") or {}).get("pass_avg") or verify_grade.thresholds(CONFIG)["pass_avg"]
-    # ponytail: a regex over free-text gaps; a sign-off worded some other way slips past it, so the gap list goes on the receipt
+    # a backstop: a sign-off worded some other way is caught by the triage's own question (orchestrate.TRIAGE_WHO: person)
     if any(SIGNOFF_GAP_RE.search(str(u)) for u in rec.get("unproven") or ()):
         return False
     return (isinstance(avg, int | float) and avg >= bar and bool(rec.get("gates")) and bool(rec.get("tier"))
@@ -1194,10 +1194,11 @@ def fs_acceptable(rec):
             and not verify_grade.blocking_defects(rec.get("defects") or []))
 
 
-def verify_triage(project, iid, sha, provable, checked=None):
+def verify_triage(project, iid, sha, provable, rig_only=None):
     """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove. None, and it's a pass when
     fs_acceptable (accepted by fullsend), else the user's. Once per verdict, and never on one that follows a send-back
-    (fs_sent_back). checked: the gaps the model was asked about; it's accepted only when that was every one of them.
+    (fs_sent_back). rig_only: the gaps the model named as held back only by a rig the repo doesn't have (no person's call);
+    it's accepted only when that's every gap on the receipt: one unasked, unanswered or a person's keeps it the user's.
     Returns the record, or None when it no longer applies."""
     key, f = f"{project}#{iid}", STATE / "verify.json"
     with (STATE / "verify.lock").open("a+") as lock:
@@ -1208,7 +1209,7 @@ def verify_triage(project, iid, sha, provable, checked=None):
             return None
         rec["fs_triage"] = {"sha": sha, "provable": [u for u in provable if isinstance(u, str) and u.strip()], "ts": int(time.time())}
         gaps = {u for u in rec.get("unproven") or () if isinstance(u, str) and u.strip()}
-        if not rec["fs_triage"]["provable"] and gaps <= set(checked or ()) and fs_acceptable(rec):  # no gap, of all, is provable
+        if not rec["fs_triage"]["provable"] and gaps <= set(rig_only or ()) and fs_acceptable(rec):  # every gap, of all, is a rig's
             rec["accepted"] = {"by": "fullsend", "ts": int(time.time()), "was": "uncertain", "gaps": list(rec.get("unproven") or [])}
             rec["verdict"] = "pass"
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")

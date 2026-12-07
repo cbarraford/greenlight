@@ -546,7 +546,7 @@ def test_tick_triage_runs_on_the_full_send_model_and_hands_the_row_to_the_builde
 
     def fake_batch(state: Any, qs: dict[str, Any], model: Any = None, **kw: Any) -> dict[str, Any]:
         asked.append((model, [q["question"] for q in qs.values()]))
-        return {k: {"value": "gated push" in q["question"], "prob": 0.9, "provider": "haiku"} for k, q in qs.items()}
+        return {k: {"choice": "builder" if "gated push" in q["question"] else "rig", "provider": "haiku"} for k, q in qs.items()}
 
     monkeypatch.setattr(decide, "batch", fake_batch)
     r = _escalated_row(str(wt))
@@ -564,7 +564,7 @@ def test_tick_triage_runs_on_the_full_send_model_and_hands_the_row_to_the_builde
     # a model that didn't answer leaves it untriaged, for the next tick
     greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
     _uncertain()
-    monkeypatch.setattr(decide, "batch", lambda state, qs, **kw: {k: {"value": False, "prob": 0.5, "provider": "local"} for k in qs})
+    monkeypatch.setattr(decide, "batch", lambda state, qs, **kw: {k: decide.local(decide.norm_q(q)) for k, q in qs.items()})
     assert orchestrate.fullsend_triage([_escalated_row(str(wt))]) == []
     assert "fs_triage" not in greenlight.verifications()["octo/greenlight#7"]
 
@@ -584,7 +584,12 @@ def test_full_send_accepts_an_uncertain_whose_gaps_no_builder_can_prove(
     wt = tmp_path / "wt7"
     wt.mkdir()
     fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
-    monkeypatch.setattr(decide, "batch", lambda state, qs, **kw: {k: {"value": False, "prob": 0.9, "provider": "haiku"} for k in qs})
+
+    def who(state: Any, qs: dict[str, Any], **kw: Any) -> dict[str, Any]:  # the model's call on each gap, from its wording
+        assert all(q["options"] == orchestrate.TRIAGE_WHO and list(q["options"])[0] == "person" for q in qs.values())
+        return {k: {"choice": "person" if "go-ahead" in q["question"] else "rig", "provider": "haiku"} for k, q in qs.items()}
+
+    monkeypatch.setattr(decide, "batch", who)
     _graded_uncertain()
     r = _escalated_row(str(wt))
     assert orchestrate.fullsend_triage([r]) == ["triaged ws-7: 0/1 provable, accepted"]
@@ -594,12 +599,17 @@ def test_full_send_accepts_an_uncertain_whose_gaps_no_builder_can_prove(
     assert greenlight._check_verify("octo/greenlight", {"iid": 7, "sha": "abc1234567"}) is None
     assert greenlight.verify_status("octo/greenlight", 7, "def9999999")["phase"] == "verify"  # a new commit is verified again
 
-    for kw in ({"avg": 3.8}, {"unproven": ("the maintainer's sign-off on the screenshots",)}):
+    # a person's call the sign-off regex doesn't know: the model names it a person's, so it's never waived as a missing rig
+    go_ahead = "A human on the product team must give the final go-ahead on the chosen behavior before this can merge."
+    assert not greenlight.SIGNOFF_GAP_RE.search(go_ahead)
+    for kw in ({"avg": 3.8}, {"unproven": ("the maintainer's sign-off on the screenshots",)}, {"unproven": (go_ahead,)},
+               {"unproven": ("a real mic", go_ahead)}):
         greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
         _graded_uncertain(**kw)  # type: ignore[arg-type]
         r = _escalated_row(str(wt))
-        assert orchestrate.fullsend_triage([r]) == ["triaged ws-7: 0/1 provable"], kw
-        assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain" and r["next"]["owner"] == "me", kw
+        assert orchestrate.fullsend_triage([r]) == [f"triaged ws-7: 0/{len(kw.get('unproven', 'x'))} provable"], kw
+        rec = greenlight.verifications()["octo/greenlight#7"]
+        assert rec["verdict"] == "uncertain" and "accepted" not in rec and r["next"]["owner"] == "me", kw
     # more gaps than one triage call asks about: the unasked ones were never classified, so it's never accepted on triage
     greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
     _graded_uncertain(unproven=tuple(f"a real mic {i}" for i in range(orchestrate.TRIAGE_MAX)) + ("run the Python tests",))
