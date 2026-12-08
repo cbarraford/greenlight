@@ -954,6 +954,8 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 
         fs_click(ui1, False)  # the grip shows on the open log only
         h0 = fs_h(ui1)
+        bad = ui1.native_drag("dashboard", "#fs-grip", 1e20)  # refused before the press: no trap, no button left down
+        assert not bad["ok"] and "out of range" in bad["error"] and fs_h(ui1) == h0, bad
         assert ui1.native_drag("dashboard", "#fs-grip", -60)["ok"]  # its top edge up 60 points: 60 taller
         ui1.wait_for("dashboard", f"Math.abs({FS_H} - {h0 + 60}) <= 1 && !document.body.classList.contains('fsrsz')", timeout=5)
         print(f"ok  a native drag on the log's top edge resizes it ({h0} → {fs_h(ui1)} px)")

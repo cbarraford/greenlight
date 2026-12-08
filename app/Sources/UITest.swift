@@ -701,24 +701,26 @@ final class UITestServer {
     /// hardware would: synthesized events never press it. "hold": keep it pressed, for a snapshot to land mid-drag.
     private func nativeDrag(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let dy = (req["dy"] as? NSNumber)?.doubleValue ?? 0, hold = req["hold"] as? Bool ?? false
+        // a bound before the press: past Int.max the step count traps, and a huge one blocks the main thread
+        guard dy.isFinite, abs(dy) <= 10_000 else { return done(["ok": false, "error": "dy out of range (±10000)"]) }
+        func ev(_ type: NSEvent.EventType, _ at: NSPoint, _ win: NSWindow) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+        }
         func drag(_ web: WKWebView, from: NSPoint) {
             guard let win = web.window else { held = nil; UITestServer.pressed(false); return done(["ok": false, "error": "no window"]) }
-            func ev(_ type: NSEvent.EventType, _ at: NSPoint) -> NSEvent? {
-                NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
-                                   context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
-            }
             let steps = max(1, Int((abs(dy) / 4).rounded(.up)))
             var at = from
             for i in 1...steps where dy != 0 {
                 at = NSPoint(x: from.x, y: from.y - dy * Double(i) / Double(steps))  // window y runs up, the page's down
-                if let e = ev(.leftMouseDragged, at) { web.mouseDragged(with: e) }
+                if let e = ev(.leftMouseDragged, at, win) { web.mouseDragged(with: e) }
             }
             if hold {
                 held = (web, at)
             } else {
                 held = nil
                 UITestServer.pressed(false)  // first: WebKit reads the buttons as it takes the up, and one still down makes it a pointermove
-                if let up = ev(.leftMouseUp, at) { web.mouseUp(with: up) }
+                if let up = ev(.leftMouseUp, at, win) { web.mouseUp(with: up) }
             }
             done(["ok": true, "held": hold])
         }
@@ -727,10 +729,9 @@ final class UITestServer {
             guard held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
             guard let web = webView(for: target, app: app), let win = web.window else { return done(["ok": false, "error": "invalid target"]) }
             centre(of: sel, in: web, done: done) { _, p in
-                guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                                    windowNumber: win.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else {
-                    return done(["ok": false, "error": "no event"])
-                }
+                // again here: another request may have pressed while the lookup ran (drag() is synchronous, so this holds)
+                guard self.held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
+                guard let down = ev(.leftMouseDown, p, win) else { return done(["ok": false, "error": "no event"]) }
                 win.makeFirstResponder(web)
                 UITestServer.pressed(true)
                 web.mouseDown(with: down)
