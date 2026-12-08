@@ -82,7 +82,7 @@ def test_an_agents_question_outlives_its_session_and_rides_the_next_brief(monkey
     monkeypatch.setattr(orchestrate.conflict_radar, "brief_warning", lambda o: "")
     monkeypatch.setattr(orchestrate.ws_state, "brief", lambda card: "")
     b = orchestrate.brief(r, {"dispatches": []})
-    assert "A or B: split the fixes" in b and "ask it again" in b
+    assert "A or B: split the fixes" in b and "ask it again with the AskUserQuestion tool" in b and "ending your last message on the question" in b
     assert "Goal met:" in b and "id:wt-1" in b  # a free-form brief says how to retire a goal that's already true
     greenlight.remember_ask("wt-1", None)
     assert "wt-1" not in greenlight.asked()
