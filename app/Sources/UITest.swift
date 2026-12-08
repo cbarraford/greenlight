@@ -398,7 +398,7 @@ final class UITestServer {
         case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click)
             nativeClick(req, app: app, done: done)
 
-        case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space or one character) into the target's page
+        case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space, Left, Right or one character; "meta": with ⌘) into the target's page
             nativeKey(req, app: app, done: done)
 
         case "action":
@@ -684,7 +684,8 @@ final class UITestServer {
         })
     }
 
-    private static let nativeKeys: [String: (UInt16, String)] = ["tab": (48, "\t"), "escape": (53, "\u{1b}"), "return": (36, "\r"), "space": (49, " ")]
+    private static let nativeKeys: [String: (UInt16, String)] = ["tab": (48, "\t"), "escape": (53, "\u{1b}"), "return": (36, "\r"), "space": (49, " "),
+                                                                         "left": (123, "\u{F702}"), "right": (124, "\u{F703}")]
 
     private func nativeKey(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let target = req["target"] as? String ?? "dashboard", key = req["key"] as? String ?? ""
@@ -692,7 +693,8 @@ final class UITestServer {
         guard let (code, chars) = UITestServer.nativeKeys[key.lowercased()] ?? (key.count == 1 ? (0, key) : nil) else {
             return done(["ok": false, "error": "unknown key: \(key)"])
         }
-        let flags: NSEvent.ModifierFlags = (req["shift"] as? Bool ?? false) ? .shift : []
+        var flags: NSEvent.ModifierFlags = (req["shift"] as? Bool ?? false) ? .shift : []
+        if req["meta"] as? Bool ?? false { flags.insert(.command) }
         func ev(_ type: NSEvent.EventType) -> NSEvent? {
             NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
                              windowNumber: win.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
@@ -701,7 +703,7 @@ final class UITestServer {
         guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
         if win.firstResponder !== web { win.makeFirstResponder(web) }
         web.keyDown(with: down); web.keyUp(with: up)
-        done(["ok": true, "key": key, "shift": !flags.isEmpty])
+        done(["ok": true, "key": key, "shift": flags.contains(.shift), "cmd": flags.contains(.command)])
     }
 
     private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
@@ -815,7 +817,7 @@ extension UITestServer {
     }
 
     /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, or `glance`): "click:<control>@<window>"
-    /// (a mouse click on it, viewFrame; none: the window's middle, the orb), "key:<c>@<window>" (one key, or return/tab/escape/space, to whatever has
+    /// (a mouse click on it, viewFrame; none: the window's middle, the orb), "key:<c>@<window>" (one key, or return/tab/escape/space/left/right, to whatever has
     /// that window's keys) and "keys@<window>" (its page takes the keys). An error string when it can't be taken.
     private func pressMore(_ step: String, app: App) -> String? {
         guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }

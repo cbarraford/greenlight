@@ -1088,6 +1088,62 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         poke_stream(ui)
 
 
+BATCH = "batch-probe"
+
+
+def verify_batch_keys(ui1: uitest.UITestSession) -> None:
+    """The answer sheet's batch picker through real keys: → and ← move between its questions, digits pick, ⌘↵ sends nothing
+    while a question is unanswered and sends every answer at once when all are (uitest's nativeKey left/right and ⌘)."""
+    be_on(ui1, True, "up")
+    agent = {"state": "waiting", "type": "codex", "last": "Pick one", "since": int(time.time() * 1000) - 60000}
+    probe = {"name": BATCH, "path": f"/w/{BATCH}", "project": "acme/widgets", "goal": "Batch keys probe", "state": "needs", "steps": [],
+             "step": "freeform", "owner": "parked", "hidden": False, "agent": agent, "mr": None, "branch": BATCH, "built": True}
+
+    def ok(body: str) -> None:  # statements, so an IIFE (uitest's eval takes one expression)
+        r = ui1.eval("dashboard", f"(() => {{ {body}; return true }})()")
+        assert r["ok"] and r["result"] is True, f"{body[:80]}: {r}"
+
+    def step() -> int:
+        return ui1.eval("dashboard", f"bState(ui.ask[{BATCH!r}]).step")["result"]
+
+    def sent() -> list:
+        return ui1.eval("dashboard", "__sent")["result"]
+
+    try:  # the stream keeps sending frames: each one gets the probe; answers are kept, never sent to a workspace that isn't there
+        ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
+           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
+           "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
+        assert ui1.native_click("dashboard", f".acard[data-name={BATCH}] .open")["ok"]
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{BATCH!r}] && !ui.ask[{BATCH!r}].loading)", timeout=15)
+        ok(f"mc.asked({{name: {BATCH!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'A'}}, {{key: '2', label: 'B'}}], "
+           "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
+        ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)
+        time.sleep(0.5)  # past justSwapped's 400 ms
+        assert ui1.native_click("dashboard", "#ahead")["ok"] and step() == 0
+        assert ui1.key("dashboard", "right")["ok"] and step() == 1, "→ didn't move to the second question"
+        assert ui1.key("dashboard", "left")["ok"] and step() == 0, "← didn't move back to the first"
+        where = "[step(), document.activeElement && (document.activeElement.id || document.activeElement.tagName), Boolean(document.activeElement && document.activeElement.closest('.sheet'))]"
+        assert ui1.key("dashboard", "1")["ok"] and step() == 1, ui1.eval("dashboard", where.replace("step()", f"bState(ui.ask[{BATCH!r}]).step"))
+        assert ui1.key("dashboard", "return", cmd=True)["ok"]
+        time.sleep(0.4)
+        assert not sent(), f"⌘↵ sent a batch with a question unanswered: {sent()}"
+        assert ui1.key("dashboard", "2")["ok"] and step() == 2
+        assert ui1.key("dashboard", "return")["ok"]  # a plain Return on Review isn't ⌘↵
+        time.sleep(0.4)
+        assert not sent(), f"Return without ⌘ sent the batch: {sent()}"
+        assert ui1.key("dashboard", "return", cmd=True)["ok"]
+        ui1.wait_for("dashboard", "__sent.length === 1", timeout=5)
+        m = sent()[0]
+        assert m["name"] == BATCH and m.get("batch") is True, m
+        assert [a["keys"] for a in json.loads(m["text"])["answers"]] == [["1"], ["2"]], m
+        print("ok  the batch picker: → and ← step its questions, ⌘↵ waits for every answer, then sends them all at once")
+    finally:  # never an assert here: it would hide the failure that got us here
+        ui1.eval("dashboard", "(() => { if (ui.answering) closeAnswer(); if (ui.page) closePage(); "
+                 "if (window.__upd) { mc.update = __upd; post = __post } "
+                 f"mc.update({{...ui.raw, pucks: ui.raw.pucks.filter(p => p.name !== {BATCH!r})}}); return true }})()")
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -1411,6 +1467,7 @@ def main() -> None:
         verify_chat_and_inbox(ui1, shot_dir)
         verify_agent_resume(ui1)
         verify_dashboard_min_width(ui1)
+        verify_batch_keys(ui1)
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
