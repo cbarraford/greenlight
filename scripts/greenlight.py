@@ -806,10 +806,14 @@ def _repo_lifecycle(project):
 def lifecycle_source(project):
     """(file, text, source): ~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md (yours, always trusted), else the
     repo main checkout's .greenlight/lifecycle.md (only once trust.py allows it), else bundled, else default.md."""
-    names = _lifecycle_names(project)
-    if own := next((f for f in (STATE / "lifecycles" / n for n in names) if f.exists()), None):
+    if own := _own_lifecycle(project):
         return own, own.read_text(), "yours"
     return _base_source(project)
+
+
+def _own_lifecycle(project):
+    """Your own saved copy (~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md), else None."""
+    return next((f for f in (STATE / "lifecycles" / n for n in _lifecycle_names(project)) if f.exists()), None)
 
 
 def _base_source(project, repo=True):
@@ -872,13 +876,14 @@ PHASE_RE = re.compile(r"\s*Phase:\s*`(define|build|verify|review|land)`")
 SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.M)
 
 
-def lifecycle_doc(project):
+def lifecycle_doc(project, follow=True):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
     follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` /
-    `Phase:`. follows_base: the parts of your own copy taken from its base ({file, source}) instead, because you never changed them."""
+    `Phase:`. follows_base: the parts of your own copy taken from its base ({file, source}) instead, because you never changed them
+    (follow=False: your copy as saved)."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
-    if source == "yours" and (stamp := _stamp(text)):
+    if follow and source == "yours" and (stamp := _stamp(text)):
         _follow_base(project, doc, stamp)
     return doc
 
@@ -886,7 +891,7 @@ def lifecycle_doc(project):
 # your saved lifecycle remembers the base it was saved over: its kind (src: repo, bundled or default), which one (id: _base_id)
 # and one hash per part.
 # A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
-BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>]*) -->$", re.M)
+BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
 
 
@@ -912,7 +917,8 @@ def _forge_key(remote):
     import adopt  # noqa: PLC0415 - adopt imports greenlight
     remote = remote.strip()
     # git's rule without a scheme: user@host:path when a colon comes before any slash (all after it is the path, an all-digit
-    # owner too, never a port), anything else a local path; a "://" later on is one git refuses
+    # owner too, never a port; git's rare user@[host:port]:path form gets a key of its own), anything else a local path; a "://"
+    # later on is one git refuses
     if not _SCHEME_RE.match(remote):
         if "://" in remote:
             return ""
@@ -928,8 +934,8 @@ def _forge_key(remote):
 
 def _base_id(project, kind, f=None):
     """Which base: a repo playbook by its forge project (so two clones agree and another repo by the same name doesn't; its
-    main checkout when origin isn't a forge URL), None when that can't be told here (no checkout, git timed out or couldn't
-    run); else the file's name."""
+    main checkout when origin isn't a forge URL or there is none), None when that can't be told here (no checkout, git
+    failed or timed out); else the file's name."""
     if kind != "repo":
         key = Path(f or "").name
     elif not (main := repo_main(project)):
@@ -938,7 +944,8 @@ def _base_id(project, kind, f=None):
         hit = REPO_IDS.get(main)
         if not hit or time.monotonic() - hit[0] >= REPO_MAIN_TTL:
             try:
-                key = _forge_key(ade_common.git(main, "remote", "get-url", "origin")) or main
+                url = ade_common.git(main, "remote", "get-url", "origin")  # "" with no origin, or when git fails: rev-parse tells
+                key = _forge_key(url) or (main if url or ade_common.git(main, "rev-parse", "--git-dir") else "")
             except Exception:  # noqa: BLE001 - git timed out or couldn't run: unknown until REPO_MAIN_TTL is up (not 30 s a call)
                 key = ""
             hit = REPO_IDS[main] = (time.monotonic(), key)
@@ -973,16 +980,28 @@ def stamped_lifecycle_md(project, doc):
     """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE), or with the stamp it
     had while this repo's playbook can't be followed from here (_keeps_stamp). A save for another repo by the same name
     stamps the copy with that repo's base instead."""
-    md, (_, old, source) = lifecycle_md(project, doc), lifecycle_source(project)
-    f, text, kind = _base_source(project)
-    prev, bid = _stamp(old) if source == "yours" else {}, _base_id(project, kind, f)
+    md = lifecycle_md(project, doc)
+    prev = _stamp(own.read_text()) if (own := _own_lifecycle(project)) else {}
+    # a copy saved over a bundled or default lifecycle keeps that base: a playbook approved since would freeze what followed it
+    f, text, kind = _base_source(project, repo=prev.get("src") in (None, "repo"))
+    bid = _base_id(project, kind, f)
     if _keeps_stamp(project, prev, kind, bid):
         stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
-        base = _parse_lifecycle(f, text, kind)
+        base = _as_saved(project, f, text, kind)
         stamp = {"src": kind, **({"id": bid} if bid else {}), **{k: _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
+
+
+def _as_saved(project, f, text, kind):
+    """A base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only on a sign-off),
+    so a part you never changed hashes equal to its stamp; as written when it can't be saved at all."""
+    base = _parse_lifecycle(f, text, kind)
+    try:
+        return _parse_lifecycle(f, lifecycle_md(project, base), kind)
+    except ValueError:
+        return base
 
 
 def _keeps_stamp(project, prev, kind, bid):
