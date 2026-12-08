@@ -824,18 +824,36 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_play, 
     assert (_d["rules"], _d["intro"], _d["options"], _d["follows_base"]) == ("b3", "Mine.", {"solo": ""}, ["rules"]), _d
 _own.unlink()
 _play.unlink()
-# a base no save could write (a check step after merge) isn't followed, so your copy still saves; once fixed, it follows again
+# a base's steps no save could write (a check step after merge) aren't followed, so your copy still saves; its rules are, and
+# once its steps are fixed they follow again
 with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
     _bf.write_text(_v(["ci_green", "merge"], "b1"))
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
     _bf.write_text(_v(["ci_green", "merge"], "b2").replace("2. `merge` — merge.", "2. `merge` — merge.\n3. `deploy` — d. Done: `check=deploy`"))
     _d = greenlight.lifecycle_doc("acme/follow")
-    assert [s["key"] for s in _d["stages"]] == ["ci_green", "merge"] and "follows_base" not in _d, _d
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "merge"] and (_d["rules"], _d["follows_base"]) == ("b2", ["rules"]), _d
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))  # saves, keeping the stamp
     _bf.write_text(_v(["ci_green", "deploy", "merge"], "b3"))
     _d = greenlight.lifecycle_doc("acme/follow")
     assert [s["key"] for s in _d["stages"]] == ["ci_green", "deploy", "merge"] and _d["rules"] == "b3", _d
 _own.unlink()
+# a save through another repo by the same name stamps that repo's base, even one whose steps no save could write
+_ids = {"orgx/app": "idx", "orgy/app": "idy"}
+_own = greenlight.STATE / "lifecycles/app.md"
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_bf, _bf.read_text(), "repo")), \
+        mock.patch.object(greenlight, "_base_id", lambda p, k, f=None: _ids[p]):
+    _bf.write_text(_v(["ci_green", "merge"], "x1"))
+    _own.write_text(greenlight.stamped_lifecycle_md("orgx/app", {**greenlight.lifecycle_doc("orgx/app"), "intro": "Mine."}))
+    assert " id=idx " in _own.read_text()
+    _bf.write_text(_v(["merge", "ci_green"], "y1"))  # orgy's playbook: a step after merge no save could write
+    _own.write_text(greenlight.stamped_lifecycle_md("orgy/app", greenlight.lifecycle_doc("orgy/app")))
+    assert " id=idy " in _own.read_text(), _own.read_text()
+    _bf.write_text(_v(["ci_green", "qa", "merge"], "y2"))  # orgy fixes it: your steps were orgx's, so they're no part of orgy's
+    assert [s["key"] for s in greenlight.lifecycle_doc("orgy/app")["stages"]] == ["ci_green", "merge"]
+_own.unlink()
+_own = greenlight.STATE / "lifecycles/follow.md"
+_cr = _v(["ci_green", "merge"], "c1").replace("Options: `automerge`", "Options: `automerge` `milestone=a\rb`")  # a playbook's raw bytes
+assert greenlight._as_saved("acme/follow", _bf, _cr, "repo")[1] == {"options"}  # an option no save could write: the steps still are
 # a copy saved over default.md keeps following it when a bundled lifecycle for the repo ships later, and a save keeps that base
 _dflt = greenlight.ROOT / "lifecycles/default.md"
 with mock.patch.object(greenlight, "ROOT", greenlight.STATE / "skill"):

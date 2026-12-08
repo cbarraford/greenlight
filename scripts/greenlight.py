@@ -956,7 +956,7 @@ def _base_id(project, kind, f=None):
             try:
                 url = ade_common.git(main, "remote", "get-url", "origin")  # "" with no origin, or when git fails: rev-parse tells
                 key = _forge_key(url) or (main if url or ade_common.git(main, "rev-parse", "--git-dir") else "")
-            except Exception:  # noqa: BLE001 - git timed out or couldn't run: asked again after REPO_FAIL_TTL (not 30 s a call)
+            except Exception:  # noqa: BLE001 - git timed out or couldn't run: cached like an answer (see REPO_FAIL_TTL), not 30 s a call
                 key = ""
             hit = REPO_IDS[main] = (time.monotonic(), key or (hit[1] if hit else ""))  # a failure keeps the last good key
         if not (key := hit[1]):
@@ -971,7 +971,8 @@ def _part_hash(doc, k):
 def _follow_base(project, doc, stamp):
     """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
     them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
-    your approval, a bundled file is gone, or this is another repo by the same name), all stays yours."""
+    your approval, a bundled file is gone, or this is another repo by the same name), all stays yours; so does a part of the
+    base no save could write (a step lifecycle_md refuses), so your copy still saves."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
     src = stamp.get("src", "")
@@ -980,11 +981,9 @@ def _follow_base(project, doc, stamp):
     found = _kind_base(project, src)
     if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
         return  # another base: the playbook awaits your approval, or a bundled file is gone
-    base, savable = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
-    if not savable:
-        return  # a base no save could write (a step lifecycle_md refuses): your copy keeps its own text, so it still saves
+    base, refused = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
     for k in same:
-        if _part_hash(doc, k) != _part_hash(base, k):
+        if k not in refused and _part_hash(doc, k) != _part_hash(base, k):
             doc.setdefault("saved", {})[k], doc[k] = doc[k], base[k]  # saved: your file's own text of it
             doc.setdefault("follows_base", []).append(k)
     if doc.get("follows_base"):
@@ -994,29 +993,41 @@ def _follow_base(project, doc, stamp):
 def stamped_lifecycle_md(project, doc):
     """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE), or with the stamp it
     had while this repo's playbook can't be followed from here (_keeps_stamp). A save for another repo by the same name
-    stamps the copy with that repo's base instead."""
+    stamps the copy with that repo's base instead. A part of the very base it had that no save could write keeps its old
+    hash, so what you left alone follows the base's fix."""
     md = lifecycle_md(project, doc)
     prev = _stamp(own.read_text()) if (own := _own_lifecycle(project)) else {}
     # a copy saved over a bundled or default lifecycle keeps that base: one approved or shipped since would freeze what followed it
     f, text, kind = _kind_base(project, prev.get("src"))
     bid = _base_id(project, kind, f)
-    base, savable = _as_saved(project, f, text, kind)
-    if _keeps_stamp(project, prev, kind, bid) or (prev and not savable):  # a base no save could write: what you left still follows its fix
+    if _keeps_stamp(project, prev, kind, bid):
         stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
-        stamp = {"src": kind, **({"id": bid} if bid else {}), **{k: _part_hash(base, k) for k in BASE_PARTS}}
+        base, refused = _as_saved(project, f, text, kind)
+        kept = refused if (prev.get("src"), prev.get("id")) == (kind, bid) else set()
+        stamp = {"src": kind, **({"id": bid} if bid else {}),
+                 **{k: prev[k] if k in kept and k in prev else _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
 
 
 def _as_saved(project, f, text, kind):
-    """(base, savable): a base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only
-    on a sign-off), so a part you never changed hashes equal to its stamp; as written, and False, when no save could write it."""
+    """(base, refused): a base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only
+    on a sign-off), so a part you never changed hashes equal to its stamp. refused: the parts no save could write (steps
+    lifecycle_md refuses, an option holding a bare CR), kept as written."""
     base = _parse_lifecycle(f, text, kind)
+    stub = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, each checked alone
+    refused = {k for k in stub if not _writes(project, {**stub, k: base[k]})}
+    tidy = _parse_lifecycle(f, lifecycle_md(project, {**base, **{k: stub[k] for k in refused}}), kind)
+    return {**tidy, **{k: base[k] for k in refused}}, refused
+
+
+def _writes(project, doc):
     try:
-        return _parse_lifecycle(f, lifecycle_md(project, base), kind), True
+        lifecycle_md(project, doc)
     except ValueError:
-        return base, False
+        return False
+    return True
 
 
 def _keeps_stamp(project, prev, kind, bid):
