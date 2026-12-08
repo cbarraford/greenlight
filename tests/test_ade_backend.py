@@ -548,12 +548,12 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
 def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkeypatch):
     import osc
 
-    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001"):
+    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001", "mc-quit0001"):
         osc.save_session_state(sess, {"status": {"state": "done", "app": "agy"}}, home=home)
     # %45: nvim, %48: a node dev server and %51: a node REPL holding unsaved state, each named its session's agent by the
     # session's OSC sidecar (%51's Codex quit; Codex runs as node too, so only its argv tells them apart)
     agents = [{"handle": h, "agentType": t} for h, t in (("%38", "codex"), ("%40", "agy"), ("%43", "agy"), ("%45", "agy"),
-                                                         ("%48", "claude"), ("%49", "claude"), ("%51", "codex"))]
+                                                         ("%48", "claude"), ("%49", "claude"), ("%51", "codex"), ("%52", "codex"))]
     fake_trees = [
         {"id": "/repo", "path": "/repo", "repoId": "/repo", "isMainWorktree": True},
         {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False, "agents": agents},
@@ -571,6 +571,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         {"handle": "%48", "session": "mc-claude001", "cwd": "/repo.feat", "title": "npm", "at": "1", "cmd": "node"},
         {"handle": "%49", "session": "mc-claude001", "cwd": "/repo.feat", "title": "✳ Claude Code", "at": "1", "cmd": "2.1.339"},
         {"handle": "%51", "session": "mc-repl0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "951"},
+        {"handle": "%52", "session": "mc-quit0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "952"},
     ]
     fake_panes = [dict(p) for p in listed]
     # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
@@ -597,6 +598,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         now["%46"]["cwd"] = "/repo"
         now["%47"]["cmd"] = "vim"
         now["%38"]["cwd"] = "/repo/.git/wt/trash/repo.feat-1796220395"
+        procs[952] = [(954, "0:01", "node --interactive")]
 
     monkeypatch.setattr(ade_basement, "worktrees", lambda: fake_trees)
     monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: [dict(p) for p in fake_panes])
@@ -604,8 +606,10 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda path, goal: calls.append(("set_goal", path, goal)))
     monkeypatch.setattr(ade_basement, "tmux", tmux)
     # %38's login shell runs Codex under node; %51 runs a bare REPL
-    monkeypatch.setattr(ade_basement, "_kids", lambda: {1: [(938, "1:00", "-zsh"), (951, "1:00", "node --interactive")],
-                                                         938: [(939, "1:00", "node /opt/homebrew/bin/codex --yolo")]})
+    # %52's Codex quits into a node REPL during the remove: re-read before the kill, it runs on
+    procs = {1: [(938, "1:00", "-zsh"), (951, "1:00", "node --interactive"), (952, "1:00", "-zsh")],
+             938: [(939, "1:00", "node /opt/homebrew/bin/codex --yolo")], 952: [(953, "1:00", "node /opt/homebrew/bin/codex")]}
+    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: procs)
 
     # If worktrunk.remove fails, nothing is killed
     monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
@@ -625,12 +629,12 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert kills[-1] == "%38" and set(kills) == {"%38", "%39", "%40", "%49"}, kills
     # %38 was its session's last pane: the sidecar went before the kill, and every other session was checked by then
     assert at_self_kill["sidecar"] is None
-    assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01"}, at_self_kill
+    assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01", "mc-quit0001"}, at_self_kill
     assert not any(c[0] == "kill-session" for c in calls)
     assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
-                    "%47": "sh-editor01", "%48": "mc-claude001", "%51": "mc-repl0001"}
+                    "%47": "sh-editor01", "%48": "mc-claude001", "%51": "mc-repl0001", "%52": "mc-quit0001"}
     assert osc.load_session_state("mc-06498300", home=home) is None  # every pane gone: tmux ended it
-    for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001"):
+    for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001", "mc-quit0001"):
         assert osc.load_session_state(sess, home=home) is not None
 
     # Not its session's last pane (an editor stays beside it): the session lives on, and so does its sidecar

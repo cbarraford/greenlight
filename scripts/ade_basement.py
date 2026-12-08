@@ -866,10 +866,10 @@ _SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as 
 _KIDS: tuple[float, dict[int, list[tuple[int, str, str]]]] = (0.0, {})
 
 
-def _kids():
+def _kids(fresh=False):
     """pid -> [(child pid, etime, args)], read once per listing: ps costs ~60 ms, a listing checks every idle Claude pane."""
     global _KIDS
-    if time.monotonic() - _KIDS[0] > 2:
+    if fresh or time.monotonic() - _KIDS[0] > 2:
         kids: dict[int, list[tuple[int, str, str]]] = {}
         for line in external._ps("pid=,ppid=,etime=,args="):
             if len(r := line.split(None, 3)) == 4 and r[0].isdigit() and r[1].isdigit():
@@ -1153,12 +1153,12 @@ def _teardown(main, path):
 ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
 
 
-def _runs_harness(pid, h):
-    """Whether the process tree from a pane's pid down runs harness `h` (`external.agent_of` on each argv, so a
+def _runs_harness(pid, h=None, fresh=False):
+    """Whether the process tree from a pane's pid down runs harness `h`, or any agent when None (`external.agent_of` on each argv, so a
     `node …/bin/codex` counts and `node --interactive` or a dev server under a `codex/` folder doesn't). A generic `node` or
     `bun` pane is its session's agent only on that proof; a failed ps proves nothing, so the pane runs on."""
     try:
-        root, kids = int(pid), _kids()
+        root, kids = int(pid), _kids(fresh)
     except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
     args = [a for ks in kids.values() for k, _, a in ks if k == root]  # the root's own argv: _kids() maps children
@@ -1169,7 +1169,7 @@ def _runs_harness(pid, h):
                 seen.add(k)
                 args.append(a)
                 todo.append(k)
-    return any(external.agent_of(a.split()) == h for a in args)
+    return any((k := external.agent_of(a.split())) and h in (None, k) for a in args)
 
 
 def _worktree_pane_targets(path, all_panes, paths, agents):
@@ -1193,19 +1193,23 @@ def _worktree_pane_targets(path, all_panes, paths, agents):
 
 def _close_panes(targets, path, paths):
     """Kill a removed worktree's panes, never a whole session: a pane the listing missed or one opened during the remove
-    survives, and so does one that moved out of `path` or now runs something else, like an editor (re-listed first; a
-    failed listing kills nothing). tmux ends a session with its last pane; then its OSC sidecar goes too."""
-    pm = _path_map(paths)
+    survives, and so does one that moved out of `path` or now runs something else, like an editor, or a node REPL after its
+    Codex quit (re-listed first; a failed listing kills nothing). tmux ends a session with its last pane; then its OSC sidecar goes too."""
+    pm, fresh = _path_map(paths), True
     try:
-        now = {p["handle"]: (p.get("cwd") or "", p.get("cmd") or "") for p in panes()}
+        now = {p["handle"]: (p.get("cwd") or "", p.get("cmd") or "", p.get("pid")) for p in panes()}
     except Exception:  # noqa: BLE001 - can't tell where they are now: leave them
         return
     me = os.environ.get("TMUX_PANE")  # run from one of these panes, it's killed last: its kill ends this process
     for sess, handles in sorted(targets.items(), key=lambda t: any(h == me for h, _ in t[1])):
         for handle, was in sorted(handles, key=lambda hw: hw[0] == me):
-            cwd, cmd = now.get(handle, ("", ""))
+            cwd, cmd, pid = now.get(handle, ("", "", None))
             if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
                 continue
+            if last_agent.cmd({"cmd": cmd}) in ("node", "bun"):  # still an agent, by a ps read now (once per close)
+                ok, fresh = _runs_harness(pid, fresh=fresh), False
+                if not ok:
+                    continue
             if handle == me:  # its kill ends this process: when it's the session's last pane, its sidecar goes first
                 with contextlib.suppress(Exception):  # ponytail: a failed kill after this leaves its live session without
                     if tmux("list-panes", "-s", "-t", f"={sess}", "-F", "#{pane_id}").split() == [me]:  # a sidecar until its next OSC
