@@ -246,8 +246,15 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
         mock.patch.object(dash.ws_state, "load", return_value={"dispatches": [{"agent": "claude", "step": "ci_green"}]}), \
         mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"]}):
     assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"
-    with mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads", "owner": "agent"}}):
+    with mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads", "owner": "agent"}}), \
+            mock.patch.object(dash.ws_state, "record_attempt") as _ra, mock.patch.object(dash.ws_state, "retry_context", return_value="Prior attempt failed X") as _rc:
         assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"  # asked for before the verified step: still not the builder's
+        assert not _ra.called and not _rc.called  # no failed `threads` attempt on the card, and no threads failure note for the verifier
+_launches.clear()  # a full-send member's saved fix runs on the full-send model, ahead of the prompt's pick
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads"}}), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \
+        mock.patch.object(dash.fullsend, "is_member", return_value=True), mock.patch.object(dash.fullsend, "route", return_value=("claude", "claude-opus-5-5", "high")):
+    assert dash.run("ws", "", kind="threads", saved=True)["agent"] == "claude" and _launches[0][-4:] == ("--model", "claude-opus-5-5", "--effort", "high"), _launches
 assert "stack cascade" in dash._saved_prompt({**_vrow, "next": {"step": "no_conflicts", "cascade": "rebase"}}, "ws", "conflicts", "")[1]
 # --unattended: an automation's CI fix goes out under your Auto-run gate (orchestrate._fix_prompt), not "until I say so"
 _crow = {**_vrow, "next": {"step": "ci_green"}, "mr": {**_rrow["mr"], "role": "author", "pipeline": "failed"}}

@@ -2452,6 +2452,15 @@ def _saved_prompt(row, name, kind, extra, unattended=False):
     return "\n\n".join(x for x in (text, extra) if x), None
 
 
+def _attempt_step(row, kind, saved):
+    """The stage a run counts as an attempt at: the row's step, but not for an off-stage saved run (a verify during threads)."""
+    step = (row.get("next") or {}).get("step")
+    if step and saved:
+        import orchestrate  # noqa: PLC0415
+        return step if orchestrate.FIX_KIND.get(step) == kind else None
+    return step
+
+
 def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False):
     """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
     saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
@@ -2471,11 +2480,12 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         if err:
             return {"error": err}
     card_key = row.get("card") or name
-    if row and "Prior attempt failed" not in prompt:
+    if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
             prompt = f"{prompt}\n\n{note}"
-    pick = prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None
+    pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
+        prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     agent = (pick or (None,))[0] or (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]  # the prompt's own pick first
     if saved and kind == "verify" and not pick and not (row.get("next") or {}).get("agent"):  # as orchestrate.route_order
         import orchestrate  # noqa: PLC0415 - as its own verifier dispatch: a fresh verifier on another agent than the builder's
@@ -2491,7 +2501,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
         except RuntimeError as e:
             if a == order[-1] or not greenlight.LIMIT_RE.search(str(e)):
                 return {"error": str(e)[:300]}
-    if step := (row.get("next") or {}).get("step"):
+    if step := _attempt_step(row, kind, saved):
         mr_row = row.get("mr") or {}
         ws_state.record_attempt(card_key, step=step, sig=ws_state.attempt_sig(row), agent=a,
                                 source=source, kind=kind, sha=mr_row.get("sha") or "", mr_iid=mr_row.get("iid"))
