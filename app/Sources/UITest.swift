@@ -456,7 +456,7 @@ final class UITestServer {
                 app.settingsWindow.contentView?.layoutSubtreeIfNeeded()
                 let vs = controls(app.settingsHost), xs = vs.map { $0.convert($0.bounds, to: nil) }, w = app.settingsWindow.contentLayoutRect.width
                 let out = zip(vs, xs).filter { $1.minX < 0 || $1.maxX > w }.map { "\(type(of: $0)) \(Int($1.minX))…\(Int($1.maxX))" }
-                done(["ok": true, "width": Int(w), "controls": xs.count, "outside": out,
+                done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count, "outside": out,
                       "minX": Int(xs.map(\.minX).min() ?? 0), "maxX": Int(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
                 // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved

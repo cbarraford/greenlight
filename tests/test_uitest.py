@@ -740,6 +740,14 @@ SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal
 LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
 GONE_MODEL = "opencode:gone/a-saved-model-opencode-no-longer-lists-under-a-long-id"
 SAVED_NARROW_SETTINGS = ["-NSWindow Frame settings", "100 100 620 600 0 0 1024 768"]  # the frame autosave, as the old 620 minimum let it be
+CUSTOM_STAGES = """# widgets lifecycle
+
+1. `mr_open` — An MR exists for the branch.
+2. `qa` — QA passed on a long-named check. Done: `label=qa-passed-on-the-staging-cluster`
+3. `e2e` — The end-to-end suite passed. Done: `check=e2e-suite-on-every-supported-browser`
+4. `demo` — You watched a demo. Done: `signoff` Run: `python3 scripts/demo.py --record --open-when-done` Owner: `reviewers` Phase: `verify`
+5. `merge` — Mergeable.
+"""  # Repositories' detail with your own stages: their fields are the pane's widest rows
 FALLBACKS_Y = 300  # points down the Chat & voice pane to the chat model's Fallbacks rows at the minimum width
 
 
@@ -752,7 +760,8 @@ def settings_fit(ui: uitest.UITestSession, left: int, what: str) -> None:
 
 
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
-    """Issue 372: at Settings' minimum width every pane fits inside the window, and a ~60-character model name in the chat
+    """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and Repositories with your own
+    lifecycle stages), and a ~60-character model name in the chat
     model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it past the edge, light and dark."""
     assert ui1.action("openSettings", tab="General")["ok"]
     assert ui1.action("resize", window="settings", width=1000, height=720)["width"] == 1000
@@ -760,10 +769,28 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     left = ui1.action("settingsFit")["minX"]
     r = ui1.action("resize", window="settings", width=400, height=720)
     assert r["ok"] and r["width"] == SETTINGS_MIN_W, r
-    for tab in SETTINGS_PANES:
-        assert ui1.action("openSettings", tab=tab)["ok"]
+    for theme in ("light", "dark"):
+        assert ui1.action("setAppearance", to=theme)["ok"]
+        for tab in SETTINGS_PANES:
+            assert ui1.action("openSettings", tab=tab)["ok"]
+            time.sleep(0.3)
+            settings_fit(ui1, left, f"{tab} {theme}")
+    assert ui1.home
+    (ui1.home / "lifecycles").mkdir(exist_ok=True)
+    (ui1.home / "lifecycles" / "widgets.md").write_text(CUSTOM_STAGES)
+    assert ui1.action("openSettings", path="widgets")["ok"]
+    deadline = time.time() + 15  # the lifecycle loads over dash.py: the search field, then each own stage's key, requirement and done field
+    while ui1.action("settingsFit")["fields"] < 10 and time.time() < deadline:
         time.sleep(0.3)
-        settings_fit(ui1, left, tab)
+    for y in (0, 400, 800):
+        assert ui1.action("scroll", window="settings", height=y)["ok"]
+        time.sleep(0.3)
+        settings_fit(ui1, left, f"Repositories › widgets with your own stages, {y}pt down")
+        if y == 400:
+            shot = shot_dir / f"settings-repo-stages-{SETTINGS_MIN_W}.png"
+            assert ui1.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+            assert_png(shot)
+    (ui1.home / "lifecycles" / "widgets.md").unlink()
     for _ in range(40):  # the list `harness.py models` gives replaces one added while it loads
         r = ui1.action("models", text="\t".join(LONG_MODEL))
         if not r["loading"]:

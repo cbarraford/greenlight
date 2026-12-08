@@ -2060,15 +2060,24 @@ struct SettingsView: View {
         let phaseBind = Binding(get: { safeStage().phase }, set: { if i < rs.stages.count { rs.stages[i].phase = $0 } })
         let cur = safeStage(), builtin = rs.builtins[cur.key] != nil
         let badge = builtin ? "Built-in" : cur.done.hasPrefix("label=") ? "Label" : cur.done.hasPrefix("check=") ? "CI check" : "Your sign-off"
+        let moves = HStack(spacing: 0) {
+            Button { if i > 0 && i < rs.stages.count { rs.stages.swapAt(i, i - 1) } } label: { Image(ds: "chevron-up").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i == 0).accessibilityLabel("Move stage \(i + 1) up")
+            Button { if i + 1 < rs.stages.count { rs.stages.swapAt(i, i + 1) } } label: { Image(ds: "chevron-down").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i >= rs.stages.count - 1).accessibilityLabel("Move stage \(i + 1) down")
+            Button { if i < rs.stages.count && rs.stages.count > 1 { rs.stages.remove(at: i) } } label: { Image(ds: "close").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(rs.stages.count <= 1).padding(.leading, DS.Space.s8).accessibilityLabel("Remove stage \(i + 1)")
+        }.buttonStyle(.borderless).foregroundColor(sub).frame(height: 24)
+        // The fields share the row's width with nothing beside them (the buttons sit on the key's line) and give way down to a floor,
+        // so a custom stage fits Repositories' detail at Settings' minimum width (#372)
         return ruled(HStack(alignment: .top, spacing: DS.Space.s12) {
             Text("\(i + 1)").font(sys(size: DS.TypeRole.label.size).monospacedDigit()).foregroundColor(dim).frame(width: 18, alignment: .trailing).padding(.top, 5)
             VStack(alignment: .leading, spacing: DS.Space.s4) {
                 HStack(spacing: DS.Space.s8) {
                     if builtin { Text(cur.key).font(sys(size: DS.TypeRole.label.size, weight: .semibold, design: .monospaced)).foregroundColor(fg).padding(.top, 4) }
-                    else { TextField("key", text: keyBind).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 180).accessibilityLabel("Stage \(i + 1) key") }
+                    else { TextField("key", text: keyBind).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(minWidth: 60, maxWidth: 180).accessibilityLabel("Stage \(i + 1) key") }
                     Text(badge).font(sys(size: DS.TypeRole.caption.size, weight: .medium))
                         .foregroundColor(builtin ? sub : accent).padding(.horizontal, DS.Space.s8).frame(height: 20)
-                        .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(builtin ? surface : accent.opacity(0.12))).padding(.top, 2)
+                        .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(builtin ? surface : accent.opacity(0.12))).padding(.top, 2).fixedSize()
+                    Spacer(minLength: 0)
+                    moves
                 }
                 if builtin {  // `code` in the requirement reads as code; a long one opens on More
                     let long = cur.req.count > 160, open = rs.openStages.contains(cur.key)
@@ -2089,31 +2098,25 @@ struct SettingsView: View {
                         }.labelsHidden().frame(width: 150)
                         if doneBind.wrappedValue.hasPrefix("label=") {
                             TextField("label", text: Binding(get: { String(doneBind.wrappedValue.dropFirst(6)) }, set: { doneBind.wrappedValue = "label=" + $0 }))
-                                .textFieldStyle(DSField()).frame(width: 160).accessibilityLabel("Stage \(i + 1) label")
+                                .textFieldStyle(DSField()).frame(minWidth: 80, maxWidth: 160).accessibilityLabel("Stage \(i + 1) label")
                         } else if doneBind.wrappedValue.hasPrefix("check=") {
                             TextField("check name", text: Binding(get: { String(doneBind.wrappedValue.dropFirst(6)) }, set: { doneBind.wrappedValue = "check=" + $0 }))
-                                .textFieldStyle(DSField()).frame(width: 160).accessibilityLabel("Stage \(i + 1) check")
+                                .textFieldStyle(DSField()).frame(minWidth: 80, maxWidth: 160).accessibilityLabel("Stage \(i + 1) check")
                         } else {
                             TextField("Run command (optional)", text: runBind).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced))
-                                .frame(width: 200).accessibilityLabel("Stage \(i + 1) run command")
+                                .frame(minWidth: 80, maxWidth: 200).accessibilityLabel("Stage \(i + 1) run command")
                         }
                     }
                     HStack(spacing: DS.Space.s8) {
                         Picker("Owner", selection: ownerBind) {
                             Text("Default owner").tag(""); Text("Agent").tag("agent"); Text("You").tag("me"); Text("Reviewers").tag("reviewers"); Text("CI").tag("ci")
-                        }.labelsHidden().frame(width: 140)
+                        }.labelsHidden().frame(minWidth: 100, maxWidth: 140)
                         Picker("Phase", selection: phaseBind) {
                             Text("Default phase").tag(""); Text("Define").tag("define"); Text("Build").tag("build"); Text("Verify").tag("verify"); Text("Review").tag("review"); Text("Land").tag("land")
-                        }.labelsHidden().frame(width: 140)
+                        }.labelsHidden().frame(minWidth: 100, maxWidth: 140)
                     }
                 }
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 0) {
-                Button { if i > 0 && i < rs.stages.count { rs.stages.swapAt(i, i - 1) } } label: { Image(ds: "chevron-up").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i == 0).accessibilityLabel("Move stage \(i + 1) up")
-                Button { if i + 1 < rs.stages.count { rs.stages.swapAt(i, i + 1) } } label: { Image(ds: "chevron-down").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i >= rs.stages.count - 1).accessibilityLabel("Move stage \(i + 1) down")
-                Button { if i < rs.stages.count && rs.stages.count > 1 { rs.stages.remove(at: i) } } label: { Image(ds: "close").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(rs.stages.count <= 1).padding(.leading, DS.Space.s8).accessibilityLabel("Remove stage \(i + 1)")
-            }.buttonStyle(.borderless).foregroundColor(sub).frame(height: 24)
         }.padding(.leading, DS.Space.s12).padding(.trailing, DS.Space.s12).padding(.vertical, 10))
     }
 
