@@ -4316,6 +4316,114 @@ test("skewed host: outWarn avoids post-waiting false stuck and survives skew jit
   assert.equal(res.specMins, 4, "sheetSpec uses skew-adjusted waiting minutes");
 });
 
+test("trust prompt directs user to workspace terminal instead of free-text Answer box", async page => {
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0].state = "needs";
+  snap.pucks[0].why = "agent is waiting on a trust prompt: Do you trust the contents of this project?";
+  snap.pucks[0].agent = {
+    state: "waiting", type: "agy", last: "", since: Date.now() - 5000,
+    asking: {agent: "agy", kind: "trust", text: "Do you trust the contents of this project?", cmd: ""},
+  };
+  await page.evaluate(() => { __posts.length = 0 });  // SNAP's plan-a waited on a plain question: its prefetched ask isn't this one's
+  await page.evaluate(s => window.mc.update(s), snap);
+  // Agent card opens workspace (not Answer modal)
+  assert.equal(await page.textContent(".acard[data-name='plan-a'] .open"), "Open");
+  // Hover card shows Open workspace instead of Answer
+  await page.hover(".cell[data-dock='plan-a']");
+  await page.waitForSelector("#hcard .hacts button");
+  const hcBtns = await page.$$eval("#hcard .hacts button", xs => xs.map(x => x.textContent.trim()));
+  assert.deepEqual(hcBtns, ["Open workspace"]);
+  // List view shows Open workspace instead of Answer
+  await page.evaluate(() => { ui.view = "list"; renderMain() });
+  assert.equal(await page.textContent(".lrow[data-name='plan-a'] .lbtn"), "Open");
+  // Workspace page answerBox shows trust notice and NO free-text reply box or option buttons
+  await page.evaluate(() => openPage("plan-a"));
+  assert.match(await page.textContent(".needs .abox"), /trust prompt.*Do you trust the contents of this project\?.*workspace terminal/i);
+  assert.equal(await page.$("#areply"), null, "trust prompt must not render free-text textarea");
+  assert.equal(await page.$(".abox .aopts"), null, "trust prompt must not render option buttons");
+  assert.equal((await posts(page, "ask")).length, 0, "known trust prompt does not fire ask RPC");
+  // Defense in depth: even if puck lacks asking metadata and ask RPC returns kind="trust", no #areply renders
+  const snap2 = JSON.parse(JSON.stringify(SNAP));
+  snap2.pucks[0].state = "needs";
+  snap2.pucks[0].agent = {state: "waiting", type: "codex", last: "", since: Date.now() - 3000};
+  await page.evaluate(s => { closePage(); ui.ask = {}; window.mc.update(s); openAnswer("plan-a") }, snap2);
+  await page.evaluate(() => window.mc.asked({name: "plan-a", question: "Trust this folder?", kind: "trust", options: []}));
+  assert.match(await page.textContent(".sheet .abox"), /Trust this folder\?.*workspace terminal/i);
+  assert.equal(await page.$(".sheet #areply"), null, "ask kind=trust must not render free-text textarea");
+  assert.match(await page.getAttribute(".sheet", "aria-label"), /^Trust prompt on /);
+  await page.click(".sheet #ahead");  // the sheet has the keys (a click in it), then Enter: its one action, Open workspace, never a sent answer
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".sheet", {state: "detached"});
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
+  assert.equal((await posts(page, "answer")).length, 0, "Enter on a trust sheet sends nothing");
+});
+
+test("trust prompt: the hex says Open and the list row's Open button leaves its clock room", async page => {
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0].state = "needs";
+  snap.pucks[0].agent = {state: "waiting", type: "agy", last: "", since: Date.now() - 5000,
+    asking: {agent: "agy", kind: "trust", text: "Do you trust the contents of this project?", cmd: ""}};
+  await page.evaluate(s => window.mc.update(s), snap);
+  assert.equal(await page.evaluate(() => hexLabel(puckOf("plan-a")).sub), "Open");
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });  // after the page's own resize re-render (#404): one landing mid-click swaps the row out and the click is lost
+  await page.setViewportSize({width: 1200, height: 800}); await page.evaluate(() => window.__rz);
+  await page.evaluate(() => { ui.view = "list"; renderMain() });
+  const [el, btn] = await Promise.all([".lrow[data-name='plan-a'] .lag .el", ".lrow[data-name='plan-a'] .lbtn"].map(q => page.$eval(q, x => x.getBoundingClientRect().toJSON())));
+  assert.ok(el.right <= btn.left, `clock ${el.right} overlaps the button at ${btn.left}`);
+  await page.click(".lrow[data-name='plan-a'] .lbtn");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
+  assert.equal((await posts(page, "answer")).length, 0);
+});
+
+test("trust prompt: a stale picker gets no keys and the queue offers only Open workspace", async page => {
+  // An earlier two-question picker for the same workspace is still in ui.ask when a trust prompt comes up
+  const snap = JSON.parse(JSON.stringify(SNAP));
+  snap.pucks[0].state = "needs";
+  snap.pucks[0].agent = {state: "waiting", type: "claude", last: "Pick", since: Date.now() - 600000};
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.evaluate(() => window.mc.asked({name: "plan-a", question: "Pick", kind: "menu", options: [{key: "1", label: "Old A"}, {key: "2", label: "Old B"}],
+    questions: [{header: "Q1", question: "First?", options: ["A", "B"]}, {header: "Q2", question: "Second?", options: ["C", "D"]}]}));
+  snap.pucks[0].agent = {state: "waiting", type: "claude", last: "", since: Date.now() - 60000,
+    asking: {agent: "claude", kind: "trust", text: "Do you trust the files in this folder?", cmd: ""}};
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.evaluate(() => { __posts.length = 0; openAnswer("plan-a"); ui.answerAt = 0 });
+  await page.click(".sheet #ahead");
+  await page.evaluate(() => { ui.answerAt = 0 });
+  for (const k of ["1", "ArrowRight", "ArrowRight", "2", "ArrowLeft", "Meta+Enter"]) await page.keyboard.press(k);
+  assert.equal((await posts(page, "answer")).length, 0, "digits, arrows and ⌘↵ on a trust sheet send nothing");
+  assert.deepEqual(await page.$$eval(".sheet button", xs => xs.filter(x => x.textContent.trim() === "Open workspace").map(x => x.id)), ["atrust"],
+    "one Open workspace on a trust sheet: its body's");
+  assert.deepEqual(await page.evaluate(() => { const b = ui.ask["plan-a"].b || {}; return [b.step || 0, Object.keys(b.picks || {}).length] }), [0, 0],
+    "←/→ never step the stale batch, digits never pick in it");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".sheet", {state: "detached"});
+  // The decision queue: the trust item has no reply box and no stale options, only Open workspace, and stays queued
+  await page.evaluate(() => dqOpen());
+  await page.waitForSelector("#dq .dqsel");
+  assert.equal(await page.$("#dq .dqsel #dq-reply"), null, "a trust item has no reply box");
+  const btns = await page.$$eval("#dq .dqsel .dqa button", xs => xs.map(x => x.innerText.replace(/\s+/g, " ").trim()));
+  assert.ok(btns.length === 1 && /Open workspace/.test(btns[0]), `only Open workspace, got ${JSON.stringify(btns)}`);
+  assert.match(await page.textContent("#dq .dqsel"), /trust prompt/);
+  assert.doesNotMatch(await page.textContent("#dq .dqft"), /reply/, "the footer offers no R reply on a trust item");
+  await page.keyboard.press("1");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-a");
+  assert.equal((await posts(page, "answer")).length, 0);
+  assert.ok(await page.evaluate(() => dqItems().some(i => i.key === "w:plan-a")), "the trust item stays in the queue");
+  // A trust verdict known only from the ask reply ends with that wait: the agent's next question gets its reply box back
+  await page.evaluate(() => { closePage(); dqClose() });
+  snap.pucks[0].agent = {state: "waiting", type: "codex", last: "", since: Date.now() - 30000};
+  await page.evaluate(s => { ui.ask = {}; window.mc.update(s); openAnswer("plan-a") }, snap);
+  await page.evaluate(() => window.mc.asked({name: "plan-a", question: "Trust this folder?", kind: "trust", options: []}));
+  assert.ok(await page.evaluate(() => trustSheet(puckOf("plan-a"))));
+  await page.keyboard.press("Escape");
+  snap.pucks[0].agent = {state: "waiting", type: "codex", last: "Which file?", since: Date.now() - 1000};
+  await page.evaluate(s => { __posts.length = 0; window.mc.update(s) }, snap);
+  assert.equal(await page.evaluate(() => trustSheet(puckOf("plan-a"))), false, "a cached trust reply doesn't outlive its wait");
+  await page.evaluate(() => dqOpen());
+  await page.waitForSelector("#dq .dqsel #dq-reply");
+  assert.match(await page.textContent("#dq .dqft"), /reply/, "a question's item keeps its R reply hint");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

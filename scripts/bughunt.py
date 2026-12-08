@@ -31,6 +31,7 @@ import platform
 import plistlib
 import random
 import re
+import secrets
 import shlex
 import shutil
 import statistics
@@ -3048,37 +3049,64 @@ def _verify_llm_repro_steps(
     return True, str(trace_p), verify_fp
 
 
+def _mark_own_worktree(wt_dir: Path, repo_dir: Path, src_ref: str) -> None:
+    """Mark a temp worktree cut from `src_ref` in `repo_dir`: own only when that source is; an untrusted source (review,
+    fork or flagged branch, a foreign ref, a detached HEAD) keeps its verdict on the copy, so no agent gets session trust
+    for the same commits. Raises OSError when the untrusted flag can't be written (the caller removes the worktree)."""
+    if not harness or not hasattr(harness, "mark_own_worktree"):
+        return
+    repo = str(repo_dir)
+    if harness.is_untrusted_create(repo, "", base=src_ref) or (src_ref == "HEAD" and harness.is_untrusted_checkout(repo)):
+        harness.mark_untrusted_worktree(str(wt_dir))
+    else:
+        harness.mark_own_worktree(str(wt_dir))
+
+
+def _remove_own_worktree(repo_dir: Path, wt_dir: Path) -> bool:
+    snap = harness.worktree_snapshot(str(wt_dir)) if harness and hasattr(harness, "worktree_snapshot") else None
+    rm_ok = False
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        rm = subprocess.run(
+            ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)],
+            capture_output=True, timeout=30,
+        )
+        rm_ok = rm.returncode == 0
+    shutil.rmtree(wt_dir, ignore_errors=True)
+    if harness and hasattr(harness, "unmark_own_worktree"):
+        harness.unmark_own_worktree(str(wt_dir), snapshot=snap)
+    return rm_ok
+
+
 @contextlib.contextmanager
 def _detached_explore_worktree(repo_dir: Path):
-    """Create a detached temporary git worktree for Track B so exploration can never dirty `repo_dir`."""
+    """Create a temporary named-branch git worktree for Track B so exploration can never dirty `repo_dir`."""
     explore_wt = Path(tempfile.mkdtemp(prefix="gl-bughunt-wt-explore-"))
     shutil.rmtree(explore_wt, ignore_errors=True)
+    branch = f"bughunt/explore-{os.getpid()}-{secrets.token_hex(4)}"
     added = False
     try:
         cp = subprocess.run(
-            ["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(explore_wt), "HEAD"],
+            ["git", "-C", str(repo_dir), "worktree", "add", "-b", branch, str(explore_wt), "HEAD"],
             capture_output=True, text=True, timeout=60,
         )
         if cp.returncode != 0:
             err = (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()
             raise RuntimeError(f"git worktree add failed: {err[:200]}")
         added = True
+        _mark_own_worktree(explore_wt, repo_dir, "HEAD")
         yield explore_wt
     finally:
-        rm_ok = False
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            rm = subprocess.run(
-                ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(explore_wt)],
-                capture_output=True, timeout=30,
-            )
-            rm_ok = rm.returncode == 0
-        shutil.rmtree(explore_wt, ignore_errors=True)
+        rm_ok = _remove_own_worktree(repo_dir, explore_wt)
+        # Prune first: git refuses to delete a branch a registered (even missing) worktree still has checked out.
         if not added or not rm_ok:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
                     ["git", "-C", str(repo_dir), "worktree", "prune"],
                     capture_output=True, timeout=30,
                 )
+        if added:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["git", "-C", str(repo_dir), "branch", "-D", "--", branch], capture_output=True, timeout=30)
 
 
 def _build_llm_findings(
@@ -3955,6 +3983,11 @@ def patch_and_open_draft_pr(
         if add.returncode != 0:
             result["status"], result["note"] = "failed", f"git worktree add failed: {add.stderr.strip()}"
             return result
+        try:
+            _mark_own_worktree(wt_dir, repo_dir, base_ref)
+        except OSError as e:
+            result["status"], result["note"] = "failed", f"couldn't keep the untrusted verdict on {branch}: {e}"
+            return result
 
         local_replay = f"python3 scripts/bughunt.py replay {finding['trace_path']}" if finding.get("trace_path") else str(finding.get("repro_cmd") or "See details below")
         patch_add_dirs = [Path(finding["trace_path"]).parent] if finding.get("trace_path") else None
@@ -4027,19 +4060,16 @@ def patch_and_open_draft_pr(
 
 
 def _remove_patch_worktree(repo_dir: Path, wt_dir: Path, branch: str) -> None:
-    """Drop the fix worktree, its registration and its local branch, even when the agent broke its `.git` file.
+    """Drop the fix worktree, its registration, its trust mark and its local branch, even when the agent broke its `.git` file.
 
     A leftover registration makes the next `worktree add -B` for the same finding fail ("already used by worktree").
     The branch is safe to delete: an opened PR's commits are already on the remote, and failed attempts are discarded.
     """
-    def git(*args: str) -> int | None:
+    def git(*args: str) -> None:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            return subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, timeout=30).returncode
-        return None
+            subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, timeout=30)
 
-    rm_rc = git("worktree", "remove", "--force", str(wt_dir))
-    shutil.rmtree(wt_dir, ignore_errors=True)
-    if rm_rc != 0:
+    if not _remove_own_worktree(repo_dir, wt_dir):  # removes the directory and unmarks its trust either way
         git("worktree", "prune")  # only clears the registration once the directory is gone
     git("branch", "-D", branch)  # fails while still registered, so it goes last
 
