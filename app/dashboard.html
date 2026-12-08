@@ -4331,7 +4331,8 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
 function syncToast(){
   const d = ui.task.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
   if (!key) { if (old) old.remove(); return }
-  const place = el => { const m = document.getElementById("main").getBoundingClientRect(); el.style.bottom = `${innerHeight - m.bottom + 12}px`; el.style.left = `${m.left + m.width / 2}px` };
+  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), mid = m.left + m.width / 2; el.style.bottom = `${innerHeight - m.bottom + 12}px`; el.style.left = `${mid}px`;
+    el.style.maxWidth = `min(560px, ${2 * Math.min(mid, innerWidth - mid) - 32}px)` };  // centred on the map, 16px clear of both window edges: the parked rail moves the centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();
   const t = toastEl(); if (!t) return;

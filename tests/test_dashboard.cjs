@@ -1150,6 +1150,15 @@ test("full send: ⌘-click on a hex hands it to Chief without opening it, says s
   assert.deepEqual((await posts(page, "fullsend")).slice(1).map(m => [m.op, m.name]), [["on", "s-1"], ["on", "s-2"], ["on", "s-3"]]);
   assert.match(await page.textContent(".toast"), /Sent to Full send.*3 workspaces/);
 });
+test("full send: at a 480px page with the parked rail out, the ⌘-click toast stays inside the window (#419)", async page => {
+  await page.setViewportSize({width: 480, height: 640});
+  const long = "ws-payments-" + "long-name-".repeat(4);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck(long, "Ship it", "working"), {...puck("parked-one", "Later", "working"), hidden: true}]);
+  assert.ok(await page.evaluate(() => document.body.matches(".haspark")), "the parked rail isn't out");
+  await page.click(`#main [data-name='${long}'] .lmain`, {modifiers: ["Meta"]});
+  const r = await page.evaluate(() => { const b = document.querySelector(".toast").getBoundingClientRect(); return [b.left, b.right, innerWidth] });
+  assert.ok(r[0] >= 0 && r[1] <= r[2], `the toast runs past the window: ${r}`);
+});
 test("full send: a double ⌘-click sends only the hex aimed at, not the neighbour that slides under the pointer (#419)", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["ws-a", "ws-b", "ws-c", "ws-d", "ws-e", "ws-f"].map((n, i) => ({...puck(n, n, "working"), step: "s" + i})));  // a step each: no stack
   const box = await page.locator("#main .cell[data-name='ws-a']").boundingBox();
