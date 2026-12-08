@@ -1324,7 +1324,31 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   await page.keyboard.press("Tab");
   assert.ok(await page.evaluate(() => $("card").contains(document.activeElement)), "Tab after the pressed Merge lands back in the card");
   await page.keyboard.press("Escape"); assert.equal(await page.$eval("#card", c => c.hidden), true);
-});
+  // the card's own menus (review ▾, Copy ▾): ↓ / ↑ and Tab walk every item, Esc goes back to the ▾ that opened it, the card still up
+  await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "rv", path: "/w/rv", branch: "rv", main: false, agent: "done",
+    state: "needs", puck: "rv", mr: {ref: "!58", state: "opened", web_url: "https://gl/mr/58"}, moves: [{kind: "review", prompt: "rv", own: true, repo: "greenlight"}]}]}));
+  const rv = page.locator(".ws", {hasText: "rv"}).first(); await rv.focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  for (let i = 0; i < 20 && !await page.evaluate(() => document.activeElement?.matches(".rv .mn")); i++) await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter"); await page.waitForSelector("#menu:not([hidden])");
+  const items = await page.$$eval("#menu button:not(:disabled)", b => b.map(x => x.textContent)), on = () => page.evaluate(() => document.activeElement.textContent);
+  assert.ok(items.length >= 2, `the review menu's items: ${items}`);
+  assert.equal(await on(), items[0], "the menu opens on its first item");
+  await page.keyboard.press("ArrowDown"); assert.equal(await on(), items[1], "↓ reaches the next item");
+  await page.keyboard.press("ArrowUp"); assert.equal(await on(), items[0], "↑ goes back");
+  await page.keyboard.press("Tab"); assert.equal(await on(), items[1], "so does Tab");
+  await page.keyboard.press("ArrowUp"); await page.keyboard.press("ArrowUp"); assert.equal(await on(), items[items.length - 1], "and wraps");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#menu", m => m.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement.matches("#card .rv .mn")), true, "Esc in the menu goes back to its ▾, the card still up");
+  await page.keyboard.press("Escape"); assert.ok(await rv.evaluate(r => r === document.activeElement), "then Esc to the row");
+  // a later card the row didn't open (a host's, on hover) doesn't send the keys back to that old row
+  await page.evaluate(() => cur.focus.t.focus());
+  await page.locator("#tree .hchip").first().hover(); await page.waitForSelector("#card[data-kind=host]:not([hidden])");
+  await page.click("#card"); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => $("card").contains(document.activeElement)), false, "a host card has no actions: Tab isn't caught in it");
+  await page.keyboard.press("Escape");
+  assert.equal(await rv.evaluate(r => r === document.activeElement), false, "Esc on the host card: not to the old row");
+}, "?hosts=" + encodeURIComponent(JSON.stringify(["mini"])));  // a host chip to hover
 
 test("workspace card Connect: a new tab resumes the agent's session ID, or attaches its live Basement session", async page => {
   const row = n => page.locator(".ws", {hasText: n}).first(), open = async () => { await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
