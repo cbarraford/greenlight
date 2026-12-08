@@ -2372,7 +2372,7 @@ function renderFsBox(){  // the drop box left of the orb: at rest a way into the
   if (b._sig === sig) return;
   b._sig = sig;
   const who = dr && (dr.it.members ? `${dr.it.members.length} workspaces` : dr.it.name);
-  b.title = dr ? "" : "Open Full send. Drag a workspace here to hand it to Chief";
+  b.title = dr ? "" : "Open Full send. Drag a workspace here, or ⌘-click it, to hand it to Chief";
   b.replaceChildren(icon("bolt", 16, "fsbi"), dr ? h("span", {class: "fsbt"}, h("b", {}, `Drop to hand ${who} to Chief`))
     : h("span", {class: "fsbt"}, h("b", {}, "Full send"), h("span", {class: "fsbm"}, `${ps.length} driving` + (merged ? ` · ${merged} merged today` : ""))));
 }
@@ -4331,12 +4331,13 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
 function syncToast(){
   const d = ui.task.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
   if (!key) { if (old) old.remove(); return }
-  const place = el => { const m = document.getElementById("main").getBoundingClientRect(); el.style.bottom = `${innerHeight - m.bottom + 12}px`; el.style.left = `${m.left + m.width / 2}px` };
+  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = el.offsetWidth / 2; el.style.bottom = `${innerHeight - m.bottom + 12}px`;
+    el.style.left = `${Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half)}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();
   const t = toastEl(); if (!t) return;
   if (old) t.style.animation = "none";
-  t._toastKey = key; place(t); document.body.append(t);  // floats at the map's foot
+  t._toastKey = key; document.body.append(t); place(t);  // floats at the map's foot; placed once in, where its width is known
 }
 function kickSuggest(name){
   const st = name && ui.ask[name];
@@ -4724,7 +4725,7 @@ const DOCK_R = 22, PARK_R = 22;  // 44px hexes in 60-64px columns; a drop lands 
 ui.dock = []; ui.dk = {};  // dock: [{key, item}] in the chat's context; dk: name -> draggable item from the last render
 function dockable(it){ ui.dk[it.name] = it; return it.name }
 const inDock = p => ui.dock.some(d => d.key === p.name || (d.item.members || []).some(m => m.name === p.name));  // itself, or in a docked stack
-function dockToggle(it){  // ⌘-click a hex or stack: into the chat's context, or out again
+function dockToggle(it){  // ⌘⌥-click a hex or stack: into the chat's context, or out again
   ui.dock = ui.dock.some(d => d.key === it.name) ? ui.dock.filter(d => d.key !== it.name) : [...ui.dock, {key: it.name, item: it}];
   dockSync();
 }
@@ -4915,7 +4916,16 @@ function settle(snap){  // after mc.update: the hexes whose fresh state has land
   }
   if (Object.values(ui.acting).some(a => a.done)) rescanFor();  // a scan already running when it answered may predate it: one more
 }
-document.addEventListener("click", e => { const el = e.metaKey && e.target.closest && e.target.closest("[data-dock]"), it = el && ui.dk[el.dataset.dock]; if (it) { e.preventDefault(); e.stopPropagation(); dockToggle(it) } }, true);
+document.addEventListener("click", e => {  // on a board hex, stack or row: ⌘-click hands it to Chief (Full send), ⌘⌥-click puts it in the chat's context or takes it out
+  const el = e.metaKey && !e.shiftKey && !e.ctrlKey && e.target.closest && e.target.closest("[data-dock]"), it = el && ui.dk[el.dataset.dock];
+  if (!it || el.contains(e.target.closest("a,button"))) return;  // a row's own button (Answer, the next step) keeps its click
+  e.preventDefault(); e.stopPropagation();
+  if (e.altKey) return dockToggle(it);
+  if (e.detail > 1) return;  // a double-click's second: the first already sent it, and what's under the pointer now is a neighbour that slid in
+  const names = (it.members || [it]).map(p => p.name);  // a stack: every member, as a drop on the Full send box
+  fullSend(names, true);
+  note("Sent to Full send", `${it.members ? `${names.length} workspaces` : it.name}: Chief drives it to merge. Return it from Full send.`);
+}, true);
 
 /* ---------- New task: describe it, attach files, pick the project; a fresh workspace and its agent start on it at once ---------- */
 ui.task = {sheet: null, repos: null, busy: false, err: "", done: null, fresh: null, t: 0, ask: null, pending: null};  // ask: preflight's questions on the goal ({qs, ans, p}), before it starts
@@ -5396,6 +5406,7 @@ function kdialog(label, body, foot, opts = {}){
 }
 const KEYS = [
   ["J  K  ↓  ↑", "Move between workspaces"], ["↵", "Open the workspace's page"], ["B", "Open it in Basement"], ["A", "Answer its waiting agent"],
+  ["⌘-click", "Send it to Full send"], ["⌘⌥-click", "Add it to chat, or take it out"],
   ["G", "Edit its goal"], ["N", "New task"], ["esc", "Clear the focus, close a dialog"], ["?", "These shortcuts"]];
 function keysSheet(){
   if (document.querySelector(".kdlg")) return;

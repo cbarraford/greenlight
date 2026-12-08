@@ -355,15 +355,19 @@ test("toast: the dismiss button closes it", async page => {
   assert.equal(await page.$(".toast"), null);
 });
 
-test("Basement: a page's button sends B1 that worktree; ⌘-click on a hex docks it into chat context; no console is left", async page => {
+test("Basement: a page's button sends B1 that worktree; ⌘⌥-click on a hex docks it into chat context, again takes it out; no console is left", async page => {
   assert.equal(await page.$("#con"), null);
   await page.evaluate(() => openPage("plan-a"));
   await page.click("#bar button:has-text('Basement')");
   await page.evaluate(() => closePage());
-  await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta"]});
+  await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta", "Alt"]});
   assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/plan-a"]);
   const ctx = (await posts(page, "context")).pop();
-  assert.ok(ctx && ctx.items.some(i => i.key === "plan-b"), "⌘-click on a hex docks it in chat context");
+  assert.ok(ctx && ctx.items.some(i => i.key === "plan-b"), "⌘⌥-click on a hex docks it in chat context");
+  assert.equal(await page.evaluate(() => ui.page), null, "⌘⌥-click opened the page");
+  assert.deepEqual(await posts(page, "fullsend"), [], "⌘⌥-click handed it to Chief");
+  await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta", "Alt"]});
+  assert.deepEqual((await posts(page, "context")).pop().items, [], "a second ⌘⌥-click takes it out again");
 });
 
 test("hover card button: greyed \"Please wait…\" until the step is written, then says it and runs it; none while the agent works or waits", async page => {
@@ -1128,6 +1132,66 @@ test("full send: a List row drops on the box too", async page => {
   await page.mouse.up();
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-a"}]);
   assert.equal(await page.locator(".lrow[data-name='plan-a']").count(), 0);
+});
+test("full send: ⌘-click on a hex hands it to Chief without opening it, says so, and ⌘⌥ on a stack docks it whole (#419)", async page => {
+  await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta"]});
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
+  assert.equal(await page.evaluate(() => ui.page), null, "⌘-click opened the page");
+  assert.deepEqual(await posts(page, "context"), [], "⌘-click docked it");
+  assert.match(await page.textContent(".toast"), /Sent to Full send.*plan-b/, "no word on where it went");
+  await page.click(".toast button[aria-label='Dismiss']");
+  // a stack: ⌘⌥ docks it as one item, ⌘ sends every member
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["s-1", "s-2", "s-3"].map(n => puck(n, n, "working")));
+  await page.click("#main .fan .hub", {modifiers: ["Meta", "Alt"]});
+  assert.deepEqual((await posts(page, "context")).pop().items.map(i => i.mrs), [3], "the stack docked as one item");
+  assert.equal(await page.evaluate(() => ui.drill || null), null, "⌘⌥-click drilled into the stack");
+  await page.click("#main .fan .hub", {modifiers: ["Meta"]});
+  assert.deepEqual((await posts(page, "fullsend")).slice(1).map(m => [m.op, m.name]), [["on", "s-1"], ["on", "s-2"], ["on", "s-3"]]);
+  assert.match(await page.textContent(".toast"), /Sent to Full send.*3 workspaces/);
+});
+test("full send: at a 480px page with the parked rail out, the ⌘-click toast stays inside the window, its line whole (#419)", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 480, height: 640}); await page.evaluate(() => window.__rz);  // wait out the 60 ms resize re-render before clicking (#404)
+  const name = "ws-payments-09";
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck(name, "Ship it", "working"), {...puck("parked-one", "Later", "working"), hidden: true}]);
+  assert.ok(await page.evaluate(() => document.body.matches(".haspark")), "the parked rail isn't out");
+  await page.click(`#main [data-name='${name}'] .lmain`, {modifiers: ["Meta"]});
+  const [l, r, vw, cut] = await page.evaluate(() => { const t = document.querySelector(".toast"), b = t.getBoundingClientRect(), s = t.querySelector(".tmsg>span");
+    return [b.left, b.right, innerWidth, s.scrollWidth > s.clientWidth] });
+  assert.ok(l >= 16 && r <= vw - 16, `the toast runs past the window: ${l}–${r} in ${vw}`);
+  assert.equal(cut, false, "the toast's line is cut off: the toast was squeezed to the map's width");
+});
+test("full send: a double ⌘-click sends only the hex aimed at, not the neighbour that slides under the pointer (#419)", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["ws-a", "ws-b", "ws-c", "ws-d", "ws-e", "ws-f"].map((n, i) => ({...puck(n, n, "working"), step: "s" + i})));  // a step each: no stack
+  const box = await page.locator("#main .cell[data-name='ws-a']").boundingBox();
+  await page.keyboard.down("Meta"); await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, {clickCount: 2}); await page.keyboard.up("Meta");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => m.name), ["ws-a"]);
+  assert.equal(await page.evaluate(() => ui.page), null, "the second click opened a neighbour's page");
+});
+test("full send: ⌘⇧-click doesn't trigger Full send, and a rapid double ⌘⌥-click still toggles the dock (#419)", async page => {
+  await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta", "Shift"]});
+  assert.deepEqual(await posts(page, "fullsend"), [], "⌘⇧-click handed it to Chief");
+  assert.deepEqual(await posts(page, "context"), [], "⌘⇧-click docked it");
+  await page.evaluate(() => ui.page && closePage());
+  const box = await page.locator("#main .cell[data-name='plan-b']").boundingBox();
+  await page.keyboard.down("Meta"); await page.keyboard.down("Alt");
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, {clickCount: 2});
+  await page.keyboard.up("Alt"); await page.keyboard.up("Meta");
+  const ctx = await posts(page, "context");
+  assert.equal(ctx.length, 2, "rapid double ⌘⌥-click swallowed the second toggle");
+  assert.deepEqual(ctx[0].items.map(i => i.key), ["plan-b"]);
+  assert.deepEqual(ctx[1].items, [], "the second click didn't take it back out");
+  assert.deepEqual(await posts(page, "fullsend"), [], "⌘⌥-click handed it to Chief");
+});
+test("full send: ⌘-click on a List row hands it over, but its own button keeps its click (#419)", async page => {
+  await page.click("#bar .seg button:has-text('List')");
+  await page.click(".lrow[data-name='plan-a'] .lbtn", {modifiers: ["Meta"]});
+  assert.deepEqual(await posts(page, "fullsend"), [], "⌘-click on the row's Answer handed it to Chief");
+  await page.keyboard.press("Escape");
+  await page.click(".lrow[data-name='plan-b'] .lmain", {modifiers: ["Meta"]});
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
+  assert.equal(await page.locator(".lrow[data-name='plan-b']").count(), 0);
 });
 test("full send: the row's return button gives it back; the app's answer keeps it on the board, and a failure puts it back", async page => {
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, fsSnap());
