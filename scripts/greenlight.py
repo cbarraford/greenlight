@@ -895,17 +895,23 @@ def _stamp(text):
     return dict(x.split("=", 1) for x in m[1].split() if "=" in x) if m else {}
 
 
-REPO_IDS: dict[str, tuple[float, str]] = {}  # main checkout -> (when, its forge project, "" unknown): _base_id's, kept as REPO_MAIN's
+REPO_IDS: dict[str, tuple[float, str]] = {}  # main checkout -> (when, its forge project or checkout; "" git couldn't tell)
+
+
+SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}  # SSH over port 443: the forge's own host
 
 
 def _forge_key(remote):
     """A remote's host/path however it's written (adopt.parse_remote), its host lowercased (a path's case can matter); "" when
     it names no host (a local or relative path). GitHub's and GitLab's SSH-over-443 hosts are their forge's."""
     import adopt  # noqa: PLC0415 - adopt imports greenlight
-    if "://" not in remote:  # scp-style user@host:path: what follows the colon is the path, all digits or not (never a port)
-        remote = re.sub(r"^([^/:]+):", r"\1/", remote.strip(), count=1)
+    if "://" not in remote:  # git's rule: user@host:path when a colon comes before any slash (all after it is the path,
+        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote.strip(), count=1)  # an all-digit owner too), else a local path
+        if not scp:
+            return ""
     host, path = adopt.parse_remote(remote)
-    return f"{host.lower().removeprefix('ssh.').removeprefix('altssh.')}/{path}" if host and not host.startswith(".") else ""
+    host = (host or "").lower()
+    return f"{SSH_443_HOSTS.get(host, host)}/{path}" if host else ""
 
 
 def _base_id(project, kind, f=None):
@@ -921,7 +927,7 @@ def _base_id(project, kind, f=None):
         if not hit or time.monotonic() - hit[0] >= REPO_MAIN_TTL:
             try:
                 key = _forge_key(ade_common.git(main, "remote", "get-url", "origin")) or main
-            except Exception:  # noqa: BLE001 - git timed out or couldn't run: unknown, for as long (no 30 s wait per call)
+            except Exception:  # noqa: BLE001 - git timed out or couldn't run: unknown until REPO_MAIN_TTL is up (not 30 s a call)
                 key = ""
             hit = REPO_IDS[main] = (time.monotonic(), key)
         if not (key := hit[1]):
@@ -941,7 +947,7 @@ def _follow_base(project, doc, stamp):
         return  # you changed every part: the base needn't even be read
     found = _base_source(project, repo=stamp.get("src") == "repo")
     if found[2] != stamp.get("src") or not (bid := _base_id(project, found[2], found[0])) or stamp.get("id") != bid:
-        return  # another base, or one this process can't tell (a stamp saved without its id included)
+        return  # another base, or one that can't be told apart: no id here now, or none in the stamp
     base = _parse_lifecycle(*found)
     for k in same:
         if _part_hash(doc, k) != _part_hash(base, k):
@@ -969,8 +975,8 @@ def stamped_lifecycle_md(project, doc):
 
 def _keeps_stamp(project, prev, kind, bid):
     """A save keeps a src=repo stamp while that playbook can't be followed from here: it awaits your approval (the base is
-    no repo's now), or which repo this is can't be told (no checkout, git timed out). What you saw and saved then is your copy's
-    own text, unfollowed: a part you left alone still matches the stamp and follows the playbook again later."""
+    no repo's now), or which repo this is can't be told (no checkout, git timed out or couldn't run). What you saw and saved
+    then is your copy's own text, unfollowed: a part you left alone still matches the stamp and follows the playbook later."""
     if prev.get("src") != "repo":
         return False
     if kind == "repo":
