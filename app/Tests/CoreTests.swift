@@ -1973,6 +1973,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("pane: a live agent session attaches read-write, with our tmux options, outside an inherited tmux client",
           attach.contains("unset TMUX; printf") && attach.contains("new-session -A -s 'mc-agent'")
           && attach.contains("set -g status off") && !attach.contains("attach -r"))
+    check("pane: a plain shell cds itself into the folder, as tmux skips -c once its server's own cwd is gone",
+          attach.hasSuffix(" " + shellQuote("cd '") + "\"$PWD\"" + shellQuote("' 2>/dev/null || cd; ") + shellQuote("exec $SHELL -l")))
     check("pane: closing a tab ends its own tmux session, never an agent's it attached (keep) nor one another pane shows",
           App.closeEnds(["cmd": "close"], session: "mc-shell", held: { _ in false })
           && !App.closeEnds(["cmd": "close", "keep": true], session: "mc-agent", held: { _ in false })
