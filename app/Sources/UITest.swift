@@ -551,10 +551,11 @@ final class UITestServer {
                 done(["ok": true, "visible": app.palettePanel?.isVisible == true, "query": app.paletteModel.query,
                       "scope": app.paletteModel.scope.rawValue, "items": app.paletteModel.allItems.map { $0.id },
                       "selected": app.paletteModel.selectedItem?.item.id ?? "", "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
-            case "notificationPane":  // the notification delegate's captured pane/window payload, without posting an OS banner
-                guard let wid = req["wid"] as? Int, let number = req["windowNumber"] as? Int, let pane = req["pane"] as? Int, let ws = req["ws"] as? String
-                else { return done(["ok": false, "error": "missing pane payload"]) }
-                app.toPane(wid: wid, windowNumber: number, pane: pane, ws: ws, session: req["session"] as? String ?? "")
+            case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
+                done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
+            case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
+                guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
+                app.bannerClicked(info)
                 done(["ok": true])
             case "closePalette":
                 (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.palette", [false])
@@ -575,6 +576,12 @@ final class UITestServer {
                       v.isFinite else { return done(["ok": false, "error": "textSize needs --to 11…17"]) }
                 app.greenlight.restyle { fontSize = min(textSizes.upperBound, max(textSizes.lowerBound, v.rounded())) }
                 done(["ok": true, "size": fontSize])
+            case "restyle":  // [--accent <id>] [--codeFont <name>]: Settings › Accent's swatch and Code font's pick, as their own setters (Core.restyle)
+                app.greenlight.restyle {
+                    if let a = req["accent"] as? String, accents.contains(where: { $0.id == a }) { accentName = a }
+                    if let f = req["codeFont"] as? String, !f.isEmpty { codeFont = f }
+                }
+                done(["ok": true, "accent": accentSet.id, "codeFont": codeFont])
             case "openWorkspace":
                 guard let path = req["path"] as? String else { return done(["ok": false, "error": "missing path"]) }
                 app.toWorkspace(path)

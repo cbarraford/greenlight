@@ -2810,7 +2810,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             l?.web.callJS("window.mc && mc.openPage", [name])
         }
         let downHere: (String) -> Void = { [weak self, weak w] p in self?.toWorkspace(p, from: w) }  // up comes back to this window, as its floor bar
-        c.openBasement = downHere; c.openConsole = downHere  // its stage and canvas links, and its Chief's [console: …]
+        c.openBasement = downHere; c.openConsole = downHere  // its voice stage's board links (the canvas draws no board), and its Chief's [console: …]
         c.dockWorkspace = { [weak l] name in
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             l?.web.callJS("window.mc && mc.dock", [name])
@@ -3074,7 +3074,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 return (l[..<eq].trimmingCharacters(in: .whitespaces), l[l.index(after: eq)...].trimmingCharacters(in: .whitespaces))
             }
         }
-        let home = NSHomeDirectory(), cfg = ["\(home)/.config/ghostty/config", "\(home)/Library/Application Support/com.mitchellh.ghostty/config"].flatMap(lines)
+        let home = (uitest ? ud.string(forKey: "ghosttyHome") : nil) ?? NSHomeDirectory()  // --uitest: -ghosttyHome <dir>, never the Mac's own
+        let cfg = ["\(home)/.config/ghostty/config", "\(home)/Library/Application Support/com.mitchellh.ghostty/config"].flatMap(lines)
         var all = cfg
         if var name = cfg.last(where: { $0.0 == "theme" })?.1 {
             if name.contains(":") {  // light:A,dark:B
@@ -3147,7 +3148,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// The dashboard's Basement buttons: B1 (the sidebar open) on that worktree. resume (a workspace page's button, issue 157):
     /// its last agent's live tmux session, else that agent continuing its last session there; else its latest tab or a new shell.
-    /// `l1`: the second Greenlight Center window it was asked from (its Decision Queue, a Basement button, its Chief, its stage or canvas,
+    /// `l1`: the second Greenlight Center window it was asked from (its Decision Queue, a Basement button, its Chief, its voice stage,
     /// the palette over it): down from there, as its floor bar.
     func toWorkspace(_ path: String, resume: [String: String] = [:], from l1: NSWindow? = nil) {
         wantFloor = "basement"; wantWs = path; wantResume = resume
@@ -4577,14 +4578,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 let qid = (info["questionID"] as? String).flatMap { UUID(uuidString: $0) }
                 self.greenlight.reply(to: info["text"] as? String ?? "", t.userText, questionID: qid,
                                       freeform: info["freeform"] as? Bool ?? false)
-            } else if let p = r.notification.request.content.userInfo["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
-                self.toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
-            } else {
-                self.greenlight.inboxOpen = !self.greenlight.waiting.isEmpty
-                self.show()
-            }
+            } else { self.bannerClicked(r.notification.request.content.userInfo) }
         }
         done()
+    }
+
+    /// A banner clicked (not replied to), by its userInfo: a Basement ping's pane, else the inbox in Center.
+    func bannerClicked(_ info: [AnyHashable: Any]) {
+        if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
+            return toPane(wid: wid, windowNumber: number, pane: id, ws: p["ws"] as? String ?? "", session: p["session"] as? String ?? "")
+        }
+        greenlight.inboxOpen = !greenlight.waiting.isEmpty
+        show()
     }
 }
 

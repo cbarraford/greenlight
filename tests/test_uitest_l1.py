@@ -176,7 +176,7 @@ def queue_to_basement(ui, a):
 
 
 def l1_ways_down(ui, a, ws, on_a):
-    """A second Center's other ways down, each by its own entry (its chat's send, a real click, real palette keys), with the main
+    """A second Center's other ways down, each by its own entry (its composer's keys, a real click, real palette keys), with the main
     Center closed: its Chief's [console: …], its voice stage's Open in the Basement, and the palette over it (a workspace jump by Return and
     ⌘Return, and Go to Basement). Up again lands on that window, never the main one. Each starts right after an up, which clears the return window."""
     assert ui.action("close", window="dashboard")["ok"]
@@ -190,9 +190,18 @@ def l1_ways_down(ui, a, ws, on_a):
         assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
         wait(lambda: on_a(ui.state()), what=f"{what}: up again to L1 {a}, not the main Center")
 
-    def console():  # the stub Chief answers with [console: mc-uitest-dq], the queue's agent
-        assert ui.action("sendChat", window=target, text="uitest-l1-console: where's the waiting one?")["ok"]
-    via("its Chief's [console:]", console, "cur.focus.session === 'mc-uitest-dq'")
+    def console():  # typed in its own composer (a real click, keys, Return); the stub Chief answers [console: mc-uitest-dq]
+        for left in (2, 1, 0):  # a click as the page redraws can lose the keys to it (keysAway's async blur: #382)
+            assert ui.action("press", steps=[f"click:AppKitTextField@{target}"])["ok"]
+            try:
+                wait(lambda: other(l1(ui), a)["keys"] == "text", what=f"L1 {a}'s composer has the keys", timeout=3)
+                break
+            except AssertionError:
+                if not left:
+                    raise
+        r = ui.action("press", steps=[f"key:{c}@{target}" for c in "uitest-l1-console where now"] + [f"key:return@{target}"])
+        assert r["ok"], r
+    via("its Chief's [console:], typed in its composer", console, "cur.focus.session === 'mc-uitest-dq'")
 
     link = "a.wsa[href^='greenlight-basement:']"  # the idle board's row action (stage.html wsActs): fix-auth needs you
 

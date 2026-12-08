@@ -64,21 +64,62 @@ def window_number(ui, wid):
     return next(t["windowNumber"] for t in ui.action("l1State")["l1"]["terms"] if t["id"] == wid)
 
 
-def notification_route(ui, wid, stale_number):
+def banner(ui, target):
+    """An agent's ping in that window's focused pane while you're in another app (the page has no focus), through the page's own
+    ping(): the banner the app would post, as Core.notify builds its userInfo."""
+    js = """(() => { const had = document.hasFocus; document.hasFocus = () => false;
+      try { pinged.clear(); ping(cur.focus, "says", "uitest ping", "Says") } finally { document.hasFocus = had } return true })()"""
+    before = ui.action("lastBanner")["info"]
+    assert ui.eval(target, js)["result"] is True
+    return wait(lambda: (b := ui.action("lastBanner")["info"]) != before and b, "the ping's banner")
+
+
+def notification_route(ui, wid, stale):
+    """A banner clicked through the notification delegate's own router (App.bannerClicked): one from a window closed since,
+    whose app id a new window reuses, opens Center; one from the current window selects its pane again, the main Center closed."""
     target = f"terminal:{wid}"
-    assert window_number(ui, wid) != stale_number, "fixture must replace the native window as well as reuse its app id"
-    payload = ui.eval(target, "({pane: cur.focus.id, ws: curWs, session: cur.focus.session})")["result"]
+    assert window_number(ui, wid) != stale["pane"]["windowNumber"], "fixture must replace the native window as well as reuse its app id"
     assert ui.action("close", window="dashboard")["ok"]
     assert not ui.state()["windows"]["dashboard"]["visible"]
-    assert ui.action("notificationPane", wid=wid, windowNumber=stale_number, **payload)["ok"]
+    assert ui.action("bannerClick", info=stale)["ok"]
     wait(lambda: ui.state()["windows"]["dashboard"]["visible"], "stale notification fallback")
     assert ui.action("close", window="dashboard")["ok"]
+    fresh = banner(ui, target)
+    pane = fresh["pane"]["pane"]
+    assert fresh["pane"]["wid"] == wid and fresh["pane"]["windowNumber"] == window_number(ui, wid), fresh
     assert ui.eval(target, "(newTab(), true)")["ok"]
-    ui.wait_for(target, f"cur.focus.id !== {payload['pane']}")
-    assert ui.action("notificationPane", wid=wid, windowNumber=window_number(ui, wid), **payload)["ok"]
-    ui.wait_for(target, f"cur.focus.id === {payload['pane']}")
+    ui.wait_for(target, f"cur.focus.id !== {pane}")
+    assert ui.action("bannerClick", info=fresh)["ok"]
+    ui.wait_for(target, f"cur.focus.id === {pane}")
     assert not ui.state()["windows"]["dashboard"]["visible"]
-    print("ok  notification pane route rejects a reused id and selects a current window's pane")
+    print("ok  a ping's banner, clicked: a reused window id opens Center; the current window's selects its pane")
+
+
+def settings_look(ui, target, ghostty_home):
+    """Settings' accent and code font reach every open Basement window live (main and an extra one), through the setter the
+    accent swatch and the font pick call; a Ghostty font-family keeps the terminals' font (as at load), the app's chrome still follows."""
+    pages = ("terminal", target)
+
+    def look(accent, font):
+        js = f"""(() => document.documentElement.dataset.accent === {json.dumps(accent)} && FONT === {json.dumps(font)}
+          && [...panes.values()].every(p => p.t.options.fontFamily.startsWith({json.dumps(f'"{font}"')})))()"""
+        for t in pages:
+            ui.wait_for(t, js, timeout=10)
+
+    assert ui.action("restyle", accent="teal", codeFont="Menlo")["ok"]
+    look("teal", "Menlo")
+    cfg = ghostty_home / ".config" / "ghostty" / "config"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text("font-family = Courier New\n")
+    try:
+        assert ui.action("restyle", accent="graphite", codeFont="Monaco")["ok"]
+        look("graphite", "Courier New")
+        ui.wait_for("dashboard", "getComputedStyle(document.documentElement).getPropertyValue('--mono').includes('Monaco')", timeout=10)
+    finally:
+        cfg.unlink()
+    assert ui.action("restyle", accent="signal", codeFont="SF Mono")["ok"]
+    look("signal", "SF Mono")
+    print("ok  Settings' accent and code font reach the main and an extra Basement window live; Ghostty's font-family wins in the terminal")
 
 
 def side(ui, name):
@@ -161,7 +202,8 @@ def main():
         print("skip test_uitest_palette.py (macOS only)")
         return
     binary = Path(os.environ["UITEST_BINARY"]) if os.environ.get("UITEST_BINARY") else uitest.build_test_binary()
-    with uitest.UITestSession(fixture="projects", binary=binary) as ui:
+    ghostty_home = Path(tempfile.mkdtemp(prefix="gl-uitest-ghostty-"))  # the app reads Ghostty's config here, never the Mac's own
+    with uitest.UITestSession(fixture="projects", binary=binary, args=["-ghosttyHome", str(ghostty_home)]) as ui:
         assert ui.action("floor", to="basement")["ok"]
         ui.wait_for("terminal", "Boolean(window.term && term.isRestored() && tabs.length)")
         wait(lambda: ui.state()["dashPuckCount"] >= 2, "palette workspace data")
@@ -202,6 +244,8 @@ def main():
         old_number = window_number(ui, wid)
         target = f"terminal:{wid}"
         ui.wait_for(target, "Boolean(window.term && term.isRestored() && tabs.length)")
+        old_banner = banner(ui, target)
+        assert old_banner["pane"]["wid"] == wid and old_banner["pane"]["windowNumber"] == old_number, old_banner
         hold(ui, target)
         palette(ui, target, "fix-auth", "ws:", command=True)
         wait(lambda: pending(ui, wid) == 1, "extra window's held action")
@@ -242,7 +286,8 @@ def main():
             assert not ui.state()["windows"]["terminal"]["visible"], "modified palette action brought up the main Basement"
         assert tabs(ui, target) == before + 1, "Cmd-Return should open exactly one new set"
         print("ok  Cmd/Option-Return workspace actions present their extra window")
-        notification_route(ui, wid, old_number)
+        notification_route(ui, wid, old_banner)
+        settings_look(ui, target, ghostty_home)
         sidebar_states(ui)
         for surface in ("terminal", target):
             result = ui.eval(surface, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
