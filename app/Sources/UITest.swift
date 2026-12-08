@@ -451,6 +451,22 @@ final class UITestServer {
                 if let api = LiveAPI.of(kind), let v = req["text"] as? String { ud.set(v, forKey: api.voiceKey) }
                 app.greenlight.objectWillChange.send()
                 done(["ok": true, "kind": Speech.shared.kind, "voice": LiveAPI.of(kind)?.voice ?? ""])
+            case "settingsFit":  // where Settings' native controls (search field, pop-ups, switches, sliders) sit against the window's edges
+                func controls(_ v: NSView) -> [NSView] { (v is NSControl && !v.isHiddenOrHasHiddenAncestor ? [v] : []) + v.subviews.flatMap(controls) }
+                app.settingsWindow.contentView?.layoutSubtreeIfNeeded()
+                let vs = controls(app.settingsHost), xs = vs.map { $0.convert($0.bounds, to: nil) }, w = app.settingsWindow.contentLayoutRect.width
+                let out = zip(vs, xs).filter { $1.minX < 0 || $1.maxX > w }.map { "\(type(of: $0)) \(Int($1.minX))…\(Int($1.maxX))" }
+                done(["ok": true, "width": Int(w), "controls": xs.count, "outside": out,
+                      "minX": Int(xs.map(\.minX).min() ?? 0), "maxX": Int(xs.map(\.maxX).max() ?? 0)])
+            case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
+                // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved
+                let c = app.greenlight
+                for l in (req["text"] as? String ?? "").split(separator: "\n") {
+                    let p = l.split(separator: "\t", maxSplits: 1).map(String.init)
+                    if p.count == 2, !c.availableModels.contains(where: { $0.1 == p[1] }) { c.availableModels.append((p[0], p[1])) }
+                }
+                if let f = req["fallbacks"] as? [[String]] { c.modelFallbacks = f.map { ModelFallback(harness: $0[0], model: $0[1], effort: $0.count > 2 ? $0[2] : "") } }
+                done(["ok": true, "loading": c.modelsLoading, "models": c.availableModels.count])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)

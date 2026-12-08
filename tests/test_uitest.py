@@ -691,7 +691,7 @@ def verify_resize_rescan_and_settings(ui1: uitest.UITestSession, shot_dir: Path)
     assert ui1.screenshot(s_audio, window="settings")["ok"]
     assert_png(s_audio)
     r_narrow = ui1.action("resize", window="settings", width=560, height=460)
-    assert r_narrow["ok"] and r_narrow["width"] == 620, r_narrow  # minSize 620x460
+    assert r_narrow["ok"] and r_narrow["width"] == SETTINGS_MIN_W, r_narrow  # minSize 820x460
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]
     time.sleep(0.2)
     s_narrow = shot_dir / "settings-narrow.png"
@@ -709,10 +709,10 @@ GEMINI_MISSING = "A saved Gemini voice Google has since dropped from its voice l
 
 
 def verify_gemini_settings(ui1: uitest.UITestSession, shot_dir: Path) -> None:
-    """Settings › Chat & voice with Gemini Live (#333): its key and voice rows at 620 and 900pt, light and dark, with the longest
+    """Settings › Chat & voice with Gemini Live (#333): its key and voice rows at the minimum width and 900pt, light and dark, with the longest
     voice picked, the default, and a saved voice no longer listed (it reads as the default). The window never grows past its width."""
     states = (("Zubenelgenubi", "Zubenelgenubi", "longest"), ("Puck", "Puck", "default"), (GEMINI_MISSING, "Puck", "missing"))
-    for width in (620, 900):
+    for width in (SETTINGS_MIN_W, 900):
         for theme in ("light", "dark"):
             assert ui1.action("setAppearance", to=theme)["ok"]
             for saved, shown, slug in states:
@@ -730,10 +730,61 @@ def verify_gemini_settings(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui1.action("speechPick", to="apple")["ok"]
     assert ui1.action("setAppearance", to="system")["ok"]
     assert ui1.action("closeSettings")["ok"]
-    print("ok  Settings › Gemini Live key and voice rows at 620/900pt, light and dark: longest, default and missing voice")
+    print(f"ok  Settings › Gemini Live key and voice rows at {SETTINGS_MIN_W}/900pt, light and dark: longest, default and missing voice")
 
 
 GEMINI_ROWS_Y = 1250  # points down the Chat & voice pane to Voice mode's Speaking voice row (at 900pt it wraps less, so sits higher)
+SETTINGS_MIN_W = 820  # app/Sources/App.swift settingsWindow.minSize: Repositories' three columns (#372)
+SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal", "Hosts",
+                  "Automation", "Autonomy", "Projects", "Repositories", "Instructions", "Import", "Memory")
+LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
+GONE_MODEL = "opencode:gone/a-saved-model-opencode-no-longer-lists-under-a-long-id"
+SAVED_NARROW_SETTINGS = ["-NSWindow Frame settings", "100 100 620 600 0 0 1024 768"]  # the frame autosave, as the old 620 minimum let it be
+FALLBACKS_Y = 300  # points down the Chat & voice pane to the chat model's Fallbacks rows at the minimum width
+
+
+def settings_fit(ui: uitest.UITestSession, left: int, what: str) -> None:
+    """Nothing cut off: the sidebar's search field sits where it does in a wide window (content wider than the window is
+    centred, so it starts left of the edge) and no native control runs past the right edge."""
+    r = ui.action("settingsFit")
+    assert r["ok"] and r["controls"] > 0 and r["width"] == SETTINGS_MIN_W, (what, r)
+    assert r["minX"] == left and not r["outside"], (what, r)
+
+
+def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Issue 372: at Settings' minimum width every pane fits inside the window, and a ~60-character model name in the chat
+    model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it past the edge, light and dark."""
+    assert ui1.action("openSettings", tab="General")["ok"]
+    assert ui1.action("resize", window="settings", width=1000, height=720)["width"] == 1000
+    time.sleep(0.3)
+    left = ui1.action("settingsFit")["minX"]
+    r = ui1.action("resize", window="settings", width=400, height=720)
+    assert r["ok"] and r["width"] == SETTINGS_MIN_W, r
+    for tab in SETTINGS_PANES:
+        assert ui1.action("openSettings", tab=tab)["ok"]
+        time.sleep(0.3)
+        settings_fit(ui1, left, tab)
+    for _ in range(40):  # the list `harness.py models` gives replaces one added while it loads
+        r = ui1.action("models", text="\t".join(LONG_MODEL))
+        if not r["loading"]:
+            break
+        time.sleep(0.25)
+    assert r["ok"] and not r["loading"], r
+    assert ui1.action("openSettings", tab="Chat & voice")["ok"]
+    for slug, fallbacks in (("unpicked", None), ("picked", [["opencode", LONG_MODEL[1]]]), ("missing", [["opencode", GONE_MODEL]])):
+        if fallbacks:
+            assert ui1.action("models", fallbacks=fallbacks)["ok"]
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            assert ui1.action("scroll", window="settings", height=FALLBACKS_Y)["ok"]
+            time.sleep(0.3)
+            settings_fit(ui1, left, f"fallbacks {slug} {theme}")
+            shot = shot_dir / f"settings-fallbacks-{SETTINGS_MIN_W}-{theme}-{slug}.png"
+            assert ui1.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+            assert_png(shot)
+    assert ui1.action("setAppearance", to="system")["ok"]
+    assert ui1.action("closeSettings")["ok"]
+    print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, and a long fallback model unpicked/picked/missing, light and dark")
 
 
 FRAME = ("x", "y", "width", "height")
@@ -1918,7 +1969,7 @@ def main() -> None:
     # Launch TWO concurrent instances simultaneously (default + adversarial) to verify parallel isolation
     with (
         uitest.UITestSession(fixture="default", binary=binary, args=RIDE) as ui1,
-        uitest.UITestSession(fixture="adversarial", binary=binary) as ui2,
+        uitest.UITestSession(fixture="adversarial", binary=binary, args=SAVED_NARROW_SETTINGS) as ui2,
     ):
         p1, p2 = ui1.ping(), ui2.ping()
         assert p1["ok"] and p2["ok"]
@@ -1968,6 +2019,7 @@ def main() -> None:
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
         verify_gemini_settings(ui1, shot_dir)
+        verify_settings_fit(ui1, shot_dir)
         verify_shared_frame(ui1)
         if os.environ.get("UITEST_FULLSCREEN"):  # opt in: it takes over the display's Spaces
             verify_shared_full_screen(ui1)
@@ -1986,6 +2038,9 @@ def main() -> None:
         ui2.wait_for("dashboard", "Boolean(ui.page && !ui.page.loading && ui.page.resp && ui.page.resp.error)", timeout=8)
         ui2.wait_for("dashboard", "Boolean(ui.ask[ui.page.name] && !ui.ask[ui.page.name].loading && ui.ask[ui.page.name].err)", timeout=8)
         print("ok  invalid workspace name returns error cleanly instead of hanging page/ask")
+        assert ui2.action("openSettings")["ok"]  # its frame was saved 620 wide, under the old minimum (#372)
+        assert ui2.state()["windows"]["settings"]["width"] == SETTINGS_MIN_W, ui2.state()["windows"]["settings"]
+        assert ui2.action("closeSettings")["ok"]
 
         # 6. Exercise clearErrors RPC and verify zero webErrors and zero consoleErrors in both instances
         assert_clean_web(ui1, "ui1")

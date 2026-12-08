@@ -385,7 +385,7 @@ struct ModelSelector: View {
             currentModelEffort(for: $0, modelId: fb.model, storedEffort: fb.effort.isEmpty ? (tier == .fast ? "low" : "medium") : fb.effort)
         } ?? fb.effort
         let shape = RoundedRectangle(cornerRadius: DS.Radius.sm)
-        return HStack(spacing: DS.Space.s8) {
+        let lead = HStack(spacing: DS.Space.s8) {
             Text("\(index + 1)")
                 .font(ds(DS.TypeRole.caption).monospacedDigit())
                 .foregroundColor(dim)
@@ -398,7 +398,8 @@ struct ModelSelector: View {
                 .font(ds(DS.TypeRole.label))
                 .foregroundColor(fg)
                 .lineLimit(1)
-            Spacer(minLength: DS.Space.s8)
+        }
+        let pickers = HStack(spacing: DS.Space.s8) {
             if !choices.isEmpty {
                 Picker("\(harnessDisplayName(fb.harness)) fallback model", selection: Binding(
                     get: { selectedChoice?.id ?? fb.model },
@@ -410,7 +411,7 @@ struct ModelSelector: View {
                         saveFallbacks(next, primaryHarness: primaryHarness, binding: binding)
                     }
                 )) {
-                    ForEach(choices) { ch in Text(ch.name).tag(ch.id) }
+                    ForEach(choices) { ch in Text(SettingsView.pickName(ch.name)).tag(ch.id) }  // a pop-up is as wide as its longest item
                 }
                 .labelsHidden()
                 .fixedSize()
@@ -430,6 +431,8 @@ struct ModelSelector: View {
                 .labelsHidden()
                 .fixedSize()
             }
+        }
+        let moves = HStack(spacing: DS.Space.s8) {
             if total > 1 {
                 Button {
                     guard index > 0 else { return }
@@ -473,6 +476,14 @@ struct ModelSelector: View {
             .buttonStyle(.plain)
             .help("Remove \(harnessDisplayName(fb.harness)) fallback")
             .accessibilityLabel("Remove \(harnessDisplayName(fb.harness)) fallback")
+        }
+        // One line when it fits; else the pickers go under the name, so they never push the pane past the window (#372)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: DS.Space.s8) { lead; Spacer(minLength: DS.Space.s8); pickers; moves }
+            VStack(alignment: .leading, spacing: DS.Space.s4) {
+                HStack(spacing: DS.Space.s8) { lead; Spacer(minLength: DS.Space.s8); moves }
+                pickers.padding(.leading, DS.Space.s16 + DS.Space.s8)
+            }.padding(.vertical, DS.Space.s4)
         }
         .padding(.horizontal, DS.Space.s12)
         .frame(minHeight: DS.Layout.controlHeightMd)

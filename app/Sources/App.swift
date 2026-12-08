@@ -1256,8 +1256,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         box.addSubview(settingsHost)
         NSLayoutConstraint.activate([settingsHost.leadingAnchor.constraint(equalTo: box.leadingAnchor), settingsHost.trailingAnchor.constraint(equalTo: box.trailingAnchor),
                                      settingsHost.topAnchor.constraint(equalTo: box.topAnchor), settingsHost.bottomAnchor.constraint(equalTo: box.bottomAnchor)])
-        w.contentView = box; w.minSize = NSSize(width: 620, height: 460)
-        w.center(); w.setFrameAutosaveName("settings")
+        // 820: Repositories' panes (sidebar, repo list, the detail's tab bar) side by side; every other pane fits in less (#372)
+        w.contentView = box; w.minSize = NSSize(width: 820, height: 460)
+        w.center(); w.setFrameAutosaveName("settings")  // a frame saved under the old 620 comes back at minSize (test_uitest's ui2)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.greenlight.settingsOpen = false

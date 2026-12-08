@@ -1478,7 +1478,7 @@ struct SettingsView: View {
 
     /// A device's name in its picker, at most `max` characters. A pop-up is as wide as its longest item, so one long name (even an
     /// unpicked one) would push the row, and the window, past its edge. The end goes: makers put the model up front ("Jabra Evolve2 65 …").
-    // ponytail: characters, not points; a name of wide glyphs (CJK, emoji) can still run past the 620pt row. Measure with the
+    // ponytail: characters, not points; a name of wide glyphs (CJK, emoji) can still run past the row at Settings' 820pt minimum. Measure with the
     // control's NSFont if that turns up.
     static func pickName(_ s: String, max: Int = 28) -> String { s.count > max ? s.prefix(max - 1) + "…" : s }
 
@@ -1936,7 +1936,7 @@ struct SettingsView: View {
                     if $0 == "+" { setProject(rs.repo, addProject()); c.settingsTab = "Projects" } else { setProject(rs.repo, $0) }
                 })) {
                     Text("No project").tag("")
-                    ForEach(rs.projs.indices, id: \.self) { j in Text(pname(rs.projs[j])).tag(pid(rs.projs[j])) }
+                    ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]))).tag(pid(rs.projs[j])) }  // as wide as its longest item
                     Divider()
                     Text("New project…").tag("+")  // "+" is no project's id
                 }.labelsHidden().fixedSize()
