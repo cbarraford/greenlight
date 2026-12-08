@@ -699,24 +699,36 @@ test("card actions: errors keep their end, join, and time out at 5s; a late repl
   assert.equal(await page.textContent(".toast.bad .tmsg b"), "Deploy didn't finish");
 });
 
+// The open card's Next step label. Missing: say whose card is open (or that none is) rather than wait out a bare 30 s timeout (#453).
+async function cardNext(page, name = "plan-a"){
+  const sel = `#hcard[data-name="${name}"] .btn.nx`;
+  try { await page.waitForSelector(sel, {state: "attached", timeout: 10000}) }
+  catch { assert.fail(`no Next step on ${name}'s card: ` + await page.evaluate(() => { const c = document.getElementById("hcard");
+    return c ? `${c.dataset.name}'s card is open, its buttons: ${[...c.querySelectorAll("button")].map(b => b.textContent.trim()).join(", ")}` : "no card is open" })) }
+  return page.textContent(sel);
+}
+
 test("hover card button: a step written ahead (the snapshot's suggestion) is ready the moment the card opens", async page => {
   const snap = await page.evaluate(() => JSON.parse(JSON.stringify(ui.raw)));
   snap.pucks[0].agent.state = "idle"; snap.pucks[0].sig = "plan-aidle";
   snap.pucks[0].suggestion = {label: "Address review threads", prompt: "Reply to the 2 open threads on !12 and push the fixes."};
   await page.evaluate(s => window.mc.update(s), snap);
-  await page.evaluate(() => document.body.append(hoverCard(puckOf("plan-a"))));
-  assert.equal(await page.textContent("#hcard .btn.nx"), "Address review threads");
+  // opened as a user does, by resting the pointer on plan-a's hex: a snapshot's redraw under the pointer keeps the card it shows.
+  // A card appended with the pointer anywhere else went to whichever hex a mouseover after the redraw landed on (plan-b's: no Next step, #453).
+  await page.hover('.cell[data-dock="plan-a"]');
+  assert.equal(await cardNext(page), "Address review threads");
   assert.equal((await posts(page, "suggest")).length, 0, "asked again for a step it already has");
   await page.click("#hcard .btn.nx");
   assert.deepEqual((await posts(page, "run")).map(m => m.prompt), ["Reply to the 2 open threads on !12 and push the fixes."]);
   await page.evaluate(() => window.mc.ran({name: "plan-a", ok: true}));  // the agent started: its hex is back once the state moves
   // the state moves on: the old step is stale, so the card waits for the new one, and an open card picks it up from the next snapshot
   snap.pucks[0].sig = "plan-aidle2"; snap.pucks[0].suggestion = null;
-  await page.evaluate(s => { window.mc.update(s); hideCard(); document.body.append(hoverCard(puckOf("plan-a"))) }, snap);
-  assert.equal(await page.textContent("#hcard .btn.nx"), "Please wait…");
+  await page.evaluate(s => window.mc.update(s), snap);
+  await page.hover('.cell[data-dock="plan-a"]');
+  assert.equal(await cardNext(page), "Please wait…");
   snap.pucks[0].suggestion = {label: "Fix lint job", prompt: "Fix the lint job."};
   await page.evaluate(s => window.mc.update(s), snap);
-  assert.equal(await page.textContent("#hcard .btn.nx"), "Fix lint job");
+  assert.equal(await cardNext(page), "Fix lint job");
 });
 
 test("hover card: the recommendation shows when it's on you; the steps bar opens a checklist with what's after merge", async page => {
