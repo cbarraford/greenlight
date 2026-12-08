@@ -1060,3 +1060,27 @@ def test_find_session_pids_sees_a_root_past_an_inherited_terminal_width(tmp_path
     finally:
         p.kill()
         p.wait()
+
+
+def test_dual_host_seed_writes_decisions_every_reader_can_open(tmp_path):
+    """The dual-host fixture's grouped question is a whole decisions record: is_open, a later asked() and dismiss() read it
+    without KeyError (a handwritten one lacked answer/closed/via), and it carries that home's workspace."""
+    _, _, _, remote_rows = uitest._dual_host_spec(tmp_path / "l", tmp_path / "r")
+    (tmp_path / "last.json").write_text(json.dumps({"ts": 1, "rows": remote_rows}))
+    uitest._seed_dual_host_outbox(tmp_path)
+    check = (
+        "import json, decisions\n"
+        "recs = decisions.load()\n"
+        "assert len(recs) == 1 and all(decisions.is_open(r) for r in recs), recs\n"
+        "r = recs[0]\n"
+        "assert r['via'] == 'ping' and r['key'] == '@dual-host-sync' and r['kind'] == 'merge', r\n"
+        "assert r['options'] == ['Merge local first', 'Merge remote first', 'Hold both'] and 'Options:' not in r['question'], r\n"
+        "assert r['worktree_id'] == 'wt-rem-grp', r\n"
+        "decisions.asked('another?', key='@other')\n"
+        "assert decisions.dismiss(r['question'] + '\\nOptions: x', key='@dual-host-sync')['closed'] == 'dismissed'\n"
+        "print('ok')\n"
+    )
+    out = subprocess.run([sys.executable, "-c", check], cwd=ROOT / "scripts", env={**os.environ, "GREENLIGHT_HOME": str(tmp_path)},
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
+    assert json.loads((tmp_path / "outbox.jsonl").read_text())["key"] == "@dual-host-sync"

@@ -358,6 +358,10 @@ final class UITestServer {
                     "inboxOpen": app.greenlight.inboxOpen,
                     "inboxConfirm": app.greenlight.inboxConfirm,
                     "waitingCount": app.greenlight.waiting.count,
+                    // the inbox's questions (key, asking host, auto answer, answer) and its keyboard controls (InboxOverlay~n)
+                    "inbox": app.greenlight.questions.filter(\.ping).map { ["key": $0.key ?? "", "host": app.greenlight.askedOn($0),
+                                                                        "auto": $0.auto ?? "", "answer": $0.answer ?? ""] },
+                    "inboxKeys": app.inboxHost.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }.count,
                     "feedCount": app.greenlight.feed.lines.count,
                     "webErrors": errors,
                     "consoleErrors": consoleErrors,
@@ -456,6 +460,13 @@ final class UITestServer {
             case "clearInbox":
                 app.greenlight.clearInbox()
                 done(["ok": true, "waiting": app.greenlight.waiting.count])
+            case "undoAuto":  // --key K [--host H]: what the Answered row's Ask again runs, on the auto answer from that host
+                let h = req["host"] as? String
+                guard let q = app.greenlight.questions.last(where: { $0.auto != nil && $0.key == req["key"] as? String
+                                                                   && (h == nil || sameHost(app.greenlight.askedOn($0), h ?? "")) })
+                else { return done(["ok": false, "error": "no auto answer"]) }
+                app.greenlight.undoAuto(q)
+                done(["ok": true, "auto": q.auto ?? ""])
             case "openInbox", "closeInbox":
                 app.greenlight.inboxOpen = name == "openInbox"
                 done(["ok": true, "waiting": app.greenlight.waiting.count])
@@ -934,16 +945,23 @@ extension UITestServer {
 
     /// A control's frame in window coordinates, found by its view (SwiftUI builds no accessibility tree without a client):
     /// "<Class>" the first view whose class name contains it, "<Class>#n" the n-th keyboard-focusable control in that
-    /// view (SwiftUI's KeyViewProxy, in layout order): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
+    /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–2 Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
+    /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
+    /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     static func viewFrame(_ win: NSWindow, _ spec: String) -> NSRect? {
-        let parts = spec.split(separator: "#"), name = String(parts.first ?? "")
+        let byPlace = spec.contains("~"), parts = spec.split(separator: byPlace ? "~" : "#"), name = String(parts.first ?? "")
         var todo = [win.contentView?.superview ?? win.contentView].compactMap { $0 }
         while !todo.isEmpty {
             let v = todo.removeFirst()
             guard String(describing: type(of: v)).contains(name) else { todo += v.subviews; continue }
             guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
-            let keys = v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }
-            return keys.indices.contains(n) ? keys[n].convert(keys[n].bounds, to: nil) : nil
+            var keys = v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }
+            if byPlace {  // by centre: a row's buttons of different heights share it
+                let row = { (k: NSView) in (v.isFlipped ? 1 : -1) * k.frame.midY.rounded() }
+                keys.sort { row($0) != row($1) ? row($0) < row($1) : $0.frame.minX < $1.frame.minX }
+            }
+            let i = n < 0 ? keys.count + n : n
+            return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil
         }
         return nil
     }

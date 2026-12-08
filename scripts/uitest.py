@@ -888,8 +888,8 @@ def _dual_host_spec(
     return local_wts, local_rows, remote_wts, remote_rows
 
 
-def _seed_dual_host_outbox(target_home: Path, rows: list[dict[str, Any]]) -> None:
-    """Seed a realistic grouped `@` question in `outbox.jsonl`, `pinged.json`, and `decisions.jsonl`."""
+def _seed_dual_host_outbox(target_home: Path) -> None:
+    """Seed a realistic grouped `@` question in `outbox.jsonl`, `pinged.json`, and `decisions.jsonl` (after `last.json`)."""
     now = int(time.time())
     key = "@dual-host-sync"
     ws_names = ["local-auth", "remote-grouped-check"]
@@ -900,13 +900,11 @@ def _seed_dual_host_outbox(target_home: Path, rows: list[dict[str, Any]]) -> Non
     ev = {"ts": now, "key": key, "ws": ws_names, "text": text, "kind": "merge"}
     (target_home / "outbox.jsonl").write_text(json.dumps(ev) + "\n")
     (target_home / "pinged.json").write_text(json.dumps({key: now}))
-    by_name = {r["name"]: r for r in rows}
-    ws_records = [
-        {"workspace": name, "worktree_id": by_name[name]["id"], "owner": "me", "step": by_name[name]["next"]["step"]}
-        for name in ws_names if name in by_name
-    ]
-    dec = {"id": "dec-dual-1", "ts": now, "key": key, "ws": ws_names, "workspaces": ws_records, "question": text}
-    (target_home / "decisions.jsonl").write_text(json.dumps(dec) + "\n")
+    # the record through decisions.asked in that home, so it has every field its readers index (a handwritten one lacked
+    # answer/closed/via, and is_open raised KeyError on a clean launch); its situations come from that home's last.json
+    code = "import sys, decisions; decisions.asked(sys.argv[1], key=sys.argv[2], ws=sys.argv[3:], kind='merge')"
+    subprocess.run([sys.executable, "-c", code, text, key, *ws_names], cwd=Path(__file__).resolve().parent, check=True,
+                   env={**os.environ, "GREENLIGHT_HOME": str(target_home)}, capture_output=True, text=True, timeout=30)
 
 
 def _setup_dual_host(
@@ -922,7 +920,7 @@ def _setup_dual_host(
     (remote_home / "config.json").write_text(json.dumps(cfg))
     _native_worktrees(remote_root, remote_home, remote_wts, remote_rows)
     (remote_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": remote_rows}))
-    _seed_dual_host_outbox(remote_home, remote_rows)
+    _seed_dual_host_outbox(remote_home)
 
     glab_data = root / "dual-host-glab.json"
     glab_data.write_text(json.dumps(_dual_host_glab_data()))
@@ -1269,7 +1267,7 @@ def _make_fixture(root: Path, fixture: str):
     _native_worktrees(root, home, worktrees, rows)
     (home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": rows}))
     if fixture == "dual-host":
-        _seed_dual_host_outbox(home, rows)
+        _seed_dual_host_outbox(home)
 
     if fixture not in ("dual-host", "rich-forge"):
         for stub in ("glab", "gh"):
