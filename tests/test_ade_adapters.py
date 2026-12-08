@@ -1014,8 +1014,10 @@ def test_question_over_background_shells_keeps_its_answer_through_the_dashboard(
 
     ade_basement.ade_common.set_goal("/w/widgets-fix", "Fix widgets")
     rule = "─" * 100
-    asked = "\n".join(["⏺ Should I keep the background check running or stop it now?",
-                       "✻ Cooked for 4s · done 11:52 AM · 1 shell still running", rule, "❯ ", rule,
+    asked = "\n".join(["⏺ The check is still going. Two ways on:", "", "  1. Keep it running", "  2. Stop it now", "",
+                       "  Should I keep the background check running or stop it now?",
+                       "✻ Cooked for 4s · done 11:52 AM · 1 shell still running", rule,
+                       "❯ \x1b[2mkeep it running\x1b[0m", rule,  # Claude's dim reply suggestion, not a draft
                        "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 📁 widgets-fix",
                        "  -- INSERT -- ⏵⏵ bypass permissions on · 1 shell"]) + "\n"
     screens = {"%8": asked}
@@ -1061,7 +1063,8 @@ def test_question_over_background_shells_keeps_its_answer_through_the_dashboard(
         asked_out = dash.ask_user("widgets-fix")
         assert "error" not in asked_out and asked_out["kind"] == "prompt" and asked_out["options"] == [], asked_out
         assert dash.answer("widgets-fix", "stop it") == {"ok": True, "since": ag.get("stateStartedAt")}
-        assert sent and sent[-1][-3:] == ("--text", "stop it", "--enter")
+        assert dash.answer("widgets-fix", "1") == {"ok": True, "since": ag.get("stateStartedAt")}  # a list in its reply isn't a picker
+        assert [c[-3:] for c in sent] == [("--text", "stop it", "--enter"), ("--text", "1", "--enter")]  # never Esc or a bare digit
 
         # the pane printed since the scan (an answer typed there, its turn, a new end on the same shell): the scan's
         # question is stale, so no hold and no click from the page types into it until the next scan reads it again

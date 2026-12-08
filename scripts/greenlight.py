@@ -3187,7 +3187,8 @@ def workspace_row(w, branch, forge, project, backfills):
                   "pane_key": ag.get("paneKey"),
                   "last": (ag.get("lastAssistantMessage") or "")[-400:],
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
-                  **({"shells": True} if ag.get("shells") else {}),  # its turn ended on background shells still running
+                  **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
+                  # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)
                   "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
     }
     return row, superseded
