@@ -1583,7 +1583,7 @@ def verify_two_host_pings(ui: uitest.UITestSession, mac_ws: str) -> None:
     asked = f"(ui.bell.asked || []).some(q => q.host === 'local' && q.text === {json.dumps(mac_ws + ': stuck?')} && (q.ws || []).includes({json.dumps(mac_ws)}))"
     # and it lifts the Mac's card: askedHere of this question, not the card's .asked (the tick's own ping may hold that)
     mine = f"(ui.bell.asked || []).find(q => q.host === 'local' && q.text === {json.dumps(mac_ws + ': stuck?')})"
-    lifted = f"(q => !!q && !!puckOf({json.dumps(mac_ws)}) && askedHere(q, puckOf({json.dumps(mac_ws)})))({mine})"
+    lifted = f"((q, p) => !!q && !!p && !!p.asked && p.state === 'needs' && askedHere(q, p))({mine}, puckOf({json.dumps(mac_ws)}))"
     put(meta["local_home"], {"ts": time.time(), "text": f"{mac_ws}: stuck?\nOptions: dispatch again | stop", "key": key, "ws": [mac_ws]})
     assert ui.wait_for("dashboard", f"{asked} && {lifted}", timeout=20)
     put(meta["remote_home"], {"ts": time.time(), "resolve": key, "why": "the server's own"})
@@ -1699,7 +1699,9 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
     while not all(cleared(w) for w in homes) and time.time() < deadline:
         time.sleep(0.2)
     assert all(cleared(w) for w in homes), {w: [r for r in _jsonl(Path(h) / "decisions.jsonl") if r["key"] != "@dual-host-sync"] for w, h in homes.items()}
-    for w in homes:  # an undo the second click also ran on the other host has landed by now: one re-ask each, never the decoy
+    # an undo the second click also ran on the other host has landed by now (ponytail: it would have to outlast the whole
+    # Clear all, seconds; a stray slower than that slips by): one re-ask each, never the decoy's
+    for w in homes:
         assert [e["key"] for e in undo_lines(w)] == [f"@undo:{aid[w]}"], f"{w}: {undo_lines(w)}"
     bystander = [r for r in _jsonl(Path(homes["server"]) / "decisions.jsonl") if r["key"] == only_key]
     assert len(bystander) == 1 and bystander[0]["closed"] is None, f"the Mac's Clear all reached the server: {bystander}"
