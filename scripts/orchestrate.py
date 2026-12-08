@@ -406,7 +406,8 @@ def _review_round(r, mr):
     scope = lifestage.review_scope(target, sha, lifestage.record("reviewed", {"name": f"{r['project']}#{iid}"}))
     cmd = shlex.join(["python3", str(Path(lifestage.__file__).resolve()), "reviewed", r["project"], str(iid), sha, target])
     return (f"\nReview scope (it wins over the step's \"whole diff\" for a later round): `git fetch origin {target} && git merge-base "
-            f"origin/{target} {sha}` (it prints the base they read: keep it), then give the three reviewers {scope}, and the goal. "
+            f"origin/{target} {sha}` (it prints the base they read: keep it; if it prints nothing, stop and don't review), then give the "
+            f"three reviewers {scope}, with that base in place of `<base>`, and the goal. "
             f"When you're done (fixes pushed, the PR lists what each reviewer found), record the head they read, not the one you "
             f"pushed, and that base, never one taken again now: `{cmd} <base>`.")
 

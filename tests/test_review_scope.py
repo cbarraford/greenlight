@@ -29,8 +29,13 @@ def sh(cmd):  # a command line from a brief or the prompt, run as the agent woul
     return subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True, check=True).stdout  # noqa: S602
 
 
-def run(scope):  # the command the scope tells the reviewers to read
-    return sh(scope.split("`")[1])
+def fails(cmd):  # a command that must exit nonzero with no output (never an empty or the working tree's diff)
+    p = subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - a brief's or the prompt's command
+    assert p.returncode and not p.stdout, (cmd, p.returncode, p.stdout)
+
+
+def run(scope, head):  # the command the scope tells the reviewers to read, with the base the round's fetch printed
+    return sh(scope.split("`")[1].replace("<base>", git("merge-base", "origin/main", head)))
 
 
 def move_main(f, text):  # main moves on in another clone; this checkout's origin/main stays stale until a fetch
@@ -63,7 +68,7 @@ assert "whole diff" in lifestage.review_scope("release", r2, rec)
 assert "whole diff" in lifestage.review_scope("main", r2, {"sha": r1, "target": "main"})
 
 # a fix pushed on top: only the fix
-out = run(lifestage.review_scope("main", r2, rec))
+out = run(lifestage.review_scope("main", r2, rec), r2)
 assert "fix.txt" in out and "feature.txt" not in out and "base.txt" not in out, out
 
 # main moves on and the branch is rebased onto it, with one more fix: main's change stays out of the scope
@@ -71,7 +76,9 @@ move_main("main-only.txt", "main moved")
 git("fetch", "-q", "origin")
 git("rebase", "-q", "origin/main")
 r3 = commit("fix2.txt", "second fix")
-out = run(lifestage.review_scope("main", r3, rec))
+out = run(lifestage.review_scope("main", r3, rec), r3)
+# no command handed to the reviewers, its whole-diff fallback included, reads a ref a fetch can move mid-round
+assert all("origin/" not in lifestage.review_scope("main", h, x) for h, x in ((r3, rec), (r3, None))), lifestage.review_scope("main", r3, rec)
 assert "fix2.txt" in out and "fix.txt" in out and "main-only.txt" not in out and "feature.txt" not in out, out
 
 # validation: a sha, an iid, a project, a target and a base sha, or nothing is recorded
@@ -91,7 +98,7 @@ r = {"id": "id-rv", "name": "rv", "path": repo, "branch": "feat", "project": "oc
             "sha": r3, "pipeline": "success", "failed_jobs": [], "conflicts": False, "threads": 0, "todo_threads": [],
             "source_branch": "feat", "target_branch": "main"}}
 b = orchestrate.brief(r, ws_state.blank("rv"))
-assert f'git merge-tree --write-tree {r1} "$(git merge-base origin/main {r3})"' in b and f"reviewed octo/app 1 {r3} main" in b, b
+assert f'git merge-tree --write-tree {r1} "<base>"' in b and f"reviewed octo/app 1 {r3} main" in b, b
 b = orchestrate.brief(r | {"next": r["next"] | {"step": "ci_green"}}, ws_state.blank("rv"))
 assert "Review scope" not in b  # only the `reviewed` step
 # the record command the brief hands the agent, run as it is from the worktree: the next round narrows from the head it recorded
@@ -146,9 +153,11 @@ r5 = git("rev-parse", "HEAD")
 assert git("merge-base", "--is-ancestor", r4, r5) == "" and "main-only2.txt" not in git("ls-tree", "--name-only", "origin/main")
 b = orchestrate.brief(r | {"mr": r["mr"] | {"sha": r5}}, ws_state.blank("rv"))
 scope = b.split("Review scope")[1]
-fetch, cmd = scope.split("`")[1], scope.split("`")[3]
+fetch, raw = scope.split("`")[1], scope.split("`")[3]
 assert fetch == f"git fetch origin main && git merge-base origin/main {r5}", scope
+assert "origin/" not in raw, raw  # the reviewers read against the printed base, never a ref any fetch can move mid-round
 read_base = sh(fetch).strip()  # the base this round read: main's tip, with main-only2.txt
+cmd = raw.replace("<base>", read_base)
 out = sh(cmd)
 assert "RESOLVED BY HAND" in out and "main-only2.txt" not in out and "feature.txt" not in out, out
 
@@ -164,41 +173,47 @@ def prompt(last_base):
 
 
 text, prompt_cmd = prompt(base)
-assert prompt_cmd == cmd, (prompt_cmd, cmd)
+assert prompt_cmd == raw.replace("<base>", f"$(git merge-base origin/main {r5})"), (prompt_cmd, raw)
 assert sh(prompt_cmd) == out
 assert f"If {r4} is {r5} (nothing pushed since)" in text  # the same head reads empty, so the prompt sends it to the whole diff
 # no base on record (a GitHub review carries none; dash.py fills "none"): the command fails, so the reviewer reads the whole diff
-p = subprocess.run(prompt("none")[1], shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the prompt's command
-assert p.returncode and not p.stdout, (p.returncode, p.stdout)
+fails(prompt("none")[1])
 
-# when a git step fails (the last head force-pushed away, no origin/<target>, the head not fetched) the command errors,
+# when a git step fails (the last head force-pushed away, the base unknown, unfilled or empty, the head not fetched) it errors,
 # never exits 0 with an empty diff, nor the working tree's diff when the checkout is dirty
 with open(os.path.join(repo, "dirty.txt"), "w") as fh:
     fh.write("uncommitted\n")
 git("add", "dirty.txt")
-for broken in (cmd.replace(r4, "deadbeef" * 5), cmd.replace("origin/main", "origin/gone"), cmd.replace(r5, "cafe" * 10)):
-    p = subprocess.run(broken, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the scope command, broken
-    assert p.returncode and "uncommitted" not in p.stdout, (broken, p.returncode, p.stdout)
+for broken in (cmd.replace(r4, "deadbeef" * 5), cmd.replace(read_base, "beef" * 10), cmd.replace(r5, "cafe" * 10), raw,
+               raw.replace("<base>", "")):  # the base left out or empty too
+    fails(broken)
 git("rm", "-qf", "dirty.txt")
 
 # the target rewritten under the last round (a stacked parent force-pushed back): its old commits come back into the PR
 # unreviewed, so the command fails rather than hide them
 git("push", "-qf", "origin", f"{c0}:main")
 git("fetch", "-q", "origin")
-for after in (cmd, prompt_cmd):  # the brief's and the reviewer prompt's, which would otherwise hide main-only.txt
-    p = subprocess.run(after, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the command after a rewind
-    assert p.returncode and not p.stdout, (after, p.returncode, p.stdout)
+for after in (raw.replace("<base>", sh(fetch).strip()), prompt_cmd):  # the brief's and the reviewer prompt's, which would otherwise hide main-only.txt
+    fails(after)
 assert "main-only.txt" in sh("git diff origin/main...HEAD")  # it is in the PR now
 
 # the target rewound during a round, after its fetch and before its record (the push gate refetches a stale target): the
 # round records the base it read, not the rewound one, so the next round's command fails rather than hide main's commits
 lifestage.reviewed_save("octo/app", 1, r5, "main", read_base)
 r6 = commit("fix3.txt", "third fix")
-p = subprocess.run(lifestage.review_scope("main", r6, lifestage.record("reviewed", {"name": "octo/app#1"})).split("`")[1],
-                   shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the next round's command
-assert p.returncode and not p.stdout, (p.returncode, p.stdout)
+nxt = lifestage.review_scope("main", r6, lifestage.record("reviewed", {"name": "octo/app#1"})).split("`")[1]
+fails(nxt.replace("<base>", sh(fetch.replace(r5, r6)).strip()))
 assert "main-only2.txt" in sh(f"git diff origin/main...{r6}")
 
+# the target moves mid-round onto a commit the head already has (a stacked parent pushing what its child was built on), and
+# some fetch in the repo picks it up: the reviewers still read against the printed base, so that commit is in their diff
 lifestage._file("reviewed", "octo/app#1").unlink()
+parent = commit("parent.txt", "parent's commit")
+r7 = commit("fix4.txt", "fourth fix")
+whole = lifestage.review_scope("main", r7, None).split("`")[1]
+printed = sh(fetch.replace(r5, r7)).strip()
+git("push", "-q", "origin", f"{parent}:main")
+git("fetch", "-q", "origin")
+assert "parent.txt" in sh(whole.replace("<base>", printed)) and "parent.txt" not in sh(f"git diff origin/main...{r7}")
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))
 print("ok")

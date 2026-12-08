@@ -243,20 +243,20 @@ def reviewed_save(project, iid, sha, target, base):
 def review_scope(target, head, rec):
     """What a review round reads. The whole diff when no earlier round is on record (or it read this same head, so the
     narrow diff would be empty, or another target); else only what changed since it: the last head replayed onto the target
-    commit this head is built on, diffed against the head. One command for a plain fix, a rebase and a merge of the target,
-    resolved by git after the fetch the brief asks for (never from a stale ref here): the target's own changes sit on both
-    sides and drop out, and a conflict resolution shows against its markers. A target rewritten under the last round (a
-    stacked parent force-pushed) fails the command, so the reviewers fall back to the whole diff."""
+    commit this head is built on, diffed against the head. One command for a plain fix, a rebase and a merge of the target:
+    the target's own changes sit on both sides and drop out, and a conflict resolution shows against its markers. Both
+    commands read against `<base>`, the target commit the round's fetch printed and records, never `origin/<target>` (any
+    fetch moves it mid-round). A target rewritten under the last round (a stacked parent force-pushed) fails the command,
+    so the reviewers fall back to the whole diff."""
     last, base = (rec or {}).get("sha") or "", (rec or {}).get("base") or ""
     if not (last and base) or head.startswith(last) or rec.get("target") != target:
-        return f"the whole diff: `git diff origin/{target}...{head}`"
-    mb = f'"$(git merge-base origin/{target} {head})"'
+        return f"the whole diff: `git diff \"<base>\" {head}`"
     return (f"only what changed since the last round read {last[:12]}: "
-            f"`git merge-base --is-ancestor {base} {mb} && git diff \"$(git merge-tree --write-tree {last} {mb} | head -n1)\" {head}` "
+            f"`git merge-base --is-ancestor {base} \"<base>\" && git diff \"$(git merge-tree --write-tree {last} \"<base>\" | head -n1)\" {head}` "
             f"({last[:12]} replayed onto the {target} commit {head[:12]} is built on, so {target}'s own changes, merged or "
             "rebased in, stay out; `-` lines with conflict markers are a merge or rebase conflict, their `+` side its "
             "resolution, which needs a review). If that command exits nonzero, even with no output, review the whole diff "
-            "and say so")
+            f"(`git diff \"<base>\" {head}`) and say so")
 
 
 def checks(r):
