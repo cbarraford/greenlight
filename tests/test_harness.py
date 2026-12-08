@@ -1,5 +1,7 @@
 """Tests for scripts/harness.py argv builders, routing, and chat.Norm mappers across all harnesses."""
 import json
+import shlex
+from pathlib import Path
 
 import pytest
 
@@ -52,7 +54,7 @@ def test_argv_bypass_and_interactive(harness_env):
 def test_interactive_takes_a_prompts_own_model_and_effort(harness_env):
     # Settings › Repositories › Prompts: a button's own model and effort, on the flags each CLI's --help names
     assert harness.interactive("claude", "go", model="claude-opus-5-5", effort="high") == [
-        "claude", "--permission-mode", "acceptEdits", "--model", "claude-opus-5-5", "--effort", "high", "--", "go"]
+        "claude", "--permission-mode", "acceptEdits", *harness.ask_hook("claude"), "--model", "claude-opus-5-5", "--effort", "high", "--", "go"]
     assert harness.interactive("codex", "go", model="gpt-5.5", effort="low")[-6:] == [
         "-m", "gpt-5.5", "-c", "model_reasoning_effort=low", "--", "go"]
     assert harness.model_args("agy", "claude-opus-5-5-high", "max") == ["--model", "claude-opus-5-5-high"]  # effort baked into the id
@@ -63,13 +65,22 @@ def test_interactive_takes_a_prompts_own_model_and_effort(harness_env):
     assert harness.model_args("claude", effort="bogus") == ["--model", "claude-sonnet-5-5"]
 
 
+def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
+    # a Stop hook on every interactive claude launch: a question asked in plain text goes back to AskUserQuestion
+    flags = harness.ask_hook("claude")
+    assert flags[0] == "--settings" and harness.ask_hook("codex") == [] and harness.ask_hook("agy") == []
+    cmd = json.loads(flags[1])["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert cmd.endswith("agent_hook.py --claude-stop-ask || true") and Path(shlex.split(cmd)[1]).is_file(), cmd
+    assert "--settings" not in harness.argv("claude", "x")[0]  # headless (chat.py) has no AskUserQuestion
+
+
 def test_interactive_carries_headless_permissions(harness_env):
     # a terminal launch gets the same safe/bypass args as a headless run (agy once launched with neither and stopped on
     # every command); with bypass on, agy and codex also trust the worktree for that session so their trust dialogs can't stall it
     for name in ("claude", "codex", "agy", "gemini", "opencode"):
         assert harness.interactive(name, "go")[1:1 + len(harness.H[name]["safe"])] == harness.H[name]["safe"], name
     harness_env.update(claude={"bypass": True}, codex={"bypass": True}, agy={"bypass": True, "model": "gemini-4-neon-high"})
-    assert harness.interactive("claude", "go") == ["claude", "--permission-mode", "bypassPermissions", "--", "go"]
+    assert harness.interactive("claude", "go") == ["claude", "--permission-mode", "bypassPermissions", *harness.ask_hook("claude"), "--", "go"]
     assert harness.interactive("codex", "go") == ["codex", "--dangerously-bypass-approvals-and-sandbox", "--", "go"]
     assert harness.interactive("agy", "go") == ["agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high", "-i", "go"]
     cmd = harness.interactive("agy", "go", cwd="/w/ws-1")

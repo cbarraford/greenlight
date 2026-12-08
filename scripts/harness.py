@@ -27,6 +27,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -184,6 +185,16 @@ def trust(name, cwd):
     return []
 
 
+def ask_hook(name):
+    """claude's --settings for a Stop hook that sends a plain-text question back to AskUserQuestion (agent_hook.py
+    --claude-stop-ask), so the app can answer it. Interactive launches only: headless runs (chat.py) have no such tool."""
+    if name != "claude":
+        return []
+    # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
+    cmd = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--claude-stop-ask"]) + " || true"
+    return ["--settings", json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd}]}]}})]
+
+
 def model_args(name, model=None, effort=None):
     """The model and effort args an interactive `name` takes (model: config's harnesses.<name>.model when none is asked for)."""
     model = model or conf(name).get("model")
@@ -208,7 +219,7 @@ def interactive(name, prompt, cwd=None, model=None, effort=None):
         raise ValueError(f"invalid model {model!r}")
     b = binary(name)
     perms = permissions(name) or []  # pi has no gate: it runs as it always has, with you watching its terminal
-    base = [b, *perms, *trust(name, cwd), *model_args(name, model, effort)]
+    base = [b, *perms, *trust(name, cwd), *ask_hook(name), *model_args(name, model, effort)]
     if not prompt:
         return base
     flag = {"opencode": ["--prompt"], "gemini": ["-i"], "agy": ["-i"]}.get(name)

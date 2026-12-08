@@ -7,7 +7,7 @@ Repo standing rules:
 
 2. Rebase onto origin/{target}. Merge instead if this repo's rules say so.
 
-3. For each conflict, read both sides and the {target} commits that touched it (git log origin/{target} -- <file>). Keep both intents. If they can't both hold, stop and ask me; don't pick one.
+3. For each conflict, read both sides and the {target} commits that touched it (git log origin/{target} -- <file>). Keep both intents. If they can't both hold, ask me with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and follow my answer; don't pick one.
 
 4. Generated files and lockfiles: regenerate them, don't hand-merge (for iOS repos with `project.yml` or `Project.swift`, regenerate `.xcodeproj` with `ios.py bootstrap --force` instead of hand-merging `project.pbxproj`).
 

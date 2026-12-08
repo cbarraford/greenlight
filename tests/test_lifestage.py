@@ -400,6 +400,7 @@ def test_dash_new_task_and_tree_new_preflight_gates(lifestage_env):
     assert "gate push --execute" in brief and "gate pr <metadata.json> --execute" in brief
     assert "lifestage.py selftest -- <the test command>" in brief
     assert "Follow my request and clarifying answers" in brief
+    assert "agy: ask_question" in brief and "in plain text, ending your last message on the question" in brief  # every agent can ask
     rec = lifestage.record("preflight", {"name": "make-it-better"})
     assert rec["ok"] and rec["goal"] == "make it better" and len(rec["answers"]) == 2
     assert lifestage.checks({"name": "renamed", "path": "/w/make-it-better", "goal": "make it better"})["done_condition"]["ok"]

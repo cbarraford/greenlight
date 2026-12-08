@@ -178,8 +178,9 @@ def prompt_agent(repo, kind):
 
 def move_launch(r, pick):
     """(agent, flags) a move's Basement tab starts with: its prompt's pick, else the default agent. The flags are what
-    orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree, then
-    the pick's model and effort. Model and effort alone once started agy with neither, and it stopped on every command."""
+    orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree,
+    claude's Stop-ask hook (harness.ask_hook), then the pick's model and effort. Model and effort alone once started agy
+    with neither, and it stopped on every command."""
     agent, model, effort = pick or (harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0]), None, None)
     agent = agent if agent in harness.H else "claude"  # as the Basement's normAgent: an unknown name runs Claude
     return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:]
@@ -3351,7 +3352,7 @@ def task_new(repo_name, payload):
                 if files else "")
              + " Follow my request and clarifying answers. If they ask for a plan or investigation first, stop at that deliverable. "
                "Otherwise implement it in this workspace with tests, then commit, push and open a draft MR (a draft PR on GitHub). If something is unclear, ask me with the "
-               f"AskUserQuestion tool (2-4 options, your recommendation first) rather than guess. Before you open the MR, run its tests with "
+               f"AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first; in plain text, ending your last message on the question, if you have neither) rather than guess. Before you open the MR, run its tests with "
                f"`python3 {Path(lifestage.__file__).resolve()} selftest -- <the test command>` in the worktree, so the self-test is on record. "
                f"Then run a fresh-eyes verification pass (follow {verify_path}: Setup, Drive, Check; exercise the change at the real user surface "
                "with no JS-eval or mock shortcuts, and run every matching checklist item), and give the draft MR a Verification section: the flows "
