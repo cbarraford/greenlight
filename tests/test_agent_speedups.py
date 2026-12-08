@@ -398,6 +398,7 @@ def test_worker_briefs_and_prompts_enforce_ephemeral_self_review_and_batch_post(
     assert "audit.py gate post" in rules
     assert "git diff" in rules
     assert "never sit in `sleep`/`watch`/`poll`" in rules
+    assert "AskUserQuestion tool" in rules and "never in plain text" in rules  # a question the app can answer
     for name in ("threads.md", "ci.md", "conflicts.md"):
         txt = (ROOT / "prompts" / name).read_text()
         assert "do not poll or sleep" in txt
