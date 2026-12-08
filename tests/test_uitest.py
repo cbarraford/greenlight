@@ -1584,10 +1584,13 @@ def verify_two_host_pings(ui: uitest.UITestSession, mac_ws: str) -> None:
     put(meta["local_home"], {"ts": time.time(), "text": f"{mac_ws}: stuck?\nOptions: dispatch again | stop", "key": key, "ws": [mac_ws]})
     assert ui.wait_for("dashboard", f"{asked} && {lifted}", timeout=20)
     put(meta["remote_home"], {"ts": time.time(), "resolve": key, "why": "the server's own"})
-    time.sleep(3)  # the server's tail reads it within a beat; it must not close the Mac's
+    # a later line on the server: once it shows, its tail has read the resolve before it
+    put(meta["remote_home"], {"ts": time.time(), "text": "sentinel: read?", "key": "@sentinel", "ws": [mac_ws]})
+    ui.wait_for("dashboard", "(ui.bell.asked || []).some(q => q.text === 'sentinel: read?' && q.primary)", timeout=20)
     assert ui.eval("dashboard", asked)["result"], "the server's resolve closed this Mac's ping"
     put(meta["local_home"], {"ts": time.time(), "resolve": key, "why": "done"})
     ui.wait_for("dashboard", f"!({asked})", timeout=20)
+    put(meta["remote_home"], {"ts": time.time(), "resolve": "@sentinel"})
     print("ok  two hosts: this Mac's outbox lifts its workspace; only the Mac's own resolve closes it")
 
 

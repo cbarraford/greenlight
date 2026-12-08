@@ -1567,8 +1567,13 @@ function widget(spec, small){
 /* greenlight asked about these workspaces (mc.bell's asked, from `greenlight.py ping --ws`): they read "Needs you", never shelved or folded into a step stack (on a shared MR, its stack carries the bell),
    until the question is answered, superseded or resolved. Applied to the whole snapshot so every view, count and page agrees. */
 function lift(p){
-  const q = (ui.bell.asked || []).find(q => arr(q.ws).includes(p.name) && (!q.host || !p._runHost || q.host === p._runHost));  // a same-named twin on the other host isn't asked
+  const q = (ui.bell.asked || []).find(q => arr(q.ws).includes(p.name) && askedHere(q, p));
   return q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
+}
+/* the ping's host is the puck's (a same-named twin on the other host isn't asked); a puck with no _runHost (one host's snapshot,
+   unmerged) is greenlight's own host's, as Swift's askedKey() reads it */
+function askedHere(q, p){
+  return !q.host || (p._runHost ? p._runHost === q.host : q.primary !== false);
 }
 function relift(){ if (ui.raw) ui.snap = Object.assign({}, ui.raw, {pucks: ui.raw.pucks.map(lift)}) }
 function sayOf(p){ return p.asked ? p.why : p.action || p.why }
@@ -5109,7 +5114,10 @@ function dqUnsnooze(){
 }
 const dqRisky = c => /^bash$/i.test(String(c.tool || "")) || DQ_DESTRUCTIVE.test(String(c.what || ""));
 const dqLine = t => String(t || "").split("\n").map(l => l.trim()).find(Boolean) || "";
-function dqWs(name){ const p = name && puckOf(name); return p ? {ws: p.name, path: p.path} : {} }
+function dqWs(name, q){  // the asking host's workspace of that name, not a same-named twin on the other host
+  const p = name && ui.snap && ui.snap.pucks.find(p => p.name === name && askedHere(q, p));
+  return p ? {ws: p.name, path: p.path} : {};
+}
 function dqPings(){
   const d = ui.decisions;
   return d ? arr(d.pings) : arr(ui.bell.asked).map(q => ({...q, ping: true}));
@@ -5119,7 +5127,7 @@ function dqPingItem(q){
   const sug = q.suggest && typeof q.suggest === "object" && q.suggest.choice ? q.suggest : null;
   const noteText = sug ? (sug.count ? `Suggested: ${sug.choice} (${sug.agree}/${sug.count} before)` : `Suggested: ${sug.choice}`) : null;
   return {key: "q:" + q.id, sig: q.id, tier: info ? "info" : "ask", glyph: info ? "info" : "needs-fill", tone: info ? null : "--orange",
-    title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0]),
+    title: dqLine(q.text), text: String(q.text || "").trim().split("\n").slice(1).join("\n").trim(), meta: ws.length ? ws.join(", ") : "Greenlight", ts: num(q.ts), ...dqWs(ws[0], q),
     note: noteText,
     actions: [...opts.map(o => ({label: o, suggested: !!(sug && sug.choice === o), run: () => send(o)})), ...(info ? [{label: "Dismiss", run: () => post({cmd: "answerPing", id: q.id, text: "-", dismiss: true})}] : [])],
     reply: send};

@@ -853,6 +853,8 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     c.ping(#"{"resolve": "@lift", "why": "shipped"}"#)
     check("inbox: resolve empties asked", c.asked.isEmpty)
     // a second outbox (this Mac's beside the server's): its own `seen`, its pings answer here, and each host's resolve closes only its own
+    ud.removeObject(forKey: "seen-\(hostNorm(host))"); ud.set(9, forKey: "seen")
+    check("inbox: the count from before per-host keys still holds for `host`", c.seen() == 9)
     let mac = isLocalHost(host) ? "other-host" : "local", seenServer = c.seen()  // the host the run isn't on
     c.ping("#start 7", from: mac)
     c.ping(#"{"text": "mac-ws: stuck?", "key": "@stuck"}"#, from: mac)
@@ -991,6 +993,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           mainC.autonomy?.gate == 0.4 && mainC.questions.first?.auto == nil
           && mainC.questions.first?.answer?.hasPrefix("Reconsidering:") == true
           && gateHeld == true && gateAllowed == true)
+    var qOther = qAuto; qOther.id = UUID(); qOther.auto = "aud-2"; qOther.host = isLocalHost(host) ? "other-host" : "local"
+    mainC.questions = [qOther]
+    mainC.undoAuto(qOther)
+    check("core: Ask again on an auto answer runs autonomy.py undo on the host that answered it",
+          sshLog.last { $0.remote.contains("autonomy.py undo") }.map { sameHost($0.host, qOther.host ?? "") } == true)
 
     // 4. System One: load, set (swap fallback), key, test
     responder = { r, _, _ in
@@ -2415,6 +2422,12 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     check("glance: a workspace a waiting ping names needs you, as the dashboard lifts it: \(lifted)",
           lifted == GlanceCounts(needs: 4, working: 1, merge: 2, blocked: 1))
     check("glance: no snapshot yet counts nothing", glanceCounts([]) == GlanceCounts())
+    let other = isLocalHost(host) ? "other-host" : "local"  // the host the run isn't on
+    let twins: [[String: Any]] = [["name": "t", "state": "working", "_runHost": host], ["name": "t", "state": "working", "_runHost": other]]
+    let mine = glanceCounts(twins, asked: [askedKey("t", other)]), primary = glanceCounts(twins, asked: [askedKey("t", nil)])
+    check("glance: a ping lifts its own host's workspace, never a same-named twin on the other: \(mine) \(primary)",
+          mine == GlanceCounts(needs: 1, working: 1) && primary == GlanceCounts(needs: 1, working: 1)
+          && glanceCounts([["name": "t", "state": "working"]], asked: [askedKey("t", other)]) == GlanceCounts(working: 1))
 
     let now: TimeInterval = 1_000_000
     let usage: [[String: Any]] = [

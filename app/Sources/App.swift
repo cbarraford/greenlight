@@ -4289,7 +4289,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
-    var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { $0.ws ?? [] }) }
+    var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
 
     /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
     func glanceDid(_ a: GlanceAction) {
