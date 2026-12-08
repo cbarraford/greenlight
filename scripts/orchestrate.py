@@ -101,7 +101,7 @@ def _brief_rules(doc):
         lines.append("- iterate with targeted tests, then run final lint/codegen/test suites concurrently before pushing to get CI green;")
     if not keys or "ready" in keys:
         lines.append("- keep drafts as drafts;")
-    lines += ["- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first) and act on my answer; only an agent with neither tool asks in plain text, as its last message; don't guess;",
+    lines += ["- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first) and act on my answer; only an agent with neither tool asks in plain text, ending its last message on it; don't guess;",
               "- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running `audit.py gate push --execute`;",
               "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh worker when new events arrive)."]
     return "\n".join(lines)
@@ -350,7 +350,7 @@ def brief(r, card, handoff=""):
                  f"ade worktree set --worktree id:{r.get('id')} --comment \"Goal met: <why>\"`.")
     if (r.get("agent") or {}).get("state") in (None, "", "none") and (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
         body += ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
-                 f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text if you have neither) and act on the answer; don't guess.")
+                 f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on it, if you have neither) and act on the answer; don't guess.")
     return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
 
