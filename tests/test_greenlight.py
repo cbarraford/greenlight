@@ -824,6 +824,18 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_play, 
     assert (_d["rules"], _d["intro"], _d["options"], _d["follows_base"]) == ("b3", "Mine.", {"solo": ""}, ["rules"]), _d
 _own.unlink()
 _play.unlink()
+# a base no save could write (a check step after merge) isn't followed, so your copy still saves; once fixed, it follows again
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _bf.write_text(_v(["ci_green", "merge"], "b1"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_v(["ci_green", "merge"], "b2").replace("2. `merge` — merge.", "2. `merge` — merge.\n3. `deploy` — d. Done: `check=deploy`"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "merge"] and "follows_base" not in _d, _d
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))  # saves, keeping the stamp
+    _bf.write_text(_v(["ci_green", "deploy", "merge"], "b3"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "deploy", "merge"] and _d["rules"] == "b3", _d
+_own.unlink()
 # a copy saved over default.md keeps following it when a bundled lifecycle for the repo ships later, and a save keeps that base
 _dflt = greenlight.ROOT / "lifecycles/default.md"
 with mock.patch.object(greenlight, "ROOT", greenlight.STATE / "skill"):

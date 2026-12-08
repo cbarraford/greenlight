@@ -738,7 +738,7 @@ def ref(forge, n):
 
 REPO_MAIN: dict[str, tuple[float, str]] = {}  # project -> (when, its main checkout here): scan seeds it, repos.json fills misses
 REPO_MAIN_TTL = 300
-REPO_FAIL_TTL = 60  # _base_id: a git that failed is asked again sooner (meanwhile nothing follows, as before stamps)
+REPO_FAIL_TTL = 60  # _base_id: a git that never answered is asked again sooner (meanwhile nothing follows); one that did keeps its key
 UNTRUSTED: dict[str, dict] = {}  # main checkout -> trust.snapshot of an in-repo playbook held back this run (scan pings them)
 
 
@@ -944,8 +944,8 @@ def _forge_key(remote):
 
 def _base_id(project, kind, f=None):
     """Which base: a repo playbook by its forge project (so two clones agree and another repo by the same name doesn't; its
-    main checkout when origin isn't a forge URL or there is none), None when that can't be told here (no checkout, git
-    failed or timed out); else the file's name."""
+    main checkout when origin isn't a forge URL or there is none), None when that can't be told here (no checkout, or
+    git has never answered); else the file's name."""
     if kind != "repo":
         key = Path(f).name
     elif not (main := repo_main(project)):
@@ -956,7 +956,7 @@ def _base_id(project, kind, f=None):
             try:
                 url = ade_common.git(main, "remote", "get-url", "origin")  # "" with no origin, or when git fails: rev-parse tells
                 key = _forge_key(url) or (main if url or ade_common.git(main, "rev-parse", "--git-dir") else "")
-            except Exception:  # noqa: BLE001 - git timed out or couldn't run: unknown for REPO_FAIL_TTL (not 30 s a call)
+            except Exception:  # noqa: BLE001 - git timed out or couldn't run: asked again after REPO_FAIL_TTL (not 30 s a call)
                 key = ""
             hit = REPO_IDS[main] = (time.monotonic(), key or (hit[1] if hit else ""))  # a failure keeps the last good key
         if not (key := hit[1]):
@@ -980,7 +980,9 @@ def _follow_base(project, doc, stamp):
     found = _kind_base(project, src)
     if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
         return  # another base: the playbook awaits your approval, or a bundled file is gone
-    base = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
+    base, savable = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
+    if not savable:
+        return  # a base no save could write (a step lifecycle_md refuses): your copy keeps its own text, so it still saves
     for k in same:
         if _part_hash(doc, k) != _part_hash(base, k):
             doc.setdefault("saved", {})[k], doc[k] = doc[k], base[k]  # saved: your file's own text of it
@@ -998,28 +1000,28 @@ def stamped_lifecycle_md(project, doc):
     # a copy saved over a bundled or default lifecycle keeps that base: one approved or shipped since would freeze what followed it
     f, text, kind = _kind_base(project, prev.get("src"))
     bid = _base_id(project, kind, f)
-    if _keeps_stamp(project, prev, kind, bid):
+    base, savable = _as_saved(project, f, text, kind)
+    if _keeps_stamp(project, prev, kind, bid) or (prev and not savable):  # a base no save could write: what you left still follows its fix
         stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
-        base = _as_saved(project, f, text, kind)
         stamp = {"src": kind, **({"id": bid} if bid else {}), **{k: _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
 
 
 def _as_saved(project, f, text, kind):
-    """A base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only on a sign-off),
-    so a part you never changed hashes equal to its stamp; as written when it can't be saved at all."""
+    """(base, savable): a base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only
+    on a sign-off), so a part you never changed hashes equal to its stamp; as written, and False, when no save could write it."""
     base = _parse_lifecycle(f, text, kind)
     try:
-        return _parse_lifecycle(f, lifecycle_md(project, base), kind)
+        return _parse_lifecycle(f, lifecycle_md(project, base), kind), True
     except ValueError:
-        return base
+        return base, False
 
 
 def _keeps_stamp(project, prev, kind, bid):
     """A save keeps a src=repo stamp while that playbook can't be followed from here: it awaits your approval (the base is
-    no repo's now), or which repo this is can't be told (no checkout, git timed out or couldn't run). What you saw and saved
+    no repo's now), or which repo this is can't be told (no checkout, or git has never answered). What you saw and saved
     then is your copy's own text, unfollowed: a part you left alone still matches the stamp and follows the playbook later."""
     if prev.get("src") != "repo":
         return False
