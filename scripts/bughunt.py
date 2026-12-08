@@ -4029,15 +4029,17 @@ def _remove_patch_worktree(repo_dir: Path, wt_dir: Path, branch: str) -> None:
     """Drop the fix worktree, its registration and its local branch, even when the agent broke its `.git` file.
 
     A leftover registration makes the next `worktree add -B` for the same finding fail ("already used by worktree").
-    The branch is safe to delete: an opened PR's commits are already on the remote.
+    The branch is safe to delete: an opened PR's commits are already on the remote, and failed attempts are discarded.
     """
-    def git(*args: str) -> None:
+    def git(*args: str) -> int | None:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, timeout=30)
+            return subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, timeout=30).returncode
+        return None
 
-    git("worktree", "remove", "--force", str(wt_dir))
+    rm_rc = git("worktree", "remove", "--force", str(wt_dir))
     shutil.rmtree(wt_dir, ignore_errors=True)
-    git("worktree", "prune")  # only clears the registration once the directory is gone
+    if rm_rc != 0:
+        git("worktree", "prune")  # only clears the registration once the directory is gone
     git("branch", "-D", branch)  # fails while still registered, so it goes last
 
 

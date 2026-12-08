@@ -2688,8 +2688,8 @@ def test_nightly_pull_aborts_on_a_diverged_copy(tmp_path):
 
 
 def test_patch_cleanup_survives_a_broken_worktree_so_a_retry_can_reuse_the_branch(tmp_path):
-    # The patch agent can leave its worktree without a .git file; teardown must still drop the registration
-    # and the branch, or the next attempt on the same finding dies with git's "already used by worktree" (rc 128).
+    # The patch agent can leave its worktree without a .git file (even with unmerged commits on the branch);
+    # teardown must still drop the registration and the branch, or the next attempt dies with rc 128.
     git = ["git", "-C", str(tmp_path / "repo"), "-c", "user.name=t", "-c", "user.email=t@t"]
     subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path / "repo")], check=True)
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
@@ -2699,6 +2699,8 @@ def test_patch_cleanup_survives_a_broken_worktree_so_a_retry_can_reuse_the_branc
         seen["wt"], seen["branch"] = kw["cwd"], subprocess.run(
             ["git", "-C", str(kw["cwd"]), "branch", "--show-current"], capture_output=True, text=True, check=True,
         ).stdout.strip()
+        wt_git = ["git", "-C", str(kw["cwd"]), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*wt_git, "commit", "-q", "--allow-empty", "-m", "unmerged fix"], check=True)
         (kw["cwd"] / ".git").unlink()
         raise RuntimeError("agent crashed")
 
@@ -2710,3 +2712,30 @@ def test_patch_cleanup_survives_a_broken_worktree_so_a_retry_can_reuse_the_branc
     assert not subprocess.run([*git, "branch", "--list", seen["branch"]], capture_output=True, text=True, check=True).stdout.strip()
     retry = subprocess.run([*git, "worktree", "add", "-B", seen["branch"], str(tmp_path / "retry"), "main"], capture_output=True, text=True)
     assert retry.returncode == 0, retry.stderr
+
+
+def test_patch_cleanup_healthy_teardown_drops_branch_without_repo_wide_prune(tmp_path):
+    # When `worktree remove --force` succeeds, teardown drops the fix worktree and its local branch
+    # without running repo-wide `git worktree prune` (matching `_detached_explore_worktree`).
+    git = ["git", "-C", str(tmp_path / "repo"), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path / "repo")], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    other_wt = tmp_path / "other-wt"
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(other_wt), "main"], check=True)
+    shutil.rmtree(other_wt)  # simulate an unrelated missing worktree (e.g. unmounted path)
+    seen = {}
+
+    def healthy_no_fix(*_a, **kw):
+        seen["wt"], seen["branch"] = kw["cwd"], subprocess.run(
+            ["git", "-C", str(kw["cwd"]), "branch", "--show-current"], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        return ("no changes", 0, "claude")
+
+    finding = {"fingerprint": "abcd1234beef", "title": "t", "priority": 1, "oracle": "o", "track": "t", "fixture": "none", "summary": "s", "where": "x"}
+    with mock.patch.object(bughunt, "run_agent_with_fallback", side_effect=healthy_no_fix):
+        res = bughunt.patch_and_open_draft_pr(finding, repo_dir=tmp_path / "repo", base_ref="main", run_dir=tmp_path)
+    assert res["status"] == "no_fix"
+    porcelain = subprocess.run([*git, "worktree", "list", "--porcelain"], capture_output=True, text=True, check=True).stdout
+    assert seen["wt"].name not in porcelain, porcelain
+    assert other_wt.name in porcelain, porcelain  # unrelated missing worktree was NOT pruned
+    assert not subprocess.run([*git, "branch", "--list", seen["branch"]], capture_output=True, text=True, check=True).stdout.strip()
