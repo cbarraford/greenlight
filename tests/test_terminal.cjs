@@ -1364,6 +1364,7 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
   await page.click("#card .goal"); await page.waitForSelector("#card textarea"); await page.fill("#card textarea", "draft");  // the goal box open: WebKit's own ⇧Tab reaches a textarea
   await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom again"})); await page.waitForSelector("#dlg:not([hidden]) p:has-text('boom again')");  // a second replaces it
   await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab under an open dialog goes to it, not the card behind it");
   await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
@@ -1374,8 +1375,12 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("card").hidden]), [true, false], "then Esc closes the dialog, not the card under it");
   await page.evaluate(() => new Promise(r => setTimeout(r)));  // past the terminal's deferred refocus, were it called
-  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card textarea")), true, "and the keys go back to the goal box it opened over");
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card textarea")), true, "and the keys go back to the goal box the first of the two opened over");
   await page.focus("#card textarea"); await page.keyboard.press("Escape");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");  // from the Goal button, which then disables
+  await page.evaluate(() => { document.querySelector("#card .goal").disabled = true }); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement === $("card")), true, "what had the keys is disabled now: the card takes them, not a dead body");
+  await page.evaluate(() => { document.querySelector("#card .goal").disabled = false });
   // the sidebar hidden (⌘B) under the card: Esc can't go back to a row nobody sees, so the terminal gets the keys
   await page.focus("#card .goal"); await page.keyboard.press("Meta+b"); await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => cur.focus.box.contains(document.activeElement)), true, "Esc with the sidebar hidden goes to the terminal");
