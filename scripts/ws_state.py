@@ -248,6 +248,7 @@ def update(name, **kw):
 
 
 CI_RETRY_CAP = 30  # (sha, job) retry counters kept on a card
+CI_RERUN_KEEP = 3600  # s a re-run job id stays on the card: a prune limit only, must cover ci_intel.RETRY_SETTLE
 
 
 def set_ci_intel(name, lines):
@@ -274,15 +275,20 @@ def record_ci_retry(name, keys):
         return {k: c["ci_retries"][k] for k in keys}
 
 
+def ci_reruns(card, within, now=None):
+    """{job id: when} the forge accepted a retry of it, for those in the last `within` s (card "ci_rerun")."""
+    now = time.time() if now is None else now
+    rec = card.get("ci_rerun")
+    return {k: t for k, t in rec.items() if isinstance(t, (int, float)) and now - t < within} if isinstance(rec, dict) else {}
+
+
 def record_ci_rerun(name, job_ids):
-    """The forge accepted a retry of these job ids just now: {job id: when} (ci_intel.gate: a scan that still shows them
-    failed is the forge catching up, not the re-run failing; a re-run gets new ids). Earlier ones stay for an hour."""
+    """The forge accepted a retry of these job ids just now (ci_intel.gate: a scan that still shows them failed is the
+    forge catching up, not the re-run failing; a re-run gets new ids). Earlier ones stay CI_RERUN_KEEP s."""
     now = int(time.time())
     with lock():
         c = load(name)
-        prev = c.get("ci_rerun") if isinstance(c.get("ci_rerun"), dict) else {}
-        keep = {str(k): t for k, t in prev.items() if isinstance(t, (int, float)) and now - t < 3600}
-        c["ci_rerun"] = keep | {str(j): now for j in job_ids}
+        c["ci_rerun"] = ci_reruns(c, CI_RERUN_KEEP, now) | {str(j): now for j in job_ids}
         save(c)
 
 

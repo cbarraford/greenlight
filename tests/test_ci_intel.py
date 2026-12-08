@@ -282,6 +282,9 @@ assert "oom" not in gp["why"] and "runner" in gp["why"], gp  # the why names onl
 with mock.patch.object(greenlight, "run", return_value=""), mock.patch.object(orchestrate, "log"):
     orchestrate._act_ci_retry(part, "part", gp)  # accepted this time
 assert sorted(ws_state.load("part")["ci_rerun"]) == ["61", "62"]  # both stay in their lag window
+assert ws_state.CI_RERUN_KEEP >= ci_intel.RETRY_SETTLE  # pruning never drops an id still inside gate's window
+assert ws_state.ci_reruns({"ci_rerun": {"a": 1000, "b": 1290, "c": "x"}}, 300, now=1310) == {"b": 1290}  # each on its own time
+assert ws_state.ci_reruns({"ci_rerun": {"jobs": ["61"], "at": 1300}}, 300, now=1310) == {"at": 1300}  # old shape: no job id
 assert ci_intel.gate(part, ws_state.load("part"))["do"] == "skip"  # never 61 a second time
 (HOME / "config.json").unlink()
 later = time.time() + ci_intel.RETRY_SETTLE + 1
