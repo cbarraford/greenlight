@@ -154,15 +154,6 @@ def gitlab_target(event: str, p: dict[str, Any]) -> tuple[str, str | None, set[s
     return None
 
 
-def scanned_rows() -> list[dict[str, Any]]:
-    try:
-        with open(microtick.home() / "last.json", encoding="utf-8") as fh:
-            rows = json.load(fh).get("rows") or []
-        return [r for r in rows if isinstance(r, dict)]
-    except (OSError, ValueError, AttributeError):
-        return []
-
-
 def match(forge: str, repo: str | None, branches: set[str], numbers: set[int], rows: list[dict[str, Any]]) -> list[str]:
     """Paths of the scanned workspaces this event is about: same forge and repo, and its branch or MR number."""
     if not repo:
@@ -194,7 +185,7 @@ def handle(headers: Any, body: bytes, rows: list[dict[str, Any]] | None = None) 
     if not target:
         return 202, "ignored_event"
     reason, repo, branches, numbers = target
-    paths = match(forge, repo, branches, numbers, scanned_rows() if rows is None else rows)
+    paths = match(forge, repo, branches, numbers, microtick.scanned_rows() if rows is None else rows)
     if not paths:
         diag.event("webhook", forge=forge, reason=reason, outcome="unknown_repo", repo_h=diag.h(repo))
         return 202, "unknown_repo"

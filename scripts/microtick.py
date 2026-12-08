@@ -21,9 +21,10 @@ drain()/run_due() runs due entries one at a time (one drainer at a time, .drain.
 or the tick exits 75 because it was, the entry stays queued and is retried `retry` seconds later.
 
 config.json "microticks": {"local": false, "poll": true, "settle": 120, "debounce": 8, "max_wait": 60, "cooldown": 30,
-                           "retry": 10, "timeout": 900, "webhooks": {...}}   (webhooks: see webhooks.py)
-"local" turns on pane_log.py's triggers, "poll": false turns off poll(); enqueue() itself always queues (a webhook is
-its own opt-in).
+                           "retry": 10, "timeout": 900, "lock_wait": 600, "webhooks": {...}}   (webhooks: see webhooks.py)
+"local" turns on pane_log.py's triggers, "poll": false turns off poll() (so does having no enabled orchestrator
+automation); enqueue() itself always queues (a webhook is its own opt-in). "lock_wait": how long a scheduled tick waits
+for a running micro-tick (orchestrate.take_tick_lock) before skipping to the next schedule.
 """
 from __future__ import annotations
 
@@ -44,12 +45,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120}
+DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120,
+                           "lock_wait": 600}
 REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "review", "comment", "verify", "manual", "step",
-                     "stale", "agent_done", "agent_waiting", "answer"})
-CHAINED = frozenset({"step", "stale"})  # the orchestrator's own re-queues: capped, so one that never moves the row can't loop
-CHAIN_MAX = 6  # "step": a mechanical step that went through queues the next; this many in a row, then a real trigger must come
-CI_RUNNING = frozenset({"running", "pending", "created", "waiting_for_resource", "preparing", "scheduled"})  # GitLab's
+                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer"})
+CHAINED = frozenset({"step", "stale", "auto_answer"})  # greenlight's own re-queues: capped, so one that never moves the row can't loop
+CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight answered itself) queues the next; this many in
+               # a row, then a real trigger must come
+POLL_FORGET = 600  # s: agent states older than this (the poll off, the machine asleep, the ADE down) are first sight again
 LOCK_BUSY = 75  # orchestrate.py's exit when another tick holds orchestrate.lock
 KEEP_SECS = 7 * 86400  # an idle entry (no trigger for a week) is pruned on drain
 _cfg_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
@@ -216,8 +219,23 @@ def entries() -> list[dict[str, Any]]:
     return [rec | {"key": k} for k, rec in recs if rec.get("path")]
 
 
+WANT = "orchestrate.want"  # touched every 0.5 s by a scheduled tick waiting for orchestrate.lock (orchestrate.take_tick_lock)
+
+
+def scheduled_waiting(now: float | None = None) -> bool:
+    """A scheduled tick is waiting for orchestrate.lock: micro-ticks give it the lock first. A marker its owner stopped
+    touching (killed mid-wait) counts for 10 s only."""
+    try:
+        return (time.time() if now is None else now) - (home() / WANT).stat().st_mtime < 10
+    except OSError:
+        return False
+
+
 def orchestrator_busy() -> bool:
-    """True while a tick (scheduled or micro) holds orchestrate.lock. The probe never keeps or creates the lock."""
+    """True while a tick (scheduled or micro) holds orchestrate.lock, or a scheduled one is waiting for it. The probe never
+    keeps or creates the lock."""
+    if scheduled_waiting():
+        return True
     f = home() / "orchestrate.lock"
     try:
         fd = os.open(str(f), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -351,13 +369,27 @@ def watch(interval: float = 2.0, once: bool = False) -> None:
         time.sleep(max(0.2, min(interval, (nd - time.time()) if nd else interval)))
 
 
-def _rows() -> list[dict[str, Any]]:
+def scanned_rows() -> list[dict[str, Any]]:
+    """The last scan's workspace rows that have a path (poll() and webhooks.py), [] when there's no readable scan."""
     try:
         with open(home() / "last.json", encoding="utf-8") as fh:
             rows = json.load(fh).get("rows") or []
         return [r for r in rows if isinstance(r, dict) and r.get("path")]
     except (OSError, ValueError, AttributeError):
         return []
+
+
+def poll_enabled() -> bool:
+    """config "poll" isn't false and an orchestrator automation (auto.py --orchestrator) is enabled: a micro-tick acts like a
+    scheduled tick, so the poll and the answer trigger run only where one would. Off when the user turned greenlight off."""
+    if config().get("poll") is False:
+        return False
+    try:
+        autos = json.loads((home() / "automations.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(autos, dict) and any(isinstance(a, dict) and a.get("kind") == "orchestrator" and a.get("enabled", True)
+                                           for a in autos.values())
 
 
 def ci_settled(r: dict[str, Any]) -> str | None:
@@ -374,7 +406,7 @@ def ci_settled(r: dict[str, Any]) -> str | None:
         return p.get("headRefOid") if checks and not busy else None
     m = greenlight.gl(f"projects/{greenlight.pid(project)}/merge_requests/{mr['iid']}")
     st = (m.get("head_pipeline") or {}).get("status")
-    return m.get("sha") if st and st not in CI_RUNNING else None
+    return m.get("sha") if st and st not in greenlight.LIVE_PIPELINE else None  # the set the scan's `ci` owner uses
 
 
 def _agent_states() -> dict[str, set[str]] | None:
@@ -406,6 +438,7 @@ def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list
     fired, out = {p: s for p, s in (prev.get("ci") or {}).items() if p in rows}, []
     for p, r in rows.items():
         if (r.get("next") or {}).get("owner") != "ci":
+            fired.pop(p, None)  # not waiting on CI now: when it is again (a retry at the same head), its finish queues
             continue
         try:
             sha = settled(r)
@@ -424,19 +457,20 @@ def poll(states: dict[str, set[str]] | None = None, settled=None, now: float | N
     """Queue a micro-tick for each scanned workspace whose agent stopped working (and stayed stopped config "settle" s,
     default 120), or whose `ci`-owned pipeline finished. [(path, reason)] queued. auto.py runs it every minute, so the next
     step starts within a few minutes instead of at the next scheduled tick (an average 15 min of a 30 min one)."""
-    cfg = config()
-    if cfg.get("poll") is False:
+    if not poll_enabled():
         return []
-    now = time.time() if now is None else now
+    cfg, now = config(), time.time() if now is None else now
     with _locked("poll", blocking=False, tries=1) as got:
         if not got:
             return []
-        rows, prev = {r["path"]: r for r in _rows()}, _read(".poll")
+        rows, prev = {r["path"]: r for r in scanned_rows()}, _read(".poll")
+        if now - float(prev.get("ts") or 0) > POLL_FORGET:  # an old "busy" would fire for agents that stopped long ago
+            prev = {"ci": prev.get("ci")}
         states = _agent_states() if states is None else states
         out, busy, idle = ([], prev.get("busy") or [], prev.get("idle") or {}) if states is None else \
             _agent_edges(rows, states, prev, now, _num(cfg, "settle"))
         ci, fired = _ci_edges(rows, prev, settled or ci_settled)
-        _write(".poll", {"busy": busy, "idle": idle, "ci": fired})
+        _write(".poll", {"busy": busy, "idle": idle, "ci": fired, "ts": now if states is not None else prev.get("ts")})
     for p, reason in out + ci:
         enqueue(p, reason, immediate=True)  # blocking: the poll state already moved on, so a lost enqueue is a lost edge
     return out + ci

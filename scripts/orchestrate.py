@@ -1909,8 +1909,10 @@ def act(rows, cards, acts):
             done += result
             if a["do"] in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
                 chain_step(r)
-            elif any(x.startswith("left ") and any(s in x for s in STALE) for x in result):
+            elif any(x.startswith("left ") and STALE.search(x) for x in result):
                 chain_step(r, "stale")  # its plan was stale: re-plan from a fresh scan now, not at the next scheduled tick
+            elif a["do"] == "ci_retry" and any(x.startswith("ci-retried ") for x in result):
+                chain_step(r)  # a fresh scan sees the re-run running, so the row is `ci`-owned and the poll sees it finish
             if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
@@ -1945,8 +1947,40 @@ def join_bases(rows):
 
 
 STEP_WENT = ("ran ", "re-reviewed ", "confirmed drift ")  # act_one's word for a mechanical step that went through
-STALE = ("changed since scan", "opened since scan")  # act_one's "left <ws>: …": the plan was stale (an agent that started
-                                                     # since the scan isn't: microtick.poll queues its workspace when it stops)
+# act_one's "left <ws>: …" when the plan went stale: something changed or opened since the scan (or during guard_merge's
+# final check). Not "gone" (nothing to re-plan), not "left full send" (the user's again), not "an agent started" (the
+# poll queues its workspace when it stops).
+STALE = re.compile(r"(changed|opened) (since (the )?scan|during final check)")
+
+
+def take_tick_lock(lk, workspace, wait=None):
+    """orchestrate.lock for a tick. A micro-tick (`workspace`) never waits: the queue retries it, and while a scheduled tick
+    is waiting (microtick.WANT) it steps aside. A scheduled tick waits up to config microticks.lock_wait (600 s; a micro-tick's
+    p95 is ~30 s) for a running one, with WANT set so the queue starts no other, instead of skipping adopt, cleanup and
+    the full scan for a whole schedule."""
+    import microtick  # noqa: PLC0415
+    if workspace and microtick.scheduled_waiting():
+        return False
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        if workspace:
+            return False
+    want = microtick.home() / microtick.WANT
+    deadline = time.time() + (microtick._num(microtick.config(), "lock_wait") if wait is None else wait)
+    try:
+        while time.time() < deadline:
+            want.touch()
+            time.sleep(0.5)
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+        diag.event("guard", guard="concurrency", did="tick_skip")  # the micro-tick outlasted the wait: next schedule
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            want.unlink()
 
 
 def chain_step(r, reason="step"):
@@ -2448,9 +2482,7 @@ def main():
             sys.exit("usage: orchestrate.py tick [--json] [--workspace <path>]")
         greenlight.STATE.mkdir(parents=True, exist_ok=True)
         with open(greenlight.STATE / "orchestrate.lock", "w") as lk:
-            try:
-                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not take_tick_lock(lk, workspace):
                 print("another tick is running: skipped")
                 # a micro-tick asks to be retried (EX_TEMPFAIL); the scheduled tick's skip stays a success
                 sys.exit(LOCK_BUSY if workspace else 0)

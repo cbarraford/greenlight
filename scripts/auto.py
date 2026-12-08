@@ -423,10 +423,11 @@ def deploy_copy(now=None):
 
 def poll_microticks():
     """`microtick.py poll` in the background: an agent that stopped working or a pipeline that finished queues its workspace's
-    micro-tick, and the poll drains the queue itself. False when config "microticks": {"poll": false} (or it couldn't start)."""
+    micro-tick, and the poll drains the queue itself. False when the poll is off (config "microticks": {"poll": false}, or no
+    enabled orchestrator automation: microtick.poll_enabled) or couldn't start."""
     try:
         import microtick
-        if microtick.config().get("poll") is False:
+        if not microtick.poll_enabled():
             return False
         subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "microtick.py"), "poll"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
