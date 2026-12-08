@@ -544,15 +544,13 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     fake_panes = [dict(p) for p in listed]
     # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
     live = {p["handle"]: p["session"] for p in fake_panes} | {"%44": "mc-hidden01"}
-    calls, at_self_kill, fail_self_kill = [], {}, []
+    calls, at_self_kill = [], {}
 
     def tmux(*a):
         calls.append(a)
         if a[0] == "list-panes":
             return "\n".join(h for h, s in live.items() if s == a[3][1:])
         if a[0] == "kill-pane":
-            if a[2] == os.environ.get("TMUX_PANE") and fail_self_kill:
-                raise RuntimeError("tmux kill-pane: failed")
             if a[2] == os.environ.get("TMUX_PANE"):  # the caller's own pane: what's done before its kill is all that's done
                 at_self_kill.update(sidecar=osc.load_session_state("mc-06498300", home=home),
                                     checked={c[2][1:] for c in calls if c[0] == "has-session"})
@@ -601,17 +599,16 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01"):
         assert osc.load_session_state(sess, home=home) is not None
 
-    # Its own pane's kill failing leaves its session alive, so the sidecar it took first comes back
+    # Not its session's last pane (an editor stays beside it): the session lives on, and so does its sidecar
+    calls.clear()
+    at_self_kill.clear()
     osc.save_session_state("mc-06498300", {"status": {"state": "done", "app": "codex"}}, home=home)
     fake_panes[:] = [dict(p) for p in listed]
-    live["%38"] = "mc-06498300"
-    fail_self_kill.append(True)
+    live.update({"%38": "mc-06498300", "%50": "mc-06498300"})  # %50: nvim, no target
     ade_basement._close_panes({"mc-06498300": [("%38", "node")]}, "/repo.feat", ["/repo", "/repo.feat"])
-    assert live.get("%38") == "mc-06498300"
-    assert ("list-panes", "-s", "-t", "=mc-06498300", "-F", "#{pane_id}") in calls  # the sidecar-first path ran
-    assert (osc.load_session_state("mc-06498300", home=home) or {}).get("status", {}).get("app") == "codex"
-    fail_self_kill.clear()
-    live.pop("%38")
+    assert ("list-panes", "-s", "-t", "=mc-06498300", "-F", "#{pane_id}") in calls and "%38" not in live
+    assert at_self_kill["sidecar"] is not None and osc.load_session_state("mc-06498300", home=home) is not None
+    live.pop("%50")
 
     # A failed re-listing after the remove kills nothing: it can't tell where the panes are now
     calls.clear()
