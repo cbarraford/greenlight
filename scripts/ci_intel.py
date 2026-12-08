@@ -596,7 +596,7 @@ def gate(r, card, o=None, now=None):
     forge, project = r.get("forge") or "gitlab", r.get("project") or ""
     if not all(retry_cmd(forge, project, j) for j in jobs):
         return None  # cannot retry mechanically: let an agent look at it
-    import ws_state  # noqa: PLC0415 - lazy, as in set_ci_intel
+    import ws_state  # noqa: PLC0415 - lazy, as in _sync_card
     rerun = ws_state.ci_reruns(card or {}, RETRY_SETTLE, now)
     left = [(j, why) for j, why in zip(jobs, reasons) if job_ref(j)[1] not in rerun]  # shown failed right after a re-run: lag
     jobs, reasons = [j for j, _ in left], [why for _, why in left]
