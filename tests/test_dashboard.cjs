@@ -1566,7 +1566,7 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "2", pick: true}, "an option's key goes as a pick");
   const asks = (await posts(page, "ask")).length;
   await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't showing that menu any more; answer it in words"}));
-  await page.evaluate(() => mc.update(window.__lastSnap || ui.snap));  // a later render
+  await page.evaluate(() => mc.update(ui.raw));  // a later render
   assert.match(await page.textContent(".fslog .fsans .ast.err"), /isn't showing that menu/, "the failed send's error was wiped");
   assert.equal((await posts(page, "ask")).length, asks, "a failed answer refetched the question (the user's picks gone with it)");
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now

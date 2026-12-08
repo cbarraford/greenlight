@@ -201,6 +201,11 @@ def test_a_stale_option_click_never_types_into_a_done_agent():
         assert orca.call_args.args == ("terminal", "send", "--terminal", "%9", "--text", "record pass", "--enter")
         assert dash.answer("a", "3")["ok"]  # a typed "3" answers "How many retries should I configure?": only a click is refused
     assert orca.call_args.args == ("terminal", "send", "--terminal", "%9", "--text", "3", "--enter")
+    ag["state"] = "waiting"  # a stale "waiting" (an ADE's own signal, or a plain question since): still no menu on screen
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": ["❯ "]})), \
+            mock.patch.object(greenlight, "orca") as orca, mock.patch.object(dash, "_note_answer"):
+        assert "menu" in dash.answer("a", "2", pick=True)["error"]
+        assert orca.call_count == 0
 
 
 def test_a_numbered_list_in_a_done_reply_is_no_picker():
@@ -244,6 +249,11 @@ def test_a_permission_prompt_question_is_never_the_screen_above_it():
     claude = [RULE, " Bash command", "   rm -rf build", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
     for screen in (codex, claude, PLAN):  # their question comes from the prompt (ask_q) or the last reply, as before
         assert dash.picker(screen)[0] == "", screen
+    for screen, cmd in ((codex, "make lint"), (claude, "rm -rf build")):  # what it asks to run, never the narration before it
+        ag = {"state": "waiting", "agentType": "codex", "lastAssistantMessage": "I'll check the build", "asking": ade_common.prompt_ask(screen)}
+        with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": screen})), \
+                mock.patch.object(dash, "pending_questions", return_value=None):
+            assert cmd in dash.ask_user("a")["question"], screen
 
 
 def test_a_new_session_never_shows_the_last_ones_reply(tmp_path):
