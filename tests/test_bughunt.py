@@ -2685,3 +2685,28 @@ def test_nightly_pull_aborts_on_a_diverged_copy(tmp_path):
     ):
         assert bughunt.main() == 1
     baseline.assert_not_called()
+
+
+def test_patch_cleanup_survives_a_broken_worktree_so_a_retry_can_reuse_the_branch(tmp_path):
+    # The patch agent can leave its worktree without a .git file; teardown must still drop the registration
+    # and the branch, or the next attempt on the same finding dies with git's "already used by worktree" (rc 128).
+    git = ["git", "-C", str(tmp_path / "repo"), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path / "repo")], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    seen = {}
+
+    def break_worktree(*_a, **kw):
+        seen["wt"], seen["branch"] = kw["cwd"], subprocess.run(
+            ["git", "-C", str(kw["cwd"]), "branch", "--show-current"], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        (kw["cwd"] / ".git").unlink()
+        raise RuntimeError("agent crashed")
+
+    finding = {"fingerprint": "face1234cafe", "title": "t", "priority": 1, "oracle": "o", "track": "t", "fixture": "none", "summary": "s", "where": "x"}
+    with mock.patch.object(bughunt, "run_agent_with_fallback", side_effect=break_worktree), contextlib.suppress(RuntimeError):
+        bughunt.patch_and_open_draft_pr(finding, repo_dir=tmp_path / "repo", base_ref="main", run_dir=tmp_path)
+    porcelain = subprocess.run([*git, "worktree", "list", "--porcelain"], capture_output=True, text=True, check=True).stdout
+    assert seen["wt"].name not in porcelain, porcelain
+    assert not subprocess.run([*git, "branch", "--list", seen["branch"]], capture_output=True, text=True, check=True).stdout.strip()
+    retry = subprocess.run([*git, "worktree", "add", "-B", seen["branch"], str(tmp_path / "retry"), "main"], capture_output=True, text=True)
+    assert retry.returncode == 0, retry.stderr

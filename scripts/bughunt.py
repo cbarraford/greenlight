@@ -4022,8 +4022,23 @@ def patch_and_open_draft_pr(
             engine=eng,
             score=final_score,
         )
-        subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)], capture_output=True)
-        shutil.rmtree(wt_dir, ignore_errors=True)
+        _remove_patch_worktree(repo_dir, wt_dir, branch)
+
+
+def _remove_patch_worktree(repo_dir: Path, wt_dir: Path, branch: str) -> None:
+    """Drop the fix worktree, its registration and its local branch, even when the agent broke its `.git` file.
+
+    A leftover registration makes the next `worktree add -B` for the same finding fail ("already used by worktree").
+    The branch is safe to delete: an opened PR's commits are already on the remote.
+    """
+    def git(*args: str) -> None:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, timeout=30)
+
+    git("worktree", "remove", "--force", str(wt_dir))
+    shutil.rmtree(wt_dir, ignore_errors=True)
+    git("worktree", "prune")  # only clears the registration once the directory is gone
+    git("branch", "-D", branch)  # fails while still registered, so it goes last
 
 
 def open_top_draft_prs(
