@@ -900,6 +900,13 @@ def fs_folded(ui1: uitest.UITestSession) -> bool | None:
     return {("false", True): True, ("true", False): False}.get(tuple(r))
 
 
+FS_H = "document.querySelector('.fslog').offsetHeight"
+
+
+def fs_h(ui1: uitest.UITestSession) -> int:
+    return ui1.eval("dashboard", FS_H)["result"]
+
+
 def fs_click(ui1: uitest.UITestSession, folded: bool) -> None:
     """A real click on the log's toggle, until it reads `folded` (a click as the view lands can hit the page it replaces)."""
     for _ in range(3):
@@ -911,7 +918,8 @@ def fs_click(ui1: uitest.UITestSession, folded: bool) -> None:
 
 
 def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
-    """Full send's log panel along the bottom (fsLog), in the real WKWebView: a real click folds and opens it; Tab reaches
+    """Full send's log panel along the bottom (fsLog), in the real WKWebView: a real click folds and opens it; a real drag on
+    its top edge resizes it, and a drag held across a refresh carries on; Tab reaches
     its toggle (with Full Keyboard Access, `ui1`'s launch argument), and Return and Space open and fold it with the keys
     kept; a refresh keeps the fold and the keys where they were (the page, or the chat composer); ⌘R's reload brings it
     back folded. With the Decision Queue open a refresh takes the composer's keys in every view, on main too: not this one's. The toggle's own focus across a refresh is test_dashboard.cjs's:
@@ -943,6 +951,26 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                 assert_png(shot)
         assert ui1.state()["keys"] == "page"
         print("ok  real clicks open and fold Full send's log")
+
+        fs_click(ui1, False)  # the grip shows on the open log only
+        h0 = fs_h(ui1)
+        assert ui1.native_drag("dashboard", "#fs-grip", -60)["ok"]  # its top edge up 60 points: 60 taller
+        ui1.wait_for("dashboard", f"Math.abs({FS_H} - {h0 + 60}) <= 1 && !document.body.classList.contains('fsrsz')", timeout=5)
+        print(f"ok  a native drag on the log's top edge resizes it ({h0} → {fs_h(ui1)} px)")
+        h1 = fs_h(ui1)
+        assert ui1.native_drag("dashboard", "#fs-grip", -40, hold=True)["ok"]
+        ui1.wait_for("dashboard", f"Math.abs({FS_H} - {h1 + 40}) <= 1 && document.body.classList.contains('fsrsz')", timeout=5)
+        refreshed()  # a snapshot lands with the button still down: the panel is rebuilt under the pointer
+        assert abs(fs_h(ui1) - (h1 + 40)) <= 1, "a refresh mid-drag lost the dragged height"
+        assert ui1.native_drag("dashboard", None, 30)["ok"]  # carry on down, then let go
+        ui1.wait_for("dashboard", f"Math.abs({FS_H} - {h1 + 10}) <= 1 && !document.body.classList.contains('fsrsz')", timeout=5)
+        assert ui1.eval("dashboard", "localStorage.getItem('fsLogH')")["result"] == str(fs_h(ui1)), "the dragged height isn't kept"
+        h2 = fs_h(ui1)
+        assert ui1.native_drag("dashboard", "#fs-grip", 2)["ok"]  # a jitter on the grip: no resize
+        time.sleep(0.3)
+        assert fs_h(ui1) == h2, "a 2-point jitter resized the log"
+        print("ok  a held native drag carries on across a refresh, and a jitter keeps the height")
+        fs_click(ui1, True)  # folded again, for the keys below
 
         for _ in range(40):  # Tab to it, as Full Keyboard Access lets a keyboard user (a Mac button never takes the keys on a click)
             if ui1.eval("dashboard", "document.activeElement.id")["result"] == "fs-logtog":
@@ -991,7 +1019,8 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     finally:
         fs.unlink(missing_ok=True)
         ui1.action("setAppearance", mode="system")
-        ui1.eval("dashboard", "(() => { if (ui.dq?.open) dqClose(true); return mc.paletteAction('view', 'overview') })()")
+        ui1.native_drag("dashboard", None, 0)  # a drag a failure left held lets go
+        ui1.eval("dashboard", "(() => { if (ui.dq?.open) dqClose(true); fsGripReset(); return mc.paletteAction('view', 'overview') })()")
         rescan(ui1)
         ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
 

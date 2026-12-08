@@ -184,6 +184,8 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
             ("nclick", "--socket", str(sock), "#btn"),
             ("nclick", "--socket", str(sock), "--target", "terminal", "--right", ".ws"),
             ("key", "--socket", str(sock), "tab", "--shift"),
+            ("ndrag", "--socket", str(sock), "--dy", "-40", "--hold", "#grip"),
+            ("ndrag", "--socket", str(sock), "--dy", "30"),
             ("screenshot", "--socket", str(sock), "--out", str(tmp_path / "s.png")),
             ("wait", "--socket", str(sock), "true", "--timeout", "1"),
             ("stop", "--socket", str(sock)),
@@ -195,6 +197,8 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
         assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#btn", "right": False} in sent
         assert {"cmd": "nativeClick", "target": "terminal", "selector": ".ws", "right": True} in sent
         assert {"cmd": "nativeKey", "target": "dashboard", "key": "tab", "shift": True} in sent
+        assert {"cmd": "nativeDrag", "target": "dashboard", "dy": -40.0, "hold": True, "selector": "#grip"} in sent
+        assert {"cmd": "nativeDrag", "target": "dashboard", "dy": 30.0, "hold": False} in sent, "no selector carries on the held press"
 
     # wait timeout returns 1
     with mock.patch.object(uitest, "rpc", return_value={"ok": True, "result": False}):
@@ -248,6 +252,19 @@ def test_session_native_click_and_key_record_their_steps():
     assert m_rpc.call_args_list[0].args[1]["right"] is False and m_rpc.call_args_list[2].args[1]["right"] is True
     assert m_rpc.call_args_list[1].args[1]["meta"] is False and m_rpc.call_args_list[3].args[1]["meta"] is True
     assert [t["op"] for t in sess.trace] == ["nclick", "key", "nclick", "key"]
+
+
+def test_session_native_drag_holds_then_carries_on():
+    sess = uitest.UITestSession.__new__(uitest.UITestSession)
+    sess.socket_path, sess.record_trace, sess.trace = "s.sock", True, []
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.native_drag("dashboard", "#fs-grip", -40, hold=True)
+        sess.native_drag("dashboard", None, 30)
+    assert [c.args[1] for c in m_rpc.call_args_list] == [
+        {"cmd": "nativeDrag", "target": "dashboard", "dy": -40, "hold": True, "selector": "#fs-grip"},
+        {"cmd": "nativeDrag", "target": "dashboard", "dy": 30, "hold": False},
+    ]
+    assert [t["op"] for t in sess.trace] == ["ndrag", "ndrag"]
 
 
 def test_make_fixture_resolves_symlinked_root_for_native_worktrees(tmp_path):
