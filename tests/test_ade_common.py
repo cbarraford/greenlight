@@ -756,6 +756,28 @@ def test_codex_escape_hint_at_an_empty_prompt_is_not_an_unsent_draft():
             assert ade_common.screen_state(rows)["state"] == "unsent_draft", name
 
 
+def test_agy_mode_hint_at_an_empty_prompt_is_not_an_unsent_draft():
+    """agy draws its mode hint in its empty box in grey (a truecolor, not dim): draft() read it as typed text, so cleanup kept
+    every idle agy workspace with a closed PR ("holds text you haven't sent") and a merged one said its text went with it.
+    Captured with capture-pane -e from live logged-in agy 1.5.26 panes (pr326-live-proof; status line made generic)."""
+    rule = "\x1b[38;2;7;54;66m" + "─" * 80
+    turn = ["\x1b[1m\x1b[38;2;38;139;210m> Reply with exactly the word: ok.\x1b[0m", "", "  \x1b[38;2;238;232;213mok\x1b[39m", "", rule]
+    status = [rule, "\x1b[39m[Gemini 4 Neon \x1b[36m⚡high\x1b[39m] \x1b[32m░░░░░░░░░░\x1b[39m 2% | feat", "", ""]
+    box = "\x1b[38;2;38;139;210m>\x1b[39m "
+    for hint in ("Auto mode: edits & safe commands auto-approved", "Plan mode: research & plan only",
+                 "Accept-edits mode: file edits auto-approved", ""):  # shift+tab cycles them; the default mode shows none
+        line = box + (f"\x1b[38;2;131;148;150m{hint} (shift+tab to cycle)\x1b[39m" if hint else "")
+        for name, read in CODEX_READS.items():
+            rows = [read(x) for x in [*turn, line, *status]]
+            assert ade_common.draft(rows) == "", (name, hint, ade_common.draft(rows))
+            assert ade_common.screen_state(rows)["state"] == "finished", (name, hint)
+    for typed in ("unsent draft please keep", "Auto mode: on"):  # typed text, even naming a mode, stays the user's draft
+        for name, read in CODEX_READS.items():
+            rows = [read(x) for x in [*turn, box + typed, *status]]
+            assert ade_common.draft(rows) == typed, (name, ade_common.draft(rows))
+            assert ade_common.screen_state(rows)["state"] == "unsent_draft", name
+
+
 def test_codex_footer_under_an_older_bottom_rule():
     """Codex's update banner (a boxed panel) still on screen put a bottom rule above its box: footer_start took that rule,
     kept the status and hint rows, and a live spinner read finished, a finished turn's empty box no idle prompt."""

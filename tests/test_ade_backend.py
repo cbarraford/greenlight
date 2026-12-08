@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import types
 from unittest import mock
 
@@ -514,3 +515,171 @@ def test_unregister_by_name_forge_path_and_deleted_dir(home, repo, monkeypatch, 
     assert ade_basement.resolve_saved("") is None
     with pytest.raises(RuntimeError, match="not registered"):
         ade_basement.unregister("ghost")
+
+
+def test_runs_harness_reads_the_real_process_tree(tmp_path):
+    """A harness that runs under a launcher is told from a REPL or a dev server by its argv, found under the pane's
+    shell (whose own argv never names it) through a real `ps`."""
+    node = tmp_path / "bin" / "node"  # bash as `node`: ps shows the argv it was given, whatever Python runs the test
+    codex, dev = tmp_path / "bin" / "codex.js", tmp_path / "codex" / "feat" / "dev.js"  # dev: a server in a `codex/` folder
+    node.parent.mkdir()
+    node.symlink_to(shutil.which("bash"))
+    for f in (codex, dev):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("sleep 9\n:\n")
+    (tmp_path / "pane.sh").write_text(f"{node} {codex}\n:\n")
+    procs = [subprocess.Popen(a, start_new_session=True) for a in (
+        ["/bin/sh", str(tmp_path / "pane.sh")],  # the pane's shell, its agent a child
+        [str(node), "--norc", "-c", "sleep 9; :"],  # a REPL, `node --norc -c …`: no agent in its argv
+        [str(node), str(dev)],
+        [str(node), str(codex)])]  # the pane's own process is the agent (`exec codex`)
+    shell, repl, server, own = procs
+    try:
+        for _ in range(50):
+            if ade_basement._runs_harness(shell.pid, "codex"):
+                break
+            time.sleep(0.1)
+        assert ade_basement._runs_harness(shell.pid, "codex")
+        assert not ade_basement._runs_harness(shell.pid, "gemini")
+        assert not ade_basement._runs_harness(repl.pid, "codex") and not ade_basement._runs_harness(server.pid, "codex")
+        assert not ade_basement._runs_harness(None, "codex") and ade_basement._runs_harness(own.pid, "codex")
+    finally:
+        for pr in procs:
+            os.killpg(pr.pid, 9)  # its group: the sleeps too
+    ade_basement._KIDS = (0.0, {})
+
+
+def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkeypatch):
+    import osc
+
+    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001", "mc-quit0001"):
+        osc.save_session_state(sess, {"status": {"state": "done", "app": "agy"}}, home=home)
+    # %45: nvim, %48: a node dev server and %51: a node REPL holding unsaved state, each named its session's agent by the
+    # session's OSC sidecar (%51's Codex quit; Codex runs as node too, so only its argv tells them apart)
+    agents = [{"handle": h, "agentType": t} for h, t in (("%38", "codex"), ("%40", "agy"), ("%43", "agy"), ("%45", "agy"),
+                                                         ("%48", "claude"), ("%49", "claude"), ("%51", "codex"), ("%52", "codex"), ("%53", "codex"))]
+    fake_trees = [
+        {"id": "/repo", "path": "/repo", "repoId": "/repo", "isMainWorktree": True},
+        {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False, "agents": agents},
+    ]
+    listed = [
+        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "node", "pid": "938"},
+        {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "-zsh"},
+        {"handle": "%40", "session": "mc-shared01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
+        {"handle": "%41", "session": "mc-shared01", "cwd": "/repo", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%43", "session": "mc-hidden01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
+        {"handle": "%42", "session": "mc-other123", "cwd": "/repo", "title": "✳", "at": "1", "cmd": "claude"},
+        {"handle": "%45", "session": "sh-editor01", "cwd": "/repo.feat", "title": "nvim", "at": "1", "cmd": "nvim"},  # unsaved buffers
+        {"handle": "%46", "session": "sh-editor01", "cwd": "/repo.feat", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%47", "session": "sh-editor01", "cwd": "/repo.feat", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%48", "session": "mc-claude001", "cwd": "/repo.feat", "title": "npm", "at": "1", "cmd": "node"},
+        {"handle": "%49", "session": "mc-claude001", "cwd": "/repo.feat", "title": "✳ Claude Code", "at": "1", "cmd": "2.1.339"},
+        {"handle": "%51", "session": "mc-repl0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "951"},
+        {"handle": "%52", "session": "mc-quit0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "952"},
+        {"handle": "%53", "session": "mc-quit0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "955"},
+    ]
+    fake_panes = [dict(p) for p in listed]
+    # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
+    live = {p["handle"]: p["session"] for p in fake_panes} | {"%44": "mc-hidden01"}
+    calls, at_self_kill = [], {}
+
+    def tmux(*a):
+        calls.append(a)
+        if a[0] == "list-panes":
+            return "\n".join(h for h, s in live.items() if s == a[3][1:])
+        if a[0] == "kill-pane":
+            if a[2] == os.environ.get("TMUX_PANE"):  # the caller's own pane: what's done before its kill is all that's done
+                at_self_kill.update(sidecar=osc.load_session_state("mc-06498300", home=home),
+                                    checked={c[2][1:] for c in calls if c[0] == "has-session"})
+            live.pop(a[2])
+        if a[0] == "has-session" and a[2][1:] not in live.values():
+            raise RuntimeError("tmux has-session: can't find session")
+        return ""
+
+    def wt_rm(*a, **k):  # meanwhile %46's shell cd'd into the main checkout, %47's opened vim, %43's agent quit into vim,
+        calls.append(("wt_rm", a[1]))  # and Worktrunk trashed the folder under %38
+        now = {p["handle"]: p for p in fake_panes}
+        now["%43"]["cmd"] = "vim"
+        now["%46"]["cwd"] = "/repo"
+        now["%47"]["cmd"] = "vim"
+        now["%38"]["cwd"] = "/repo/.git/wt/trash/repo.feat-1796220395"
+        procs[952] = [(954, "0:01", "node --interactive")]  # and %53's Codex quit into a server that runs a Gemini
+        procs[955] = [(956, "0:01", "node server.js")]
+        procs[956] = [(957, "0:01", "node /opt/homebrew/bin/gemini")]
+
+    monkeypatch.setattr(ade_basement, "worktrees", lambda: fake_trees)
+    monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: [dict(p) for p in fake_panes])
+    monkeypatch.setattr(ade_basement, "outside", lambda *a, **k: None)
+    monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda path, goal: calls.append(("set_goal", path, goal)))
+    monkeypatch.setattr(ade_basement, "tmux", tmux)
+    # %38's login shell runs Codex under node; %51 runs a bare REPL
+    # %52's Codex quits into a node REPL during the remove: re-read before the kill, it runs on
+    # (only a fresh ps read sees that: a cached one still holds the listing's). %38's Codex is _spawn's grandchild
+    procs = {1: [(938, "1:00", "-zsh"), (951, "1:00", "node --interactive"), (952, "1:00", "-zsh"), (955, "1:00", "-zsh")],
+             938: [(939, "1:00", "zsh -lic codex --yolo")], 939: [(940, "1:00", "node /opt/homebrew/bin/codex --yolo")],
+             952: [(953, "1:00", "node /opt/homebrew/bin/codex")], 955: [(958, "1:00", "node /opt/homebrew/bin/codex")]}
+    cached = dict(procs)
+    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: procs if fresh else cached)
+
+    # If worktrunk.remove fails, nothing is killed
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
+    with pytest.raises(RuntimeError, match="dirty"):
+        ade_basement.remove("/repo.feat", hooks=False)
+    assert calls == []
+
+    # On success only the worktree's own agents and bare shells die, never a session: one left with panes keeps them
+    # and its sidecar. An editor there runs on, and so does a shell that left for another worktree or opened one during the remove.
+    # Run by %38's Codex (an agent pane reads as its agent while its tool call runs; a shell running remove() reads as
+    # python3 and is no target), first listed in the first-listed session: its kill ends remove(), so every other pane goes first
+    monkeypatch.setenv("TMUX_PANE", "%38")
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", wt_rm)
+    ade_basement.remove("/repo.feat", hooks=False)
+    assert calls[:2] == [("wt_rm", "/repo.feat"), ("set_goal", "/repo.feat", "")]  # the goal goes before any pane does
+    kills = [c[2] for c in calls if c[0] == "kill-pane"]
+    assert kills[-1] == "%38" and set(kills) == {"%38", "%39", "%40", "%49"}, kills
+    # %38 was its session's last pane: the sidecar went before the kill, and every other session was checked by then
+    assert at_self_kill["sidecar"] is None
+    assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01", "mc-quit0001", "mc-repl0001"}, at_self_kill
+    assert not any(c[0] == "kill-session" for c in calls)
+    assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
+                    "%47": "sh-editor01", "%48": "mc-claude001", "%51": "mc-repl0001", "%52": "mc-quit0001", "%53": "mc-quit0001"}
+    assert osc.load_session_state("mc-06498300", home=home) is None  # every pane gone: tmux ended it
+    for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001", "mc-quit0001"):
+        assert osc.load_session_state(sess, home=home) is not None
+
+    # Not its session's last pane (an editor stays beside it): the session lives on, and so does its sidecar
+    calls.clear()
+    at_self_kill.clear()
+    osc.save_session_state("mc-06498300", {"status": {"state": "done", "app": "codex"}}, home=home)
+    fake_panes[:] = [dict(p) for p in listed]
+    live.update({"%38": "mc-06498300", "%50": "mc-06498300"})  # %50: nvim, no target
+    ade_basement._close_panes({"mc-06498300": [("%38", "node", "codex")]}, "/repo.feat", ["/repo", "/repo.feat"])
+    assert ("list-panes", "-s", "-t", "=mc-06498300", "-F", "#{pane_id}") in calls and "%38" not in live
+    assert at_self_kill["sidecar"] is not None and osc.load_session_state("mc-06498300", home=home) is not None
+    live.pop("%50")
+
+    # A failed ps proves no node pane an agent: it runs on, and the panes after it still close
+    calls.clear()
+    live.update({"%38": "mc-06498300", "%39": "mc-06498300"})
+    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: (_ for _ in ()).throw(OSError("ps exited 1")))
+    ade_basement._close_panes({"mc-06498300": [("%38", "node", "codex"), ("%39", "-zsh", "")]}, "/repo.feat", ["/repo", "/repo.feat"])
+    assert [c[2] for c in calls if c[0] == "kill-pane"] == ["%39"] and "%38" in live
+    live.pop("%38")
+
+    # A failed re-listing after the remove kills nothing: it can't tell where the panes are now
+    calls.clear()
+    fake_panes[:] = [dict(p) for p in listed]
+    live.update({p["handle"]: p["session"] for p in listed})
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: monkeypatch.setattr(
+        ade_basement, "panes", lambda cmd=False: (_ for _ in ()).throw(RuntimeError("tmux: no server"))))
+    ade_basement.remove("/repo.feat", hooks=False)
+    assert not any(c[0] == "kill-pane" for c in calls)
+
+    # Orphaned panes whose cwd was moved to Worktrunk's trash never attach to the main checkout; Linux's unlinked cwd
+    # ("<path> (deleted)") still belongs to its worktree
+    assert ade_basement._owner_of("/repo/.git/wt/trash/repo.feat-1796220395 (deleted)", ["/repo"]) is None
+    assert ade_basement._owner_of("/repo/.git/wt/trash/repo.feat-1796220395", ["/repo"]) is None
+    assert ade_basement._owner_of("/repo/subdir (deleted)", ["/repo"]) == "/repo"
+    assert ade_basement._owner_of("/repo.feat/build (deleted)", ["/repo", "/repo.feat"]) == "/repo.feat"
+    assert ade_basement._owner_of("/repo.feat (deleted)", ["/repo", "/repo.feat"]) == "/repo.feat"  # its root, once removed
+    assert ade_basement._owner_of("/repo/subdir", ["/repo"]) == "/repo"

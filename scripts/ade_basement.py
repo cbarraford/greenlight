@@ -662,9 +662,17 @@ def _match_prefix(path, pairs):
     return None
 
 
+def _trashed_cwd(cwd):
+    """True when a pane's working directory was moved into Worktrunk's trash (a removed worktree)."""
+    return "/.git/wt/trash/" in cwd + "/"
+
+
 def _owner_of(cwd, paths):
-    """Return the longest worktree path in paths containing cwd, matching normpath first and realpath for symlinks."""
-    if not cwd:
+    """Return the longest worktree path in paths containing cwd, matching normpath first and realpath for symlinks. Linux
+    reports an unlinked cwd as "<path> (deleted)": a removed subfolder still belongs to its worktree (as session_reaper's
+    _clean_cwd_for_owner reads it); a trashed one belongs to none, never the main checkout above it."""
+    cwd = (cwd or "").removesuffix(" (deleted)")
+    if not cwd or _trashed_cwd(cwd):
         return None
     norm, real = paths if isinstance(paths, tuple) and len(paths) == 2 and isinstance(paths[0], list) else _path_map(paths)
     ncwd = os.path.normpath(cwd)
@@ -858,10 +866,10 @@ _SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as 
 _KIDS: tuple[float, dict[int, list[tuple[int, str, str]]]] = (0.0, {})
 
 
-def _kids():
+def _kids(fresh=False):
     """pid -> [(child pid, etime, args)], read once per listing: ps costs ~60 ms, a listing checks every idle Claude pane."""
     global _KIDS
-    if time.monotonic() - _KIDS[0] > 2:
+    if fresh or time.monotonic() - _KIDS[0] > 2:
         kids: dict[int, list[tuple[int, str, str]]] = {}
         for line in external._ps("pid=,ppid=,etime=,args="):
             if len(r := line.split(None, 3)) == 4 and r[0].isdigit() and r[1].isdigit():
@@ -1145,9 +1153,77 @@ def _teardown(main, path):
 ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
 
 
+def _runs_harness(pid, h):
+    """Whether the process tree from a pane's pid down runs harness `h`, by a ps read now (`external.agent_of` on each argv, so a
+    `node …/bin/codex` counts and `node --interactive` or a dev server under a `codex/` folder doesn't). A generic `node` or
+    `bun` pane is its session's agent only on that proof; a failed ps proves nothing, so the pane runs on. ponytail: the
+    whole tree, so a background `codex exec &` behind a foreground REPL counts; the foreground pgid if that ever bites."""
+    try:
+        root, kids = int(pid), _kids(fresh=True)
+    except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+    args = [a for ks in kids.values() for k, _, a in ks if k == root]  # the root's own argv: _kids() maps children
+    todo, seen = [root], {root}
+    while todo:
+        for k, _, a in kids.get(todo.pop(), []):
+            if k not in seen:
+                seen.add(k)
+                args.append(a)
+                todo.append(k)
+    return any(external.agent_of(a.split()) == h for a in args)
+
+
+def _worktree_pane_targets(path, all_panes, paths, agents):
+    """{session: [(pane handle, what runs in it, its agent's harness or "")]} for the panes owned by `path` that run a bare shell, or one of its agents
+    (`agents`: handle -> agentType) still running its own harness's command (an OSC sidecar is per session, so it can name
+    an editor split beside the agent, or a REPL after the agent quit). Anything else (an editor with unsaved buffers, a
+    REPL, a quiet server) runs on: _close_panes kills a node or bun one only when its process tree's argv names its harness."""
+    pm = _path_map(paths)
+    out: dict[str, list[tuple[str, str, str]]] = {}
+    for p in all_panes:
+        sess, handle, h = p.get("session") or "", p.get("handle") or "", ""
+        if not (sess and handle.startswith("%") and _owner_of(p.get("cwd") or "", pm) == path):  # never `-t ''`: tmux's current pane
+            continue
+        if not osc.is_bare_shell(p.get("cmd") or ""):
+            c, h = last_agent.cmd(p), last_agent.harness_of(agents.get(handle)) or ""
+            if c not in last_agent.CMDS.get(h, ()):
+                continue
+        out.setdefault(sess, []).append((handle, p.get("cmd") or "", h))
+    return out
+
+
+def _close_panes(targets, path, paths):
+    """Kill a removed worktree's panes, never a whole session: a pane the listing missed or one opened during the remove
+    survives, and so does one that moved out of `path` or now runs something else, like an editor, or a node REPL or
+    another agent after its Codex quit (re-listed first; a failed listing kills nothing). tmux ends a session with its last pane; then its OSC sidecar goes too."""
+    pm = _path_map(paths)
+    try:
+        now = {p["handle"]: (p.get("cwd") or "", p.get("cmd") or "", p.get("pid")) for p in panes()}
+    except Exception:  # noqa: BLE001 - can't tell where they are now: leave them
+        return
+    me = os.environ.get("TMUX_PANE")  # run from one of these panes, it's killed last: its kill ends this process
+    for sess, handles in sorted(targets.items(), key=lambda t: any(t3[0] == me for t3 in t[1])):
+        for handle, was, h in sorted(handles, key=lambda t3: t3[0] == me):
+            cwd, cmd, pid = now.get(handle, ("", "", None))
+            if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
+                continue
+            if last_agent.cmd({"cmd": cmd}) in ("node", "bun") and not _runs_harness(pid, h):
+                continue  # not its agent, by a ps read now (one per such pane: a failed one kills nothing)
+            if handle == me:  # its kill ends this process: when it's the session's last pane, its sidecar goes first
+                with contextlib.suppress(Exception):  # ponytail: a failed kill after this leaves its live session without
+                    if tmux("list-panes", "-s", "-t", f"={sess}", "-F", "#{pane_id}").split() == [me]:  # a sidecar until its next OSC
+                        osc.remove_session_state(sess)
+            with contextlib.suppress(Exception):  # already exited
+                tmux("kill-pane", "-t", handle)
+        try:
+            tmux("has-session", "-t", f"={sess}")
+        except Exception:  # noqa: BLE001 - gone
+            osc.remove_session_state(sess)
+
+
 def remove(worktree_id, force=False, hooks=True):
-    """Delete a workspace's worktree (never its branch). hooks: the repo's .greenlight.json teardown runs first, only
-    when trust.py says you approved it (adopt.py's and cleanup.py's removes come through here)."""
+    """Delete a workspace's worktree (never its branch) and close its Basement tmux panes. hooks: the repo's
+    .greenlight.json teardown runs first, only when trust.py says you approved it (adopt.py's and cleanup.py's removes come through here)."""
     if not worktree_id:
         raise RuntimeError(f"no workspace named: pass --worktree id:<its full path> ({ID_HELP})")
     trees = worktrees()
@@ -1158,12 +1234,18 @@ def remove(worktree_id, force=False, hooks=True):
         raise RuntimeError(f"no native workspace {worktree_id}{peers.hint(worktree_id)}{why}")
     if ws["isMainWorktree"]:
         raise RuntimeError(f"{worktree_id} is a repo's main checkout: it is never removed")
-    if out := outside(ws["path"], [w["path"] for w in trees], idle_ok=True):
+    tree_paths = [w["path"] for w in trees]
+    if out := outside(ws["path"], tree_paths, idle_ok=True):
         raise RuntimeError(f"{out} runs in {worktree_id} outside Greenlight: it isn't removed under it")
     harness.keep_untrusted_verdict(ws["path"])  # its branch stays: so does a goal- or scan-only verdict
     if hooks:
         _teardown(ws["repoId"], ws["path"])
     rm_snap = harness.worktree_snapshot(ws["path"])
+    try:
+        all_panes = panes()
+    except Exception:  # noqa: BLE001 - a tmux hiccup never blocks removing the worktree
+        all_panes = []
+    targets = _worktree_pane_targets(ws["path"], all_panes, tree_paths, {a.get("handle"): a.get("agentType") for a in ws.get("agents") or []})
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
     ade_common.set_goal(ws["path"], "")
     harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
@@ -1179,6 +1261,7 @@ def remove(worktree_id, force=False, hooks=True):
         import web_env
 
         web_env.cleanup_workspace(ws["path"])
+    _close_panes(targets, ws["path"], tree_paths)  # last: run from one of these panes, it dies here
 
 
 def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True):

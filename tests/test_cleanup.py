@@ -771,6 +771,168 @@ def test_scan_row_carries_merged_at_to_apply_recheck(gl_home, monkeypatch):
     assert cleanup.still_busy(row) is False
 
 
+def test_idle_redrawing_agent_on_non_merged_finished_workspaces(gl_home, monkeypatch):
+    # Idle TUI keepalives (e.g. agy emitting bracketed-paste re-arm every ~2s) keep lastOutputAt fresh
+    # even hours after the agent's last turn. Finished workspaces without merged_at (approved reviews,
+    # closed MRs, no-MR merged branches) must still clear when every agent is done and idle past ACTIVE_MINUTES.
+    now_ms = cleanup.NOW_MS
+    old_turn = now_ms - 4 * 3600_000
+    idle_agy = {"state": "done", "agentType": "agy", "updatedAt": now_ms, "stateStartedAt": now_ms}
+    world = World(
+        [_mr(1766, "opened", "bob/fix", sha="h1766", author="bob"),
+         _mr(1767, "closed", "me/abandoned", sha="h1767")],
+        approvals={1766: [cleanup.ME]},
+    )
+    world.tree("/w/review-1766", tip="h1766")
+    world.tree("/w/closed-1767", tip="h1767", merge="me/abandoned")
+    world.tree("/w/nomr-merged", tip="base", merge="nomr-merged")
+
+    turn = {"at": old_turn}
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: turn["at"])
+    rev = {"path": "/w/review-1766", "comment": "Review !1766: x", "agents": [idle_agy]}
+    closed = {"path": "/w/closed-1767", "branch": "refs/heads/me/abandoned", "agents": [idle_agy]}
+    nomr = {"path": "/w/nomr-merged", "branch": "refs/heads/nomr-merged", "agents": [idle_agy]}
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == ("candidate", "MR !1766 approved by me")
+    assert _evaluate(world, closed, busy=["/w/closed-1767"]) == ("candidate", "MR !1767 closed")
+    assert _evaluate(world, nomr, busy=["/w/nomr-merged"]) == ("candidate", "no MR/PR, branch merged into origin/develop")
+
+    # Safety guards fail closed without merged_at: working, waiting, recent transcript, no transcript, busy shell, unknown agent
+    assert _evaluate(world, {**rev, "agents": [{**idle_agy, "state": "working"}]}, busy=["/w/review-1766"])[0] == "skip"
+    assert _evaluate(world, {**rev, "agents": [{**idle_agy, "state": "waiting"}]}, busy=["/w/review-1766"])[0] == "skip"
+    assert _evaluate(world, {**rev, "shell_busy": True}, busy=["/w/review-1766"])[0] == "skip"
+    assert _evaluate(world, {**rev, "agents": [idle_agy, {**idle_agy, "agentType": "gemini"}]}, busy=["/w/review-1766"])[0] == "skip"
+    turn["at"] = now_ms - 5 * 60_000  # recent transcript write: mid-turn
+    assert _evaluate(world, rev, busy=["/w/review-1766"])[0] == "skip"
+    turn["at"] = None  # no transcript found: fail closed
+    assert _evaluate(world, rev, busy=["/w/review-1766"])[0] == "skip"
+
+    # apply's TOCTOU still_busy() applies the same rule when merged_at is None
+    turn["at"] = old_turn
+    row = {"id": "/w/review-1766", "ids": ["/w/review-1766"], "path": "/w/review-1766", "merged_at": None}
+    live = {
+        ("terminal", "list"): {"terminals": [{"worktreeId": "/w/review-1766", "lastOutputAt": time.time() * 1000, "agentIdentity": "agy"}]},
+        ("worktree", "list"): {"worktrees": [{"id": "/w/review-1766", "path": "/w/review-1766", "agents": [idle_agy]}]},
+    }
+    monkeypatch.setattr(cleanup, "orca", lambda *a: live[a[:2]])
+    assert cleanup.still_busy(row) is False
+    live[("worktree", "list")]["worktrees"][0]["agents"] = [{**idle_agy, "state": "working"}]
+    assert cleanup.still_busy(row) is True
+    live[("worktree", "list")]["worktrees"][0]["agents"] = [{**idle_agy, "state": "waiting", "asking": {"text": "Allow?"}}]
+    assert cleanup.still_busy({**row, "merged_at": now_ms - 7.2e6}) is True  # prompt appeared before apply
+
+
+def test_unsent_draft_at_an_idle_prompt_keeps_the_workspace(gl_home, monkeypatch):
+    # removing a worktree kills its panes: text typed at an idle agent's prompt but not sent keeps it while not merged.
+    # The screens go through the native backend's real `terminal read` and ade_common.draft().
+    import ade
+    import ade_basement
+
+    now_ms = cleanup.NOW_MS
+    world = World([_mr(1766, "opened", "bob/fix", sha="h1766", author="bob")], approvals={1766: [cleanup.ME]})
+    world.tree("/w/review-1766", tip="h1766")
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: now_ms - 4 * 3600_000)
+    screens = {"%7": "Done. Updated tests.\n" + "─" * 60 + "\n❯ \n" + "─" * 60}
+
+    def tmux(*a):
+        if a[0] != "capture-pane":
+            raise AssertionError(a)
+        if a[4] not in screens:
+            raise RuntimeError("tmux capture-pane: can't find pane")
+        return screens[a[4]]
+
+    monkeypatch.setattr(ade_basement, "tmux", tmux)
+    live = {}
+    monkeypatch.setattr(cleanup, "orca", lambda *a: ade.call(*a) if a[:2] == ("terminal", "read") else live[a[:2]])
+    agent = {"state": "done", "agentType": "claude", "handle": "%7", "updatedAt": now_ms}
+    rev = {"path": "/w/review-1766", "comment": "Review !1766: x", "agents": [agent]}
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == ("candidate", "MR !1766 approved by me")
+
+    held = ("skip", "MR !1766 approved by me, but its agent holds text you haven't sent")
+    screens["%7"] = "Done. Updated tests.\n" + "─" * 60 + "\n❯ wait, also check the docs\n" + "─" * 60
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == held
+    assert _evaluate(world, rev, busy=[]) == held  # typed a while ago: the pane is quiet, the text still there
+    agy = {**agent, "agentType": "agy"}
+    screens["%7"] = "All checks passed.\n" + "─" * 60 + "\n>\n" + "─" * 60 + "\n[Gemini 4 Neon] 5% | feat"
+    assert _evaluate(world, {**rev, "agents": [agy]}, busy=["/w/review-1766"])[0] == "candidate"
+    screens["%7"] = "All checks passed.\n" + "─" * 60 + "\n> also fix lint\n" + "─" * 60 + "\n[Gemini 4 Neon] 5% | feat"
+    assert _evaluate(world, {**rev, "agents": [agy]}, busy=["/w/review-1766"]) == held
+    codex = {**agent, "agentType": "codex"}  # idle Codex: its placeholder over the status line and hint row reads empty
+    footer = "\n\n  GPT-6.1-Sol medium · Context 73% left · my-branch\n  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts\n"
+    screens["%7"] = "• Checked it.\n\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m" + footer
+    assert _evaluate(world, {**rev, "agents": [codex]}, busy=["/w/review-1766"])[0] == "candidate"
+    screens["%7"] = "• Checked it.\n\n\x1b[1m›\x1b[0m also fix lint" + footer
+    assert _evaluate(world, {**rev, "agents": [codex]}, busy=["/w/review-1766"]) == held
+    del screens["%7"]  # unreadable: kept
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == held
+
+    # apply's re-check sees a draft typed since the scan: not merged, it keeps the workspace
+    screens["%7"] = "Done.\n" + "─" * 60 + "\n❯ one more thing\n" + "─" * 60
+    live[("terminal", "list")] = {"terminals": []}
+    live[("worktree", "list")] = {"worktrees": [{"id": "/w/review-1766", "path": "/w/review-1766", "agents": [agent]}]}
+    row = {"id": "/w/review-1766", "ids": ["/w/review-1766"], "path": "/w/review-1766", "merged_at": None}
+    assert cleanup.still_busy(row) is True
+    screens["%7"] = "Done.\n" + "─" * 60 + "\n❯ \n" + "─" * 60
+    assert cleanup.still_busy(row) is False
+
+
+def test_unsent_draft_after_merge_goes_once_the_agent_sat_quiet(gl_home, monkeypatch):
+    # merged: a draft keeps the workspace only while in_use does (its session wrote in the last ACTIVE_MINUTES, or a
+    # non-agent terminal printed). Once the agent sat quiet longer than that, the text goes, and the reason says so.
+    import ade
+    import ade_basement
+
+    now_ms = cleanup.NOW_MS
+    merged_ms = now_ms - 4 * 3600_000
+    merged = datetime.datetime.fromtimestamp(merged_ms / 1000, datetime.UTC).isoformat()
+    world = World([{**_mr(326, "merged", "fix/d", sha="t326"), "merged_at": merged}])
+    world.tree("/w/d", tip="t326", merge="fix/d")
+    turn = {"at": merged_ms - 6e5}  # its last turn: before the merge, four hours ago
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: turn["at"])
+    screens = {"%9": "Done.\n" + "─" * 60 + "\n❯ also bump the docs\n" + "─" * 60}
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: screens[a[4]])
+    out_at = {"ms": now_ms - 4 * 3600_000}  # the pane's last output: as old as the turn (genuinely quiet)
+    w = {"id": "/w/d", "repoId": "r", "path": "/w/d", "branch": "refs/heads/fix/d",
+         "agents": [{"state": "done", "agentType": "claude", "handle": "%9", "updatedAt": merged_ms}]}
+
+    def orca(*a):
+        if a[:2] == ("terminal", "read"):
+            return ade.call(*a)
+        if a[:2] == ("terminal", "list"):
+            return {"terminals": [{"worktreeId": "/w/d", "lastOutputAt": out_at["ms"], "agentIdentity": "claude"}]}
+        return {("worktree", "list"): {"worktrees": [w]}, ("repo", "list"): {"repos": [{"id": "r", "path": "/r"}]}}[a[:2]]
+
+    def scan():
+        with (mock.patch.object(cleanup, "Repo", return_value=_repo()), mock.patch.object(cleanup, "run", side_effect=world.run),
+              mock.patch.object(cleanup.os.path, "isdir", return_value=True)):
+            [row] = cleanup.scan()
+        return row
+
+    monkeypatch.setattr(cleanup, "orca", orca)
+    gone = ("candidate", "MR !326 merged; its agent's unsent text goes with it")
+    assert _evaluate(world, w, busy=[]) == gone  # quiet past ACTIVE_MINUTES
+    assert _evaluate(world, w, busy=["/w/d"]) == gone  # its prompt redrawing: still not a turn
+    row = scan()  # apply's re-check takes the scan's own row, through busy_terminals on that old lastOutputAt
+    assert (row["verdict"], row["reason"]) == gone and row["merged_at"] and cleanup.still_busy(row) is False
+    out_at["ms"] = time.time() * 1000
+    assert cleanup.still_busy(row) is False and row["reason"] == gone[1]  # noted once
+
+    active = ("skip", f"MR !326 merged, but a terminal was active in the last {cleanup.ACTIVE_MINUTES}m")
+    turn["at"] = now_ms - 6e5  # its session wrote ten minutes ago: kept
+    assert _evaluate(world, w, busy=["/w/d"]) == active
+    assert cleanup.still_busy(row) is True
+    turn["at"] = merged_ms - 6e5
+    assert _evaluate(world, {**w, "shell_busy": True}, busy=["/w/d"]) == active  # a shell beside it printed: kept
+
+    screens["%9"] = "Done.\n" + "─" * 60 + "\n❯ \n" + "─" * 60  # nothing typed: no note
+    row = scan()
+    assert (row["verdict"], row["reason"]) == ("candidate", "MR !326 merged")
+    screens["%9"] = "Done.\n" + "─" * 60 + "\n❯ one more thing\n" + "─" * 60  # typed since the scan: apply notes it
+    assert cleanup.still_busy(row) is False and row["reason"] == gone[1]
+    row = {**row, "reason": "MR !326 merged"}
+    turn["at"] = now_ms - 6e5  # ...unless it's kept: its session wrote since, and the log never says the text went
+    assert cleanup.still_busy(row) is True and row["reason"] == "MR !326 merged"
+
+
 def test_chief_question_goes_through_the_real_outbox(gl_home):
     rows = [{"name": "a", "verdict": "skip", "reason": "MR !1 merged, but has uncommitted/untracked changes"}]
     cleanup.ask_chief(rows)
@@ -797,3 +959,92 @@ def test_skipped_finished_workspaces_become_one_chief_question(gl_home, monkeypa
     monkeypatch.setattr(cleanup.greenlight, "pinged", lambda: {"@cleanup": 1})
     cleanup.ask_chief(rows[1:])
     assert resolved == ["@cleanup"] and len(asked) == 1
+
+
+def test_draft_after_merge_on_a_real_tmux_pane_genuinely_quiet_past_active_minutes(gl_home, tmp_path, monkeypatch):
+    # The quiet case on a real tmux server (its own socket), a real git worktree and the native backend's real `terminal
+    # list`/`read`: lastOutputAt is tmux's own window_activity, never a made-up number. Only ACTIVE_MINUTES is scaled to
+    # seconds, so the pane really sits quiet past it. A shell that printed keeps the workspace; once every pane has been
+    # quiet past ACTIVE_MINUTES, a merged one goes with its draft and says so; not merged, the draft keeps it.
+    import shutil
+    import sys
+
+    import ade_basement
+    import pytest
+
+    if not shutil.which("tmux"):
+        pytest.skip("no tmux")
+    home = tmp_path / "home"
+    repo, wt = tmp_path / "widgets", tmp_path / "widgets.fix-d"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GREENLIGHT_ADE", "native")
+    sock = f"gl-test-quiet-{os.getpid()}"
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(cleanup, "ACTIVE_MINUTES", 0.1)  # 6 s: a scan under load stays well inside it
+
+    def sh(*a, cwd=None):
+        return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def tm(*a):
+        return sh("tmux", "-L", sock, "-f", "/dev/null", *a)
+
+    sh("git", "init", "-q", "-b", "main", str(repo))
+    sh("git", "-c", "user.name=t", "-c", "user.email=tester", "commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
+    sh("git", "-C", str(repo), "worktree", "add", "-q", "-b", "fix/d", str(wt))
+    ade_basement.register(str(repo))
+    path, tip = str(wt.resolve()), sh("git", "-C", str(wt), "rev-parse", "HEAD")
+    proj = home / ".claude/projects" / cleanup.re.sub(r"[^A-Za-z0-9]", "-", path)
+    proj.mkdir(parents=True)
+    old = time.time() - 4 * 3600  # its last turn: four hours ago, before the merge
+    (proj / "s.jsonl").write_text("{}\n")
+    os.utime(proj / "s.jsonl", (old, old))
+    mr = {"label": "#326", "iid": 326, "sha": tip, "target": "main", "state": "merged", "merged_at": (old + 600) * 1000}
+    rp = _repo()
+    rp.mrs, rp.pushed_heads = (lambda *a: [mr]), (lambda iid: [])
+    monkeypatch.setattr(cleanup, "Repo", lambda *a: rp)
+
+    def until(check):
+        for _ in range(100):  # a busy machine starts the pane, or stamps its output, late
+            if check():
+                return
+            time.sleep(0.1)
+        raise AssertionError("timed out")
+
+    def scan():
+        cleanup.NOW_MS = time.time() * 1000  # one run's clock, as at import
+        return next(r for r in cleanup.scan() if r["path"] == path)
+
+    screen = "Done.\n" + "─" * 60 + "\n❯ also bump the docs\n" + "─" * 60
+    show = "import sys,time;print(sys.argv[1],flush=True);time.sleep(600)"
+    try:
+        agent = tm("new-session", "-d", "-s", "mc-d", "-x", "100", "-y", "20", "-c", path, "-P", "-F", "#{pane_id}",
+                   sys.executable, "-c", show, screen)
+        tm("set-option", "-t", "mc-d", "allow-rename", "off")
+        tm("select-pane", "-t", agent, "-T", "✳ fixture")
+        shell = tm("new-session", "-d", "-s", "mc-sh", "-c", path, "-P", "-F", "#{pane_id}", "/bin/cat")
+        tm("send-keys", "-t", shell, "make test", "Enter")  # a non-agent terminal prints
+        until(lambda: cleanup.orca("terminal", "read", "--terminal", agent, "--limit", "80")["terminal"]["draft"] == "also bump the docs")
+        until(lambda: cleanup.busy_terminals()[1] == {path})
+        active = ("skip", f"MR #326 merged, but a terminal was active in the last {cleanup.ACTIVE_MINUTES}m")
+        assert (r := scan())["verdict"] == "skip" and (r["verdict"], r["reason"]) == active
+
+        time.sleep(cleanup.ACTIVE_MINUTES * 60 + 1.5)  # nothing prints: tmux's activity stamps are whole seconds
+        terms = cleanup.orca("terminal", "list", "--limit", "10000")["terminals"]
+        assert {t["handle"] for t in terms} == {agent, shell} and all(t["worktreeId"] == path for t in terms)
+        assert all(time.time() * 1000 - t["lastOutputAt"] > cleanup.ACTIVE_MINUTES * 60_000 for t in terms)
+        assert cleanup.busy_terminals() == (set(), set())  # genuinely quiet, as tmux itself reports it
+        gone = ("candidate", "MR #326 merged; its agent's unsent text goes with it")
+        row = scan()
+        assert (row["verdict"], row["reason"]) == gone and row["merged_at"]
+        assert cleanup.still_busy(row) is False  # apply's re-check, on the scan's own row
+
+        tm("send-keys", "-t", shell, "make lint", "Enter")  # the shell prints again before apply: kept
+        until(lambda: cleanup.busy_terminals()[1] == {path})
+        assert cleanup.still_busy(row) is True
+
+        mr.update(state="closed", merged_at=None)  # not merged: the draft keeps it, however quiet
+        time.sleep(cleanup.ACTIVE_MINUTES * 60 + 1.5)
+        assert cleanup.busy_terminals() == (set(), set())
+        assert (r := scan())["verdict"] == "skip" and r["reason"] == "MR #326 closed, but its agent holds text you haven't sent"
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)

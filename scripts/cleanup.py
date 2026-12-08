@@ -23,9 +23,10 @@ Nothing is removed unless nothing can be lost. Never touched: the repo's main ch
 HEADs (e.g. cache trees), pinned workspaces, the default branch, and anything whose state
 can't be observed. A candidate is skipped (and reported) when it has uncommitted or untracked
 changes, a local tip that no MR/PR head, pushed MR version or remote contains (unless a squash or rebase merge
-already landed all of it: squash_landed), or a terminal that printed output in the last ACTIVE_MINUTES (after a
-merge, an agent idle at its prompt doesn't count: in_use). `apply` asks Chief once about the finished workspaces it
-still skips (ask_chief).
+already landed all of it: squash_landed), or a terminal that printed output in the last ACTIVE_MINUTES (an idle
+transcript-tracked agent redrawing its prompt doesn't count: in_use), or, unless its MR merged, an agent holding text
+you typed but haven't sent (_unsent_draft; merged, the text goes once in_use clears it, and the reason says so).
+`apply` asks Chief once about the finished workspaces it still skips (ask_chief).
 
 A merged-looking branch with no MR could just be a fresh branch with no commits yet, so that case
 also requires the branch to have been pushed under its own name, or the workspace to be idle for
@@ -226,7 +227,7 @@ def _turn_ms(f):
 
 def last_turn_ms(path):
     """When an agent session in path last wrote a turn to its transcript (Claude, with its subagents; Codex; agy), else None."""
-    import dash  # noqa: PLC0415 - heavy, and only a merged workspace with a busy terminal needs it
+    import dash  # noqa: PLC0415 - heavy, and only a workspace with a busy terminal needs it
     files = [f for f, _ in dash.transcript_files(path)]
     files += (Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*/subagents/**/*.jsonl")  # Workflow agents: subagents/workflows/<run>/
     times = []
@@ -252,6 +253,29 @@ def idle_since_ms(wt):
 TRANSCRIPTS = ("claude", "codex", "agy")  # agents whose sessions last_turn_ms can read
 
 
+def _waiting_prompt(wt):
+    # the native engine proves a prompt (`asking`, from the screen): its bare "waiting" may be a question at the end of a
+    # reply. Another ADE's "waiting" is its own prompt signal: kept.
+    return any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or [])
+
+
+DRAFT_NOTE = "; its agent's unsent text goes with it"  # a merged candidate's reason, when a draft goes with the pane
+
+
+def _unsent_draft(wt):
+    """An agent pane of the workspace holds text you typed but haven't sent: removing the worktree kills the pane, and
+    the text with it. Quiet, so the busy check misses it. Fails closed when a screen can't be read."""
+    for a in wt.get("agents") or []:
+        if a.get("external") or not a.get("handle"):
+            continue
+        try:
+            if orca("terminal", "read", "--terminal", a["handle"], "--limit", "80")["terminal"].get("draft") != "":
+                return True
+        except Exception:  # noqa: BLE001 - unreadable: keep it
+            return True
+    return False
+
+
 def busy_terminals():
     """({worktree ids with a terminal that printed in the last ACTIVE_MINUTES}, {those where one wasn't an agent's})."""
     cutoff = time.time() * 1000 - ACTIVE_MINUTES * 60_000
@@ -260,19 +284,28 @@ def busy_terminals():
 
 
 def in_use(wt, busy, merged_ms=None):
-    """A terminal of the workspace printed in the last ACTIVE_MINUTES. Once its MR merged, an agent's pane isn't activity
-    unless the agent is mid-turn: an idle prompt still redraws (an unsent input line, a leftover "1 agent" row) and the
-    engine can read that as working. Mid-turn = its session wrote in the last ACTIVE_MINUTES (a turn begun before the
-    merge included), or it's working and wrote since the merge. The terminal rule stands when a busy terminal isn't an
-    agent's (wt's shell_busy: a dev server, an editor), an agent's sessions can't be read (TRANSCRIPTS), or none can be found."""
+    """A terminal of the workspace printed in the last ACTIVE_MINUTES. An agent pane whose TUI redraws or emits
+    keepalives while idle at its prompt (e.g. agy re-arming bracketed paste every ~2s, or Claude's leftover row) isn't
+    activity when every agent there is transcript-tracked (TRANSCRIPTS) and no non-agent shell printed (wt's shell_busy):
+    - Recent transcript write (within ACTIVE_MINUTES): mid-turn -> in use.
+    - After a merge (merged_ms): idle prompts can be misread as working (#311), so only a turn written after the merge
+      while working counts.
+    - Otherwise (closed MR, approved review checkout, no-MR merged branch): any non-done agent (working/waiting) still
+      counts as in use; only idle `done` agents whose last transcript write predates ACTIVE_MINUTES are clear.
+    The terminal rule stands when no agent is present, shell_busy is set, any agent isn't in TRANSCRIPTS, or no
+    transcript can be found."""
     ids = wt.get("ids") or [wt["id"]]
     if not any(i in busy for i in ids):
         return False
     ags = [a for a in wt.get("agents") or [] if not a.get("external")]  # outside_agent judges another ADE's
-    if (not merged_ms or not ags or wt.get("shell_busy") or any(a.get("agentType") not in TRANSCRIPTS for a in ags)
+    if (not ags or wt.get("shell_busy") or any(a.get("agentType") not in TRANSCRIPTS for a in ags)
             or (last := last_turn_ms(wt["path"])) is None):
         return True
-    return last > NOW_MS - ACTIVE_MINUTES * 60_000 or (last > merged_ms and any(a.get("state") == "working" for a in ags))
+    if last > NOW_MS - ACTIVE_MINUTES * 60_000:
+        return True
+    if merged_ms:
+        return last > merged_ms and any(a.get("state") == "working" for a in ags)
+    return any(a.get("state") != "done" for a in ags)
 
 
 def post_merge_left(path, project):
@@ -370,18 +403,21 @@ def evaluate(wt, repo, busy):
 
     if git(path, "status", "--porcelain", "--untracked-files=normal"):
         return "skip", f"{reason}, but has uncommitted/untracked changes"
-    # the native engine proves a prompt (`asking`, from the screen): its bare "waiting" may be a question at the end of a
-    # reply. Another ADE's "waiting" is its own prompt signal: kept.
-    if any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or []):
+    if _waiting_prompt(wt):
         return "skip", f"{reason}, but its agent is stopped on a prompt waiting for you"  # quiet, so the busy check misses it
     if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
     wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
+    # merged, an unsent draft keeps it only as long as in_use does (its session wrote in the last ACTIVE_MINUTES, or a
+    # shell printed): after that the text goes with it, and the reason says so
+    draft = _unsent_draft(wt)
+    if draft and not wt["merged_at"]:
+        return "skip", f"{reason}, but its agent holds text you haven't sent"
     if in_use(wt, busy, wt["merged_at"]):
         return "skip", f"{reason}, but a terminal was active in the last {ACTIVE_MINUTES}m"
     if (ext := outside_agent(path, quiet=ACTIVE_MINUTES * 60)):
         return "skip", f"{reason}, but {ext} runs in it outside Greenlight"
-    return "candidate", reason
+    return "candidate", reason + DRAFT_NOTE if draft else reason
 
 
 ALL_PATHS: list = []  # every worktree this run listed (scan() fills it)
@@ -480,14 +516,23 @@ def _record_campaign_cleanup(r):
 
 
 def still_busy(r):
-    """apply's re-check of a row's terminals, by in_use()'s rule: a merged workspace's idle prompt doesn't count."""
+    """apply's re-check of a row's terminals, by in_use()'s rule: an idle redrawing agent doesn't count."""
     busy, shells = busy_terminals()
-    wt = {"id": r["id"], "ids": r.get("ids"), "path": r["path"], "shell_busy": bool(shells & set(r.get("ids") or [r["id"]]))}
-    if r.get("merged_at") and any(i in busy for i in r.get("ids") or [r["id"]]):  # its agents, live
-        live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000")["worktrees"])
-                if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
-        wt["agents"] = live[0].get("agents") if live else None
-    return in_use(wt, busy, r.get("merged_at"))
+    ids = r.get("ids") or [r["id"]]
+    wt = {"id": r["id"], "ids": ids, "path": r["path"], "shell_busy": bool(shells & set(ids))}
+    live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000").get("worktrees") or [])
+            if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
+    wt["agents"] = live[0].get("agents") if live else None  # its agents, live: a prompt or a draft may have come since the scan
+    if _waiting_prompt(wt):
+        return True
+    draft = _unsent_draft(wt)
+    if draft and not r.get("merged_at"):
+        return True
+    if in_use(wt, busy, r.get("merged_at")):
+        return True
+    if draft and not r["reason"].endswith(DRAFT_NOTE):  # merged, in_use's rule alone (evaluate's): the log says the text went
+        r["reason"] += DRAFT_NOTE
+    return False
 
 
 CHIEF_KEY = "@cleanup"
