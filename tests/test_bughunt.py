@@ -19,6 +19,8 @@ atexit.register(shutil.rmtree, _TMP_HOME, True)
 os.environ["GREENLIGHT_HOME"] = str(_TMP_HOME)
 
 ROOT = Path(__file__).resolve().parent.parent
+# gh 2.106's real stderr for `pr create --label` with no such label (captured live for PR #390).
+LABEL_NOT_FOUND = "could not add label: 'nightly-bug-hunter' not found"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import bughunt  # noqa: E402
@@ -365,8 +367,10 @@ def test_github_dedupe_commits_and_baseline():
         ])
         with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/gh"), \
              mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]), \
-             mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=pr_json, stderr="")):
+             mock.patch.object(bughunt.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=pr_json, stderr="")) as m_run:
             assert bughunt.fetch_open_pr_fingerprints(ROOT) == {"deadbeef1234", "cafebabe5678"}
+            # Unlabelled bughunt PRs still count, or a missing label reopens the same bug nightly.
+            assert "--label" not in m_run.call_args[0][0]
 
         # get_recent_commits parses git log
         log_out = "===abc1234\tfix dashboard\napp/dashboard.html\nscripts/dash.py\n\n===def5678\ttweak\nREADME.md\n"
@@ -581,19 +585,67 @@ def test_agent_llm_vm_and_patcher_pipeline():
                 return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
             if cmd[0] == "git" and "status" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[0] == "gh" and cmd[1:3] == ["label", "create"]:
+                # No rights to create labels: the labelled retry fails again and the PR opens unlabelled.
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 403: Resource not accessible by personal access token")
             if cmd[0] == "gh" and "--label" in cmd:
-                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="could not add label: not found")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=LABEL_NOT_FOUND)
             if cmd[0] == "gh":
                 return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/acme/gl/pull/99\n", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with mock.patch.object(bughunt, "bq", None), \
-             mock.patch.object(bughunt.subprocess, "run", side_effect=fake_subproc), \
+             mock.patch.object(bughunt.subprocess, "run", side_effect=fake_subproc) as m_run, \
              mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "claude")), \
              mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "ruff: PASS\ntest-py: PASS")), \
              mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
             res = bughunt.patch_and_open_draft_pr(finding, repo_dir=ROOT, base_ref="origin/main", run_dir=run_dir, dry_run=False)
             assert res["status"] == "opened" and res["pr_url"].endswith("/pull/99"), res
+            creates = [c for c in m_run.call_args_list if c[0][0][:3] == ["gh", "pr", "create"]]
+            assert len(creates) == 3 and "--label" not in creates[-1][0][0], creates
+
+        # A hung `gh label create` (TimeoutExpired) must not abort the run: the unlabelled fallback still opens the PR.
+        def fake_subproc_hang(cmd, **kw):
+            if cmd[0] == "gh" and cmd[1:3] == ["label", "create"]:
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout") or 30)
+            return fake_subproc(cmd, **kw)
+
+        with mock.patch.object(bughunt, "bq", None), \
+             mock.patch.object(bughunt.subprocess, "run", side_effect=fake_subproc_hang) as m_run, \
+             mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "claude")), \
+             mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "ruff: PASS\ntest-py: PASS")), \
+             mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
+            res = bughunt.patch_and_open_draft_pr(finding, repo_dir=ROOT, base_ref="origin/main", run_dir=run_dir, dry_run=False)
+            assert res["status"] == "opened" and res["pr_url"].endswith("/pull/99"), res
+            creates = [c for c in m_run.call_args_list if c[0][0][:3] == ["gh", "pr", "create"]]
+            assert len(creates) == 3 and "--label" not in creates[-1][0][0], creates
+
+        # A missing label gets created, and the retry keeps the label so later runs can find the PR. Another run
+        # creating it first ("already exists", gh's real stderr) must not drop the label either.
+        for create_rc, create_err in ((0, ""), (1, 'label with name "nightly-bug-hunter" already exists; use `--force` to update its color and description')):
+            gh_calls: list[list[str]] = []
+            made: list[bool] = []
+
+            def fake_subproc_label(cmd, _rc=create_rc, _err=create_err, **_kw):
+                if cmd[0] == "gh":
+                    gh_calls.append(cmd)
+                    if cmd[1:3] == ["label", "create"]:
+                        made.append(True)
+                        return subprocess.CompletedProcess(cmd, _rc, stdout="", stderr=_err)
+                    if "--label" in cmd and not made:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=LABEL_NOT_FOUND)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/acme/gl/pull/100\n", stderr="")
+                return fake_subproc(cmd)
+
+            with mock.patch.object(bughunt, "bq", None), \
+                 mock.patch.object(bughunt.subprocess, "run", side_effect=fake_subproc_label), \
+                 mock.patch.object(bughunt, "run_agent_with_fallback", return_value=("fixed", 0, "claude")), \
+                 mock.patch.object(bughunt, "verify_patch_worktree", return_value=(True, "ruff: PASS\ntest-py: PASS")), \
+                 mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]):
+                res = bughunt.patch_and_open_draft_pr(finding, repo_dir=ROOT, base_ref="origin/main", run_dir=run_dir, dry_run=False)
+                assert res["status"] == "opened" and res["pr_url"].endswith("/pull/100"), res
+                creates = [c for c in gh_calls if c[1:3] == ["pr", "create"]]
+                assert made and len(creates) == 2 and "--label" in creates[-1], gh_calls
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 
@@ -1483,6 +1535,21 @@ def test_phase1_red_green_staging_repair_ledger_and_peer_wiring(tmp_path):
         assert sup2 == set(), sup2
         sup3 = bughunt.sync_closed_pr_suppressions(repo, home_dir=ledger_home, now=now_ts + 86400)
         assert sup3 == set(), sup3
+
+    # An unlabelled bughunt PR (label missing or refused) closed unmerged is suppressed too, found by its body marker.
+    unlabelled = json.dumps([{"number": 12, "mergedAt": None, "closedAt": iso_recent, "body": "bughunt-fingerprint: feedface0003",
+                              "headRefName": "bughunt/2026-11-28-feedface0003", "files": [{"path": "scripts/calc.py"}]}])
+
+    def fake_closed_list(cmd, **_kw):
+        out = closed_prs if "--label" in cmd else unlabelled if "--search" in cmd else "[]"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    with mock.patch.object(bughunt.shutil, "which", return_value="/usr/bin/gh"), \
+         mock.patch.object(bughunt, "_gh_repo_args", return_value=["-R", "acme/gl"]), \
+         mock.patch.object(bughunt, "_git_blob_sha", return_value="blob-v1"), \
+         mock.patch.object(bughunt.subprocess, "run", side_effect=fake_closed_list):
+        sup4 = bughunt.sync_closed_pr_suppressions(repo, home_dir=tmp_path / "ledger_unlabelled", now=now_ts)
+        assert sup4 == {"deadbeef0001", "feedface0003"}, sup4
 
     # 5. Soft-import wiring for fuzz_backend and bughunt_diag (+ single-bullet diag context injected into Track B prompt)
     fake_fb = mock.Mock()

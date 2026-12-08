@@ -563,12 +563,13 @@ def _extract_pr_fingerprints(pr: dict[str, Any]) -> set[str]:
 
 
 def fetch_open_pr_fingerprints(repo_dir: Path = ROOT) -> set[str]:
-    """Inspect open nightly-bug-hunter PRs so we never open duplicate PRs for the same fingerprint."""
+    """Fingerprints of every open bughunt PR (by body marker or `bughunt/` branch, labelled or not), so we never open a duplicate."""
     if not shutil.which("gh"):
         return set()
     try:
         p = subprocess.run(
-            ["gh", "pr", "list", *_gh_repo_args(repo_dir), "--state", "open", "--label", PR_LABEL,
+            # No --label filter: a PR opened while the label was missing (#384/#387/#389) must still count.
+            ["gh", "pr", "list", *_gh_repo_args(repo_dir), "--state", "open", "--limit", "200",
              "--json", "number,body,headRefName"],
             cwd=str(repo_dir), capture_output=True, text=True, timeout=20,
         )
@@ -679,10 +680,13 @@ def sync_closed_pr_suppressions(
     ledger = load_suppression_ledger(home_dir)
     suppressed = ledger.setdefault("suppressed", {})
     dirty = False
-    if shutil.which("gh"):
+    # Labelled PRs, plus unlabelled ones (opened while the label was missing or refused) by their body marker.
+    for flt in (["--label", PR_LABEL], ["--search", "bughunt-fingerprint in:body sort:created-desc"]):
+        if not shutil.which("gh"):
+            break
         try:
             p = subprocess.run(
-                ["gh", "pr", "list", *_gh_repo_args(repo_dir), "--state", "closed", "--label", PR_LABEL,
+                ["gh", "pr", "list", *_gh_repo_args(repo_dir), "--state", "closed", *flt,
                  "--limit", "50", "--json", "number,mergedAt,closedAt,body,headRefName,files"],
                 cwd=str(repo_dir), capture_output=True, text=True, timeout=20,
             )
@@ -3728,6 +3732,13 @@ def _push_and_create_draft_pr(
     repo_args = _gh_repo_args(wt_dir)
     pr_cmd = ["gh", "pr", "create", *repo_args, "--draft", "--title", safe_title, "--body", pr_body, "--head", branch, "--label", PR_LABEL]
     pr = subprocess.run(pr_cmd, cwd=str(wt_dir), capture_output=True, text=True, timeout=60)
+    if pr.returncode != 0 and "label" in (pr.stderr or "").lower():
+        # The label is how later runs find this PR (dedup, closed-PR suppression, reaper): create it, then retry.
+        # A hung create (TimeoutExpired) still falls through to the retry and the unlabelled fallback.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["gh", "label", "create", *repo_args, PR_LABEL, "--description", "Opened by scripts/bughunt.py"],
+                           cwd=str(wt_dir), capture_output=True, text=True, timeout=30)
+        pr = subprocess.run(pr_cmd, cwd=str(wt_dir), capture_output=True, text=True, timeout=60)
     if pr.returncode != 0 and "label" in (pr.stderr or "").lower():
         pr = subprocess.run(
             ["gh", "pr", "create", *repo_args, "--draft", "--title", safe_title, "--body", pr_body, "--head", branch],
