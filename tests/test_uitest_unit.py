@@ -185,6 +185,7 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
             ("nclick", "--socket", str(sock), "--target", "terminal", "--right", ".ws"),
             ("nclick", "--socket", str(sock), "--count", "2", "#grip"),
             ("nclick", "--socket", str(sock), "--mod", "cmd", "--mod", "alt", ".cell"),
+            ("nclick", "--socket", str(sock), "--mod", "cmd", "--count", "2", ".lrow"),
             ("key", "--socket", str(sock), "tab", "--shift"),
             ("ndrag", "--socket", str(sock), "--dy", "-40", "--hold", "#grip"),
             ("ndrag", "--socket", str(sock), "--dy", "30"),
@@ -200,6 +201,7 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
         assert {"cmd": "nativeClick", "target": "terminal", "selector": ".ws", "right": True} in sent
         assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#grip", "right": False, "count": 2} in sent
         assert {"cmd": "nativeClick", "target": "dashboard", "selector": ".cell", "right": False, "mods": ["cmd", "alt"]} in sent
+        assert {"cmd": "nativeClick", "target": "dashboard", "selector": ".lrow", "right": False, "mods": ["cmd"], "count": 2} in sent
         assert {"cmd": "nativeKey", "target": "dashboard", "key": "tab", "shift": True} in sent
         assert {"cmd": "nativeDrag", "target": "dashboard", "dy": -40.0, "hold": True, "selector": "#grip"} in sent
         assert {"cmd": "nativeDrag", "target": "dashboard", "dy": 30.0, "hold": False} in sent, "no selector carries on the held press"
@@ -259,6 +261,12 @@ def test_session_native_click_and_key_record_their_steps():
     with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
         sess.native_click("dashboard", ".cell", mods=("cmd", "alt"))  # #419: a ⌘⌥-click, held on the AppKit event
     assert m_rpc.call_args.args[1]["mods"] == ["cmd", "alt"] and sess.trace[-1]["args"]["mods"] == ["cmd", "alt"]
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.native_click("dashboard", ".lrow", mods=("cmd",), count=2)  # a double-click: clickCount 1, then 2
+    assert m_rpc.call_args.args[1]["count"] == 2 and sess.trace[-1]["args"]["count"] == 2
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.native_click("dashboard", ".cell")
+    assert "count" not in m_rpc.call_args.args[1] and "mods" not in m_rpc.call_args.args[1]  # a plain click's request is as before
 
 
 def test_session_native_drag_holds_then_carries_on():

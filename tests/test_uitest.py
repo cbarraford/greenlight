@@ -1266,7 +1266,7 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
     """#419 through real AppKit clicks with the modifier flags on the event: ⌘⌥ on a hex docks it in the main chat's context
     (Core.attached) and again takes it out; ⌘ on a hex, then on a List row, hands it to Chief: the real dash.py fullsend
     writes fullsend.json, the toast says so, and the next snapshot keeps it off the board. Neither opens the page.
-    Not driven natively: a stack hub (the fixture has none) and a double-click (nativeClick sends clickCount 1)."""
+    A stack hub, a double-click and a row's Answer button: verify_board_click_edges, on the dense fixture."""
     home = Path(ui.ping()["greenlightHome"])
     name = ui.eval("dashboard", "document.querySelector('#main .cell[data-dock]').dataset.dock")["result"]
     hexsel, rowsel = f'#main .cell[data-dock="{name}"]', f'.lrow[data-dock="{name}"] .lmain'
@@ -1299,6 +1299,99 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
         ui.action("setAppearance", mode="system")
         rescan(ui)
         ui.wait_for("dashboard", f"Boolean(document.querySelector({hexsel!r}))", timeout=30)
+
+
+def page_width(ui: uitest.UITestSession, window_width: int) -> int:
+    """Resize the dashboard's window (clamped to Center's minimum) and return the page's own width, for a shot's name."""
+    assert ui.action("resize", window="dashboard", width=window_width, height=760)["ok"]
+    time.sleep(0.4)
+    return ui.eval("dashboard", "innerWidth")["result"]
+
+
+def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """#419's edges through real AppKit clicks, on the `stack` fixture once its launch scan has settled (a stack of 4, a
+    working hex, a waiting agent's row):
+    ⌘⌥ on a stack hub docks the stack and ⌘ sends every member, neither drilling in; a native double ⌘-click
+    (clickCount 1, then 2) on a List row sends only that row, not the one that slides up under the pointer; ⌘ on a
+    row's Answer button keeps the button's own click. The toast and the ? sheet are shot at 1280 and at Center's
+    narrowest (where the overview is a list), light and dark. The hub goes first: the driver doesn't move the pointer
+    between clicks, and a pointer left on a hub fans it out over its neighbours, as one left on a hex keeps its card up."""
+    home = Path(ui.ping()["greenlightHome"])
+    toast = "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')"
+    unopened = "!ui.page && !ui.drill"  # a hub under the pointer fans out (ui.openStack): that's hover; a click drills in
+    hub = "document.querySelector('#main .hub[data-dock]')?.dataset.dock"
+    give = lambda names: ui.eval("dashboard", f"(() => {{ fullSend({json.dumps(names)}, false); return true }})()")  # noqa: E731  the rows' return buttons
+    try:
+        rescan(ui)  # the app's launch scan re-derives every step from the stubbed forge: settle on it first
+        ui.wait_for("dashboard", "(ui.raw?.pucks || []).some(p => p.step === 'freeform')", timeout=30)  # no MRs: a real scan's step
+        wide = page_width(ui, 1280)
+        ui.wait_for("dashboard", f"Boolean({hub})", timeout=20)
+        stack, members = ui.eval("dashboard", f"(() => {{ const s = {hub}; return [s, ui.dk[s].members.map(p => p.name)] }})()")["result"]
+        hubsel = f'#main .hub[data-dock="{stack}"]'
+        assert len(members) >= 3, members
+        assert ui.native_click("dashboard", hubsel, mods=("cmd", "alt"))["ok"]
+        wait_state(ui, lambda st: stack in st["attached"], "a native ⌘⌥-click docks the stack in the chat's context")
+        assert ui.eval("dashboard", unopened)["result"] is True and not fs_members(home), "⌘⌥ on a hub drilled in or sent it"
+        board_shots(ui, shot_dir, "board-dock-cmd-alt-stack", still=f"Boolean(document.querySelector({hubsel!r} + '.indock'))")
+        assert ui.native_click("dashboard", hubsel, mods=("cmd", "alt"))["ok"]
+        wait_state(ui, lambda st: stack not in st["attached"], "a second native ⌘⌥-click takes the stack out")
+        print("ok  native ⌘⌥-click docks a stack hub into chat context and takes it out, without drilling in")
+
+        assert ui.native_click("dashboard", hubsel, mods=("cmd",))["ok"]
+        ui.wait_for("dashboard", f"/{len(members)} workspaces/.test(document.querySelector('.toast')?.textContent || '')", timeout=5)
+        board_shots(ui, shot_dir, f"board-fullsend-cmd-stack-w{wide}", still=f"Boolean({toast})")
+        for n in members:
+            fs_wait(ui, home, n, True, f"a native ⌘-click on the stack hub ({n})")
+        assert sorted(fs_members(home)) == sorted(members), f"the hub sent more than its stack: {fs_members(home)}"
+        assert ui.eval("dashboard", f"{unopened} && !document.querySelector({hubsel!r})")["result"] is True, "the hub drilled in or stayed"
+        assert stack not in ui.state()["attached"], "⌘ on a hub docked it"
+        print(f"ok  native ⌘-click on a stack hub hands all {len(members)} members to Full send, without drilling in")
+        give(members)
+        for n in members:
+            fs_wait(ui, home, n, False, "giving the stack back")
+        ui.wait_for("dashboard", f"Boolean(document.querySelector({hubsel!r})) && !({toast})", timeout=15)
+
+        narrow = page_width(ui, 480)  # Center's minimum: the overview is a list here
+        ui.wait_for("dashboard", "document.querySelectorAll('#main .lrow[data-dock]').length >= 2", timeout=10)
+        one, below = ui.eval("dashboard", "[...document.querySelectorAll('#main .lrow[data-dock]')].slice(0, 2).map(e => e.dataset.dock)")["result"]
+        assert ui.eval("dashboard", "(() => { window.__det = []; addEventListener('click', e => __det.push(e.detail), true); return true })()")["result"]
+        assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
+        ui.wait_for("dashboard", toast, timeout=5)
+        board_shots(ui, shot_dir, f"board-fullsend-cmd-row-w{narrow}", still=f"Boolean({toast})")
+        fs_wait(ui, home, one, True, "a native double ⌘-click on a List row")
+        time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
+        assert ui.eval("dashboard", "__det")["result"] == [1, 2], "AppKit's clickCount 2 never reached the page as detail 2"
+        assert fs_members(home) == [one], f"a double ⌘-click sent more than the row aimed at ({below} slid up): {fs_members(home)}"
+        print(f"ok  native double ⌘-click on a List row at {narrow} wide sends only that row, not the one that slides up")
+        give([one])
+        fs_wait(ui, home, one, False, "giving it back")
+
+        for size in (480, 1280):
+            w = page_width(ui, size)
+            assert ui.key("dashboard", "?")["ok"]
+            ui.wait_for("dashboard", "/⌘⌥-click/.test(document.querySelector('.kdlg')?.textContent || '')", timeout=5)
+            board_shots(ui, shot_dir, f"board-keys-sheet-w{w}", still="Boolean(document.querySelector('.kdlg'))")
+            assert ui.key("dashboard", "escape")["ok"]
+            ui.wait_for("dashboard", "!document.querySelector('.kdlg')", timeout=5)
+        print(f"ok  ? lists ⌘-click and ⌘⌥-click at {narrow} and {wide} wide, light and dark")
+
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
+        ui.wait_for("dashboard", "Boolean(document.querySelector('.lrow[data-dock] .lbtn'))", timeout=10)  # the seeded waiting agent's row
+        asked = ui.eval("dashboard", "document.querySelector('.lrow[data-dock] .lbtn').closest('.lrow').dataset.dock")["result"]
+        btn = f'.lrow[data-dock="{asked}"] .lbtn'
+        assert ui.native_click("dashboard", btn, mods=("cmd",))["ok"]
+        assert ui.eval("dashboard", f"document.querySelector({btn!r}).textContent")["result"] == "Answer"
+        ui.wait_for("dashboard", f"ui.answering === {asked!r} && Boolean(document.querySelector('.sheet[role=dialog]'))", timeout=10)
+        time.sleep(1)  # a send would be a dash.py fullsend landing about now
+        assert not fs_members(home) and asked not in ui.state()["attached"], "⌘ on the Answer button sent or docked its row"
+        assert ui.eval("dashboard", f"!({toast})")["result"] is True, "⌘ on the Answer button showed the Full send toast"
+        print("ok  native ⌘-click on a List row's Answer button opens its answer sheet, sends nothing")
+    finally:
+        if fs_members(home):
+            give(fs_members(home))
+        ui.eval("dashboard", "(() => { ui.answering && closeAnswer(); ui.page && closePage(); document.querySelector('.kdlg') && document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); return mc.paletteAction('view', 'overview') })()")
+        ui.action("resize", window="dashboard", width=1280, height=820)
+        ui.action("setAppearance", mode="system")
 
 
 def verify_composer_keeps_keys(ui1: uitest.UITestSession) -> None:
@@ -2101,6 +2194,12 @@ def main() -> None:
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
         assert_clean_web(ui3, "ui3")
+
+    # 9. #419's board-click edges natively: a stack hub, a double-click, a row's Answer button
+    with uitest.UITestSession(fixture="stack", binary=binary, args=RIDE) as ui4:
+        assert ui4.action("floor", to="center")["ok"]
+        verify_board_click_edges(ui4, shot_dir)
+        assert_clean_web(ui4, "ui4")
     print("all uitest checks passed")
 
 

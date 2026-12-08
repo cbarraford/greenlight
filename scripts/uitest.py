@@ -14,7 +14,7 @@ CLI usage:
     python3 scripts/uitest.py eval       --socket SOCK --target dashboard|terminal|stage "<js>"
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
-    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right] [--mod cmd|alt|shift|ctrl ...]   (a real AppKit click)
+    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right] [--count 2] [--mod cmd|alt|shift|ctrl ...]   (a real AppKit click)
     python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift]
     python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active|titlebar:<window> --out FILE.png
     python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
@@ -73,7 +73,7 @@ def swift_env(repo_dir: Path = ROOT) -> dict[str, str]:
     return env
 FIXTURES = (
     "default", "empty", "adversarial", "scale", "chaos", "corrupt", "projects",
-    "dual-host", "rich-forge",
+    "dual-host", "rich-forge", "stack",
 )
 DUAL_HOST_REMOTE = "uitest-remote"
 SSH_TOGGLE_NAME = "ssh-mode"
@@ -1161,13 +1161,13 @@ def _make_fixture(root: Path, fixture: str):
             "mr": {"ref": "!99", "title": xss, "state": "opened", "web_url": "https://example.invalid/mr/99"},
             "next": {"step": "review", "owner": "me", "action": xss, "cmd": []},
         }]
-    elif fixture == "scale":
+    elif fixture in ("scale", "stack"):  # stack: scale's first 6, none parked: after a scan, a stack of 4, a working hex, one asking
         repos = ("widgets", "payments", "infra", "console")
         states = ("waiting", "working", "finished", "idle", "rate_limited")
         steps = ("review", "ci", "merge", "draft", "address", "deploy")
         pipes = ("passed", "running", "failed", "pending")
         worktrees, rows = [], []
-        for i in range(50):
+        for i in range(50 if fixture == "scale" else 6):
             repo = repos[i % len(repos)]
             st = states[i % len(states)]
             step = steps[i % len(steps)]
@@ -1177,7 +1177,7 @@ def _make_fixture(root: Path, fixture: str):
             Path(ws_path).mkdir(exist_ok=True)
             agent_type = "claude" if i % 2 == 0 else "codex"
             last_msg = f"Completed step {step} on {name}; " + ("checking edge cases and logs. " * ((i % 4) + 1))
-            goal = f"Ship {name} and merge !{100 + i}" + (" (parked)" if i % 11 == 0 else "")
+            goal = f"Ship {name} and merge !{100 + i}" + (" (parked)" if i % 11 == 0 and fixture == "scale" else "")
             worktrees.append({
                 "worktreeId": f"wt-{i:02d}", "displayName": name, "path": ws_path,
                 "repo": repo, "branch": f"feat/{name}", "comment": goal,
@@ -1509,8 +1509,8 @@ class UITestSession:
             time.sleep(0.02)
 
     def _seed_fixture_agents(self):
-        """Start isolated tmux agent panes needed after native rescan (adversarial, scale, dual-host, rich-forge)."""
-        if self.fixture not in ("adversarial", "scale", "dual-host", "rich-forge") or not self.home or not shutil.which("tmux"):
+        """Start isolated tmux agent panes needed after native rescan (adversarial, scale, stack, dual-host, rich-forge)."""
+        if self.fixture not in ("adversarial", "scale", "stack", "dual-host", "rich-forge") or not self.home or not shutil.which("tmux"):
             return
         rows = json.loads((self.home / "last.json").read_text()).get("rows") or []
         if not rows:
@@ -1521,7 +1521,7 @@ class UITestSession:
             self._seed_pane("uitest-wait", wait_row["path"], "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.")
         work_row = (
             by_name.get("rf-ci-failed") if self.fixture == "rich-forge"
-            else rows[1] if self.fixture in ("scale", "dual-host") and len(rows) > 1 else None
+            else rows[1] if self.fixture in ("scale", "stack", "dual-host") and len(rows) > 1 else None
         )
         if work_row and Path(work_row["path"]).is_dir():
             self._seed_pane("uitest-work", work_row["path"], "⠋ Claude", "Working on changes...\\n")

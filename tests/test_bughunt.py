@@ -167,6 +167,9 @@ def test_fixtures_and_offline_stubs():
             if fx == "scale":
                 last = json.loads((home / "last.json").read_text())
                 assert len(last["rows"]) == 50
+            if fx == "stack":  # #419's native stack-hub checks: scale's first 6, none parked
+                last = json.loads((home / "last.json").read_text())
+                assert len(last["rows"]) == 6 and not any(r["goal"].endswith("(parked)") for r in last["rows"])
             if fx == "corrupt":
                 assert (home / "state" / "wt-ok.json").read_text() == "{truncated json"
             if fx == "chaos":
