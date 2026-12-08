@@ -451,22 +451,42 @@ final class UITestServer {
                 if let api = LiveAPI.of(kind), let v = req["text"] as? String { ud.set(v, forKey: api.voiceKey) }
                 app.greenlight.objectWillChange.send()
                 done(["ok": true, "kind": Speech.shared.kind, "voice": LiveAPI.of(kind)?.voice ?? ""])
-            case "settingsFit":  // where Settings' native controls (search field, pop-ups, switches, sliders) sit against the window's edges
+            case "settingsFit":  // where Settings' native controls (search field, pop-ups, switches, sliders) sit against window & scroll-clip edges
                 func controls(_ v: NSView) -> [NSView] { (v is NSControl && !v.isHiddenOrHasHiddenAncestor ? [v] : []) + v.subviews.flatMap(controls) }
                 app.settingsWindow.contentView?.layoutSubtreeIfNeeded()
                 let vs = controls(app.settingsHost), xs = vs.map { $0.convert($0.bounds, to: nil) }, w = app.settingsWindow.contentLayoutRect.width
-                let out = zip(vs, xs).filter { $1.minX < 0 || $1.maxX > w }.map { "\(type(of: $0)) \(Int($1.minX))…\(Int($1.maxX))" }
-                done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count, "outside": out,
-                      "minX": Int(xs.map(\.minX).min() ?? 0), "maxX": Int(xs.map(\.maxX).max() ?? 0)])
+                let out = zip(vs, xs).compactMap { v, r -> String? in
+                    if r.minX < 0 || r.maxX > w { return "\(type(of: v)) \(String(format: "%.1f…%.1f", r.minX, r.maxX))" }
+                    if !(v is NSScroller), let clip = v.enclosingScrollView?.contentView {
+                        let cr = clip.convert(clip.bounds, to: nil)
+                        if r.minX < cr.minX - 0.5 || r.maxX > cr.maxX + 0.5 {
+                            return "\(type(of: v)) \(String(format: "%.1f…%.1f", r.minX, r.maxX)) clip \(String(format: "%.1f…%.1f", cr.minX, cr.maxX))"
+                        }
+                    }
+                    return nil
+                }
+                let round1: (CGFloat) -> Double = { Double(($0 * 10).rounded() / 10) }
+                done(["ok": true, "width": Int(w), "controls": xs.count, "fields": vs.filter { $0 is NSTextField }.count,
+                      "buttons": vs.filter { $0 is NSButton }.count, "switches": vs.filter { $0 is NSSwitch }.count, "outside": out,
+                      "minX": round1(xs.map(\.minX).min() ?? 0), "maxX": round1(xs.map(\.maxX).max() ?? 0)])
             case "models":  // --text "name\tid" lines: added to the model list as `harness.py models` lists them (call again until `loading` is false:
-                // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved
+                // a list still loading replaces it); --fallbacks [[harness, model, effort]]: the chat model's, as saved; --resetFallbacks true: restore nil
                 let c = app.greenlight
+                if let f = req["fallbacks"] as? [[String]] {
+                    guard f.allSatisfy({ $0.count >= 2 }) else { return done(["ok": false, "error": "fallback needs [harness, model]"]) }
+                    c.modelFallbacks = f.map { ModelFallback(harness: $0[0], model: $0[1], effort: $0.count > 2 ? $0[2] : "") }
+                }
+                if req["resetFallbacks"] as? Bool == true { c.modelFallbacks = nil }
+                var added = false
                 for l in (req["text"] as? String ?? "").split(separator: "\n") {
                     let p = l.split(separator: "\t", maxSplits: 1).map(String.init)
-                    if p.count == 2, !c.availableModels.contains(where: { $0.1 == p[1] }) { c.availableModels.append((p[0], p[1])) }
+                    if p.count == 2 {
+                        added = true
+                        if !c.availableModels.contains(where: { $0.1 == p[1] }) { c.availableModels.append((p[0], p[1])) }
+                    }
                 }
-                if let f = req["fallbacks"] as? [[String]] { c.modelFallbacks = f.compactMap { $0.count < 2 ? nil : ModelFallback(harness: $0[0], model: $0[1], effort: $0.count > 2 ? $0[2] : "") } }
-                done(["ok": true, "loading": c.modelsLoading, "models": c.availableModels.count])
+                if added && !c.modelsLoading { c.modelsLoaded = true }  // --uitest only: keep later onAppear loadModels() from overwriting injected items
+                done(["ok": true, "loading": c.modelsLoading, "loaded": c.modelsLoaded, "models": c.availableModels.count])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
                 app.settingsWindow.orderOut(nil)

@@ -411,7 +411,7 @@ struct ModelSelector: View {
                         saveFallbacks(next, primaryHarness: primaryHarness, binding: binding)
                     }
                 )) {
-                    ForEach(choices) { ch in Text(SettingsView.pickName(ch.name, middle: true)).tag(ch.id) }  // a pop-up is as wide as its longest item
+                    ForEach(choices) { ch in Text(SettingsView.pickName(ch.name, maxWidth: 200, middle: true)).tag(ch.id) }  // a pop-up is as wide as its longest item
                 }
                 .labelsHidden()
                 .fixedSize()

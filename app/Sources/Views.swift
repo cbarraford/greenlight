@@ -772,8 +772,7 @@ struct AutonomyActRow: View {
                 Text("\(a.choice) · \(title)").font(sys(size: DS.TypeRole.body.size, weight: .medium)).foregroundColor(fg)
                 Text("\(ago(Date(timeIntervalSince1970: a.ts))) · \(Int((a.prob * 100).rounded()))% sure · \(said)")
                     .font(sys(size: DS.TypeRole.label.size)).foregroundColor(dim).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: DS.Space.s12)
+            }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(.trailing, DS.Space.s12)
             if a.undone != nil { Text("Asked again").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
             else { Button("Ask me again", action: undo).help("Asks you again; it does not reverse an action already taken") }
         }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10)
@@ -1488,6 +1487,26 @@ struct SettingsView: View {
         return middle ? s.prefix(max / 2) + "…" + s.suffix(max - 1 - max / 2) : s.prefix(max - 1) + "…"
     }
 
+    /// Shortens `s` to fit `maxWidth` points in the control's system font, so wide glyphs (uppercase, CJK, emoji) never push a
+    /// pop-up past its column (#372). `middle: true` keeps both ends so long model/project names sharing a prefix stay distinct.
+    static func pickName(_ s: String, maxWidth: CGFloat, middle: Bool = false) -> String {
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]
+        let width: (String) -> CGFloat = { ($0 as NSString).size(withAttributes: attrs).width }
+        guard width(s) > maxWidth, s.count > 2 else { return s }
+        let chars = Array(s)
+        var lo = 1, hi = chars.count - 1
+        func cut(_ n: Int) -> String {
+            if !middle { return String(chars.prefix(n)) + "…" }
+            let left = (n + 1) / 2, right = n - left
+            return String(chars.prefix(left)) + "…" + String(chars.suffix(right))
+        }
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if width(cut(mid)) <= maxWidth { lo = mid } else { hi = mid - 1 }
+        }
+        return cut(lo)
+    }
+
     /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
     static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
         let why = audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
@@ -1617,7 +1636,7 @@ struct SettingsView: View {
             ForEach(ssh, id: \.self) { h in pathRow("server", h) { if h == host { chip("runs Greenlight") } else { Text("ssh").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) } } }
             ruled(HStack {
                 note("Every Host in ~/.ssh/config, minus wildcards, git hosts and -ts twins. A new one shows after a relaunch.")
-                Spacer(minLength: DS.Space.s12)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(.trailing, DS.Space.s12)
                 Button("Edit ~/.ssh/config") { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", NSHomeDirectory() + "/.ssh/config"]) }
             }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12))
         }
@@ -1875,9 +1894,16 @@ struct SettingsView: View {
         }.onAppear { takeRepo() }.onChange(of: c.settingsRepo) { takeRepo() }
     }
 
-    func takeRepo() {  // "repo" or "repo/kind": the card's "Edit <repo>'s prompt…"
+    func takeRepo() {  // "repo", "repo/kind" (Prompts), "repo/stages|auto|rules", or "+" (Add repository)
+        if c.settingsRepo == "+" {
+            rs.adding = true; rs.draftRepo = ""; rs.draftProj = rs.projs.first.map(pid) ?? ""; rs.projNote = ""; c.settingsRepo = ""
+            return
+        }
         let p = c.settingsRepo.split(separator: "/").map(String.init); if p.isEmpty { return }
-        if p.count > 1, RulesStore.kinds.contains(where: { $0.0 == p[1] }) { rs.kind = p[1]; rs.rtab = "prompts" }
+        if p.count > 1 {
+            if RulesStore.kinds.contains(where: { $0.0 == p[1] }) { rs.kind = p[1]; rs.rtab = "prompts" }
+            else if ["stages", "auto", "rules", "prompts"].contains(p[1]) { rs.rtab = p[1] }
+        }
         rs.adding = false; rs.pick(p[0]); c.settingsRepo = ""
     }
 
@@ -1887,8 +1913,8 @@ struct SettingsView: View {
                 TextField("repo", text: $rs.draftRepo).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 240).onSubmit(addRepo)
             }
             row("Project") {
-                Picker("Project", selection: $rs.draftProj) { ForEach(rs.projs.indices, id: \.self) { j in Text(pname(rs.projs[j])).tag(pid(rs.projs[j])) } }.labelsHidden().frame(width: 180)
-                Button("New project…") { rs.draftProj = addProject(); rs.proj = rs.draftProj }
+                Picker("Project", selection: $rs.draftProj) { ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]), maxWidth: 115, middle: true)).tag(pid(rs.projs[j])) } }.labelsHidden().fixedSize()
+                Button("New project…") { rs.draftProj = addProject(); rs.proj = rs.draftProj }.fixedSize()
             }
         }
         if !rs.projNote.isEmpty { note(rs.projNote) }
@@ -1942,7 +1968,7 @@ struct SettingsView: View {
                     if $0 == "+" { setProject(rs.repo, addProject()); c.settingsTab = "Projects" } else { setProject(rs.repo, $0) }
                 })) {
                     Text("No project").tag("")
-                    ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]), middle: true)).tag(pid(rs.projs[j])) }  // as wide as its longest item
+                    ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]), maxWidth: 200, middle: true)).tag(pid(rs.projs[j])) }  // as wide as its longest item
                     Divider()
                     Text("New project…").tag("+")  // "+" is no project's id
                 }.labelsHidden().fixedSize()
@@ -1956,9 +1982,20 @@ struct SettingsView: View {
             }
         }
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            Picker("Repository settings", selection: $rs.rtab) {
-                Text("Lifecycle").tag("stages"); Text(rs.autoOn.isEmpty ? "Auto-run" : "Auto-run (\(rs.autoOn.count))").tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
-            }.pickerStyle(.segmented).labelsHidden().fixedSize().frame(maxWidth: .infinity)  // centred: tabs, not a setting
+            // Segmented tabs centred when they fit; shorter "Auto (N)" when a count would widen every segment past 820pt (#372)
+            let autoFull = rs.autoOn.isEmpty ? "Auto-run" : "Auto-run (\(rs.autoOn.count))"
+            let autoShort = rs.autoOn.isEmpty ? "Auto-run" : "Auto (\(rs.autoOn.count))"
+            ViewThatFits(in: .horizontal) {
+                Picker("Repository settings", selection: $rs.rtab) {
+                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                }.pickerStyle(.segmented).labelsHidden().fixedSize().frame(maxWidth: .infinity)
+                Picker("Repository settings", selection: $rs.rtab) {
+                    Text("Lifecycle").tag("stages"); Text(autoShort).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                }.pickerStyle(.segmented).labelsHidden().fixedSize().frame(maxWidth: .infinity)
+                Picker("Repository settings", selection: $rs.rtab) {
+                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                }.labelsHidden().fixedSize()
+            }
             if !rs.source.isEmpty { HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
                 Text(own ? "Your own lifecycle: \(greenlightHome)/lifecycles/\(rs.repo.replacingOccurrences(of: "/", with: "__")).md on \(hostLabel)." : "Using the \(rs.source) lifecycle. Saving makes it your own.")
                     .font(sys(size: DS.TypeRole.label.size)).foregroundColor(own ? accent : dim).fixedSize(horizontal: false, vertical: true)
@@ -2132,10 +2169,16 @@ struct SettingsView: View {
             ForEach(rs.autoKinds, id: \.kind) { k in
                 toggleRow(RulesStore.kinds.first { $0.0 == k.kind }?.1 ?? k.kind.capitalized, k.when, Binding(get: { rs.autoOn[k.kind] != nil }, set: { rs.setAuto(k.kind, $0 ? 0 : nil) }))
                 if let g = rs.autoOn[k.kind], !k.gates.isEmpty {
+                    let gateBind = Binding(get: { g }, set: { rs.setAuto(k.kind, $0) })
                     dependent(off: false) {
                         row("Then") {
-                            Picker("\(k.kind): then", selection: Binding(get: { g }, set: { rs.setAuto(k.kind, $0) })) { ForEach(k.gates.indices, id: \.self) { Text(k.gates[$0]).tag($0) } }
-                                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                            // Segmented when wide; pop-up at Repositories' 820pt minimum width so long gate names fit (#372)
+                            ViewThatFits(in: .horizontal) {
+                                Picker("\(k.kind): then", selection: gateBind) { ForEach(k.gates.indices, id: \.self) { Text(k.gates[$0]).tag($0) } }
+                                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                                Picker("\(k.kind): then", selection: gateBind) { ForEach(k.gates.indices, id: \.self) { Text(k.gates[$0]).tag($0) } }
+                                    .labelsHidden().fixedSize()
+                            }
                         }
                     }
                 }
@@ -2146,14 +2189,31 @@ struct SettingsView: View {
 
     @ViewBuilder var prompts: some View {
         let kindName = RulesStore.kinds.first { $0.0 == rs.kind }?.1 ?? ""
+        let kindBind = Binding(get: { rs.kind }, set: { rs.kind = $0; rs.getPrompt() })
+        let ownBind = Binding(get: { rs.reviewOwn }, set: { rs.reviewOwn = $0; if $0 && rs.review.isEmpty { rs.review = "{default}\n\n" } })
+        let ownPicker = Picker("Prompt", selection: ownBind) {
+            Text("Your own").tag(true); Text("Default").tag(false)
+        }.pickerStyle(.segmented).labelsHidden().fixedSize()
         box {
-            HStack(spacing: DS.Space.s12) {
-                Picker("Button", selection: Binding(get: { rs.kind }, set: { rs.kind = $0; rs.getPrompt() })) { ForEach(RulesStore.kinds, id: \.0) { Text($0.1).tag($0.0) } }
-                    .pickerStyle(.segmented).labelsHidden().fixedSize()
-                Spacer(minLength: DS.Space.s8)
-                Picker("Prompt", selection: Binding(get: { rs.reviewOwn }, set: { rs.reviewOwn = $0; if $0 && rs.review.isEmpty { rs.review = "{default}\n\n" } })) {
-                    Text("Your own").tag(true); Text("Default").tag(false)
-                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            // Segmented tabs when wide; pop-up beside the own/default toggle (or stacked) at Repositories' 820pt minimum (#372)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: DS.Space.s12) {
+                    Picker("Button", selection: kindBind) { ForEach(RulesStore.kinds, id: \.0) { Text($0.1).tag($0.0) } }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    Spacer(minLength: DS.Space.s8)
+                    ownPicker
+                }
+                HStack(spacing: DS.Space.s8) {
+                    Picker("Button", selection: kindBind) { ForEach(RulesStore.kinds, id: \.0) { Text($0.1).tag($0.0) } }
+                        .labelsHidden().fixedSize()
+                    Spacer(minLength: DS.Space.s8)
+                    ownPicker
+                }
+                VStack(alignment: .leading, spacing: DS.Space.s8) {
+                    Picker("Button", selection: kindBind) { ForEach(RulesStore.kinds, id: \.0) { Text($0.1).tag($0.0) } }
+                        .labelsHidden().fixedSize()
+                    ownPicker
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }.padding(.horizontal, DS.Space.s12).padding(.vertical, 10)
             VStack(alignment: .leading, spacing: DS.Space.s8) {
                 note("What the \(kindName) button hands its agent. Private to you: \(greenlightHome)/prompts/\(rs.repo)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")

@@ -739,6 +739,7 @@ SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal
                   "Automation", "Autonomy", "Projects", "Repositories", "Instructions", "Import", "Memory")
 LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
 GONE_MODEL = "opencode:gone/a-saved-model-opencode-no-longer-lists-under-a-long-id"
+LONG_PROJECT = "WORKFLOW AUTOMATION PLATFORM INFRASTRUCTURE MONITORING SUITE"
 SAVED_NARROW_SETTINGS = ["-NSWindow Frame settings", "100 100 620 600 0 0 1024 768"]  # the frame autosave, as the old 620 minimum let it be
 LEGACY_SCROLLERS = ["-AppleShowScrollBars", "Always"]  # the scroll bar takes its width out of the pane; Automatic follows the pointing device
 CUSTOM_STAGES = """# widgets lifecycle
@@ -752,15 +753,16 @@ CUSTOM_STAGES = """# widgets lifecycle
 FALLBACKS_Y = 300  # points down the Chat & voice pane to the chat model's Fallbacks rows at the minimum width
 
 
-def settings_fit(ui: uitest.UITestSession, left: int, what: str) -> None:
+def settings_fit(ui: uitest.UITestSession, left: float, what: str) -> dict:
     """Nothing cut off: the sidebar's search field sits where it does in a wide window (content wider than the window is
-    centred, so it starts left of the edge) and no native control runs past the right edge."""
+    centred, so it starts left of the edge) and no native control runs past the window or its scroll clip's right edge."""
     r = ui.action("settingsFit")
     assert r["ok"] and r["controls"] > 0 and r["width"] == SETTINGS_MIN_W, (what, r)
-    assert r["minX"] == left and not r["outside"], (what, r)
+    assert abs(r["minX"] - left) <= 0.5 and not r["outside"], (what, r)
+    return r
 
 
-def settings_panes_fit(ui: uitest.UITestSession, how: str) -> int:
+def settings_panes_fit(ui: uitest.UITestSession, how: str) -> float:
     """Every pane at the minimum width, light and dark; the sidebar search field's x in a wide window, for settings_fit."""
     assert ui.action("openSettings", tab="General")["ok"]
     assert ui.action("resize", window="settings", width=1000, height=720)["width"] == 1000
@@ -780,48 +782,105 @@ def settings_panes_fit(ui: uitest.UITestSession, how: str) -> int:
     return left
 
 
-def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
-    """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and Repositories with your own
-    lifecycle stages), and a ~60-character model name in the chat
-    model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it past the edge, light and dark."""
-    left = settings_panes_fit(ui1, "the Mac's scroll bars")
-    assert ui1.home
-    (ui1.home / "lifecycles").mkdir(exist_ok=True)
-    (ui1.home / "lifecycles" / "widgets.md").write_text(CUSTOM_STAGES)
-    assert ui1.action("openSettings", path="widgets")["ok"]
-    deadline = time.time() + 15  # the lifecycle loads over dash.py: the search field, then each own stage's key, requirement and done field
-    while (r := ui1.action("settingsFit"))["fields"] < 10 and time.time() < deadline:
-        time.sleep(0.3)
-    assert r["fields"] >= 10, ("widgets' own stages never loaded", r)  # 3 before (search, Options' two), 12 after
-    for y in (0, 400, 800):
-        assert ui1.action("scroll", window="settings", height=y)["ok"]
-        time.sleep(0.3)
-        settings_fit(ui1, left, f"Repositories › widgets with your own stages, {y}pt down")
-        if y == 400:
-            shot = shot_dir / f"settings-repo-stages-{SETTINGS_MIN_W}.png"
-            assert ui1.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+def verify_repo_subviews(ui: uitest.UITestSession, left: float, shot_dir: Path | None, how: str) -> None:
+    """Repositories at the minimum width across every sub-view: custom stages, Auto-run with Resolve threads enabled,
+    Rules, Prompts, Add repository, and a wide uppercase project name in the Project picker."""
+    assert ui.home
+    files = {
+        ui.home / "lifecycles" / "widgets.md": CUSTOM_STAGES,
+        ui.home / "autorun.json": json.dumps({"widgets": {"threads": 0}}),
+        ui.home / "app-support" / "projects.json": json.dumps([{"id": "p-wide", "name": LONG_PROJECT, "repos": ["widgets"], "dirs": []}]),
+    }
+    saved = {p: (p.read_text() if p.exists() else None) for p in files}
+    try:
+        for p, text in files.items():
+            p.parent.mkdir(exist_ok=True)
+            p.write_text(text)
+        assert ui.action("openSettings", tab="General")["ok"]  # ensure tab change reloads projects.json into Settings
+        assert ui.action("openSettings", path="widgets/stages")["ok"]
+        deadline = time.time() + 15  # search field + each custom stage's key, requirement and done field
+        while (r := ui.action("settingsFit"))["fields"] < 10 and time.time() < deadline:
+            time.sleep(0.3)
+        assert r["fields"] >= 10, (f"custom stages did not load ({how})", r)
+        for y in (0, 400, 800):
+            assert ui.action("scroll", window="settings", height=y)["ok"]
+            time.sleep(0.3)
+            settings_fit(ui, left, f"Repositories › widgets stages ({how}), {y}pt down")
+            if shot_dir and y == 400:
+                shot = shot_dir / f"settings-repo-stages-{SETTINGS_MIN_W}.png"
+                assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+                assert_png(shot)
+        # Auto-run with Resolve threads enabled (3 long gate options in Then)
+        assert ui.action("openSettings", path="widgets/auto")["ok"]
+        deadline = time.time() + 10
+        while (r := ui.action("settingsFit"))["switches"] < 5 and time.time() < deadline:
+            time.sleep(0.3)
+        assert r["switches"] >= 5, (f"auto-run Resolve threads did not load ({how})", r)
+        settings_fit(ui, left, f"Repositories › widgets auto-run ({how})")
+        if shot_dir:
+            shot = shot_dir / f"settings-repo-autorun-{SETTINGS_MIN_W}.png"
+            assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
             assert_png(shot)
-    (ui1.home / "lifecycles" / "widgets.md").unlink()
+        # Rules tab
+        assert ui.action("openSettings", path="widgets/rules")["ok"]
+        time.sleep(0.3)
+        settings_fit(ui, left, f"Repositories › widgets rules ({how})")
+        # Prompts tab (5-option Button picker + Your own/Default picker)
+        assert ui.action("openSettings", path="widgets/review")["ok"]
+        time.sleep(0.3)
+        settings_fit(ui, left, f"Repositories › widgets prompts ({how})")
+        if shot_dir:
+            shot = shot_dir / f"settings-repo-prompts-{SETTINGS_MIN_W}.png"
+            assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+            assert_png(shot)
+        # Add repository form (Project picker + New project… button)
+        assert ui.action("openSettings", path="+")["ok"]
+        time.sleep(0.3)
+        r = settings_fit(ui, left, f"Repositories › add repo ({how})")
+        assert r["fields"] >= 2, (f"add repo form did not render ({how})", r)
+        if shot_dir:
+            shot = shot_dir / f"settings-repo-add-{SETTINGS_MIN_W}.png"
+            assert ui.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+            assert_png(shot)
+    finally:
+        for p, prev in saved.items():
+            if prev is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.write_text(prev)
+
+
+def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and every Repositories sub-view),
+    and a ~60-character model name in the chat model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it
+    past the edge, light and dark."""
+    left = settings_panes_fit(ui1, "the Mac's scroll bars")
+    verify_repo_subviews(ui1, left, shot_dir, "the Mac's scroll bars")
+    assert not ui1.action("models", fallbacks=[["opencode"]])["ok"]  # malformed short fallback entry fails cleanly
     for _ in range(40):  # the list `harness.py models` gives replaces one added while it loads
         r = ui1.action("models", text="\t".join(LONG_MODEL))
         if not r["loading"]:
             break
         time.sleep(0.25)
-    assert r["ok"] and not r["loading"], r
+    assert r["ok"] and not r["loading"] and r["loaded"], r
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]
-    for slug, fallbacks in (("unpicked", [["opencode", "opencode"]]), ("picked", [["opencode", LONG_MODEL[1]]]), ("missing", [["opencode", GONE_MODEL]])):
-        assert ui1.action("models", fallbacks=fallbacks)["ok"]
-        for theme in ("light", "dark"):
-            assert ui1.action("setAppearance", to=theme)["ok"]
-            assert ui1.action("scroll", window="settings", height=FALLBACKS_Y)["ok"]
-            time.sleep(0.3)
-            settings_fit(ui1, left, f"fallbacks {slug} {theme}")
-            shot = shot_dir / f"settings-fallbacks-{SETTINGS_MIN_W}-{theme}-{slug}.png"
-            assert ui1.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
-            assert_png(shot)
+    try:
+        for slug, fallbacks in (("unpicked", [["opencode", "opencode"]]), ("picked", [["opencode", LONG_MODEL[1]]]), ("missing", [["opencode", GONE_MODEL]])):
+            assert ui1.action("models", fallbacks=fallbacks)["ok"]
+            for theme in ("light", "dark"):
+                assert ui1.action("setAppearance", to=theme)["ok"]
+                assert ui1.action("scroll", window="settings", height=FALLBACKS_Y)["ok"]
+                time.sleep(0.3)
+                settings_fit(ui1, left, f"fallbacks {slug} {theme}")
+                shot = shot_dir / f"settings-fallbacks-{SETTINGS_MIN_W}-{theme}-{slug}.png"
+                assert ui1.screenshot(shot, window="settings")["width"] == SETTINGS_MIN_W, shot.name
+                assert_png(shot)
+    finally:
+        with contextlib.suppress(Exception):
+            ui1.action("models", resetFallbacks=True)
     assert ui1.action("setAppearance", to="system")["ok"]
     assert ui1.action("closeSettings")["ok"]
-    print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, and a long fallback model unpicked/picked/missing, light and dark")
+    print(f"ok  Settings fits at its {SETTINGS_MIN_W}pt minimum: every pane, Repositories sub-views, and long fallback models, light and dark")
 
 
 FRAME = ("x", "y", "width", "height")
@@ -2061,7 +2120,15 @@ def main() -> None:
         if os.environ.get("UITEST_FULLSCREEN"):  # opt in: it takes over the display's Spaces
             verify_shared_full_screen(ui1)
 
-        # 5. Second concurrent instance (adversarial XSS fixture): real macOS WKWebView stays clean & localStorage is isolated
+        # 5. Second concurrent instance (adversarial XSS fixture): saved 620pt Settings frame + always-on scroll bars,
+        # then real macOS WKWebView stays clean & localStorage is isolated (running Settings first lets dash.py finish before stop)
+        assert ui2.action("openSettings")["ok"]  # its frame was saved 620 wide, under the old minimum (#372)
+        assert ui2.state()["windows"]["settings"]["width"] == SETTINGS_MIN_W, ui2.state()["windows"]["settings"]
+        left2 = settings_panes_fit(ui2, "always-on scroll bars")
+        verify_repo_subviews(ui2, left2, None, "always-on scroll bars")
+        assert ui2.action("setAppearance", to="system")["ok"]
+        assert ui2.action("closeSettings")["ok"]
+        print(f"ok  Settings fits at {SETTINGS_MIN_W}pt with always-on scroll bars: every pane and Repositories sub-views, light and dark")
         ui1.eval("dashboard", "localStorage.setItem('uitest_iso', 'from_ui1')")
         r = ui2.action("floor", to="center")
         assert r["ok"], r
@@ -2075,12 +2142,6 @@ def main() -> None:
         ui2.wait_for("dashboard", "Boolean(ui.page && !ui.page.loading && ui.page.resp && ui.page.resp.error)", timeout=8)
         ui2.wait_for("dashboard", "Boolean(ui.ask[ui.page.name] && !ui.ask[ui.page.name].loading && ui.ask[ui.page.name].err)", timeout=8)
         print("ok  invalid workspace name returns error cleanly instead of hanging page/ask")
-        assert ui2.action("openSettings")["ok"]  # its frame was saved 620 wide, under the old minimum (#372)
-        assert ui2.state()["windows"]["settings"]["width"] == SETTINGS_MIN_W, ui2.state()["windows"]["settings"]
-        settings_panes_fit(ui2, "always-on scroll bars")
-        assert ui2.action("setAppearance", to="system")["ok"]
-        assert ui2.action("closeSettings")["ok"]
-        print(f"ok  Settings fits at {SETTINGS_MIN_W}pt with always-on scroll bars: every pane, light and dark")
 
         # 6. Exercise clearErrors RPC and verify zero webErrors and zero consoleErrors in both instances
         assert_clean_web(ui1, "ui1")

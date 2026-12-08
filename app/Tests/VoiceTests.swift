@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreAudio
 import Foundation
@@ -1398,6 +1399,17 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     let eu = SettingsView.pickName("Production customer services — EU", middle: true), us = SettingsView.pickName("Production customer services — US", middle: true)
     check("settings pickers: a project or model name cut in the middle keeps the end that tells two apart, still 28 characters",
           eu == "Production cus…services — EU" && eu.count == 28 && eu != us && SettingsView.pickName("Short", middle: true) == "Short")
+    let fontAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]
+    let measure: (String) -> CGFloat = { ($0 as NSString).size(withAttributes: fontAttrs).width }
+    let wide = SettingsView.pickName("WORKFLOW AUTOMATION PLATFORM INFRASTRUCTURE MONITORING SUITE", maxWidth: 200, middle: true)
+    let tail = SettingsView.pickName("WORKFLOW AUTOMATION PLATFORM INFRASTRUCTURE MONITORING SUITE", maxWidth: 200)
+    let cjk = SettingsView.pickName("日本語のとても長いプロジェクト名テスト文字列一覧表示確認用", maxWidth: 200, middle: true)
+    let pA = SettingsView.pickName("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Preview 0514", maxWidth: 200, middle: true)
+    let pB = SettingsView.pickName("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Preview 0612", maxWidth: 200, middle: true)
+    check("pickName(maxWidth:middle:): caps wide uppercase & CJK in real points and keeps shared-prefix suffixes distinct",
+          measure(wide) <= 200 && measure(tail) <= 200 && measure(cjk) <= 200 && wide.contains("…") && tail.hasSuffix("…") && cjk.contains("…")
+          && pA != pB && pA.hasSuffix("0514") && pB.hasSuffix("0612")
+          && SettingsView.pickName("Short", maxWidth: 200, middle: true) == "Short")
     AudioPick.input.set(nil)
     // Voice mode started while its picked mic was unplugged (on the default in its place): plugging it back in schedules a restart
     // onto it; a device change that moves no pick doesn't, nor does a pick changed in Settings. Each is cancelled: no mic here.
