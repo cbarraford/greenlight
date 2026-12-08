@@ -243,13 +243,13 @@ async function checkDashboard(browser) {
       await assertLayoutInvariants(
         page,
         `dashboard[fullsend ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
-        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsrow", ".fslog", ".fstile"]
+        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsgh", ".fsrow", ".fslog", ".fstile"]
       );
       await page.click("#fs-logtog");
       await assertLayoutInvariants(
         page,
         `dashboard[fullsend folded ${theme} ${vp.name} ${vp.width}x${vp.height}]`,
-        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsrow", ".fslog", ".fsph"]
+        ["#bar", "#bar .seg", "#main", "#foot", ".fstw", ".fsgh", ".fsrow", ".fslog", ".fsph"]
       );
       await page.click("#fs-logtog");  // open again for the next viewport
 

@@ -1331,10 +1331,201 @@ test("full send: a step off the lifecycle, or past its end, still shows the pill
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const marks = name => page.$$eval(`.fsrow[data-fs='${name}']`, ([r]) => [...r.querySelectorAll(".fsseg span")].map(e => e.className).concat(r.querySelector(".fslc small").textContent, r.querySelector(".fsgl").getAttribute("aria-label")));
   assert.deepEqual(await marks("plan-b"), ["d", "d", "c s-needs", "Your review · 3 of 3", "Needs you"], "a workspace that needs you read all done");
+  assert.ok(await page.$eval(".fsrow[data-fs='plan-b'] .fslc small", e => e.getBoundingClientRect().width) > 1, "past its end, the wide matrix hides the only text that says where it is");
   assert.ok(await page.isVisible("#fsans-plan-b"), "and it has no Answer");
   assert.match(await page.getAttribute("#fsans-plan-b", "class"), /\bprimary\b/, "the first that needs you holds the view's primary");
   assert.deepEqual(await marks("plan-c"), ["d", "d", "d", "Done", "Done"], "a done one is all done");
-  assert.deepEqual(await page.$$eval(".fssec h3", es => es.map(e => e.textContent)), ["Needs you1", "Driving1"], "the rows aren't grouped by who they wait on");
+  assert.ok(await page.$eval(".fsrow[data-fs='plan-c'] .fslc small", e => e.getBoundingClientRect().width) <= 1, "a done row's all-done rail still repeats Done beside it");
+  assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)])),
+    [["widgets2", ["plan-b", "plan-c"]]], "one lifecycle isn't one group with the one that needs you first");
+});
+test("full send: rows group by lifecycle under their own column heads; the heads count who is at each step and line up with the rails", async page => {
+  const A = ["mr_open", "ci_green", "verified", "merge"], s = fsSnap();
+  Object.assign(s.pucks[0], {full_send: true, steps: A, step_index: 2, step: "verified"});  // plan-a needs you
+  Object.assign(s.pucks[1], {full_send: true, steps: ["mr_open", "ci_green", "merge"], step_index: 1, step: "ci_green", project: "octo/greenlight"});
+  Object.assign(s.pucks[2], {steps: A, step_index: 1, step: "ci_green"});
+  s.pucks.push({...puck("plan-d", "Delta", "working"), state: "done", full_send: true, steps: A, step_index: 4, step: "merge"});
+  s.pucks.unshift(s.pucks.pop());  // the done one first in the snapshot: it still goes last
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const groups = () => page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)]));
+  assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]], "not one group per lifecycle, the ask's first, needs you, working, done");
+  assert.ok(await page.isVisible(".fssec .fscols"), "a wide pane draws no column heads");
+  assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => e.getAttribute("aria-label"))), ["widgets: MR, CI, Verify, Merge", "greenlight: MR, CI, Merge"], "a screen reader can't tell one lifecycle's group from another's");
+  const heads = await page.$$eval(".fssec", es => es.map(e => [...e.querySelectorAll(".fscols span")].map(c => [c.querySelector("b").textContent, c.querySelector("i").textContent, c.title])));
+  assert.deepEqual(heads, [[["MR", "", "MR open"], ["CI", "1", "CI green"], ["Verify", "1", "Verified"], ["Merge", "", "Merge"]], [["MR", "", "MR open"], ["CI", "1", "CI green"], ["Merge", "", "Merge"]]], "the heads miscount who is at each step (done counts nowhere)");
+  assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "the first that needs you lost the view's primary");
+  const mid = async q => { const b = await page.locator(q).boundingBox(); return b.x + b.width / 2 };
+  assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(3)") - await mid(".fsrow[data-fs='plan-a'] .fsseg span:nth-child(3)")) < 1, "the Verify head isn't over plan-a's dot");
+  assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(2)") - await mid(".fsrow[data-fs='plan-d'] .fsseg span:nth-child(2)")) < 1, "the rows of a group don't share columns");
+  assert.ok(await page.isVisible(".fsrow[data-fs='plan-a'] .fsgl"), "the row lost its status glyph");
+  assert.equal(await page.textContent(".fsrow[data-fs='plan-a'] .fslc small"), "Verify · 3 of 4", "a screen reader lost the step");
+  await page.setViewportSize({width: 760, height: 900}); await page.waitForTimeout(120);  // narrow: each row's own bar and step, a group's name alone
+  assert.equal(await page.isVisible(".fssec .fscols"), false, "a narrow pane still draws the matrix");
+  assert.ok(await page.isVisible(".fsrow[data-fs='plan-a'] .fslc small"), "a narrow row lost its step");
+  assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]]);
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: stage matrix keeps Now readable on 8-10 step lifecycles, draws clean first/last and selected rails, separates head labels, and titles reviewed", async page => {
+  const S8 = ["mr_open", "ci_green", "no_conflicts", "verified", "reviewed", "ready", "threads", "merge"];
+  const S10 = ["mr_open", "ci_green", "no_conflicts", "verified", "reviewed", "review_bot", "ready", "threads", "tried", "deploy"];
+  const s = fsSnap();
+  Object.assign(s.pucks[0], {full_send: true, steps: S8, step_index: 0, step: "mr_open", project: "octo/greenlight"});  // first step current
+  Object.assign(s.pucks[1], {full_send: true, steps: S8, step_index: 4, step: "reviewed", project: "octo/greenlight", state: "working", agent: {state: "working", type: "claude", last: "Checking review"}});  // middle step current
+  Object.assign(s.pucks[2], {full_send: true, steps: S8, step_index: 7, step: "merge", project: "octo/greenlight"});  // last step current
+  s.pucks.push({...puck("plan-ten", "Ten steps", "working"), full_send: true, steps: S10, step_index: 3, step: "verified", project: "octo/ship", why: "Verifying ten-step lifecycle"});
+  s.pucks.push({...puck("plan-rev", "Review card", "working"), full_send: false, steps: S8, step_index: 4, step: "reviewed", project: "octo/greenlight", agent: {state: "working", type: "claude", last: "Addressing review"}});
+  await page.evaluate(s => { mc.update(s) }, s);
+  assert.equal(await page.textContent(".acard[data-name='plan-rev'] .astep b"), "Reviewed", "agent card fell back from STEP_GOALS.reviewed");
+
+  await page.click("#bar .seg button[data-view=fullsend]");
+  for (const width of [1004, 1095, 1120]) {
+    await page.setViewportSize({width, height: 900}); await page.waitForTimeout(120);
+    assert.ok(await page.isVisible(".fssec .fscols"), `matrix mode inactive at ${width}px`);
+    const metrics = await page.evaluate(() => {
+      const tw = document.querySelector(".fstw");
+      const nows = [...document.querySelectorAll(".fsrow .fsnow")].map(e => e.getBoundingClientRect().width);
+      const ghns = [...document.querySelectorAll(".fsghn")].map(e => ({ov: getComputedStyle(e).overflow, sw: e.scrollWidth, cw: e.clientWidth}));
+      const minGap = [...document.querySelectorAll(".fscols")].reduce((m, c) => {
+        const bs = [...c.querySelectorAll("span b")].map(b => b.getBoundingClientRect());
+        for (let i = 1; i < bs.length; i++) m = Math.min(m, bs[i].left - bs[i - 1].right);
+        return m;
+      }, Infinity);
+      return {twOverflow: tw.scrollWidth - tw.clientWidth, nows, ghns, minGap};
+    });
+    assert.ok(metrics.twOverflow <= 1, `horizontal overflow (${metrics.twOverflow}px) in .fstw at ${width}px`);
+    for (const w of metrics.nows) assert.ok(w >= 118, `.fsnow starved to ${w}px at ${width}px`);
+    for (const g of metrics.ghns) {
+      assert.equal(g.ov, "hidden", `.fsghn overflow is ${g.ov} at ${width}px`);
+      assert.ok(g.sw <= g.cw + 1, `.fsghn overflows its track (${g.sw} > ${g.cw}) at ${width}px`);
+    }
+    assert.ok(metrics.minGap >= 3, `adjacent .fscols labels touch (min gap ${metrics.minGap}px) at ${width}px`);
+  }
+
+  assert.equal(await page.getAttribute(".fssec:first-child .fscols span:nth-child(5)", "title"), "Reviewed", "reviewed column head tooltip should be Reviewed");
+
+  const rail = async (ws, nth) => page.evaluate(([ws, nth]) => {
+    const el = document.querySelector(`.fsrow[data-fs='${ws}'] .fsseg span:nth-child(${nth})`);
+    const st = getComputedStyle(el, "::before");
+    const resolve = tok => {
+      const d = document.createElement("div"); d.style.color = `var(${tok})`; document.body.append(d);
+      const col = getComputedStyle(d).color; d.remove(); return col;
+    };
+    return {
+      bg: st.backgroundColor, img: st.backgroundImage,
+      rowBg: getComputedStyle(document.querySelector(`.fsrow[data-fs='${ws}']`)).backgroundColor,
+      active: resolve("--ds-element-active"), border: resolve("--ds-border-default"), muted: resolve("--ds-fg-muted"),
+    };
+  }, [ws, nth]);
+
+  const first = await rail("plan-a", 1);
+  assert.equal(first.img, "none", "first-child active rail should not use a split gradient");
+  assert.equal(first.bg, first.active, "first-child active rail should match future rail");
+
+  const mid = await rail("plan-b", 5);
+  assert.match(mid.img, /linear-gradient/, "middle active rail should split done and future colors");
+
+  const last = await rail("plan-c", 8);
+  assert.equal(last.img, "none", "last-child active rail should not use a split gradient");
+  assert.equal(last.bg, last.muted, "last-child active rail should match done rail");
+
+  await page.click(".fsrow[data-fs='plan-a']");  // select row with future steps
+  const selFirst = await rail("plan-a", 1), selFuture = await rail("plan-a", 2);
+  assert.equal(selFirst.rowBg, selFirst.active, "selected row should use element-active background");
+  assert.equal(selFirst.bg, selFirst.border, "selected first-child active rail should step up to border-default");
+  assert.equal(selFuture.bg, selFuture.border, "selected future rail should stay visible above element-active row fill");
+  assert.notEqual(selFuture.bg, selFuture.rowBg, "selected future rail blends into the selected row fill");
+  for (const look of ["light", "dark"]) {  // the narrow bar's fill (.fsseg span, var(--fs-rail)) must not paint the wide rail's 24px cell
+    await page.evaluate(look => { document.documentElement.dataset.appearance = look }, look);
+    const cells = await page.$$eval(".fsrow[data-fs='plan-a'] .fsseg span", es => es.map(e => [e.className, getComputedStyle(e).backgroundColor, e.getBoundingClientRect().height]));
+    for (const [cls, bg, ht] of cells.slice(1)) assert.equal(bg, "rgba(0, 0, 0, 0)", `${look}: a selected row's future cell (${cls || "future"}, ${ht}px) paints a ${bg} box over its rail`);
+  }
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  await page.click(".fsrow[data-fs='plan-b']");  // select row with middle active step
+  const selMid = await rail("plan-b", 5);
+  assert.ok(selMid.img.includes(selMid.border), "selected middle active rail should use border-default on its future half");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: an ask outranks a crash before it in the snapshot, in its group and across groups, and keeps the view's primary", async page => {
+  const A = ["mr_open", "ci_green", "merge"], B = ["mr_open", "verified", "merge"], s = fsSnap();
+  const crash = {...puck("crash-x", "Crash", "idle"), state: "crashed", full_send: true, steps: A, step_index: 1, step: "ci_green"};
+  Object.assign(s.pucks[0], {full_send: true, steps: A, step_index: 1, step: "ci_green"});  // plan-a needs you, same lifecycle as the crash
+  Object.assign(s.pucks[2], {steps: A, step_index: 0, step: "mr_open"});
+  s.pucks = [crash, ...s.pucks];  // the crash first in the snapshot
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const rows = () => page.$$eval(".fssec", es => es.map(e => [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)));
+  assert.deepEqual(await rows(), [["plan-a", "crash-x", "plan-c"]], "same group: the crash sorts ahead of the ask");
+  assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "the ask lost the view's primary to the crash");
+  assert.doesNotMatch(await page.getAttribute("#fsans-crash-x", "class"), /\bprimary\b/, "two primaries");
+  s.pucks[1].steps = B; s.pucks[1].step = "verified";  // the ask on its own lifecycle, after the crash's group in the snapshot
+  await page.evaluate(s => mc.update({...s, ts: 2}), s);
+  assert.deepEqual(await rows(), [["plan-a"], ["crash-x", "plan-c"]], "across groups: the crash's group leads the ask's");
+  assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "across groups, the ask lost the primary");
+  await page.click("#fsans-plan-a");  // its Answer is the one the view leads with, and it opens the sheet
+  assert.ok(await page.isVisible(".abox"), "Answer didn't open the answer sheet");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: a workspace with no lifecycle steps keeps its step on screen in the wide matrix, and a lifecycle's own rows keep theirs to the column", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[1], {full_send: true, steps: ["mr_open", "ci_green", "merge"], step_index: 1, step: "ci_green", project: "octo/greenlight"});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);  // plan-c: steps []
+  assert.ok(await page.isVisible(".fssec .fscols"), "the pane isn't in matrix mode");
+  const label = q => page.$eval(q, e => { const r = e.getBoundingClientRect(); return {w: r.width, clip: getComputedStyle(e).clip, text: e.textContent} });
+  const flat = await label(".fsrow[data-fs='plan-c'] .fslc small");
+  assert.ok(flat.w >= 60 && !/rect/.test(flat.clip), `a zero-step row's step is hidden (${JSON.stringify(flat)})`);
+  assert.equal(flat.text, "Goal");
+  assert.ok((await page.locator(".fsrow[data-fs='plan-c'] .fsnow").boundingBox()).width >= 118, "the zero-step row starved Now");
+  const railed = await label(".fsrow[data-fs='plan-b'] .fslc small");
+  assert.ok(railed.w <= 1, "a railed row's step still shows beside its column head");
+  assert.equal(railed.text, "CI pending · 2 of 3", "a screen reader lost the railed row's step");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: a long matrix keeps the view in place, ↑ never parks a row under its sticky head, a long head keeps its count, and a row off its lifecycle says where it is", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });  // after the page's own resize re-render (#404)
+  await page.setViewportSize({width: 1300, height: 700}); await page.evaluate(() => window.__rz);
+  const A = ["mr_open", "ci_green", "verified", "merge"], ps = [];
+  for (let i = 0; i < 25; i++) ps.push({...puck("w" + i, "G" + i, "working"), full_send: true, steps: A, step_index: i % 4, step: A[i % 4],
+    project: ["acme/greenlight-backend-service-long", "acme/widgets-frontend-application", "acme/another-repository-name"][i % 3]});
+  Object.assign(ps[24], {step_index: null, progress: null, step: "threads", state: "needs"});  // off its lifecycle (dash.py sends no index): the rail guesses step 1, its text says Threads
+  Object.assign(ps[0], {step_index: 0, step: "freeform", mr: {}});  // no MR yet (dash.py sends {}, never null): progress() seats it on mr_open, on its lifecycle
+  Object.assign(ps[20], {step_index: 4, step: "done", state: "working"});  // its goal reached while its agent still works: past the end, not done yet
+  await page.evaluate(s => { localStorage.setItem("fsLog", "0"); mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: 1, scanned: 1, pucks: ps});
+  assert.ok(await page.isVisible(".fssec .fscols"), "the pane isn't in matrix mode");
+  const m = () => page.$eval("main", e => [e.scrollHeight, e.clientHeight, e.scrollTop]);
+  const [sh, ch] = await m();
+  assert.ok(sh <= ch + 1, `the hidden step labels make the view itself scroll (${sh} > ${ch})`);
+  await page.$eval(".fsrow[data-fs='w23'] .fslc small", e => e.scrollIntoView());  // what a screen reader's cursor or find does
+  assert.equal((await m())[2], 0, "reaching a hidden label scrolled the whole view away");
+  assert.ok(await page.$eval(".fstw", e => e.scrollTop) > 0, "reaching a hidden label didn't scroll the list");
+
+  const off = await page.$eval(".fsrow[data-fs='w24'] .fslc small", e => ({w: e.getBoundingClientRect().width, clip: getComputedStyle(e).clip, text: e.textContent}));
+  assert.ok(off.w > 1 && !/rect/.test(off.clip), `a row off its lifecycle hides the only text that says where it is (${JSON.stringify(off)})`);
+  assert.match(off.text, /^Threads\b/);
+  assert.deepEqual(await page.$$eval(".fssec:first-child .fscols i", es => es.map(e => e.textContent)), ["5", "6", "6", "6"], "a row off its lifecycle, or past its end, counts at the step its dot guesses");
+  const past = await page.$eval(".fsrow[data-fs='w20'] .fslc small", e => ({w: e.getBoundingClientRect().width, text: e.textContent}));
+  assert.ok(past.w > 1, `a row past its lifecycle's end hides the only text that says where it is (${JSON.stringify(past)})`);
+  assert.equal(past.text, "Done · 4 of 4");
+  for (const w of ["w0", "w1"]) assert.ok(await page.$eval(`.fsrow[data-fs='${w}'] .fslc small`, e => e.getBoundingClientRect().width) <= 1, `${w}, on its lifecycle, still repeats its column head`);
+
+  const h3 = await page.$eval(".fssec .fsgh h3", e => { const b = e.getBoundingClientRect(), n = e.querySelector("span"), c = n.getBoundingClientRect(); return {right: b.right, cl: c.left, cr: c.right, text: n.textContent} });
+  assert.equal(h3.text, "25");
+  assert.ok(h3.cl >= 0 && h3.cr <= h3.right + 0.5, `a long group head clips its count (${JSON.stringify(h3)})`);
+
+  await page.locator(".fsrow").last().focus();
+  await page.$eval(".fstw", e => { e.scrollTop = e.scrollHeight });
+  const hidden = [];
+  for (let k = 0; k < ps.length - 1; k++) {
+    await page.keyboard.press("ArrowUp");
+    const o = await page.evaluate(() => {
+      const f = document.activeElement, r = f.getBoundingClientRect(), g = f.closest(".fssec").querySelector(".fsgh").getBoundingClientRect();
+      return {ws: f.dataset.fs, top: r.top, head: g.bottom};
+    });
+    if (o.top < o.head - 0.5) hidden.push(o);
+  }
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "w24", "↑ didn't walk up to the top row (the ask leads)");
+  assert.deepEqual(hidden, [], "↑ parked a focused row under its group's sticky head");
+  assert.equal((await m())[2], 0, "↑ scrolled the whole view");
+  assert.deepEqual(page._errs || [], []);
 });
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
