@@ -2640,6 +2640,10 @@ REPLY_Q = ("This is an AI coding agent's last message before it stopped and hand
            "done, or an optional suggestion the work doesn't wait on, is no.")
 
 
+CHOICE_RE = re.compile(r"\bor\b|\b(?:which|what)\b.*\byou\b", re.I)  # a closing question that hands you a choice: an
+# offer ("Want me to also add a chart?") has neither, so the model still judges it
+
+
 def reply_ask(ag):
     """The closing paragraph of an agent's last reply when it asks you something the work waits on, else "": one System One
     call per reply (decide caches it). ponytail: REPLY_ASKS_RE keeps replies with no ask in them from costing a call; widen it if
@@ -2647,13 +2651,17 @@ def reply_ask(ag):
     said = (ag.get("said") or "").strip()
     if not said or not REPLY_ASKS_RE.search(said[-600:]):
         return ""
+    end = said.rstrip("*_` ")
+    if end.endswith("?") and CHOICE_RE.search(re.split(r"(?<=[.!?])\s+", end)[-1]):
+        return ask_para(said)  # it ends on a direct choice ("A or B?", "which … you"): it waits on you whatever the model
+        # says (real Haiku read a long weighed "either works" ending "milliseconds or seconds?" as no, 0.40)
     try:
         r = decide.bool(said[-1000:], REPLY_Q)  # its end: 3000 chars of a weighed "either works" read as no (0.04) where 1000 read yes (0.85)
     except Exception:  # no model answer: the reply stays a plain "done", as before
         return ""
     # a reply that ends on a question needs only the model's yes (a long one scored 0.65 while it waited on a choice);
     # one whose ask sits higher up still needs SURE
-    if r.get("provider") == "local" or not r.get("value") or r.get("prob", 0) < (0.5 if said.rstrip("*_` ").endswith("?") else SURE):
+    if r.get("provider") == "local" or not r.get("value") or r.get("prob", 0) < (0.5 if end.endswith("?") else SURE):
         return ""
     return ask_para(said)
 

@@ -192,15 +192,15 @@ def test_a_reply_the_screen_sees_waiting_holds_its_ask_on_the_dashboard():
 
 
 def test_a_long_reply_ending_on_a_question_waits_on_the_models_yes():
-    said = "Seconds suit Prometheus and give a wide range. " * 80 + "\n\nWhich units do you choose for queue latency metrics: milliseconds or seconds?"
+    said = "Seconds suit Prometheus and give a wide range. " * 80 + "\n\nShould I use seconds for queue latency metrics?"
     seen = {"state": "finished", "prob": 0.7, "provider": "haiku", "idle_prompt": True}  # the live run: reply_ask 0.65, screen finished 0.70
     with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.65, "provider": "haiku"}) as d, \
             mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask"):
         ws = _ws(said[-3000:])
         greenlight.agent_overlay(ws, {})
-    assert len(d.call_args.args[0]) <= 1000 and d.call_args.args[0].endswith("or seconds?")  # the model reads its end, not the essay
+    assert len(d.call_args.args[0]) <= 1000 and d.call_args.args[0].endswith("latency metrics?")  # the model reads its end, not the essay
     assert ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me"
-    assert ws["agent"]["asking"]["text"] == "Which units do you choose for queue latency metrics: milliseconds or seconds?"
+    assert ws["agent"]["asking"]["text"] == "Should I use seconds for queue latency metrics?"
     row = dict(ws["agent"], state="done")  # dash.snapshot: the live listing's "done" over the scan's
     dash.hold_reply(row, ws["agent"]["asking"], {"state": "done", "said": said})
     assert row["state"] == "waiting" and row["asking"]["kind"] == "reply"
@@ -210,6 +210,31 @@ def test_a_long_reply_ending_on_a_question_waits_on_the_models_yes():
             ws = _ws(text[-3000:])
             greenlight.agent_overlay(ws, {})
         assert ws["agent"]["state"] == "done" and "asking" not in ws["agent"], (text[-30:], prob)  # a no, or an ask not at its end, still needs SURE
+
+
+def test_a_closing_direct_choice_holds_whatever_the_model_says():
+    # verify round of 9126395b, sample 0, replayed byte for byte: real Haiku answered {value: false, prob: 0.40}
+    q = "Which units do you choose for queue latency metrics: milliseconds or seconds?"
+    said = ("Comparison sample 0. " + "Seconds suit Prometheus and simplify conversions. Milliseconds read better in dashboards; "
+            "either works and both fit the alert rules. " * 30 + " Sample 0.\n\n" + q)
+    seen = {"state": "finished", "prob": 0.7, "provider": "haiku", "idle_prompt": True}
+    for value, prob, provider in ((False, 0.40, "haiku"), (False, 0.99, "local")):
+        with mock.patch.object(greenlight.decide, "bool", return_value={"value": value, "prob": prob, "provider": provider}), \
+                mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask") as rem:
+            ws = _ws(said[-3000:], owner="greenlight")
+            greenlight.agent_overlay(ws, {})
+        assert ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me", provider
+        assert ws["agent"]["asking"]["text"] == q and rem.call_args.args == ("w", q)
+        row = dict(ws["agent"], state="done")  # dash.snapshot: the live listing's "done" over the scan's
+        dash.hold_reply(row, ws["agent"]["asking"], {"state": "done", "said": said})
+        assert row["state"] == "waiting" and row["asking"]["text"] == q
+    for text in ("Should I record it as pass, or fail first?", "**Which one do you want?**"):
+        with mock.patch.object(greenlight.decide, "bool", return_value={"value": False, "prob": 0.2, "provider": "haiku"}):
+            assert greenlight.reply_ask({"said": "Checked both.\n\n" + text}) == text
+    for text in ("Implemented the requested feature. Want me to also add a chart?", "Done. All checks passed.",
+                 "Which option you pick is up to you; I went with A. Merged."):
+        with mock.patch.object(greenlight.decide, "bool", return_value={"value": False, "prob": 0.2, "provider": "haiku"}):
+            assert greenlight.reply_ask({"said": text}) == "", text  # an offer, a report, a choice not asked at the end: the model's no stands
 
 
 PLAN80 = [  # a real capture of Claude Code's plan approval in an 80-column pane, the whole screen
