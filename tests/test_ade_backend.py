@@ -520,14 +520,17 @@ def test_unregister_by_name_forge_path_and_deleted_dir(home, repo, monkeypatch, 
 def test_runs_harness_reads_the_real_process_tree(tmp_path):
     """A harness that runs under a launcher is told from a REPL or a dev server by its argv, found under the pane's
     shell (whose own argv never names it) through a real `ps`."""
-    codex, dev = tmp_path / "bin" / "codex", tmp_path / "codex" / "feat" / "dev.py"  # dev: a server in a `codex/` folder
+    node = tmp_path / "bin" / "node"  # bash as `node`: ps shows the argv it was given, whatever Python runs the test
+    codex, dev = tmp_path / "bin" / "codex.js", tmp_path / "codex" / "feat" / "dev.js"  # dev: a server in a `codex/` folder
+    node.parent.mkdir()
+    node.symlink_to(shutil.which("bash"))
     for f in (codex, dev):
-        f.parent.mkdir(parents=True)
-        f.write_text("import time\ntime.sleep(30)\n")
-    (tmp_path / "pane.sh").write_text(f"{sys.executable} {codex}\n:\n")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("sleep 30\n:\n")
+    (tmp_path / "pane.sh").write_text(f"{node} {codex}\n:\n")
     shell = subprocess.Popen(["/bin/sh", str(tmp_path / "pane.sh")])  # the pane's shell, its agent a child
-    repl = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    server = subprocess.Popen([sys.executable, str(dev)])
+    repl = subprocess.Popen([str(node), "--norc", "-c", "sleep 30; :"])  # `node --norc -c …`: no agent in its argv
+    server = subprocess.Popen([str(node), str(dev)])
     try:
         for _ in range(50):
             ade_basement._KIDS = (0.0, {})
@@ -541,7 +544,7 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
     finally:
         for pr in (shell, repl, server):
             pr.kill()
-        subprocess.run(["pkill", "-f", str(codex)], check=False)
+        subprocess.run(["pkill", "-f", str(tmp_path)], check=False)
     ade_basement._KIDS = (0.0, {})
 
 

@@ -1195,7 +1195,7 @@ def _close_panes(targets, path, paths):
     """Kill a removed worktree's panes, never a whole session: a pane the listing missed or one opened during the remove
     survives, and so does one that moved out of `path` or now runs something else, like an editor, or a node REPL after its
     Codex quit (re-listed first; a failed listing kills nothing). tmux ends a session with its last pane; then its OSC sidecar goes too."""
-    pm, fresh = _path_map(paths), True
+    pm = _path_map(paths)
     try:
         now = {p["handle"]: (p.get("cwd") or "", p.get("cmd") or "", p.get("pid")) for p in panes()}
     except Exception:  # noqa: BLE001 - can't tell where they are now: leave them
@@ -1206,10 +1206,8 @@ def _close_panes(targets, path, paths):
             cwd, cmd, pid = now.get(handle, ("", "", None))
             if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
                 continue
-            if last_agent.cmd({"cmd": cmd}) in ("node", "bun"):  # still an agent, by a ps read now (once per close)
-                ok, fresh = _runs_harness(pid, fresh=fresh), False
-                if not ok:
-                    continue
+            if last_agent.cmd({"cmd": cmd}) in ("node", "bun") and not _runs_harness(pid, fresh=True):
+                continue  # no longer an agent, by a ps read now (one per such pane: a failed one kills nothing)
             if handle == me:  # its kill ends this process: when it's the session's last pane, its sidecar goes first
                 with contextlib.suppress(Exception):  # ponytail: a failed kill after this leaves its live session without
                     if tmux("list-panes", "-s", "-t", f"={sess}", "-F", "#{pane_id}").split() == [me]:  # a sidecar until its next OSC
