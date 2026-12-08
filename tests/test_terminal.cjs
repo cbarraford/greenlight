@@ -1357,6 +1357,10 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   assert.ok(await page.evaluate(() => $("menu").contains(document.activeElement)), "the dialog closed: the keys are back in the menu under it, not the terminal");
   await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true, true], "Esc, Esc: the dialog, then the menu");
+  await page.keyboard.press("Enter"); await page.waitForSelector("#menu:not([hidden])");  // closed by a click instead, which hides the menu first: the keys go to its ▾
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.click("#dlg button.pri"); await page.waitForSelector("#dlg", {state: "hidden"});
+  assert.deepEqual(await page.evaluate(() => [$("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true], "a dialog clicked shut over the menu: its ▾ has the keys");
   // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
   await page.click("#card .goal"); await page.waitForSelector("#card textarea"); await page.fill("#card textarea", "draft");  // the goal box open: WebKit's own ⇧Tab reaches a textarea
   await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");

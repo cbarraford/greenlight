@@ -2117,10 +2117,13 @@ const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or V
 const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), summary";  // what Tab reaches in a dialog
 let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
 $("dlg").addEventListener("focusin", e => dlgAt = e.target);
-const dlgBack = from => from?.isConnected && from.closest?.("#card, #menu") && seen(from) ? from.focus() : cur?.focus.t.focus();  // a dialog that closes over the card or its menu gives the keys back there, else to the terminal
+// a dialog that closes over the card or its menu gives the keys back there (what had them; the menu gone, its ▾; redrawn, the card), else to the terminal
+const dlgFrom = () => { const a = document.activeElement; return {a, at: a?.closest?.("#menu") ? "menu" : a?.closest?.("#card") ? "card" : ""} };
+const dlgBack = ({a, at}) => { const c = $("card"), ok = x => x?.isConnected && seen(x);
+  (at && ok(a) ? a : at === "menu" && c.contains(menuBack) && ok(menuBack) ? menuBack : at && !c.hidden ? c : cur?.focus.t)?.focus() };
 // a small modal: an icon, a title, some text (html) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
 function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, cancel = "Cancel", safe}){
-  const from = document.activeElement, prev = dlgClose; dlgClose = null; prev?.();
+  const from = dlgFrom(), prev = dlgClose; dlgClose = null; prev?.();
   const d = $("dlg"), f = el("form"); f.setAttribute("role", "dialog"); f.setAttribute("aria-label", title);
   f.innerHTML = (icon ? `<span class="ic ${icon === "trash" ? "k-r" : "k-o"}">${icon === "trash" ? IC.trash(17) : IC.warn}</span>` : "")
     + `<div><h3>${esc(title)}</h3>${text ? `<p>${text}</p>` : ""}</div>` + (note ? `<div class="note k-g">${g16(G.ok)}${note}</div>` : "")
@@ -2882,7 +2885,7 @@ setTitle();
 // a form in the modal: onOk() true closes it, false keeps it (a field said why). opt: cls "big" for the roomy layout (a title bar, a footer bar),
 // sub (a line by the title), head (nodes at the title bar's end), left/right (footer nodes either side of the gap), done (one Done button; the body has its own submit)
 function dlgForm(title, body, ok, onOk, onEnd, {cls = "wide", sub = "", head = [], left = [], right = [], done, icon} = {}){
-  const from = document.activeElement, prev = dlgClose; dlgClose = null; prev?.();
+  const from = dlgFrom(), prev = dlgClose; dlgClose = null; prev?.();
   const d = $("dlg"), f = el("form", cls); f.setAttribute("role", "dialog"); f.setAttribute("aria-label", title);
   const tt = `<h3>${esc(title)}</h3>` + (sub ? `<span class="sub">${esc(sub)}</span>` : "");
   const h = el("div", "dh", icon ? `<span class="hic">${icon}</span><div class="stk">${tt}</div>` : tt); h.append(el("span", "gap"), ...head); f.append(h, body);
