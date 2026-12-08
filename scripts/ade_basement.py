@@ -799,7 +799,7 @@ def launch(path, agent, prompt, model=None, effort=None):
     _spawn(s, path, agent, harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))
     launch_ms = int(time.time() * 1000)
     with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
-        last_agent.note({path: (agent, s, launch_ms)})
+        last_agent.note({path: (agent, s, launch_ms)}, force=True)
     handle = tmux("display-message", "-p", "-t", s, "#{pane_id}").strip()
     if handle:
         _note_run_start(f"{s}:{handle}", launch_ms)
@@ -913,19 +913,20 @@ def _revive_one(s, a, ps):
     path, kind = a.get("path"), a.get("harness")
     if kind not in last_agent.CMDS or not isinstance(path, str) or not os.path.isdir(path):
         return "gone"
+    pm = _path_map([path])
     names = set().union(*last_agent.CMDS.values())
-    inside = [p for p in ps if p["cwd"] == path or p["cwd"].startswith(path.rstrip("/") + "/")]
+    inside = [p for p in ps if _owner_of(p["cwd"], pm)]
     here = [p for p in ps if p.get("session") == s]
     if any(last_agent.cmd(p) in names for p in inside) or outside(path, paths=[path]):
         return "busy"  # never a second agent beside one at work there (a worker the tick sent, one you started)
     if here and (len(here) > 1 or last_agent.cmd(here[0]) not in SHELLS):
         return "busy"  # you're using the tab the app reopened under that name
     sid = a.get("sid") if kind == "claude" and isinstance(a.get("sid"), str) else None
-    cwd = a["cwd"] if isinstance(a.get("cwd"), str) and _owner_of(a["cwd"], [path]) and os.path.isdir(a["cwd"]) else path
+    cwd = a["cwd"] if isinstance(a.get("cwd"), str) and _owner_of(a["cwd"], pm) and os.path.isdir(a["cwd"]) else path
     # a tab you opened (mc-<base36>) gets the bare harness: never launch's permission args on an agent you started yourself
     _spawn(s, cwd, kind, harness.revive(kind, cwd, sid, launched=bool(LAUNCHED_RE.fullmatch(s))), respawn=bool(here))
     with contextlib.suppress(OSError):  # a fresh record: the scan counts it as working while it starts (_pane_kind)
-        last_agent.note({path: (kind, s, int(time.time() * 1000))})
+        last_agent.note({path: (kind, s, int(time.time() * 1000))}, force=True)
     return "respawn" if here else "start"
 
 
