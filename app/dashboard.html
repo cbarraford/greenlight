@@ -560,10 +560,12 @@ main.fsmode{overflow:hidden}
   .fscols i{min-height:14px;font:var(--ds-type-label-sm);font-style:normal;color:var(--ds-fg-default);font-variant-numeric:tabular-nums}
   .fsghn{display:block;grid-column:4;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--ds-type-caption);color:var(--ds-fg-muted)}
   .fsrow .fsnow{order:1} .fsrow .fsage{order:2} .fsrow .fsact{order:3}  /* the rail before Now, as the heads read */
-  .fslc small{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}  /* the column says the step; a screen reader still hears it */
+  .fsseg + small{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}  /* the column says the step; a screen reader still hears it */
+  .fssec.fs0 .fsrow,.fssec.fs0 .fsgh{grid-template-columns:16px minmax(128px,220px) minmax(96px,160px) minmax(120px,1fr) 32px 128px}  /* no steps, no columns: the row says its step itself */
   .fsv .fsrow{--fs-rail:var(--ds-element-active)} .fsv .fsrow.sel{--fs-rail:var(--ds-border-default)}  /* future rail stays apart from the selected row's own fill */
   .fsv .fsrow .fsseg{display:grid;grid-template-columns:repeat(var(--fsn),minmax(0,1fr));gap:0;height:24px}
   .fsv .fsrow .fsseg span{position:relative;height:auto;border-radius:0;background:none;display:flex;align-items:center;justify-content:center}
+  .fsv .fsrow.sel .fsseg span:not(.d):not(.c){background:none}  /* outranks the narrow bar's selected future fill: the rail line is ::before */
   .fsv .fsrow .fsseg span::before{content:"";position:absolute;left:0;right:0;top:50%;height:1.5px;margin-top:-.75px;background:var(--fs-rail)}
   .fsv .fsrow .fsseg span:first-child::before{left:50%} .fsv .fsrow .fsseg span:last-child::before{right:50%}
   .fsv .fsrow .fsseg span.d::before{background:var(--ds-fg-muted)}
@@ -2415,12 +2417,12 @@ function fsCur(p){  // where it is on its own lifecycle: off it (a step it doesn
 }
 const FS_COL = {mr_open:"MR", no_conflicts:"Conflicts", reviewed:"Review", review_bot:"Bot", ready:"Undraft", approved:"Approval", tried:"Try out", deploy:"Deploy"};
 const fsCol = k => HEXSUB[k] || FS_COL[k] || cap(String(k).replace(/_/g, " "));  // a matrix column's head: the hex's one word, else a short name
-const fsRank = p => fsNeeds(p) ? 0 : p.state === "crashed" ? 1 : p.state === "done" ? 3 : 2;  // who waits on you first, finished last
+const fsRank = p => asking(p) || p.state === "needs" || p.state === "raised" ? 0 : p.state === "crashed" ? 1 : p.state === "done" ? 3 : 2;  // asks first, then crashes (fsNeeds counts both), finished last
 function fsGroup(xs, first){  // one lifecycle's rows under its own column heads: who is at which step, and how many are there
   const {steps, n} = fsCur(xs[0]), at = steps.map(() => 0);
   for (const p of xs) { const c = fsCur(p); if (!c.done && n) at[c.cur]++ }
   const who = [...new Set(xs.map(repoOf).filter(Boolean))].join(", ") || "Workspaces";
-  return h("section", {class: "fssec", "aria-label": who, style: `--fsn:${n}`},
+  return h("section", {class: "fssec" + (n ? "" : " fs0"), "aria-label": who, style: `--fsn:${n}`},
     h("div", {class: "fsgh"}, h("h3", {title: who}, who, h("span", {}, String(xs.length))),
       n ? h("div", {class: "fscols", "aria-hidden": "true"}, steps.map((k, j) => h("span", {title: STEP_GOALS[k] || fsCol(k)}, h("b", {}, fsCol(k)), h("i", {}, at[j] ? String(at[j]) : "")))) : null,
       h("span", {class: "fsghn", "aria-hidden": "true"}, "Now")),
