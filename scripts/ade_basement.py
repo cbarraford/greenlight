@@ -1156,7 +1156,8 @@ ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
 def _runs_harness(pid, h=None, fresh=False):
     """Whether the process tree from a pane's pid down runs harness `h`, or any agent when None (`external.agent_of` on each argv, so a
     `node …/bin/codex` counts and `node --interactive` or a dev server under a `codex/` folder doesn't). A generic `node` or
-    `bun` pane is its session's agent only on that proof; a failed ps proves nothing, so the pane runs on."""
+    `bun` pane is its session's agent only on that proof; a failed ps proves nothing, so the pane runs on. ponytail: the
+    whole tree, so a background `codex exec &` behind a foreground REPL counts; the foreground pgid if that ever bites."""
     try:
         root, kids = int(pid), _kids(fresh)
     except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):

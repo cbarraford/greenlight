@@ -531,6 +531,7 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
     shell = subprocess.Popen(["/bin/sh", str(tmp_path / "pane.sh")])  # the pane's shell, its agent a child
     repl = subprocess.Popen([str(node), "--norc", "-c", "sleep 30; :"])  # `node --norc -c …`: no agent in its argv
     server = subprocess.Popen([str(node), str(dev)])
+    own = subprocess.Popen([str(node), str(codex)])  # the pane's own process is the agent (`exec codex`)
     try:
         for _ in range(50):
             ade_basement._KIDS = (0.0, {})
@@ -540,9 +541,9 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
         assert ade_basement._runs_harness(shell.pid, "codex")
         assert not ade_basement._runs_harness(shell.pid, "gemini")
         assert not ade_basement._runs_harness(repl.pid, "codex") and not ade_basement._runs_harness(server.pid, "codex")
-        assert not ade_basement._runs_harness(None, "codex")
+        assert not ade_basement._runs_harness(None, "codex") and ade_basement._runs_harness(own.pid, "codex")
     finally:
-        for pr in (shell, repl, server):
+        for pr in (shell, repl, server, own):
             pr.kill()
         subprocess.run(["pkill", "-f", str(tmp_path)], check=False)
     ade_basement._KIDS = (0.0, {})
@@ -610,9 +611,12 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     monkeypatch.setattr(ade_basement, "tmux", tmux)
     # %38's login shell runs Codex under node; %51 runs a bare REPL
     # %52's Codex quits into a node REPL during the remove: re-read before the kill, it runs on
+    # (only a fresh ps read sees that: a cached one still holds the listing's). %38's Codex is _spawn's grandchild
     procs = {1: [(938, "1:00", "-zsh"), (951, "1:00", "node --interactive"), (952, "1:00", "-zsh")],
-             938: [(939, "1:00", "node /opt/homebrew/bin/codex --yolo")], 952: [(953, "1:00", "node /opt/homebrew/bin/codex")]}
-    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: procs)
+             938: [(939, "1:00", "zsh -lic codex --yolo")], 939: [(940, "1:00", "node /opt/homebrew/bin/codex --yolo")],
+             952: [(953, "1:00", "node /opt/homebrew/bin/codex")]}
+    cached = dict(procs)
+    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: procs if fresh else cached)
 
     # If worktrunk.remove fails, nothing is killed
     monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
