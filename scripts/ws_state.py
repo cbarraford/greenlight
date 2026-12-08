@@ -275,11 +275,14 @@ def record_ci_retry(name, keys):
 
 
 def record_ci_rerun(name, job_ids):
-    """The forge accepted a retry of these job ids just now (ci_intel.gate: a scan that still shows them failed is the
-    forge catching up, not the re-run failing; a re-run gets new ids)."""
+    """The forge accepted a retry of these job ids just now: {job id: when} (ci_intel.gate: a scan that still shows them
+    failed is the forge catching up, not the re-run failing; a re-run gets new ids). Earlier ones stay for an hour."""
+    now = int(time.time())
     with lock():
         c = load(name)
-        c["ci_rerun"] = {"jobs": [str(j) for j in job_ids], "at": int(time.time())}
+        prev = c.get("ci_rerun") if isinstance(c.get("ci_rerun"), dict) else {}
+        keep = {str(k): t for k, t in prev.items() if isinstance(t, (int, float)) and now - t < 3600}
+        c["ci_rerun"] = keep | {str(j): now for j in job_ids}
         save(c)
 
 
