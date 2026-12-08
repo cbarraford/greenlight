@@ -1364,7 +1364,7 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
   await page.click("#card .goal"); await page.waitForSelector("#card textarea"); await page.fill("#card textarea", "draft");  // the goal box open: WebKit's own ⇧Tab reaches a textarea
   await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
-  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom again"})); await page.waitForSelector("#dlg:not([hidden]) p:has-text('boom again')");  // a second replaces it
+  await page.evaluate(() => { document.activeElement.blur(); term.tree({op: "goal", path: "/w/rv", error: "boom again"}) }); await page.waitForSelector("#dlg:not([hidden]) p:has-text('boom again')");  // a second replaces it
   await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab under an open dialog goes to it, not the card behind it");
   await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
@@ -1385,6 +1385,13 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   await page.focus("#card .goal"); await page.keyboard.press("Meta+b"); await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => cur.focus.box.contains(document.activeElement)), true, "Esc with the sidebar hidden goes to the terminal");
   await page.keyboard.press("Meta+b");
+  // a menu that isn't the card's (a tab's, by ⇧F10): a dialog over it gives the keys back to that menu, not the terminal
+  await page.evaluate(() => new Promise(r => setTimeout(r)));  // the terminal's deferred refocus from the Esc above lands first
+  await page.focus("#tree .tm"); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#menu:not([hidden])");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => $("dlg").hidden && $("menu").contains(document.activeElement)), true, "a dialog shut over a tab's menu: the keys back in that menu");
+  await page.keyboard.press("Escape");
   // a later card the row didn't open (a host's, on hover) doesn't send the keys back to that old row
   await page.evaluate(() => cur.focus.t.focus());
   await page.locator("#tree .hchip").first().hover(); await page.waitForSelector("#card[data-kind=host]:not([hidden])");

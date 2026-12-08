@@ -2120,10 +2120,10 @@ $("dlg").addEventListener("focusin", e => dlgAt = e.target);
 // a dialog that closes over the card or its menu gives the keys back there (what had them; the menu gone, its ▾; redrawn, the card), else to the terminal;
 // one that replaces another keeps where the first came from
 let dlgOrigin = null;
-const dlgFrom = () => { const a = document.activeElement, c = $("card");
-  return dlgOrigin = !$("dlg").hidden && $("dlg").contains(a) && dlgOrigin ? dlgOrigin : {a, at: a?.closest?.("#menu") ? (c.contains(menuBack) ? "menu" : "") : c.contains(a) ? "card" : ""} };
+const dlgFrom = () => { const a = document.activeElement, c = $("card");  // a dialog still open: this one replaces it
+  return dlgOrigin = !$("dlg").hidden && dlgOrigin ? dlgOrigin : {a, at: a?.closest?.("#menu") ? "menu" : c.contains(a) ? "card" : ""} };
 const dlgBack = ({a, at}) => { const c = $("card"), ok = x => x?.isConnected && !x.disabled && seen(x);
-  const to = at && ok(a) ? a : at === "menu" && c.contains(menuBack) && ok(menuBack) ? menuBack : at && !c.hidden && !cardHover ? c : null;
+  const to = at && ok(a) ? a : at === "menu" && c.contains(menuBack) && ok(menuBack) ? menuBack : (at === "card" || c.contains(menuBack)) && at && !c.hidden && !cardHover ? c : null;
   to?.focus(); if (!to || document.activeElement !== to) cur?.focus.t.focus() };
 // a small modal: an icon, a title, some text (html) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
 function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, cancel = "Cancel", safe}){
