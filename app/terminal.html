@@ -902,7 +902,7 @@ function newPane(tab, cmd, session = sid()){
   return {p, mount(){
     t.open(host); ownBlocks(t); edgeScroll(t); fit.fit(); fit.observeResize();
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
-    t.attachCustomWheelEventHandler(e => wheel(p, e, host));
+    t.attachCustomWheelEventHandler(e => wheel(p, e));
     host.addEventListener("mousemove", e => { clearTimeout(p.lnkT); p.lnkT = setTimeout(() => linkHover(p, e), 40) });  // after ghostty-web's own 16ms-throttled hover
     host.addEventListener("mouseleave", lnkHide);
     host.addEventListener("mousedown", e => tmuxDrag(p, e));
@@ -940,7 +940,7 @@ const TMUX_MARK = "\x1b]6973;greenlight-tmux\x07";  // App.tmuxMark
 const RUN_MARK = "\x1b]6973;greenlight-run\x07";  // App.runMark: paneCmd has the pane's run
 const FRESH_MARK = "\x1b]6973;greenlight-fresh\x07";  // App.freshMark: tmux created a new session (first open or post-reboot)
 const tmuxMouse = p => !!p.tmux && p.t.getMode(1006) && [1000, 1002, 1003].some(m => p.t.getMode(m));
-function wheel(p, e, host){
+function wheel(p, e){
   const t = p.t, side = e.shiftKey && !e.deltaY;  // macOS turns ⇧ and a mouse's wheel sideways; ghostty-web reads deltaY only
   const own = p.dead || !(side ? e.deltaX : !e.shiftKey && tmuxMouse(p)), sel = t.selectionManager?.isSelecting;
   if (own && !sel) return false;  // ghostty-web's own scrolling (smooth, so a selection being dragged scrolls here: it moves its end along)
@@ -950,8 +950,7 @@ function wheel(p, e, host){
   if (!n) return true;
   if (own || side) { t.scrollLines(n); if (sel) dragTo(t, e); return true }
   // ⌃ and ⌥ scroll as the plain wheel does: tmux binds no modified wheel but ours
-  const r = host.getBoundingClientRect(), cw = r.width / t.cols, ch = r.height / t.rows;
-  const x = Math.max(1, Math.min(t.cols, Math.floor((e.clientX - r.left) / cw) + 1)), y = Math.max(1, Math.min(t.rows, Math.floor((e.clientY - r.top) / ch) + 1));
+  const [x, y] = clampCell(t, cellAt(t, e));  // the cell a drag reports there, too
   if (sel) p.dragMove?.(e, true);
   if (n < 0) p.hist = true;  // the next keystroke leaves copy-mode first
   post({cmd: "in", id: p.id, d: `\x1b[<${n < 0 ? 64 : 65};${x};${y}M`.repeat(Math.min(Math.abs(n), 20))});
@@ -970,10 +969,12 @@ function tmuxDrag(p, e){
   const t = p.t; p.dragged = false;
   if (e.button || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || p.dead || !tmuxMouse(p) || t.getViewportY() > 0) return;
   const [x0, y0] = clampCell(t, cellAt(t, e)), edge = y0 === 1 || y0 === t.rows, send = d => post({cmd: "in", id: p.id, d});
-  let at = "";
+  let at = "", off = !edge;  // off the press's row, when that's an edge one
   const move = p.dragMove = (ev, wheeled) => {  // the wheel before the pointer has moved: tmux's from the press, scrolling with it
-    const raw = cellAt(t, ev), [x, y] = clampCell(t, raw), k = `${x};${y}`;
-    if (k === at || !p.dragged && !wheeled && (edge ? raw[1] === y0 : x === x0 && y === y0)) return;
+    const raw = cellAt(t, ev); off ||= raw[1] !== y0;
+    // till then the drag is reported a row in (the wheel turned there): tmux would scroll one held in its edge row against the wheel
+    const [x, y] = clampCell(t, off ? raw : [raw[0], y0 === 1 ? 2 : t.rows - 1]), k = `${x};${y}`;
+    if (k === at || !p.dragged && !wheeled && (edge ? !off : x === x0 && y === y0)) return;
     if (!p.dragged) {
       const sm = t.selectionManager; sm.markCurrentSelectionDirty(); sm.isSelecting = false; sm.selectionStart = sm.selectionEnd = null; sm.stopAutoScroll(); sm.requestRender();
       p.dragged = p.hist = true; send(`\x1b[<0;${x0};${y0}M`);
@@ -982,21 +983,26 @@ function tmuxDrag(p, e){
   };
   const up = ev => {
     removeEventListener("mousemove", move, true); removeEventListener("mouseup", up, true); p.dragMove = null;
-    if (p.dragged) { p.clipAt = Date.now(); send(`\x1b[<0;${clampCell(t, cellAt(t, ev)).join(";")}m`) }
+    if (p.dragged) { p.clips = Date.now() - (p.clipAt || 0) < 5000 ? (p.clips || 0) + 1 : 1; p.clipAt = Date.now(); send(`\x1b[<0;${clampCell(t, cellAt(t, ev)).join(";")}m`) }
   };
   addEventListener("mousemove", move, true); addEventListener("mouseup", up, true);
 }
-// tmux's copy at a drag's end: one OSC 52, taken only just after the page's own release, as allow-passthrough lets an app send one
+// tmux's copy at a drag's end: an OSC 52 per release, taken only just after the page's own, as allow-passthrough lets an app send one
 function clip52(p, s){
-  if (p.c52 == null) { const w = (p.c52t || "") + s, i = w.indexOf("\x1b]52;"); p.c52t = w.slice(-5); if (i < 0) return; p.c52 = ""; s = w.slice(i) }
-  p.c52 += s; p.c52t = "";
-  const m = p.c52.match(/^\x1b\]52;[^;\x07\x1b]*;([^\x07\x1b]*)[\x07\x1b]/);
-  if (!m && p.c52.length < 1 << 24) return;  // its end is in a later read
-  p.c52 = null;
-  if (!m?.[1] || !p.tmux || !(Date.now() - (p.clipAt || 0) < 5000)) return;  // an empty one would wipe the clipboard
-  p.clipAt = 0;
-  // without the newline tmux 3.4's vi copy takes from a release past a line's end: pasted in a shell, it would run the line
-  try { post({cmd: "copy", text: new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))).replace(/\n$/, "")}) } catch { /* "?" (a read) or not base64 */ }
+  for (;;) {
+    if (p.c52 == null) { const w = (p.c52t || "") + s, i = w.indexOf("\x1b]52;"); p.c52t = w.slice(-5); if (i < 0) return; p.c52 = ""; s = w.slice(i) }
+    p.c52 += s; p.c52t = "";
+    // any BEL or ESC ends it, a malformed one too (an app's, through passthrough): from there on another can follow
+    const m = p.c52.match(/^\x1b\]52;(?:[^;\x07\x1b]*;([^\x07\x1b]*)|[^\x07\x1b]*)[\x07\x1b]/);
+    if (!m && p.c52.length < 1 << 24) return;  // its end is in a later read
+    s = m ? p.c52.slice(m[0].length - 1) : ""; p.c52 = null;
+    if (m?.[1] && p.tmux && p.clips > 0 && Date.now() - p.clipAt < 5000) {  // an empty one would wipe the clipboard
+      p.clips--;  // releases a slow link answers late each get their own: the last copy is the last drag's
+      // without the newline tmux 3.4's vi copy takes from a release past a line's end: pasted in a shell, it would run the line
+      try { post({cmd: "copy", text: new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))).replace(/\n$/, "")}) } catch { /* "?" (a read) or not base64 */ }
+    }
+    if (!s) return;
+  }
 }
 // a selection being dragged follows the wheel: its end is the cell under the pointer after the scroll
 function dragTo(t, e){

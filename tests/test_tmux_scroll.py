@@ -249,3 +249,30 @@ def test_a_drag_selects_even_when_the_app_asked_for_the_mouse(pane, tmp_path):
     assert copied(pane).removesuffix("\n") == "12\n13", "the selection is tmux's (3.4's vi adds the newline; the page drops it)"
     pane.send(b"\x04", 0.8)
     assert "[" not in got.read_text().replace("0000000", ""), "the app saw no clicks or drags"
+
+
+def test_the_wheel_down_mid_drag_keeps_a_selection_begun_in_history(pane):
+    # the wheel up enters copy-mode -e, which leaves at the bottom: a selection being dragged stops a line short of it
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.send(UP * 6)
+    pane.send(press(1, 5) + drag(3, 8))
+    pane.send(b"\x1b[<65;3;8M" * 8)
+    assert pane.fmt("#{pane_in_mode} #{selection_present} #{scroll_position}") == "1 1 1"
+    pane.send(release(3, 8))
+    assert pane.fmt("#{pane_in_mode}") == "0"
+    assert len(copied(pane).splitlines()) == 8, "from the press to the release, 5 lines further down for the wheel"
+
+
+def test_a_press_in_an_edge_row_then_the_wheel_scrolls_with_the_wheel(pane):
+    # the page reports the drag a row in until the pointer leaves the press's edge row: one held in it, tmux would scroll on its own
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.send(press(5, 24) + drag(5, 23) + b"\x1b[<64;5;24M" * 10 + drag(6, 23), 1.5)
+    assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 10", "bottom row, wheel up: up it stays"
+    pane.send(release(6, 24))
+    assert len(copied(pane).splitlines()) > 10
+    pane.out = b""
+    pane.send(UP * 6 + DOWN * 2)
+    pane.send(press(5, 1) + drag(5, 2) + b"\x1b[<65;5;1M" * 2 + drag(6, 2), 1.5)
+    assert pane.fmt("#{scroll_position}") == "1", "top row, wheel down: down it stays"
+    pane.send(release(6, 1))
+    assert pane.fmt("#{pane_in_mode}") == "0"

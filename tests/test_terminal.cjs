@@ -1853,9 +1853,29 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.deepEqual(await sent(n), ["\x1b[<0;4;8M", "\x1b[<32;4;8M", "\x1b[<64;4;8M".repeat(2)], "the wheel before the pointer moves: tmux's, from the press");
   await page.mouse.up();
   n = (await ins()).length;
+  const B = g.rows;
+  await page.mouse.move(...at(4, B)); await page.mouse.down(); await page.mouse.wheel(0, -2 * g.h); await page.mouse.move(...at(6, B)); await page.mouse.move(...at(6, B - 3));
+  assert.deepEqual(await sent(n), [`\x1b[<0;4;${B}M`, `\x1b[<32;4;${B - 1}M`, `\x1b[<64;4;${B}M`.repeat(2), `\x1b[<32;6;${B - 1}M`, `\x1b[<32;6;${B - 3}M`],
+    "a press in the bottom row, then the wheel: the drag a row in, where tmux doesn't scroll on its own, till the pointer leaves the row");
+  await page.mouse.up();
+  n = (await ins()).length;
   await page.keyboard.down("Shift"); await page.mouse.move(...at(2, 9)); await page.mouse.down(); await page.mouse.move(...at(8, 10), {steps: 3}); await page.mouse.up(); await page.keyboard.up("Shift");
   assert.deepEqual(await sent(n), [], "⇧-drag stays ghostty-web's");
   assert.equal(await t("t.hasSelection()"), true);
+});
+
+test("tmux's copies: one per release, a late one each; a malformed or empty OSC 52 ahead of one loses nothing", async page => {
+  const {feed, ins, at} = await selPane(page);
+  await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+  const b = s => Buffer.from(s).toString("base64"), copies = async () => (await posts(page, "copy")).map(m => m.text);
+  const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
+  await feed("\x1b]52;c\x1b[0m");  // an app's, through passthrough: it ends at its ESC, so it can't swallow what follows
+  await drag(); await drag();  // a slow link: both released before either copy arrives
+  assert.equal((await ins()).filter(d => d === "\x1b[<0;6;7m").length, 2);
+  await feed(`\x1b]52;;\x07\x1b]52;;${b("A")}\x07`); await feed(`\x1b]52;;${b("B")}\x1b\\`);
+  assert.deepEqual(await copies(), ["A", "B"], "an empty one ahead of a copy in the same read, then the second release's: the clipboard ends on the last drag");
+  await feed(`\x1b]52;;${b("C")}\x07`);
+  assert.deepEqual(await copies(), ["A", "B"], "two releases, two copies");
 });
 
 test("a drag that ends on a link selects; it doesn't open the link. A plain click still does", async page => {
