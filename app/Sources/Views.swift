@@ -1478,11 +1478,15 @@ struct SettingsView: View {
         }
     }
 
-    /// A device's name in its picker, at most `max` characters. A pop-up is as wide as its longest item, so one long name (even an
-    /// unpicked one) would push the row, and the window, past its edge. The end goes: makers put the model up front ("Jabra Evolve2 65 …").
+    /// A name in its picker, at most `max` characters. A pop-up is as wide as its longest item, so one long name (even an
+    /// unpicked one) would push the row, and the window, past its edge. For a device the end goes: makers put the model up front
+    /// ("Jabra Evolve2 65 …"). `middle` keeps both ends instead, for names told apart at the end ("Customer services — EU" / "— US").
     // ponytail: characters, not points; a name of wide glyphs (CJK, emoji) can still run past the row at Settings' 820pt minimum. Measure with the
     // control's NSFont if that turns up.
-    static func pickName(_ s: String, max: Int = 28) -> String { s.count > max ? s.prefix(max - 1) + "…" : s }
+    static func pickName(_ s: String, max: Int = 28, middle: Bool = false) -> String {
+        guard s.count > max else { return s }
+        return middle ? s.prefix(max / 2) + "…" + s.suffix(max - 1 - max / 2) : s.prefix(max - 1) + "…"
+    }
 
     /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
     static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
@@ -1938,7 +1942,7 @@ struct SettingsView: View {
                     if $0 == "+" { setProject(rs.repo, addProject()); c.settingsTab = "Projects" } else { setProject(rs.repo, $0) }
                 })) {
                     Text("No project").tag("")
-                    ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]))).tag(pid(rs.projs[j])) }  // as wide as its longest item
+                    ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]), middle: true)).tag(pid(rs.projs[j])) }  // as wide as its longest item
                     Divider()
                     Text("New project…").tag("+")  // "+" is no project's id
                 }.labelsHidden().fixedSize()

@@ -790,8 +790,9 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     (ui1.home / "lifecycles" / "widgets.md").write_text(CUSTOM_STAGES)
     assert ui1.action("openSettings", path="widgets")["ok"]
     deadline = time.time() + 15  # the lifecycle loads over dash.py: the search field, then each own stage's key, requirement and done field
-    while ui1.action("settingsFit")["fields"] < 10 and time.time() < deadline:
+    while (r := ui1.action("settingsFit"))["fields"] < 10 and time.time() < deadline:
         time.sleep(0.3)
+    assert r["fields"] >= 10, ("widgets' own stages never loaded", r)  # 3 before (search, Options' two), 12 after
     for y in (0, 400, 800):
         assert ui1.action("scroll", window="settings", height=y)["ok"]
         time.sleep(0.3)
@@ -808,9 +809,8 @@ def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         time.sleep(0.25)
     assert r["ok"] and not r["loading"], r
     assert ui1.action("openSettings", tab="Chat & voice")["ok"]
-    for slug, fallbacks in (("unpicked", None), ("picked", [["opencode", LONG_MODEL[1]]]), ("missing", [["opencode", GONE_MODEL]])):
-        if fallbacks:
-            assert ui1.action("models", fallbacks=fallbacks)["ok"]
+    for slug, fallbacks in (("unpicked", [["opencode", "opencode"]]), ("picked", [["opencode", LONG_MODEL[1]]]), ("missing", [["opencode", GONE_MODEL]])):
+        assert ui1.action("models", fallbacks=fallbacks)["ok"]
         for theme in ("light", "dark"):
             assert ui1.action("setAppearance", to=theme)["ok"]
             assert ui1.action("scroll", window="settings", height=FALLBACKS_Y)["ok"]

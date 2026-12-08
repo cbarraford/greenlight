@@ -1395,6 +1395,9 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     check("audio devices: a long name is cut at the end to 28 characters, keeping the maker and model up front; a short one is left whole",
           long == "Conference headset with a d…" && long.count == 28 && SettingsView.pickName("USB Headset") == "USB Headset"
           && SettingsView.pickName(String(repeating: "x", count: 28)).count == 28)
+    let eu = SettingsView.pickName("Production customer services — EU", middle: true), us = SettingsView.pickName("Production customer services — US", middle: true)
+    check("settings pickers: a project or model name cut in the middle keeps the end that tells two apart, still 28 characters",
+          eu == "Production cus…services — EU" && eu.count == 28 && eu != us && SettingsView.pickName("Short", middle: true) == "Short")
     AudioPick.input.set(nil)
     // Voice mode started while its picked mic was unplugged (on the default in its place): plugging it back in schedules a restart
     // onto it; a device change that moves no pick doesn't, nor does a pick changed in Settings. Each is cancelled: no mic here.

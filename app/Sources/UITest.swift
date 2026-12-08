@@ -465,7 +465,7 @@ final class UITestServer {
                     let p = l.split(separator: "\t", maxSplits: 1).map(String.init)
                     if p.count == 2, !c.availableModels.contains(where: { $0.1 == p[1] }) { c.availableModels.append((p[0], p[1])) }
                 }
-                if let f = req["fallbacks"] as? [[String]] { c.modelFallbacks = f.map { ModelFallback(harness: $0[0], model: $0[1], effort: $0.count > 2 ? $0[2] : "") } }
+                if let f = req["fallbacks"] as? [[String]] { c.modelFallbacks = f.compactMap { $0.count < 2 ? nil : ModelFallback(harness: $0[0], model: $0[1], effort: $0.count > 2 ? $0[2] : "") } }
                 done(["ok": true, "loading": c.modelsLoading, "models": c.availableModels.count])
             case "closeSettings":
                 app.greenlight.settingsOpen = false
