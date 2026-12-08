@@ -2439,6 +2439,8 @@ def _saved_prompt(row, name, kind, extra, unattended=False):
         return "", f"no saved {kind} prompt to fill: {name} has no open MR in the last scan"
     if kind == "verify" and (mr.get("verify") or {}).get("phase") == "fix":
         return "", "the verifier's defects go back to the builder: dispatch the fix, not another verifier"
+    if kind == "conflicts" and (row.get("next") or {}).get("cascade"):  # a plain rebase or merge would bring the merged parent's commits back
+        return "", f"{name} is a stack cascade: dispatch next.action's own rebase brief, not the conflicts prompt"
     if unattended:  # orchestrate.brief's own path: the card's move, under its Auto-run gate (_attach_auto), then _fix_prompt
         import orchestrate  # noqa: PLC0415
         m = next((m for m in moves(row, full_send=fullsend.is_member(row)) if m["kind"] == kind), None)
@@ -2477,7 +2479,8 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     agent = (pick or (None,))[0] or (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]  # the prompt's own pick first
     if saved and kind == "verify" and not pick and not (row.get("next") or {}).get("agent"):  # as orchestrate.route_order
         import orchestrate  # noqa: PLC0415 - as its own verifier dispatch: a fresh verifier on another agent than the builder's
-        agent = orchestrate._cross_model_verifier(row, ws_state.load(card_key), greenlight.CONFIG["agents"]) or agent
+        verifying = {**row, "next": {**(row.get("next") or {}), "step": "verified"}}  # also when you ask for one before that step
+        agent = orchestrate._cross_model_verifier(verifying, ws_state.load(card_key), greenlight.CONFIG["agents"]) or agent
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     order = list(dict.fromkeys([agent, *greenlight.CONFIG["agents"]]))
     for a in order:

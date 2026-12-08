@@ -246,6 +246,9 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
         mock.patch.object(dash.ws_state, "load", return_value={"dispatches": [{"agent": "claude", "step": "ci_green"}]}), \
         mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"]}):
     assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"
+    with mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads", "owner": "agent"}}):
+        assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"  # asked for before the verified step: still not the builder's
+assert "stack cascade" in dash._saved_prompt({**_vrow, "next": {"step": "no_conflicts", "cascade": "rebase"}}, "ws", "conflicts", "")[1]
 # --unattended: an automation's CI fix goes out under your Auto-run gate (orchestrate._fix_prompt), not "until I say so"
 _crow = {**_vrow, "next": {"step": "ci_green"}, "mr": {**_rrow["mr"], "role": "author", "pipeline": "failed"}}
 assert "until I say so" in dash._saved_prompt(_crow, "ws", "ci", "")[0]
