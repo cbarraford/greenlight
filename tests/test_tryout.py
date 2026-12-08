@@ -837,17 +837,111 @@ def test_theme_shots_wait_for_center_and_never_mislabel_a_clamped_width(tmp_path
     assert len(shots) == 2 and unp == ["screenshot dark-480x760: the window stayed 801 wide"], unp
 
 
-def test_run_require_fails_an_unproven_gate_and_passes_a_cached_one(isolated_env, tmp_path, capsys):
-    """`run --require` (make typecheck off a Mac) fails closed when the gate never ran; a cached pass still counts."""
-    _home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
-    unproven = {"ok": True, "gates": [], "unproven": ["gate `typecheck` requires macOS (ran on Linux)"]}
-    cached = {"ok": True, "gates": [{"name": "typecheck", "ok": True, "cached": True}], "unproven": []}
-    argv = ["run", "--cwd", str(tmp_path), "--gates", "typecheck"]
-    with mock.patch.object(tryout, "run_tryout", return_value=dict(unproven)):
-        assert tryout.main([*argv, "--require"]) == 1
-        assert "typecheck" in json.loads(capsys.readouterr().out)["error"]
-    with mock.patch.object(tryout, "run_tryout", return_value=dict(unproven)):
-        assert tryout.main(argv) == 0  # without --require, unproven stays a pass for verifiers
-    capsys.readouterr()
-    with mock.patch.object(tryout, "run_tryout", return_value=dict(cached)):
-        assert tryout.main([*argv, "--require"]) == 0
+def test_run_require_fails_unproven_persists_bundle_and_allows_cache(isolated_env, tmp_path, monkeypatch, capsys):
+    """`run --require` fails closed across real `run_tryout` + `exec_local` off macOS, persists `ok: false` in
+    `bundle.json`, emits the `tryout.host` config hint only when Mac work is pending, checks diff-inferred
+    required gates when `--gates` is omitted, and still passes a real cached gate."""
+    home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
+    (home / "config.json").write_text(json.dumps({"tryout": {"min_free_gb": 0.01}}))
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    diff_files = ["scripts/diag.py"]
+    tree_state = ("tree123", "base456")
+    monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: list(diff_files))
+    monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
+    monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc1234567")
+    monkeypatch.setattr(tryout, "_tree_and_base", lambda _r, _b: tree_state)  # reads reassigned tree_state dynamically
+    (tmp_path / "Makefile").write_text("lint:\n\t@true\n")
+
+    base_argv = ["run", "--cwd", str(tmp_path), "--gates", "typecheck", "--out", str(tmp_path / "out1")]
+    with mock.patch.object(tryout.sys, "platform", "linux"):
+        # 1. Explicit Mac gate on Linux with no tryout.host: --require fails closed, persists bundle.json, adds hint.
+        assert tryout.main([*base_argv, "--require"]) == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False and "typecheck" in out["error"]
+        assert any("tryout.host" in u for u in out["unproven"]), out["unproven"]
+        saved = json.loads(Path(out["bundle_path"]).read_text())
+        assert saved["ok"] is False and saved["error"] == out["error"]
+
+        # 2. Without --require, unproven stays a pass for verifiers.
+        assert tryout.main(base_argv) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+
+        # 3. Real cached pass satisfies --require without spurious unproven hints.
+        tryout.gate_cache_store("tree123", "base456", {"name": "typecheck", "ok": True})
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "typecheck", "--out", str(tmp_path / "out2"), "--require"]) == 0
+        cached_out = json.loads(capsys.readouterr().out)
+        assert cached_out["ok"] is True and cached_out["unproven"] == []
+        assert cached_out["gates"][0]["cached"] is True
+
+        # 4. --require without --gates runs real make_plan/classify_diff and fails on unproven Mac gates.
+        diff_files[:] = ["app/Sources/Glance.swift"]
+        tree_state = ("tree456", "base456")
+        for local_gate in ("lint", "test-js"):
+            tryout.gate_cache_store("tree456", "base456", {"name": local_gate, "ok": True})
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--out", str(tmp_path / "out3"), "--require"]) == 1
+        no_gates_out = json.loads(capsys.readouterr().out)
+        assert no_gates_out["ok"] is False
+        for mac_gate in ("test-webkit", "typecheck", "test-swift", "test-ui"):
+            assert mac_gate in no_gates_out["error"], no_gates_out["error"]
+        saved_no_gates = json.loads(Path(no_gates_out["bundle_path"]).read_text())
+        assert saved_no_gates["ok"] is False and saved_no_gates["error"] == no_gates_out["error"]
+
+        # 5. Swift diff running only a local gate emits no spurious tryout.host unproven hint.
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "lint", "--no-cache", "--out", str(tmp_path / "out4"), "--require"]) == 0
+        local_only_out = json.loads(capsys.readouterr().out)
+        assert local_only_out["ok"] is True and local_only_out["unproven"] == []
+
+        # 6. --require with --fuzz or --screenshots off macOS fails closed and persists bundle.json.
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "lint", "--no-cache", "--fuzz", "--out", str(tmp_path / "out5"), "--require"]) == 1
+        fuzz_out = json.loads(capsys.readouterr().out)
+        assert fuzz_out["ok"] is False and "bughunt-fuzz" in fuzz_out["error"]
+        assert json.loads(Path(fuzz_out["bundle_path"]).read_text())["ok"] is False
+
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "lint", "--no-cache", "--screenshots", "--out", str(tmp_path / "out6"), "--require"]) == 1
+        shots_out = json.loads(capsys.readouterr().out)
+        assert shots_out["ok"] is False and "unproven" in shots_out["error"]
+        assert json.loads(Path(shots_out["bundle_path"]).read_text())["ok"] is False
+
+        # 7. Cached bughunt-fuzz satisfies --fuzz --require cleanly without contradictory unproven notes.
+        tryout.gate_cache_store("tree456", "base456", {"name": "bughunt-fuzz", "ok": True})
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "lint", "--fuzz", "--out", str(tmp_path / "out7"), "--require"]) == 0
+        cached_fuzz = json.loads(capsys.readouterr().out)
+        assert cached_fuzz["ok"] is True and cached_fuzz["unproven"] == []
+
+    # 8. --screenshots --require fails closed even on macOS when 0 screenshots are captured and unproven is empty.
+    with mock.patch.object(tryout.sys, "platform", "darwin"):
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "lint", "--no-cache", "--screenshots", "--out", str(tmp_path / "out8"), "--require"]) == 1
+        no_shots = json.loads(capsys.readouterr().out)
+        assert no_shots["ok"] is False and "screenshots" in no_shots["error"]
+        assert json.loads(Path(no_shots["bundle_path"]).read_text())["ok"] is False
+
+
+def test_run_require_rejects_empty_gates_and_preserves_existing_errors(isolated_env, tmp_path, monkeypatch, capsys):
+    """Empty `--gates` ("" or ","), programmatic `gates_override=[]`, and genuine failures all go through
+    the real `main`/`run_tryout` path."""
+    home, _vg, tryout, _gl, _ls, _orch, _diag = isolated_env
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    monkeypatch.setattr(tryout.verify_grade, "diff_files_git", lambda root, base: ["scripts/diag.py"])
+    monkeypatch.setattr(tryout.lifestage, "scenarios_for", lambda _w: None)
+    monkeypatch.setattr(tryout, "_git_head", lambda _r: "abc1234567")
+    monkeypatch.setattr(tryout, "_tree_and_base", lambda _r, _b: ("tree789", "base456"))
+
+    # 1. Empty --gates ("" or ",") fails closed instead of falling back or running 0 gates.
+    for bad_gates in ("", ","):
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", bad_gates, "--require"]) == 1
+        assert "at least one gate" in json.loads(capsys.readouterr().out)["error"]
+
+    # 2. Direct Python caller passing gates_override=[] with require=True fails closed and persists bundle.json.
+    empty_out = tryout.run_tryout(cwd=tmp_path, gates_override=[], out_dir=str(tmp_path / "out_empty"), require=True)
+    assert empty_out["ok"] is False and "no required gates" in empty_out["error"]
+    saved_empty = json.loads(Path(empty_out["bundle_path"]).read_text())
+    assert saved_empty["ok"] is False and saved_empty["error"] == empty_out["error"]
+
+    # 3. Genuine exec_local failure preserves original error instead of overwriting it with missing gates.
+    (home / "config.json").write_text(json.dumps({"tryout": {"min_free_gb": 999999}}))
+    with mock.patch.object(tryout.sys, "platform", "linux"):
+        assert tryout.main(["run", "--cwd", str(tmp_path), "--gates", "typecheck", "--no-cache", "--out", str(tmp_path / "out_fail"), "--require"]) == 1
+    fail_out = json.loads(capsys.readouterr().out)
+    assert fail_out["ok"] is False and "insufficient disk space" in fail_out["error"]
+    saved_fail = json.loads(Path(fail_out["bundle_path"]).read_text())
+    assert saved_fail["ok"] is False and saved_fail["error"] == fail_out["error"]

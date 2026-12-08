@@ -78,7 +78,7 @@ Run the local verification suite before considering any change done:
 make lint        # ruff (scripts/, tests/, app/kokoro.py), check_safety.py (incl. JS syntax, token drift), tokens.py check, icons.py check, shellcheck
 make test-py     # all Python test suites (auto-routes script tests and pytest tests)
 make test-js     # Playwright Chromium UI & security tests (add `make test-webkit` for WKWebView parity)
-make typecheck   # mypy ratchet on all of scripts/ (typecheck-py), then macOS Swift typecheck with -warnings-as-errors -strict-concurrency=targeted
+make typecheck   # mypy ratchet on all of scripts/ (typecheck-py), then Swift typecheck with -warnings-as-errors -strict-concurrency=targeted (runs on tryout.host off a Mac)
 make check-diff  # diff-scoped quality ratchet (stricter ruff, mypy, function size, Swift evalJS)
 make coverage    # Python tests with combined coverage.xml (PR CI enforces >= 70% diff coverage)
 ```

@@ -868,7 +868,7 @@ def exec_local(
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
     gate_list = list(gates)
-    if want_fuzz and "bughunt-fuzz" not in gate_list and sys.platform == "darwin":
+    if want_fuzz and "bughunt-fuzz" not in gate_list:
         gate_list.append("bughunt-fuzz")
 
     telemetry: dict[str, Any] = {"runner_os": platform.system(), "free_gb": free_gb}
@@ -1437,10 +1437,14 @@ def _resolve_cached_gates(
     return resolved, pending
 
 
+def _needs_mac_runner(gates: list[str], want_screenshots: bool, want_fuzz: bool) -> bool:
+    return any(g in MAC_ONLY_GATES for g in gates) or want_screenshots or want_fuzz
+
+
 def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
                    gates_override: list[str] | None, gates: list[str],
                    want_screenshots: bool, want_fuzz: bool) -> str:
-    gates_need_mac = any(g in MAC_ONLY_GATES for g in gates) or want_screenshots or want_fuzz
+    gates_need_mac = _needs_mac_runner(gates, want_screenshots, want_fuzz)
     if host:
         return "local" if validate_host(host) == "local" else validate_host(plan["host"])
     hosts = configured_hosts(cfg)
@@ -1457,7 +1461,7 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
 def _execute_pending_gates(
     chosen_host: str, root: Path, local_out: Path, pending: list[str], tier: str,
     remote_root: str, cfg: dict[str, Any], gates_override: list[str] | None,
-    plan: dict[str, Any], want_fuzz: bool, want_screenshots: bool, fail_fast: bool,
+    want_fuzz: bool, want_screenshots: bool, fail_fast: bool,
     had_mac_gates: bool = False, budget_secs: float | None = None,
 ) -> dict[str, Any]:
     local_slots = int(cfg.get("local_max_slots") or default_local_max_slots())
@@ -1479,7 +1483,7 @@ def _execute_pending_gates(
             gc_hours=gc_hours, runner_label="local", fail_fast=fail_fast,
             slot_wait_secs=slot_wait, gate_timeout=gate_to, budget_secs=eff_budget,
         )
-        if plan["needs_mac"] and sys.platform != "darwin" and not configured_hosts(cfg):
+        if _needs_mac_runner(pending, want_screenshots, want_fuzz) and sys.platform != "darwin" and not configured_hosts(cfg):
             bundle.setdefault("unproven", []).append("macOS verification host not configured (set tryout.host or --host mini)")
         return bundle
     loc_gates = [g for g in pending if g not in MAC_ONLY_GATES]
@@ -1554,13 +1558,16 @@ def run_tryout(
     reuse_ci: bool | None = None,
     fail_fast: bool | None = None,
     budget_secs: float | None = None,
+    require: bool = False,
 ) -> dict[str, Any]:
     """Orchestrate a full local or remote (`mini`) try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
     plan = make_plan(root, base=base, host=host)
     tier = plan["tier"] if tier_override == "auto" else tier_override
-    gates = gates_override if gates_override is not None else list(plan["required_gates"])
+    gates = list(gates_override) if gates_override is not None else list(plan["required_gates"])
+    if want_fuzz and "bughunt-fuzz" not in gates:
+        gates.append("bughunt-fuzz")
     sha = plan["sha"] or "working"
     local_out = Path(out_dir).expanduser().resolve() if out_dir else (gl_home() / "verify" / "tryout" / f"{workspace_slug(root)}-{sha[:10]}")
     local_out.mkdir(parents=True, exist_ok=True)
@@ -1569,13 +1576,13 @@ def run_tryout(
     eff_fail_fast = bool(cfg.get("fail_fast", True)) if fail_fast is None else bool(fail_fast)
     tree_hash, base_sha = _tree_and_base(root, base) if use_cache else (None, "")
     cached_map, pending = _resolve_cached_gates(root, sha, gates, tree_hash, base_sha, use_cache, eff_reuse_ci, cfg)
-    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, want_fuzz)
+    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, False)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
     with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote"):
         bundle = _execute_pending_gates(
             chosen_host, root, local_out, pending, tier, remote_root, cfg,
-            gates_override, plan, want_fuzz, want_screenshots, eff_fail_fast,
+            gates_override, False, want_screenshots, eff_fail_fast,
             had_mac_gates=had_mac_gates, budget_secs=budget_secs,
         )
     if use_cache and tree_hash:
@@ -1583,6 +1590,8 @@ def run_tryout(
             if isinstance(res, dict):
                 gate_cache_store(tree_hash, base_sha, res)
     bundle = _merge_cached_into_bundle(bundle, gates, cached_map)
+    if require:
+        _require_gates(bundle, gates, want_screenshots=want_screenshots)
     bundle["required_gates"] = list(plan["required_gates"])  # the diff's own, never --gates': a verdict must cover these
 
     bundle["goal"] = goal
@@ -1725,7 +1734,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--host", default="")
     p_run.add_argument("--base", default="origin/main")
     p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "swift", "macos", "full", "docs"))
-    p_run.add_argument("--gates", default="", help="Comma-separated gate names (overrides diff-inferred gates)")
+    p_run.add_argument("--gates", default=None, help="Comma-separated gate names (overrides diff-inferred gates)")
     p_run.add_argument("--fuzz", action="store_true", help="Include short bughunt fuzz soak on macOS")
     p_run.add_argument("--screenshots", action="store_true", help="Capture light/dark --uitest screenshots on macOS")
     p_run.add_argument("--compare-base", action="store_true", help="Compute PNG diffs against cached base screenshots")
@@ -1737,7 +1746,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-cache", action="store_true", help="Bypass the persistent tree-keyed gate cache")
     p_run.add_argument("--fail-fast", dest="fail_fast", action="store_true", default=None, help="Abort remaining gates on first failure (default)")
     p_run.add_argument("--no-fail-fast", dest="fail_fast", action="store_false", help="Run all gates even after an earlier failure")
-    p_run.add_argument("--require", action="store_true", help="Fail unless every --gates gate ran and passed (unproven counts as a failure)")
+    p_run.add_argument("--require", action="store_true", help="Fail unless every --gates (or diff-required) gate passed and nothing went unproven")
     p_run.add_argument("--json", action="store_true")
 
     p_ex = sub.add_parser("_exec-local")
@@ -1757,13 +1766,37 @@ def _build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _require_gates(res: dict[str, Any], gates: list[str]) -> None:
-    """`run --require`: a gate that didn't run (no Mac host, so it went unproven) fails instead of passing silently."""
+def _parse_gates_override(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    gates = [g.strip() for g in raw.split(",") if g.strip()]
+    if not gates:
+        raise ValueError("--gates must name at least one gate")
+    return gates
+
+
+def _require_gates(res: dict[str, Any], gates: list[str], *, want_screenshots: bool = False) -> None:
+    """`run --require`: any missing gate, unproven item, or missing screenshot fails closed."""
+    if res.get("ok", True) is False:
+        return
+    if not gates:
+        res["ok"] = False
+        res["error"] = "no required gates specified"
+        return
     ran = {r.get("name"): r.get("ok") for r in res.get("gates") or () if isinstance(r, dict)}
     missing = [g for g in gates if ran.get(g) is not True]
-    if missing and res.get("ok", True) is not False:
+    if missing:
         res["ok"] = False
         res["error"] = f"required gates did not pass: {', '.join(missing)}"
+        return
+    unproven = [str(u) for u in (res.get("unproven") or ()) if u]
+    if unproven:
+        res["ok"] = False
+        res["error"] = f"unproven items remain: {'; '.join(unproven)}"
+        return
+    if want_screenshots and not [s for s in (res.get("screenshots") or ()) if s]:
+        res["ok"] = False
+        res["error"] = "required screenshots were not captured"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1801,15 +1834,13 @@ def main(argv: list[str] | None = None) -> int:
                 slot_wait_secs=env_wait, budget_secs=env_budget,
             )
         else:
-            gates_ov = [g.strip() for g in a.gates.split(",") if g.strip()] if a.gates else None
+            gates_ov = _parse_gates_override(a.gates)
             res = run_tryout(
                 cwd=a.cwd, host=a.host, base=a.base, tier_override=a.tier, gates_override=gates_ov,
                 want_fuzz=a.fuzz, want_screenshots=a.screenshots, compare_base=a.compare_base,
                 do_grade=a.grade, record_target=a.record, goal=a.goal, out_dir=a.out,
-                use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast,
+                use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
             )
-            if a.require:
-                _require_gates(res, gates_ov or [])
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
         res = {"ok": False, "error": str(e)}
     print(json.dumps(res, indent=2))
