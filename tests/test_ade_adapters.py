@@ -991,7 +991,8 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
                     assert not ade_basement._live_shells("%8")
                 # pane pid from panes() avoids per-pane tmux display-message; external.TTL = 0 forces a fresh ps snapshot
                 panes[0]["pid"], panes[1]["pid"] = pid, "1"
-                with mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else (_ for _ in ()).throw(AssertionError(a))):
+                server_wide = ("display-message", "-p", "#{start_time}")  # revive's one call per listing (#397), never per pane
+                with mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else "" if a == server_wide else (_ for _ in ()).throw(AssertionError(a))):
                     assert ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]["shells"] is True
                 sh.kill()
                 sh.wait()
