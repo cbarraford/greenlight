@@ -3339,7 +3339,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + "unset TMUX; printf '\(App.tmuxMark)'; "  // unset TMUX: a launch from inside tmux would refuse to nest; -A attaches a live session read-write
             + "\(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null || printf '\(App.freshMark)'; "
             // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py
-            + (isLocalHost(hooksHost ?? host) ? "\(pyCmd(on: "local"))/tmux_server.py ensure >/dev/null 2>&1; " : "")
+            // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every agent
+            + (isLocalHost(hooksHost ?? host) ? "\(pyCmd(on: "local"))/tmux_server.py ensure >/dev/null 2>&1 || [ $? != 3 ] || { "
+                + "echo 'greenlight: the tmux server is not answering (out of open files?), so no second one was started: see diag.py doctor'; "
+                + "rm -f \"$f\" 2>/dev/null; exec env \(envArgs) $SHELL -l; }; " : "")
+            // a server started here inherits this shell's open-file limit (a Mac app's is 256): tmux_server.NOFILE, never lowered
+            + "[ \"$(ulimit -n)\" -lt 8192 ] 2>/dev/null && ulimit -Sn 8192 2>/dev/null; "
             + "exec \(App.tmux) start-server \\; "
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
             + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"

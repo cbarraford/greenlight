@@ -61,8 +61,9 @@ IDLE_CLAUDE_SCREEN = "\n".join([
 ])
 
 
-def test_opts_parsing_and_opt_in(gl_home):
-    assert sr.opts({})["enabled"] is False
+def test_opts_parsing_and_opt_out(gl_home):
+    assert sr.opts({})["enabled"] is True  # on by default since 2026-12-07 (the tmux server ran out of fds); false turns it off
+    assert sr.opts({"orchestrator": {"reap_sessions": "yes"}})["enabled"] is False  # unknown: off
     assert sr.opts({"orchestrator": {"reap_sessions": False}})["enabled"] is False
     o_true = sr.opts({"orchestrator": {"reap_sessions": True}})
     assert o_true["enabled"] is True and o_true["superseded_minutes"] == 15.0 and o_true["idle_minutes"] == 240.0
@@ -292,10 +293,10 @@ def test_apply_closes_candidates_enforces_toctou_and_cleanup_opt_in(gl_home, tmp
     assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
     assert any(json.loads(line).get("reap_session") == "mc-aaaaaaaa" for line in log_file.read_text().splitlines())
 
-    # Opt-in guard: apply_if_enabled is a no-op when disabled, runs when enabled
+    # Opt-out guard: apply_if_enabled is a no-op when turned off, runs when on (the default)
     ran = []
     monkeypatch.setattr(sr, "apply", lambda cfg=None: ran.append(cfg) or [])
-    assert sr.apply_if_enabled({}) == [] and ran == []
+    assert sr.apply_if_enabled({"orchestrator": {"reap_sessions": False}}) == [] and ran == []
     monkeypatch.setitem(greenlight.CONFIG, "orchestrator", {"reap_sessions": True})
     assert sr.apply_if_enabled() == [] and len(ran) == 1
 
@@ -496,7 +497,8 @@ def test_edge_cases_wrapped_cmd_osc_inbox_pings_idle_ages_and_toctou(gl_home, tm
         with _pytest.raises(SystemExit):
             sr.main()
 
-    # cleanup.reap_candidates_count honors opt-in and counts candidates
+    # cleanup.reap_candidates_count honors opt-out and counts candidates
+    monkeypatch.setitem(greenlight.CONFIG, "orchestrator", {"reap_sessions": False})
     assert cleanup.reap_candidates_count() == 0
     monkeypatch.setitem(greenlight.CONFIG, "orchestrator", {"reap_sessions": True})
     assert cleanup.reap_candidates_count() == 1
@@ -825,7 +827,7 @@ def test_shell_and_mcp_classification_and_proc_fallbacks(tmp_path, monkeypatch):
     assert sr.has_background_tasks(100, "claude", listeners=set()) == (True, "process table unavailable")
 
     # opts() guards non-dict orchestrator & _workspace_paths deduplicates cwds (#6.10)
-    assert sr.opts({"orchestrator": "bad"})["enabled"] is False
+    assert sr.opts({"orchestrator": "bad"})["enabled"] is True  # no reap_sessions key: the default
     git_calls: list[str] = []
     monkeypatch.setattr(ade_basement, "saved", list)
     monkeypatch.setattr(sr.ade_common, "git_info", lambda c: git_calls.append(c) or {"repoId": ""})

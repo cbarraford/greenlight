@@ -2008,6 +2008,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         }
         _ = login("\(sock) kill-server 2>/dev/null")
         check("pane: the long-run check's tmux server is gone", [1, 127].contains(login("\(sock) has-session 2>/dev/null")))  // not -1: couldn't ask
+        // ensure's rc 3 (a server holds the socket but doesn't answer): a plain shell that says why, and no tmux server started
+        if hermetic && hasTmux {
+            let deaf = cmd.replacingOccurrences(of: "\(pyCmd(on: "local"))/tmux_server.py ensure", with: "sh -c 'exit 3'")
+            let p = Pty(); var shown = Data(); p.onOutput = { shown.append($0) }
+            p.start(cols: 80, rows: 24, cmd: deaf)
+            let said = { String(decoding: shown, as: UTF8.self).contains("no second one was started") }, until = Date() + 15
+            while !said() && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.5); p.stop()
+            check("pane: a deaf tmux server (ensure rc 3) gets a plain shell that says why, and no second server",
+                  deaf != cmd && said() && [1, 127].contains(login("\(sock) has-session 2>/dev/null")))
+            _ = login("\(sock) kill-server 2>/dev/null")
+        }
         _ = login("rm -f \"${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/gl-unit-run-\(getpid())\"")  // then its socket, which tmux leaves
         try? FileManager.default.removeItem(atPath: dir)
     }

@@ -55,6 +55,7 @@ SESSION_RE = re.compile(r"^mc-[\w-]{1,64}\Z")
 PANE_ID_RE = re.compile(r"^[A-Za-z0-9:_-]{1,64}\Z")
 SOCKET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\Z")
 WARM_PREFIX = "gl-warm-"
+WARM_DEADLINE = 15.0  # secs a standby's start-server/new-session client may run; one blocked on tmux's socket lock never exits
 WARM_PID_RE = re.compile(r"^gl-warm-(\d+)-[0-9a-f]+\Z")
 DEFAULT_TMUX_MARK = "\x1b]6973;greenlight-tmux\x07"
 DEFAULT_RUN_MARK = "\x1b]6973;greenlight-run\x07"
@@ -87,13 +88,20 @@ def valid_pane_id(pane_id: Any) -> str | None:
     return pane_id if isinstance(pane_id, str) and PANE_ID_RE.fullmatch(pane_id) else None
 
 
-def ensure_server(socket: str, tmux_bin: str | None, env: dict) -> None:
-    """The Mac's `greenlight` server starts from launchd, outside the app's coalition (tmux_server.py); else as before."""
+def ensure_server(socket: str, tmux_bin: str | None, env: dict) -> str:
+    """The Mac's `greenlight` server starts from launchd, outside the app's coalition (tmux_server.py); else as before.
+    -> "" to go on, or why not: a server holds the socket but doesn't answer, and a start-capable command (start-server,
+    new-session) would put a second server on the path, orphaning the first with every agent in it."""
     if tmux_bin:
-        with contextlib.suppress(Exception):
-            import tmux_server
+        import tmux_server
 
+        try:
             tmux_server.ensure(socket, tmux_bin, env)
+        except tmux_server.Deaf as e:
+            return str(e)
+        except Exception:  # noqa: BLE001, S110 - anything else: start it as before
+            pass
+    return ""
 
 
 def valid_socket(name: str) -> str:
@@ -237,6 +245,7 @@ class StandbyPool:
         self.warm_name: str | None = None
         self.warm_cwd: str = ""
         self.warm_proc: subprocess.Popen[bytes] | None = None
+        self.warm_at = 0.0
         self.last_size: tuple[int, int] = (80, 24)
         self._retired: list[tuple[subprocess.Popen[bytes], str]] = []
         self._swept = False
@@ -314,6 +323,11 @@ class StandbyPool:
         if self.warm_proc is None:
             return
         rc = self.warm_proc.poll()
+        if rc is None and time.monotonic() - self.warm_at > WARM_DEADLINE:
+            with contextlib.suppress(OSError):
+                self.warm_proc.kill()  # SIGKILL: tmux's client ignores SIGTERM while it waits on the socket lock
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                rc = self.warm_proc.wait(timeout=0.5)
         if rc is None:
             return
         self.warm_proc = None
@@ -346,7 +360,7 @@ class StandbyPool:
         self.warm_proc = None
         if old_proc is not None and old_proc.poll() is None:
             with contextlib.suppress(OSError):
-                old_proc.terminate()
+                old_proc.kill()  # never SIGTERM: a client blocked on tmux's socket lock ignores it and piles up (2026-12-07)
             self._retired.append((old_proc, old))
         else:
             self.kill_session(old)
@@ -355,7 +369,8 @@ class StandbyPool:
         if not self.tmux_bin:
             return
         target = resolve_cwd(cwd)
-        ensure_server(self.socket, self.tmux_bin, self.env)
+        if ensure_server(self.socket, self.tmux_bin, self.env):
+            return  # a deaf server holds the socket: warm nothing (the pane's own launch says why)
         self.tick()
         if self.warm_name and self.warm_cwd == target:
             if self.warm_proc is not None or self.has_session(self.warm_name):
@@ -392,6 +407,7 @@ class StandbyPool:
             )
             self.warm_name = name
             self.warm_cwd = target
+            self.warm_at = time.monotonic()
         except (OSError, ValueError):
             self.warm_name = None
             self.warm_cwd = ""
@@ -623,8 +639,12 @@ class TermBridge:
                 tmp_file or "/dev/null/live",
             )
 
+        if why := ensure_server(self.socket, self.tmux_bin, self.env):  # a plain shell that says why, never a 2nd server
+            if tmp_file:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_file)
+            return ["/bin/sh", "-c", 'printf "greenlight: %s\\n" "$1"; exec "$2" -l', "sh", why, shell], False, marks, None
         marks.append(self.tmux_mark.encode("utf-8", errors="replace"))
-        ensure_server(self.socket, self.tmux_bin, self.env)
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         argv = [*base, "start-server", *self.pool.opts_argv, ";", "new-session", "-A", "-s", session, "-c", cwd]
         if run_cmd:

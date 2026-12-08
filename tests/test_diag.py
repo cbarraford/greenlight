@@ -620,3 +620,18 @@ def test_doctor_flags_a_tmux_server_near_its_open_file_limit(diag_env, monkeypat
         got = []
         diag._doctor_driver(lambda name, good, **kw: got.append({"check": name, "ok": good, **kw}), {})
         assert {"check": "tmux_fds", "ok": ok, "n": n, "limit": 256} in got, got
+
+
+def test_doctor_flags_a_second_tmux_server_or_one_that_holds_the_socket_without_answering(diag_env, monkeypatch):
+    """2026-12-07: a second server took the socket path and the first ran on with its agents, unreachable."""
+    import tmux_server  # noqa: PLC0415
+
+    monkeypatch.setattr(diag.sys, "platform", "darwin")
+    monkeypatch.setattr(tmux_server, "fds", lambda pid: None)
+    for st, ok in (({"running": True, "pid": 9, "launchd": True, "servers": 1}, True),
+                   ({"running": True, "pid": 9, "launchd": True, "servers": 2}, False),
+                   ({"running": False, "servers": 1}, False), ({"running": False, "servers": 0}, True)):
+        monkeypatch.setattr(tmux_server, "status", lambda st=st: st)
+        got = []
+        diag._doctor_driver(lambda name, good, **kw: got.append({"check": name, "ok": good, **kw}), {})
+        assert {"check": "tmux_servers", "ok": ok, "n": st["servers"]} in got, (st, got)

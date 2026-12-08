@@ -623,6 +623,8 @@ def _doctor_driver(add, autos, now=None, quick=False):
                 add("tmux_server", st["launchd"], state="launchd" if st["launchd"] else "app_coalition")
             if st.get("running") and (fd := tmux_server.fds(st["pid"])):  # past the limit, every new tmux client is dropped
                 add("tmux_fds", fd["n"] < fd["limit"] * 0.8, n=fd["n"], limit=fd["limit"])
+            # 2+ on the socket's path, or 1 that doesn't answer: launches refuse to start a server until it's sorted out
+            add("tmux_servers", st.get("servers", 0) == (1 if st.get("running") else 0), n=st.get("servers", 0))
 
 
 def _doctor_ios(add, quick=False):

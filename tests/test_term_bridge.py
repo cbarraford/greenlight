@@ -754,3 +754,68 @@ def test_update_pane_events_during_backpressure_and_cleanup_sigkill_fallback(tmp
                 os.close(fd)
 
 
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_standby_clients_blocked_on_the_socket_lock_never_pile_up(tmp_path, monkeypatch):
+    """2026-12-07: standby `start-server ; new-session gl-warm-*` clients hung on tmux's socket lock and piled up, one per
+    workspace switch: such a client ignores SIGTERM, so retiring it with terminate() left it running for good."""
+    import fcntl
+
+    sock = f"gl-tb-hung-{os.getpid()}"
+    env = term_bridge.build_env({"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SHELL": "/bin/sh"})
+    tmux_bin = shutil.which("tmux", path=env["PATH"])
+    assert tmux_bin
+    sock_dir = Path("/tmp") / f"tmux-{os.getuid()}"  # noqa: S108 - tmux's own default socket dir (the pool's env has no TMUX_TMPDIR)
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    pool = term_bridge.StandbyPool(tmux_bin, sock, env)
+    ws1, ws2 = tmp_path / "w1", tmp_path / "w2"
+    ws1.mkdir()
+    ws2.mkdir()
+    with open(sock_dir / f"{sock}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # what a server stuck starting holds: every new start-capable client waits on it
+        try:
+            pool.warm(str(ws1))
+            first = pool.warm_proc
+            assert first is not None
+            time.sleep(0.5)
+            assert first.poll() is None  # blocked on the lock
+            pool.warm(str(ws2))  # a workspace switch retires it
+            second = pool.warm_proc
+            assert second is not None and second is not first
+            deadline = time.monotonic() + 3.0
+            while (first.poll() is None or pool._retired) and time.monotonic() < deadline:
+                pool.tick()
+                time.sleep(0.05)
+            assert first.poll() is not None and not pool._retired  # SIGKILL: gone, not left waiting forever
+            monkeypatch.setattr(term_bridge, "WARM_DEADLINE", 0.2)  # the one still warming is cut off too
+            time.sleep(0.3)
+            pool.tick()
+            assert second.poll() is not None and pool.warm_proc is None and pool.warm_name is None
+        finally:
+            pool.cleanup()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(sock_dir / f"{sock}.lock")
+    subprocess.run([tmux_bin, "-L", sock, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert not [ln for ln in subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True).stdout.splitlines()
+                if f"-L {sock} " in ln]
+
+
+def test_a_deaf_server_gets_a_plain_shell_that_says_why_and_no_tmux(monkeypatch, tmp_path):
+    import tmux_server
+
+    def deaf(*a, **k):
+        raise tmux_server.Deaf("a tmux server holds -L gl-x but isn't answering")
+    monkeypatch.setattr(tmux_server, "ensure", deaf)
+    bridge = term_bridge.TermBridge.__new__(term_bridge.TermBridge)
+    bridge.tmux_bin, bridge.socket, bridge.env = "/usr/bin/tmux", "gl-x", {"SHELL": "/bin/sh"}
+    bridge.pool = SimpleNamespace(has_session=lambda s: False, claim=lambda c, s: False, opts_argv=[])
+    bridge.run_mark = bridge.tmux_mark = "m"
+    argv, attached, _marks, tmp = bridge._build_launch_argv("mc-x", str(tmp_path), "")
+    assert argv[:2] == ["/bin/sh", "-c"] and "isn't answering" in argv[4] and not attached and tmp is None
+    assert "/usr/bin/tmux" not in argv and not any("new-session" in a or "start-server" in a for a in argv)
+    out = subprocess.run(argv[:4] + [argv[4], "/bin/true"], capture_output=True, text=True, timeout=10).stdout
+    assert out == "greenlight: a tmux server holds -L gl-x but isn't answering\n"
+    pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-x", {})
+    pool.warm(str(tmp_path))
+    assert pool.warm_proc is None and pool.warm_name is None  # nothing warmed on it either
