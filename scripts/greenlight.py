@@ -2646,20 +2646,36 @@ REPLY_OFFER_RE = re.compile(r"^\W*(?:(?:do|would) you )?(?:want|like|prefer)\b|^
 # ...unless it's an offer ("Want me to also add a chart or a table?", "Would you like a chart or a table?", "Anything else, or
 # are we good?"): the model judges those. ponytail: an opener list; real Haiku said yes (0.82-0.93) to "Would you like / Do you
 # want milliseconds or seconds?" after the weighed essay and no (0.08-0.3) to these offers after finished work (verify of f7a0e7bf)
+REPLY_OPTIONAL_Q = ("This is an AI coding agent's last message before it stopped and handed back to the developer. It closes on "
+                    "a question. Is everything the developer asked for already done, so that question only offers optional extra or "
+                    "follow-up work the developer can skip? A choice the requested work still depends on (how to build it, which "
+                    "option to ship, whether to go ahead) is no.")
+
+
+def optional_offer(said):
+    """The model is SURE a reply's closing choice only offers optional extra work, its offer in an earlier sentence the opener
+    list can't see ("As a bonus, I can add a chart or a table. Which would you prefer?"); no answer keeps the hold. Real Haiku
+    (verify of 1ebc9df5): such offers 0.85-0.94, choices the work waits on 0.04-0.40 over four draws of the weighed essay."""
+    try:
+        r = decide.bool(said[-1000:], REPLY_OPTIONAL_Q)
+    except Exception:
+        return False
+    return r.get("provider") != "local" and r.get("prob", 0) >= SURE
 
 
 def reply_ask(ag):
     """The closing paragraph of an agent's last reply when it asks you something the work waits on, else "": one System One
-    call per reply (decide caches it). ponytail: REPLY_ASKS_RE keeps replies with no ask in them from costing a call; widen it if
-    real asks slip by."""
+    call per reply, two when it closes on a direct choice (decide caches them). ponytail: REPLY_ASKS_RE keeps replies with no
+    ask in them from costing a call; widen it if real asks slip by."""
     said = (ag.get("said") or "").strip()
     if not said or not REPLY_ASKS_RE.search(said[-600:]):
         return ""
     end = said.rstrip("*_` ")
     last = re.split(r"(?<=[.!?])\s+", end)[-1]
-    if end.endswith("?") and REPLY_CHOICE_RE.search(last) and not REPLY_OFFER_RE.search(last):
-        return ask_para(said)  # it ends on a direct choice ("A or B?", "which … you"): it waits on you whatever the model
-        # says (real Haiku read a long weighed "either works" ending "milliseconds or seconds?" as no, 0.40)
+    if end.endswith("?") and REPLY_CHOICE_RE.search(last) and not REPLY_OFFER_RE.search(last) and not optional_offer(said):
+        return ask_para(said)  # it ends on a direct choice ("A or B?", "which … you"): it waits on you whatever REPLY_Q
+        # says (real Haiku read a long weighed "either works" ending "milliseconds or seconds?" as no, 0.40); an optional
+        # extra after finished work goes on to REPLY_Q, so it holds only on that yes
     try:
         r = decide.bool(said[-1000:], REPLY_Q)  # its end: 3000 chars of a weighed "either works" read as no (0.04) where 1000 read yes (0.85)
     except Exception:  # no model answer: the reply stays a plain "done", as before

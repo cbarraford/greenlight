@@ -270,6 +270,33 @@ def test_an_optional_choice_after_finished_work_stays_done_on_the_models_no():
             assert greenlight.reply_ask({"said": "Either works for the alert rules.\n\n" + q}) == q
 
 
+def test_an_offer_whose_context_sits_before_its_closing_choice_stays_done():
+    # verify of 1ebc9df5 (model-probe.jsonl), byte for byte with real Haiku's recorded answers: REPLY_Q said no, and the
+    # optional-offer question said yes (0.94, 0.92); the weighed essay's choices read 0.04-0.40 there
+    def model(opt, ask):
+        return lambda state, q, **_: {"value": (p := opt if q == greenlight.REPLY_OPTIONAL_Q else ask) > 0.5, "prob": p, "provider": "haiku"}
+    seen = {"state": "finished", "prob": 0.7, "provider": "haiku", "idle_prompt": True}
+    for said, opt, ask in (("All requested work is complete and every check passed. As a bonus, I can add either a chart or a "
+                            "table. Which would you prefer?", 0.94, 0.2),
+                           ("All requested work is complete and every check passed. I can add a visualization if that would "
+                            "help. Chart or table?", 0.92, 0.12)):
+        with mock.patch.object(greenlight.decide, "bool", side_effect=model(opt, ask)) as d, \
+                mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask"):
+            ws = _ws(said, owner="greenlight")
+            greenlight.agent_overlay(ws, {})
+        assert ws["agent"]["state"] == "done" and "asking" not in ws["agent"], said
+        assert ws["next"]["owner"] == "greenlight", said  # Full send goes on
+        assert [c.args[1] for c in d.call_args_list] == [greenlight.REPLY_OPTIONAL_Q, greenlight.REPLY_Q]
+        with mock.patch.object(greenlight.decide, "bool", side_effect=model(opt, 0.9)):
+            assert greenlight.reply_ask({"said": said}) == said  # an offer the model says waits on you still holds
+    q = "Which units do you choose for queue latency metrics: milliseconds or seconds?"
+    said = "Seconds suit Prometheus. Milliseconds read better in dashboards; either works. " * 30 + "\n\n" + q
+    local = {"value": True, "prob": 0.99, "provider": "local"}
+    for side in (model(0.40, 0.2), lambda *_, **__: local, Exception("no model")):
+        with mock.patch.object(greenlight.decide, "bool", side_effect=side):
+            assert greenlight.reply_ask({"said": said}) == q  # a choice the work waits on, a local answer or none: the hold stands
+
+
 PLAN80 = [  # a real capture of Claude Code's plan approval in an 80-column pane, the whole screen
     '',
     '  ⎿ \xa0/plan to preview',
