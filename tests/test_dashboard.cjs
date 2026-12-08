@@ -2752,11 +2752,11 @@ const USAGE = () => [
 const meters = page => page.$$eval("#foot .um", bs => bs.map(b => ({id: b.dataset.id, state: b.dataset.state, text: b.textContent, title: b.title,
   tone: b.querySelector(".ubar")?.dataset.tone || "", err: !!b.querySelector(".uerr"), stale: b.classList.contains("stale")})));
 
-test("usage meters: one per agent at the footer's left, in config order: normal, near the limit, n/a and failed", async page => {
+test("usage meters: one per agent at the footer's right end, in config order: normal, near the limit, n/a and failed", async page => {
   await page.evaluate(u => mc.update({ts: Date.now() / 1000, scanned: 1, pucks: [], usage: u}), USAGE());
   const m = await meters(page);
   assert.deepEqual(m.map(x => x.id), ["claude", "codex", "opencode", "pi"]);
-  assert.equal(await page.$eval("#foot", f => f.firstElementChild.className), "ums", "the meters lead the footer");
+  assert.equal(await page.$eval("#foot", f => f.lastElementChild.className), "ums", "the meters end the footer (issue 393)");
   assert.match(m[0].text, /^64%3d 7h$/); assert.equal(m[0].tone, "", "64%: the neutral bar");
   assert.match(m[0].title, /Claude \(Claude Max\)\nWeek: 64% used, resets in 3d 7h\nFable: 15% used/);
   assert.match(m[1].text, /^92%2h 1\dm$/, "the tightest window (5h), not the first"); assert.equal(m[1].tone, "near", "amber near the limit");
@@ -2765,6 +2765,26 @@ test("usage meters: one per agent at the footer's left, in config order: normal,
   assert.equal(await page.$eval("#foot .um[data-id=codex] .ubar i", i => i.style.width), "92%");
   assert.equal(await page.$eval("#foot .um[data-id=claude] svg", s => s.dataset.icon), "claude");
   assert.equal(await page.$eval("#foot .um[data-id=codex] svg", s => s.dataset.icon), "openai");
+});
+
+test("usage meters sit at the footer's right edge, on the board and on a workspace page, and the last one's popover stays on screen (issue 393)", async page => {
+  await page.evaluate(s => mc.update(s), {...SNAP, ts: Date.now() / 1000, usage: USAGE()});
+  const edge = () => page.$eval("#foot", f => { const um = f.querySelector(".ums").getBoundingClientRect(), fr = f.getBoundingClientRect(),
+    pad = parseFloat(getComputedStyle(f).paddingRight), rest = [...f.children].filter(k => !k.classList.contains("ums")).map(k => k.getBoundingClientRect().right);
+    return {gap: Math.round(fr.right - pad - um.right), before: rest.every(r => r <= um.left + 0.5), n: rest.length} });
+  for (const where of ["board", "page"]) {
+    if (where === "page") await page.evaluate(() => openPage("plan-a"));
+    const e = await edge();
+    assert.equal(e.gap, 0, `${where}: flush with the footer's right padding`); assert.ok(e.before && e.n > 0, `${where}: everything else sits to its left`);
+  }
+  await page.evaluate(() => closePage());
+  for (const width of [1280, 640]) {
+    await page.setViewportSize({width, height: 800});
+    await page.click("#foot .um[data-id=pi]");
+    const b = await page.$eval("#umpop", p => { const r = p.getBoundingClientRect(); return {l: r.left, r: r.right, b: r.bottom, f: document.getElementById("foot").getBoundingClientRect().top} });
+    assert.ok(b.l >= 8 && b.r <= width - 8 && b.b <= b.f, `${width}px: the popover stays inside the window, above the footer: ${JSON.stringify(b)}`);
+    await page.keyboard.press("Escape");
+  }
 });
 
 test("usage meters: at the limit is red; a failed refresh keeps its last windows with a warning; old data says its age", async page => {
