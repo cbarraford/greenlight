@@ -1601,6 +1601,27 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
   assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "boom"}));  // plan-c's "3" fails under plan-a's sheet: its box isn't drawn
+  assert.equal(await page.locator(".toast").count(), 1, "a failed answer under another workspace's sheet showed nowhere");
+});
+test("full send: a failed answer from the log toasts when the log can't show it (folded, or its agent stopped asking)", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: "How many retries?", cmd: ""}}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c'] .fsws");
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries?", options: []}));
+  const send = async () => { await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter") };
+  await send(); await page.click("#fs-logtog");  // fold the log while it sends
+  assert.equal(await page.isVisible(".fslog .fsans"), false, "the log didn't fold");
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "boom"}));
+  assert.equal(await page.locator(".toast").count(), 1, "a folded log's failed answer showed nowhere");
+  await page.click("#fs-logtog");  // open it again
+  await send();
+  const s2 = JSON.parse(JSON.stringify(s)); s2.pucks[2].agent.state = "working";  // its agent stopped asking: the box goes
+  await page.evaluate(s => mc.update(s), s2);
+  assert.equal(await page.locator(".fslog .fsans").count(), 0);
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't waiting on you any more"}));
+  assert.match(await page.textContent(".toast"), /isn't waiting on you any more/, "a failed answer with no box to show it in showed nowhere");
 });
 test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
