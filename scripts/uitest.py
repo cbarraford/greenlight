@@ -1344,7 +1344,8 @@ def _find_session_pids(root_dir: Path) -> set[int]:
     """Find PIDs (and their descendants) whose argv references this isolated `gl-uitest-*` root."""
     if not root_dir.name.startswith("gl-uitest-"):
         return set()
-    p = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5)
+    # ww: an inherited COLUMNS (`import readline` exports 80 on Linux) cut the argv, and the root in it, at 80 columns
+    p = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5)
     if p.returncode != 0:
         return set()
     marker = str(root_dir)

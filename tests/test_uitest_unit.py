@@ -1024,3 +1024,18 @@ def test_stop_of_a_hung_app_leaves_no_detached_child(tmp_path):
     assert rc == 0 and s, "driver didn't start and stop a session"
     assert not kids, f"the hung app's detached children outlived stop(): {len(kids)}"
     assert not root_left, "tempdir left"
+
+
+def test_find_session_pids_sees_a_root_past_an_inherited_terminal_width(tmp_path, monkeypatch):
+    """`uitest.py stop` finds the app only by the root in its argv. Run from pytest on Linux it inherited COLUMNS=80
+    (`import readline` exports it), ps cut every argv at 80 columns, the root behind a long interpreter and app path
+    was gone, and the app's detached child outlived the run (CI, #409)."""
+    root = tmp_path / ("x" * 100) / "gl-uitest-wide-0000"
+    root.mkdir(parents=True)
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(root)])
+    try:
+        monkeypatch.setenv("COLUMNS", "80")
+        assert p.pid in uitest._find_session_pids(root)
+    finally:
+        p.kill()
+        p.wait()
