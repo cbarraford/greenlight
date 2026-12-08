@@ -301,7 +301,7 @@ def ci_superseded(r, f, records):
 
 def drop_superseded(r, s, f, card):
     """A superseded CI verdict: close its question, then drop it. False, keeping the verdict for the next tick, when the user
-    answered it since the tick read the journal (checked after the close, which never closes an answered one), the card changed,
+    answered its question since the tick read the journal (checked after the close, which never closes an answered one), the card changed,
     or a write failed."""
     try:
         if f.get("ping_key") in greenlight.pinged():
@@ -1241,7 +1241,7 @@ def plan(rows, cards, judge=True):
                 records = ws_state.decision_records()
             if ci_superseded(r, f, records or []):  # a new run: its verdict goes, and the question it asked (a dry plan: this tick only)
                 if judge and not drop_superseded(r, s, f, card):
-                    act(do="skip", why="the old CI run's verdict was just answered, or couldn't be dropped; the next tick looks again")
+                    act(do="skip", why="the old CI run's question was just answered, or its verdict couldn't be dropped; the next tick looks again")
                     continue
                 card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
             pending = next((d for d in card["dispatches"] if d.get("pending")), None)

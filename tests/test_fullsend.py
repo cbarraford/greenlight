@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import autonomy  # noqa: E402
 import dash  # noqa: E402
 import decide  # noqa: E402
+import decisions  # noqa: E402
 import fullsend  # noqa: E402
 import greenlight  # noqa: E402
 import orchestrate  # noqa: E402
@@ -691,11 +692,22 @@ def test_a_ci_rerun_drops_an_automatic_fork_but_not_the_users(gl_home: Path, tmp
     assert ws_state.load("ws-7")["forks"][s]["ping_key"] == "@stuck:ws-7:q1" and "@stuck:ws-7:q1" in greenlight.pinged()
     late = [{"key": "@stuck:ws-7:q1", "answered": time.time(), "choice": 1}]
     assert not orchestrate.ci_superseded(r, ws_state.load("ws-7")["forks"][s], late)  # once read, the answer holds it
+    # the user answers just as the tick closes the question: the real close leaves an answered one, and the verdict stays
+    decisions.asked("ws-7: greenlight won't continue on its own\nOptions: dispatch again | leave it", key="@stuck:ws-7:q1", infer_ws=False)
+    real_resolve = greenlight.resolve
+
+    def answer_then_resolve(key: str, why: str) -> None:
+        with decisions.book() as recs:
+            decisions.settle(next(x for x in recs if x["key"] == key), "leave it", "chat")
+        real_resolve(key, why)
     with monkeypatch.context() as mp:
-        mp.setattr(greenlight, "resolve", lambda key, why: None)  # the answer landed first: resolve leaves an answered one
-        mp.setattr(ws_state, "decision_records", lambda: late)
+        mp.setattr(greenlight, "resolve", answer_then_resolve)
         assert not orchestrate.drop_superseded(r, s, ws_state.load("ws-7")["forks"][s], ws_state.load("ws-7"))
     assert s in ws_state.load("ws-7")["forks"]
+    assert next(x for x in decisions.load() if x["key"] == "@stuck:ws-7:q1")["answer"] == "leave it"
+    with decisions.book() as recs:  # the rest of the test: no answer on file
+        recs.clear()
+    greenlight.pinged({"@stuck:ws-7:q1": int(time.time()) - 300})
     assert did(judge=True) == "dispatch"
     assert s not in ws_state.load("ws-7")["forks"] and "@stuck:ws-7:q1" not in greenlight.pinged()  # gone, with its question
     # the fix agent re-ran it and run 12 failed again: the model's verdict on it carries run 12, so the next tick keeps it
