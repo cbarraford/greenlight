@@ -202,8 +202,13 @@ def test_a_drag_selects_in_tmux_history_and_its_end_copies_to_the_page(pane):
 
 def test_the_selection_stays_on_its_text_while_output_streams(pane):
     pane.send(b"clear; i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo tick$i; sleep 0.01; done\r", 0.3)
+    end = time.time() + 8  # rows 3 and 4 hold ticks before the press
+    while not pane.tmux("capture-pane", "-p", "-t", "s1", "-S", "3", "-E", "3").startswith("tick") and time.time() < end:
+        pane.pump(0.1)
     pane.send(press(1, 3) + drag(2, 3))
-    pane.pump(1.5)  # a tick every 10 ms keeps coming: row 3 now shows one 100+ ticks on
+    end = time.time() + 8  # a tick every 10 ms keeps coming (slower on a busy host): till row 3 shows one 100+ ticks on
+    while int(pane.fmt("#{history_size}")) <= 100 and time.time() < end:
+        pane.pump(0.2)
     pane.send(drag(6, 4))
     pane.send(release(6, 4))
     first, second = copied(pane).splitlines()
