@@ -296,7 +296,7 @@ def ci_superseded(r, f, records):
     one. Never a verdict the user gave or answered, or one from before verdicts kept their run (no `ci`)."""
     if not f or f.get("provider") == "user" or not f.get("ci") or fork_answer(f, records):
         return False
-    return f["ci"] != ci_mark(r).get("ci", f["ci"])
+    return bool((c := ci_jobs(r)) and c != f["ci"])  # f is keyed by sig(r): a ci_green verdict
 
 
 def keyed(rows, migrate=True):
@@ -1226,8 +1226,11 @@ def plan(rows, cards, judge=True):
             if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
                 records = ws_state.decision_records()
             if ci_superseded(r, f, records or []):  # a new run: its verdict goes, and the question it asked (a dry plan: this tick only)
-                if judge and set_fork(r["card"], s, None, ws_state.fork_token(card)) and f.get("ping_key") in greenlight.pinged():
-                    greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
+                if judge:  # the question first: a crash between leaves the verdict, and its key, for the next tick to retry
+                    with contextlib.suppress(Exception):
+                        if f.get("ping_key") in greenlight.pinged():
+                            greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
+                        set_fork(r["card"], s, None, ws_state.fork_token(card))
                 card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
             pending = next((d for d in card["dispatches"] if d.get("pending")), None)
             if pending:

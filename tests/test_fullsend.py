@@ -588,14 +588,11 @@ def test_full_send_accepts_an_uncertain_whose_gaps_no_builder_can_prove(
 
     def who(state: Any, qs: dict[str, Any], **kw: Any) -> dict[str, Any]:  # the model's call on each gap, from its wording
         assert all(q["options"] == orchestrate.TRIAGE_WHO and list(q["options"])[0] == "person" for q in qs.values())
-        if "leaves full send" in q0(qs):  # the user turns full send off while the model runs
+        if any("leaves full send" in q["question"] for q in qs.values()):  # the user turns full send off while the model runs
             fullsend.set_member(str(wt), "ws-7", "ws-7", False, wid="wt-7", branch="b7")
         torn = {"choice": "rig", "confidence": 0.34, "provider": "haiku"}  # person 0.33 / builder 0.33 / rig 0.34
         return {k: torn if "torn" in q["question"] else {"choice": "person" if "go-ahead" in q["question"] else "rig", "confidence": 0.6,
                                                           "provider": "haiku"} for k, q in qs.items()}
-
-    def q0(qs: dict[str, Any]) -> str:
-        return " ".join(q["question"] for q in qs.values())
 
     monkeypatch.setattr(decide, "batch", who)
     _graded_uncertain()
@@ -678,9 +675,11 @@ def test_a_ci_rerun_drops_an_automatic_fork_but_not_the_users(gl_home: Path, tmp
         ws_state.save(card)
     greenlight.pinged({"@stuck:ws-7:q1": int(time.time()) - 300})
 
-    def did(judge: bool = False) -> str:
-        return orchestrate.plan([r], {}, judge=judge)[0]["do"]
-    assert did() == "fork"  # the same run: its verdict holds
+    def did(judge: bool = False) -> str:  # a tick's rows come from the scan, which holds a row whose question is still open
+        rows = [{**r, "next": dict(r["next"])}]
+        greenlight.asking_holds(rows)
+        return "held" if rows[0]["next"]["owner"] == "me" else orchestrate.plan(rows, {}, judge=judge)[0]["do"]
+    assert did() == "held"  # the same run: its verdict holds
     r["mr"]["failed_jobs"][0]["url"] = "https://github.com/o/r/actions/runs/1/job/12"  # re-run, failed again
     assert did() == "dispatch" and s in ws_state.load("ws-7")["forks"]  # a dry plan changes nothing
     assert did(judge=True) == "dispatch"
@@ -698,18 +697,19 @@ def test_a_ci_rerun_drops_an_automatic_fork_but_not_the_users(gl_home: Path, tmp
                         {"choice": opts[0], "confidence": 0.4, "provider": "haiku"})
     assert did(judge=True) == "fork" and len(asked) == 1
     assert ws_state.load("ws-7")["forks"][s]["ci"] == orchestrate.ci_jobs(r)
-    assert did(judge=True) == "fork" and len(asked) == 1
+    orchestrate.set_fork("ws-7", s, ws_state.load("ws-7")["forks"][s] | {"done": True, "ping_key": "@stuck:ws-7:q2"})  # act asked
+    assert did(judge=True) == "held" and len(asked) == 1
     card = ws_state.load("ws-7")
     del card["forks"][s]["ci"]  # a verdict from before verdicts kept their run: nothing says it was for another one
     with ws_state.lock():
         ws_state.save(card)
     r["mr"]["failed_jobs"][0]["url"] = "https://github.com/o/r/actions/runs/1/job/13"
-    assert did() == "fork"
+    assert did() == "held"
     card = ws_state.load("ws-7")
     card["forks"][s] |= {"ci": "old-run", "provider": "user"}  # the user's own call stays, re-run or not
     with ws_state.lock():
         ws_state.save(card)
-    assert did(judge=True) == "fork" and s in ws_state.load("ws-7")["forks"]
+    assert did(judge=True) == "held" and s in ws_state.load("ws-7")["forks"]
 
 
 def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> None:

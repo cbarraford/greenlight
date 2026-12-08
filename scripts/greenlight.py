@@ -4185,6 +4185,8 @@ def _held_stuck_agent(row, card, records, steward=False):
     cached = forks.get(orchestrate.sig(row))
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
         return False
+    if orchestrate.ci_superseded(row, cached, records):  # a CI re-run failed again: the tick judges it afresh
+        return False
     pkey = cached.get("ping_key")
     if not pkey:
         return True
