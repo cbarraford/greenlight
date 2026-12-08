@@ -1353,7 +1353,8 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   assert.ok(await page.evaluate(() => document.activeElement === document.querySelector("#menu button")), "↑ doesn't walk a menu behind a dialog");
   await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab from the menu behind a dialog: back in the dialog");
-  await page.focus("#dlg button.pri"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  await page.focus("#dlg button.pri"); await page.keyboard.press("Escape"); await page.evaluate(() => new Promise(r => setTimeout(r)));  // the dialog hands the keys to the terminal, whose focus() refocuses on a timer: let it
+  await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true, true], "Esc, Esc: the dialog, then the menu");
   // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
   await page.click("#card .goal"); await page.waitForSelector("#card textarea"); await page.fill("#card textarea", "draft");  // the goal box open: WebKit's own ⇧Tab reaches a textarea
@@ -1367,6 +1368,7 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
     "Esc with the keys slipped behind a dialog: back to the dialog, the goal draft kept");
   await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("card").hidden]), [true, false], "then Esc closes the dialog, not the card under it");
+  await page.evaluate(() => new Promise(r => setTimeout(r)));
   await page.focus("#card textarea"); await page.keyboard.press("Escape");
   // the sidebar hidden (⌘B) under the card: Esc can't go back to a row nobody sees, so the terminal gets the keys
   await page.focus("#card .goal"); await page.keyboard.press("Meta+b"); await page.keyboard.press("Escape");
