@@ -12,3 +12,4 @@ CLAUDE.local.md
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+uv.lock
