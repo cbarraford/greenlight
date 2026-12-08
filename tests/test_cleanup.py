@@ -956,3 +956,92 @@ def test_skipped_finished_workspaces_become_one_chief_question(gl_home, monkeypa
     monkeypatch.setattr(cleanup.greenlight, "pinged", lambda: {"@cleanup": 1})
     cleanup.ask_chief(rows[1:])
     assert resolved == ["@cleanup"] and len(asked) == 1
+
+
+def test_draft_after_merge_on_a_real_tmux_pane_genuinely_quiet_past_active_minutes(gl_home, tmp_path, monkeypatch):
+    # The quiet case on a real tmux server (its own socket), a real git worktree and the native backend's real `terminal
+    # list`/`read`: lastOutputAt is tmux's own window_activity, never a made-up number. Only ACTIVE_MINUTES is scaled to
+    # seconds, so the pane really sits quiet past it. A shell that printed keeps the workspace; once every pane has been
+    # quiet past ACTIVE_MINUTES, a merged one goes with its draft and says so; not merged, the draft keeps it.
+    import shutil
+    import sys
+
+    import ade_basement
+    import pytest
+
+    if not shutil.which("tmux"):
+        pytest.skip("no tmux")
+    home = tmp_path / "home"
+    repo, wt = tmp_path / "widgets", tmp_path / "widgets.fix-d"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GREENLIGHT_ADE", "native")
+    sock = f"gl-test-quiet-{os.getpid()}"
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(cleanup, "ACTIVE_MINUTES", 0.1)  # 6 s: a scan under load stays well inside it
+
+    def sh(*a, cwd=None):
+        return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def tm(*a):
+        return sh("tmux", "-L", sock, "-f", "/dev/null", *a)
+
+    sh("git", "init", "-q", "-b", "main", str(repo))
+    sh("git", "-c", "user.name=t", "-c", "user.email=tester", "commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
+    sh("git", "-C", str(repo), "worktree", "add", "-q", "-b", "fix/d", str(wt))
+    ade_basement.register(str(repo))
+    path, tip = str(wt.resolve()), sh("git", "-C", str(wt), "rev-parse", "HEAD")
+    proj = home / ".claude/projects" / cleanup.re.sub(r"[^A-Za-z0-9]", "-", path)
+    proj.mkdir(parents=True)
+    old = time.time() - 4 * 3600  # its last turn: four hours ago, before the merge
+    (proj / "s.jsonl").write_text("{}\n")
+    os.utime(proj / "s.jsonl", (old, old))
+    mr = {"label": "#326", "iid": 326, "sha": tip, "target": "main", "state": "merged", "merged_at": (old + 600) * 1000}
+    rp = _repo()
+    rp.mrs, rp.pushed_heads = (lambda *a: [mr]), (lambda iid: [])
+    monkeypatch.setattr(cleanup, "Repo", lambda *a: rp)
+
+    def until(check):
+        for _ in range(100):  # a busy machine starts the pane, or stamps its output, late
+            if check():
+                return
+            time.sleep(0.1)
+        raise AssertionError("timed out")
+
+    def scan():
+        cleanup.NOW_MS = time.time() * 1000  # one run's clock, as at import
+        return next(r for r in cleanup.scan() if r["path"] == path)
+
+    screen = "Done.\n" + "─" * 60 + "\n❯ also bump the docs\n" + "─" * 60
+    show = "import sys,time;print(sys.argv[1],flush=True);time.sleep(600)"
+    try:
+        agent = tm("new-session", "-d", "-s", "mc-d", "-x", "100", "-y", "20", "-c", path, "-P", "-F", "#{pane_id}",
+                   sys.executable, "-c", show, screen)
+        tm("set-option", "-t", "mc-d", "allow-rename", "off")
+        tm("select-pane", "-t", agent, "-T", "✳ fixture")
+        shell = tm("new-session", "-d", "-s", "mc-sh", "-c", path, "-P", "-F", "#{pane_id}", "/bin/cat")
+        tm("send-keys", "-t", shell, "make test", "Enter")  # a non-agent terminal prints
+        until(lambda: cleanup.orca("terminal", "read", "--terminal", agent, "--limit", "80")["terminal"]["draft"] == "also bump the docs")
+        until(lambda: cleanup.busy_terminals()[1] == {path})
+        active = ("skip", f"MR #326 merged, but a terminal was active in the last {cleanup.ACTIVE_MINUTES}m")
+        assert (r := scan())["verdict"] == "skip" and (r["verdict"], r["reason"]) == active
+
+        time.sleep(cleanup.ACTIVE_MINUTES * 60 + 1.5)  # nothing prints: tmux's activity stamps are whole seconds
+        terms = cleanup.orca("terminal", "list", "--limit", "10000")["terminals"]
+        assert {t["handle"] for t in terms} == {agent, shell} and all(t["worktreeId"] == path for t in terms)
+        assert all(time.time() * 1000 - t["lastOutputAt"] > cleanup.ACTIVE_MINUTES * 60_000 for t in terms)
+        assert cleanup.busy_terminals() == (set(), set())  # genuinely quiet, as tmux itself reports it
+        gone = ("candidate", "MR #326 merged; its agent's unsent text goes with it")
+        row = scan()
+        assert (row["verdict"], row["reason"]) == gone and row["merged_at"]
+        assert cleanup.still_busy(row) is False  # apply's re-check, on the scan's own row
+
+        tm("send-keys", "-t", shell, "make lint", "Enter")  # the shell prints again before apply: kept
+        until(lambda: cleanup.busy_terminals()[1] == {path})
+        assert cleanup.still_busy(row) is True
+
+        mr.update(state="closed", merged_at=None)  # not merged: the draft keeps it, however quiet
+        time.sleep(cleanup.ACTIVE_MINUTES * 60 + 1.5)
+        assert cleanup.busy_terminals() == (set(), set())
+        assert (r := scan())["verdict"] == "skip" and r["reason"] == "MR #326 closed, but its agent holds text you haven't sent"
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
