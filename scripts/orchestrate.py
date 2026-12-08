@@ -27,7 +27,7 @@ Each phase is the same step SKILL.md describes, done the same way:
              next action, MR, the lifecycle's Rules verbatim), and always the workspace's state card. The agent is
              next.agent or config agents[0]; on a usage limit the next one takes it with the card and a handoff note.
   cleanup    `cleanup.py apply`
-`tick --workspace <path>` is a micro-tick (microtick.py queues them on a pane finishing or a forge webhook): the same
+`tick --workspace <path>` is a micro-tick (microtick.py queues them on an agent stopping, CI finishing, an answer, a forge webhook): the same
 scan, then cards, me, plan and act for that one workspace only; adopt is left to the scheduled tick, and cleanup too
 unless that scan found the workspace finished (merged or closed).
 It shares orchestrate.lock with the scheduled tick and exits 75 when that lock is held, so the queue retries it.
@@ -66,6 +66,7 @@ import greenlight  # noqa: E402
 import fullsend  # noqa: E402
 import guardrails  # noqa: E402
 import harness  # noqa: E402
+import update  # noqa: E402
 import ws_state  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -1907,8 +1908,7 @@ def act(rows, cards, acts):
         try:
             result = act_one(r, name, a, cards, live_snapshot, rows)
             done += result
-            if a["do"] in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
-                chain_step(r)
+            chain_after(r, a["do"], result)
             if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
@@ -1943,16 +1943,77 @@ def join_bases(rows):
 
 
 STEP_WENT = ("ran ", "re-reviewed ", "confirmed drift ")  # act_one's word for a mechanical step that went through
+# act_one's "left <ws>: …" when the plan went stale: something changed or opened since the scan (or during guard_merge's
+# final check). Not "gone" (nothing to re-plan), not "left full send" (the user's again), not "an agent started" (the
+# poll queues its workspace when it stops).
+STALE = re.compile(r"(changed|opened) (since (the )?scan|during final check)")
 
 
-def chain_step(r):
-    """A mechanical step went through (mark ready, a re-review, a confirmed head): queue a micro-tick, so the next step
-    runs within a minute instead of at the next scheduled tick (microtick.CHAIN_MAX in a row)."""
+def _skill_version():
+    """The skill's VERSION, as update.py deploy writes it when it copies a new version over this one."""
+    return update.version_info(HERE.parent)["version"]
+
+
+STARTED_AS = _skill_version()  # the code this process imported
+
+
+def take_tick_lock(lk, workspace):
+    """orchestrate.lock for a tick. A micro-tick (`workspace`) never waits: the queue retries it, and while a scheduled tick
+    is waiting (microtick.WANT) it steps aside. A scheduled tick waits up to microtick.lock_wait() (a micro-tick's p95 is
+    ~30 s) for a running one, with WANT set so the queue starts no other, instead of skipping adopt, cleanup and the full
+    scan for a whole schedule."""
+    import microtick  # noqa: PLC0415
+    if workspace and microtick.scheduled_waiting():
+        return False
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        if workspace:
+            return False
+    want = microtick.home() / microtick.WANT
+    deadline = time.time() + microtick.lock_wait()
+    try:
+        while time.time() < deadline:
+            want.touch()
+            time.sleep(0.5)
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if _skill_version() == STARTED_AS:
+                    return True
+                fcntl.flock(lk, fcntl.LOCK_UN)  # update.py deployed over this code while it waited: the next tick runs it
+                diag.event("guard", guard="concurrency", did="tick_skip", status="deployed")
+                return False
+        diag.event("guard", guard="concurrency", did="tick_skip")  # the micro-tick outlasted the wait: next schedule
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            want.unlink()
+
+
+def chain_after(r, do, result):
+    """Queue the micro-tick an act_one result calls for: a mechanical step went through ("step"), or its plan was stale
+    ("stale": re-plan from a fresh scan now, not at the next scheduled tick). A CI retry is a step too: its scan sees the
+    re-run running, so the row is `ci`-owned and the poll sees it finish (at this head, which the poll forgets now)."""
+    if do == "ci_retry" and any(x.startswith("ci-retried ") for x in result):
+        with contextlib.suppress(Exception):
+            import microtick  # noqa: PLC0415
+            microtick.forget_ci(r.get("path"))
+        chain_step(r)
+    elif do in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
+        chain_step(r)
+    elif any(x.startswith("left ") and STALE.search(x) for x in result):
+        chain_step(r, "stale")
+
+
+def chain_step(r, reason="step"):
+    """A mechanical step went through (mark ready, a re-review, a confirmed head, a CI retry), or "stale": a step left
+    because the scan went stale. Queue a micro-tick, so it runs within a minute instead of at the next scheduled tick (microtick.CHAIN_MAX in a row)."""
     if not r.get("path"):
         return
     with contextlib.suppress(Exception):  # best effort: the scheduled tick still comes
         import microtick  # noqa: PLC0415
-        microtick.enqueue(r["path"], reason="step", blocking=False)
+        microtick.enqueue(r["path"], reason=reason, blocking=False)
 
 
 def act_one(r, name, a, cards, snapshot=None, peers=()):
@@ -2258,7 +2319,7 @@ def _act_ci_retry(r, name, a):
     if not all(cmds):
         return [f"left {name}: a failed job has no retryable id"]
     ws_state.record_ci_retry(key, keys)
-    done = []
+    done, rerun = [], []
     for j, cmd in zip(a["jobs"], cmds):
         try:
             greenlight.run(cmd, timeout=60)
@@ -2266,6 +2327,10 @@ def _act_ci_retry(r, name, a):
             done.append(f"FAILED CI retry of {j['name']} on {name}: {str(e)[:120]}")
             continue
         done.append(f"ci-retried {name}: {j['name']} ({a['why']})")
+        rerun.append(ci_intel.job_ref(j)[1])
+    if rerun:
+        with contextlib.suppress(Exception):
+            ws_state.record_ci_rerun(key, rerun)
     log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [j["name"] for j in a["jobs"]],
          "sigs": [j.get("sig") for j in a["jobs"]], "why": a["why"], "sha": a["sha"]})
     with contextlib.suppress(Exception):
@@ -2444,9 +2509,7 @@ def main():
             sys.exit("usage: orchestrate.py tick [--json] [--workspace <path>]")
         greenlight.STATE.mkdir(parents=True, exist_ok=True)
         with open(greenlight.STATE / "orchestrate.lock", "w") as lk:
-            try:
-                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not take_tick_lock(lk, workspace):
                 print("another tick is running: skipped")
                 # a micro-tick asks to be retried (EX_TEMPFAIL); the scheduled tick's skip stays a success
                 sys.exit(LOCK_BUSY if workspace else 0)

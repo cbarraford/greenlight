@@ -3,7 +3,7 @@ if __name__ != "__main__":
     import pytest
     pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
 import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
-import contextlib, io, json, pathlib, time
+import contextlib, copy, io, json, pathlib, time
 from unittest import mock
 import ci_intel, ws_state
 
@@ -216,8 +216,16 @@ with mock.patch.object(greenlight, "run", side_effect=lambda cmd, timeout=None: 
 assert first == ["ci-retried gamma: unit (infra (oom))"] and len(calls) == 1, (first, calls)
 assert "cap (1) reached" in second[0], second
 assert ws_state.load("gamma")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
-assert ci_intel.gate(infra, ws_state.load("gamma")) is None  # retried once at this commit: an agent takes it now
+g = ci_intel.gate(infra, ws_state.load("gamma"))  # a micro-tick right after the retry: the forge still shows job 21
+assert g["do"] == "skip" and "just retried" in g["why"], g
+assert list(ws_state.load("gamma")["ci_rerun"]) == ["21"]
+later = time.time() + ci_intel.RETRY_SETTLE + 1
+assert ci_intel.gate(infra, ws_state.load("gamma"), now=later) is None  # retried once at this commit: an agent takes it now
+rerun = copy.deepcopy(infra)
+rerun["_ci"]["jobs"][0]["id"] = 22  # the re-run (a new job id) failed too, within the settle window
+assert ci_intel.gate(rerun, ws_state.load("gamma")) is None  # not forge lag: an agent takes it now
 infra["mr"]["sha"] = infra["_ci"]["sha"] = "bbbbbbbbbbbbbb"
+infra["_ci"]["jobs"][0]["id"] = 23  # a new commit's pipeline has new job ids
 assert ci_intel.gate(infra, ws_state.load("gamma"))["do"] == "ci_retry"  # a new commit gets its own retry
 # the cap is configurable 1-2 and never more
 (HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 9}}))
@@ -231,10 +239,12 @@ for i in range(ws_state.CI_RETRY_CAP + 5):
 assert len(ws_state.load("trim")["ci_retries"]) == ws_state.CI_RETRY_CAP and "s0:j" not in ws_state.load("trim")["ci_retries"]
 # a failed retry call is still counted (no loop) and reported
 infra["mr"]["sha"] = infra["_ci"]["sha"] = "cccccccccccccc"
+infra["_ci"]["jobs"][0]["id"] = 24
 g = ci_intel.gate(infra, ws_state.load("gamma"))
 with mock.patch.object(greenlight, "run", side_effect=RuntimeError("glab: 500")), mock.patch.object(orchestrate, "log"):
     out = orchestrate._act_ci_retry(infra, "gamma", g)
 assert out[0].startswith("FAILED CI retry of unit on gamma") and ws_state.load("gamma")["ci_retries"]["cccccccccccc:unit"] == 1
+assert ci_intel.gate(infra, ws_state.load("gamma")) is None  # the forge refused the retry: nothing to wait for
 # parallel shards retried in one tick share one job_key and count once toward retry_cap
 reset()
 (HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 2}}))
@@ -248,7 +258,37 @@ assert gs["do"] == "ci_retry" and len(gs["jobs"]) == 2
 with mock.patch.object(greenlight, "run", return_value=""), mock.patch.object(orchestrate, "log"):
     orchestrate._act_ci_retry(sharded, "shards", gs)
 assert ws_state.load("shards")["ci_retries"]["dddddddddddd:unit"] == 1  # not 2: still 1 retry left under cap=2
+assert ci_intel.gate(sharded, ws_state.load("shards"))["do"] == "skip"  # the same jobs still red: lag, not a second retry
+assert ci_intel.gate(sharded, ws_state.load("shards"), now=time.time() + ci_intel.RETRY_SETTLE + 1)["do"] == "ci_retry"
 (HOME / "config.json").unlink()
+# a retry the forge only partly accepted: the job it re-ran is left out, never retried twice in the lag window
+reset()
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 2}}))
+part = row("part", sha="ffffffffffffff", jobs=[{"name": "unit", "stage": "test", "url": "u1", "id": 61},
+                                                {"name": "build", "stage": "build", "url": "u2", "id": 62}])
+ci_intel.phase([part], run=FakeRun({"61": OOM, "62": "ERROR: Job failed (system failure): runner system failure"}))
+gp = ci_intel.gate(part, ws_state.load("part"))
+calls = []
+def refuse_62(cmd, timeout=None):
+    calls.append(cmd)
+    if "62" in cmd:
+        raise RuntimeError("forge: 500")
+with mock.patch.object(greenlight, "run", side_effect=refuse_62), mock.patch.object(orchestrate, "log"):
+    orchestrate._act_ci_retry(part, "part", gp)
+assert [c[3] for c in calls] == ["61", "62"]  # both tried, 62 refused
+gp = ci_intel.gate(part, ws_state.load("part"))  # the scan still shows 61 (lag) and 62 (refused)
+assert gp["do"] == "ci_retry" and [j["id"] for j in gp["jobs"]] == [62], gp  # only the refused one, under cap 2
+assert "oom" not in gp["why"] and "runner" in gp["why"], gp  # the why names only the job it retries
+with mock.patch.object(greenlight, "run", return_value=""), mock.patch.object(orchestrate, "log"):
+    orchestrate._act_ci_retry(part, "part", gp)  # accepted this time
+assert sorted(ws_state.load("part")["ci_rerun"]) == ["61", "62"]  # both stay in their lag window
+assert ws_state.CI_RERUN_KEEP >= ci_intel.RETRY_SETTLE  # pruning never drops an id still inside gate's window
+assert ws_state.ci_reruns({"ci_rerun": {"a": 1000, "b": 1290, "c": "x"}}, 300, now=1310) == {"b": 1290}  # each on its own time
+assert "61" not in ws_state.ci_reruns({"ci_rerun": {"jobs": ["61"], "at": 1300}}, 300, now=1310)  # an older shape's ids: ignored
+assert ci_intel.gate(part, ws_state.load("part"))["do"] == "skip"  # never 61 a second time
+(HOME / "config.json").unlink()
+later = time.time() + ci_intel.RETRY_SETTLE + 1
+assert ci_intel.gate(part, ws_state.load("part"), now=later) is None  # past the window, the cap's spent: an agent
 # unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
 no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
 no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}

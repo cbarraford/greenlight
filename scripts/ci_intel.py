@@ -45,6 +45,8 @@ STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 LEDGER = STATE / "ci_intel.json"
 LOGS = STATE / "ci_intel" / "logs"
 DEFAULTS = {"window_hours": 6, "min_branches": 2, "max_fetch": 6, "retry_cap": 1, "defer_mins": 20}
+RETRY_SETTLE = 300  # s a job the forge re-ran is left out of gate's decision (a scan still showing it failed is lag): no
+                    # second retry for it, and a skip when nothing else failed
 MAX_SIGS, MAX_SEEN, MAX_PASSED, MAX_PENDING, MAX_JOBS, MAX_LOGS = 400, 40, 10, 400, 800, 60
 TTL = 30 * 86400
 LOG_TAIL = 200_000  # bytes of a log kept: the first real error is near the end of a long job
@@ -594,6 +596,12 @@ def gate(r, card, o=None, now=None):
     forge, project = r.get("forge") or "gitlab", r.get("project") or ""
     if not all(retry_cmd(forge, project, j) for j in jobs):
         return None  # cannot retry mechanically: let an agent look at it
+    import ws_state  # noqa: PLC0415 - lazy, as in _sync_card
+    rerun = ws_state.ci_reruns(card or {}, RETRY_SETTLE, now)
+    left = [(j, why) for j, why in zip(jobs, reasons) if job_ref(j)[1] not in rerun]  # shown failed right after a re-run: lag
+    jobs, reasons = [j for j, _ in left], [why for _, why in left]
+    if not jobs:
+        return {"do": "skip", "why": "CI just retried: the forge still shows the jobs it re-ran"}
     if any(tried.get(retry_key(ci["sha"], j), 0) >= o["retry_cap"] for j in jobs):
         return None  # retried already at this commit: an agent looks at it now
     return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)),

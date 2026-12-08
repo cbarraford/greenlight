@@ -13,7 +13,7 @@
   auto.py show <name>       # its JSON
   auto.py run <name>        # now, in the background, skipping the schedule (not the precheck)
   auto.py runs [name]       # last 20 runs
-  auto.py tick              # the timer calls this every minute (it also drains due micro-ticks, see microtick.py)
+  auto.py tick              # the timer calls this every minute (it also polls for and drains micro-ticks, see microtick.py)
   auto.py watch [--interval S]   # micro-ticks within seconds: drain the queue every S s (default 2) until killed
   auto.py install           # writes and starts the timer: a systemd user timer, or a launchd agent on macOS
 
@@ -183,11 +183,12 @@ def reply(engine, raw):
 def orchestrator(a, log):
     """orchestrate.py tick, logged like an agent run."""
     nonce = uuid.uuid4().hex
+    secs = int(a.get("timeout") or 30) * 60
+    env = {**os.environ, "GREENLIGHT_TICK_NONCE": nonce, "GREENLIGHT_TICK_TIMEOUT": str(secs)}  # microtick.lock_wait
     p = subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "orchestrate.py"), "tick"], text=True,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                         env={**os.environ, "GREENLIGHT_TICK_NONCE": nonce})
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, env=env)
     try:
-        out, _ = p.communicate(timeout=int(a.get("timeout") or 30) * 60)
+        out, _ = p.communicate(timeout=secs)
         code = p.returncode
     except subprocess.TimeoutExpired:
         kill_process_tree(p.pid, nonce=nonce)
@@ -394,7 +395,8 @@ def tick(now=None):
                 spawn(name)
         except Exception as e:
             diag.event("automation", name_h=diag.h(name), status="failed", **diag.failure(e))
-    drain_microticks(now)
+    if not poll_microticks():
+        drain_microticks(now)
     deploy_copy(now)
 
 
@@ -417,6 +419,22 @@ def deploy_copy(now=None):
         return True
     except Exception as e:  # noqa: BLE001 - a self-update never stops the scheduled tick
         diag.event("update_apply", op="deploy", **diag.failure(e))
+        return False
+
+
+def poll_microticks():
+    """`microtick.py poll` in the background: an agent that stopped working or a pipeline that finished queues its workspace's
+    micro-tick, and the poll drains the queue itself. False when the poll is off (config "microticks": {"poll": false}, or no
+    enabled orchestrator automation: microtick.poll_enabled) or couldn't start."""
+    try:
+        import microtick
+        if not microtick.poll_enabled():
+            return False
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "microtick.py"), "poll"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception as e:  # noqa: BLE001 - the poll never stops the scheduled tick
+        diag.event("microtick", op="poll", **diag.failure(e))
         return False
 
 

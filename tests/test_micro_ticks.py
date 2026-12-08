@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -176,6 +177,30 @@ def test_auto_tick_drains_due_micro_ticks(gl_home, tmp_path):
         popen.assert_not_called()
 
 
+def test_auto_tick_polls_every_minute_unless_turned_off(gl_home):
+    """The poll runs only where a scheduled orchestrator tick would: config "poll" on and an enabled orchestrator."""
+    import auto
+
+    def tick():
+        with mock.patch.object(auto.subprocess, "Popen") as popen, mock.patch.object(auto, "drain_microticks") as drain, \
+                mock.patch.object(auto, "deploy_copy"), mock.patch.object(auto, "spawn"):
+            auto.tick(now=0)
+        return [c[0][0][-1] for c in popen.call_args_list], drain.call_count
+    _scan(gl_home, orchestrator=True)
+    assert tick() == (["poll"], 0)  # the poll drains; no second drainer
+    for off in (False, None):  # turned off in the app (auto.py edit --disabled), or an agentic greenlight only
+        (gl_home / "automations.json").unlink()
+        _scan(gl_home, orchestrator=off)
+        if off is None:
+            (gl_home / "automations.json").write_text(json.dumps({"greenlight": {"schedule": "* * * * *", "prompt": "x",
+                                                                                 "enabled": True}}))
+        assert tick() == ([], 1)
+        assert not microtick.poll_enabled()
+    _scan(gl_home, orchestrator=True)
+    _config(gl_home, poll=False)
+    assert tick() == ([], 1)
+
+
 def test_diag_events_carry_no_paths(gl_home, tmp_path):
     ws = _ws(tmp_path)
     microtick.enqueue(ws, "ci", now=1.0)
@@ -270,11 +295,84 @@ def test_flag_value():
 
 def test_full_tick_skip_stays_exit_0(gl_home):
     env = {**os.environ, "GREENLIGHT_HOME": str(gl_home)}
+    _config(gl_home, lock_wait=1)
     with open(gl_home / "orchestrate.lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         p = subprocess.run([sys.executable, str(ROOT / "scripts" / "orchestrate.py"), "tick"], env=env,
                            capture_output=True, text=True, timeout=60)
     assert p.returncode == 0 and "skipped" in p.stdout
+    assert not (gl_home / microtick.WANT).exists()
+
+
+def test_a_scheduled_tick_waits_for_a_micro_tick_and_goes_first(gl_home, tmp_path):
+    """A scheduled tick that finds a micro-tick holding orchestrate.lock waits for it (no 30-minute skip of adopt, cleanup
+    and the full scan), and while it waits the queue starts no other micro-tick."""
+    _config(gl_home, lock_wait=20)
+    lock = gl_home / "orchestrate.lock"
+    holder = open(lock, "w")  # noqa: SIM115 - released from the thread below
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    microtick.enqueue(_ws(tmp_path), "ci", now=1.0, immediate=True)
+    ran: list[str] = []
+    got: list[bool] = []
+
+    def scheduled():
+        with open(lock, "w") as lk:
+            got.append(orchestrate.take_tick_lock(lk, None))
+            fcntl.flock(lk, fcntl.LOCK_UN)
+    t = threading.Thread(target=scheduled)
+    t.start()
+    deadline = time.time() + 5
+    while not microtick.scheduled_waiting() and time.time() < deadline:
+        time.sleep(0.05)
+    assert microtick.scheduled_waiting() and microtick.orchestrator_busy()
+    assert [r["rc"] for r in microtick.run_due(runner=lambda p, t: ran.append(p) or 0)] == [microtick.LOCK_BUSY]
+    assert ran == []  # requeued, not started
+    with open(lock, "w") as lk:
+        assert not orchestrate.take_tick_lock(lk, "/some/ws")  # a micro-tick steps aside, even with the lock free
+    fcntl.flock(holder, fcntl.LOCK_UN)
+    holder.close()
+    t.join(10)
+    assert got == [True] and not microtick.scheduled_waiting()
+
+
+def test_a_scheduled_tick_skips_when_a_deploy_replaced_its_code_while_it_waited(gl_home, monkeypatch):
+    """update.py deploy copies a new version over the skill under orchestrate.lock: a tick that waited through it must not
+    run the old code it imported against the new scripts on disk."""
+    _config(gl_home, lock_wait=20)
+    lock = gl_home / "orchestrate.lock"
+    monkeypatch.setattr(orchestrate, "STARTED_AS", "old")
+    monkeypatch.setattr(orchestrate, "_skill_version", lambda: "new")
+    holder = open(lock, "w")  # noqa: SIM115 - released below, while the tick waits
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    got: list[bool] = []
+    t = threading.Thread(target=lambda: got.append(orchestrate.take_tick_lock(open(lock, "w"), None)))  # noqa: SIM115
+    t.start()
+    deadline = time.time() + 5
+    while not microtick.scheduled_waiting() and time.time() < deadline:
+        time.sleep(0.05)
+    fcntl.flock(holder, fcntl.LOCK_UN)
+    holder.close()
+    t.join(10)
+    assert got == [False] and not microtick.orchestrator_busy()  # skipped, and the lock is free again
+
+
+def test_the_lock_wait_leaves_the_tick_two_thirds_of_its_timeout(gl_home, monkeypatch):
+    import auto
+    assert microtick.lock_wait() == 600
+    monkeypatch.setenv("GREENLIGHT_TICK_TIMEOUT", "600")
+    assert microtick.lock_wait() == 200
+    monkeypatch.setenv("GREENLIGHT_TICK_TIMEOUT", "junk")
+    assert microtick.lock_wait() == 600
+    proc = mock.Mock(returncode=0, communicate=mock.Mock(return_value=("", None)))
+    with mock.patch.object(auto.subprocess, "Popen", return_value=proc) as popen:
+        auto.orchestrator({"timeout": 10}, mock.Mock())
+    assert popen.call_args.kwargs["env"]["GREENLIGHT_TICK_TIMEOUT"] == "600"
+
+
+def test_a_waiting_marker_its_owner_stopped_touching_expires(gl_home):
+    (gl_home / microtick.WANT).touch()
+    assert microtick.scheduled_waiting()
+    assert not microtick.scheduled_waiting(now=time.time() + 11)
 
 
 # ---- Phase 1: pane_log / osc transitions
@@ -616,6 +714,204 @@ def test_webhook_events_malformed_payloads_and_serve_cli(gl_home, secrets_env, t
         mk.assert_called_once_with("127.0.0.1", 0)
         fake_srv.server_close.assert_called_once()
     assert webhooks.main(["help"]) == 2
+
+
+def _scan(home: Path, *rows: dict, orchestrator: bool | None = True) -> None:
+    """last.json with these rows, and (unless None) an orchestrator automation, enabled or not (poll_enabled)."""
+    (home / "last.json").write_text(json.dumps({"rows": list(rows)}))
+    if orchestrator is not None:
+        (home / "automations.json").write_text(json.dumps({"greenlight": {"schedule": "*/30 * * * *", "kind": "orchestrator",
+                                                                          "enabled": orchestrator}}))
+
+
+def test_poll_queues_a_workspace_whose_agent_stopped_working(gl_home, tmp_path):
+    """Any harness in any ADE: poll() diffs the ADE's agent states against its last run (first sight is never an edge),
+    and queues a workspace once its agent has stayed stopped `settle` s (default 120); one that resumes starts over."""
+    a, b, c, d = (_ws(tmp_path, n) for n in "abcd")
+    _scan(gl_home, *({"id": p, "path": p, "next": {"owner": "agent"}} for p in (a, b, c, d)))
+    stranger = _ws(tmp_path, "not-scanned")
+    first = {a: {"working"}, b: {"working", "done"}, c: {"done"}, d: {"working"}, stranger: {"working"}}
+    assert microtick.poll(first, now=1000) == []
+    stopped = {a: {"done"}, b: {"waiting", "done"}, c: {"working"}, d: {"done"}, stranger: {"done"}}
+    assert microtick.poll(stopped, now=1060) == []  # settling
+    assert microtick.poll(stopped | {d: {"working"}}, now=1120) == []  # d resumed: a pause, not the end
+    assert microtick.poll(stopped, now=1179) == []
+    assert sorted(microtick.poll(stopped, now=1180)) == [(a, "agent_done"), (b, "agent_waiting")]
+    assert {e["path"]: e["reasons"] for e in microtick.entries()} == {a: {"agent_done": 1}, b: {"agent_waiting": 1}}
+    assert microtick.poll(stopped, now=1239) == []  # once per edge; d's wait began again at 1180
+    assert microtick.poll(stopped, now=1300) == [(d, "agent_done")]
+
+
+def test_poll_forgets_agent_states_it_hasnt_read_for_ten_minutes(gl_home, tmp_path):
+    """Off, asleep or the ADE down: an agent that stopped long ago is first sight, not a burst of stale edges."""
+    a, b = _ws(tmp_path, "a"), _ws(tmp_path, "b")
+    _scan(gl_home, *({"id": p, "path": p, "next": {"owner": "agent"}} for p in (a, b)))
+    assert microtick.poll({a: {"working"}, b: {"working"}}, now=1000) == []
+    assert microtick.poll({a: {"done"}, b: {"working"}}, now=1060) == []  # a settling, b busy
+    gone = 1060 + microtick.POLL_FORGET + 1
+    assert microtick.poll({a: {"done"}, b: {"done"}}, now=gone) == []
+    assert microtick.poll({a: {"done"}, b: {"done"}}, now=gone + 600) == []  # never seen working since: nothing fires
+    assert microtick.poll({a: {"working"}}, now=5000) == []
+    with mock.patch.object(microtick, "_agent_states", return_value=None):
+        for t in range(5060, 5060 + microtick.POLL_FORGET + 120, 60):  # the ADE down for over ten minutes
+            assert microtick.poll(None, lambda r: None, now=t) == []
+    assert microtick.poll({a: {"done"}}, now=6000) == []
+    assert microtick.poll({a: {"done"}}, now=6200) == []
+    assert microtick.poll({a: {"working"}}, now=6260) == []  # still read at the normal pace: edges fire again
+    assert microtick.poll({a: {"done"}}, now=6320) == []
+    assert microtick.poll({a: {"done"}}, now=6440) == [(a, "agent_done")]
+
+
+def test_poll_keeps_its_last_states_when_the_ade_cannot_say(gl_home, tmp_path, monkeypatch):
+    a = _ws(tmp_path, "a")
+    _scan(gl_home, {"id": a, "path": a, "next": {"owner": "agent"}})
+    _config(gl_home, settle=0)
+    assert microtick.poll({a: {"working"}}) == []
+    real = microtick._agent_states
+    monkeypatch.setattr(microtick, "_agent_states", lambda: None)
+    assert microtick.poll() == []  # an ADE error isn't "stopped working"
+    assert microtick.poll({a: {"done"}}) == [(a, "agent_done")]
+    import greenlight
+    monkeypatch.setattr(greenlight, "orca", lambda *_: {"worktrees": [{"path": "/w", "agents": [{"state": "working"}, {}]}, {}]})
+    assert real() == {"/w": {"working", "None"}}
+
+    def down(*a):
+        raise RuntimeError("ADE down")
+    monkeypatch.setattr(greenlight, "orca", down)
+    assert real() is None
+
+
+def test_poll_cli_drains_even_when_the_poll_fails(gl_home, monkeypatch, capsys):
+    """auto.py leaves draining to `microtick.py poll`: a broken poll must not stop the step/verify micro-ticks."""
+    monkeypatch.setattr(microtick, "poll", mock.Mock(side_effect=RuntimeError("x")))
+    monkeypatch.setattr(microtick, "run_due", mock.Mock(return_value=[]))
+    assert microtick.main(["poll"]) == 0
+    microtick.run_due.assert_called_once()
+    assert json.loads(capsys.readouterr().out) == {"queued": [], "ran": []}
+
+
+def test_poll_queues_a_ci_row_once_its_pipeline_finishes(gl_home, tmp_path):
+    a, b = _ws(tmp_path, "a"), _ws(tmp_path, "b")
+    _scan(gl_home, {"id": a, "path": a, "next": {"owner": "ci"}}, {"id": b, "path": b, "next": {"owner": "agent"}})
+    heads: dict[str, str | None] = {a: None, b: "never-asked"}
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == []  # still running; b isn't waiting on CI
+    heads[a] = "sha1"
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == [(a, "ci")]
+    assert microtick.entries()[0]["due"] <= time.time()  # immediate: the poll drains it right after
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == []  # the same head never queues twice
+    heads[a] = "sha2"
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == [(a, "ci")]  # a new push's pipeline does
+    heads[a] = None
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == []  # re-run at the same head...
+    heads[a] = "sha2"
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == [(a, "ci")]  # ...queues again when it finishes
+    _scan(gl_home, {"id": a, "path": a, "next": {"owner": "agent"}})  # the tick moved on (e.g. a CI retry at sha2)
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == []
+    _scan(gl_home, {"id": a, "path": a, "next": {"owner": "ci"}})  # the retry ran and finished between two polls
+    assert microtick.poll({}, lambda r: heads[r["path"]]) == [(a, "ci")]
+
+    def boom(r):
+        raise RuntimeError("forge down")
+    assert microtick.poll({}, boom) == []
+
+
+def test_poll_off_and_ci_settled_per_forge(gl_home, tmp_path, monkeypatch):
+    a = _ws(tmp_path, "a")
+    _scan(gl_home, {"id": a, "path": a, "next": {"owner": "ci"}})
+    _config(gl_home, poll=False)
+    assert microtick.poll({}, lambda r: "sha") == []
+    import greenlight
+    gh = {"headRefOid": "h1", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}, {"state": "SUCCESS"}]}
+    monkeypatch.setattr(greenlight, "gh", lambda *a: gh)
+    row = {"project": "o/r", "forge": "github", "mr": {"iid": 7}}
+    assert microtick.ci_settled(row) == "h1"  # finished, whatever the result
+    gh["statusCheckRollup"].append({"status": "IN_PROGRESS", "conclusion": "SUCCESS", "completedAt": "2026-12-07T23:00:35Z"})
+    assert microtick.ci_settled(row) == "h1"  # GitHub can leave status IN_PROGRESS once conclusion is set
+    gh["statusCheckRollup"].append({"status": "IN_PROGRESS", "conclusion": ""})
+    assert microtick.ci_settled(row) is None
+    gh["statusCheckRollup"][-1] = {"status": "IN_PROGRESS"}
+    assert microtick.ci_settled(row) is None
+    gh["statusCheckRollup"] = [{"state": "PENDING"}]
+    assert microtick.ci_settled(row) is None
+    gh["statusCheckRollup"] = []
+    assert microtick.ci_settled(row) is None  # no checks yet
+    gl = {"sha": "g1", "head_pipeline": {"status": "running"}}
+    monkeypatch.setattr(greenlight, "gl", lambda path: gl)
+    monkeypatch.setattr(greenlight, "pid", lambda project: "1")
+    row = {"project": "g/r", "forge": "gitlab", "mr": {"iid": 3}}
+    assert microtick.ci_settled(row) is None
+    gl["head_pipeline"]["status"] = "failed"
+    assert microtick.ci_settled(row) == "g1"
+    assert microtick.ci_settled({"project": "g/r", "mr": {}}) is None
+
+
+def test_a_stale_plan_and_an_answer_queue_a_micro_tick(gl_home, tmp_path):
+    import decisions
+    ws = _ws(tmp_path)
+    row = {"id": "wid", "path": ws, "name": "w", "card": "w", "next": {"step": "ci_green", "owner": "agent"}}
+    for result, reason in ((["left w: MR head or lifecycle step changed since scan"], "stale"),
+                           (["left w: a new MR opened since scan; dispatch needs a fresh plan"], "stale"),
+                           (["left w: the goal changed since the scan"], "stale"),  # guard_merge's wording
+                           (["left w: a linked workspace goal changed during final check"], "stale"),
+                           (["left w: an agent started or is waiting since scan"], None),
+                           (["left w: workspace gone since the scan"], None)):
+        for f in (gl_home / "microticks").glob("*.json"):
+            f.unlink()
+        with mock.patch.object(orchestrate, "act_one", return_value=result):
+            orchestrate.act([row], {}, [{"do": "dispatch", "id": "wid", "ws": "w", "sig": "s"}])
+        assert [list(e["reasons"]) for e in microtick.entries()] == ([[reason]] if reason else []), result
+    for i in range(microtick.CHAIN_MAX):  # capped like "step"
+        microtick.enqueue(ws, "stale", now=2000.0 + i)
+    assert microtick.enqueue(ws, "stale", now=2100.0) is None
+    for f in (gl_home / "microticks").glob("*.json"):
+        f.unlink()
+    _scan(gl_home, row, orchestrator=False)  # greenlight turned off: an answer waits like everything else
+    rec = decisions.record("w: greenlight won't continue on its own", "ping", ws=["wid"], infer_ws=False)
+    decisions.settle(rec, "dispatch again", "inbox")
+    assert microtick.entries() == []
+    _scan(gl_home, row)
+    decisions.settle(rec, "dispatch again", "inbox")
+    assert [(e["path"], list(e["reasons"])) for e in microtick.entries()] == [(ws, ["answer"])]
+    assert microtick.entries()[0]["chain"] == 0
+    for i in range(microtick.CHAIN_MAX):  # greenlight answering itself doesn't reset the step/stale cap...
+        microtick.enqueue(ws, "step", now=3000.0 + i)
+    decisions.settle(rec, "dispatch again", "auto")
+    assert microtick.entries()[0]["reasons"].get("auto_answer") is None  # ...it is capped with them
+    assert microtick.enqueue(ws, "step", now=3100.0) is None
+    decisions.settle(rec, "dispatch again", "chat")  # the user's own answer is a real trigger
+    assert microtick.entries()[0]["reasons"]["answer"] == 2
+    _config(gl_home, poll=False)  # "poll": false is the poll's switch only
+    decisions.settle(rec, "dispatch again", "chat")
+    assert microtick.entries()[0]["reasons"]["answer"] == 3
+
+
+def test_a_ci_retry_queues_a_micro_tick(gl_home, tmp_path):
+    """The re-run's own scan shows it running, so the row is `ci`-owned and the poll sees it finish."""
+    ws = _ws(tmp_path)
+    row = {"id": "wid", "path": ws, "name": "w", "card": "w", "next": {"step": "ci_green", "owner": "agent"}}
+    _scan(gl_home, row | {"next": {"owner": "ci"}})
+    assert microtick.poll({}, lambda r: "sha1") == [(ws, "ci")]
+    with mock.patch.object(orchestrate, "act_one", return_value=["ci-retried w: unit (flake)"]):
+        orchestrate.act([row], {}, [{"do": "ci_retry", "id": "wid", "ws": "w", "sig": "s"}])
+    assert sorted(list(e["reasons"]) for e in microtick.entries()) == [["ci", "step"]]
+    # a watcher's micro-tick rescanned it `ci`-owned and the re-run finished before any poll saw it running
+    assert microtick.poll({}, lambda r: "sha1") == [(ws, "ci")]
+    before = microtick._read(".poll")
+    microtick.forget_ci(None)
+    microtick.forget_ci("/not/polled")
+    assert microtick._read(".poll") == before and before["ci"] == {ws: "sha1"}
+
+
+def test_every_stale_scan_message_in_orchestrate_is_classified():
+    """A reworded "left …" reason must not silently stop re-queueing: every message about the scan going stale either
+    matches orchestrate.STALE or is one of the deliberate exceptions."""
+    src = Path(orchestrate.__file__).read_text(encoding="utf-8")
+    msgs = set(re.findall(r'"([^"\n(]*(?:since (?:the )?scan|during final check)[^"\n]*)"', src))  # "(": STALE itself
+    assert len(msgs) >= 12, msgs
+    unmatched = {m for m in msgs if not orchestrate.STALE.search(m)}
+    assert unmatched == {"left full send since the scan: the merge is the user's again", "workspace gone since the scan",
+                         "dispatch failed on {name}: workspace gone since scan",
+                         "left {name}: an agent started or is waiting since scan"}, unmatched
 
 
 def test_run_tick_timeout_kills_a_child_in_its_own_session(tmp_path, monkeypatch):

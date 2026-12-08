@@ -187,6 +187,14 @@ def backfilled_goal(worktree_id, mr_ref, goal, repo=None, forge=None):
 
 def settle(r, text, via):
     r.update(answer=text, answered=int(time.time()), answer_via=via, choice=choice(r["options"], text), closed=None)
+    with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
+        import microtick  # noqa: PLC0415 - stdlib + diag only, like this module
+        if not microtick.orchestrator_enabled():
+            return
+        ids = {w.get("worktree_id") for w in [r, *(r.get("workspaces") or [])]} - {None}
+        for row in rows():
+            if row.get("id") in ids and row.get("path"):  # greenlight answering itself counts toward CHAIN_MAX
+                microtick.enqueue(row["path"], "auto_answer" if via == "auto" else "answer", blocking=False)
 
 
 def heard(message, chat=None):
