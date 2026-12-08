@@ -1576,7 +1576,7 @@ function turnEnded(p){
 function turnRead(o){
   const p = [...panes.values()].find(p => p.session === o?.session);
   if (!p?.askT) return; clearTimeout(p.askT); p.askT = 0;
-  if (p.st !== "idle" || o.state === "working") return;  // it went back to work meanwhile
+  if (p.st !== "idle" || o.state === "working" || o.state === "gone") return;  // back at work or session closed meanwhile
   const [what, why] = TURN[o.state] || TURN.finished;
   ping(p, what === "finished" ? doneMsg(p) : what, paneTitle(p), why); if (!editing) render();
 }

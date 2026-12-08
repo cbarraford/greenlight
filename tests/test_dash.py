@@ -1141,6 +1141,14 @@ for _argv, _want in ((["dash.py", "turn", "mc-done"], {"session": "mc-done", "st
         dash.main()
     _got = json.loads(_turn_out.getvalue())
     assert {k: _got[k] for k in _want} == _want, _got
+for _gone_err in ("tmux capture-pane: can't find session: mc-gone", "tmux capture-pane: can't find pane: %9"):
+    _turn_out = _io.StringIO()
+    with mock.patch.object(sys, "argv", ["dash.py", "turn", "mc-gone"]), mock.patch.object(sys, "stdout", _turn_out), \
+         mock.patch.object(dash, "oops") as _gone_oops, \
+         mock.patch.object(ade_basement, "tmux", side_effect=RuntimeError(_gone_err)):
+        dash.main()
+    assert json.loads(_turn_out.getvalue()) == {"session": "mc-gone", "state": "gone", "prob": 1.0}
+    assert _gone_oops.call_count == 0
 with mock.patch.object(sys, "argv", ["dash.py", "turn", "bad;session"]), mock.patch.object(sys, "stdout", _io.StringIO()):
     try:
         dash.main()
