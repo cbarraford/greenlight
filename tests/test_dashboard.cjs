@@ -1250,7 +1250,12 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
       await p2.mouse.wheel(0, 120); await p2.waitForTimeout(30);  // the user's wheel, down to the oldest move
     }
     assert.ok(await p2.evaluate(() => { const pb = document.querySelector(".fspb"), b = pb.getBoundingClientRect(), l = [...document.querySelectorAll(".fspb .fse")].pop().getBoundingClientRect(); return pb.scrollTop > 0 && l.bottom <= b.bottom + 1 && l.top >= b.top }), "the wheel can't reach the oldest move");
-    const wheeled = await p2.evaluate(() => document.querySelector(".fspb").scrollTop);
+    const wheeled = await p2.evaluate(() => new Promise(r => {  // once the wheel's scroll has landed: WebKit can still be a pixel short of the bottom here, and the fold then keeps where it lands (#451)
+      const pb = document.querySelector(".fspb"); let last = pb.scrollTop, since = performance.now(), frames = 0;
+      const f = () => { const t = pb.scrollTop, now = performance.now(); if (t !== last) { last = t; since = now; frames = 0 } else frames++;
+        if (frames >= 3 && now - since >= 100) r(t); else requestAnimationFrame(f) };
+      requestAnimationFrame(f);
+    }));
     await p2.click(tog); await p2.click(tog);  // fold and open it again by mouse: back where the wheel left it
     assert.equal(await p2.evaluate(() => document.querySelector(".fspb").scrollTop), wheeled, "folding lost the wheel's place");
     await p2.evaluate(([s, w]) => mc.update({...s, ts: w, pucks: s.pucks.map(p => ({...p, sig: p.sig + "w"}))}), [s, 521]);
