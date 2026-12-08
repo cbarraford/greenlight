@@ -896,8 +896,10 @@ def test_a_ci_retry_queues_a_micro_tick(gl_home, tmp_path):
     assert sorted(list(e["reasons"]) for e in microtick.entries()) == [["ci", "step"]]
     # a watcher's micro-tick rescanned it `ci`-owned and the re-run finished before any poll saw it running
     assert microtick.poll({}, lambda r: "sha1") == [(ws, "ci")]
+    before = microtick._read(".poll")
     microtick.forget_ci(None)
     microtick.forget_ci("/not/polled")
+    assert microtick._read(".poll") == before and before["ci"] == {ws: "sha1"}
 
 
 def test_every_stale_scan_message_in_orchestrate_is_classified():

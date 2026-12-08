@@ -182,13 +182,12 @@ def reply(engine, raw):
 
 def orchestrator(a, log):
     """orchestrate.py tick, logged like an agent run."""
-    nonce = uuid.uuid4().hex
+    nonce, secs = uuid.uuid4().hex, int(a.get("timeout") or 30) * 60
     p = subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "orchestrate.py"), "tick"], text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                         env={**os.environ, "GREENLIGHT_TICK_NONCE": nonce,
-                              "GREENLIGHT_TICK_TIMEOUT": str(int(a.get("timeout") or 30) * 60)})  # microtick.lock_wait
+                         env={**os.environ, "GREENLIGHT_TICK_NONCE": nonce, "GREENLIGHT_TICK_TIMEOUT": str(secs)})  # lock_wait
     try:
-        out, _ = p.communicate(timeout=int(a.get("timeout") or 30) * 60)
+        out, _ = p.communicate(timeout=secs)
         code = p.returncode
     except subprocess.TimeoutExpired:
         kill_process_tree(p.pid, nonce=nonce)

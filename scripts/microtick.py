@@ -26,8 +26,8 @@ or the tick exits 75 because it was, the entry stays queued and is retried `retr
 config.json "microticks": {"local": false, "poll": true, "settle": 120, "debounce": 8, "max_wait": 60, "cooldown": 30,
                            "retry": 10, "timeout": 900, "lock_wait": 600, "webhooks": {...}}   (webhooks: see webhooks.py)
 "local" turns on pane_log.py's triggers, "poll": false turns off poll(); enqueue() itself always queues (a webhook is
-its own opt-in). "lock_wait": how long a scheduled tick waits
-for a running micro-tick (orchestrate.take_tick_lock) before skipping to the next schedule.
+its own opt-in). "lock_wait": how long a scheduled tick waits for a running micro-tick (orchestrate.take_tick_lock, at
+most a third of its automation's timeout) before skipping to the next schedule.
 """
 from __future__ import annotations
 
@@ -475,8 +475,8 @@ def forget_ci(path: str | None) -> None:
     must queue again even if no poll saw it running (a watcher's micro-tick can rescan it `ci`-owned first)."""
     if not path:
         return
-    with _locked("poll") as got:
-        prev = _read(".poll") if got else {}
+    with _locked("poll"):
+        prev = _read(".poll")
         if path in (prev.get("ci") or {}):
             prev["ci"].pop(path)
             _write(".poll", prev)

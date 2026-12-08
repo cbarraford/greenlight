@@ -74,7 +74,7 @@ a scanned workspace's agent stops working (any harness, any ADE; once it has sta
 default 120, so a pause isn't taken for the end) or a pipeline it was waiting on finishes, then drains the queue.
 Answering one of greenlight's questions queues one too, and so does a step or dispatch the orchestrator left because
 its scan went stale, or a CI retry it started. A scheduled tick that finds a micro-tick running waits for it (up to
-`lock_wait` seconds, default 600) instead of skipping. Set `"microticks": {"poll": false}` in `config.json` to turn
+`lock_wait` seconds, default 600, and at most a third of the automation's timeout) instead of skipping. Set `"microticks": {"poll": false}` in `config.json` to turn
 the poll off. Set `"microticks": {"local": true}` to also
 queue one the moment a local agent pane goes from working to done or waiting, or exits, and run `auto.py watch` to
 drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown. Forge CI and review events

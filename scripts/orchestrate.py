@@ -1949,11 +1949,9 @@ STALE = re.compile(r"(changed|opened) (since (the )?scan|during final check)")
 
 
 def _skill_version():
-    """The skill's VERSION file (update.py deploy rewrites it when it copies a new version over this one), or ""."""
-    try:
-        return (HERE.parent / "VERSION").read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
+    """The skill's VERSION, as update.py deploy writes it when it copies a new version over this one."""
+    import update  # noqa: PLC0415 - stdlib + diag
+    return update.version_info(HERE.parent)["version"]
 
 
 STARTED_AS = _skill_version()  # the code this process imported
@@ -2321,7 +2319,7 @@ def _act_ci_retry(r, name, a):
     if not all(cmds):
         return [f"left {name}: a failed job has no retryable id"]
     ws_state.record_ci_retry(key, keys)
-    done = []
+    done, rerun = [], []
     for j, cmd in zip(a["jobs"], cmds):
         try:
             greenlight.run(cmd, timeout=60)
@@ -2329,6 +2327,10 @@ def _act_ci_retry(r, name, a):
             done.append(f"FAILED CI retry of {j['name']} on {name}: {str(e)[:120]}")
             continue
         done.append(f"ci-retried {name}: {j['name']} ({a['why']})")
+        rerun.append(ci_intel.job_ref(j)[1])
+    if rerun:
+        with contextlib.suppress(Exception):
+            ws_state.record_ci_rerun(key, rerun)
     log({"ws": name, "mr": ref_of(r), "did": "ci-retry", "step": "ci_green", "jobs": [j["name"] for j in a["jobs"]],
          "sigs": [j.get("sig") for j in a["jobs"]], "why": a["why"], "sha": a["sha"]})
     with contextlib.suppress(Exception):

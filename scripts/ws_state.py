@@ -270,10 +270,17 @@ def record_ci_retry(name, keys):
         for k in keys:
             tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
         c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
-        c["ci_retried"] = {"sha": str(keys[0]).split(":", 1)[0] if keys else "", "at": int(time.time())}  # ci_intel.gate
-                                                                                    # (the key's sha is its first 12)
         save(c)
         return {k: c["ci_retries"][k] for k in keys}
+
+
+def record_ci_rerun(name, job_ids):
+    """The forge accepted a retry of these job ids just now (ci_intel.gate: a scan that still shows them failed is the
+    forge catching up, not the re-run failing; a re-run gets new ids)."""
+    with lock():
+        c = load(name)
+        c["ci_retried"] = {"jobs": [str(j) for j in job_ids], "at": int(time.time())}
+        save(c)
 
 
 def merge(*lists):
