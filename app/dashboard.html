@@ -595,6 +595,7 @@ main.fsmode{overflow:hidden}
 .fstog .ic{flex-shrink:0;color:var(--ds-fg-muted)} .fstog span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fsph .muted{flex:1;min-width:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fsask{display:flex;gap:var(--sp-2);padding:var(--sp-3);border-radius:var(--ds-radius-md);background:var(--ds-status-needs-bg);font:var(--ds-type-body-copy);color:var(--ds-fg-default);overflow-wrap:anywhere}  /* a banner (§10.21) */
+.fsans{flex-shrink:0}  /* its agent's question, answered here: it scrolls with the log under it */
 .fsask .ic{flex-shrink:0;margin-top:2px;color:var(--ds-status-needs-fg)}
 .fsstat{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3) var(--sp-5)}  /* the stats and the filter share a row; narrow, the filter wraps under */
 .fstiles{flex:1 1 320px;max-width:560px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2)}
@@ -1875,7 +1876,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
   const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : short(said || "Working", 160);
   const {n, i} = stepsOf(p), t0 = crash ? null : agentSince(p), title = String(mr.title || p.goal || p.name).replace(/^Draft:\s*/i, ""), steps = p.steps || [];
-  const q = String(a.last || "").trim().replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
+  const q = agentAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
   const curName = curKey ? (STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
@@ -2285,7 +2286,7 @@ function listRow(p){
       h("div", {class:"t"}, h("b", {title: mrTitle(p)}, mrTitle(p)), mr.draft ? h("span", {class:"ltag"}, "Draft") : null,
         stepTag(p) ? h("span", {class:"ltag"}, stepTag(p)) : null),
       h("div", {class:"lmeta"}, h("span", {class:"mono", title: p.name}, p.name), ...[mr.iid && mrRef(mr), p.project, mr.author].filter(Boolean).flatMap(x => [h("span", {}, "·"), h("span", {}, x)])),
-      (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && p.agent.last ? short(p.agent.last, 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
+      (w => w ? h("div", {class:"lwhy", title: w, style: mine ? `color:${c("--text")}` : null}, w) : null)(p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p))),  // waiting on others: the Agent column already says on whom; a waiting agent: its own question, as the overview says it
     h("div", {class:"lcyc"},
       steps.length ? h("div", {class:"lsegs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {style: k < i ? `background:${c("--green")}` : k === i ? `background:${col}` : null}))) : null,
       h("div", {}, h("span", {}, STEP_NAMES[p.step] || p.step || ""), steps.length ? h("span", {class:"muted"}, `Step ${Math.min(i + 1, n)} of ${n}`) : null)),
@@ -2402,7 +2403,7 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
   return p.state === "queued" ? ["queued", "queued", "Queued"] : ["waiting", "waiting", "Waiting"];
 }
 function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's latest move, else what the scan says
-  if (asking(p) && p.agent.last) return short(p.agent.last, 200);
+  if (asking(p)) return short(agentAsk(p) || p.why, 200);
   if (p.asked) return short(p.why, 200);
   const e = newest(arr(p.activity))[0];
   return short(e ? e.summary || e.kind : sayOf(p), 200);
@@ -2476,13 +2477,14 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
   const acts = arr(p.activity).filter(e => e && typeof e === "object"), of = k => acts.filter(e => e.kind === k);
   const since = num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 - num(p.full_send_since)) / 3600) : "";
   const meta = [fsWhere(p), since === "now" ? "in full send since just now" : since ? `in full send for ${since}` : "in full send"].filter(Boolean).join(" · ");
-  const ask = asking(p) && p.agent.last ? p.agent.last : p.asked ? p.why : "";
+  const ask = !asking(p) && p.asked ? p.why : "";  // Chief's own question; its agent's comes in full, with its answers, below
   const tile = (k, v) => h("div", {class: "fstile"}, h("span", {class: "v"}, v), h("span", {class: "k"}, k));
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all";
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
       h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false)}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))], [
     ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
+    asking(p) && ui.answering !== p.name ? h("section", {class: "needs fsans"}, answerBox(p, true)) : null,  // the sheet, open on it, is the one box
       h("div", {class: "fsstat"}, h("div", {class: "fstiles"}, tile("Agents working", dur(of("agent_done").reduce((n, e) => n + num(e.secs), 0))), tile("Agent runs", String(of("dispatch").length)),
           tile("Chief's calls", String(of("decided").length)), tile("Retries", String(of("attempt").length))),
         h("div", {class: "fsfilt"}, h("div", {class: "seg", role: "group", "aria-label": "Show"}, Object.entries(FS_FILTER).map(([k, [t]]) =>
@@ -2701,7 +2703,7 @@ function activity(r){
 function renderPage(main){
   const p = ui.snap.pucks.find(x => x.name === ui.page.name);
   if (!p) { main.append(h("div", {class:"empty"}, "This workspace was deleted or archived.")); return }
-  const r = ui.page.resp, ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = (st === "needs" && p.agent.state === "waiting") || (p.agent.state === "done" && chatOn(p)), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
+  const r = ui.page.resp, ml = (r && r.facts.mr_live) || {}, st = p.asked ? p.was : p.state, wait = asking(p), box = wait || chatOn(p), mr = p.mr || {};  // box: a chat shows while the agent replies
   const t = mrTitle(p), m = t.match(/^(\w+(?:\([^)]*\))?!?):\s+(.+)$/);
   const pill = wait ? ["Needs you", "wait"] : st === "crashed" ? ["Crashed", "red"] : st === "done" ? ["Done", "green"]
     : p.agent.state === "working" ? [DOING[p.step] || STEP_NAMES[p.step] || p.step, "blue"] : [STATE[st].label, st === "raised" ? "yellow" : st === "quiet" ? "purple" : "blue"];
@@ -2905,11 +2907,12 @@ function grow(t){ t.style.height = ""; if (t.scrollHeight > t.clientHeight) t.st
 function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.chat.tried) && Date.now() - st.chat.at < CHAT_KEEP) }  // a message went in (or was tried: its picker may be gone), within CHAT_KEEP of your last word or a reply that ended its turn
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
+function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
 function askState(p){
   const a = p.agent, st = ui.ask[p.name], key = [a.state, a.since, a.last].join("|");  // since: an agent can ask again with no text in between
   if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending))) {  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
+  if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending) || (st.err && !st.loading && Date.now() - (st.errAt || 0) > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
     ui.ask[p.name] = {key, loading: true, resp: null, draft: st ? st.draft : "", chat};
     post({cmd: "ask", name: p.name});  // a reply too: the stream cuts the agent's message to 400 characters
@@ -2922,6 +2925,7 @@ function askState(p){
    discuss it, not a refusal; at a prompt it's a plain message. Its replies end its turn at its prompt, so a chat goes on through
    "done" as well as "waiting" (chatOn). You answer by choosing an option when the agent asks again, or by just saying it.
    Choosing an option, End chat, a permission prompt, the agent crashing, or a long stretch of work (CHAT_KEEP) ends the chat. */
+const ASK_RETRY = 20000;  // ms before a failed question fetch tries again
 const CHAT_KEEP = 10 * 60000, CHAT_MAX = 12;  // ms a chat lasts after your last message, keystroke or its reply (a task you answered in words that runs longer doesn't come back as a reply); entries kept
 function sendAnswer(name, text, said, batch, shown){  // said: in a chat, the agent's messages this one replies to; batch: every question of a picker at once; shown: what to call it (an option's label, not its key)
   const st = ui.ask[name];
@@ -3071,7 +3075,7 @@ function answerBox(p, onPage){
   if (!open) return h("div", {class:"ast"}, st.sent ? "Sent. The agent is back to work." : p.state === "needs" && (p.action || p.why)  // a request with no question: say what it is
     ? `Nothing to answer: ${short(p.action || p.why, 200).replace(/\.$/, "")}. Open the workspace to act on it.` : "The agent isn't waiting on you any more.");
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
-  const q = String(rs.question || a.last || "").trim(), ag = agentMeta(a.type);
+  const q = String(rs.question || agentAsk(p)).trim(), ag = agentMeta(a.type);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
   const said = talking && !fresh && menu && String(rs.said || "").trim(), heard = arr(st.chat && st.chat.thread).filter(e => e.who === "agent").map(e => e.text);
   const more = said && said !== q && !heard.includes(said) ? [{who: "agent", text: said}] : [];  // asked again: its reply came before the picker
@@ -5078,7 +5082,7 @@ function dqAgentItem(p){
   const a = p.agent, on = ui.dq.open && dqSel() === "w:" + p.name, st = on ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p.name);  // its suggested replies, now that it's the one shown
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
-    text: String(rs.question || a.last || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
+    text: String(rs.question || agentAsk(p) || "Waiting on you."), meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p.name, menu ? o.key : o.label)})),
     reply: t => sendAnswer(p.name, t)};
 }
@@ -5558,7 +5562,7 @@ window.mc = {
       if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};
       return render();
     }
-    st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null;
+    st.loading = false; st.resp = r.error ? null : r; st.err = r.error || null; st.errAt = r.error ? Date.now() : 0;
     st.wantSug = !!r.suggest && !r.error;  // a model call: only once it's on screen (render), never for a prefetch
     if (r.kind === "menu" && !r.chat) st.chat = null;  // a permission prompt, not its question asked again: the chat is over
     render();

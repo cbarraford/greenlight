@@ -1541,6 +1541,21 @@ test("full send: Chief's own question (a ping, its agent not waiting) badges the
   await page.click("#main .abox .pchips button:has-text('Rebase')");
   assert.deepEqual(await posts(page, "answerPing"), [{cmd: "answerPing", id: "q1", text: "Rebase"}]);
 });
+test("full send: its agent's question shows in the row with no last words, and its log answers it beside the row", async page => {
+  const s = fsSnap(), q = "Which colour theme should the demo page use?";
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  assert.equal(await page.textContent(".fsrow[data-fs='plan-c'] .fsnow"), q, "the row shows Chief's latest move, not its question");
+  await page.click(".fsrow[data-fs='plan-c'] .fsws");
+  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+  assert.ok((await posts(page, "ask")).some(m => m.name === "plan-c"), "its question wasn't fetched");
+  await page.evaluate(q => mc.asked({name: "plan-c", kind: "menu", question: q, options: [{key: "1", label: "Light"}, {key: "2", label: "Dark"}]}), q);
+  assert.deepEqual(await page.$$eval(".fslog .fsans .aopts button", es => es.map(e => /Light|Dark/.exec(e.textContent)?.[0])), ["Light", "Dark"]);
+  assert.match(await page.textContent(".fslog .fsans .aq"), /Which colour theme/);
+  assert.equal(await page.locator(".fslog .fsask").count(), 0, "the question shows twice");
+  await page.click("#fsans-plan-c");  // Answer still opens the sheet: then it's the one box, never two with the same ids
+  assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
+});
 test("full send: the workspace page's toggle hands it to Chief and back from the keyboard", async page => {
   await page.focus(".cell[data-name='plan-b']"); await page.keyboard.press("Enter");
   await page.waitForSelector("#wp-fullsend");

@@ -1,0 +1,165 @@
+"""What an agent asks you reaches the app: Claude's AskUserQuestion picker and plan approval (screens captured from a real
+Claude Code TUI, with the demo's text), its question read from the transcript, and a reply that ends its turn on a question."""
+import atexit
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+if not os.environ.get("GREENLIGHT_HOME"):
+    _tmp_home = tempfile.mkdtemp(prefix="gl-question-tests-")
+    os.environ["GREENLIGHT_HOME"] = _tmp_home
+    atexit.register(shutil.rmtree, _tmp_home, True)
+os.environ.setdefault("GREENLIGHT_ME", "octo")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import ade_basement  # noqa: E402
+import ade_common  # noqa: E402
+import dash  # noqa: E402
+import greenlight  # noqa: E402
+
+RULE = "─" * 60
+ASK = [RULE, " ☐ Colour theme", "Which colour theme should the demo page use?",
+       "❯ 1. Light & minimal", "     A clean white background with dark grey text and a single blue accent colour.",
+       "  2. Dark mode", "     A deep charcoal background with soft off-white text and a vivid teal accent.",
+       "  3. Warm earth", "     Cream and sand tones with terracotta and olive accents for a friendly feel.",
+       "  4. Bold vibrant", "     High-contrast saturated colours such as magenta, yellow and electric blue.",
+       "  5. Type something.", RULE, "  6. Chat about this", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+ASK2 = [RULE, "←  ☐ Font size  ☐ Page width  ✔ Submit  →", "What font size should the demo page use?",
+        "❯ 1. Small (14px)", "     A compact body size that fits more text on screen.",
+        "  2. Medium (16px)", "     The standard web body size.", "  3. Large (18px)", "     A bigger body size.",
+        "  4. Type something.", RULE, "  5. Chat about this", "Enter to select · Tab/Arrow keys to navigate · Esc to cancel"]
+PLAN = ["  " + RULE, "   Ready to code?", "   Here is Claude's plan:", "  " + "╌" * 60, "   Plan: Add README.md", "   Steps",
+        "   1. Create README.md in the repo root with a single line.", "   2. Verify the file exists.", "   3. Commit and open a PR.",
+        "  " + "╌" * 60, "  " + RULE, "   Claude has written up a plan and is ready to execute. Would you like to proceed?",
+        "   ❯ 1. Yes, and use auto mode", "     2. Yes, manually approve edits", "     3. Tell Claude what to change",
+        "        shift+tab to approve with this feedback", "   ctrl+g to edit in Nvim · ~/.claude/plans/plan.md"]
+QS = [{"question": "Which colour theme should the demo page use?", "header": "Colour theme", "options": []}]
+
+
+def test_real_pickers_read_as_waiting_with_their_question():
+    for screen in (ASK, ASK2, PLAN):
+        assert ade_basement.state("✳ Demo page colour theme", screen, "claude") == "waiting"
+    tall = ASK[:4] + ["     a description that wraps", "     onto a second row"] * 4 + ASK[4:]  # 4 options, 2-row descriptions
+    assert ade_basement.state("✳ Demo", tall, "claude") == "waiting"
+    assert dash.picker(ASK)[0] == "Which colour theme should the demo page use?"  # bare, as Claude Code draws it now
+    assert dash.picker(ASK2)[0] == "What font size should the demo page use?"  # under the tab bar
+    assert ade_common.prompt_ask(ASK) is None  # a picker isn't a known permission prompt: its words come from the transcript
+
+
+def test_plan_approval_is_a_known_prompt():
+    ask = ade_common.prompt_ask(PLAN)
+    assert ask == {"agent": "claude", "kind": "plan", "cmd": "",
+                   "text": "Claude has written up a plan and is ready to execute. Would you like to proceed?"}
+    assert greenlight.prompt_text({"asking": ask}).endswith("Would you like to proceed?")
+
+
+def _transcript(home, path, *entries):
+    d = home / "projects" / path.replace("/", "-")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "s.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
+
+
+def _asked(tid="q1", qs=QS):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": "One thing first."},
+                                                         {"type": "tool_use", "id": tid, "name": "AskUserQuestion", "input": {"questions": qs}}]}}
+
+
+def _said(text):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def test_claude_turn_reads_the_pending_question_and_last_reply(tmp_path):
+    with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(tmp_path)}):
+        _transcript(tmp_path, "/w/a", _said("Done with step one."), _asked())
+        pend, said = ade_common.claude_turn("/w/a")
+        assert pend["input"]["questions"] == QS and said == "One thing first."
+        assert ade_common.claude_ask("/w/a", ASK) == {"agent": "claude", "kind": "question", "cmd": "",
+                                                      "text": "Which colour theme should the demo page use?"}
+        assert ade_common.claude_ask("/w/a", PLAN) is None  # its question isn't the one on screen: never stands in
+        _transcript(tmp_path, "/w/b", _asked("q2", QS + [{"question": "Page width?"}]))
+        assert ade_common.claude_ask("/w/b", ASK2)["text"].endswith("(+1 more)")  # the tab bar proves the picker
+        answered = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "q1", "content": "Dark"}]}}
+        _transcript(tmp_path, "/w/c", _asked(), answered, _said("Dark it is. Should I also restyle the footer?"))
+        assert ade_common.claude_turn("/w/c") == (None, "Dark it is. Should I also restyle the footer?")
+        typed = {"type": "user", "message": {"content": "now do the header"}}
+        meta = {"type": "user", "isMeta": True, "message": {"content": [{"type": "text", "text": "<reminder>"}]}}
+        _transcript(tmp_path, "/w/d", _said("Old reply."), meta)
+        assert ade_common.claude_turn("/w/d")[1] == "Old reply."  # a harness note isn't you
+        _transcript(tmp_path, "/w/e", _said("Old reply."), typed)
+        assert ade_common.claude_turn("/w/e")[1] == ""  # your new prompt: that reply no longer stands
+        assert ade_common.claude_turn("/w/none") == (None, "")
+
+
+def test_native_listing_carries_the_picker_question_and_reply(tmp_path):
+    pane = {"handle": "%9", "session": "mc-a", "cwd": "/w/a", "title": "✳ Demo page colour theme", "at": "0", "cmd": "claude"}
+    with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(tmp_path)}):
+        _transcript(tmp_path, "/w/a", _asked())
+        with mock.patch.object(ade_basement, "screen", return_value=ASK):
+            kind, s, ask = ade_basement._pane_agent(pane, "/w/a")
+        assert (kind, s, ask["text"]) == ("claude", "waiting", "Which colour theme should the demo page use?")
+        assert dash.state_of({"agent": {"state": s, "asking": ask}, "next": {"step": "x", "owner": "me", "action": ""}})[1] \
+            == "agent is waiting on your answer: Which colour theme should the demo page use?"
+        with mock.patch.object(ade_basement, "screen", return_value=PLAN):
+            assert ade_basement._pane_agent(pane, "/w/a")[2]["kind"] == "plan"  # the screen's own prompt wins
+
+
+def _ws(said, owner="agent"):
+    return {"id": "w", "agent": {"state": "done", "type": "claude", "pane_key": "basement:%9", "last": said[-400:], "said": said},
+            "next": {"step": "reviewed", "owner": owner, "action": "run the reviews"}}
+
+
+ENDS_ON_ASK = "Verified: 2 defects.\n\nRecord it as pass with defect 1 as minor? Or tell me to record fail first."
+
+
+def test_scan_holds_a_reply_that_asks_you():
+    with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.92, "provider": "haiku"}) as d, \
+            mock.patch.object(greenlight, "remember_ask") as rem:
+        ws = _ws(ENDS_ON_ASK, owner="greenlight")
+        greenlight.agent_overlay(ws, {})
+    assert d.call_count == 1 and ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me"
+    assert ws["agent"]["asking"]["kind"] == "reply" and ws["agent"]["asking"]["said_h"] == ade_common.said_hash(ENDS_ON_ASK)
+    assert ws["next"]["action"].startswith("agent is waiting on you: Record it as pass")
+    rem.assert_called_once_with("w", "Record it as pass with defect 1 as minor? Or tell me to record fail first.")
+    with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.9, "provider": "haiku"}):
+        assert greenlight.reply_ask({"said": "Fixed it.\n\n**Needs you:** a reset drops 451 commits, so it's your call.\n\nI saved a memory note."}) \
+            == "**Needs you:** a reset drops 451 commits, so it's your call."  # the asking paragraph, not the sign-off after it
+    for said, prob, provider in ((ENDS_ON_ASK, 0.2, "haiku"), (ENDS_ON_ASK, 0.99, "local"), ("All done. Merged.", 0.99, "haiku")):
+        with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": prob, "provider": provider}) as d, \
+                mock.patch.object(greenlight, "remember_ask"):
+            ws = _ws(said)
+            greenlight.agent_overlay(ws, {})
+        assert ws["agent"]["state"] == "done" and "asking" not in ws["agent"], (said, prob, provider)
+    assert d.call_count == 0  # a reply with no ask in it costs no model call
+
+
+def test_dashboard_keeps_a_reply_ask_until_the_agent_says_more():
+    reply = {"agent": "claude", "kind": "reply", "text": "Record it as pass?", "cmd": "", "said_h": ade_common.said_hash(ENDS_ON_ASK)}
+    row = {"state": "done"}
+    dash.hold_reply(row, reply, {"state": "done", "said": ENDS_ON_ASK})
+    assert row == {"state": "waiting", "asking": reply}
+    for live in ({"state": "done", "said": "Recorded pass."}, {"state": "working", "said": ENDS_ON_ASK}, None):
+        row = {"state": "done"}
+        dash.hold_reply(row, reply, live)
+        assert row == {"state": "done"}, live
+
+
+def test_ask_user_and_answer_reach_a_done_agent_with_its_reply():
+    ag = {"state": "done", "agentType": "claude", "said": ENDS_ON_ASK}
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": ["❯ "]})):
+        assert dash.ask_user("a") == {"name": "a", "question": ENDS_ON_ASK, "kind": "prompt", "options": []}
+    with mock.patch.object(dash, "waiting_term", return_value="stop here") as wt:
+        assert dash.answer("a", "record pass") == {"error": "stop here"}
+    assert wt.call_args.kwargs == {"done_ok": True}  # an answer, not only a chat, reaches an agent at its prompt
+
+
+def test_plan_approval_offers_only_its_own_options():
+    ag = {"state": "waiting", "agentType": "claude", "asking": ade_common.prompt_ask(PLAN)}
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": PLAN})), \
+            mock.patch.object(dash, "pending_questions", return_value=None):
+        r = dash.ask_user("a")
+    assert r["question"].endswith("Would you like to proceed?")
+    assert [o["label"] for o in r["options"]] == ["Yes, and use auto mode", "Yes, manually approve edits", "Tell Claude what to change"]
