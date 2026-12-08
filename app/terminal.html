@@ -3456,8 +3456,11 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
   const mod = e.metaKey || e.ctrlKey || e.altKey, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
-  if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
-  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
+  if (dlg && (e.key === "Tab" || e.key === "Escape") && !$("dlg").contains(document.activeElement)) {  // focus slipped out from under a dialog (⇧Tab, a click beside it):
+    e.preventDefault(); e.stopPropagation();  // the keys go back to it, never a danger button, and its own Esc closes it next
+    return [...$("dlg").querySelectorAll("input, select, textarea, button:not(:disabled)")].find(x => !x.matches(".danger, .x"))?.focus() }
+  if (!mod && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
+  if (e.key === "Tab" && !mod && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
     || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden)) {
@@ -3466,7 +3469,7 @@ addEventListener("keydown", e => {
     // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
     const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(cardBack) && !document.body.classList.contains("noside") && cardBack.getClientRects().length && cardBack;  // not a row ⌘B hides
     if (!m) cardBack = null; back ? back.focus() : cur && cur.focus.t.focus(); return }
-  if (e.key === "Escape" && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
+  if (e.key === "Escape" && !dlg && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
   if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey) { if (copyModeKey(e)) return }
   if (free && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.code === "Space" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); cm.on ? exitCopyMode() : enterCopyMode(cur.focus); return }
