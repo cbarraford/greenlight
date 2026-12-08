@@ -1,7 +1,10 @@
-"""Native Command Palette actions through the real App, including an unrestored page's queue."""
+"""Native Command Palette actions through the real App, including an unrestored page's queue; and the Basement sidebar's
+asked, parked and steward states from a real scan (light and dark shots at each sidebar width, kept out of the PR: UITEST_SHOT_DIR)."""
 import os
 import json
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -78,6 +81,76 @@ def notification_route(ui, wid, stale_number):
     print("ok  notification pane route rejects a reused id and selects a current window's pane")
 
 
+def side(ui, name):
+    """The Basement sidebar's row for a workspace, as drawn: its section, pill and chips' titles, and the scan's state."""
+    js = f"""(() => {{ const n = {json.dumps(name)}, w = trees.find(t => t.name === n), k = sideGroups().find(g => [...g[2].values()].flat().includes(w))?.[0];
+      const r = [...document.querySelectorAll('#side .ws')].find(e => e.querySelector('.wn')?.textContent === n);
+      return w && r && {{sec: k, pill: r.querySelector('.badge')?.textContent || '', chips: [...r.querySelectorAll('.chip')].map(c => c.title), state: w.state ?? null}} }})()"""
+    return ui.eval("terminal", js)["result"]
+
+
+def sidebar_states(ui):
+    """Center's asked, parked and steward marks reach the Basement's rows through the real data paths: a (parked) goal set
+    the native ADE's way, a steward card, greenlight's own question in outbox.jsonl, and an unscanned parked workspace whose
+    agent waits on you; then a light and dark shot at each sidebar width (DESIGN §13)."""
+    home, wt = ui.home, ui.root / "worktrees"
+    env = {**os.environ, "GREENLIGHT_HOME": str(home)}
+
+    def goal(path, text):
+        subprocess.run([sys.executable, "-c", "import sys, ade_basement; ade_basement.set_goal(sys.argv[1], sys.argv[2])", str(path), text],
+                       cwd=ROOT / "scripts", env=env, check=True, capture_output=True)
+
+    def scan(pred, what):
+        def ok():
+            assert ui.action("pushTrees")["ok"]
+            return pred()
+        return wait(ok, what, timeout=30)
+
+    # the app's startup rescan has written its rows (each keyed to a card); with no forge here, fix-auth's open MR is added to
+    # its row as a forge would have it, and add-metrics leaves the scan: a workspace greenlight hasn't scanned
+    rows = wait(lambda: (r := json.loads((home / "last.json").read_text()).get("rows")) and all(x.get("card") for x in r) and r, "the startup rescan")
+    fix = next(r for r in rows if r["name"] == "fix-auth")
+    fix["mr"] = {"ref": "!42", "title": "Fix OAuth token refresh", "state": "opened", "pipeline": "success", "web_url": "https://example.invalid/mr/42"}
+    (home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [r for r in rows if r["name"] != "add-metrics"]}))
+    subprocess.run([sys.executable, "-c", "import sys, ws_state; c = ws_state.load(sys.argv[1]); c.update(steward=True, steward_drift="
+                    "{'kind': 'head_changed', 'sha': 'deadbeef1234', 'target': 'main'}); ws_state.save(c)", fix["card"]],
+                   cwd=ROOT / "scripts", env=env, check=True, capture_output=True)
+    goal(wt / "fix-auth", "Fix OAuth token refresh (parked)")
+    r = scan(lambda: (x := side(ui, "fix-auth")) and x["pill"] == "Parked" and x, "fix-auth parked")
+    assert r["sec"] == "quiet" and "Steward paused: the head or the target moved" in r["chips"], r
+    print("ok  a scanned (parked) workspace waits in Waiting on others, Parked, with its steward's paused chip")
+
+    with open(home / "outbox.jsonl", "a") as f:  # greenlight's own question naming it: the app's bell, then the Basement's
+        f.write(json.dumps({"ts": int(time.time()), "key": "uitest-ask", "ws": ["fix-auth"], "text": "Merge !42 now?\nOptions: Merge | Hold", "kind": "merge"}) + "\n")
+    r = scan(lambda: (x := side(ui, "fix-auth")) and x["pill"] == "Needs you" and x, "fix-auth asked")
+    assert r["sec"] == "ws", r
+    print("ok  greenlight's question lifts the parked workspace to Needs you")
+
+    fake = ui.root / "fake-agent" / "claude"
+    fake.parent.mkdir(exist_ok=True)
+    subprocess.run(["xcrun", "clang", "-x", "c", "-", "-o", str(fake)], input="#include <unistd.h>\nint main(void){for(;;)pause();}\n",
+                   text=True, check=True, capture_output=True)
+    goal(wt / "add-metrics", "Add metrics (parked)")
+    ui._seed_pane("mc-uitest-park", str(wt / "add-metrics"), "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
+    r = scan(lambda: (x := side(ui, "add-metrics")) and x["pill"] == "Needs you" and x, "unscanned add-metrics waiting")
+    assert r["sec"] == "ws" and r["state"] is None, r
+    assert "need you" in ui.eval("terminal", "$('bfoot').textContent")["result"]
+    print("ok  an unscanned parked workspace whose agent waits on you is listed as Needs you, not hidden as parked")
+
+    shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-side-"))
+    shots.mkdir(parents=True, exist_ok=True)
+    for mode in ("light", "dark"):
+        assert ui.action("setAppearance", mode=mode)["ok"]
+        for px in (200, 264, 480):
+            assert ui.eval("terminal", f"(sideW = {px}, $('side').style.width = '{px}px', basementFit(), true)")["result"]
+            time.sleep(0.4)
+            out = shots / f"side-{mode}-{px}.png"
+            res = ui.screenshot(out, window="terminal")
+            assert res["ok"] and out.read_bytes().startswith(b"\x89PNG"), res
+    print(f"ok  sidebar shots, light and dark at 200/264/480 px: {shots}")
+    subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-park"], capture_output=True)
+
+
 def main():
     if sys.platform != "darwin":
         print("skip test_uitest_palette.py (macOS only)")
@@ -99,6 +172,17 @@ def main():
         time.sleep(0.3)
         assert tabs(ui, "terminal") == before + 1, "held action ran twice"
         print("ok  native palette action waits for restore and runs exactly once")
+
+        hold(ui, "terminal")  # a page that doesn't restore in time (hung, reloading): its held action is dropped, never run late
+        palette(ui, "terminal", "fix-auth", "ws:", command=True)
+        wait(lambda: pending(ui, 0) == 1, "action held for restore")
+        time.sleep(10.5)  # App.paletteHoldSecs
+        (ui.home / "app-support" / "terminals.json").write_text(json.dumps({"tabs": [], "cur": 0}))  # as above: no duplicates
+        assert ui.eval("terminal", "(post({cmd: 'ready'}), true)")["ok"]
+        wait(lambda: pending(ui, 0) == 0 and ui.eval("terminal", "term.isRestored()")["result"], "the late restore")
+        time.sleep(0.5)
+        assert tabs(ui, "terminal") == before + 1, ("a held action ran after the hold cutoff", ui.eval("terminal", "tabs.map(t => t.ws)"))
+        print("ok  a held palette action past the cutoff is dropped when the page finally restores")
 
         palette(ui, "terminal", ">Find", "termAct:find")
         ui.wait_for("terminal", "!$('find').hidden && document.activeElement.id === 'fq'")
@@ -154,6 +238,7 @@ def main():
         assert tabs(ui, target) == before + 1, "Cmd-Return should open exactly one new set"
         print("ok  Cmd/Option-Return workspace actions present their extra window")
         notification_route(ui, wid, old_number)
+        sidebar_states(ui)
         for surface in ("terminal", target):
             result = ui.eval(surface, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
             assert result["ok"] and result["result"] == [], (surface, result)
