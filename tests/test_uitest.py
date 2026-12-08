@@ -21,8 +21,12 @@ Proves:
   10. Zero `webErrors`, zero `consoleErrors`, valid non-blank screenshots, and zero leaked tmux servers
      or Greenlight child processes on teardown.
 """
+import contextlib
 import json
 import os
+import pty
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -362,6 +366,136 @@ def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     verify_resume_lets_go(ui1)
     subprocess.run(["tmux", "-L", ui1.tmux_socket, "kill-session", "-t", "mc-uitest-wait"], capture_output=True)
     assert ui1.action("floor", to="center")["ok"]  # the steps after this one start upstairs, as before
+
+
+def _outside_claude(ui1: uitest.UITestSession, ws: str) -> tuple[int, int]:
+    """A claude on a terminal of its own (another ADE's, a plain one), not under our tmux, idle at its prompt: its tty last
+    printed 2 minutes ago (past ade_basement.EXTERNAL_BUSY_S). Only this driver holds its pty: a killed driver hangs it up."""
+    fake = fake_claude(ui1)
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - the child
+        os.chdir(ws)
+        os.execv(fake, [fake])
+    tty = ""
+    for _ in range(50):
+        tty = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        if tty.startswith("tty"):
+            break
+        time.sleep(0.1)
+    then = time.time() - 120
+    os.utime(f"/dev/{tty}", (then, then))
+    return pid, fd
+
+
+def _typed(ui1: uitest.UITestSession, ws: str) -> dict:
+    """{pane id: what it shows} for the Basement's tmux panes in the worktree: a resume or continue is typed at the shell's
+    prompt (a short command never sits in the page's p.run)."""
+    tm = ["tmux", "-L", ui1.tmux_socket]
+    rows = subprocess.run([*tm, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_path}"], capture_output=True, text=True).stdout
+    ids = [i for i, _, d in (r.partition("\t") for r in rows.splitlines()) if os.path.realpath(d) == ws]
+    return {i: subprocess.run([*tm, "capture-pane", "-pJ", "-t", i], capture_output=True, text=True).stdout for i in ids}
+
+
+def _wait_typed(ui1: uitest.UITestSession, ws: str, text: str, why: str) -> None:
+    deadline = time.time() + 10
+    while not any(text in t for t in _typed(ui1, ws).values()):
+        assert time.time() < deadline, f"{why}: {_typed(ui1, ws)!r}"
+        time.sleep(0.2)
+
+
+def _basement_click(ui1: uitest.UITestSession, name: str, ws: str, tip: str) -> dict:
+    """A real click on the workspace page's Basement button (its tooltip says what it'll do), down to the Basement on that
+    worktree; its panes there before the click."""
+    assert ui1.action("floor", to="center")["ok"]
+    landed(ui1, True, "Center, to click its Basement button")
+    before = _typed(ui1, ws)
+    ui1.eval("dashboard", f"openPage({name!r})")
+    sel = f"#bar button[title={json.dumps(tip)}]"
+    ui1.wait_for("dashboard", f"Boolean(document.querySelector({sel!r}))", timeout=15)
+    assert ui1.native_click("dashboard", sel)["ok"]
+    landed(ui1, False, "down to the Basement")
+    ui1.wait_for("terminal", f"window.term && term.focusInfo().path === {ws!r}", timeout=10)
+    ui1.eval("dashboard", "closePage()")
+    return before
+
+
+def _connect(ui1: uitest.UITestSession, ws: str) -> dict:
+    """The card's Connect, from a real right click on the workspace's sidebar row (its tree info asked anew): {disabled, title}."""
+    row = f"#tree .ws[data-k={json.dumps('w' + ws)}]"
+    ui1.wait_for("terminal", f"Boolean(document.querySelector({row!r}))", timeout=10)
+    asked = ui1.eval("terminal", "Date.now()")["result"]
+    assert ui1.native_click("terminal", row, right=True)["ok"]
+    ui1.wait_for("terminal", f"cardWs === {ws!r} && (facts.get({ws!r})?.at || 0) >= {asked} && Boolean(document.querySelector('#card .conn'))", timeout=15)
+    return ui1.eval("terminal", "(() => { const b = document.querySelector('#card .conn'); return {disabled: b.disabled, title: b.title} })()")["result"]
+
+
+def verify_outside_idle_agent(ui1: uitest.UITestSession) -> None:
+    """#364: the Basement ran claude in add-metrics before, and a claude open outside our tmux sits idle at its prompt there.
+    The Center's Basement button (a real click) never types `claude --continue` beside it, and our own live session there
+    still attaches; the card's Connect is disabled. Once it exits, the button continues it at the next snapshot, and
+    Connect resumes it the next time the card opens."""
+    name, sid = "add-metrics", "36400000-0000-4000-8000-000000000364"  # sid: Connect's, the newest claude transcript there
+    ws, ctl = ui1.eval("dashboard", f"[pathOf({name!r}), pathOf('fix-auth')]")["result"]
+    rec = ui1.home / "last_agent.json"
+    orig = json.loads(rec.read_text()) if rec.exists() else {}
+    seed = {"harness": "claude", "used": int(time.time() * 1000)}
+    recs = {**orig, ctl: {**seed, "harness": "codex"}}  # the control: only this seed gives fix-auth a codex continue
+    proj = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", ws)  # dash.py _claude_latest_session's
+    tm = ["tmux", "-L", ui1.tmux_socket]
+    try:
+        pid, fd = _outside_claude(ui1, ws)
+        try:
+            rec.write_text(json.dumps({**recs, ws: seed}))
+            proj.mkdir(parents=True, exist_ok=True)
+            (proj / f"{sid}.jsonl").write_text("{}\n")
+            poke_stream(ui1)
+            # one snapshot with the seeds in, the outside claude idle (`done`, not working: the old guard) and no continue
+            ui1.wait_for("dashboard", f"puckOf('fix-auth').resume?.harness === 'codex' && puckOf({name!r}).agent?.state === 'done'"
+                                      f" && JSON.stringify(puckOf({name!r}).resume) === '{{}}'", timeout=20)
+            before = _basement_click(ui1, name, ws, "Open this workspace in the Basement (B1)")
+            time.sleep(2)  # a continue is typed as its tab opens
+            after = _typed(ui1, ws)
+            assert after and not any("claude" in t for t in after.values()), f"claude typed beside the idle outside one: {after!r}"
+            print(f"ok  an idle outside claude: the Basement button (a real click) shows a plain shell ({len(after.keys() - before.keys())} new"
+                  " pane(s)), never `claude --continue` beside it")
+
+            c = _connect(ui1, ws)
+            assert c["disabled"] and c["title"].startswith("Its agent is still running outside"), c
+            tabs = ui1.eval("terminal", "tabs.length")["result"]
+            assert ui1.native_click("terminal", "#card .conn")["ok"]
+            time.sleep(0.5)
+            assert ui1.eval("terminal", "tabs.length")["result"] == tabs, "a disabled Connect opened a tab"
+            assert ui1.key("terminal", "escape")["ok"]
+            print("ok  the card's Connect (a real right click, then a click): disabled while the outside claude is open")
+
+            ui1._seed_pane("mc-uitest-own", ws, "✳ Claude", "  ❯ \\n", wait_for="❯", exe=fake_claude(ui1))
+            rec.write_text(json.dumps({**recs, ws: {**seed, "session": "mc-uitest-own"}}))
+            poke_stream(ui1)
+            ui1.wait_for("dashboard", f"puckOf({name!r}).resume?.session === 'mc-uitest-own'", timeout=20)
+            _basement_click(ui1, name, ws, "Attach to its Claude Code session in the Basement (B1)")
+            ui1.wait_for("terminal", "cur.focus?.session === 'mc-uitest-own'", timeout=10)
+            subprocess.run([*tm, "kill-session", "-t", "mc-uitest-own"], capture_output=True)
+            rec.write_text(json.dumps({**recs, ws: seed}))
+            print("ok  our own live session beside the idle outside claude: the Basement button still attaches")
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(fd)
+        poke_stream(ui1)
+        ui1.wait_for("dashboard", f"puckOf({name!r}).resume?.harness === 'claude' && !puckOf({name!r}).resume.session", timeout=20)
+        _basement_click(ui1, name, ws, "Continue its last Claude Code session in the Basement (B1)")
+        _wait_typed(ui1, ws, "claude --continue", "once the outside claude exited, the button didn't continue it")
+        print("ok  once the outside claude exits, the next snapshot's Basement button continues it (`claude --continue`)")
+        c = _connect(ui1, ws)
+        assert not c["disabled"] and c["title"].endswith(f"claude --resume {sid}"), c
+        assert ui1.native_click("terminal", "#card .conn")["ok"]
+        _wait_typed(ui1, ws, f"claude --resume {sid}", "Connect didn't resume its session")
+        print("ok  the card opened again: Connect resumes its session in a new tab")
+    finally:
+        shutil.rmtree(proj, ignore_errors=True)  # named for this run's tempdir, in the real ~/.claude: first
+        with contextlib.suppress(OSError):  # gone when a killed driver's teardown took the tempdir
+            rec.write_text(json.dumps(orig))
+    assert ui1.action("floor", to="center")["ok"]
 
 
 def verify_resume_holds(ui1: uitest.UITestSession) -> None:
@@ -1771,6 +1905,7 @@ def main() -> None:
         # 3. Chat send -> stub reply -> clear -> toggleChat, plus Inbox ping -> confirm -> clear -> close
         verify_chat_and_inbox(ui1, shot_dir)
         verify_agent_resume(ui1)
+        verify_outside_idle_agent(ui1)
         verify_dashboard_min_width(ui1)
         verify_batch_keys(ui1)
         verify_trust_prompt(ui1, shot_dir)

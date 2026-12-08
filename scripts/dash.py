@@ -1066,8 +1066,8 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
         pucks[-1]["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""} \
             if fresh_suggest(sg, pucks[-1]) and sg.get("prompt") else None
     # an agent outside Greenlight has no Basement session: it never replaces the one the button reattaches to (no
-    # identity), but it keeps the worktree busy, so the button never starts a second agent beside it (its state stays)
-    add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1])) for r in rows])
+    # identity), but any one open in the worktree, idle at its prompt too, keeps it busy (resume_agent's `external`, #364)
+    add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in rows])
     add_sessions(pucks, [(r["path"], live[r["id"]][1]) for r in rows])
     pucks.sort(key=lambda p: (STATES.index(p["state"]), p["name"]))
     # every other worktree (default branches first): the console's picker reaches all of them, the map stays goals-only
@@ -1258,10 +1258,13 @@ def harness_bin(h):
     return b if isinstance(b, str) and BIN_RE.fullmatch(b) and ".." not in b else None
 
 
-def resume_agent(ag):
-    """The agent add_resume records: an outside one keeps only its state (busy, so no second agent starts beside it,
-    and no identity, so it never replaces the Basement session the button reattaches to)."""
-    return {"state": ag.get("state")} if ag and ag.get("external") else ag
+def resume_agent(ag, w=None):
+    """The agent add_resume records: an outside one keeps only its state and `external` (no identity, so it never replaces
+    the Basement session the button reattaches to). Any outside agent in the worktree w marks it, in any state: idle at its
+    prompt it still holds its session, so the button never continues it beside itself (#364)."""
+    out = {"state": ag.get("state")} if ag and ag.get("external") else ag
+    ext = any(a.get("external") for a in [ag or {}, *((w or {}).get("agents") or [])])
+    return {**(out or {}), "external": True} if ext else out
 
 
 def add_resume(pucks, agents):
@@ -1280,7 +1283,8 @@ def add_resume(pucks, agents):
     for p in pucks:
         p["agentSessions"] = running.get(p["path"], [])
         rec = recs.get(p["path"])
-        p["resume"] = last_agent.resume(rec, tm, busy=(now.get(p["path"]) or {}).get("state") in ("working", "waiting"),
+        ag = now.get(p["path"]) or {}  # busy: at work, waiting on you, or open outside our tmux (resume_agent's external)
+        p["resume"] = last_agent.resume(rec, tm, busy=ag.get("state") in ("working", "waiting") or bool(ag.get("external")),
                                         created=created(p["path"]), binary=rec and harness_bin(rec["harness"]))
     return ok
 

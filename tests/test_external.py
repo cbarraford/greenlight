@@ -273,7 +273,7 @@ def test_dash_marks_rows_any_ade_listed(monkeypatch):
     mine = [{"path": "/srv/w/orca-made", "ade": "native", "agent": "waiting"}]  # a native row already says (primary_agent)
     dash.mark_external(mine)
     assert "external" not in mine[0]
-    assert dash.resume_agent({"state": "working", "agentType": "codex", "external": True}) == {"state": "working"}
+    assert dash.resume_agent({"state": "working", "agentType": "codex", "external": True}) == {"state": "working", "external": True}
     assert dash.resume_agent(None) is None and dash.resume_agent({"state": "done", "agentType": "claude"})["agentType"] == "claude"
     # (the page's auto-run, auto-merge and Delete guards key on a working agent)
 
