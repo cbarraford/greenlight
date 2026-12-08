@@ -1571,6 +1571,9 @@ test("workspace card: facts, agent actions, inline goal, delete asks once (or ne
   const inDlg = () => page.evaluate(() => [$("dlg").contains(document.activeElement), document.activeElement.textContent || document.activeElement.type]);
   const walk = []; for (let i = 0; i < 4; i++) { await page.keyboard.press("Tab"); walk.push(await inDlg()) }
   assert.ok(walk.every(([i]) => i) && walk.some(([, t]) => t === "Cancel"), `Tab wraps inside the dialog, round to Cancel again: ${JSON.stringify(walk)}`);
+  await page.focus("#dlg input[type=checkbox]"); await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.type), "checkbox", "slipped out from its checkbox: back to it");
+  await page.keyboard.press("Enter"); assert.equal((await posts(page, "tree")).pop().op, "info", "↵ on Delete's checkbox deletes nothing");
   await page.focus("#dlg button.danger"); await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel", "slipped out from Delete: Tab goes back to Cancel, not Delete");
   await page.focus("#dlg [data-esc]"); await page.evaluate(() => { const c = document.querySelector("#dlg [data-esc]"); c.disabled = true; c.blur() }); await page.keyboard.press("Escape");
@@ -1662,6 +1665,10 @@ test("new workspace: the branch is the goal's slug; a taken branch opens Advance
   const walk = []; for (let i = 0; i < 12; i++) { await page.keyboard.press(i % 3 ? "Tab" : "Alt+Tab"); walk.push(await page.evaluate(() => [...$("dlg").querySelectorAll("*")].indexOf(document.activeElement))) }
   const pri = await page.evaluate(() => [...$("dlg").querySelectorAll("*")].indexOf($("dlg").querySelector("button.pri")));
   assert.ok(walk.every((x, i) => x >= 0 && x !== walk[i - 1]) && walk.includes(pri), `every Tab moves on inside the dialog, Advanced closed: ${walk}`);
+  assert.ok(await page.evaluate(() => { const t = $("dlg").querySelector("textarea"), ev = new KeyboardEvent("keydown", {key: "Tab", isComposing: true, bubbles: true, cancelable: true});
+    t.focus(); t.dispatchEvent(ev); return !ev.defaultPrevented && document.activeElement === t }), "an IME's Tab mid-composition is its own: the trap leaves it be");
+  assert.ok(await page.evaluate(() => { const t = $("dlg").querySelector("textarea"), ev = new KeyboardEvent("keydown", {key: "Tab", keyCode: 229, bubbles: true, cancelable: true});
+    t.focus(); t.dispatchEvent(ev); return !ev.defaultPrevented }), "so is its committing Tab (keyCode 229, Safari's isComposing false)");
   await page.click("#dlg button.pri");
   assert.equal(await page.$eval("#dlg .err", d => d.textContent), "acme/widgets already has a workspace on fix-login");
   assert.equal(await page.$eval("#dlg details", d => d.open), true);

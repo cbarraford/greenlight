@@ -2114,7 +2114,7 @@ function drawNext(){
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
 const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
-const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), summary, a[href], [tabindex='0']";  // what Tab reaches in a dialog
+const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), summary";  // what Tab reaches in a dialog
 let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
 $("dlg").addEventListener("focusin", e => dlgAt = e.target);
 // a small modal: an icon, a title, some text (html) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
@@ -3461,11 +3461,12 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘F / ⌘E find (⌘G / ⌘⇧G next / previous while it's open), ⌘Home / End / PgUp / PgDn scroll, ⌘← / → / ⌫ line start / end / kill,
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
-  const mod = e.metaKey || e.ctrlKey || e.altKey, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
+  const ime = e.isComposing || e.keyCode === 229, mod = e.metaKey || e.ctrlKey || e.altKey || ime, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
   // a dialog up holds Tab (it had no trap of its own): Tab cycles its controls; from behind it (a ⇧Tab or a click slipped out) Tab and Esc go back to
   // where it was in the dialog, else its Cancel, never a disabled or danger control, and its own Esc closes it next
-  const dmod = e.metaKey || e.ctrlKey;  // ⌥Tab is WebKit's every-control Tab: the dialog holds it too
+  const dmod = e.metaKey || e.ctrlKey || ime;  // ⌥Tab is WebKit's every-control Tab: the dialog holds it too (an IME's Tab is its own)
   if (dlg && !dmod && e.key === "Tab" && $("dlg").contains(document.activeElement)) return cycleKeys($("dlg"), e, e.shiftKey, DLG_KEYS);
+  if (dlg && e.key === "Enter" && e.target.matches?.("input[type=checkbox]") && e.target.form?.querySelector("[type=submit].danger")) return e.preventDefault();  // a checkbox's ↵ would submit Delete
   const toDlg = dlg && !dmod && (e.key === "Tab" || e.key === "Escape") && !$("dlg").contains(document.activeElement)
     && [dlgAt, $("dlg").querySelector("[data-esc]"), ...$("dlg").querySelectorAll(DLG_KEYS)].find(x => $("dlg").contains(x) && x.matches(DLG_KEYS) && !x.matches(".danger") && seen(x));
   if (toDlg) { e.preventDefault(); e.stopPropagation(); return toDlg.focus() }
