@@ -919,7 +919,7 @@ def fs_click(ui1: uitest.UITestSession, folded: bool) -> None:
 
 def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Full send's log panel along the bottom (fsLog), in the real WKWebView: a real click folds and opens it; a real drag on
-    its top edge resizes it, and a drag held across a refresh carries on; Tab reaches
+    its top edge resizes it, a drag held across a refresh carries on, and a double click restores the default; Tab reaches
     its toggle (with Full Keyboard Access, `ui1`'s launch argument), and Return and Space open and fold it with the keys
     kept; a refresh keeps the fold and the keys where they were (the page, or the chat composer); ⌘R's reload brings it
     back folded. With the Decision Queue open a refresh takes the composer's keys in every view, on main too: not this one's. The toggle's own focus across a refresh is test_dashboard.cjs's:
@@ -972,6 +972,9 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         time.sleep(0.3)
         assert fs_h(ui1) == h2, "a 2-point jitter resized the log"
         print("ok  a held native drag carries on across a refresh, and a jitter keeps the height")
+        assert ui1.native_click("dashboard", "#fs-grip", count=2)["ok"]  # a native double click: the default again, nothing kept
+        ui1.wait_for("dashboard", f"Math.abs({FS_H} - {h0}) <= 1 && !localStorage.getItem('fsLogH')", timeout=5)
+        print(f"ok  a native double click on the log's top edge restores its default ({h2} → {fs_h(ui1)} px)")
         fs_click(ui1, True)  # folded again, for the keys below
 
         for _ in range(40):  # Tab to it, as Full Keyboard Access lets a keyboard user (a Mac button never takes the keys on a click)

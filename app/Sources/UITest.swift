@@ -397,7 +397,7 @@ final class UITestServer {
                 done(["ok": true, "result": NSNull()])
             }
 
-        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click)
+        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click)
             nativeClick(req, app: app, done: done)
 
         case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
@@ -672,16 +672,18 @@ final class UITestServer {
             return done(["ok": false, "error": "invalid target or missing selector"])
         }
         centre(of: sel, in: web, done: done) { xy, p in
-            let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false
-            func ev(_ type: NSEvent.EventType) -> NSEvent? {
+            let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false, count = max(1, req["count"] as? Int ?? 1)
+            func ev(_ type: NSEvent.EventType, _ n: Int) -> NSEvent? {
                 NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
-                                   context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
-            }
-            guard let down = ev(right ? .rightMouseDown : .leftMouseDown), let up = ev(right ? .rightMouseUp : .leftMouseUp) else {
-                return done(["ok": false, "error": "no event"])
+                                   context: nil, eventNumber: 0, clickCount: n, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
             }
             win.makeFirstResponder(web)
-            if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
+            for n in 1...count {  // "count": 2 a double click, as AppKit numbers one: each press carries its click's number
+                guard let down = ev(right ? .rightMouseDown : .leftMouseDown, n), let up = ev(right ? .rightMouseUp : .leftMouseUp, n) else {
+                    return done(["ok": false, "error": "no event"])
+                }
+                if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
+            }
             done(["ok": true, "x": xy[0], "y": xy[1]])
         }
     }

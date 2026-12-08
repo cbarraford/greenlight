@@ -183,6 +183,7 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
             ("type", "--socket", str(sock), "#inp", "hello"),
             ("nclick", "--socket", str(sock), "#btn"),
             ("nclick", "--socket", str(sock), "--target", "terminal", "--right", ".ws"),
+            ("nclick", "--socket", str(sock), "--count", "2", "#grip"),
             ("key", "--socket", str(sock), "tab", "--shift"),
             ("ndrag", "--socket", str(sock), "--dy", "-40", "--hold", "#grip"),
             ("ndrag", "--socket", str(sock), "--dy", "30"),
@@ -196,6 +197,7 @@ def test_cli_subcommands(tmp_path, monkeypatch, capsys):
         sent = [c.args[1] for c in m_rpc.call_args_list]
         assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#btn", "right": False} in sent
         assert {"cmd": "nativeClick", "target": "terminal", "selector": ".ws", "right": True} in sent
+        assert {"cmd": "nativeClick", "target": "dashboard", "selector": "#grip", "right": False, "count": 2} in sent
         assert {"cmd": "nativeKey", "target": "dashboard", "key": "tab", "shift": True} in sent
         assert {"cmd": "nativeDrag", "target": "dashboard", "dy": -40.0, "hold": True, "selector": "#grip"} in sent
         assert {"cmd": "nativeDrag", "target": "dashboard", "dy": 30.0, "hold": False} in sent, "no selector carries on the held press"
