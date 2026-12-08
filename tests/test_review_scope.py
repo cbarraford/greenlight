@@ -216,4 +216,60 @@ git("push", "-q", "origin", f"{parent}:main")
 git("fetch", "-q", "origin")
 assert "parent.txt" in sh(whole.replace("<base>", printed)) and "parent.txt" not in sh(f"git diff origin/main...{r7}")
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))
+
+# a round whose fetch fails (origin unreachable) through the unattended lifecycle: each brief says to stop when the fetch prints
+# nothing, and it does print nothing; a worker that recorded anyway can't (the record CLI refuses that empty base); the tick
+# re-dispatches once, judged, then asks the user once, never a third launch
+import types
+from unittest import mock
+import greenlight
+lifestage.reviewed_save("octo/app", 2, r5, "main", read_base)
+before = lifestage.record("reviewed", {"name": "octo/app#2"})
+git("remote", "set-url", "origin", os.path.join(up, "gone.git"))
+f = r | {"id": "id-rvf", "name": "rvf", "linked_mr": 2, "mr": r["mr"] | {"iid": 2, "ref": "#2", "web_url": "https://example.test/pr/2", "sha": r7}}
+launched, pings, judged = [], [], []
+
+
+def orca(*a, **kw):
+    if a[:2] == ("worktree", "ps"):
+        return {"worktrees": [{"worktreeId": "id-rvf", "branch": "feat", "comment": "", "linkedPR": 2, "agents": []}]}
+    if a[:2] == ("agent", "launch"):
+        launched.append(a[a.index("--prompt") + 1])
+    return {}
+
+
+def worker(prompt):  # the brief's first step: its fetch, which prints nothing, and the brief says to stop there
+    scope = prompt.split("Review scope")[1]
+    assert "if it prints nothing, stop and don't review" in scope, scope
+    fails(scope.split("`")[1])
+    rec_cmd = prompt.split("never one taken again now: `")[1].split("`")[0].replace("<base>", "")
+    assert subprocess.run(rec_cmd, shell=True, cwd=repo, capture_output=True).returncode  # noqa: S602 - the brief's own command line
+    f["agent"] = {"state": "done", "type": "claude", "last": "The fetch printed nothing: stopped, didn't review."}
+    for d in (c := ws_state.load("rvf"))["dispatches"]:
+        d["ts"] -= 600  # the launch settled long ago
+    ws_state.save(c)
+
+
+def tick():
+    cards, _ = orchestrate.phase_cards([f])
+    acts = orchestrate.plan([f], cards)
+    assert all(a["do"] != "cmd" for a in acts), acts
+    return orchestrate.act([f], cards, acts)
+
+
+judge = types.SimpleNamespace(choice=lambda *a, **k: (judged.append(1), {"choice": "dispatch again", "index": 0, "probs": {}, "confidence": 0.95, "provider": "haiku"})[1])
+with mock.patch.dict(sys.modules, {"decide": judge}), mock.patch.object(greenlight, "orca", orca), \
+        mock.patch.object(orchestrate, "current_mr_state", orchestrate.scanned_mr_state), \
+        mock.patch.object(greenlight, "ping", lambda text, key=None, ws=(), kind=None: (pings.append((key, kind)), {"asked": "test"})[1]):
+    ws_state.observe(f)
+    for n in (1, 2):  # the first dispatch, then one retry of the same situation, judged once
+        tick()
+        assert len(launched) == n and len(judged) == n - 1 and not pings, (n, launched, judged, pings)
+        worker(launched[-1])
+    assert "An earlier attempt didn't move the step" in launched[1], launched[1]
+    asked = tick()  # the judged retry didn't move it either: the user's, once, by rule (the judge isn't asked again)
+    assert any(x.startswith("asked about rvf") and "didn't move it either" in x for x in asked), asked
+    assert len(launched) == 2 and len(judged) == 1 and len(pings) == 1 and pings[0][1] == "agent-stuck" and pings[0][0].startswith("@stuck:rvf:"), pings
+    assert tick() and len(launched) == 2 and len(pings) == 1, (launched, pings)  # waits on the answer, never a third launch
+assert lifestage.record("reviewed", {"name": "octo/app#2"}) == before  # no round recorded for the head it never read
 print("ok")
