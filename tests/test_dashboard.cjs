@@ -2794,10 +2794,11 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
       const m = await page.$eval(`#foot .um[data-id=${id}]`, b => { const r = b.getBoundingClientRect(); return {l: r.left, r: r.right, w: r.width} });
       if (!m.w || m.r > width) continue;  // clipped off a narrow footer: nothing to click
       await page.click(`#foot .um[data-id=${id}]`);
-      const b = await page.$eval("#umpop", p => ({l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, o: getComputedStyle(p).transformOrigin}));
+      const b = await page.$eval("#umpop", (p, id) => { const r = document.querySelector(`#foot .um[data-id=${id}]`).getBoundingClientRect();  // the meter as it is now, beside the popover
+        return {l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, o: getComputedStyle(p).transformOrigin, mid: (r.left + r.right) / 2} }, id);
       assert.ok(b.l >= 8, `${width}px ${id}: inside the window`);
       if (width === 1280) assert.ok(b.r <= width - (76 + 72 + 8), `${width}px ${id}: clear of the orb's spot: ${JSON.stringify(b)}`);
-      assert.ok(Math.abs(parseFloat(b.o) - ((m.l + m.r) / 2 - b.l)) < 1, `${width}px ${id}: grows from its meter: ${b.o}`);
+      assert.ok(Math.abs(parseFloat(b.o) - (b.mid - b.l)) < 1, `${width}px ${id}: grows from its meter: ${JSON.stringify(b)}`);
       await page.keyboard.press("Escape");
     }
   }
