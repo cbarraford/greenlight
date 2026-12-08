@@ -895,23 +895,34 @@ def _stamp(text):
     return dict(x.split("=", 1) for x in m[1].split() if "=" in x) if m else {}
 
 
-REPO_IDS: dict[str, str] = {}  # main checkout -> its forge project (origin), for _base_id: one git call per repo and process
+REPO_IDS: dict[str, tuple[float, str]] = {}  # main checkout -> (when, its forge project): _base_id's, kept as long as REPO_MAIN's
+
+
+def _forge_key(remote):
+    """A remote's host/path however it's written (adopt.parse_remote), lowercased; "" for a local path. GitHub's and GitLab's
+    SSH-over-443 hosts are their forge's."""
+    import adopt  # noqa: PLC0415 - adopt imports greenlight
+    host, path = adopt.parse_remote(remote)
+    return f"{host.lower().removeprefix('ssh.').removeprefix('altssh.')}/{path.lower()}" if host else ""
 
 
 def _base_id(project, kind, f=None):
     """Which base: a repo playbook by its forge project (so two clones agree and another repo by the same name doesn't; its
-    main checkout when it has no origin), None when the repo can't be found here; else the file's name."""
+    main checkout when origin isn't a forge URL), None when that can't be told here (no checkout, git failed); else the
+    file's name."""
     if kind != "repo":
         key = Path(f or "").name
     elif not (main := repo_main(project)):
         return None
     else:
-        if main not in REPO_IDS:
-            remote = ""
-            with contextlib.suppress(Exception):  # a slow or broken git: the checkout stands in
+        hit = REPO_IDS.get(main)
+        if not hit or time.monotonic() - hit[0] >= REPO_MAIN_TTL:
+            try:
                 remote = ade_common.git(main, "remote", "get-url", "origin")
-            REPO_IDS[main] = ade_common.project_id(remote) or main
-        key = REPO_IDS[main]
+            except Exception:  # noqa: BLE001 - a slow or broken git: unknown this time, never cached
+                return None
+            hit = REPO_IDS[main] = (time.monotonic(), _forge_key(remote) or main)
+        key = hit[1]
     return hashlib.sha256(key.encode()).hexdigest()[:8]
 
 
@@ -938,20 +949,30 @@ def _follow_base(project, doc, stamp):
 
 
 def stamped_lifecycle_md(project, doc):
-    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE). While this repo's
-    playbook the copy was saved over can't be read (an upstream edit waits for your approval), the copy keeps that stamp: a
-    part you left alone follows the playbook again once you approve it, and one you changed no longer matches it. A save for
-    another repo by the same name stamps the copy with that repo's base instead."""
+    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE), or with the stamp it
+    had while this repo's playbook can't be followed from here (_keeps_stamp). A save for another repo by the same name
+    stamps the copy with that repo's base instead."""
     md, (_, old, source) = lifecycle_md(project, doc), lifecycle_source(project)
     f, text, kind = _base_source(project)
-    prev = _stamp(old) if source == "yours" else {}
-    if prev.get("src") == "repo" != kind and _base_id(project, "repo") in (None, prev.get("id")):  # None: can't tell here
+    prev, bid = _stamp(old) if source == "yours" else {}, _base_id(project, kind, f)
+    if _keeps_stamp(project, prev, kind, bid):
         stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
         base = _parse_lifecycle(f, text, kind)
-        stamp = {"src": kind, "id": _base_id(project, kind, f), **{k: _part_hash(base, k) for k in BASE_PARTS}}
+        stamp = {"src": kind, **({"id": bid} if bid else {}), **{k: _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
+
+
+def _keeps_stamp(project, prev, kind, bid):
+    """A save keeps a src=repo stamp while that playbook can't be followed from here: it awaits your approval (the base is
+    no repo's now), or which repo this is can't be told (no checkout, git failed). What you saw and saved then is your copy's
+    own text, unfollowed: a part you left alone still matches the stamp and follows the playbook again later."""
+    if prev.get("src") != "repo":
+        return False
+    if kind == "repo":
+        return bid is None
+    return _base_id(project, "repo") in (None, prev.get("id"))
 
 
 def _parse_lifecycle(f, text, source):

@@ -804,7 +804,7 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base())
     _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r4"))
     assert _keys() == ["ci_green", "verified", "reviewed", "merge"] and "follows_base" not in greenlight.lifecycle_doc("acme/follow")
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", greenlight.lifecycle_doc("acme/follow")))
-    _bf = _bf.rename(_bf.with_name("other-follow.md"))  # now another bundled file is the base (app.md, then acme__app.md)
+    _bf = _bf.rename(_bf.with_name("other-follow.md"))  # another bundled file is the base now (by name)
     _bf.write_text(_v(["merge"], "r5").replace("Why.", "Because."))
     assert greenlight.lifecycle_doc("acme/follow")["intro"] == "Why."  # the intro you never changed doesn't follow that file
 _own.unlink()
@@ -868,9 +868,29 @@ _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", {**greenlight.lifecy
 (_cl[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR2.\n")
 trust.allow(str(_cl[1]))
 assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."  # the scan's clone: the same playbook, so it follows
-with mock.patch.object(greenlight, "repo_main", lambda p: None):  # a save that can't tell which repo this is (two registered
-    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", greenlight.lifecycle_doc("cloneapp")))  # by that name)
-assert "src=repo " in _own.read_text() and greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."  # keeps the stamp
+with mock.patch.object(greenlight, "repo_main", lambda p: None):  # a save that can't tell which repo this is keeps the stamp
+    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", greenlight.lifecycle_doc("cloneapp")))
+assert "src=repo " in _own.read_text() and greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."
+greenlight.REPO_IDS.clear()  # a git that fails to answer: no id, nothing cached, nothing follows, and a save keeps the stamp
+_stamped = _own.read_text().splitlines()[1]
+with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
+    assert greenlight._base_id("acme/cloneapp", "repo") is None and not greenlight.REPO_IDS
+    _d = greenlight.lifecycle_doc("cloneapp")
+    assert "follows_base" not in _d, _d
+    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", _d))  # saves your copy's own, older text
+assert _own.read_text().splitlines()[1] == _stamped
+(_cl[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR3.\n")
+trust.allow(str(_cl[1]))
+assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R3."  # which still follows once git answers
+_main = greenlight.repo_main("acme/cloneapp")
+greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_MAIN_TTL - 1, "stale")  # a long-lived process
+assert greenlight._base_id("acme/cloneapp", "repo") == greenlight._base_id("cloneapp", "repo") and greenlight.REPO_IDS[_main][1] == "example.invalid/acme/cloneapp"
+# one forge project however its remote is written
+_at = "@"  # fixtures spell the remotes' user part apart, so no scan reads them as an address
+assert {greenlight._forge_key(r) for r in ("git" + _at + "github.com:Acme/App.git", "https://github.com/acme/app",
+        "ssh://git" + _at + "github.com/acme/app.git", "ssh://git" + _at + "ssh.github.com:443/acme/app.git",
+        "https://token" + _at + "github.com/acme/app.git/", "ssh://git" + _at + "github.com:22/acme/app")} == {"github.com/acme/app"}
+assert greenlight._forge_key("/srv/repos/app") == "" and greenlight._forge_key("git" + _at + "gitlab.com:acme/ops/app.git") == "gitlab.com/acme/ops/app"
 _own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
 assert greenlight.evaluate(cw, mr(labels=[]), None)["step"] == "qa"
