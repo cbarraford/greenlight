@@ -474,7 +474,7 @@ def ask_chief(rows):
 
 
 def reap_candidates_count():
-    """Count closeable open-workspace/orphan sessions when session_reaper is enabled; 0 when disabled or on failure."""
+    """Count closeable open-workspace/orphan sessions when session_reaper is on; 0 when turned off or on failure."""
     try:
         import session_reaper  # noqa: PLC0415
         return session_reaper.count_if_enabled()
@@ -484,7 +484,7 @@ def reap_candidates_count():
 
 
 def _reap_open_sessions():
-    """Run the opt-in open-workspace/orphan session reaper (session_reaper.py); failures only warn."""
+    """Run the open-workspace/orphan session reaper (session_reaper.py; on unless config turns it off); failures only warn."""
     try:
         import session_reaper  # noqa: PLC0415
         return session_reaper.apply_if_enabled()

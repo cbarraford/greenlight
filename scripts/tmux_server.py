@@ -36,10 +36,13 @@ def _run(*argv, timeout=10):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
 
 
+ANSWER_SECS = 5  # a server busier than this reads as not answering
+
+
 def server_pid(tmux, socket):
     """The server's pid, or None when no server answers on the socket."""
     try:
-        p = _run(tmux, "-L", socket, "display", "-p", "#{pid}", timeout=5)
+        p = _run(tmux, "-L", socket, "display", "-p", "#{pid}", timeout=ANSWER_SECS)
         return int(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip().isdigit() else None
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -125,8 +128,8 @@ def ensure(socket=None, tmux=None, env=None):
         return False
     if shutil.which(tmux) and (pids := holders(socket)):  # slow path only: an answering server never pays for lsof
         time.sleep(1)  # one another client is starting binds the path a moment before it answers: not deaf
-        if server_pid(tmux, socket):
-            return False
+        if not _refuses(tmux, socket):
+            return False  # it answers, or it's only busy: a client waits on a busy one and never starts another
         diag.event("tmux_server", did="deaf", n=len(pids))
         raise Deaf(f"a tmux server (pid {', '.join(map(str, pids))}) holds -L {socket} but isn't answering, likely out of "
                    "open files: not starting a second one. Check `diag.py doctor`.")
@@ -138,6 +141,16 @@ def ensure(socket=None, tmux=None, env=None):
         pid = start(tmux, socket, env)
     diag.event("tmux_server", did="start" if pid else "fail")
     return bool(pid)
+
+
+def _refuses(tmux, socket):
+    """True when a client is turned away (dropped, refused, no path): the case where tmux's client starts a new server."""
+    try:
+        return _run(tmux, "-L", socket, "display", "-p", "#{pid}", timeout=ANSWER_SECS).returncode != 0
+    except subprocess.TimeoutExpired:
+        return False
+    except OSError:
+        return True
 
 
 @contextlib.contextmanager

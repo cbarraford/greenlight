@@ -260,3 +260,35 @@ def test_ensure_starts_nothing_and_says_nothing_with_no_server_at_all(monkeypatc
     monkeypatch.setattr(ts, "holders", REAL_HOLDERS)
     sock = f"gl-none-{os.getpid()}-{int(time.time())}"
     assert ts.ensure(sock, tmux) is False  # not wanted (a test socket), and nothing holds it: the caller starts it as before
+
+
+def test_a_busy_server_is_not_deaf(scratch_server, monkeypatch):
+    """A stalled server still takes connections: a client waits on it and never starts another, so launches go on."""
+    tmux, sock, pid, _path = scratch_server
+    monkeypatch.setattr(ts, "ANSWER_SECS", 0.5)
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        assert ts.ensure(sock, tmux) is False  # no Deaf
+        assert REAL_HOLDERS(sock) == [pid]
+    finally:
+        os.kill(pid, signal.SIGCONT)
+
+
+def test_a_server_a_launch_starts_gets_the_raised_open_file_limit(tmp_path):
+    """However it starts: here ade_basement's new-session from a process with a low limit (an app's is 256)."""
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("needs tmux")
+    sock = f"gl-nofile-{os.getpid()}"
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    want = ts.NOFILE if hard == resource.RLIM_INFINITY else min(ts.NOFILE, hard)
+    code = ("import resource, ade_basement; h = resource.getrlimit(resource.RLIMIT_NOFILE)[1]; "
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, h)); ade_basement.tmux('new-session', '-d', '-s', 'a')")
+    env = {**os.environ, "GREENLIGHT_TMUX_SOCKET": sock, "GREENLIGHT_HOME": str(tmp_path),
+           "PYTHONPATH": os.path.dirname(ts.__file__)}
+    try:
+        subprocess.run([ts.sys.executable, "-c", code], env=env, check=True, timeout=30, capture_output=True)
+        got = subprocess.run([tmux, "-L", sock, "run-shell", "ulimit -n"], capture_output=True, text=True, timeout=10).stdout
+        assert got.strip() == str(want)
+    finally:
+        subprocess.run([tmux, "-L", sock, "kill-server"], capture_output=True, timeout=10)

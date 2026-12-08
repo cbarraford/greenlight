@@ -626,6 +626,9 @@ class TermBridge:
             marks.append(self.tmux_mark.encode("utf-8", errors="replace"))
             return [self.tmux_bin, "-L", self.socket, "attach-session", "-t", f"={session}"], True, marks, None
 
+        if why := ensure_server(self.socket, self.tmux_bin, self.env):  # a plain shell that says why, never a 2nd server
+            # no marks: the page must not take it for tmux, nor a run as delivered
+            return ["/bin/sh", "-c", 'printf "greenlight: %s\\n" "$1"; exec "$2" -l', "sh", why, shell], False, [], None
         run_cmd = ""
         tmp_file: str | None = None
         if run:
@@ -639,11 +642,6 @@ class TermBridge:
                 tmp_file or "/dev/null/live",
             )
 
-        if why := ensure_server(self.socket, self.tmux_bin, self.env):  # a plain shell that says why, never a 2nd server
-            if tmp_file:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_file)
-            return ["/bin/sh", "-c", 'printf "greenlight: %s\\n" "$1"; exec "$2" -l', "sh", why, shell], False, marks, None
         marks.append(self.tmux_mark.encode("utf-8", errors="replace"))
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         argv = [*base, "start-server", *self.pool.opts_argv, ";", "new-session", "-A", "-s", session, "-c", cwd]

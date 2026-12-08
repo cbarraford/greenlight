@@ -2005,6 +2005,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let again = launch { $0.contains(tmuxMark) }  // tmux, not this shell, has it: a broken live branch would exec the brief here
             check("pane: a run onto its live session (a reconnect that raced the mark) is marked, not run again, and saves no file",
                   again.contains(mark) && again.contains(tmuxMark) && !FileManager.default.fileExists(atPath: out) && leftovers() == before)
+            // the server this pane started has tmux_server.NOFILE open files, not the app's 256 (it never lowers a higher one)
+            _ = login("\(sock) run-shell 'ulimit -n' > \(shellQuote(dir + "/lim"))")
+            let lim = (try? String(contentsOfFile: dir + "/lim", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            check("pane: the tmux server a pane starts gets at least 8192 open files (got \(lim))", lim == "unlimited" || (Int(lim) ?? 0) >= 8192)
         }
         _ = login("\(sock) kill-server 2>/dev/null")
         check("pane: the long-run check's tmux server is gone", [1, 127].contains(login("\(sock) has-session 2>/dev/null")))  // not -1: couldn't ask
@@ -2013,11 +2017,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let deaf = cmd.replacingOccurrences(of: "\(pyCmd(on: "local"))/tmux_server.py ensure", with: "sh -c 'exit 3'")
             let p = Pty(); var shown = Data(); p.onOutput = { shown.append($0) }
             p.start(cols: 80, rows: 24, cmd: deaf)
-            let said = { String(decoding: shown, as: UTF8.self).contains("no second one was started") }, until = Date() + 15
+            let text = { String(decoding: shown, as: UTF8.self) }, said = { text().contains("no second one was started") }, until = Date() + 15
             while !said() && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
             RunLoop.main.run(until: Date() + 0.5); p.stop()
-            check("pane: a deaf tmux server (ensure rc 3) gets a plain shell that says why, and no second server",
-                  deaf != cmd && said() && [1, 127].contains(login("\(sock) has-session 2>/dev/null")))
+            check("pane: a deaf tmux server (ensure rc 3) gets a plain shell that says why: no second server, no tmux or run mark, run not run",
+                  deaf != cmd && said() && [1, 127].contains(login("\(sock) has-session 2>/dev/null"))
+                  && !text().contains(tmuxMark) && !text().contains(mark) && !FileManager.default.fileExists(atPath: out) && leftovers() == before)
             _ = login("\(sock) kill-server 2>/dev/null")
         }
         _ = login("rm -f \"${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/gl-unit-run-\(getpid())\"")  // then its socket, which tmux leaves

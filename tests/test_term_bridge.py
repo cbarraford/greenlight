@@ -766,7 +766,7 @@ def test_standby_clients_blocked_on_the_socket_lock_never_pile_up(tmp_path, monk
     env = term_bridge.build_env({"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SHELL": "/bin/sh"})
     tmux_bin = shutil.which("tmux", path=env["PATH"])
     assert tmux_bin
-    sock_dir = Path("/tmp") / f"tmux-{os.getuid()}"  # noqa: S108 - tmux's own default socket dir (the pool's env has no TMUX_TMPDIR)
+    sock_dir = Path(env.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"  # noqa: S108 - where the pool's tmux looks
     sock_dir.mkdir(mode=0o700, exist_ok=True)
     pool = term_bridge.StandbyPool(tmux_bin, sock, env)
     ws1, ws2 = tmp_path / "w1", tmp_path / "w2"
@@ -811,8 +811,10 @@ def test_a_deaf_server_gets_a_plain_shell_that_says_why_and_no_tmux(monkeypatch,
     bridge.tmux_bin, bridge.socket, bridge.env = "/usr/bin/tmux", "gl-x", {"SHELL": "/bin/sh"}
     bridge.pool = SimpleNamespace(has_session=lambda s: False, claim=lambda c, s: False, opts_argv=[])
     bridge.run_mark = bridge.tmux_mark = "m"
-    argv, attached, _marks, tmp = bridge._build_launch_argv("mc-x", str(tmp_path), "")
+    bridge._write_run_file = lambda _run: pytest.fail("a deaf server's run is never handed on")
+    argv, attached, marks, tmp = bridge._build_launch_argv("mc-x", str(tmp_path), "echo brief")
     assert argv[:2] == ["/bin/sh", "-c"] and "isn't answering" in argv[4] and not attached and tmp is None
+    assert marks == [] and "echo brief" not in " ".join(argv)  # no tmux or run mark: the page never takes it as delivered
     assert "/usr/bin/tmux" not in argv and not any("new-session" in a or "start-server" in a for a in argv)
     out = subprocess.run(argv[:4] + [argv[4], "/bin/true"], capture_output=True, text=True, timeout=10).stdout
     assert out == "greenlight: a tmux server holds -L gl-x but isn't answering\n"

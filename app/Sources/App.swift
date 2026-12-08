@@ -3331,6 +3331,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let go = { (arg: String) in "exec $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
         let goNoTmux = { (arg: String) in "exec env \(envArgs) $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
         let inner = App.fastPathPrefix + (cwd.isEmpty ? "cd; " : "cd \(shellQuote(cwd)) 2>/dev/null || cd; ")
+            // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py.
+            // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every
+            // agent: a plain shell instead, before any mark (the page mustn't take it for tmux) or the run (never marked delivered)
+            + (isLocalHost(hooksHost ?? host) ? "\(pyCmd(on: "local"))/tmux_server.py ensure >/dev/null 2>&1 || [ $? != 3 ] || { "
+                + "echo 'greenlight: the tmux server is not answering (out of open files?), so no second one was started: see diag.py doctor'; "
+                + "exec env \(envArgs) $SHELL -l; }; " : "")
             + (run.isEmpty ? "command -v tmux >/dev/null || exec env \(envArgs) $SHELL -l; "
                 : "r=\(shellQuote(run)); f=; if ! command -v tmux >/dev/null; then :; "
                 + "elif \(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null; then f=/dev/null/live; "
@@ -3338,11 +3344,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 + "printf '\(App.runMark)'; [ -n \"$f\" ] || \(goNoTmux("$1"))\"$r\"; ")
             + "unset TMUX; printf '\(App.tmuxMark)'; "  // unset TMUX: a launch from inside tmux would refuse to nest; -A attaches a live session read-write
             + "\(App.tmux) has-session -t \(shellQuote("=" + session)) 2>/dev/null || printf '\(App.freshMark)'; "
-            // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py
-            // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every agent
-            + (isLocalHost(hooksHost ?? host) ? "\(pyCmd(on: "local"))/tmux_server.py ensure >/dev/null 2>&1 || [ $? != 3 ] || { "
-                + "echo 'greenlight: the tmux server is not answering (out of open files?), so no second one was started: see diag.py doctor'; "
-                + "rm -f \"$f\" 2>/dev/null; exec env \(envArgs) $SHELL -l; }; " : "")
             // a server started here inherits this shell's open-file limit (a Mac app's is 256): tmux_server.NOFILE, never lowered
             + "[ \"$(ulimit -n)\" -lt 8192 ] 2>/dev/null && ulimit -Sn 8192 2>/dev/null; "
             + "exec \(App.tmux) start-server \\; "
