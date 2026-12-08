@@ -76,16 +76,19 @@ TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest
     re.compile(r"^\s*(?:FAIL|✕)\s+([\w./-]+\.(?:test|spec)\.[jt]sx?)"),
     re.compile(r"^test ([\w:]+) \.\.\. FAILED"),
     re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)"),
+    re.compile(r"^(?:not ok|FAIL)\s+(\S.{2,158}?)\s*$"),  # this repo's script-style .cjs suites (and TAP): the case's name
 )
+TB_FRAME_RE = re.compile(r'File "(?:[^"]*/)?(tests/test_[\w-]+\.py)", line \d+, in (\w+)')  # a script-style test's frame
+TB_END_RE = re.compile(r"^(?:\w+\.)*\w*(?:Error|Exception)\b")  # the traceback's last line: what it raised
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # GitHub Actions (`<job>\t<step>\t<ISO-Z> `) and timestamped GitLab lines (`<ISO> `)
 PREFIX_RE = re.compile(r"^(?:[^\t\n]+\t){1,2}\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+|"
                        r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\s+")
 ERROR_RE = re.compile(r"\b(?:error|fail(?:ed|ure)?|fatal|panic|exception|traceback|assert(?:ion)?|killed)\b", re.I)
 NOISE_RE = re.compile(r"^(?:section_(?:start|end)|\$ |Running with gitlab-runner|Preparing|Getting source|Executing|"
-                      r"Cleaning up|Uploading artifacts|WARNING: )|0 failed|no errors?\b|--fail", re.I)
+                      r"Cleaning up|Uploading artifacts|WARNING: |ok\b)|0 failed|no errors?\b|--fail", re.I)  # ok: a passing case
 TESTFILE_RE = re.compile(r"[\w-]*(?:_test\.go|test_[\w-]*\.py|[\w-]*_test\.py|\.(?:test|spec)\.[jt]sx?)\b")
-PATH_RE = re.compile(r"(?<![\w/])((?:[\w.-]+/)*[\w.-]+\.(?:py|go|js|jsx|ts|tsx|rs|swift|rb|java|kt|c|cc|cpp|h|sh))\b")
+PATH_RE = re.compile(r"(?<![\w/])((?:[\w.-]+/)*[\w.-]+\.(?:py|go|cjs|mjs|js|jsx|ts|tsx|rs|swift|rb|java|kt|c|cc|cpp|h|sh))\b")
 NORMALIZE = (  # order matters: the longest / most specific first
     (ANSI_RE, ""),
     (re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"), "<ts>"),
@@ -121,8 +124,15 @@ def job_key(name):
 
 def failing_tests(lines):
     """[test id] in log order, deduped, at most 20."""
-    out = []
+    out, frame = [], None
     for line in lines:
+        if m := TB_FRAME_RE.search(line):  # a script-style test (no pytest summary): its innermost tests/ frame, once it raises
+            frame = f"{m[1]}::{m[2]}"
+            continue
+        if frame and TB_END_RE.match(line.strip()):
+            out.append(frame)
+            frame = None
+            continue
         for rx in TEST_RES:
             if m := rx.search(line):
                 out.append("::".join(g for g in m.groups() if g) if len(m.groups()) > 1 else m[1])
@@ -142,6 +152,20 @@ def test_paths(tests, lines=()):
     return list(dict.fromkeys(out))[:20]
 
 
+def step_output(lines):
+    """Lines without GitHub's step headers (`##[group]Run <script>` … `##[endgroup]`): the echoed script and its env are
+    the step's source, not its output (a guard's own `echo "::error::…"` there read as every failure's error)."""
+    out, header = [], False
+    for ln in lines:
+        if ln.startswith("##[group]Run "):
+            header = True
+        elif header:
+            header = not ln.startswith("##[endgroup]")
+        else:
+            out.append(ln)
+    return out
+
+
 def first_error(lines):
     """The first line that reads as the failure, not the runner's chatter after it."""
     return next((ln for ln in lines if ERROR_RE.search(ln) and not NOISE_RE.search(ln.strip())), "")
@@ -149,14 +173,14 @@ def first_error(lines):
 
 def classify(job_name, log):
     """{sig, kind: infra|test|unknown, infra, tests, paths, line}: deterministic for the same failure."""
-    raw = ANSI_RE.sub("", str(log or "")).splitlines()
-    lines = [PREFIX_RE.sub("", ln) for ln in raw if ln.strip()]
+    raw = ANSI_RE.sub("", str(log or "").replace("\ufeff", "")).splitlines()
+    lines = step_output([PREFIX_RE.sub("", ln) for ln in raw if ln.strip()])
     lines = [ln for ln in lines if ln.strip()]
     tests = failing_tests(lines)
     infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in lines)), None)
     err = first_error(lines)
     kind = "test" if tests else "infra" if infra else "unknown"
-    basis = ",".join(sorted(tests)) if tests else infra or normalize(err)
+    basis = ",".join(sorted(normalize(t) for t in tests)) if tests else infra or normalize(err)  # a temp path in a name: stable
     sig = hashlib.sha1(f"{job_key(job_name)}|{kind}|{basis}".encode()).hexdigest()[:12]
     error_lines = [ln for ln in lines if ERROR_RE.search(ln) or TESTFILE_RE.search(ln)][:40]
     return {"sig": sig, "kind": kind, "infra": infra, "tests": tests, "paths": test_paths(tests, error_lines),

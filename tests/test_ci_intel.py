@@ -69,6 +69,37 @@ assert oom_in_tests["kind"] == "test" and oom_in_tests["infra"] is None  # a nam
 unk = ci_intel.classify("t", "$ make\nsection_start:1:build\nerror: something odd at 12:00:01\nmore")
 assert unk["kind"] == "unknown" and unk["line"] == "error: something odd at <ts>", unk
 
+# GitHub's step header (`##[group]Run <script>` … `##[endgroup]`) is the step's source: a guard's echoed `::error::` there is
+# never the failure, and a passing case's `ok  … error …` line isn't either. A script-style test's traceback names it.
+def gh(step, *ls):
+    return "".join(f"mac\t{step}\t\ufeff2026-12-08T18:30:15.1Z {ln}\n" if i == 0 else f"mac\t{step}\t2026-12-08T18:30:15.1Z {ln}\n"
+                   for i, ln in enumerate(ls))
+
+
+HEADER = ("##[group]Run if ! command -v tmux; then brew install tmux; fi",
+          "\x1b[36;1mcommand -v tmux || { echo \"::error::tmux is not on the runner PATH\"; exit 1; }\x1b[0m",
+          "##[endgroup]", "ok  invalid workspace name returns error cleanly")
+
+
+def tb(fn, line, err):
+    return gh("E2E", *HEADER, "Traceback (most recent call last):",
+              '  File "/w/app/tests/test_ui.py", line 1648, in <module>', "    main()",
+              f'  File "/w/app/tests/test_ui.py", line {line}, in {fn}', "    assert got",
+              '  File "/w/app/scripts/ui.py", line 9, in wait_for', err, "##[error]Process completed with exit code 1.")
+
+
+one, two = ci_intel.classify("mac", tb("verify_sheet", 1185, "AssertionError: came back to ''")), ci_intel.classify("mac", tb("verify_log", 700, "RuntimeError: timed out"))
+assert one["kind"] == "test" and one["tests"] == ["tests/test_ui.py::verify_sheet"] and "tests/test_ui.py" in one["paths"], one
+assert "tmux" not in one["line"] and not one["line"].startswith("ok"), one["line"]  # the header and a passing case are skipped
+assert one["sig"] != two["sig"] and two["tests"] == ["tests/test_ui.py::verify_log"], (one, two)  # two failures, two signatures
+assert ci_intel.classify("mac", tb("verify_sheet", 1190, "AssertionError: x"))["sig"] == one["sig"]  # line numbers move; same test
+bare = ci_intel.classify("mac", gh("E2E", *HEADER, "##[error]Process completed with exit code 1."))
+assert bare["kind"] == "unknown" and "tmux" not in bare["line"], bare  # nothing else failed: the header still isn't the error
+cjs = ci_intel.classify("js", gh("JS", "ok  a passing case", "FAIL full send: the row answers its question", "##[error]tests/test_dash.cjs failed"))
+assert cjs["kind"] == "test" and cjs["tests"] == ["full send: the row answers its question"] and "tests/test_dash.cjs" in cjs["paths"], cjs
+tmp = [ci_intel.classify("py", f"FAIL /tmp/tmp{s}/test_empty.py: no executable tests found")["sig"] for s in ("ab12cd", "zz9yx8")]
+assert tmp[0] == tmp[1], tmp  # a temp path in a case's name doesn't split its signature
+
 
 # ---- rows
 
