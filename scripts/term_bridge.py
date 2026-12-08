@@ -423,7 +423,13 @@ class StandbyPool:
             try:
                 rc = self.warm_proc.wait(timeout=0.05)
             except subprocess.TimeoutExpired:
-                return False
+                # tmux creates the session before its client process has fully exited.
+                # Claim the usable session now and reap that client through the retired list.
+                if not self.has_session(self.warm_name):
+                    return False
+                self._retired.append((self.warm_proc, self.warm_name))
+                self.warm_proc = None
+                rc = 0
             self.warm_proc = None
             if rc != 0:
                 name = self.warm_name

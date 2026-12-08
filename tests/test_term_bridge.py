@@ -160,6 +160,28 @@ def test_ade_basement_panes_ignores_warm_standby_sessions(monkeypatch):
     assert [p["session"] for p in got] == ["mc-real1"]
 
 
+def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeypatch):
+    """A ready tmux session is claimable even while its creating client is finishing."""
+    class _FinishingProc:
+        def wait(self, timeout: float) -> int:
+            raise subprocess.TimeoutExpired("tmux", timeout)
+
+        def poll(self) -> None:
+            return None
+
+    pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-test", {})
+    name = "gl-warm-123-deadbeef"
+    proc = _FinishingProc()
+    pool.warm_name = name
+    pool.warm_cwd = str(tmp_path)
+    pool.warm_proc = proc  # type: ignore[assignment]
+    monkeypatch.setattr(pool, "has_session", lambda session: session == name)
+    monkeypatch.setattr(pool, "_run_quick", lambda args, timeout: 0)
+
+    assert pool.claim(str(tmp_path), "mc-claimed") is True
+    assert pool._retired == [(proc, name)]
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
 def test_term_bridge_multiplex_standby_claim_run_and_cleanup(tmp_path):
     sock = f"gl-tb-test-{os.getpid()}"
