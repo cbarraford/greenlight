@@ -166,7 +166,8 @@ def observe(agents, panes, is_agent):
 def resume(rec, panes, busy=False, created=None, binary=None):
     """What the Basement button does for a workspace, from its record: {"harness", "session"} attaches to the session (its agent
     still runs there), {"harness"} starts the harness's continue command there ("bin": config.json's harnesses.<name>.bin),
-    {} is a plain shell. busy: its agent is working, or waiting on you, somewhere we can't attach to: a second copy would fight it.
+    {} is a plain shell. busy: its agent is working, waiting on you, or open at all
+    somewhere we can't attach to (an outside one idle at its prompt too, #364): a second copy would fight it.
     created (ms): the worktree's birth; a record used before it is a deleted workspace's at the same path. ponytail: a used
     of 0 (an ADE that gives no times, herdr) can't be told apart, so it stands."""
     if not rec:

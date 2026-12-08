@@ -273,3 +273,32 @@ def test_agent_sessions_go_by_what_runs_not_a_lingering_title():
           {"session": "gl-warm-1", "cwd": "/w/a", "title": "", "cmd": "claude"},  # not one of ours
           {"session": "mc-d", "cwd": "/elsewhere", "title": "", "cmd": "claude"}]
     assert dash.agent_sessions(tm, ["/w/a", "/w/b"]) == {"/w/a": ["mc-a", "mc-c"]}
+
+
+def test_an_idle_outside_agent_keeps_the_basement_button_from_continuing_beside_it(home, monkeypatch):
+    """#364: an agent open outside our tmux (Orca's or cmux's terminal, a plain one) sits idle at its prompt, so it reads
+    `done`; the Basement button must not continue its session beside it. Through the real listing, live_agents and add_resume."""
+    import external
+    ws = ("/srv/w/idle", "/srv/w/free", "/srv/w/mine")
+    monkeypatch.setattr(ade_basement, "saved", lambda: ["/srv/w/app"])
+    monkeypatch.setattr(ade_basement, "git", lambda repo, *a: "".join(f"worktree {p}\n" for p in ("/srv/w/app", *ws)))
+    monkeypatch.setattr(ade_basement, "git_info", lambda p: {"path": p, "branch": "refs/heads/x", "isMainWorktree": p == "/srv/w/app",
+                                                             "repoId": "/srv/w/app", "repo": "app", "projectId": None})
+    out_at = external.time.time() - 3600  # at its prompt for an hour: `done`, not working
+    monkeypatch.setattr(external, "agents", lambda fresh=False, strict=False: [
+        {"pid": 21, "agent": "claude", "cwd": p, "start": 1700, "out_at": out_at} for p in ("/srv/w/idle", "/srv/w/mine")])
+    last_agent.note({p: ("claude", None, NOW) for p in ws})  # the Basement ran claude in each before
+    last_agent.note({"/srv/w/mine": ("claude", "mc-mine", NOW)}, force=True)
+    tm = _tmux_rows(["%1", "mc-mine", "/srv/w/mine", "✳ Done", "1", "claude"])  # our own session, still running claude there
+    with mock.patch.object(ade_basement.subprocess, "run", return_value=tm):
+        live = dash.live_agents()
+        assert live["/srv/w/idle"][1]["state"] == "done" and live["/srv/w/idle"][1]["external"]  # idle: the old busy check passed it
+        pucks = [{"path": p} for p in ws]
+        dash.add_resume(pucks, [(p, dash.resume_agent(live[p][1], live[p][0])) for p in ws])  # as snapshot() builds them
+    by = {p["path"]: p["resume"] for p in pucks}
+    assert by["/srv/w/idle"] == {}  # no `claude --continue` beside the open one: a plain shell
+    assert by["/srv/w/free"] == {"harness": "claude"}  # nothing open: continue its last session, as before
+    assert by["/srv/w/mine"] == {"harness": "claude", "session": "mc-mine"}  # our own live session still attaches
+    assert dash.resume_agent({"state": "done", "agentType": "claude"}, {"agents": [{"state": "done", "external": True}]})["external"]
+    monkeypatch.setattr(ade_basement, "worktrees", lambda: [{"path": p} for p in ws])
+    assert dash.outside_agent("/srv/w/idle") == "claude"  # the card's Connect (tree info's `outside`): idle counts there too
