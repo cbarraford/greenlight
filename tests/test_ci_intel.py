@@ -216,7 +216,11 @@ with mock.patch.object(greenlight, "run", side_effect=lambda cmd, timeout=None: 
 assert first == ["ci-retried gamma: unit (infra (oom))"] and len(calls) == 1, (first, calls)
 assert "cap (1) reached" in second[0], second
 assert ws_state.load("gamma")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
-assert ci_intel.gate(infra, ws_state.load("gamma")) is None  # retried once at this commit: an agent takes it now
+g = ci_intel.gate(infra, ws_state.load("gamma"))  # a micro-tick right after the retry: the forge may still show the failure
+assert g["do"] == "skip" and "just retried" in g["why"], g
+assert ws_state.load("gamma")["ci_retried"]["sha"] == "a1b2c3d4e5f6"
+later = time.time() + ci_intel.RETRY_SETTLE + 1
+assert ci_intel.gate(infra, ws_state.load("gamma"), now=later) is None  # retried once at this commit: an agent takes it now
 infra["mr"]["sha"] = infra["_ci"]["sha"] = "bbbbbbbbbbbbbb"
 assert ci_intel.gate(infra, ws_state.load("gamma"))["do"] == "ci_retry"  # a new commit gets its own retry
 # the cap is configurable 1-2 and never more

@@ -270,6 +270,8 @@ def record_ci_retry(name, keys):
         for k in keys:
             tried[k] = tried.pop(k, 0) + 1  # re-inserted last: the newest stay when the cap trims
         c["ci_retries"] = dict(list(tried.items())[-CI_RETRY_CAP:])
+        c["ci_retried"] = {"sha": str(keys[0]).split(":", 1)[0] if keys else "", "at": int(time.time())}  # ci_intel.gate
+                                                                                    # (the key's sha is its first 12)
         save(c)
         return {k: c["ci_retries"][k] for k in keys}
 

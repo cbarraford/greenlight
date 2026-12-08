@@ -45,6 +45,7 @@ STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 LEDGER = STATE / "ci_intel.json"
 LOGS = STATE / "ci_intel" / "logs"
 DEFAULTS = {"window_hours": 6, "min_branches": 2, "max_fetch": 6, "retry_cap": 1, "defer_mins": 20}
+RETRY_SETTLE = 300  # s after a retry at a head while a scan may still show the old failure: no agent for it yet
 MAX_SIGS, MAX_SEEN, MAX_PASSED, MAX_PENDING, MAX_JOBS, MAX_LOGS = 400, 40, 10, 400, 800, 60
 TTL = 30 * 86400
 LOG_TAIL = 200_000  # bytes of a log kept: the first real error is near the end of a long job
@@ -595,6 +596,9 @@ def gate(r, card, o=None, now=None):
     if not all(retry_cmd(forge, project, j) for j in jobs):
         return None  # cannot retry mechanically: let an agent look at it
     if any(tried.get(retry_key(ci["sha"], j), 0) >= o["retry_cap"] for j in jobs):
+        last = (card or {}).get("ci_retried") or {}
+        if last.get("sha") == (ci["sha"] or "")[:12] and now - float(last.get("at") or 0) < RETRY_SETTLE:  # a micro-tick right after it
+            return {"do": "skip", "why": "CI just retried at this commit: the forge may not show the re-run yet"}
         return None  # retried already at this commit: an agent looks at it now
     return {"do": "ci_retry", "sha": ci["sha"], "why": "; ".join(dict.fromkeys(reasons)),
             "jobs": [{k: j.get(k) for k in ("name", "id", "url", "stage", "sig")} for j in jobs]}

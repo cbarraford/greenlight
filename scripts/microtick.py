@@ -10,8 +10,11 @@
 Triggers (a local agent pane going working → done/waiting or exiting, see pane_log.py; a verified forge webhook,
 see webhooks.py; poll(), which auto.py runs every minute: any scanned workspace's agent going working → done/waiting,
 whatever its ADE or harness, and a `ci`-owned row's pipeline finishing; the user answering a question, decisions.py;
-a mechanical step the orchestrator just ran, "step", or a dispatch it skipped because the scan went stale, "stale",
-at most CHAIN_MAX in a row) call enqueue(). Each workspace has one entry in $GREENLIGHT_HOME/microticks/<key>.json, changed
+and greenlight's own re-queues, at most CHAIN_MAX in a row: a mechanical step or CI retry the orchestrator just ran,
+"step", a step or dispatch it left because the scan went stale, "stale", and an answer greenlight gave itself,
+"auto_answer") call enqueue(). The poll and the answer triggers need an enabled orchestrator automation
+(orchestrator_enabled); a micro-tick already queued drains either way, as a verify or webhook one always has.
+Each workspace has one entry in $GREENLIGHT_HOME/microticks/<key>.json, changed
 only under its flock:
   - debounce: a trigger is due `debounce` seconds after the last one; a burst (pane redraws, a webhook storm) folds
     into one run, but never waits more than `max_wait` past its first trigger.
@@ -22,8 +25,8 @@ or the tick exits 75 because it was, the entry stays queued and is retried `retr
 
 config.json "microticks": {"local": false, "poll": true, "settle": 120, "debounce": 8, "max_wait": 60, "cooldown": 30,
                            "retry": 10, "timeout": 900, "lock_wait": 600, "webhooks": {...}}   (webhooks: see webhooks.py)
-"local" turns on pane_log.py's triggers, "poll": false turns off poll() (so does having no enabled orchestrator
-automation); enqueue() itself always queues (a webhook is its own opt-in). "lock_wait": how long a scheduled tick waits
+"local" turns on pane_log.py's triggers, "poll": false turns off poll(); enqueue() itself always queues (a webhook is
+its own opt-in). "lock_wait": how long a scheduled tick waits
 for a running micro-tick (orchestrate.take_tick_lock) before skipping to the next schedule.
 """
 from __future__ import annotations
@@ -222,6 +225,16 @@ def entries() -> list[dict[str, Any]]:
 WANT = "orchestrate.want"  # touched every 0.5 s by a scheduled tick waiting for orchestrate.lock (orchestrate.take_tick_lock)
 
 
+def lock_wait() -> float:
+    """config "lock_wait": how long a scheduled tick waits for a running micro-tick (orchestrate.take_tick_lock), at most a
+    third of its automation's timeout (auto.py's GREENLIGHT_TICK_TIMEOUT), so the wait never leaves it no time to act."""
+    try:
+        cap = float(os.environ.get("GREENLIGHT_TICK_TIMEOUT") or "inf") / 3
+    except ValueError:
+        cap = float("inf")
+    return min(_num(config(), "lock_wait"), cap)
+
+
 def scheduled_waiting(now: float | None = None) -> bool:
     """A scheduled tick is waiting for orchestrate.lock: micro-ticks give it the lock first. A marker its owner stopped
     touching (killed mid-wait) counts for 10 s only."""
@@ -380,10 +393,14 @@ def scanned_rows() -> list[dict[str, Any]]:
 
 
 def poll_enabled() -> bool:
-    """config "poll" isn't false and an orchestrator automation (auto.py --orchestrator) is enabled: a micro-tick acts like a
-    scheduled tick, so the poll and the answer trigger run only where one would. Off when the user turned greenlight off."""
-    if config().get("poll") is False:
-        return False
+    """config "poll" isn't false, and orchestrator_enabled()."""
+    return config().get("poll") is not False and orchestrator_enabled()
+
+
+def orchestrator_enabled() -> bool:
+    """An orchestrator automation (auto.py --orchestrator) is enabled. A micro-tick acts like a scheduled tick, so the poll
+    and the answer trigger queue one only where a scheduled tick would run (not after `auto.py edit … --disabled`, the
+    app's interval 0, or with an agentic greenlight automation only)."""
     try:
         autos = json.loads((home() / "automations.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -451,6 +468,18 @@ def _ci_edges(rows: dict[str, Any], prev: dict[str, Any], settled) -> tuple[list
             fired[p] = sha
             out.append((p, "ci"))
     return out, fired
+
+
+def forget_ci(path: str | None) -> None:
+    """Forget the head poll() last queued a `ci` micro-tick for at `path`: a CI retry re-runs that head, and its finish
+    must queue again even if no poll saw it running (a watcher's micro-tick can rescan it `ci`-owned first)."""
+    if not path:
+        return
+    with _locked("poll") as got:
+        prev = _read(".poll") if got else {}
+        if path in (prev.get("ci") or {}):
+            prev["ci"].pop(path)
+            _write(".poll", prev)
 
 
 def poll(states: dict[str, set[str]] | None = None, settled=None, now: float | None = None) -> list[tuple[str, str]]:

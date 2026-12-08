@@ -1907,12 +1907,7 @@ def act(rows, cards, acts):
         try:
             result = act_one(r, name, a, cards, live_snapshot, rows)
             done += result
-            if a["do"] in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
-                chain_step(r)
-            elif any(x.startswith("left ") and STALE.search(x) for x in result):
-                chain_step(r, "stale")  # its plan was stale: re-plan from a fresh scan now, not at the next scheduled tick
-            elif a["do"] == "ci_retry" and any(x.startswith("ci-retried ") for x in result):
-                chain_step(r)  # a fresh scan sees the re-run running, so the row is `ci`-owned and the poll sees it finish
+            chain_after(r, a["do"], result)
             if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
@@ -1953,11 +1948,22 @@ STEP_WENT = ("ran ", "re-reviewed ", "confirmed drift ")  # act_one's word for a
 STALE = re.compile(r"(changed|opened) (since (the )?scan|during final check)")
 
 
-def take_tick_lock(lk, workspace, wait=None):
+def _skill_version():
+    """The skill's VERSION file (update.py deploy rewrites it when it copies a new version over this one), or ""."""
+    try:
+        return (HERE.parent / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+STARTED_AS = _skill_version()  # the code this process imported
+
+
+def take_tick_lock(lk, workspace):
     """orchestrate.lock for a tick. A micro-tick (`workspace`) never waits: the queue retries it, and while a scheduled tick
-    is waiting (microtick.WANT) it steps aside. A scheduled tick waits up to config microticks.lock_wait (600 s; a micro-tick's
-    p95 is ~30 s) for a running one, with WANT set so the queue starts no other, instead of skipping adopt, cleanup and
-    the full scan for a whole schedule."""
+    is waiting (microtick.WANT) it steps aside. A scheduled tick waits up to microtick.lock_wait() (a micro-tick's p95 is
+    ~30 s) for a running one, with WANT set so the queue starts no other, instead of skipping adopt, cleanup and the full
+    scan for a whole schedule."""
     import microtick  # noqa: PLC0415
     if workspace and microtick.scheduled_waiting():
         return False
@@ -1968,14 +1974,18 @@ def take_tick_lock(lk, workspace, wait=None):
         if workspace:
             return False
     want = microtick.home() / microtick.WANT
-    deadline = time.time() + (microtick._num(microtick.config(), "lock_wait") if wait is None else wait)
+    deadline = time.time() + microtick.lock_wait()
     try:
         while time.time() < deadline:
             want.touch()
             time.sleep(0.5)
             with contextlib.suppress(BlockingIOError):
                 fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
+                if _skill_version() == STARTED_AS:
+                    return True
+                fcntl.flock(lk, fcntl.LOCK_UN)  # update.py deployed over this code while it waited: the next tick runs it
+                diag.event("guard", guard="concurrency", did="tick_skip", status="deployed")
+                return False
         diag.event("guard", guard="concurrency", did="tick_skip")  # the micro-tick outlasted the wait: next schedule
         return False
     finally:
@@ -1983,9 +1993,24 @@ def take_tick_lock(lk, workspace, wait=None):
             want.unlink()
 
 
+def chain_after(r, do, result):
+    """Queue the micro-tick an act_one result calls for: a mechanical step went through ("step"), or its plan was stale
+    ("stale": re-plan from a fresh scan now, not at the next scheduled tick). A CI retry is a step too: its scan sees the
+    re-run running, so the row is `ci`-owned and the poll sees it finish (at this head, which the poll forgets now)."""
+    if do == "ci_retry" and any(x.startswith("ci-retried ") for x in result):
+        with contextlib.suppress(Exception):
+            import microtick  # noqa: PLC0415
+            microtick.forget_ci(r.get("path"))
+        chain_step(r)
+    elif do in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
+        chain_step(r)
+    elif any(x.startswith("left ") and STALE.search(x) for x in result):
+        chain_step(r, "stale")
+
+
 def chain_step(r, reason="step"):
-    """A mechanical step went through (mark ready, a re-review, a confirmed head), or "stale": a step left because the scan
-    went stale. Queue a micro-tick, so it runs within a minute instead of at the next scheduled tick (microtick.CHAIN_MAX in a row)."""
+    """A mechanical step went through (mark ready, a re-review, a confirmed head, a CI retry), or "stale": a step left
+    because the scan went stale. Queue a micro-tick, so it runs within a minute instead of at the next scheduled tick (microtick.CHAIN_MAX in a row)."""
     if not r.get("path"):
         return
     with contextlib.suppress(Exception):  # best effort: the scheduled tick still comes

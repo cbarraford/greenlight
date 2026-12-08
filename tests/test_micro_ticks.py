@@ -307,6 +307,7 @@ def test_full_tick_skip_stays_exit_0(gl_home):
 def test_a_scheduled_tick_waits_for_a_micro_tick_and_goes_first(gl_home, tmp_path):
     """A scheduled tick that finds a micro-tick holding orchestrate.lock waits for it (no 30-minute skip of adopt, cleanup
     and the full scan), and while it waits the queue starts no other micro-tick."""
+    _config(gl_home, lock_wait=20)
     lock = gl_home / "orchestrate.lock"
     holder = open(lock, "w")  # noqa: SIM115 - released from the thread below
     fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -316,7 +317,7 @@ def test_a_scheduled_tick_waits_for_a_micro_tick_and_goes_first(gl_home, tmp_pat
 
     def scheduled():
         with open(lock, "w") as lk:
-            got.append(orchestrate.take_tick_lock(lk, None, wait=20))
+            got.append(orchestrate.take_tick_lock(lk, None))
             fcntl.flock(lk, fcntl.LOCK_UN)
     t = threading.Thread(target=scheduled)
     t.start()
@@ -332,6 +333,40 @@ def test_a_scheduled_tick_waits_for_a_micro_tick_and_goes_first(gl_home, tmp_pat
     holder.close()
     t.join(10)
     assert got == [True] and not microtick.scheduled_waiting()
+
+
+def test_a_scheduled_tick_skips_when_a_deploy_replaced_its_code_while_it_waited(gl_home, monkeypatch):
+    """update.py deploy copies a new version over the skill under orchestrate.lock: a tick that waited through it must not
+    run the old code it imported against the new scripts on disk."""
+    _config(gl_home, lock_wait=20)
+    lock = gl_home / "orchestrate.lock"
+    monkeypatch.setattr(orchestrate, "STARTED_AS", "old")
+    monkeypatch.setattr(orchestrate, "_skill_version", lambda: "new")
+    holder = open(lock, "w")  # noqa: SIM115 - released below, while the tick waits
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    got: list[bool] = []
+    t = threading.Thread(target=lambda: got.append(orchestrate.take_tick_lock(open(lock, "w"), None)))  # noqa: SIM115
+    t.start()
+    deadline = time.time() + 5
+    while not microtick.scheduled_waiting() and time.time() < deadline:
+        time.sleep(0.05)
+    fcntl.flock(holder, fcntl.LOCK_UN)
+    holder.close()
+    t.join(10)
+    assert got == [False] and not microtick.orchestrator_busy()  # skipped, and the lock is free again
+
+
+def test_the_lock_wait_leaves_the_tick_two_thirds_of_its_timeout(gl_home, monkeypatch):
+    import auto
+    assert microtick.lock_wait() == 600
+    monkeypatch.setenv("GREENLIGHT_TICK_TIMEOUT", "600")
+    assert microtick.lock_wait() == 200
+    monkeypatch.setenv("GREENLIGHT_TICK_TIMEOUT", "junk")
+    assert microtick.lock_wait() == 600
+    proc = mock.Mock(returncode=0, communicate=mock.Mock(return_value=("", None)))
+    with mock.patch.object(auto.subprocess, "Popen", return_value=proc) as popen:
+        auto.orchestrator({"timeout": 10}, mock.Mock())
+    assert popen.call_args.kwargs["env"]["GREENLIGHT_TICK_TIMEOUT"] == "600"
 
 
 def test_a_waiting_marker_its_owner_stopped_touching_expires(gl_home):
@@ -845,15 +880,24 @@ def test_a_stale_plan_and_an_answer_queue_a_micro_tick(gl_home, tmp_path):
     assert microtick.enqueue(ws, "step", now=3100.0) is None
     decisions.settle(rec, "dispatch again", "chat")  # the user's own answer is a real trigger
     assert microtick.entries()[0]["reasons"]["answer"] == 2
+    _config(gl_home, poll=False)  # "poll": false is the poll's switch only
+    decisions.settle(rec, "dispatch again", "chat")
+    assert microtick.entries()[0]["reasons"]["answer"] == 3
 
 
 def test_a_ci_retry_queues_a_micro_tick(gl_home, tmp_path):
     """The re-run's own scan shows it running, so the row is `ci`-owned and the poll sees it finish."""
     ws = _ws(tmp_path)
     row = {"id": "wid", "path": ws, "name": "w", "card": "w", "next": {"step": "ci_green", "owner": "agent"}}
+    _scan(gl_home, row | {"next": {"owner": "ci"}})
+    assert microtick.poll({}, lambda r: "sha1") == [(ws, "ci")]
     with mock.patch.object(orchestrate, "act_one", return_value=["ci-retried w: unit (flake)"]):
         orchestrate.act([row], {}, [{"do": "ci_retry", "id": "wid", "ws": "w", "sig": "s"}])
-    assert [list(e["reasons"]) for e in microtick.entries()] == [["step"]]
+    assert sorted(list(e["reasons"]) for e in microtick.entries()) == [["ci", "step"]]
+    # a watcher's micro-tick rescanned it `ci`-owned and the re-run finished before any poll saw it running
+    assert microtick.poll({}, lambda r: "sha1") == [(ws, "ci")]
+    microtick.forget_ci(None)
+    microtick.forget_ci("/not/polled")
 
 
 def test_every_stale_scan_message_in_orchestrate_is_classified():
