@@ -155,8 +155,9 @@ MAXC = 45000  # context chars per question; a longer diff is asked in parts (eve
 MAXPARTS = 30  # large multi-file PRs still audit every part; beyond this, an error (blocks), not a partial pass
 DEF = {"threshold": 0.8, "post": 0.75, "draft": 0.45, "require_model": True,
        "push_timeout": 900}  # seconds for the gated git push: the repo's pre-push hook (lint + test-py) runs ~130 s
-CACHE_VERSION = 5  # 3: merge passes scan each commit's added content; 4: identity emails are no longer scanned;
-#                   5: role (no-reply) emails, decimal/colon-field digits and main-merge commits no longer block
+CACHE_VERSION = 6  # 3: merge passes scan each commit's added content; 4: identity emails are no longer scanned;
+#                   5: role (no-reply) emails, decimal/colon-field digits and main-merge commits no longer block;
+#                   6: team role address 'devs' no longer blocks SafeToPublish
 EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 PHONE_RE = re.compile(r"(?<!\w)(?:\+?1[-. ]?)?(?:\([2-9]\d{2}\)|[2-9]\d{2})[-. ]?[2-9]\d{2}[-. ]?\d{4}\b")
 # The gate's phone shape: PHONE_RE's, minus digits that belong to a bigger number: the fraction of a decimal
@@ -167,11 +168,11 @@ HOME_RE = re.compile(r"(/(?:home|Users)/|[A-Za-z]:\\+Users\\+)[^/\\\s]+", re.I)
 PERSONAL_RES = ((EMAIL_RE, "an email address"), (PHONE_RE, "a phone number"), (HOME_RE, "a home-directory username"))
 GATE_PERSONAL_RES = ((EMAIL_RE, "an email address"), (PHONE_GATE_RE, "a phone number"), (HOME_RE, "a home-directory username"))
 PUBLIC_EMAIL_DOMAINS = {"example.com", "example.net", "example.org"}  # IANA-reserved documentation domains
-ROLE_LOCALS = {"noreply", "no-reply", "donotreply", "do-not-reply"}  # a bot's role address (Co-Authored-By trailers), no one's mail
+ROLE_LOCALS = {"noreply", "no-reply", "donotreply", "do-not-reply", "devs"}  # role/team addresses (bot trailers, OpenAPI Contact), no one's mail
 
 
 def public_email(addr):
-    """True for an address that isn't anyone's personal data: a documentation domain, or a no-reply role address."""
+    """True for an address that isn't anyone's personal data: a documentation domain, or a role/team address."""
     local, _, domain = addr.rpartition("@")
     return domain.lower() in PUBLIC_EMAIL_DOMAINS or local.lower() in ROLE_LOCALS
 
