@@ -4331,13 +4331,13 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
 function syncToast(){
   const d = ui.task.done, key = d ? JSON.stringify(d) : "", old = document.querySelector(".toast");
   if (!key) { if (old) old.remove(); return }
-  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), mid = m.left + m.width / 2; el.style.bottom = `${innerHeight - m.bottom + 12}px`; el.style.left = `${mid}px`;
-    el.style.maxWidth = `min(560px, ${2 * Math.min(mid, innerWidth - mid) - 32}px)` };  // centred on the map, 16px clear of both window edges: the parked rail moves the centre off the window's
+  const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = el.offsetWidth / 2; el.style.bottom = `${innerHeight - m.bottom + 12}px`;
+    el.style.left = `${Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half)}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();
   const t = toastEl(); if (!t) return;
   if (old) t.style.animation = "none";
-  t._toastKey = key; place(t); document.body.append(t);  // floats at the map's foot
+  t._toastKey = key; document.body.append(t); place(t);  // floats at the map's foot; placed once in, where its width is known
 }
 function kickSuggest(name){
   const st = name && ui.ask[name];
