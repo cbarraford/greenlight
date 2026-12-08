@@ -896,6 +896,8 @@ function newPane(tab, cmd, session = sid()){
     // non-Mono Nerd Fonts: their icons are full-size like Orca's; the Mono variants squeeze each icon into one cell
     fontFamily: fontStack(),
     cursorBlink: true, scrollback: 10000, theme: {cursor: fg, ...colors, background: bg, foreground: fg}});
+  // ghostty-web's focus() focuses again on a 0 ms timer; that retry mustn't take focus back from whatever took it since (⌘J's input, Find…); a host that couldn't take it yet still gets it
+  t.focus = () => { if (!t.element) return; t.element.focus(); const was = document.activeElement; setTimeout(() => { if ([was, document.body].includes(document.activeElement)) t.element?.focus() }) };
   const fit = new GhosttyWeb.FitAddon();
   t.loadAddon(fit);
   const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder()};
