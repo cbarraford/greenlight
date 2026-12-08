@@ -1151,7 +1151,7 @@ test("full send: ⌘-click on a hex hands it to Chief without opening it, says s
   assert.match(await page.textContent(".toast"), /Sent to Full send.*3 workspaces/);
 });
 test("full send: at a 480px page with the parked rail out, the ⌘-click toast stays inside the window, its line whole (#419)", async page => {
-  await page.setViewportSize({width: 480, height: 640});
+  await page.setViewportSize({width: 480, height: 640}); await page.waitForTimeout(120);  // the resize handler's renderMain (60 ms on) rebuilds the row: mid-click, no click fires
   const name = "ws-payments-09";
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck(name, "Ship it", "working"), {...puck("parked-one", "Later", "working"), hidden: true}]);
   assert.ok(await page.evaluate(() => document.body.matches(".haspark")), "the parked rail isn't out");
