@@ -1347,7 +1347,10 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   assert.equal(await page.evaluate(() => document.activeElement.matches("#card .rv .mn")), true, "Esc from a clicked ▾'s menu goes back to that ▾");
   await page.keyboard.press("Enter"); await page.waitForSelector("#menu:not([hidden])");  // the menu under a dialog doesn't hold Tab either
   await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
-  await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
+  await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab");
+  const slipped = await page.evaluate(() => (window.__slip = document.activeElement, $("menu").contains(__slip))); await page.keyboard.press("ArrowUp");
+  assert.ok(await page.evaluate(() => document.activeElement === __slip), `↑ doesn't walk a menu behind a dialog (slipped into it: ${slipped})`);
+  await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "⇧Tab out of a dialog over the menu: the next Tab is back in the dialog");
   await page.focus("#dlg button.pri"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true, true], "Esc, Esc: the dialog, then the menu");
@@ -1561,7 +1564,10 @@ test("workspace card: facts, agent actions, inline goal, delete asks once (or ne
   await page.keyboard.press("Escape"); assert.equal((await posts(page, "tree")).pop().op, "info", "Escape deletes nothing");
   // clean: confirm with "Don't ask again", then the server refuses (dirty since), and that asks to force
   await del({dirty: 0, unpushed: 0});
-  await page.waitForSelector("#dlg:not([hidden]) .note"); await page.check("#dlg input[type=checkbox]"); await page.click("#dlg button.danger");
+  await page.waitForSelector("#dlg:not([hidden]) .note");
+  await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");  // a click beside it, then Tab: back to Cancel, never the checkbox whose ↵ submits Delete
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel", "Tab after a click beside Delete's dialog: its Cancel");
+  await page.check("#dlg input[type=checkbox]"); await page.click("#dlg button.danger");
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "rm", path: "/w/sidebar"});
   assert.equal((await lastSave(page)).noAskDel, true);
   await page.evaluate(() => term.tree({op: "rm", path: "/w/sidebar", risks: ["3 uncommitted files", "1 commit no remote has (the local branch keeps them)"]}));

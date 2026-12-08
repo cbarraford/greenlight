@@ -2112,7 +2112,8 @@ function drawNext(){
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
 const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
-let dlgClose = null;  // closes/resolves the active #dlg modal before another replaces it
+let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
+$("dlg").addEventListener("focusin", e => dlgAt = e.target);
 // a small modal: an icon, a title, some text (html) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
 function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, cancel = "Cancel", safe}){
   const prev = dlgClose; dlgClose = null; prev?.();
@@ -3456,11 +3457,11 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
   const mod = e.metaKey || e.ctrlKey || e.altKey, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
-  if (dlg && (e.key === "Tab" || e.key === "Escape") && !$("dlg").contains(document.activeElement)) {  // focus slipped out from under a dialog (⇧Tab, a click beside it):
-    e.preventDefault(); e.stopPropagation();  // the keys go back to it, never a danger button, and its own Esc closes it next
-    return [...$("dlg").querySelectorAll("input, select, textarea, button:not(:disabled)")].find(x => !x.matches(".danger, .x"))?.focus() }
-  if (!mod && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
-  if (e.key === "Tab" && !mod && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
+  // focus slipped out from under a dialog (⇧Tab, a click beside it): Tab and Esc go back to where it was in the dialog (else its Cancel), and its own Esc closes it next
+  const toDlg = dlg && !mod && (e.key === "Tab" || e.key === "Escape") && !$("dlg").contains(document.activeElement) && ($("dlg").contains(dlgAt) ? dlgAt : $("dlg").querySelector(".btns button:not(.danger)"));
+  if (toDlg) { e.preventDefault(); e.stopPropagation(); return toDlg.focus() }
+  if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
+  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
     || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden)) {
