@@ -299,6 +299,19 @@ def ci_superseded(r, f, records):
     return bool((c := ci_jobs(r)) and c != f["ci"])  # f is keyed by sig(r): a ci_green verdict
 
 
+def drop_superseded(r, s, f, card):
+    """A superseded CI verdict: close its question, then drop it. False, keeping both for the next tick, when the user answered it
+    since the tick read the journal or a write failed."""
+    try:
+        if fork_answer(f, ws_state.decision_records()):
+            return False
+        if f.get("ping_key") in greenlight.pinged():
+            greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
+        return set_fork(r["card"], s, None, ws_state.fork_token(card))
+    except Exception:  # noqa: BLE001 - the outbox or the card couldn't be written: the question and its verdict stay together
+        return False
+
+
 def keyed(rows, migrate=True):
     return ws_state.keyed(rows, migrate=migrate)
 
@@ -1226,11 +1239,9 @@ def plan(rows, cards, judge=True):
             if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
                 records = ws_state.decision_records()
             if ci_superseded(r, f, records or []):  # a new run: its verdict goes, and the question it asked (a dry plan: this tick only)
-                if judge:  # the question first: a crash between leaves the verdict, and its key, for the next tick to retry
-                    with contextlib.suppress(Exception):
-                        if f.get("ping_key") in greenlight.pinged():
-                            greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
-                        set_fork(r["card"], s, None, ws_state.fork_token(card))
+                if judge and not drop_superseded(r, s, f, card):
+                    act(do="skip", why="the old CI run's question was just answered, or couldn't be closed; the next tick looks again")
+                    continue
                 card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
             pending = next((d for d in card["dispatches"] if d.get("pending")), None)
             if pending:

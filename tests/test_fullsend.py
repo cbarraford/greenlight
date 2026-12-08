@@ -682,6 +682,21 @@ def test_a_ci_rerun_drops_an_automatic_fork_but_not_the_users(gl_home: Path, tmp
     assert did() == "held"  # the same run: its verdict holds
     r["mr"]["failed_jobs"][0]["url"] = "https://github.com/o/r/actions/runs/1/job/12"  # re-run, failed again
     assert did() == "dispatch" and s in ws_state.load("ws-7")["forks"]  # a dry plan changes nothing
+    # closing the old question failed, or the user answered it after the tick read the journal: both stay, for the next tick
+    real_resolve, real_records = greenlight.resolve, ws_state.decision_records
+
+    def broken(key: str, why: str) -> None:
+        raise OSError("outbox")
+    monkeypatch.setattr(greenlight, "resolve", broken)
+    assert did(judge=True) == "skip"
+    assert ws_state.load("ws-7")["forks"][s]["ping_key"] == "@stuck:ws-7:q1" and "@stuck:ws-7:q1" in greenlight.pinged()
+    monkeypatch.setattr(greenlight, "resolve", real_resolve)
+    late = [{"key": "@stuck:ws-7:q1", "answered": time.time(), "choice": 1}]
+    assert not orchestrate.ci_superseded(r, ws_state.load("ws-7")["forks"][s], late)  # once read, the answer holds it
+    monkeypatch.setattr(ws_state, "decision_records", lambda: late)
+    assert not orchestrate.drop_superseded(r, s, ws_state.load("ws-7")["forks"][s], ws_state.load("ws-7"))
+    assert s in ws_state.load("ws-7")["forks"] and "@stuck:ws-7:q1" in greenlight.pinged()
+    monkeypatch.setattr(ws_state, "decision_records", real_records)
     assert did(judge=True) == "dispatch"
     assert s not in ws_state.load("ws-7")["forks"] and "@stuck:ws-7:q1" not in greenlight.pinged()  # gone, with its question
     # the fix agent re-ran it and run 12 failed again: the model's verdict on it carries run 12, so the next tick keeps it
