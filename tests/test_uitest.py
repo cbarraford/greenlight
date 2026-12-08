@@ -973,6 +973,21 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         assert fs_folded(ui1) is True, "a reload opened the folded log"
         print("ok  ⌘R reloads Center on Full send with the log still folded")
         fs_click(ui1, False)
+
+        # Issue 421: the row's right-hand button (Jump here: the fixture's agent isn't asking) goes down to its session
+        go = "#fsans-" + ui1.eval("dashboard", f"cssId({name!r})")["result"]
+        for look in ("light", "dark"):
+            ui1.action("setAppearance", mode=look)
+            time.sleep(0.4)
+            assert ui1.screenshot(shot := shot_dir / f"fullsend-jump-{look}.png", window="dashboard")["ok"]
+            assert_png(shot)
+        ui1.action("setAppearance", mode="system")
+        assert ui1.eval("dashboard", f"document.querySelector({go!r})?.textContent")["result"] == "Jump"
+        assert ui1.native_click("dashboard", go)["ok"]
+        landed(ui1, False, "the Full send row's Jump goes down")
+        ui1.wait_for("terminal", f"window.term && term.focusInfo().path === {path!r}", timeout=10)
+        print("ok  a real click on a Full send row's Jump opens its workspace in the Basement")
+        be_on(ui1, True, "back up")
     finally:
         fs.unlink(missing_ok=True)
         ui1.action("setAppearance", mode="system")

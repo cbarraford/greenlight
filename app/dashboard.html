@@ -2407,10 +2407,12 @@ function fsNow(p){  // what it's on: its agent's question, Chief's, else Chief's
   const e = newest(arr(p.activity))[0];
   return short(e ? e.summary || e.kind : sayOf(p), 200);
 }
-function fsAnswer(p, primary){  // it waits on you: its agent's question opens the answer sheet; Chief's own (a ping) or a crash opens its page, as its hex does
-  const sheet = asking(p), l = sheet || p.asked ? "Answer" : askLabel(p);
+function fsGo(p, primary){  // issue 421: Answer when something asks (its agent, or Chief), else Jump. Both go down to its session in the Basement (toBasement: attach,
+  // continue, or a shell in its worktree). Chief's own ask (a ping) with its agent not asking has nothing to answer down there: its page holds that box
+  const ping = p.asked && !asking(p), l = asking(p) || p.asked ? "Answer" : "Jump";
+  if (!ping && !p.path) return null;  // no worktree: toBasement would do nothing
   return h("button", {type: "button", id: "fsans-" + cssId(p.name), class: "btn sm " + (primary ? "primary" : "sec"), "aria-label": `${l} ${p.name}`,
-    onclick: e => { e.stopPropagation(); if (sheet) openAnswer(p.name); else openPage(p.name) }}, l);
+    title: ping ? `Answer Chief on ${p.name}'s page` : basementTip(p), onclick: e => { e.stopPropagation(); if (ping) openPage(p.name); else toBasement(p.name) }}, l);
 }
 function fsCur(p){  // where it is on its own lifecycle, never all done unless it is. Off it, its dot is a guess, so the row says its step itself: dash.py's progress() sends
   // no step_index for a step it doesn't list, and one past the end for a goal reached whose row isn't done yet (its agent works, waits, or crashed)
@@ -2447,7 +2449,7 @@ function fsRow(p, primary){
     h("div", {class: "fslc"}, n ? h("div", {class: "fsseg", "aria-hidden": "true"}, steps.map((_, k) => h("span", {class: k < cur ? "d" : k === cur ? "c s-" + g[1] : null}))) : null,
       (t => h("small", {title: t, class: off ? "off" : null}, t))(n && !done ? `${step} · ${cur + 1} of ${n}` : step)),
     h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
-    h("div", {class: "fsact"}, fsNeeds(p) ? fsAnswer(p, primary) : null,
+    h("div", {class: "fsact"}, fsGo(p, primary),
       h("button", {type: "button", id: "fsret-" + cssId(p.name), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
         onclick: e => { e.stopPropagation(); fullSend([p.name], false) }}, icon("undo", 16))));
 }
