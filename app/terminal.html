@@ -1996,10 +1996,12 @@ function wsMenu(e, ws, w){
   if (!e.hover || !(Date.now() - (facts.get(ws)?.at || 0) < 30e3)) post({cmd: "tree", op: "info", path: ws});  // hovering along the list doesn't ssh for every row
 }
 // Tab cycles inside the open card or its menu (issue 365): WebKit on macOS leaves buttons out of the Tab order unless the system's keyboard navigation is on
-function cycleKeys(box, e, back){
-  const f = [...box.querySelectorAll("button:not(:disabled), textarea")].filter(x => x.getClientRects().length), k = f.indexOf(document.activeElement);
+const seen = x => x.checkVisibility ? x.checkVisibility() : x.getClientRects().length > 0;  // not shut away in a closed <details> either
+function cycleKeys(box, e, back, sel = "button:not(:disabled), textarea"){
+  const f = [...box.querySelectorAll(sel)].filter(seen), k = f.indexOf(document.activeElement);
   e.preventDefault(); e.stopPropagation(); if (!f.length) return box.focus();
-  f[k < 0 ? (back ? f.length - 1 : 0) : (k + (back ? -1 : 1) + f.length) % f.length].focus();
+  const t = f[k < 0 ? (back ? f.length - 1 : 0) : (k + (back ? -1 : 1) + f.length) % f.length]; t.focus();
+  if (t.matches("input:is([type=text], [type=search], :not([type]))")) t.select();  // as the browser's own Tab does
 }
 // the lifecycle (dash.py progress) as a bar that opens into a checklist, and when it's on you what to do (dash.py advice; null: the suggestion's advice line)
 // ponytail: the step names and owner words are dashboard.html's too (STEP_NAMES, STEP_DONE, OWNER_SAY); keep them in step (tests/test_terminal.cjs checks)
@@ -2112,6 +2114,7 @@ function drawNext(){
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
 const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
+const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), summary, a[href], [tabindex='0']";  // what Tab reaches in a dialog
 let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
 $("dlg").addEventListener("focusin", e => dlgAt = e.target);
 // a small modal: an icon, a title, some text (html) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
@@ -2123,7 +2126,8 @@ function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, c
     + (rows.length ? `<ul>${rows.map(([k, s, x]) => `<li><i class="k-${esc(k)}"></i><span>${esc(s)}</span>${x ? `<em class="k-${k === "r" ? "r" : "dim"}">${esc(x)}</em>` : ""}</li>`).join("")}</ul>` : "");
   const cb = check && Object.assign(el("input"), {type: "checkbox"});
   if (cb) { const l = el("label"); l.append(cb, check); f.append(l) }
-  const no = Object.assign(el("button", safe ? "pri" : ""), {type: "button", textContent: cancel}), yes = Object.assign(el("button", danger ? "danger" : "pri"), {type: "submit", textContent: ok});
+  const no = Object.assign(el("button", safe ? "pri" : ""), {type: "button", textContent: cancel}); no.dataset.esc = "";  // esc: where keys that slipped out go back to
+  const yes = Object.assign(el("button", danger ? "danger" : "pri"), {type: "submit", textContent: ok});
   const btns = el("div", "btns"); btns.append(...(cancel ? [no] : []), yes); f.append(btns);
   d.replaceChildren(f); d.hidden = false; (safe ? no : yes).focus();
   return new Promise(res => {
@@ -2881,7 +2885,8 @@ function dlgForm(title, body, ok, onOk, onEnd, {cls = "wide", sub = "", head = [
   const d = $("dlg"), f = el("form", cls); f.setAttribute("role", "dialog"); f.setAttribute("aria-label", title);
   const tt = `<h3>${esc(title)}</h3>` + (sub ? `<span class="sub">${esc(sub)}</span>` : "");
   const h = el("div", "dh", icon ? `<span class="hic">${icon}</span><div class="stk">${tt}</div>` : tt); h.append(el("span", "gap"), ...head); f.append(h, body);
-  const no = Object.assign(el("button", done ? "go" : ""), {type: "button", textContent: done ? "Done" : "Cancel"}), yes = Object.assign(el("button", "pri"), {type: "submit", textContent: ok});
+  const no = Object.assign(el("button", done ? "go" : ""), {type: "button", textContent: done ? "Done" : "Cancel"}); no.dataset.esc = "";
+  const yes = Object.assign(el("button", "pri"), {type: "submit", textContent: ok});
   const btns = el("div", "btns"); btns.append(...left, ...left.length || right.length ? [el("span", "gap")] : [], ...right, no, ...done ? [] : [yes]); f.append(btns);
   let closed = false;
   const end = (refocus = true) => {
@@ -3457,8 +3462,12 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
   const mod = e.metaKey || e.ctrlKey || e.altKey, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
-  // focus slipped out from under a dialog (⇧Tab, a click beside it): Tab and Esc go back to where it was in the dialog (else its Cancel), and its own Esc closes it next
-  const toDlg = dlg && !mod && (e.key === "Tab" || e.key === "Escape") && !$("dlg").contains(document.activeElement) && ($("dlg").contains(dlgAt) ? dlgAt : $("dlg").querySelector(".btns button:not(.danger)"));
+  // a dialog up holds Tab (it had no trap of its own): Tab cycles its controls; from behind it (a ⇧Tab or a click slipped out) Tab and Esc go back to
+  // where it was in the dialog, else its Cancel, never a disabled or danger control, and its own Esc closes it next
+  const dmod = e.metaKey || e.ctrlKey;  // ⌥Tab is WebKit's every-control Tab: the dialog holds it too
+  if (dlg && !dmod && e.key === "Tab" && $("dlg").contains(document.activeElement)) return cycleKeys($("dlg"), e, e.shiftKey, DLG_KEYS);
+  const toDlg = dlg && !dmod && (e.key === "Tab" || e.key === "Escape") && !$("dlg").contains(document.activeElement)
+    && [dlgAt, $("dlg").querySelector("[data-esc]"), ...$("dlg").querySelectorAll(DLG_KEYS)].find(x => $("dlg").contains(x) && x.matches(DLG_KEYS) && !x.matches(".danger") && seen(x));
   if (toDlg) { e.preventDefault(); e.stopPropagation(); return toDlg.focus() }
   if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
   if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that

@@ -1348,10 +1348,11 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   await page.keyboard.press("Enter"); await page.waitForSelector("#menu:not([hidden])");  // the menu under a dialog doesn't hold Tab either
   await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
   await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab");
-  const slipped = await page.evaluate(() => (window.__slip = document.activeElement, $("menu").contains(__slip))); await page.keyboard.press("ArrowUp");
-  assert.ok(await page.evaluate(() => document.activeElement === __slip), `↑ doesn't walk a menu behind a dialog (slipped into it: ${slipped})`);
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "⇧Tab stays in a dialog over the menu");
+  await page.focus("#menu button"); await page.keyboard.press("ArrowUp");  // keys left behind it all the same: ↑ doesn't walk the menu, Tab goes back to the dialog
+  assert.ok(await page.evaluate(() => document.activeElement === document.querySelector("#menu button")), "↑ doesn't walk a menu behind a dialog");
   await page.keyboard.press("Tab");
-  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "⇧Tab out of a dialog over the menu: the next Tab is back in the dialog");
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab from the menu behind a dialog: back in the dialog");
   await page.focus("#dlg button.pri"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true, true], "Esc, Esc: the dialog, then the menu");
   // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
@@ -1360,8 +1361,8 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab under an open dialog goes to it, not the card behind it");
   await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
-  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "⇧Tab out of a dialog over the card: the next Tab is back in the dialog");
-  await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Escape");  // Esc behind it (WebKit: in the goal box)
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "⇧Tab and Tab stay in a dialog over the card");
+  await page.focus("#card textarea"); await page.keyboard.press("Escape");  // keys left behind it, in the goal box
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("dlg").contains(document.activeElement), document.querySelector("#card textarea")?.value]), [false, true, "draft"],
     "Esc with the keys slipped behind a dialog: back to the dialog, the goal draft kept");
   await page.keyboard.press("Escape");
@@ -1567,6 +1568,14 @@ test("workspace card: facts, agent actions, inline goal, delete asks once (or ne
   await page.waitForSelector("#dlg:not([hidden]) .note");
   await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");  // a click beside it, then Tab: back to Cancel, never the checkbox whose ↵ submits Delete
   assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel", "Tab after a click beside Delete's dialog: its Cancel");
+  const inDlg = () => page.evaluate(() => [$("dlg").contains(document.activeElement), document.activeElement.textContent || document.activeElement.type]);
+  const walk = []; for (let i = 0; i < 4; i++) { await page.keyboard.press("Tab"); walk.push(await inDlg()) }
+  assert.ok(walk.every(([i]) => i) && walk.some(([, t]) => t === "Cancel"), `Tab wraps inside the dialog, round to Cancel again: ${JSON.stringify(walk)}`);
+  await page.focus("#dlg button.danger"); await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel", "slipped out from Delete: Tab goes back to Cancel, not Delete");
+  await page.focus("#dlg [data-esc]"); await page.evaluate(() => { const c = document.querySelector("#dlg [data-esc]"); c.disabled = true; c.blur() }); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement) && !document.activeElement.matches(".danger, :disabled")), true, "where it was is disabled now: Esc still lands in the dialog, never dead");
+  await page.evaluate(() => { document.querySelector("#dlg [data-esc]").disabled = false });
   await page.check("#dlg input[type=checkbox]"); await page.click("#dlg button.danger");
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "rm", path: "/w/sidebar"});
   assert.equal((await lastSave(page)).noAskDel, true);
@@ -1649,6 +1658,10 @@ test("new workspace: the branch is the goal's slug; a taken branch opens Advance
   await page.selectOption("#dlg select", "/w/widgets");
   await page.keyboard.type("Fix login");
   assert.match(await page.$eval("#dlg .note2", d => d.textContent), /^Creates fix-login in acme\/widgets from the default branch$/);
+  // the dialog holds Tab (issue 365's trap): past the closed Advanced to Create workspace and round, and ⌥Tab (WebKit's every-control Tab) too
+  const walk = []; for (let i = 0; i < 12; i++) { await page.keyboard.press(i % 3 ? "Tab" : "Alt+Tab"); walk.push(await page.evaluate(() => [...$("dlg").querySelectorAll("*")].indexOf(document.activeElement))) }
+  const pri = await page.evaluate(() => [...$("dlg").querySelectorAll("*")].indexOf($("dlg").querySelector("button.pri")));
+  assert.ok(walk.every((x, i) => x >= 0 && x !== walk[i - 1]) && walk.includes(pri), `every Tab moves on inside the dialog, Advanced closed: ${walk}`);
   await page.click("#dlg button.pri");
   assert.equal(await page.$eval("#dlg .err", d => d.textContent), "acme/widgets already has a workspace on fix-login");
   assert.equal(await page.$eval("#dlg details", d => d.open), true);
