@@ -1103,8 +1103,13 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
         r = ui1.eval("dashboard", f"(() => {{ {body}; return true }})()")
         assert r["ok"] and r["result"] is True, f"{body[:80]}: {r}"
 
-    def step() -> int:
-        return ui1.eval("dashboard", f"bState(ui.ask[{BATCH!r}]).step")["result"]
+    def wait_step(want: int, why: str) -> None:  # native key events reach the web process asynchronously
+        try:
+            ui1.wait_for("dashboard", f"bState(ui.ask[{BATCH!r}]).step === {want}", timeout=3)
+        except TimeoutError:
+            where = (f"[bState(ui.ask[{BATCH!r}]).step, document.activeElement && (document.activeElement.id || document.activeElement.tagName), "
+                     "Boolean(document.activeElement && document.activeElement.closest('.sheet')), keysAway]")
+            raise AssertionError(f"{why} ({ui1.eval('dashboard', where)})") from None
 
     def sent() -> list:
         return ui1.eval("dashboard", "__sent")["result"]
@@ -1120,15 +1125,20 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)
         time.sleep(0.5)  # past justSwapped's 400 ms
-        assert ui1.native_click("dashboard", "#ahead")["ok"] and step() == 0
-        assert ui1.key("dashboard", "right")["ok"] and step() == 1, "→ didn't move to the second question"
-        assert ui1.key("dashboard", "left")["ok"] and step() == 0, "← didn't move back to the first"
-        where = "[step(), document.activeElement && (document.activeElement.id || document.activeElement.tagName), Boolean(document.activeElement && document.activeElement.closest('.sheet'))]"
-        assert ui1.key("dashboard", "1")["ok"] and step() == 1, ui1.eval("dashboard", where.replace("step()", f"bState(ui.ask[{BATCH!r}]).step"))
+        assert ui1.native_click("dashboard", "#ahead")["ok"]
+        ui1.wait_for("dashboard", "document.activeElement?.id === 'ahead'", timeout=3)
+        wait_step(0, "initial step wasn't 0")
+        assert ui1.key("dashboard", "right")["ok"]
+        wait_step(1, "→ didn't move to the second question")
+        assert ui1.key("dashboard", "left")["ok"]
+        wait_step(0, "← didn't move back to the first")
+        assert ui1.key("dashboard", "1")["ok"]
+        wait_step(1, "1 didn't pick and move to the second question")
         assert ui1.key("dashboard", "return", cmd=True)["ok"]
         time.sleep(0.4)
         assert not sent(), f"⌘↵ sent a batch with a question unanswered: {sent()}"
-        assert ui1.key("dashboard", "2")["ok"] and step() == 2
+        assert ui1.key("dashboard", "2")["ok"]
+        wait_step(2, "2 didn't pick and move to Review")
         assert ui1.key("dashboard", "return")["ok"]  # a plain Return on Review isn't ⌘↵
         time.sleep(0.4)
         assert not sent(), f"Return without ⌘ sent the batch: {sent()}"
