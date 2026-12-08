@@ -526,15 +526,16 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
     node.symlink_to(shutil.which("bash"))
     for f in (codex, dev):
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("sleep 30\n:\n")
+        f.write_text("sleep 9\n:\n")
     (tmp_path / "pane.sh").write_text(f"{node} {codex}\n:\n")
-    shell = subprocess.Popen(["/bin/sh", str(tmp_path / "pane.sh")])  # the pane's shell, its agent a child
-    repl = subprocess.Popen([str(node), "--norc", "-c", "sleep 30; :"])  # `node --norc -c …`: no agent in its argv
-    server = subprocess.Popen([str(node), str(dev)])
-    own = subprocess.Popen([str(node), str(codex)])  # the pane's own process is the agent (`exec codex`)
+    procs = [subprocess.Popen(a, start_new_session=True) for a in (
+        ["/bin/sh", str(tmp_path / "pane.sh")],  # the pane's shell, its agent a child
+        [str(node), "--norc", "-c", "sleep 9; :"],  # a REPL, `node --norc -c …`: no agent in its argv
+        [str(node), str(dev)],
+        [str(node), str(codex)])]  # the pane's own process is the agent (`exec codex`)
+    shell, repl, server, own = procs
     try:
         for _ in range(50):
-            ade_basement._KIDS = (0.0, {})
             if ade_basement._runs_harness(shell.pid, "codex"):
                 break
             time.sleep(0.1)
@@ -543,9 +544,8 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
         assert not ade_basement._runs_harness(repl.pid, "codex") and not ade_basement._runs_harness(server.pid, "codex")
         assert not ade_basement._runs_harness(None, "codex") and ade_basement._runs_harness(own.pid, "codex")
     finally:
-        for pr in (shell, repl, server, own):
-            pr.kill()
-        subprocess.run(["pkill", "-f", str(tmp_path)], check=False)
+        for pr in procs:
+            os.killpg(pr.pid, 9)  # its group: the sleeps too
     ade_basement._KIDS = (0.0, {})
 
 
@@ -639,7 +639,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert kills[-1] == "%38" and set(kills) == {"%38", "%39", "%40", "%49"}, kills
     # %38 was its session's last pane: the sidecar went before the kill, and every other session was checked by then
     assert at_self_kill["sidecar"] is None
-    assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01", "mc-quit0001"}, at_self_kill
+    assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01", "mc-quit0001", "mc-repl0001"}, at_self_kill
     assert not any(c[0] == "kill-session" for c in calls)
     assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
                     "%47": "sh-editor01", "%48": "mc-claude001", "%51": "mc-repl0001", "%52": "mc-quit0001", "%53": "mc-quit0001"}
@@ -657,6 +657,14 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert ("list-panes", "-s", "-t", "=mc-06498300", "-F", "#{pane_id}") in calls and "%38" not in live
     assert at_self_kill["sidecar"] is not None and osc.load_session_state("mc-06498300", home=home) is not None
     live.pop("%50")
+
+    # A failed ps proves no node pane an agent: it runs on, and the panes after it still close
+    calls.clear()
+    live.update({"%38": "mc-06498300", "%39": "mc-06498300"})
+    monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: (_ for _ in ()).throw(OSError("ps exited 1")))
+    ade_basement._close_panes({"mc-06498300": [("%38", "node", "codex"), ("%39", "-zsh", "")]}, "/repo.feat", ["/repo", "/repo.feat"])
+    assert [c[2] for c in calls if c[0] == "kill-pane"] == ["%39"] and "%38" in live
+    live.pop("%38")
 
     # A failed re-listing after the remove kills nothing: it can't tell where the panes are now
     calls.clear()

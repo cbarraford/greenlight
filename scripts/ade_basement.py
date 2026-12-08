@@ -1153,13 +1153,13 @@ def _teardown(main, path):
 ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
 
 
-def _runs_harness(pid, h, fresh=False):
-    """Whether the process tree from a pane's pid down runs harness `h` (`external.agent_of` on each argv, so a
+def _runs_harness(pid, h):
+    """Whether the process tree from a pane's pid down runs harness `h`, by a ps read now (`external.agent_of` on each argv, so a
     `node …/bin/codex` counts and `node --interactive` or a dev server under a `codex/` folder doesn't). A generic `node` or
     `bun` pane is its session's agent only on that proof; a failed ps proves nothing, so the pane runs on. ponytail: the
     whole tree, so a background `codex exec &` behind a foreground REPL counts; the foreground pgid if that ever bites."""
     try:
-        root, kids = int(pid), _kids(fresh)
+        root, kids = int(pid), _kids(fresh=True)
     except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
         return False
     args = [a for ks in kids.values() for k, _, a in ks if k == root]  # the root's own argv: _kids() maps children
@@ -1177,7 +1177,7 @@ def _worktree_pane_targets(path, all_panes, paths, agents):
     """{session: [(pane handle, what runs in it, its agent's harness or "")]} for the panes owned by `path` that run a bare shell, or one of its agents
     (`agents`: handle -> agentType) still running its own harness's command (an OSC sidecar is per session, so it can name
     an editor split beside the agent, or a REPL after the agent quit). Anything else (an editor with unsaved buffers, a
-    REPL, a quiet server) runs on: a harness that runs as node or bun counts only when its process tree's argv names it."""
+    REPL, a quiet server) runs on: _close_panes kills a node or bun one only when its process tree's argv names its harness."""
     pm = _path_map(paths)
     out: dict[str, list[tuple[str, str, str]]] = {}
     for p in all_panes:
@@ -1186,7 +1186,7 @@ def _worktree_pane_targets(path, all_panes, paths, agents):
             continue
         if not osc.is_bare_shell(p.get("cmd") or ""):
             c, h = last_agent.cmd(p), last_agent.harness_of(agents.get(handle)) or ""
-            if c not in last_agent.CMDS.get(h, ()) or c in ("node", "bun") and not _runs_harness(p.get("pid"), h):
+            if c not in last_agent.CMDS.get(h, ()):
                 continue
         out.setdefault(sess, []).append((handle, p.get("cmd") or "", h))
     return out
@@ -1207,8 +1207,8 @@ def _close_panes(targets, path, paths):
             cwd, cmd, pid = now.get(handle, ("", "", None))
             if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
                 continue
-            if last_agent.cmd({"cmd": cmd}) in ("node", "bun") and not _runs_harness(pid, h, fresh=True):
-                continue  # no longer its agent, by a ps read now (one per such pane: a failed one kills nothing)
+            if last_agent.cmd({"cmd": cmd}) in ("node", "bun") and not _runs_harness(pid, h):
+                continue  # not its agent, by a ps read now (one per such pane: a failed one kills nothing)
             if handle == me:  # its kill ends this process: when it's the session's last pane, its sidecar goes first
                 with contextlib.suppress(Exception):  # ponytail: a failed kill after this leaves its live session without
                     if tmux("list-panes", "-s", "-t", f"={sess}", "-F", "#{pane_id}").split() == [me]:  # a sidecar until its next OSC
