@@ -995,7 +995,8 @@ function clip52(p, s){
   p.c52 = null;
   if (!m?.[1] || !p.tmux || !(Date.now() - (p.clipAt || 0) < 5000)) return;  // an empty one would wipe the clipboard
   p.clipAt = 0;
-  try { post({cmd: "copy", text: new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0)))}) } catch { /* "?" (a read) or not base64 */ }
+  // without the newline tmux 3.4's vi copy takes from a release past a line's end: pasted in a shell, it would run the line
+  try { post({cmd: "copy", text: new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))).replace(/\n$/, "")}) } catch { /* "?" (a read) or not base64 */ }
 }
 // a selection being dragged follows the wheel: its end is the cell under the pointer after the scroll
 function dragTo(t, e){

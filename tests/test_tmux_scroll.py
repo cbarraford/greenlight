@@ -208,7 +208,8 @@ def test_the_selection_stays_on_its_text_while_output_streams(pane):
     pane.send(release(6, 4))
     first, second = copied(pane).splitlines()
     n = int(first.removeprefix("tick"))
-    assert n < 60 and second == f"tick{n + 1}"[:5], "the lines under the press, not what scrolled in meanwhile"
+    # to the release's column (tmux 3.4's vi takes the cell under it too)
+    assert n < 60 and second in (f"tick{n + 1}"[:5], f"tick{n + 1}"[:6]), "the lines under the press, not what scrolled in meanwhile"
     assert int(pane.fmt("#{history_size}")) > 100
 
 
@@ -245,6 +246,6 @@ def test_a_drag_selects_even_when_the_app_asked_for_the_mouse(pane, tmp_path):
     pane.send(f"printf '\\033[?1000h\\033[?1006h'; seq 1 30; od -c > {got}\r".encode(), 1.0)
     pane.send(press(1, 5) + drag(3, 6))
     pane.send(release(3, 6))  # the page posts each report as the mouse moves: never all in one read
-    assert copied(pane) == "12\n13", "the selection is tmux's"
+    assert copied(pane).removesuffix("\n") == "12\n13", "the selection is tmux's (3.4's vi adds the newline; the page drops it)"
     pane.send(b"\x04", 0.8)
     assert "[" not in got.read_text().replace("0000000", ""), "the app saw no clicks or drags"
