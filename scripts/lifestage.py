@@ -240,25 +240,21 @@ def reviewed_save(project, iid, sha, target):
 
 def review_scope(path, target, head, rec):
     """What a review round reads. The whole diff when no earlier round is on record (or it read this same head, so its
-    findings may be lost, or another target, or a commit this checkout lacks); else only what changed since it: a plain
-    diff, or after a rebase or force-push a range-diff against the target, so the target's own commits aren't reviewed."""
+    findings may be lost, or another target, or a commit this checkout lacks); else only what changed since it: the last
+    head replayed onto the target commit this head is built on, diffed against the head. One command for a plain fix, a
+    rebase and a merge of the target, resolved by git after the fetch the brief asks for (never from a stale ref here):
+    the target's own changes sit on both sides and drop out, and a conflict resolution shows against its markers."""
     last = (rec or {}).get("sha") or ""
     whole = f"the whole diff: `git diff origin/{target}...{head}`"
     if not last or head.startswith(last) or last.startswith(head) or rec.get("target") != target:
         return whole
-
-    def git(*a):
-        return subprocess.run(["git", "-C", str(path), *a], capture_output=True, text=True, timeout=60)
-
-    if git("cat-file", "-e", f"{last}^{{commit}}").returncode:
+    if subprocess.run(["git", "-C", str(path), "cat-file", "-e", f"{last}^{{commit}}"], capture_output=True, timeout=60).returncode:
         return whole
-    base = f"origin/{target}"
-    if not git("merge-base", "--is-ancestor", last, head).returncode and \
-            git("merge-base", base, last).stdout == git("merge-base", base, head).stdout:
-        return f"only what changed since the last round read {last[:12]}: `git diff {last}..{head}`"
-    return (f"only what changed since the last round read {last[:12]} (rebased or force-pushed since): "
-            f"`git range-diff {base} {last} {head}`. Its `!` entries show how a commit's patch changed; "
-            "review each `>` (new) commit with `git show`; `=` entries were already reviewed")
+    return (f"only what changed since the last round read {last[:12]}: "
+            f"`git diff $(git merge-tree --write-tree {last} $(git merge-base origin/{target} {head}) | head -n1) {head}` "
+            f"({last[:12]} replayed onto the {target} commit {head[:12]} is built on, so {target}'s own changes, merged or "
+            "rebased in, stay out; `-` lines with conflict markers are a merge or rebase conflict, their `+` side its "
+            "resolution, which needs a review). If that command errors, review the whole diff and say so")
 
 
 def checks(r):

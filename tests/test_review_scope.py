@@ -1,36 +1,52 @@
-"""A later review round reads only what changed since the last one (lifestage.review_scope, the `reviewed` step's brief)."""
+"""A later review round reads only what changed since the last one (lifestage.review_scope, the `reviewed` step's brief,
+prompts/review.md): a plain fix, a rebase, and a merge of the target with a hand-resolved conflict, against a real origin
+whose target ref is stale when the brief is written."""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 if __name__ != "__main__":
     import pytest
     pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
 import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
-import subprocess
+import re, subprocess
 import lifestage, orchestrate, ws_state
 
-repo = tempfile.mkdtemp()
+repo, up, bare = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()  # the checkout, another clone, origin
 
 
-def git(*a):
-    return subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", *a],
+def git(*a, at=None):
+    return subprocess.run(["git", "-C", at or repo, "-c", "user.name=t", "-c", "user.email=t@example.com", *a],
                           capture_output=True, text=True, check=True).stdout.strip()
 
 
-def commit(f, msg):
-    with open(os.path.join(repo, f), "w") as fh:
-        fh.write(msg)
-    git("add", f)
-    git("commit", "-qm", msg)
-    return git("rev-parse", "HEAD")
+def commit(f, msg, at=None):
+    with open(os.path.join(at or repo, f), "w") as fh:
+        fh.write(msg + "\n")
+    git("add", f, at=at)
+    git("commit", "-qm", msg, at=at)
+    return git("rev-parse", "HEAD", at=at)
 
 
-def run(scope):  # the command the scope tells the reviewers to read, run for real
-    cmd = scope.split("`")[1].split()
-    return subprocess.run(cmd[:1] + ["-C", repo] + cmd[1:], capture_output=True, text=True, check=True).stdout
+def sh(cmd):  # a command line from a brief or the prompt, run as the agent would: it has $(...) in it
+    return subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True, check=True).stdout  # noqa: S602
 
 
+def run(scope):  # the command the scope tells the reviewers to read
+    return sh(scope.split("`")[1])
+
+
+def move_main(f, text):  # main moves on in another clone; this checkout's origin/main stays stale until a fetch
+    git("pull", "-q", "origin", "main", at=up)
+    commit(f, text, at=up)
+    git("push", "-q", "origin", "main", at=up)
+
+
+git("init", "-q", "--bare", "-b", "main", at=bare)
 git("init", "-qb", "main")
-main1 = commit("base.txt", "base")
-git("update-ref", "refs/remotes/origin/main", main1)
+git("remote", "add", "origin", bare)
+commit("base.txt", "base")
+commit("value.txt", "base value")
+git("push", "-q", "origin", "main")
+git("fetch", "-q", "origin")
+git("clone", "-q", bare, up)
 git("checkout", "-qb", "feat")
 r1 = commit("feature.txt", "feature")
 
@@ -47,22 +63,16 @@ assert "whole diff" in lifestage.review_scope(repo, "release", r2, rec)
 assert "whole diff" in lifestage.review_scope(repo, "main", r2, {"sha": "deadbeef" * 5, "target": "main"})
 
 # a fix pushed on top: only the fix
-s = lifestage.review_scope(repo, "main", r2, rec)
-assert f"git diff {r1}..{r2}" in s, s
-out = run(s)
+out = run(lifestage.review_scope(repo, "main", r2, rec))
 assert "fix.txt" in out and "feature.txt" not in out and "base.txt" not in out, out
 
-# main moves on and the branch is rebased onto it, with one more fix: main's commit stays out of the scope
-git("checkout", "-q", "main")
-main2 = commit("main-only.txt", "main moved")
-git("update-ref", "refs/remotes/origin/main", main2)
-git("checkout", "-q", "feat")
-git("rebase", "-q", "main")
+# main moves on and the branch is rebased onto it, with one more fix: main's change stays out of the scope
+move_main("main-only.txt", "main moved")
+git("fetch", "-q", "origin")
+git("rebase", "-q", "origin/main")
 r3 = commit("fix2.txt", "second fix")
-s = lifestage.review_scope(repo, "main", r3, rec)
-assert f"git range-diff origin/main {r1} {r3}" in s, s
-out = run(s)
-assert "main moved" not in out and "second fix" in out and "> " in out, out  # main's commit isn't listed; the new fix is
+out = run(lifestage.review_scope(repo, "main", r3, rec))
+assert "fix2.txt" in out and "fix.txt" in out and "main-only.txt" not in out and "feature.txt" not in out, out
 
 # validation: a sha, an iid, a project and a target, or nothing is recorded
 for bad in (("octo/app", 1, "HEAD", "main"), ("octo/app", "x", r1, "main"), ("", 1, r1, "main"), ("octo/app", 1, r1, "")):
@@ -80,16 +90,46 @@ r = {"id": "id-rv", "name": "rv", "path": repo, "branch": "feat", "project": "oc
             "sha": r3, "pipeline": "success", "failed_jobs": [], "conflicts": False, "threads": 0, "todo_threads": [],
             "source_branch": "feat", "target_branch": "main"}}
 b = orchestrate.brief(r, ws_state.blank("rv"))
-assert f"git range-diff origin/main {r1} {r3}" in b and f"reviewed octo/app 1 {r3} main" in b, b
+assert f"git merge-tree --write-tree {r1} $(git merge-base origin/main {r3})" in b and f"reviewed octo/app 1 {r3} main" in b, b
 b = orchestrate.brief(r | {"next": r["next"] | {"step": "ci_green"}}, ws_state.blank("rv"))
 assert "Review scope" not in b  # only the `reviewed` step
 # the record command the brief hands the agent, run as it is: the next round narrows from the head it recorded
 lifestage._file("reviewed", "octo/app#1").unlink()
 rec_cmd = orchestrate.brief(r, ws_state.blank("rv")).split("record the head they read: `")[1].split("`")[0]
-r4 = commit("fix3.txt", "third fix")
 subprocess.run(rec_cmd, shell=True, check=True, capture_output=True, env=os.environ)  # noqa: S602 - the brief's own command line
-b = orchestrate.brief(r | {"mr": r["mr"] | {"sha": r4}}, ws_state.blank("rv"))
-assert f"git diff {r3}..{r4}" in b and "git fetch origin main" in b, b
+r4 = commit("value.txt", "feature value")
+subprocess.run(rec_cmd.replace(r3, r4), shell=True, check=True, capture_output=True, env=os.environ)  # noqa: S602 - a round read r4
+
+# main edits the same line, and the author merges it in elsewhere, resolving the conflict to text in neither parent; this
+# checkout fetches only the branch, so origin/main is stale when the brief is written
+move_main("value.txt", "main value")
+commit("main-only2.txt", "main only again", at=up)
+git("push", "-q", "origin", "main", at=up)
+git("push", "-q", "origin", "feat")
+git("fetch", "-q", "origin", at=up)
+git("checkout", "-qb", "feat", "origin/feat", at=up)
+subprocess.run(["git", "-C", up, "merge", "-q", "main"], capture_output=True)  # conflicts on value.txt
+commit("value.txt", "RESOLVED BY HAND", at=up)
+git("push", "-q", "origin", "feat", at=up)
+git("fetch", "-q", "origin", "feat")
+git("reset", "-q", "--hard", "origin/feat")
+r5 = git("rev-parse", "HEAD")
+assert git("merge-base", "--is-ancestor", r4, r5) == "" and "main-only2.txt" not in git("ls-tree", "--name-only", "origin/main")
+b = orchestrate.brief(r | {"mr": r["mr"] | {"sha": r5}}, ws_state.blank("rv"))
+scope = b.split("Review scope")[1]
+fetch, cmd = scope.split("`")[1], scope.split("`")[3]
+assert fetch == "git fetch origin main", scope
+sh(fetch)
+out = sh(cmd)
+assert "RESOLVED BY HAND" in out and "main-only2.txt" not in out and "feature.txt" not in out, out
+
+# the reviewer prompt (dash.py fills it the same way): the same command, and it reads the same scope
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prompts", "review.md")) as fh:
+    text = re.sub(r"\{(\w+)\}", lambda m: {"last_review_sha": r4, "sha": r5, "target": "main"}.get(m[1], m[0]), fh.read())
+prompt_cmd = re.search(r"addressed: (git diff \$\(.+?\) \S+) \(", text)[1]
+assert prompt_cmd == cmd, (prompt_cmd, cmd)
+assert sh(prompt_cmd) == out
+
 lifestage._file("reviewed", "octo/app#1").unlink()
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))
 print("ok")
