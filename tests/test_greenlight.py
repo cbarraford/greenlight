@@ -771,6 +771,31 @@ assert [s["key"] for s in rev["stages"]] == ["merge"] and rev["checklist"] == "-
 gl_doc = greenlight.lifecycle_doc("octo/greenlight")  # the bundled one carries both, with no stray template braces
 assert gl_doc["rules"] and gl_doc["checklist"] and "{" not in gl_doc["rules"] + gl_doc["checklist"], gl_doc
 assert greenlight.lifecycle_doc("acme/release-train")["checklist"] == ""  # a lifecycle with none
+# your saved copy follows each part of its base you never changed (#417's reorder reached no one with an old full copy)
+_bf = greenlight.STATE / "base-follow.md"
+_base = lambda: (_bf, _bf.read_text(), "bundled")
+_v = lambda order, rules: ("# follow\n\nWhy.\n\nOptions: `automerge`\n\n" + "\n".join(
+    f"{i}. `{k}` — {k}." + (" Done: `label=reviewed`" if k == "reviewed" else "") for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n")
+_own = greenlight.STATE / "lifecycles/follow.md"
+_keys = lambda: [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]]
+with mock.patch.object(greenlight, "_base_source", lambda p: _base()):
+    _bf.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "r1"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))  # you changed only the options
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert (_d["source"], _d["intro"], _d.get("follows_base")) == ("yours", "Why.", None), _d  # the stamp is no part of the intro
+    _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r2"))  # the base reorders and rewrites its rules
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert _keys() == ["ci_green", "reviewed", "verified", "merge"] and _d["rules"] == "r2" and _d["options"] == {"solo": ""}, _d
+    assert _d["follows_base"] == ["stages", "rules"], _d
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "stages": _d["stages"][::-1][1:] + [_d["stages"][-1]]}))
+    _mine = _keys()  # you reordered the steps yourself: a later base change never takes that back
+    _bf.write_text(_v(["ci_green", "verified", "merge"], "r3"))
+    assert _keys() == _mine and greenlight.lifecycle_doc("acme/follow")["rules"] == "r3"
+    _own.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "old"))  # a copy saved before stamps: all yours, as before
+    _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r4"))
+    assert _keys() == ["ci_green", "verified", "reviewed", "merge"] and "follows_base" not in greenlight.lifecycle_doc("acme/follow")
+_own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
 assert greenlight.evaluate(cw, mr(labels=[]), None)["step"] == "qa"
 e = greenlight.evaluate(cw, mr(labels=["qa-ok"]), None)

@@ -3559,7 +3559,7 @@ def _set_repo_host(arg, mode):
         opts.pop("host", None)
     else:
         opts["host"] = mode
-    md = greenlight.lifecycle_md(arg, {**doc, "options": opts})
+    md = greenlight.stamped_lifecycle_md(arg, {**doc, "options": opts})
     f = greenlight.STATE / "lifecycles" / f"{stem}.md"
     _atomic_write(f, md)
     updated = greenlight.lifecycle_doc(arg)
@@ -3769,7 +3769,7 @@ def settings(op, arg, stdin):
                 data["checklist"] = greenlight.lifecycle_doc(arg)["checklist"]
             if "local_checks" not in data:  # nor does it know the local gates: kept, never cleared by an older editor
                 data["local_checks"] = greenlight.lifecycle_doc(arg).get("local_checks", "")
-            md = greenlight.lifecycle_md(arg, data)
+            md = greenlight.stamped_lifecycle_md(arg, data)
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(md)
         elif op == "lifecycle-reset":

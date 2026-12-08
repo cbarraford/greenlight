@@ -809,6 +809,12 @@ def lifecycle_source(project):
     names = _lifecycle_names(project)
     if own := next((f for f in (STATE / "lifecycles" / n for n in names) if f.exists()), None):
         return own, own.read_text(), "yours"
+    return _base_source(project)
+
+
+def _base_source(project):
+    """What your own lifecycle overrides: lifecycle_source without it."""
+    names = _lifecycle_names(project)
     if found := _repo_lifecycle(project):
         return found[0], found[1], "repo"
     f = next((f for f in (ROOT / "lifecycles" / n for n in names) if f.exists()), ROOT / "lifecycles" / "default.md")
@@ -867,9 +873,38 @@ SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.
 
 
 def lifecycle_doc(project):
-    """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source}.
-    A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` / `Phase:`."""
+    """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
+    follows_base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` / `Phase:`.
+    follows_base: the parts of your own copy taken from its base instead, because you never changed them (BASE_RE)."""
     f, text, source = lifecycle_source(project)
+    doc = _parse_lifecycle(f, text, source)
+    if source == "yours" and (m := BASE_RE.search(text)):
+        stamp, base = dict(x.split("=", 1) for x in m[1].split() if "=" in x), _parse_lifecycle(*_base_source(project))
+        for k in BASE_PARTS:  # a part you never changed since you saved follows the base's newer one (a reorder, a new rule)
+            if stamp.get(k) == _part_hash(doc, k) != _part_hash(base, k):
+                doc[k] = base[k]
+                doc["follows_base"] = [*doc.get("follows_base", []), k]
+    return doc
+
+
+# your saved lifecycle remembers the base (repo, bundled or default) it was saved over, one hash per part: a part still equal to
+# that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
+BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>]*) -->$", re.M)
+BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
+
+
+def _part_hash(doc, k):
+    return hashlib.sha256(json.dumps(doc.get(k), sort_keys=True).encode()).hexdigest()[:12]
+
+
+def stamped_lifecycle_md(project, doc):
+    """lifecycle_md for your own saved copy: stamped with the base it overrides as of now (see BASE_RE)."""
+    base = _parse_lifecycle(*_base_source(project))
+    title, _, rest = lifecycle_md(project, doc).partition("\n")
+    return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={_part_hash(base, k)}' for k in BASE_PARTS)} -->\n{rest}"
+
+
+def _parse_lifecycle(f, text, source):
     parts = SECTION_RE.split(text)
     head, sections = parts[0], dict[str, str]()
     for i in range(1, len(parts) - 1, 2):  # a section given twice keeps both
@@ -888,7 +923,7 @@ def lifecycle_doc(project):
     m = re.search(r"^Options:(.*)$", head, re.M)
     first = STAGE_RE.search(head) or m
     intro = "" if f.name == "default.md" and f.parent == ROOT / "lifecycles" else \
-        re.sub(r"^Options:.*$|\A#.*$", "", head[:first.start()] if first else head, flags=re.M).strip()
+        re.sub(r"^Options:.*$|\A#.*$|^<!-- greenlight-base:.*$", "", head[:first.start()] if first else head, flags=re.M).strip()
     return {"stages": stages, "options": dict(re.findall(r"`(\w+)=?([^`]*)`", m[1])) if m else {},
             "rules": sections.get("rules", ""), "checklist": sections.get("checklist", ""),
             "local_checks": sections.get("local_checks", ""), "intro": intro, "file": str(f),

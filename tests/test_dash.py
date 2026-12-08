@@ -611,6 +611,7 @@ dash.settings("lifecycle-set", "greenlight", json.dumps({**g, "rules": "Always a
 g2 = dash.settings("lifecycle-get", "greenlight", "")
 assert (g2["source"], g2["rules"], g2["checklist"], g2["intro"]) == ("yours", "Always add a test.", "- `x.py`: check x", g["intro"])
 assert [s["key"] for s in g2["stages"]] == [s["key"] for s in g["stages"]]
+assert "<!-- greenlight-base: " in (dash.greenlight.STATE / "lifecycles/greenlight.md").read_text()  # saved over a base it can follow
 # an older app that doesn't send "checklist" keeps it; an explicit "" clears it
 dash.settings("lifecycle-set", "greenlight", json.dumps({k: v for k, v in g2.items() if k != "checklist"} | {"rules": "Keep checklist."}))
 assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == "- `x.py`: check x"
