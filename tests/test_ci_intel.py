@@ -218,7 +218,7 @@ assert "cap (1) reached" in second[0], second
 assert ws_state.load("gamma")["ci_retries"] == {"a1b2c3d4e5f6:unit": 1}
 g = ci_intel.gate(infra, ws_state.load("gamma"))  # a micro-tick right after the retry: the forge still shows job 21
 assert g["do"] == "skip" and "just retried" in g["why"], g
-assert ws_state.load("gamma")["ci_retried"]["jobs"] == ["21"]
+assert ws_state.load("gamma")["ci_rerun"]["jobs"] == ["21"]
 later = time.time() + ci_intel.RETRY_SETTLE + 1
 assert ci_intel.gate(infra, ws_state.load("gamma"), now=later) is None  # retried once at this commit: an agent takes it now
 rerun = copy.deepcopy(infra)
@@ -261,6 +261,24 @@ assert ws_state.load("shards")["ci_retries"]["dddddddddddd:unit"] == 1  # not 2:
 assert ci_intel.gate(sharded, ws_state.load("shards"))["do"] == "skip"  # the same jobs still red: lag, not a second retry
 assert ci_intel.gate(sharded, ws_state.load("shards"), now=time.time() + ci_intel.RETRY_SETTLE + 1)["do"] == "ci_retry"
 (HOME / "config.json").unlink()
+# a retry the forge only partly accepted: the job it re-ran is left out, never retried twice in the lag window
+reset()
+(HOME / "config.json").write_text(json.dumps({"ci_intel": {"retry_cap": 2}}))
+part = row("part", sha="ffffffffffffff", jobs=[{"name": "unit", "stage": "test", "url": "u1", "id": 61},
+                                                {"name": "build", "stage": "build", "url": "u2", "id": 62}])
+ci_intel.phase([part], run=FakeRun({"61": OOM, "62": OOM}))
+gp = ci_intel.gate(part, ws_state.load("part"))
+calls = []
+def refuse_62(cmd, timeout=None):
+    calls.append(cmd)
+    if "62" in cmd:
+        raise RuntimeError("forge: 500")
+with mock.patch.object(greenlight, "run", side_effect=refuse_62), mock.patch.object(orchestrate, "log"):
+    orchestrate._act_ci_retry(part, "part", gp)
+gp = ci_intel.gate(part, ws_state.load("part"))  # the scan still shows 61 (lag) and 62 (refused)
+assert gp["do"] == "ci_retry" and [j["id"] for j in gp["jobs"]] == [62], gp  # only the refused one, under cap 2
+(HOME / "config.json").unlink()
+assert ci_intel.gate(part, ws_state.load("part")) is None  # cap 1: 62's one retry is spent, an agent takes it
 # unretryable job (no forge id/url) falls back to None (agent dispatch) instead of deadlocking
 no_id = row("noid", jobs=[{"name": "unit", "stage": "test", "url": "https://example.test/x"}])
 no_id["_ci"] = {"jobs": [{"name": "unit", "stage": "test", "url": "https://example.test/x", "sig": "s1", "kind": "infra", "infra": "oom", "outage": None}], "sha": "aaaaaaaaaaaa"}

@@ -279,7 +279,7 @@ def record_ci_rerun(name, job_ids):
     forge catching up, not the re-run failing; a re-run gets new ids)."""
     with lock():
         c = load(name)
-        c["ci_retried"] = {"jobs": [str(j) for j in job_ids], "at": int(time.time())}
+        c["ci_rerun"] = {"jobs": [str(j) for j in job_ids], "at": int(time.time())}
         save(c)
 
 

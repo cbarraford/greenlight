@@ -66,6 +66,7 @@ import greenlight  # noqa: E402
 import fullsend  # noqa: E402
 import guardrails  # noqa: E402
 import harness  # noqa: E402
+import update  # noqa: E402
 import ws_state  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -1950,7 +1951,6 @@ STALE = re.compile(r"(changed|opened) (since (the )?scan|during final check)")
 
 def _skill_version():
     """The skill's VERSION, as update.py deploy writes it when it copies a new version over this one."""
-    import update  # noqa: PLC0415 - stdlib + diag
     return update.version_info(HERE.parent)["version"]
 
 
