@@ -662,14 +662,17 @@ def _match_prefix(path, pairs):
     return None
 
 
-def _deleted_cwd(cwd):
-    """True when a pane's working directory was unlinked or moved into Worktrunk's trash."""
-    return cwd.endswith(" (deleted)") or "/.git/wt/trash/" in cwd + "/"
+def _trashed_cwd(cwd):
+    """True when a pane's working directory was moved into Worktrunk's trash (a removed worktree)."""
+    return "/.git/wt/trash/" in cwd + "/"
 
 
 def _owner_of(cwd, paths):
-    """Return the longest worktree path in paths containing cwd, matching normpath first and realpath for symlinks."""
-    if not cwd or _deleted_cwd(cwd):
+    """Return the longest worktree path in paths containing cwd, matching normpath first and realpath for symlinks. Linux
+    reports an unlinked cwd as "<path> (deleted)": a removed subfolder still belongs to its worktree (as session_reaper's
+    _clean_cwd_for_owner reads it); a trashed one belongs to none, never the main checkout above it."""
+    cwd = (cwd or "").removesuffix(" (deleted)")
+    if not cwd or _trashed_cwd(cwd):
         return None
     norm, real = paths if isinstance(paths, tuple) and len(paths) == 2 and isinstance(paths[0], list) else _path_map(paths)
     ncwd = os.path.normpath(cwd)
@@ -1150,22 +1153,36 @@ def _teardown(main, path):
 ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
 
 
-def _worktree_pane_targets(path, all_panes, paths):
-    """{session: [pane handles]} for the panes owned by `path`."""
+def _worktree_pane_targets(path, all_panes, paths, agents):
+    """{session: [(pane handle, what runs in it)]} for the panes owned by `path` that run a bare shell, or one of its agents
+    (`agents`: handle -> agentType) still running its own harness's command (an OSC sidecar is per session, so it can name
+    an editor split beside the agent). Anything else (an editor with unsaved buffers, a REPL, a quiet server) runs on.
+    ponytail: a `node` REPL beside a Codex/Gemini/opencode/pi agent (their harness runs as node too) still goes."""
     pm = _path_map(paths)
-    out: dict[str, list[str]] = {}
+    out: dict[str, list[tuple[str, str]]] = {}
     for p in all_panes:
         sess, handle = p.get("session") or "", p.get("handle") or ""
-        if sess and handle.startswith("%") and _owner_of(p.get("cwd") or "", pm) == path:  # never `-t ''`: tmux's current pane
-            out.setdefault(sess, []).append(handle)
+        if (sess and handle.startswith("%")  # never `-t ''`: tmux's current pane
+                and (osc.is_bare_shell(p.get("cmd") or "") or last_agent.cmd(p) in last_agent.CMDS.get(last_agent.harness_of(agents.get(handle)) or "", ()))
+                and _owner_of(p.get("cwd") or "", pm) == path):
+            out.setdefault(sess, []).append((handle, p.get("cmd") or ""))
     return out
 
 
-def _close_panes(targets):
+def _close_panes(targets, path, paths):
     """Kill a removed worktree's panes, never a whole session: a pane the listing missed or one opened during the remove
-    survives. tmux ends a session with its last pane; then its OSC sidecar goes too."""
+    survives, and so does one that moved out of `path` or now runs something else, like an editor (re-listed first; a
+    failed listing kills nothing). tmux ends a session with its last pane; then its OSC sidecar goes too."""
+    pm = _path_map(paths)
+    try:
+        now = {p["handle"]: (p.get("cwd") or "", p.get("cmd") or "") for p in panes()}
+    except Exception:  # noqa: BLE001 - can't tell where they are now: leave them
+        return
     for sess, handles in targets.items():
-        for handle in handles:
+        for handle, was in handles:
+            cwd, cmd = now.get(handle, ("", ""))
+            if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
+                continue
             with contextlib.suppress(Exception):  # already exited
                 tmux("kill-pane", "-t", handle)
         try:
@@ -1198,9 +1215,8 @@ def remove(worktree_id, force=False, hooks=True):
         all_panes = panes()
     except Exception:  # noqa: BLE001 - a tmux hiccup never blocks removing the worktree
         all_panes = []
-    targets = _worktree_pane_targets(ws["path"], all_panes, tree_paths)
+    targets = _worktree_pane_targets(ws["path"], all_panes, tree_paths, {a.get("handle"): a.get("agentType") for a in ws.get("agents") or []})
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
-    _close_panes(targets)
     ade_common.set_goal(ws["path"], "")
     harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
     with contextlib.suppress(Exception):
@@ -1215,6 +1231,7 @@ def remove(worktree_id, force=False, hooks=True):
         import web_env
 
         web_env.cleanup_workspace(ws["path"])
+    _close_panes(targets, ws["path"], tree_paths)  # last: run from one of these panes, it dies here
 
 
 def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True):

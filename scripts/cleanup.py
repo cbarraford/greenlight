@@ -259,6 +259,9 @@ def _waiting_prompt(wt):
     return any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or [])
 
 
+DRAFT_NOTE = "; its agent's unsent text goes with it"  # a merged candidate's reason, when a draft goes with the pane
+
+
 def _unsent_draft(wt):
     """An agent pane of the workspace holds text you typed but haven't sent: removing the worktree kills the pane, and
     the text with it. Quiet, so the busy check misses it. Fails closed when a screen can't be read."""
@@ -414,7 +417,7 @@ def evaluate(wt, repo, busy):
         return "skip", f"{reason}, but a terminal was active in the last {ACTIVE_MINUTES}m"
     if (ext := outside_agent(path, quiet=ACTIVE_MINUTES * 60)):
         return "skip", f"{reason}, but {ext} runs in it outside Greenlight"
-    return "candidate", f"{reason}; its agent's unsent text goes with it" if draft else reason
+    return "candidate", reason + DRAFT_NOTE if draft else reason
 
 
 ALL_PATHS: list = []  # every worktree this run listed (scan() fills it)
@@ -522,12 +525,14 @@ def still_busy(r):
     wt["agents"] = live[0].get("agents") if live else None  # its agents, live: a prompt or a draft may have come since the scan
     if _waiting_prompt(wt):
         return True
-    if _unsent_draft(wt):  # merged, in_use's rule alone (evaluate's), and the logged reason says the text went with it
-        if not r.get("merged_at"):
-            return True
-        if "unsent text" not in r.get("reason", ""):
-            r["reason"] = f"{r.get('reason', '')}; its agent's unsent text goes with it"
-    return in_use(wt, busy, r.get("merged_at"))
+    draft = _unsent_draft(wt)
+    if draft and not r.get("merged_at"):
+        return True
+    if in_use(wt, busy, r.get("merged_at")):
+        return True
+    if draft and not r["reason"].endswith(DRAFT_NOTE):  # merged, in_use's rule alone (evaluate's): the log says the text went
+        r["reason"] += DRAFT_NOTE
+    return False
 
 
 CHIEF_KEY = "@cleanup"

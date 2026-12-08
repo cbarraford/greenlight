@@ -519,20 +519,29 @@ def test_unregister_by_name_forge_path_and_deleted_dir(home, repo, monkeypatch, 
 def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkeypatch):
     import osc
 
-    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123"):
+    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01"):
         osc.save_session_state(sess, {"status": {"state": "done", "app": "agy"}}, home=home)
+    # %45: nvim and %48: a node dev server, each named its session's agent by the session's OSC sidecar
+    agents = [{"handle": h, "agentType": t} for h, t in (("%38", "codex"), ("%40", "agy"), ("%43", "agy"), ("%45", "agy"),
+                                                         ("%48", "claude"), ("%49", "claude"))]
     fake_trees = [
         {"id": "/repo", "path": "/repo", "repoId": "/repo", "isMainWorktree": True},
-        {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False},
+        {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False, "agents": agents},
     ]
-    fake_panes = [
-        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
-        {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "zsh"},
+    listed = [
+        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "node"},
+        {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "-zsh"},
         {"handle": "%40", "session": "mc-shared01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
         {"handle": "%41", "session": "mc-shared01", "cwd": "/repo", "title": "zsh", "at": "1", "cmd": "zsh"},
         {"handle": "%43", "session": "mc-hidden01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
         {"handle": "%42", "session": "mc-other123", "cwd": "/repo", "title": "✳", "at": "1", "cmd": "claude"},
+        {"handle": "%45", "session": "sh-editor01", "cwd": "/repo.feat", "title": "nvim", "at": "1", "cmd": "nvim"},  # unsaved buffers
+        {"handle": "%46", "session": "sh-editor01", "cwd": "/repo.feat", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%47", "session": "sh-editor01", "cwd": "/repo.feat", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%48", "session": "mc-claude001", "cwd": "/repo.feat", "title": "npm", "at": "1", "cmd": "node"},
+        {"handle": "%49", "session": "mc-claude001", "cwd": "/repo.feat", "title": "✳ Claude Code", "at": "1", "cmd": "2.1.339"},
     ]
+    fake_panes = [dict(p) for p in listed]
     # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
     live = {p["handle"]: p["session"] for p in fake_panes} | {"%44": "mc-hidden01"}
     calls = []
@@ -545,10 +554,18 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
             raise RuntimeError("tmux has-session: can't find session")
         return ""
 
+    def wt_rm(*a, **k):  # meanwhile %46's shell cd'd into the main checkout, %47's opened vim, %43's agent quit into vim,
+        calls.append(("wt_rm", a[1]))  # and Worktrunk trashed the folder under %38
+        now = {p["handle"]: p for p in fake_panes}
+        now["%43"]["cmd"] = "vim"
+        now["%46"]["cwd"] = "/repo"
+        now["%47"]["cmd"] = "vim"
+        now["%38"]["cwd"] = "/repo/.git/wt/trash/repo.feat-1796220395"
+
     monkeypatch.setattr(ade_basement, "worktrees", lambda: fake_trees)
-    monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: fake_panes)
+    monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: [dict(p) for p in fake_panes])
     monkeypatch.setattr(ade_basement, "outside", lambda *a, **k: None)
-    monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda *a, **k: None)
+    monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda path, goal: calls.append(("set_goal", path, goal)))
     monkeypatch.setattr(ade_basement, "tmux", tmux)
 
     # If worktrunk.remove fails, nothing is killed
@@ -557,18 +574,32 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         ade_basement.remove("/repo.feat", hooks=False)
     assert calls == []
 
-    # On success only the worktree's own panes die, never a session: one left with panes keeps them and its sidecar
-    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: calls.append(("wt_rm", a[1])))
+    # On success only the worktree's own agents and bare shells die, never a session: one left with panes keeps them
+    # and its sidecar. An editor there runs on, and so does a shell that left for another worktree or opened one during the remove.
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", wt_rm)
     ade_basement.remove("/repo.feat", hooks=False)
-    assert calls[0] == ("wt_rm", "/repo.feat")
+    assert calls[:2] == [("wt_rm", "/repo.feat"), ("set_goal", "/repo.feat", "")]  # the goal goes before any pane does
     assert not any(c[0] == "kill-session" for c in calls)
-    assert live == {"%41": "mc-shared01", "%44": "mc-hidden01", "%42": "mc-other123"}
+    assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
+                    "%47": "sh-editor01", "%48": "mc-claude001"}
     assert osc.load_session_state("mc-06498300", home=home) is None  # every pane gone: tmux ended it
-    for sess in ("mc-shared01", "mc-hidden01", "mc-other123"):
+    for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01"):
         assert osc.load_session_state(sess, home=home) is not None
 
-    # Orphaned panes whose cwd was moved to Worktrunk's trash or unlinked never attach to the main checkout
+    # A failed re-listing after the remove kills nothing: it can't tell where the panes are now
+    calls.clear()
+    fake_panes[:] = [dict(p) for p in listed]
+    live.update({p["handle"]: p["session"] for p in listed})
+    monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: monkeypatch.setattr(
+        ade_basement, "panes", lambda cmd=False: (_ for _ in ()).throw(RuntimeError("tmux: no server"))))
+    ade_basement.remove("/repo.feat", hooks=False)
+    assert not any(c[0] == "kill-pane" for c in calls)
+
+    # Orphaned panes whose cwd was moved to Worktrunk's trash never attach to the main checkout; Linux's unlinked cwd
+    # ("<path> (deleted)") still belongs to its worktree
     assert ade_basement._owner_of("/repo/.git/wt/trash/repo.feat-1796220395 (deleted)", ["/repo"]) is None
     assert ade_basement._owner_of("/repo/.git/wt/trash/repo.feat-1796220395", ["/repo"]) is None
-    assert ade_basement._owner_of("/repo/subdir (deleted)", ["/repo"]) is None
+    assert ade_basement._owner_of("/repo/subdir (deleted)", ["/repo"]) == "/repo"
+    assert ade_basement._owner_of("/repo.feat/build (deleted)", ["/repo", "/repo.feat"]) == "/repo.feat"
+    assert ade_basement._owner_of("/repo.feat (deleted)", ["/repo", "/repo.feat"]) == "/repo.feat"  # its root, once removed
     assert ade_basement._owner_of("/repo/subdir", ["/repo"]) == "/repo"

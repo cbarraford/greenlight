@@ -928,6 +928,9 @@ def test_unsent_draft_after_merge_goes_once_the_agent_sat_quiet(gl_home, monkeyp
     assert (row["verdict"], row["reason"]) == ("candidate", "MR !326 merged")
     screens["%9"] = "Done.\n" + "─" * 60 + "\n❯ one more thing\n" + "─" * 60  # typed since the scan: apply notes it
     assert cleanup.still_busy(row) is False and row["reason"] == gone[1]
+    row = {**row, "reason": "MR !326 merged"}
+    turn["at"] = now_ms - 6e5  # ...unless it's kept: its session wrote since, and the log never says the text went
+    assert cleanup.still_busy(row) is True and row["reason"] == "MR !326 merged"
 
 
 def test_chief_question_goes_through_the_real_outbox(gl_home):
