@@ -350,7 +350,7 @@ def brief(r, card, handoff=""):
                  f"ade worktree set --worktree id:{r.get('id')} --comment \"Goal met: <why>\"`.")
     if (r.get("agent") or {}).get("state") in (None, "", "none") and (q := (greenlight.asked().get(r.get("id")) or {}).get("q")):
         body += ("\n\nThe last agent here stopped to ask the user this, and its session ended before an answer reached it:\n"
-                 f"> {q}\nIf the user's answer isn't in this brief, ask it again as the rules above say and act on the answer; don't guess.")
+                 f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text if you have neither) and act on the answer; don't guess.")
     return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
 

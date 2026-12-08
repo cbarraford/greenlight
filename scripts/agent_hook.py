@@ -200,10 +200,11 @@ def handle_agy_stop(payload, root=ROOT):
     return {}
 
 
-# ponytail: last paragraph has a "?" (or "let me know"/"your call"), or the one before ends on "?" (a short note often follows
-# the ask); a false hit costs one turn, stop_hook_active stops loops (but is also set when another Stop hook blocked)
-ASK_RE = re.compile(r"\?|\blet me know\b|\byour call\b", re.I)
-ASK_NOISE = re.compile(r"```.*?```|`[^`\n]*`|\S+://\S*[^\s?)\"'*\]]", re.S)  # code and URLs (a query string isn't a question; a "?" ending one is)
+# ponytail: last paragraph asks (a "?" no query string follows, "let me know", "your call"), or the one before ends on "?" (a
+# short note often follows the ask); a false hit costs one turn, stop_hook_active stops loops (but is also set when another
+# Stop hook blocked)
+ASK_RE = re.compile(r"\?(?![A-Za-z0-9=&%/#-])|\blet me know\b|\byour call\b", re.I)  # "pr?id=3" isn't a question; "pull/5?" is
+ASK_NOISE = re.compile(r"```.*?```|`[^`\n]*`|^[ \t]*#{1,6}[ \t][^\n]*", re.S | re.M)  # code, and headings ("## Why?" + its answer)
 ASK_REASON = ("You ended your turn on a question to me in plain text, which I can only answer from the terminal. "
               "If you can't go on without my answer, ask it with the AskUserQuestion tool (2-4 options, your recommendation "
               "first) so I can answer from the app. If you don't need an answer, end your turn without the question.")
@@ -215,8 +216,7 @@ def handle_claude_stop_ask(payload):
         return {}
     text = ASK_NOISE.sub("", str(payload.get("last_assistant_message") or "")).strip()
     paras = re.split(r"\n\s*\n", text)
-    asks = ASK_RE.search(paras[-1]) or (len(paras) > 1 and not paras[-2].lstrip().startswith("#")  # "## Why?" is a heading
-                                        and paras[-2].rstrip("*_ ").endswith("?"))
+    asks = ASK_RE.search(paras[-1]) or (len(paras) > 1 and paras[-2].rstrip("*_ ").endswith("?"))
     return {"decision": "block", "reason": ASK_REASON} if asks else {}
 
 
