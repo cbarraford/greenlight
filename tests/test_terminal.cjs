@@ -1341,6 +1341,19 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   assert.equal(await page.$eval("#menu", m => m.hidden), true);
   assert.equal(await page.evaluate(() => document.activeElement.matches("#card .rv .mn")), true, "Esc in the menu goes back to its ▾, the card still up");
   await page.keyboard.press("Escape"); assert.ok(await rv.evaluate(r => r === document.activeElement), "then Esc to the row");
+  // a mouse-opened ▾ (WebKit's click focuses no button: the card keeps the keys) still takes Esc back to that ▾
+  await rv.focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  await page.$eval("#card .rv .mn", b => b.click()); await page.waitForSelector("#menu:not([hidden])"); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement.matches("#card .rv .mn")), true, "Esc from a clicked ▾'s menu goes back to that ▾");
+  // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => $("card").contains(document.activeElement)), false, "Tab under an open dialog stays out of the card");
+  await page.click("#dlg button.pri"); await page.waitForSelector("#dlg", {state: "hidden"});
+  // the sidebar hidden (⌘B) under the card: Esc can't go back to a row nobody sees, so the terminal gets the keys
+  await page.focus("#card .goal"); await page.keyboard.press("Meta+b"); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => cur.focus.box.contains(document.activeElement)), true, "Esc with the sidebar hidden goes to the terminal");
+  await page.keyboard.press("Meta+b");
   // a later card the row didn't open (a host's, on hover) doesn't send the keys back to that old row
   await page.evaluate(() => cur.focus.t.focus());
   await page.locator("#tree .hchip").first().hover(); await page.waitForSelector("#card[data-kind=host]:not([hidden])");

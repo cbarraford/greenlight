@@ -1822,7 +1822,7 @@ function menu(e, tab, side = false){
 }
 // items: [label, kbd, fn, {danger, off: "why it's disabled"}] or null (a rule); head: a header above them
 function showMenu(e, items, head){
-  const m = $("menu"); menuBack = $("card").contains(document.activeElement) ? document.activeElement : null;
+  const m = $("menu"); menuBack = e.from || ($("card").contains(document.activeElement) ? document.activeElement : null);  // from: the card ▾ (a click focuses no button in WebKit)
   m.replaceChildren(...(head ? [head, el("hr")] : []), ...items.filter((it, i, a) => it || (i && a[i - 1] && i < a.length - 1)).map(it => {
     if (!it) return el("hr");
     const b = el("button", it[3]?.danger ? "danger" : ""); b.type = "button"; b.setAttribute("role", "menuitem"); b.textContent = it[0];
@@ -1942,7 +1942,7 @@ function wsMenu(e, ws, w){
   const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
   const ft = el("div", "ft");
   if (m.web_url) ft.append(btn("", `Open ${esc(m.ref || "MR")} ` + IC.ext, act(() => post({cmd: "url", url: m.web_url}))));
-  const cp = btn("", IC.copy + "Copy " + I.chev(10), () => { const r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
+  const cp = btn("", IC.copy + "Copy " + I.chev(10), () => { const r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: cp}, [
     w.branch && ["Branch name", "", () => post({cmd: "copy", text: w.branch})], ["Worktree path", "", () => post({cmd: "copy", text: ws})], m.web_url && ["MR link", "", () => post({cmd: "copy", text: m.web_url})]].filter(Boolean)) });
   ft.append(cp, btn("", I.x(12) + `Close ${n}`, act(() => wsTabs(ws).forEach(closeTab)), !n && "No terminals open here"));
   if (!w.main) ft.append(btn("del", "Delete…", act(() => delWs(ws))));
@@ -1959,7 +1959,7 @@ function wsMenu(e, ws, w){
       ? btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${shortL} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)))
       : btn("go", ico(MI[x.kind], 20) + `<span><b>${esc(label)}</b><small>${esc(busy ? "Unlocks when the agent stops" : att && att.reason ? `${att.reason} · ${sub}` : sub)}</small></span>`, run(x), busy);
     go.title = stuck ? `Inspect workspace (${label}: ${att.reason})` : label;
-    const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
+    const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
       ...(stuck ? [[`Retry ${shortL} anyway`, "", run(x)], ["Reset attempts", "", act(resetAttempts)]] : []),
       [pv.hidden ? "Show the prompt" : "Hide the prompt", "", () => pv.hidden = !pv.hidden], ["Copy prompt", "", () => post({cmd: "copy", text: x.prompt})],
       [`Edit ${x.repo}'s prompt…`, "", act(() => post({cmd: "settings", repo: x.repo, kind: x.kind}))]]) });
@@ -1975,7 +1975,7 @@ function wsMenu(e, ws, w){
     if (stuck) {
       const go = btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${stepName(w.step || "step")} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)));
       go.title = `Inspect workspace (${att.reason})`;
-      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = sugg.get(pk); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
+      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = sugg.get(pk); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
         ...(s?.prompt ? [["Retry next step anyway", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })]] : []),
         ["Reset attempts", "", act(resetAttempts)]]) });
       mn.setAttribute("aria-label", "Inspect workspace options");
@@ -3458,13 +3458,13 @@ addEventListener("keydown", e => {
   const mod = e.metaKey || e.ctrlKey || e.altKey;
   if (!mod && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
   if (e.key === "Tab" && !mod && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
-    || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
+    || !cardHover && $("dlg").hidden && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && (!$("menu").hidden || !$("card").hidden)) {
     e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT);
     const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
     // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
-    const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : cardBack?.isConnected && $("tree").contains(cardBack) && cardBack;
+    const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(cardBack) && !document.body.classList.contains("noside") && cardBack.getClientRects().length && cardBack;  // not a row ⌘B hides
     if (!m) cardBack = null; back ? back.focus() : cur && cur.focus.t.focus(); return }
   if (e.key === "Escape" && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
