@@ -1651,10 +1651,11 @@ class UITestSession:
         self._record("nclick", {"target": target, "selector": selector, "right": right}, res, time.monotonic() - t0)
         return res
 
-    def key(self, target, key, shift=False):
+    def key(self, target, key, shift=False, cmd=False):
+        """A real key event to the window's web view: one character, or tab/escape/return/space/left/right; cmd adds ⌘."""
         t0 = time.monotonic()
-        res = rpc(self.socket_path, {"cmd": "nativeKey", "target": target, "key": key, "shift": shift})
-        self._record("key", {"target": target, "key": key, "shift": shift}, res, time.monotonic() - t0)
+        res = rpc(self.socket_path, {"cmd": "nativeKey", "target": target, "key": key, "shift": shift, "meta": cmd})
+        self._record("key", {"target": target, "key": key, "shift": shift, "meta": cmd}, res, time.monotonic() - t0)
         return res
 
     def screenshot(self, out_path, window="active"):

@@ -243,9 +243,11 @@ def test_session_native_click_and_key_record_their_steps():
         sess.native_click("dashboard", "#go")
         sess.key("dashboard", "escape")
         sess.native_click("terminal", ".ws", right=True)
-    assert [c.args[1]["cmd"] for c in m_rpc.call_args_list] == ["nativeClick", "nativeKey", "nativeClick"]
+        sess.key("dashboard", "return", cmd=True)  # ⌘↵: "meta", never "cmd" (the RPC's own command field)
+    assert [c.args[1]["cmd"] for c in m_rpc.call_args_list] == ["nativeClick", "nativeKey", "nativeClick", "nativeKey"]
     assert m_rpc.call_args_list[0].args[1]["right"] is False and m_rpc.call_args_list[2].args[1]["right"] is True
-    assert [t["op"] for t in sess.trace] == ["nclick", "key", "nclick"]
+    assert m_rpc.call_args_list[1].args[1]["meta"] is False and m_rpc.call_args_list[3].args[1]["meta"] is True
+    assert [t["op"] for t in sess.trace] == ["nclick", "key", "nclick", "key"]
 
 
 def test_make_fixture_resolves_symlinked_root_for_native_worktrees(tmp_path):

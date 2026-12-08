@@ -1103,6 +1103,73 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         poke_stream(ui)
 
 
+BATCH = "batch-probe"
+
+
+def verify_batch_keys(ui1: uitest.UITestSession) -> None:
+    """The answer sheet's batch picker through real keys: → and ← move between its questions, digits pick, ⌘↵ sends nothing
+    while a question is unanswered and sends every answer at once when all are (uitest's nativeKey left/right and ⌘)."""
+    be_on(ui1, True, "up")
+    agent = {"state": "waiting", "type": "codex", "last": "Pick one", "since": int(time.time() * 1000) - 60000}
+    probe = {"name": BATCH, "path": f"/w/{BATCH}", "project": "acme/widgets", "goal": "Batch keys probe", "state": "needs", "steps": [],
+             "step": "freeform", "owner": "parked", "hidden": False, "agent": agent, "mr": None, "branch": BATCH, "built": True}
+
+    def ok(body: str) -> None:  # statements, so an IIFE (uitest's eval takes one expression)
+        r = ui1.eval("dashboard", f"(() => {{ {body}; return true }})()")
+        assert r["ok"] and r["result"] is True, f"{body[:80]}: {r}"
+
+    def wait_step(want: int, why: str) -> None:  # native key events reach the web process asynchronously
+        try:
+            ui1.wait_for("dashboard", f"bState(ui.ask[{BATCH!r}]).step === {want}", timeout=3)
+        except TimeoutError:
+            where = (f"[bState(ui.ask[{BATCH!r}]).step, document.activeElement && (document.activeElement.id || document.activeElement.tagName), "
+                     "Boolean(document.activeElement && document.activeElement.closest('.sheet')), keysAway, window.__sent && __sent.length]")
+            raise AssertionError(f"{why} ({ui1.eval('dashboard', where)})") from None
+
+    def sent() -> list:
+        return ui1.eval("dashboard", "__sent")["result"]
+
+    try:  # the stream keeps sending frames: each one gets the probe; answers are kept, never sent to a workspace that isn't there
+        ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
+           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
+           "window.__sent = []; window.__post = post; post = m => m.cmd === 'answer' ? __sent.push(m) : __post(m); mc.update(ui.raw)")
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={BATCH}] .open.ans'))", timeout=10)
+        assert ui1.native_click("dashboard", f".acard[data-name={BATCH}] .open")["ok"]
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{BATCH!r}] && !ui.ask[{BATCH!r}].loading)", timeout=15)
+        ok(f"mc.asked({{name: {BATCH!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'A'}}, {{key: '2', label: 'B'}}], "
+           "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
+        ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)
+        assert ui1.native_click("dashboard", "#ahead")["ok"]
+        ui1.wait_for("dashboard", "document.activeElement?.id === 'ahead'", timeout=3)
+        wait_step(0, "initial step wasn't 0")
+        assert ui1.key("dashboard", "right")["ok"]
+        wait_step(1, "→ didn't move to the second question")
+        assert ui1.key("dashboard", "left")["ok"]
+        wait_step(0, "← didn't move back to the first")
+        assert ui1.key("dashboard", "1")["ok"]
+        wait_step(1, "1 didn't pick and move to the second question")
+        assert ui1.key("dashboard", "return", cmd=True)["ok"]
+        assert ui1.key("dashboard", "2")["ok"]
+        wait_step(2, "2 didn't pick and move to Review")  # keys land in order: the ⌘↵ before it has been handled
+        assert not sent(), f"⌘↵ sent a batch with a question unanswered: {sent()}"
+        assert ui1.key("dashboard", "return")["ok"]  # a plain Return on Review isn't ⌘↵
+        assert ui1.key("dashboard", "left")["ok"]
+        wait_step(1, "← on Review didn't move back to the second question")  # so the Return has been handled
+        assert not sent(), f"Return without ⌘ sent the batch: {sent()}"
+        assert ui1.key("dashboard", "right")["ok"]
+        wait_step(2, "→ didn't move back to Review")
+        assert ui1.key("dashboard", "return", cmd=True)["ok"]
+        ui1.wait_for("dashboard", "__sent.length === 1", timeout=5)
+        m = sent()[0]
+        assert m["name"] == BATCH and m.get("batch") is True, m
+        assert [a["keys"] for a in json.loads(m["text"])["answers"]] == [["1"], ["2"]], m
+        print("ok  the batch picker: → and ← step its questions, ⌘↵ waits for every answer, then sends them all at once")
+    finally:  # never an assert here: it would hide the failure that got us here; a throw in one undo still runs the rest
+        ui1.eval("dashboard", "(() => { try { if (window.__upd) { mc.update = __upd; post = __post } } "
+                 "finally { try { if (ui.answering) closeAnswer() } "
+                 f"finally {{ mc.update({{...ui.raw, pucks: ui.raw.pucks.filter(p => p.name !== {BATCH!r})}}) }} }} return true }})()")
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -1426,6 +1493,7 @@ def main() -> None:
         verify_chat_and_inbox(ui1, shot_dir)
         verify_agent_resume(ui1)
         verify_dashboard_min_width(ui1)
+        verify_batch_keys(ui1)
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)
