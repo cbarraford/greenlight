@@ -2786,7 +2786,8 @@ function umPlace(){
   if (!anchor) return umClose();
   const r = anchor.getBoundingClientRect();
   if (!r.width && !r.height) return umClose();
-  UM.pop.style.left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8)) + "px";
+  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8 - (UM.clear ? UM.clear() : 0)));  // UM.clear: what the page keeps free at its right
+  UM.pop.style.left = left + "px"; UM.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;  // grows from its meter
   UM.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }
 function umToggle(anchor){

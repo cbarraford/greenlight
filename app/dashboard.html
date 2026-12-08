@@ -168,7 +168,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .unote.bad{color:var(--ds-status-crashed-fg)} .urow .unote .dsi{flex-shrink:0;margin-top:1px}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
 /* usage-meters:end */
-#umpop{z-index:40;transform-origin:bottom right} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
+#umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 .live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:var(--r-full);background:var(--accent);margin-right:6px;vertical-align:1px}
 .live.off::before{background:var(--gray)}
 .live.connecting::before{background:var(--blue)} .live.bad{color:var(--red-ink)} .live.bad::before{background:var(--red)}
@@ -2117,7 +2117,8 @@ function umPlace(){
   if (!anchor) return umClose();
   const r = anchor.getBoundingClientRect();
   if (!r.width && !r.height) return umClose();
-  UM.pop.style.left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8)) + "px";
+  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8 - (UM.clear ? UM.clear() : 0)));  // UM.clear: what the page keeps free at its right
+  UM.pop.style.left = left + "px"; UM.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;  // grows from its meter
   UM.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }
 function umToggle(anchor){
@@ -2142,6 +2143,9 @@ addEventListener("keydown", e => {
 }, true);
 // usage-meters:end
 UM.hint = "↻ in the footer refreshes it with the scan.";
+UM.clear = () => {  // the meters end the footer (issue 393): a popover keeps clear of the orb's default spot, as #fsbox does (a dragged orb can still cover it)
+  const s = getComputedStyle(document.documentElement), orb = parseFloat(s.getPropertyValue("--orb-w")) || 0;
+  return orb ? (parseFloat(s.getPropertyValue("--dock-w")) || 0) + orb + 8 : 0 };
 const FOOT_SHORT = {needs:"need you", raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);

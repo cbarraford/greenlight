@@ -2781,9 +2781,25 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
   for (const width of [1280, 640]) {
     await page.setViewportSize({width, height: 800});
     await page.click("#foot .um[data-id=pi]");
-    const b = await page.$eval("#umpop", p => { const r = p.getBoundingClientRect(); return {l: r.left, r: r.right, b: r.bottom, f: document.getElementById("foot").getBoundingClientRect().top} });
+    const b = await page.$eval("#umpop", p => ({l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, b: p.offsetTop + p.offsetHeight, f: document.getElementById("foot").getBoundingClientRect().top}));  // its box, not mid-way through the grow-in
     assert.ok(b.l >= 8 && b.r <= width - 8 && b.b <= b.f, `${width}px: the popover stays inside the window, above the footer: ${JSON.stringify(b)}`);
+    if (width === 1280) assert.ok(Math.abs(b.r - (width - 8)) < 1, `no orb: the last meter's popover hugs the right edge: ${JSON.stringify(b)}`);
     await page.keyboard.press("Escape");
+  }
+  // the orb (Swift sets --orb-w to 72px while it shows) sits at the window's bottom right, above the footer: a popover keeps clear of it
+  await page.evaluate(() => document.documentElement.style.setProperty("--orb-w", "72px"));
+  for (const width of [1280, 480]) {
+    await page.setViewportSize({width, height: 800});
+    for (const id of ["claude", "codex", "opencode", "pi"]) {
+      const m = await page.$eval(`#foot .um[data-id=${id}]`, b => { const r = b.getBoundingClientRect(); return {l: r.left, r: r.right, w: r.width} });
+      if (!m.w || m.r > width) continue;  // clipped off a narrow footer: nothing to click
+      await page.click(`#foot .um[data-id=${id}]`);
+      const b = await page.$eval("#umpop", p => ({l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, o: getComputedStyle(p).transformOrigin}));
+      assert.ok(b.l >= 8, `${width}px ${id}: inside the window`);
+      if (width === 1280) assert.ok(b.r <= width - (76 + 72 + 8), `${width}px ${id}: clear of the orb's spot: ${JSON.stringify(b)}`);
+      assert.ok(Math.abs(parseFloat(b.o) - ((m.l + m.r) / 2 - b.l)) < 1, `${width}px ${id}: grows from its meter: ${b.o}`);
+      await page.keyboard.press("Escape");
+    }
   }
 });
 
