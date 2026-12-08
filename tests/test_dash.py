@@ -218,6 +218,63 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
     assert _launches[0][3] == "claude" and "--model" not in _launches[0]
 dash.settings("prompt-agent-set", "widgets/ci", "{}")
 assert dash.prompt_agent("widgets", "ci") is None and not dash._agents_file("widgets").exists()
+import io  # noqa: E402
+# #446: a chat/skill review dispatch (`run --kind review --saved`) carries your saved review prompt, filled, on its agent pick,
+# even when the card has no Review move, with the chat's extra text appended as typed (its {mr} not filled)
+_rrow = {"project": "octo/widgets", "name": "ws", "next": {"step": "approved", "owner": "reviewers"},
+         "mr": {"state": "opened", "role": "reviewer", "iid": 7, "ref": "#7", "web_url": "https://x/pull/7", "title": "Add index"}}
+assert not [m for m in dash.moves(_rrow) if m["kind"] == "review"]
+dash.settings("prompt-set", "widgets/review", "My review of {mr} ({url}): {title}. Rules: {rules}")
+dash.settings("prompt-agent-set", "widgets/review", json.dumps({"model": "codex:gpt-5.5"}))
+_launches.clear()
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value=_rrow), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.sys, "argv", ["dash.py", "run", "ws", "--kind", "review", "--saved"]), \
+        mock.patch.object(dash.sys, "stdin", io.StringIO("Look hard at {mr}'s migration.")), mock.patch.object(dash.ws_state, "record_attempt"):
+    dash.main()
+_p = _launches[0][_launches[0].index("--prompt") + 1]
+assert _launches[0][3] == "codex" and _launches[0][-2:] == ("--model", "gpt-5.5"), _launches[0]
+assert _p.startswith("My review of #7 (https://x/pull/7): Add index. Rules: none\n\nLook hard at {mr}'s migration."), _p
+for _mr in (None, {**_rrow["mr"], "state": "merged"}):  # nothing to review: no MR, or one no longer open
+    with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_rrow, "mr": _mr}):
+        assert "no open MR" in dash.run("ws", "", kind="review", saved=True)["error"]
+assert "--saved needs" in dash._saved_prompt(_rrow, "ws", "suggest", "x")[1]
+dash.settings("prompt-set", "widgets/review", "")
+dash.settings("prompt-agent-set", "widgets/review", "{}")
+# verify: never a second verifier over unfixed defects; with no pick, a fresh verifier on another agent than the builder's
+_vrow = {**_rrow, "next": {"step": "verified", "owner": "agent"}, "mr": {**_rrow["mr"], "role": "author", "verify": {"phase": "fix"}}}
+assert "back to the builder" in dash._saved_prompt(_vrow, "ws", "verify", "")[1]
+_vrow["mr"]["verify"] = {}
+_launches.clear()
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value=_vrow), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \
+        mock.patch.object(dash.ws_state, "load", return_value={"dispatches": [{"agent": "claude", "step": "ci_green"}]}), \
+        mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"]}):
+    assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"
+    with mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads", "owner": "agent"}}), \
+            mock.patch.object(dash.ws_state, "record_attempt") as _ra, mock.patch.object(dash.ws_state, "retry_context", return_value="Prior attempt failed X") as _rc:
+        assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"  # asked for before the verified step: still not the builder's
+        assert not _ra.called and not _rc.called  # no failed `threads` attempt on the card, and no threads failure note for the verifier
+_launches.clear()  # a full-send member's saved fix runs on the full-send model, ahead of the prompt's pick
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_vrow, "next": {"step": "threads"}}), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \
+        mock.patch.object(dash.fullsend, "is_member", return_value=True), mock.patch.object(dash.fullsend, "route", return_value=("claude", "claude-opus-5-5", "high")):
+    assert dash.run("ws", "", kind="threads", saved=True)["agent"] == "claude" and _launches[0][-4:] == ("--model", "claude-opus-5-5", "--effort", "high"), _launches
+assert dash._attempt_step({"next": {"step": "review"}}, "review", True) == "review" and dash._attempt_step({"next": {"step": "threads"}}, "verify", True) is None
+assert "stack cascade" in dash._saved_prompt({**_vrow, "next": {"step": "no_conflicts", "cascade": "rebase"}}, "ws", "conflicts", "")[1]
+# --unattended: an automation's CI fix goes out under your Auto-run gate (orchestrate._fix_prompt), not "until I say so"
+_crow = {**_vrow, "next": {"step": "ci_green"}, "mr": {**_rrow["mr"], "role": "author", "pipeline": "failed"}}
+assert "until I say so" in dash._saved_prompt(_crow, "ws", "ci", "")[0]
+_up = dash._saved_prompt(_crow, "ws", "ci", "Job 3 is the one.", unattended=True)[0]
+assert _up.startswith(dash.AUTO_HEAD) and "Don't push, post, resolve or retry anything until I say so." not in _up and _up.endswith("\n\nJob 3 is the one."), _up
+assert "no review move" in dash._saved_prompt(_rrow, "ws", "review", "", unattended=True)[1]  # only the card's own move, as orchestrate
+dash.settings("autorun-set", "widgets", json.dumps({"verify": 0}))  # an Auto-run gate on the move is kept, never the bare prompt
+_vrun = dash._saved_prompt({**_vrow, "next": {"step": "verified", "owner": "agent"}}, "ws", "verify", "", unattended=True)
+assert _vrun[0].startswith(dash.AUTO_HEAD + dash.AUTO["verify"][1][0][1]), _vrun
+dash.settings("autorun-set", "widgets", "{}")
+import peers  # noqa: E402 - a workspace on another host gets the saved prompt too
+assert peers.allowed("dash.py", ["run", "ws", "--kind", "ci", "--saved"]) is None
+import chat  # noqa: E402 - the chat's and the skill's dispatch instructions name the command
+assert "--saved" in chat.PROMPT and "--kind <review|threads|ci|conflicts|verify> --saved" in (Path(dash.greenlight.ROOT) / "SKILL.md").read_text()
 # console transcript: prompts, replies, tool calls; drops reminders, meta and subagent lines
 import json
 import tempfile

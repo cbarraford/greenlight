@@ -399,3 +399,11 @@ def test_seed_mains_recovers_after_miss_and_settings_prompt_uses_repo_default(re
     trust.allow(str(repo))
     assert dash.settings("prompt-get", "widgets/ci", "")["default"] == "repo ci prompt for {mr}"
     assert greenlight.repo_prompt_file("widgets", "ci") == repo / ".greenlight" / "prompts" / "ci.md"
+
+
+def test_saved_dispatch_fills_the_trusted_repo_prompt_from_a_cold_process(repo, worktree):
+    """#446: `dash.py run --saved` in a fresh process (no REPO_MAIN) seeds the row's main checkout before resolving the prompt."""
+    trust.allow(str(repo))
+    greenlight.REPO_MAIN.clear()
+    row = {"project": "acme/widgets", "path": str(worktree), "forge": "gitlab", "mr": {"ref": "!5"}}
+    assert dash.filled_prompt(row, "ci") == ("repo ci prompt for !5", False)

@@ -8,6 +8,9 @@
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
     dash.py run <ws> < prompt                       launch an agent in that workspace with the prompt on stdin
+    dash.py run <ws> --kind K --saved [--unattended] [< extra]  the same with K's saved prompt (review|threads|ci|conflicts|verify:
+                                                    yours, the repo's, else the bundled one, filled for its open MR, on its saved agent pick),
+                                                    extra text appended; --unattended: under your Auto-run gate, as orchestrate.py sends it
     dash.py transcript <ws> [--before CURSOR]       one JSON line: the agents' conversation there, newest page first (the agent card's All output)
     dash.py logextras <ws>                          one JSON line: All output's extras: the sessions' tokens and estimated cost
                                                     (log_view.usage), and the files the branch touched (tree diff branch, else head)
@@ -332,6 +335,27 @@ def _ci_notes(r):
         return []
 
 
+def prompt_vals(r, ci=False):
+    """The {vars} a row's move prompts fill in (COMMON + KINDS). ci: read the CI notes ledger too."""
+    mr = r.get("mr") or {}
+    lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
+    greenlight.seed_row_main(r)
+    doc = greenlight.lifecycle_doc(r["project"])
+    return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
+                             doc["rules"] or None, doc["checklist"] or None)),
+                last_review_sha=mr.get("reviewed_sha"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
+                failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
+                goal=r.get("goal") or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if ci else None)
+
+
+def filled_prompt(r, kind, vals=None):
+    """(text, yours): the row's prompt for kind (prompt_of) with its {vars} filled, the one a card move sends."""
+    vals, ok = vals or prompt_vals(r, ci=kind == "ci"), set(COMMON + KINDS[kind])  # first: it seeds the main checkout repo_prompt reads
+    text, own = prompt_of(r["project"].rsplit("/", 1)[-1], kind, r["project"])
+    text = re.sub(r"\{(\w+)\}", lambda m: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
+    return _strip_ctrl(text), own
+
+
 def moves(r, blk=None, card=None, attempts=None, full_send=False):
     """Both hover cards' (and the page's) buttons for this row's open MR, most urgent first: conflicts › ci › threads (the MR's fixes) ›
     review (your review is the next move) › merge (greenlight can merge now; never beside a fix) › ready (take it out of
@@ -363,22 +387,12 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
     on_auto = {} if held_or_parked or r.get("_stale_forge") else {**autorun().get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
-    lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
-    greenlight.seed_row_main(r)
-    doc = greenlight.lifecycle_doc(r["project"])
-    vals = dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
-                             doc["rules"] or None, doc["checklist"] or None)),
-                last_review_sha=mr.get("reviewed_sha"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
-                failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
-                goal=goal or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if on["ci"] else None)
+    vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
     picks = prompt_agents(repo)
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
-            text, own = prompt_of(repo, kind, r["project"])
-            ok = set(COMMON + KINDS[kind])
-            text = re.sub(r"\{(\w+)\}", lambda m, ok=ok: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
-            text = _strip_ctrl(text)
+            text, own = filled_prompt(r, kind, vals)
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
             out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": [j["name"] for j in mr.get("failed_jobs") or []]})
@@ -2419,8 +2433,42 @@ def _clear_suggest_cache(name):
             (DASH / "suggest" / f"{safe(name)}.json").unlink(missing_ok=True)
 
 
-def run(name, prompt, worktree_id=None, kind="", source="center"):
-    """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer."""
+def _saved_prompt(row, name, kind, extra, unattended=False):
+    """(prompt, error): kind's saved prompt filled for the row's open MR, then `extra` as typed (its {vars} left alone).
+    unattended: an automation's dispatch, the card's move as orchestrate sends it (your Auto-run gate, holds, author-only pushes)."""
+    mr = row.get("mr") or {}
+    if kind not in KINDS:
+        return "", f"--saved needs --kind {'|'.join(KINDS)}"
+    if mr.get("state") != "opened" or not row.get("project"):
+        return "", f"no saved {kind} prompt to fill: {name} has no open MR in the last scan"
+    if kind == "verify" and (mr.get("verify") or {}).get("phase") == "fix":
+        return "", "the verifier's defects go back to the builder: dispatch the fix, not another verifier"
+    if kind == "conflicts" and (row.get("next") or {}).get("cascade"):  # a plain rebase or merge would bring the merged parent's commits back
+        return "", f"{name} is a stack cascade: dispatch next.action's own rebase brief, not the conflicts prompt"
+    if unattended:  # orchestrate.brief's own path: the card's move, under its Auto-run gate (_attach_auto), then _fix_prompt
+        import orchestrate  # noqa: PLC0415
+        m = next((m for m in moves(row, full_send=fullsend.is_member(row)) if m["kind"] == kind), None)
+        if not m:
+            return "", f"no {kind} move on {name} now: an unattended dispatch sends only the card's own"
+        text = orchestrate._fix_prompt(row, m)
+    else:
+        text = filled_prompt(row, kind)[0]
+    return "\n\n".join(x for x in (text, extra) if x), None
+
+
+def _attempt_step(row, kind, saved):
+    """The stage a run counts as an attempt at: the row's step, but not for an off-stage saved run (a verify during threads)."""
+    step = (row.get("next") or {}).get("step")
+    if step and saved:
+        import orchestrate  # noqa: PLC0415
+        return step if orchestrate.FIX_KIND.get(step, step) == kind else None  # review: its own step name
+    return step
+
+
+def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False):
+    """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
+    saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
+    appended as extra context: chat and skill dispatches send what the dashboard's buttons send (#446)."""
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
         next(((w, ag) for w, ag in live_agents().values() if w["displayName"] == name), (None, None))
     if not w:
@@ -2431,13 +2479,22 @@ def run(name, prompt, worktree_id=None, kind="", source="center"):
     if ag.get("state") == "waiting":
         return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
+    if saved:
+        prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
+        if err:
+            return {"error": err}
     card_key = row.get("card") or name
-    if row and "Prior attempt failed" not in prompt:
+    if row and "Prior attempt failed" not in prompt and (not saved or _attempt_step(row, kind, saved)):  # never another stage's failures
         card = ws_state.load(card_key)
         if note := ws_state.retry_context(card, ws_state.stage_attempts(card, row, check_local=True)):
             prompt = f"{prompt}\n\n{note}"
-    pick = prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None
+    pick = fullsend.route() if saved and kind != "verify" and fullsend.is_member(row) else \
+        prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None  # full send: its model first (orchestrate.route_order)
     agent = (pick or (None,))[0] or (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]  # the prompt's own pick first
+    if saved and kind == "verify" and not pick and not (row.get("next") or {}).get("agent"):  # as orchestrate.route_order
+        import orchestrate  # noqa: PLC0415 - as its own verifier dispatch: a fresh verifier on another agent than the builder's
+        verifying = {**row, "next": {**(row.get("next") or {}), "step": "verified"}}  # also when you ask for one before that step
+        agent = orchestrate._cross_model_verifier(verifying, ws_state.load(card_key), greenlight.CONFIG["agents"]) or agent
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     order = list(dict.fromkeys([agent, *greenlight.CONFIG["agents"]]))
     for a in order:
@@ -2448,7 +2505,7 @@ def run(name, prompt, worktree_id=None, kind="", source="center"):
         except RuntimeError as e:
             if a == order[-1] or not greenlight.LIMIT_RE.search(str(e)):
                 return {"error": str(e)[:300]}
-    if step := (row.get("next") or {}).get("step"):
+    if step := _attempt_step(row, kind, saved):
         mr_row = row.get("mr") or {}
         ws_state.record_attempt(card_key, step=step, sig=ws_state.attempt_sig(row), agent=a,
                                 source=source, kind=kind, sha=mr_row.get("sha") or "", mr_iid=mr_row.get("iid"))
@@ -4038,9 +4095,10 @@ def main():
         kind = a[a.index("--kind") + 1] if "--kind" in a[:-1] else ""
         if kind and not re.fullmatch(r"[a-z_]{1,32}", kind):
             sys.exit("bad --kind")
-        prompt = sys.stdin.read().strip()[:8000]
+        saved, unattended = "--saved" in a[2:], "--unattended" in a[2:]
+        prompt = "" if saved and sys.stdin.isatty() else sys.stdin.read().strip()[:8000]  # --saved: the cap is on the extra text, not the filled prompt
         try:
-            print(json.dumps({"name": a[1], **(run(a[1], prompt, kind=kind) if prompt else {"error": "empty prompt"})}))
+            print(json.dumps({"name": a[1], **(run(a[1], prompt, kind=kind, saved=saved, unattended=unattended) if prompt or saved else {"error": "empty prompt"})}))
         except Exception as e:
             oops(a, e)
             print(json.dumps({"name": a[1], "error": str(e)[:200]}))
