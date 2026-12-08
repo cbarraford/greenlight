@@ -591,7 +591,7 @@ def test_full_send_accepts_an_uncertain_whose_gaps_no_builder_can_prove(
         if "leaves full send" in q0(qs):  # the user turns full send off while the model runs
             fullsend.set_member(str(wt), "ws-7", "ws-7", False, wid="wt-7", branch="b7")
         torn = {"choice": "rig", "confidence": 0.34, "provider": "haiku"}  # person 0.33 / builder 0.33 / rig 0.34
-        return {k: torn if "torn" in q["question"] else {"choice": "person" if "go-ahead" in q["question"] else "rig", "confidence": 0.9,
+        return {k: torn if "torn" in q["question"] else {"choice": "person" if "go-ahead" in q["question"] else "rig", "confidence": 0.6,
                                                           "provider": "haiku"} for k, q in qs.items()}
 
     def q0(qs: dict[str, Any]) -> str:

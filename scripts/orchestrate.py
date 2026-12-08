@@ -1802,6 +1802,10 @@ TRIAGE_WHO = {  # the user's first: the catch-all, and what a model that didn't 
 }
 
 
+# a gap is a rig's only on a majority: real-model replays (claude-opus-5-5, 3 runs) put real rig gaps (no mic, Xcode, SSH, hosted
+# CI, the DESIGN §13 matrix) at rig 0.45-0.88 and every person's call and mixed gap at rig <= 0.10; min_confidence (0.75) passed
+# only the mic and SSH. Under half (a torn person 0.33 / rig 0.34) is a person's.
+TRIAGE_RIG_MIN = 0.5
 TRIAGE_MAX = 12  # gaps asked about in one call; a verdict with more is never accepted on triage alone (greenlight.verify_triage)
 
 
@@ -1828,8 +1832,7 @@ def fullsend_triage(rows):
             continue  # a non-answer, or it left full send while the model ran: the verdict stays the user's
         who = [ans.get(str(i)) or {} for i in range(len(gaps))]
         provable = [g for g, a in zip(gaps, who) if a.get("choice") == "builder"]
-        # a rig's only when the model is sure: a torn call (person 0.33 / rig 0.34) is a person's
-        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and a.get("confidence", 0) >= OPTS["min_confidence"]]
+        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and a.get("confidence", 0) >= TRIAGE_RIG_MIN]
         if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, rig_only=rig)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))
