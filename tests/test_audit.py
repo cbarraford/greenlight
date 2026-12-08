@@ -1118,6 +1118,23 @@ bot_msg = audit.branch_messages(idwt, "main").split("\ncredit\n")[0]
 assert bot in bot_msg and not audit.secrets(bot_msg), bot_msg
 assert bot in audit.redact_diff_pii(f"<{bot}>")  # kept in the model's context too: nothing to hide
 
+# ---- team role address 'devs@': generated OpenAPI contact headers pass; personal and prefix-only locals on the same domain still block
+dom = "project.test"
+devs_mail, devs_upper = "devs@" + dom, "DEVS@" + dom
+personal_mail, prefix_mail = "alice@" + dom, "devsmith@" + dom
+assert audit.public_email(devs_mail) and audit.public_email(devs_upper)
+for blocked_mail in (personal_mail, prefix_mail, "devs+alice@" + dom, "devs.team@" + dom):
+    assert not audit.public_email(blocked_mail), blocked_mail
+openapi_diff = lambda addr: f"diff --git a/api/client.go b/api/client.go\n--- a/api/client.go\n+++ b/api/client.go\n@@ -0,0 +1 @@\n+ * Contact: {addr}\n"
+assert audit.secrets(openapi_diff(devs_mail), diff=True) == []
+assert devs_mail in audit.redact_diff_pii(f"Contact: {devs_mail}")
+assert audit.contracts({}, ("no_secrets_or_pii",), diff=openapi_diff(devs_mail))["ok"]
+for blocked_mail in (personal_mail, prefix_mail):
+    assert audit.secrets(openapi_diff(blocked_mail), diff=True), blocked_mail
+    assert blocked_mail not in audit.redact_diff_pii(f"Contact: {blocked_mail}"), blocked_mail
+    res = audit.contracts({}, ("no_secrets_or_pii",), diff=openapi_diff(blocked_mail))
+    assert not res["ok"] and res["failed"][0]["contract"] == "SafeToPublish" and res["failed"][0]["provider"] == "scan", res
+
 # ---- phone numbers: the digits of a decimal or of a colon-joined numeric list aren't one; a written number still is
 d10, n10 = "39633" + "77774", "99999" + "99999"
 p10 = "55523" + "45678"
