@@ -1301,8 +1301,9 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
         ui.wait_for("dashboard", f"Boolean(document.querySelector({hexsel!r}))", timeout=30)
 
 
-LAYOUTS = {"min": 480, "1280": 1280, "wide": 2000}  # window widths: Center's minimum (clamped up), a 1280pt
-# window (the page is ~840 beside the chat, under the page's 900 breakpoint), and one whose page is past 1280
+LAYOUTS = {"min": 480, "1280": 1280, "wide": 2200}  # window widths: Center's minimum (clamped up), a 1280pt
+# window (the page is ~810 beside the chat, under the page's 900 breakpoint), and one whose page is past 1280: the chat
+# keeps ~a third of a window's width, so a 2000pt one left the page at 1268 on mini (1920px screen); 2200 gives ~1396
 
 
 def page_width(ui: uitest.UITestSession, window_width: int) -> int:
@@ -1357,7 +1358,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         ui.wait_for("dashboard", f"Boolean(document.querySelector({hubsel!r})) && !({toast})", timeout=15)
 
         page_width(ui, LAYOUTS["min"])
-        # List by its button, not the page's < 560 fallback: the chat pane keeps a share of the 2000pt window's growth, so
+        # List by its button, not the page's < 560 fallback: the chat pane keeps a share of the wide window's growth, so
         # back at Center's minimum the page can be ~574 wide, an overview (CI run 48039026555)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", "document.querySelectorAll('#main .lrow[data-dock]').length >= 2", timeout=10)
