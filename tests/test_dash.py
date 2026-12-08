@@ -1076,6 +1076,32 @@ with mock.patch.object(dash, "live_agents", return_value={}), mock.patch.object(
      mock.patch.object(dash, "trees_payload", side_effect=RuntimeError("tmux gone")), mock.patch.object(dash, "oops") as _oops4:
     assert dash._frame(True) == {"pucks": []} and _oops4.call_count == 1  # Center's frame still goes out
 print("one feed ok")
+with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+    _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": [], "comment": "later (parked)"},
+                                       {**_wt, "path": "/w/two", "displayName": "two", "branch": "refs/heads/two", "agents": [], "comment": "ship it"}]})
+assert [r.get("parked") for r in _rows] == [True, None], _rows  # the sidebar's Parked: Center's `hidden`
+print("trees parked ok")
+
+# trees reads the saved steward card too: both the watching and drift badges, absent when switched off.
+_steward_last = (dash.greenlight.STATE / "last.json").read_text()
+try:
+    (dash.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"path": "/w/one", "name": "one", "card": "trees-steward"}]}))
+    for _steward, _drift in ((True, None), (True, {"kind": "head_changed"}), (False, None)):
+        dash.ws_state.save({**dash.ws_state.blank("trees-steward"), "steward": _steward, "steward_drift": _drift})
+        with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+            _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": []}]})
+        assert _rows[0].get("steward", False) is _steward, _rows
+        assert _rows[0].get("steward_drift", False) is bool(_drift), _rows
+    for _mr_state in ("opened", "merged", "closed"):
+        (dash.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{"path": "/w/one", "name": "one", "mr": {"state": _mr_state},
+            "next": {"step": "done", "owner": "done", "action": ""}}]}))
+        with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+            _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": [], "comment": "later (parked)"}]})
+        assert _rows[0].get("parked", False) is (_mr_state == "opened"), _rows
+        assert _rows[0]["state"] == "done", _rows
+finally:
+    (dash.greenlight.STATE / "last.json").write_text(_steward_last)
+print("trees steward ok")
 
 # per-repo qualified lifecycles (org/repo) and pre-merge / pre-MR custom signoff moves
 _org = dash.settings("lifecycle-set", "team-a/shared", json.dumps({

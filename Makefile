@@ -93,6 +93,7 @@ endif
 test-ui: ## parallel background macOS --uitest end-to-end suite
 	$(PY) tests/test_uitest.py
 	$(PY) tests/test_uitest_l1.py
+	$(PY) tests/test_uitest_palette.py
 
 bughunt: ## dry-run nightly bug hunter locally (fast Track A fuzz + ranking)
 	$(PY) scripts/bughunt.py run --dry-run --skip-baseline --skip-llm --soak-secs 15 --fuzz-steps 25

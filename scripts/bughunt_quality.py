@@ -82,7 +82,7 @@ _REAPER_STRIP_ENV_EXACT = frozenset({
 })
 _REAPER_STRIP_ENV_PREFIXES = ("GH_", "GITHUB_", "GITLAB_", "GLAB_", "OPENAI_", "ANTHROPIC_", "AWS_")
 _REAPER_STRIP_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_PASSWORD")
-_REAPER_EXCLUDED_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py"})
+_REAPER_EXCLUDED_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py"})
 
 
 # ---------------------------------------------------------------------------

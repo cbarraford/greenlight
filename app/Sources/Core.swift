@@ -1602,7 +1602,14 @@ final class Core: ObservableObject {
     }
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
-    func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false) {
+    var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
+    func notify(title: String, body: String, subtitle: String?, reply: Bool = true, id: String? = nil, questionID: UUID? = nil, freeform: Bool = false,
+                pane: [String: Any]? = nil) {  // pane: a Basement ping's {wid, pane, ws}, so a click opens that pane, not the inbox
+        var info: [String: Any] = ["text": body]
+        if let questionID { info["questionID"] = questionID.uuidString }
+        if freeform { info["freeform"] = true }
+        if let pane { info["pane"] = pane }
+        if uitest { lastBanner = info }  // the banner it would post: the uitest clicks it through App.bannerClicked
         if selftest || uitest || devDir != nil { return }  // fake pings / --uitest shouldn't pop banners on the real Mac, nor a copy repeat Greenlight's
         if ud.bool(forKey: "quiet") { return }  // every window's chat: the glance's Quiet: the inbox and the menu bar count still say what waits
         let c = UNMutableNotificationContent()
@@ -1611,9 +1618,6 @@ final class Core: ObservableObject {
         c.body = body
         c.sound = .default
         if reply && session == 0 { c.categoryIdentifier = "greenlight" }  // a banner reply goes to the main chat: a second window's has none
-        var info: [String: Any] = ["text": body]
-        if let questionID { info["questionID"] = questionID.uuidString }
-        if freeform { info["freeform"] = true }
         c.userInfo = info
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: c, trigger: nil))
     }

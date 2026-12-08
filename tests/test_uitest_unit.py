@@ -319,6 +319,32 @@ def test_default_fixture_survives_native_rescan_with_visible_pucks(tmp_path):
         assert by_name[name]["state"] not in ("quiet", "done"), by_name[name]
 
 
+def test_projects_fixture_never_asks_the_forge_who_you_are(tmp_path):
+    """The --uitest suites (CI's L1 and palette steps run them straight, with no run_py_tests GREENLIGHT_ME) start the app on a
+    fresh home: `import greenlight` must not wait on glab/gh's whoami. Its config's `me` covers it; with glab and gh asleep for
+    minutes, the app's snapshot still answers and the trail under its own run has no glab/gh `cmd` event."""
+    home, bindir, _ = uitest._make_fixture(tmp_path, "projects")
+    sleeper = tmp_path / "sleep-forge"
+    sleeper.write_text("#!/bin/sh\nsleep 600\n")
+    sleeper.chmod(0o755)
+    cfg = json.loads((home / "config.json").read_text())
+    (home / "config.json").write_text(json.dumps(cfg | {"bins": {"glab": str(sleeper), "gh": str(sleeper)}}))
+    for name in ("glab", "gh"):  # the fixture's own stubs too, in case anything reaches PATH
+        (bindir / name).write_text("#!/bin/sh\nsleep 600\n")
+    assert not (home / "me.json").exists()
+    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_ME"} | {
+        "PATH": f"{bindir}:{os.environ.get('PATH', '')}", "HOME": str(tmp_path), "GREENLIGHT_HOST": "local",
+        "GREENLIGHT_HOME": str(home), "GREENLIGHT_CODE": str(ROOT), "GREENLIGHT_TMUX_SOCKET": f"gl-unit-none-{tmp_path.name}",
+        "GREENLIGHT_ADE": "native", "GREENLIGHT_USAGE": "off", "GREENLIGHT_RUN": "uitestforge"}
+    snap = subprocess.run([sys.executable, str(ROOT / "scripts" / "dash.py"), "snapshot"], env=env, capture_output=True, text=True, timeout=60)
+    assert snap.returncode == 0, (snap.stdout[-500:], snap.stderr[-2000:])
+    assert json.loads(snap.stdout)["pucks"]
+    trail = home / "diag" / "events.jsonl"
+    events = [json.loads(ln) for ln in trail.read_text().splitlines()] if trail.exists() else []
+    forge = [e for e in events if e.get("run") == "uitestforge" and e.get("kind") == "cmd" and e.get("tool") in ("glab", "gh")]
+    assert not forge, forge
+
+
 def test_adversarial_fixture_seeds_waiting_agent_and_keeps_xss_name_across_rescan(tmp_path):
     """Adversarial fixture must keep its XSS workspace name and waiting agent state after native rescan."""
     if not uitest.shutil.which("tmux"):

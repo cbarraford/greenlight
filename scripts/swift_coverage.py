@@ -138,7 +138,7 @@ def _build_runs(binary: Path, prof_dir: Path, stub_env: dict[str, str], skip_att
             f"Swift --uitest ({name})",
             [sys.executable, str(ROOT / "tests" / name)],
             {**os.environ, "UITEST_BINARY": str(binary), "LLVM_PROFILE_FILE": str(prof_dir / "ui-%p.profraw")},
-        ) for name in ("test_uitest.py", "test_uitest_l1.py"))
+        ) for name in ("test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py"))
     return runs
 
 

@@ -19,6 +19,7 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -133,6 +134,179 @@ def full_screen_scope(ui, up, down):
             time.sleep(1.5)
 
 
+def queue_to_basement(ui, a):
+    """The Decision Queue's b on a waiting agent, by real clicks and keys: down to its own tmux session (the puck's resume, not
+    a new tab), and up again to the Center it came from: a second Center window (the main one closed), then the main one."""
+    ws = str(ui.root / "worktrees" / "fix-auth")
+    fake = ui.root / "fake-agent" / "claude"  # a binary named claude: the board lists its session as the agent's (test_uitest.py)
+    fake.parent.mkdir(exist_ok=True)
+    subprocess.run(["xcrun", "clang", "-x", "c", "-", "-o", str(fake)], input="#include <unistd.h>\nint main(void){for(;;)pause();}\n",
+                   text=True, check=True, capture_output=True)
+    ui._seed_pane("mc-uitest-dq", ws, "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
+    resume = f"(p => p?.agent?.state === 'waiting' && p.resume?.session === 'mc-uitest-dq')(ui.snap?.pucks.find(p => p.path === {json.dumps(ws)}))"
+    for t in ("dashboard", f"l1:{a}"):
+        ui.wait_for(t, resume, timeout=40)
+    assert ui.action("pushTrees")["ok"]
+    ui.wait_for("terminal", "trees.some(w => (w.agentSessions || []).includes('mc-uitest-dq'))", timeout=20)
+
+    def down_and_up(target, back):
+        ui.wait_for(target, "Boolean(document.querySelector('.dqbtn'))", timeout=20)
+        assert ui.native_click(target, ".dqbtn")["ok"]
+        ui.wait_for(target, "ui.dq.open", timeout=10)
+        cur = ui.eval(target, "dqCur(dqItems())?.path")["result"]
+        assert cur == ws, (target, cur, ui.eval(target, "dqItems().map(i => i.key)"))
+        assert ui.key(target, "b")["ok"]
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what=f"{target}: the Basement")
+        if target == "dashboard":  # one floor in front: the main Center steps aside, even when a second Center's trip left it up
+            wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Center to step aside")
+        ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(ws)} && cur.focus.session === 'mc-uitest-dq'", timeout=15)
+        assert ui.eval("terminal", f"tabs.filter(t => t.ws === {json.dumps(ws)}).length")["result"] == 1, "b opened a second tab, not the agent's"
+        assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+        wait(lambda: back(ui.state()), what=f"{target}: up again to the Center b was pressed in")
+
+    def on_a(s):
+        return other(l1(ui), a)["visible"] and not s["windows"]["terminal"]["visible"] and not s["windows"]["dashboard"]["visible"]
+    down_and_up(f"l1:{a}", on_a)
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the ride up landed")
+    def on_main(s):  # landed: `upstairs` flips mid-ride, and a way down from L1 a mid-ride would race the ride's end
+        return s["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"]
+    down_and_up("dashboard", on_main)
+    both_centers_up(ui, a, down_and_up, on_main)
+    l1_ways_down(ui, a, ws, on_a)
+    subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-dq"], capture_output=True)
+    for t in ("dashboard", f"l1:{a}"):  # the board settles before the next step reads it
+        ui.wait_for(t, f"ui.snap?.pucks.find(p => p.path === {json.dumps(ws)})?.agent?.state !== 'waiting'", timeout=40)
+    print("ok  the Decision Queue's b attaches the agent's own session, and up returns to the Center it came from (second, then main)")
+
+
+def chief_console(ui, target, keys):
+    """Typed in `target`'s own composer (a real click, keys, Return); the stub Chief answers [console: mc-uitest-dq]. `keys`: who has its keys."""
+    for left in (2, 1, 0):  # a click as the page redraws can lose the keys to it (keysAway's async blur: #382)
+        assert ui.action("press", steps=[f"click:AppKitTextField@{target}"])["ok"]
+        try:
+            wait(lambda: keys() == "text", what=f"{target}'s composer has the keys", timeout=3)
+            break
+        except AssertionError:
+            if not left:
+                raise
+    r = ui.action("press", steps=[f"key:{c}@{target}" for c in "uitest-l1-console where now"] + [f"key:return@{target}"])
+    assert r["ok"], r
+
+
+def palette_jump(ui, target, button, scope, text, hit, command=False):
+    """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
+    assert ui.native_click(target, button)["ok"]
+    wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over {target}")
+    for _ in range(5):  # Tab steps all → tab → ws → host → action
+        if ui.action("paletteState")["scope"] == scope:
+            break
+        assert ui.key("palette", "tab")["ok"]
+    assert ui.action("paletteState")["scope"] == scope, ui.action("paletteState")
+    wait(lambda: ui.action("paletteText", text=text)["ok"], what="the palette's input")
+    wait(lambda: ui.action("paletteState")["selected"].startswith(hit), what=f"the palette's {hit} hit")
+    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", "command": command})["ok"]
+
+
+def both_centers_up(ui, a, down_and_up, on_main):
+    """The main Center left on screen beside L1 a (the checks above and below close it): after a trip down from L1 a, the main
+    Center's own b goes down from the main Center, and an extra Basement window's palette goes up to it, never to L1 a."""
+    def from_a():
+        assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="down from L1 a")
+    from_a()
+    down_and_up("dashboard", on_main)  # still in the Basement L1 a went down to
+    from_a()
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: other(l1(ui), a)["visible"] and not ui.state()["windows"]["terminal"]["visible"], what="up again to L1 a")
+    assert ui.state()["upstairs"] is True, "returning to L1 a while main Center is visible must restore upstairs"
+    down_and_up("dashboard", on_main)  # back up on L1 a, the main Center still up beside it
+    from_a()  # the main Chief's [console:], typed in the main composer while L1 a's trip is on
+    chief_console(ui, "dashboard", lambda: ui.state()["keys"])
+    wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Chief's [console:]: the main Center steps aside")
+    ui.wait_for("terminal", "cur.focus.session === 'mc-uitest-dq'", timeout=20)
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up after the main Chief's [console:]: the main Center, not L1 a")
+    from_a()  # the main Center's floor bar while L1 a's trip is on: down from it, its ringed workspace's tab in front
+    metrics = str(ui.root / "worktrees" / "add-metrics")
+    assert ui.eval("dashboard", f"mc.ringPath({json.dumps(metrics)})")["result"] is True
+    assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
+    wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main floor bar: the main Center steps aside")
+    ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(metrics)}", timeout=15)
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up after the main floor bar: the main Center, not L1 a")
+    from_a()
+    assert ui.action("newWindow", window="terminal")["ok"]
+    wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
+    tw = f"terminal:{wid}"
+    ui.wait_for(tw, "Boolean(window.term && term.isRestored())", timeout=20)
+    assert ui.action("floorBar", window=tw, to="basement")["ok"]  # a New window opens on the Pipe: its sidebar holds the Jump button
+    ui.wait_for(tw, "!document.body.classList.contains('noside')")
+    palette_jump(ui, tw, "#jump", "action", "Greenlight Center", "appAct:goCenter")
+    wait(lambda: on_main(ui.state()), what="up from the extra Basement window: the main Center, not L1 a")
+    assert ui.action("close", window=tw)["ok"]
+    assert ui.action("floorBar", window="dashboard", to="pipe")["ok"]
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="main Center to Pipe")
+    ui.wait_for("terminal", "document.body.classList.contains('noside')")
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up from Pipe to main Center")
+    palette_jump(ui, "dashboard", "#pal-btn", "action", "Basement (Terminal)", "appAct:goBasement")
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="palette goBasement over main Center")
+    ui.wait_for("terminal", "!document.body.classList.contains('noside')", timeout=15)
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up after palette goBasement over main Center")
+    print("ok  with both Centers up, the main Center's b, Chief and floor bar leave the main Center (after L1 a's trip and its return), another window's palette goes up to it, and palette Go to Basement opens the sidebar")
+
+
+def l1_ways_down(ui, a, ws, on_a):
+    """A second Center's other ways down, each by its own entry (its composer's keys, a real click, real palette keys), with the main
+    Center closed: its Chief's [console: …], its voice stage's Open in the Basement, and the palette over it (a workspace jump by Return and
+    ⌘Return, and Go to Basement). Up again lands on that window, never the main one. Each starts right after an up, which clears the return window."""
+    assert ui.action("close", window="dashboard")["ok"]
+    wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Center to close")
+    target, at_ws = f"l1:{a}", f"term.focusInfo().path === {json.dumps(ws)}"
+
+    def via(what, go, focus):
+        go()
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what=f"{what}: the Basement")
+        ui.wait_for("terminal", focus, timeout=20)
+        assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+        wait(lambda: on_a(ui.state()), what=f"{what}: up again to L1 {a}, not the main Center")
+
+    via("its Chief's [console:], typed in its composer", lambda: chief_console(ui, target, lambda: other(l1(ui), a)["keys"]),
+        "cur.focus.session === 'mc-uitest-dq'")
+
+    link = "a.wsa[href^='greenlight-basement:']"  # the idle board's row action (stage.html wsActs): fix-auth needs you
+
+    def stage():
+        assert ui.action("voiceDemo", window=target, to="stage", board=True)["ok"]
+        ui.wait_for(f"{target}:stage", f"Boolean(document.querySelector({json.dumps(link)}))", timeout=20)
+        assert ui.native_click(f"{target}:stage", link)["ok"]
+    try:
+        via("its voice stage's Open in the Basement", stage, at_ws)
+    finally:
+        assert ui.action("voiceDemo", window=target, to="off")["ok"]
+
+    def jump(scope, text, hit, command=False):
+        return lambda: palette_jump(ui, target, "#pal-btn", scope, text, hit, command)
+    via("the palette's Return over it", jump("ws", "fix-auth", "ws:"), at_ws)
+    via("the palette's ⌘Return over it", jump("ws", "fix-auth", "ws:", command=True), at_ws)
+    via("the palette's Go to Basement over it", jump("action", "Basement (Terminal)", "appAct:goBasement"), "Boolean(window.term)")
+
+    def main_chief():  # the main Chief's [console:] lands while you're downstairs from L1 a (a walk-through's next step, a voice turn)
+        assert ui.action("floorBar", window=target, to="basement")["ok"]
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="down from L1 a")
+        metrics = str(ui.root / "worktrees" / "add-metrics")
+        assert ui.action("openWorkspace", path=metrics)["ok"]
+        ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(metrics)}", timeout=15)
+        assert ui.action("sendChat", text="uitest-l1-console where now")["ok"]  # the main Center is closed: no composer to type in
+    via("the main Chief's [console:] with the main Center closed", main_chief, "cur.focus.session === 'mc-uitest-dq'")
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the main Center back up")
+    print(f"ok  L1 {a}'s Chief [console:], voice stage link and palette (Return, ⌘Return, Go to Basement) go down from it and come back up to it;"
+          " so does a trip on which the main Chief's [console:] lands")
+
+
 def main():
     if sys.platform != "darwin":
         print("skip test_uitest_l1.py (macOS only)")
@@ -156,6 +330,25 @@ def main():
         assert shown(ui, "dashboard") == both, "opening L1 windows changed the main one"
         st = l1(ui)
         assert other(st, a)["chip"] == "Auth" and other(st, b)["chip"] == "Metrics" and st["main"]["chip"] == "All projects", st
+
+        # Hide the main Center: the old ride-to-main path must fail even though L1 a stays visible downstairs.
+        assert ui.action("close", window="dashboard")["ok"]
+        wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="main Center hidden")
+        for jump in (False, True):
+            assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+            wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="the Basement")
+            if jump:
+                path = str(ui.root / "worktrees" / "add-metrics")
+                assert ui.action("openWorkspace", path=path)["ok"]
+                ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
+            assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+            def back_on_a():
+                state = ui.state()
+                return (other(l1(ui), a)["visible"] and not state["windows"]["terminal"]["visible"]
+                        and not state["windows"]["dashboard"]["visible"] and not state["upstairs"])
+            wait(back_on_a, what="L1 a back in front, Basement and main Center hidden")
+        print("ok  up returns to L1 a, including after a workspace jump downstairs; main Center stays hidden")
+        queue_to_basement(ui, a)  # leaves the main Center up
         assert other(st, a)["title"].endswith("· Auth") and other(st, b)["title"].endswith("· Metrics"), st
         assert other(st, a)["scope"] and other(st, b)["scope"] and other(st, a)["scope"] != other(st, b)["scope"], "each Chief has its own scope"
         for t, name in (("dashboard", "l1-main.png"), (f"l1:{a}", "l1-auth.png"), (f"l1:{b}", "l1-metrics.png")):

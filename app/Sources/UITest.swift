@@ -305,7 +305,7 @@ final class UITestServer {
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull()] as [String: Any],
                 "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens,
-                "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull()] as [String: Any] }]
+                "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull(), "windowNumber": app.termWins[$0]?.windowNumber ?? -1] as [String: Any] }]
     }
 
     private func dispatch(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
@@ -424,6 +424,11 @@ final class UITestServer {
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
+            case "floorBar":  // --window W --to greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
+                guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
+                else { return done(["ok": false, "error": "no floor bar"]) }
+                go(req["to"] as? String ?? "basement")
+                done(["ok": true])
             case "toggleChat":
                 app.setChat(hidden: !app.chatHidden)
                 done(["ok": true, "chatShown": app.chatShown])
@@ -523,15 +528,17 @@ final class UITestServer {
             case "chatClear":
                 app.greenlight.clear()
                 done(["ok": true])
-            case "sendChat":
+            case "sendChat":  // [--window l1:<id>]: that window's chat (its composer's send), else the main one's
                 guard let text = req["text"] as? String, !text.isEmpty else {
                     return done(["ok": false, "error": "missing text"])
                 }
-                app.greenlight.send(text)
+                (l1(req["window"] as? String ?? "", app: app)?.c ?? app.greenlight).send(text)
                 done(["ok": true])
-            case "voiceDemo":  // --to stage|transcript|off [--text "your words\nChief's"]: voice mode's screen without the mic, for screenshots
-                let v = app.greenlight.voice, to = req["to"] as? String ?? "stage"
+            case "voiceDemo":  // --to stage|transcript|off [--text "your words\nChief's"] [--window l1:<id>] [--board true]: voice mode's
+                // screen without the mic, for screenshots; --board: the idle board (what needs you, its rows' links), as voice mode's start draws it
+                let v = (l1(req["window"] as? String ?? "", app: app)?.c ?? app.greenlight).voice, to = req["to"] as? String ?? "stage"
                 v.on = to != "off"; v.transcript = to == "transcript"
+                if v.on && req["board"] as? Bool == true { v.listening() }
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
             case "agePointed":  // --secs N: Chief pointed at its agent N s ago (Core.pointed: the 10-minute cutoff)
@@ -550,6 +557,22 @@ final class UITestServer {
             case "openPalette":
                 app.basement()
                 (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.palette", [true])
+                done(["ok": true])
+            case "paletteText":  // the native search field's text-input path
+                guard let input = app.palettePanel?.firstResponder as? NSTextInputClient, let text = req["text"] as? String else {
+                    return done(["ok": false, "error": "no palette input"])
+                }
+                input.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+                done(["ok": true])
+            case "paletteState":
+                done(["ok": true, "visible": app.palettePanel?.isVisible == true, "query": app.paletteModel.query,
+                      "scope": app.paletteModel.scope.rawValue, "items": app.paletteModel.allItems.map { $0.id },
+                      "selected": app.paletteModel.selectedItem?.item.id ?? "", "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
+            case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
+                done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
+            case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
+                guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
+                app.bannerClicked(info)
                 done(["ok": true])
             case "closePalette":
                 (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.palette", [false])
@@ -570,6 +593,12 @@ final class UITestServer {
                       v.isFinite else { return done(["ok": false, "error": "textSize needs --to 11…17"]) }
                 app.greenlight.restyle { fontSize = min(textSizes.upperBound, max(textSizes.lowerBound, v.rounded())) }
                 done(["ok": true, "size": fontSize])
+            case "restyle":  // [--accent <id>] [--codeFont <name>]: Settings › Accent's swatch and Code font's pick, as their own setters (Core.restyle)
+                app.greenlight.restyle {
+                    if let a = req["accent"] as? String, accents.contains(where: { $0.id == a }) { accentName = a }
+                    if let f = req["codeFont"] as? String, !f.isEmpty { codeFont = f }
+                }
+                done(["ok": true, "accent": accentSet.id, "codeFont": codeFont])
             case "openWorkspace":
                 guard let path = req["path"] as? String else { return done(["ok": false, "error": "missing path"]) }
                 app.toWorkspace(path)
@@ -776,6 +805,17 @@ final class UITestServer {
 
     private func nativeKey(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let target = req["target"] as? String ?? "dashboard", key = req["key"] as? String ?? ""
+        if target == "palette" {
+            var flags: NSEvent.ModifierFlags = []
+            if req["command"] as? Bool == true { flags.insert(.command) }
+            if req["option"] as? Bool == true { flags.insert(.option) }
+            guard let panel = app.palettePanel, panel.isVisible, let (code, chars) = UITestServer.nativeKeys[key.lowercased()],
+                  let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: panel.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)
+            else { return done(["ok": false, "error": "no palette or invalid key"]) }
+            if !app.paletteModel.handleKey(event) { panel.sendEvent(event) }
+            return done(["ok": true])
+        }
         guard let web = webView(for: target, app: app), let win = web.window else { return done(["ok": false, "error": "invalid target"]) }
         guard let (code, chars) = UITestServer.nativeKeys[key.lowercased()] ?? (key.count == 1 ? (0, key) : nil) else {
             return done(["ok": false, "error": "unknown key: \(key)"])
