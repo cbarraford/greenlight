@@ -1331,9 +1331,11 @@ test("full send: a step off the lifecycle, or past its end, still shows the pill
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   const marks = name => page.$$eval(`.fsrow[data-fs='${name}']`, ([r]) => [...r.querySelectorAll(".fsseg span")].map(e => e.className).concat(r.querySelector(".fslc small").textContent, r.querySelector(".fsgl").getAttribute("aria-label")));
   assert.deepEqual(await marks("plan-b"), ["d", "d", "c s-needs", "Your review · 3 of 3", "Needs you"], "a workspace that needs you read all done");
+  assert.ok(await page.$eval(".fsrow[data-fs='plan-b'] .fslc small", e => e.getBoundingClientRect().width) > 1, "past its end, the wide matrix hides the only text that says where it is");
   assert.ok(await page.isVisible("#fsans-plan-b"), "and it has no Answer");
   assert.match(await page.getAttribute("#fsans-plan-b", "class"), /\bprimary\b/, "the first that needs you holds the view's primary");
   assert.deepEqual(await marks("plan-c"), ["d", "d", "d", "Done", "Done"], "a done one is all done");
+  assert.ok(await page.$eval(".fsrow[data-fs='plan-c'] .fslc small", e => e.getBoundingClientRect().width) <= 1, "a done row's all-done rail still repeats Done beside it");
   assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)])),
     [["widgets2", ["plan-b", "plan-c"]]], "one lifecycle isn't one group with the one that needs you first");
 });
@@ -1348,13 +1350,14 @@ test("full send: rows group by lifecycle under their own column heads; the heads
   const groups = () => page.$$eval(".fssec", es => es.map(e => [e.querySelector("h3").textContent, [...e.querySelectorAll(".fsrow")].map(r => r.dataset.fs)]));
   assert.deepEqual(await groups(), [["widgets3", ["plan-a", "plan-c", "plan-d"]], ["greenlight1", ["plan-b"]]], "not one group per lifecycle, the ask's first, needs you, working, done");
   assert.ok(await page.isVisible(".fssec .fscols"), "a wide pane draws no column heads");
+  assert.deepEqual(await page.$$eval(".fssec", es => es.map(e => e.getAttribute("aria-label"))), ["widgets: MR, CI, Verify, Merge", "greenlight: MR, CI, Merge"], "a screen reader can't tell one lifecycle's group from another's");
   const heads = await page.$$eval(".fssec", es => es.map(e => [...e.querySelectorAll(".fscols span")].map(c => [c.querySelector("b").textContent, c.querySelector("i").textContent, c.title])));
   assert.deepEqual(heads, [[["MR", "", "MR open"], ["CI", "1", "CI green"], ["Verify", "1", "Verified"], ["Merge", "", "Merge"]], [["MR", "", "MR open"], ["CI", "1", "CI green"], ["Merge", "", "Merge"]]], "the heads miscount who is at each step (done counts nowhere)");
   assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "the first that needs you lost the view's primary");
   const mid = async q => { const b = await page.locator(q).boundingBox(); return b.x + b.width / 2 };
   assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(3)") - await mid(".fsrow[data-fs='plan-a'] .fsseg span:nth-child(3)")) < 1, "the Verify head isn't over plan-a's dot");
   assert.ok(Math.abs(await mid(".fssec:first-child .fscols span:nth-child(2)") - await mid(".fsrow[data-fs='plan-d'] .fsseg span:nth-child(2)")) < 1, "the rows of a group don't share columns");
-  assert.ok(await page.isHidden(".fsrow[data-fs='plan-a'] .fsgl") === false, "the row lost its status glyph");
+  assert.ok(await page.isVisible(".fsrow[data-fs='plan-a'] .fsgl"), "the row lost its status glyph");
   assert.equal(await page.textContent(".fsrow[data-fs='plan-a'] .fslc small"), "Verify · 3 of 4", "a screen reader lost the step");
   await page.setViewportSize({width: 760, height: 900}); await page.waitForTimeout(120);  // narrow: each row's own bar and step, a group's name alone
   assert.equal(await page.isVisible(".fssec .fscols"), false, "a narrow pane still draws the matrix");
@@ -1431,7 +1434,7 @@ test("full send: stage matrix keeps Now readable on 8-10 step lifecycles, draws 
   assert.equal(selFirst.bg, selFirst.border, "selected first-child active rail should step up to border-default");
   assert.equal(selFuture.bg, selFuture.border, "selected future rail should stay visible above element-active row fill");
   assert.notEqual(selFuture.bg, selFuture.rowBg, "selected future rail blends into the selected row fill");
-  for (const look of ["light", "dark"]) {  // the narrow bar's selected future fill (.fsrow.sel .fsseg span:not(.d):not(.c)) must not paint the wide rail's 24px cell
+  for (const look of ["light", "dark"]) {  // the narrow bar's fill (.fsseg span, var(--fs-rail)) must not paint the wide rail's 24px cell
     await page.evaluate(look => { document.documentElement.dataset.appearance = look }, look);
     const cells = await page.$$eval(".fsrow[data-fs='plan-a'] .fsseg span", es => es.map(e => [e.className, getComputedStyle(e).backgroundColor, e.getBoundingClientRect().height]));
     for (const [cls, bg, ht] of cells.slice(1)) assert.equal(bg, "rgba(0, 0, 0, 0)", `${look}: a selected row's future cell (${cls || "future"}, ${ht}px) paints a ${bg} box over its rail`);
@@ -1475,6 +1478,53 @@ test("full send: a workspace with no lifecycle steps keeps its step on screen in
   const railed = await label(".fsrow[data-fs='plan-b'] .fslc small");
   assert.ok(railed.w <= 1, "a railed row's step still shows beside its column head");
   assert.equal(railed.text, "CI pending · 2 of 3", "a screen reader lost the railed row's step");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: a long matrix keeps the view in place, ↑ never parks a row under its sticky head, a long head keeps its count, and a row off its lifecycle says where it is", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });  // after the page's own resize re-render (#404)
+  await page.setViewportSize({width: 1300, height: 700}); await page.evaluate(() => window.__rz);
+  const A = ["mr_open", "ci_green", "verified", "merge"], ps = [];
+  for (let i = 0; i < 25; i++) ps.push({...puck("w" + i, "G" + i, "working"), full_send: true, steps: A, step_index: i % 4, step: A[i % 4],
+    project: ["acme/greenlight-backend-service-long", "acme/widgets-frontend-application", "acme/another-repository-name"][i % 3]});
+  Object.assign(ps[24], {step_index: null, progress: null, step: "threads", state: "needs"});  // off its lifecycle (dash.py sends no index): the rail guesses step 1, its text says Threads
+  Object.assign(ps[0], {step_index: 0, step: "freeform", mr: {}});  // no MR yet (dash.py sends {}, never null): progress() seats it on mr_open, on its lifecycle
+  Object.assign(ps[20], {step_index: 4, step: "done", state: "working"});  // its goal reached while its agent still works: past the end, not done yet
+  await page.evaluate(s => { localStorage.setItem("fsLog", "0"); mc.update(s); mc.paletteAction("view", "fullsend") }, {ts: 1, scanned: 1, pucks: ps});
+  assert.ok(await page.isVisible(".fssec .fscols"), "the pane isn't in matrix mode");
+  const m = () => page.$eval("main", e => [e.scrollHeight, e.clientHeight, e.scrollTop]);
+  const [sh, ch] = await m();
+  assert.ok(sh <= ch + 1, `the hidden step labels make the view itself scroll (${sh} > ${ch})`);
+  await page.$eval(".fsrow[data-fs='w23'] .fslc small", e => e.scrollIntoView());  // what a screen reader's cursor or find does
+  assert.equal((await m())[2], 0, "reaching a hidden label scrolled the whole view away");
+  assert.ok(await page.$eval(".fstw", e => e.scrollTop) > 0, "reaching a hidden label didn't scroll the list");
+
+  const off = await page.$eval(".fsrow[data-fs='w24'] .fslc small", e => ({w: e.getBoundingClientRect().width, clip: getComputedStyle(e).clip, text: e.textContent}));
+  assert.ok(off.w > 1 && !/rect/.test(off.clip), `a row off its lifecycle hides the only text that says where it is (${JSON.stringify(off)})`);
+  assert.match(off.text, /^Threads\b/);
+  assert.deepEqual(await page.$$eval(".fssec:first-child .fscols i", es => es.map(e => e.textContent)), ["5", "6", "6", "6"], "a row off its lifecycle, or past its end, counts at the step its dot guesses");
+  const past = await page.$eval(".fsrow[data-fs='w20'] .fslc small", e => ({w: e.getBoundingClientRect().width, text: e.textContent}));
+  assert.ok(past.w > 1, `a row past its lifecycle's end hides the only text that says where it is (${JSON.stringify(past)})`);
+  assert.equal(past.text, "Done · 4 of 4");
+  for (const w of ["w0", "w1"]) assert.ok(await page.$eval(`.fsrow[data-fs='${w}'] .fslc small`, e => e.getBoundingClientRect().width) <= 1, `${w}, on its lifecycle, still repeats its column head`);
+
+  const h3 = await page.$eval(".fssec .fsgh h3", e => { const b = e.getBoundingClientRect(), n = e.querySelector("span"), c = n.getBoundingClientRect(); return {right: b.right, cl: c.left, cr: c.right, text: n.textContent} });
+  assert.equal(h3.text, "25");
+  assert.ok(h3.cl >= 0 && h3.cr <= h3.right + 0.5, `a long group head clips its count (${JSON.stringify(h3)})`);
+
+  await page.locator(".fsrow").last().focus();
+  await page.$eval(".fstw", e => { e.scrollTop = e.scrollHeight });
+  const hidden = [];
+  for (let k = 0; k < ps.length - 1; k++) {
+    await page.keyboard.press("ArrowUp");
+    const o = await page.evaluate(() => {
+      const f = document.activeElement, r = f.getBoundingClientRect(), g = f.closest(".fssec").querySelector(".fsgh").getBoundingClientRect();
+      return {ws: f.dataset.fs, top: r.top, head: g.bottom};
+    });
+    if (o.top < o.head - 0.5) hidden.push(o);
+  }
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "w24", "↑ didn't walk up to the top row (the ask leads)");
+  assert.deepEqual(hidden, [], "↑ parked a focused row under its group's sticky head");
+  assert.equal((await m())[2], 0, "↑ scrolled the whole view");
   assert.deepEqual(page._errs || [], []);
 });
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
