@@ -854,6 +854,15 @@ _own.unlink()
 _own = greenlight.STATE / "lifecycles/follow.md"
 _cr = _v(["ci_green", "merge"], "c1").replace("Options: `automerge`", "Options: `automerge` `milestone=a\rb`")  # a playbook's raw bytes
 assert greenlight._as_saved("acme/follow", _bf, _cr, "repo")[1] == {"options"}  # an option no save could write: the steps still are
+# a playbook committed with CRLF line endings (trust reads its raw bytes) still follows in its multi-line parts
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_bf, _bf.read_text().replace("\n", "\r\n"), "repo")), \
+        mock.patch.object(greenlight, "_base_id", lambda p, k, f=None: "idc"):
+    _bf.write_text(_v(["ci_green", "merge"], "Rule one.\nRule two."))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "options": {"solo": ""}}))
+    _bf.write_text(_v(["ci_green", "merge"], "Rule one.\nRule two.\nRule three."))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert (_d["rules"], _d["follows_base"]) == ("Rule one.\nRule two.\nRule three.", ["rules"]), _d
+_own.unlink()
 # a copy saved over default.md keeps following it when a bundled lifecycle for the repo ships later, and a save keeps that base
 _dflt = greenlight.ROOT / "lifecycles/default.md"
 with mock.patch.object(greenlight, "ROOT", greenlight.STATE / "skill"):

@@ -972,7 +972,8 @@ def _follow_base(project, doc, stamp):
     """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
     them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
     your approval, a bundled file is gone, or this is another repo by the same name), all stays yours; so does a part of the
-    base no save could write (a step lifecycle_md refuses), so your copy still saves."""
+    base no save could write (_as_saved's refused: a step lifecycle_md refuses, an option holding a bare CR), so your copy
+    still saves."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
     src = stamp.get("src", "")
@@ -1014,11 +1015,13 @@ def stamped_lifecycle_md(project, doc):
 def _as_saved(project, f, text, kind):
     """(base, refused): a base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only
     on a sign-off), so a part you never changed hashes equal to its stamp. refused: the parts no save could write (steps
-    lifecycle_md refuses, an option holding a bare CR), kept as written."""
+    lifecycle_md refuses, an option holding a bare CR), kept as written. A playbook's CRLF line endings (trust reads its raw
+    bytes) read back as your file's do."""
     base = _parse_lifecycle(f, text, kind)
     stub = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, each checked alone
     refused = {k for k in stub if not _writes(project, {**stub, k: base[k]})}
-    tidy = _parse_lifecycle(f, lifecycle_md(project, {**base, **{k: stub[k] for k in refused}}), kind)
+    md = lifecycle_md(project, {**base, **{k: stub[k] for k in refused}})
+    tidy = _parse_lifecycle(f, md.replace("\r\n", "\n").replace("\r", "\n"), kind)  # as read_text reads your copy back
     return {**tidy, **{k: base[k] for k in refused}}, refused
 
 
