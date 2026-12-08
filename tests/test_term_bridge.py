@@ -821,3 +821,75 @@ def test_a_deaf_server_gets_a_plain_shell_that_says_why_and_no_tmux(monkeypatch,
     pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-x", {})
     pool.warm(str(tmp_path))
     assert pool.warm_proc is None and pool.warm_name is None  # nothing warmed on it either
+
+
+def _pane_cwd(sock: str, session: str, want: str, timeout: float = 5.0) -> str:
+    """The pane's shell's cwd (polled: the shell needs a moment to cd), realpath'd as tmp dirs sit under a symlink."""
+    got, end = "", time.monotonic() + timeout
+    while time.monotonic() < end:
+        r = subprocess.run(["tmux", "-L", sock, "display", "-p", "-t", f"{session}:", "#{pane_current_path}"],
+                           capture_output=True, text=True, timeout=5)
+        got = os.path.realpath(r.stdout.strip()) if r.stdout.strip() else ""
+        if got == want:
+            break
+        time.sleep(0.1)
+    return got
+
+
+def _opened(proc: subprocess.Popen[bytes], pane_id: str) -> bool:
+    while True:
+        ev = _read_event(proc)
+        assert ev is not None, f"no opened event for {pane_id}"
+        if ev.get("e") == "opened" and ev.get("id") == pane_id:
+            return bool(ev["warm"])
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_new_terminals_open_in_their_dir_when_the_servers_own_cwd_is_gone(tmp_path):
+    """2026-12-08: the Mac's server got stuck in a removed worktree (a fork that failed out of open files skips tmux 3.7's
+    chdir back), and from then on tmux ignored `-c`: every new home terminal (and warm standby) started in the dead dir
+    and its shell hung. Each pane now cds itself: a cold open, a warm claim and a run all land in their dir, no restart."""
+    sock = f"gl-tb-deadcwd-{os.getpid()}"
+    dead, ws = tmp_path / "removed-worktree", tmp_path / "ws"
+    dead.mkdir()
+    ws.mkdir()
+    want = os.path.realpath(ws)
+    tmux = ["tmux", "-L", sock, "-f", "/dev/null"]
+    subprocess.run([*tmux, "new-session", "-d", "-s", "keep"], cwd=dead, check=True, timeout=10)  # the server's cwd: dead
+    dead.rmdir()
+    subprocess.run([*tmux, "new-session", "-d", "-s", "raw", "-c", str(ws)], check=True, timeout=10)
+    raw = _pane_cwd(sock, "raw", want, timeout=1.0)  # tmux 3.7: the dead dir; tmux that chdirs in the child: ws
+    env = os.environ.copy()
+    env.update(GREENLIGHT_HOME=str(tmp_path / "gl-home"), GREENLIGHT_TMUX_SOCKET=sock, SHELL="/bin/sh", PS1="$ ", ENV="/dev/null")
+    proc = subprocess.Popen([sys.executable, str(ROOT / "scripts/term_bridge.py")],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        ready = _read_event(proc)
+        assert ready and ready["e"] == "ready" and ready["tmux"] is True
+        _send_cmd(proc, {"op": "open", "id": "0:1", "session": "mc-cold", "cwd": str(ws), "cols": 80, "rows": 24})
+        assert _opened(proc, "0:1") is False
+        assert _pane_cwd(sock, "mc-cold", want) == want
+
+        deadline = time.monotonic() + 5.0  # the open warmed a standby in ws: claim it
+        while not any(s.startswith("gl-warm-") for s in _tmux_sessions(sock)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        _send_cmd(proc, {"op": "open", "id": "0:2", "session": "mc-warm", "cwd": str(ws), "cols": 80, "rows": 24})
+        assert _opened(proc, "0:2") is True
+        assert _pane_cwd(sock, "mc-warm", want) == want
+
+        _send_cmd(proc, {"op": "open", "id": "0:3", "session": "mc-run", "cwd": str(ws), "cols": 80, "rows": 24,
+                         "run": "pwd -P > ran.txt"})
+        assert _opened(proc, "0:3") is False
+        deadline = time.monotonic() + 5.0
+        while not (ws / "ran.txt").is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (ws / "ran.txt").read_text().strip() == want
+        assert _pane_cwd(sock, "mc-run", want) == want
+        if sys.platform == "darwin" and shutil.which("brew"):
+            assert raw != want, "this tmux honours -c with a dead server cwd: the test no longer reproduces the bug"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3)
+        subprocess.run([*tmux, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

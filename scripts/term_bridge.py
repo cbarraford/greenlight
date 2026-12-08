@@ -394,6 +394,7 @@ class StandbyPool:
             str(cols),
             "-y",
             str(rows),
+            _in_dir(target, f"exec {shlex.quote(default_shell(self.env))} -l"),
         ]
         try:
             self.warm_proc = subprocess.Popen(
@@ -474,6 +475,14 @@ class StandbyPool:
                         proc.wait(timeout=0.3)
             self.kill_session(name)
         self._retired.clear()
+
+
+def _in_dir(cwd: str, cmd: str) -> str:
+    """A tmux pane command that first moves into `cwd`. `-c` alone isn't enough: tmux 3.7 chdirs its own server into
+    the pane's dir to fork, and when the server's cwd is gone (a fork that failed out of open files leaves it in that
+    worktree, which is later removed) getcwd fails and it skips the chdir: every new pane started in the dead dir and its
+    shell hung (2026-12-08). A cd in the pane needs no server restart. `cwd` is absolute (resolve_cwd): no `--`, for fish."""
+    return f"cd {shlex.quote(cwd)} 2>/dev/null || cd; {cmd}"
 
 
 def _run_shell_cmd(shell: str, arg_expr: str, value: str) -> str:
@@ -645,8 +654,7 @@ class TermBridge:
         marks.append(self.tmux_mark.encode("utf-8", errors="replace"))
         base = [self.tmux_bin, "-L", self.socket, "-f", "/dev/null"]
         argv = [*base, "start-server", *self.pool.opts_argv, ";", "new-session", "-A", "-s", session, "-c", cwd]
-        if run_cmd:
-            argv.append(run_cmd)
+        argv.append(_in_dir(cwd, run_cmd or f"exec {shlex.quote(shell)} -l"))  # -A onto a live session: tmux ignores it
         return argv, False, marks, tmp_file
 
     def _spawn_pty(self, pane_id: str, session: str, cwd: str, cols: int, rows: int, argv: list[str]) -> PaneProc:

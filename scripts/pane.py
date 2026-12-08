@@ -224,6 +224,7 @@ def _spawn_session(
             shell_cmd = '/bin/sh -c ' + shlex.quote(f'sh_bin="${{SHELL:-/bin/sh}}"; "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
     else:
         shell_cmd = '/bin/sh -c ' + shlex.quote('exec "${SHELL:-/bin/sh}" -l')
+    shell_cmd = f"cd {shlex.quote(work_str)} 2>/dev/null || cd; {shell_cmd}"  # -c alone: term_bridge._in_dir
     tmux_args = [
         "new-session", "-d", "-s", session, "-c", work_str,
         "-e", f"GREENLIGHT_SESSION={session}", "-e", f"GREENLIGHT_TMUX_SOCKET={ade_basement.TMUX_SOCKET}",
