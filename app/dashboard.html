@@ -139,7 +139,7 @@ body.hasdock main{padding-right:var(--dock-w)}
   font-size:var(--fs-1);color:var(--text3);white-space:nowrap;overflow:hidden}
 .foot .ic{width:12px;height:12px;vertical-align:-2px}
 /* usage-meters:start */
-/* usage meters (issue 193): one per configured agent at the footer's left, each opening its own popover (DESIGN.md §10.11, §10.13) */
+/* usage meters (issue 193): one per configured agent in the footer (Center: its right end, Basement: its left), each opening its own popover (DESIGN.md §10.11, §10.13) */
 .ums{display:inline-flex;align-items:center;gap:var(--ds-space-8);flex-shrink:0}
 .um{display:inline-flex;align-items:center;gap:var(--ds-space-4);height:20px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default}
 .um:hover,.um[aria-expanded="true"]{background:var(--ds-element-hover);color:var(--ds-fg-default)} .um:focus-visible{outline:none;box-shadow:var(--ds-ring)}
@@ -153,7 +153,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 .tight .um .uleft,.tighter .um .ubar{display:none}
 .umpop{box-sizing:border-box;position:fixed;z-index:9;width:320px;max-width:calc(100vw - var(--ds-space-16));max-height:calc(100vh - 64px);overflow:auto;display:flex;flex-direction:column;gap:var(--ds-space-12);padding:var(--ds-space-12);
   border-radius:var(--ds-radius-lg);background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-2);font:var(--ds-type-body);letter-spacing:var(--ds-type-body-track);
-  font-variant-numeric:tabular-nums;animation:umin var(--ds-duration-fast) var(--ds-easing-out);transform-origin:bottom left;outline:none}
+  font-variant-numeric:tabular-nums;animation:umin var(--ds-duration-fast) var(--ds-easing-out);outline:none}
 .umpop:focus-visible{box-shadow:var(--ds-elevation-2),var(--ds-ring)}
 @keyframes umin{from{opacity:0;transform:scale(.96)}}
 @media (prefers-reduced-motion: reduce){.umpop{animation:none}}
@@ -168,7 +168,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 .urow .unote.bad{color:var(--ds-status-crashed-fg)} .urow .unote .dsi{flex-shrink:0;margin-top:1px}
 .umpop .ufoot{color:var(--ds-fg-faint);font:var(--ds-type-caption)}
 /* usage-meters:end */
-#umpop{z-index:40} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden}
+#umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow:hidden}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 .live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:var(--r-full);background:var(--accent);margin-right:6px;vertical-align:1px}
 .live.off::before{background:var(--gray)}
 .live.connecting::before{background:var(--blue)} .live.bad{color:var(--red-ink)} .live.bad::before{background:var(--red)}
@@ -2018,7 +2018,7 @@ function barTail(){  // palette trigger, bell and chat toggle; Settings is ⌘, 
 // usage-meters:start
 // usage meters (issue 193): each configured agent's plan usage (usage.py, through the snapshot or dash.py trees). The footer shows one
 // meter per agent, in config `agents` order: its mark, a bar, % used and the tightest window's reset; clicking a meter opens that provider's windows.
-const UM = {list: [], pop: null, at: "", hint: ""};
+const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0};  // clear: what the page keeps free at its right
 const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umMark = id => ({claude: "claude", codex: "openai", agy: "agy", gemini: "agy"}[id] || "terminal");
@@ -2117,7 +2117,8 @@ function umPlace(){
   if (!anchor) return umClose();
   const r = anchor.getBoundingClientRect();
   if (!r.width && !r.height) return umClose();
-  UM.pop.style.left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8)) + "px";
+  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8 - UM.clear()));
+  UM.pop.style.left = left + "px"; UM.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;  // grows from its meter
   UM.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }
 function umToggle(anchor){
@@ -2142,12 +2143,15 @@ addEventListener("keydown", e => {
 }, true);
 // usage-meters:end
 UM.hint = "↻ in the footer refreshes it with the scan.";
+UM.clear = () => {  // the meters end the footer (issue 393): while the orb shows, a popover keeps clear of its default spot and the dock gutter, the sum #fsbox uses (a dragged orb can still cover it; with orbs hidden it may overlay the dock until closed)
+  const s = getComputedStyle(document.documentElement), orb = parseFloat(s.getPropertyValue("--orb-w")) || 0;
+  return orb ? (parseFloat(s.getPropertyValue("--dock-w")) || 0) + orb + 8 : 0 };
 const FOOT_SHORT = {needs:"need you", raised:"your move", quiet:"waiting"};
 const halves = s => s.halves || [s];  // each host's own ts, scanned and scan_started (the app's merge of the server's and the Mac's); one host: the snapshot
 const oldest = (hs, k) => hs.reduce((a, x) => !a || (x[k] || 0) < (a[k] || 0) ? x : a, null);
 function footer(){
   const f = document.getElementById("foot"), fid = umFocusId(f), kids = [];
-  const um = umMeters(ui.snap?.usage); if (um) kids.push(um);  // each agent's plan usage, at the left (issue 193)
+  const um = umMeters(ui.snap?.usage);  // each agent's plan usage, at the right end (issues 193, 393)
   const hs = ui.snap ? halves(ui.snap) : [], two = hs.length > 1, old = oldest(hs, "ts");  // the stalest host: a frozen stream can't hide behind the other's Live
   const age = old && old.ts ? Math.round((Date.now() / 1000 - old.ts)) : NaN;
   const live = ui.snap && age < 45, from = two ?` from ${old.label}` : "";
@@ -2182,6 +2186,7 @@ function footer(){
   const fn = ui.snap && !shows("hex") ? counts() : null;
   if (!ui.page) kids.push(h("span", {style:"flex-grow:1"}), fn ? h("span", {class:"fscope", title:"These counts cover all workspaces"}, "All", h("span", {class:"w"}, " workspaces"), ":") : "", ...ORDER.filter(k => fn && fn[k]).map(k =>  // the map's header counts them; a detached window keeps them here
     h("span", {class:"fst" + (["needs", "raised", "crashed"].includes(k) ? " ask" : ""), title: STATE[k].label}, h("span", {style:`color:${c(STATE[k].color)};display:flex`}, icon("hex", 12)), `${fn[k]}`, h("span", {class:"lbl"}, " " + STATE[k].label.toLowerCase()), h("span", {class:"sh"}, " " + (FOOT_SHORT[k] || STATE[k].label.toLowerCase())))));
+  if (um) kids.push(um);
   const fSig = kids.map(k => typeof k === "string" ? k : k.outerHTML).join("");
   if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); if (um) umRestoreFocus(f, fid) }
   f.classList.remove("tight", "tighter", "tightest"); if (f.scrollWidth > f.clientWidth) f.classList.add("tight");  // past the width: short words, never bare numbers
