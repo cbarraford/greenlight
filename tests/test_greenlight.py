@@ -900,12 +900,14 @@ assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R."  # nor once gi
 # one forge project however its remote is written
 _at = "@"  # fixtures spell the remotes' user part apart, so no scan reads them as an address
 assert {greenlight._forge_key(r) for r in ("git" + _at + "GitHub.com:acme/app.git", "https://github.com/acme/app",
-        "ssh://git" + _at + "github.com/acme/app.git", "ssh://git" + _at + "ssh.github.com:443/acme/app.git",
+        "ssh://git" + _at + "github.com/acme/app.git", "ssh://git" + _at + "ssh.github.com:443/acme/app.git", "git" + _at + "SSH.GitHub.com:acme/app",
         "https://token" + _at + "github.com/acme/app.git/", "ssh://git" + _at + "github.com:22/acme/app")} == {"github.com/acme/app"}
 assert greenlight._forge_key("git" + _at + "github.com:1234/app.git") == "github.com/1234/app" != greenlight._forge_key("git" + _at + "github.com:5678/app")
 assert greenlight._forge_key("git" + _at + "ssh.example.com:team/app") != greenlight._forge_key("git" + _at + "example.com:team/app")
+assert greenlight._forge_key("https://git.example.com:3000/acme/app.git") == "git.example.com:3000/acme/app" != greenlight._forge_key("https://git.example.com/acme/app")
+assert greenlight._forge_key("ssh://git" + _at + "altssh.bitbucket.org:443/team/repo.git") == greenlight._forge_key("https://bitbucket.org/team/repo") == "bitbucket.org/team/repo"
 assert greenlight._forge_key("../app.git") == greenlight._forge_key("sibling/app.git") == "" and greenlight._forge_key("git" + _at + "srv:/git/App.git") != greenlight._forge_key("git" + _at + "srv:/git/app.git")
-assert greenlight._forge_key("/srv/repos/app") == "" and greenlight._forge_key("git" + _at + "gitlab.com:acme/ops/app.git") == "gitlab.com/acme/ops/app"
+assert greenlight._forge_key("/srv/repos/app") == "" and greenlight._forge_key("git" + _at + "gitlab.com:acme/ops/app.git") == "gitlab.com/acme/ops/app" == greenlight._forge_key("ssh://git" + _at + "altssh.gitlab.com:443/acme/ops/app.git")
 _own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
 assert greenlight.evaluate(cw, mr(labels=[]), None)["step"] == "qa"

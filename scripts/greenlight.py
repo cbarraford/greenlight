@@ -898,20 +898,25 @@ def _stamp(text):
 REPO_IDS: dict[str, tuple[float, str]] = {}  # main checkout -> (when, its forge project or checkout; "" git couldn't tell)
 
 
-SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}  # SSH over port 443: the forge's own host
+SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com", "altssh.bitbucket.org": "bitbucket.org"}
+DEFAULT_PORTS = {"22", "80", "443", "9418"}  # ssh, http, https, git: any other port is another server on that host
 
 
 def _forge_key(remote):
     """A remote's host/path however it's written (adopt.parse_remote), its host lowercased (a path's case can matter); "" when
-    it names no host (a local or relative path). GitHub's and GitLab's SSH-over-443 hosts are their forge's."""
+    it names no host (a plain local or relative path). A port other than a protocol's default stays in it; the forges'
+    SSH-over-443 hosts are the forge's own (SSH_443_HOSTS)."""
     import adopt  # noqa: PLC0415 - adopt imports greenlight
-    if "://" not in remote:  # git's rule: user@host:path when a colon comes before any slash (all after it is the path,
-        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote.strip(), count=1)  # an all-digit owner too), else a local path
+    # git's rule without a scheme: user@host:path when a colon comes before any slash (all after it is the path, an all-digit
+    # owner too, never a port), anything else a local path
+    if "://" not in remote:
+        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote.strip(), count=1)
         if not scp:
             return ""
+    port = m[1] if (m := re.match(r"[\w+.-]+://(?:[^@/]+@)?[^/:]+:(\d+)/", remote.strip())) and m[1] not in DEFAULT_PORTS else ""
     host, path = adopt.parse_remote(remote)
     host = (host or "").lower()
-    return f"{SSH_443_HOSTS.get(host, host)}/{path}" if host else ""
+    return f"{SSH_443_HOSTS.get(host, host)}{':' * bool(port)}{port}/{path}" if host else ""
 
 
 def _base_id(project, kind, f=None):
