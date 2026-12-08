@@ -1280,7 +1280,7 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     assert.deepEqual(p2._errs, []);
   } finally { await p2.close() }
 });
-test("full send: when Chief stops to ask, the segment shows the needs badge and the row's Answer opens the answer sheet", async page => {
+test("full send: when Chief stops to ask, the segment shows the needs badge and the row's Answer goes down to its session (issue 421)", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "needs"}); Object.assign(s.pucks[2].agent, {state: "waiting", last: "Rebase or merge main?"});
   await page.evaluate(s => mc.update(s), s);
@@ -1289,8 +1289,8 @@ test("full send: when Chief stops to ask, the segment shows the needs badge and 
   await page.click("#bar .seg button[data-view=fullsend]");
   assert.equal(await page.locator(".fsrow[data-fs='plan-a']").count(), 0, "a board workspace in the table");
   await page.click("button[aria-label='Answer plan-c']");
-  assert.ok(await page.isVisible(".abox"), "Answer didn't open the answer sheet");
-  assert.match(await page.textContent(".abox"), /Rebase or merge main\?/);
+  assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/plan-c"], "Answer didn't go to its Basement session");
+  assert.ok(!await page.isVisible(".abox"), "Answer opened the answer sheet");
   assert.equal(await page.textContent(".fslog h3"), "Chief's moves", "Answer also selected the row");
   const w = fsSnap(); Object.assign(w.pucks[2].agent, {state: "working"});  // answered: back to its count
   await page.evaluate(s => mc.update({...s, ts: 3}), w);
@@ -1461,8 +1461,29 @@ test("full send: an ask outranks a crash before it in the snapshot, in its group
   await page.evaluate(s => mc.update({...s, ts: 2}), s);
   assert.deepEqual(await rows(), [["plan-a"], ["crash-x", "plan-c"]], "across groups: the crash's group leads the ask's");
   assert.match(await page.getAttribute("#fsans-plan-a", "class"), /\bprimary\b/, "across groups, the ask lost the primary");
-  await page.click("#fsans-plan-a");  // its Answer is the one the view leads with, and it opens the sheet
-  assert.ok(await page.isVisible(".abox"), "Answer didn't open the answer sheet");
+  await page.click("#fsans-plan-a");  // its Answer is the one the view leads with, and it goes down to the agent's session (issue 421)
+  assert.deepEqual((await posts(page, "basement")).map(m => m.path), ["/w/plan-a"], "Answer didn't go to its Basement session");
+  assert.deepEqual(page._errs || [], []);
+});
+test("full send: each row's right-hand button reads Answer or Jump and goes down to that workspace's Basement session (issue 421)", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[0], {full_send: true, resume: {harness: "claude", session: "mc-1a2b3c4d"}});  // plan-a: its agent asks, a live session
+  Object.assign(s.pucks[1], {full_send: true, resume: {harness: "codex"}});  // plan-b: driving, its last Codex session
+  s.pucks.push({...puck("plan-d", "Delta", "idle"), state: "crashed", full_send: true});  // crashed, no agent yet
+  s.pucks.push({...puck("plan-e", "Echo", "working"), full_send: true, path: ""});  // no worktree
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const btn = n => page.$eval(`#fsans-${n}`, b => [b.textContent, b.title, /\bprimary\b/.test(b.className)]);
+  assert.deepEqual(await btn("plan-a"), ["Answer", "Attach to its Claude Code session in the Basement (B1)", true]);
+  assert.deepEqual(await btn("plan-b"), ["Jump", "Continue its last Codex session in the Basement (B1)", false]);
+  assert.deepEqual(await btn("plan-c"), ["Jump", "Open this workspace in the Basement (B1)", false]);
+  assert.deepEqual(await btn("plan-d"), ["Jump", "Open this workspace in the Basement (B1)", false], "a crash isn't a question: it jumps");
+  assert.equal(await page.locator("#fsans-plan-e").count(), 0, "a row with no worktree has a button that does nothing");
+  assert.equal(await page.locator(".fsrow[data-fs='plan-e'] .fsret").count(), 1, "Return to the board went with it");
+  for (const n of ["plan-a", "plan-b", "plan-d"]) await page.click(`#fsans-${n}`);
+  assert.deepEqual((await posts(page, "basement")).map(m => [m.path, m.resume]),
+    [["/w/plan-a", {harness: "claude", session: "mc-1a2b3c4d"}], ["/w/plan-b", {harness: "codex"}], ["/w/plan-d", {}]]);
+  assert.equal(await page.evaluate(() => ui.fsSel), null, "the button also selected its row");
+  assert.equal(await page.evaluate(() => ui.answering || null), null, "Answer opened the answer sheet");
   assert.deepEqual(page._errs || [], []);
 });
 test("full send: a workspace with no lifecycle steps keeps its step on screen in the wide matrix, and a lifecycle's own rows keep theirs to the column", async page => {
