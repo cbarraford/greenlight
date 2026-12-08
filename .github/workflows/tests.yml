@@ -157,6 +157,7 @@ jobs:
         env:
           GREENLIGHT_HOST: local
           GREENLIGHT_CODE: ${{ github.workspace }}
+          GREENLIGHT_ME: ci  # a fresh home has no me.json: without this, import greenlight asks glab/gh who you are
         run: |
           export GREENLIGHT_HOME="$RUNNER_TEMP/gl-ci-home"
           export GREENLIGHT_TMUX_SOCKET="gl-ci-swift-$$"
