@@ -1831,6 +1831,8 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   n = (await ins()).length;
   await page.mouse.up();
   assert.deepEqual(await sent(n), ["\x1b[<0;6;1m"], "the release: tmux copies and leaves copy-mode");
+  await feed("\x1b]52;;\x07");
+  assert.equal((await posts(page, "copy")).length, 0, "an empty copy leaves the clipboard alone");
   const big = "héllo ✓ " + "x".repeat(30000), b64 = Buffer.from(big).toString("base64");
   await feed("\x1b[H\x1b]52;;" + b64.slice(0, 20000)); await feed(b64.slice(20000) + "\x07more");
   assert.deepEqual((await posts(page, "copy")).map(m => m.text), [big], "tmux's copy, split across reads and past sniff's 16 KB carry, in UTF-8");

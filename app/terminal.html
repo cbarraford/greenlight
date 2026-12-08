@@ -993,7 +993,7 @@ function clip52(p, s){
   const m = p.c52.match(/^\x1b\]52;[^;\x07\x1b]*;([^\x07\x1b]*)[\x07\x1b]/);
   if (!m && p.c52.length < 1 << 24) return;  // its end is in a later read
   p.c52 = null;
-  if (!m || !p.tmux || !(Date.now() - (p.clipAt || 0) < 5000)) return;
+  if (!m?.[1] || !p.tmux || !(Date.now() - (p.clipAt || 0) < 5000)) return;  // an empty one would wipe the clipboard
   p.clipAt = 0;
   try { post({cmd: "copy", text: new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0)))}) } catch { /* "?" (a read) or not base64 */ }
 }
