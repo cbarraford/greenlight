@@ -379,11 +379,14 @@ def claude_projects():
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
 
 
-def claude_turn(path):
-    """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply)."""
+def claude_turn(path, since_ms=None):
+    """claude_scan of the newest Claude transcript of a session in path: (pending AskUserQuestion block, last reply).
+    since_ms: one written before then is another session's (the pane's own has said nothing yet)."""
     try:
         f = max((claude_projects() / re.sub(r"[^A-Za-z0-9]", "-", path)).glob("*.jsonl"), key=lambda f: f.stat().st_mtime)
         st = f.stat()
+        if since_ms and st.st_mtime * 1000 < since_ms:
+            return None, ""
         key = (str(f), st.st_mtime, st.st_size)
         if key not in _TURNS:
             with f.open("rb") as fh:

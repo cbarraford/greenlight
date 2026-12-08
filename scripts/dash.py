@@ -26,7 +26,7 @@
                                                     agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
                                                     (a "done" agent: its last message in full, for a chat's reply)
-    dash.py answer <ws> [--chat] < text             answer the waiting agent (a menu choice number, or a reply + Enter);
+    dash.py answer <ws> [--chat] [--pick] < text    answer the waiting agent (a menu choice number, or a reply + Enter);
                                                     --chat: talk its question over ("Chat about this"), also once it replied ("done")
     dash.py park <ws> on|off                        add or drop "(parked)" on that workspace's goal (the left dock)
     dash.py fullsend on|off <ws>                    hand a workspace to Chief (full send) or give it back (scripts/fullsend.py)
@@ -2540,13 +2540,13 @@ def picker(tail):
     lines = [str(x).rstrip() for x in tail][-30:]
     q: list[str] = []
     details: dict[str, str] = {}
-    cur, opts = None, False
+    cur, opts, top = None, False, False
     for x in lines:
         if x.lstrip().startswith("☐") or TABS_RE.match(x) or (not opts and x.lstrip().startswith("─")):  # the picker's top
-            q, details, cur, opts = [], {}, None, False
+            q, details, cur, opts, top = [], {}, None, False, not x.lstrip().startswith("─")  # an AskUserQuestion's header chip or tabs
         elif (m := MENU_RE.match(x)):
             cur, opts = m[1], True
-        elif not opts and x.strip():  # its question: boxed (│) or, as Claude Code draws it now, bare
+        elif not opts and x.strip() and (top or x.startswith("│")):  # its question: boxed (│) or, under an AskUserQuestion's header as Claude Code draws it now, bare (never a permission prompt's command)
             q.append(x.strip().removeprefix("│").strip())
         elif cur and x[:1].isspace() and x.strip():
             details[cur] = (details.get(cur, "") + " " + x.strip()).strip()
@@ -2569,7 +2569,7 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     ask_q = greenlight.prompt_text(ag) or ade_common.format_prompt_text(ade_common.prompt_ask(tail))
     plan = (ag.get("asking") or {}).get("kind") == "plan"
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
-        tail = tail[max((i for i, x in enumerate(tail) if "Would you like to proceed?" in ade_common.plain(str(x))), default=-1) + 1:]
+        tail = tail[max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0):]  # from its own "1.", the last one
     opts = menu(tail)
     if opts:  # "Type something." needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = picker(tail)
@@ -2797,12 +2797,13 @@ def _note_answer(name, what, text):
         f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} you {what}: {' '.join(text.split())[:300]}\n")
 
 
-def answer(name, text, chat=False):
+def answer(name, text, chat=False, pick=False):
     """Answer the waiting agent. Never types over text the user left unsent in that terminal.
     chat: the text talks its question over instead of answering it. Over a picker that offers "Chat about this", that
     entry closes it (the agent hears you want to discuss it, not that you declined), then the text goes in as a message.
     An answer or a chat also reaches an agent that replied and ended its turn at its prompt ("done"), not only one that's
     "waiting": a reply that ends by asking you something (greenlight's reply ask) is answered as a message.
+    pick: the text is a menu option's key (a click), not typed words: refused once the menu is gone.
     since: the agent's state start when the text went in; the page takes a later "done" as the agent's reply."""
     t = waiting_term(name, done_ok=True)
     if isinstance(t, str):
@@ -2812,7 +2813,7 @@ def answer(name, text, chat=False):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     opts = [] if ag.get("state") == "done" else menu(rd.get("tail") or [])  # at its prompt, a numbered list in its reply isn't a picker
     text = " ".join(_strip_ctrl(text).split())  # one line: a newline would submit half the answer
-    if ag.get("state") == "done" and not chat and MENU_KEY_RE.fullmatch(text):  # an option click on a picker answered since
+    if pick and ag.get("state") == "done" and MENU_KEY_RE.fullmatch(text):  # an option click on a picker answered since; a typed "3" answers a reply
         return {"error": "its agent isn't showing that menu any more; answer it in words"}
     key = chat_key(opts) if chat else None
     if chat and opts and not key:  # a permission prompt, say: Esc would turn it down
@@ -3225,8 +3226,7 @@ def log_extras(name):
     if not path:
         return {"error": f"no workspace {name}"}
     files = transcript_files(path)
-    proj = Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", path)
-    subs = [(f, "claude-sub") for x, k in files if k == "claude" for f in (proj / x.stem / "subagents").glob("*.jsonl")]  # the counted sessions' subagents
+    subs = [(f, "claude-sub") for x, k in files if k == "claude" for f in (x.with_suffix("") / "subagents").glob("*.jsonl")]  # the counted sessions' subagents
     out = {"usage": log_view.usage(files + subs)}
     try:
         d = tree_diff(path, "branch")
@@ -3994,7 +3994,7 @@ def main():
                     sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
                 print(json.dumps(r))
             else:
-                batch, chat = "--batch" in a[2:], "--chat" in a[2:]
+                batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
                 text = sys.stdin.read().strip()[:200000 if batch else 4000]  # a cut batch is broken JSON: clean_batch caps each field
                 with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
                     if not text:
@@ -4005,7 +4005,7 @@ def main():
                         except (ValueError, AttributeError):
                             r = {"error": "no answers to send"}
                     else:
-                        r = answer(a[1], text, chat=chat)
+                        r = answer(a[1], text, chat=chat, pick=pick)
                     sp["result"] = "fail" if r.get("error") else r.get("via") or "pass"
                 print(json.dumps({"name": a[1], **r}))
         except Exception as e:

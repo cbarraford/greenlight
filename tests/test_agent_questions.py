@@ -136,6 +136,17 @@ def test_scan_holds_a_reply_that_asks_you():
     assert d.call_count == 0  # a reply with no ask in it costs no model call
 
 
+def test_a_long_closing_paragraph_keeps_its_question():
+    para = "I compared both units against the existing dashboards and the alert rules. " * 5 + "Should I use seconds?"
+    with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.9, "provider": "haiku"}), \
+            mock.patch.object(greenlight, "remember_ask") as rem:
+        ws = _ws("Done.\n\n" + para)
+        greenlight.agent_overlay(ws, {})
+    text = ws["agent"]["asking"]["text"]
+    assert len(text) == 200 and text.startswith("…") and text.endswith("Should I use seconds?")  # the card shows the ask, not its start
+    assert rem.call_args.args == ("w", greenlight.prompt_text(ws["agent"]))  # the brief keeps what the card shows
+
+
 def test_dashboard_keeps_a_reply_ask_until_the_agent_says_more():
     reply = {"agent": "claude", "kind": "reply", "text": "Record it as pass?", "cmd": "", "said_h": ade_common.said_hash(ENDS_ON_ASK)}
     row = {"state": "done"}
@@ -184,16 +195,20 @@ def test_a_stale_option_click_never_types_into_a_done_agent():
     ag = {"state": "done", "agentType": "claude", "said": ENDS_ON_ASK}
     with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": ["❯ "]})), \
             mock.patch.object(greenlight, "orca") as orca, mock.patch.object(dash, "_note_answer"):
-        assert "menu" in dash.answer("a", "2")["error"]  # the picker was answered in its terminal; the page's click is stale
+        assert "menu" in dash.answer("a", "2", pick=True)["error"]  # the picker was answered in its terminal; the page's click is stale
         assert orca.call_count == 0
         assert dash.answer("a", "record pass")["ok"]  # words still answer its reply
-    assert orca.call_args.args == ("terminal", "send", "--terminal", "%9", "--text", "record pass", "--enter")
+        assert orca.call_args.args == ("terminal", "send", "--terminal", "%9", "--text", "record pass", "--enter")
+        assert dash.answer("a", "3")["ok"]  # a typed "3" answers "How many retries should I configure?": only a click is refused
+    assert orca.call_args.args == ("terminal", "send", "--terminal", "%9", "--text", "3", "--enter")
 
 
 def test_a_numbered_list_in_a_done_reply_is_no_picker():
     done = ["● 1. Ran the suite"] + [f"  {i}. another step of the reply" for i in range(2, 9)] + ["   detail row"] * 10 \
         + [RULE, "❯ ", RULE, "  ? for shortcuts"]  # the reply's list (Linux lead glyph ●) above its empty input box
     assert ade_basement.state("✳ Demo", done, "claude") == "done"
+    for box in ('❯ Try "create a util logging.py that…"', "❯ commit and push this"):  # its placeholder, or words you typed
+        assert ade_basement.state("✳ Demo", done[:-3] + [box] + done[-2:], "claude") == "done", box
 
 
 def test_ask_user_and_answer_reach_a_done_agent_with_its_reply():
@@ -212,3 +227,29 @@ def test_plan_approval_offers_only_its_own_options():
         r = dash.ask_user("a")
     assert r["question"].endswith("Would you like to proceed?")
     assert [o["label"] for o in r["options"]] == ["Yes, and use auto mode", "Yes, manually approve edits", "Tell Claude what to change"]
+    i = PLAN.index(next(x for x in PLAN if "Would you like to proceed?" in x))
+    narrow = PLAN[:i] + ["   Claude has written up a plan and is ready to execute. Would you like", "   to proceed?"] + PLAN[i + 1:]
+    ag["asking"] = ade_common.prompt_ask(narrow)
+    assert ag["asking"]["kind"] == "plan"  # a narrow pane wraps its question
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": narrow})), \
+            mock.patch.object(dash, "pending_questions", return_value=None):
+        r = dash.ask_user("a")
+    assert [o["key"] for o in r["options"]] == ["1", "2", "3"]  # never its steps: a click on "1. Create README.md" approves it
+    assert r["options"][0]["label"] == "Yes, and use auto mode"
+
+
+def test_a_permission_prompt_question_is_never_the_screen_above_it():
+    codex = ["› Goal: add a button", "• Running make lint", "  Would you like to run the following command?", "  $ make lint",
+             "› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)"]
+    claude = [RULE, " Bash command", "   rm -rf build", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
+    for screen in (codex, claude, PLAN):  # their question comes from the prompt (ask_q) or the last reply, as before
+        assert dash.picker(screen)[0] == "", screen
+
+
+def test_a_new_session_never_shows_the_last_ones_reply(tmp_path):
+    with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(tmp_path)}):
+        _transcript(tmp_path, "/w/f", _said("Should I open the PR now?"))
+        f = next((tmp_path / "projects").glob("*/s.jsonl"))
+        os.utime(f, (1000, 1000))
+        assert ade_common.claude_turn("/w/f", since_ms=2_000_000) == (None, "")  # a claude opened after it: it hasn't said anything
+        assert ade_common.claude_turn("/w/f", since_ms=500_000)[1] == "Should I open the PR now?"
