@@ -178,8 +178,8 @@ def prompt_agent(repo, kind):
 
 def move_launch(r, pick):
     """(agent, flags) a move's Basement tab starts with: its prompt's pick, else the default agent. The flags are what
-    orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree, then
-    the pick's model and effort. Model and effort alone once started agy with neither, and it stopped on every command."""
+    orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree,
+    claude's Stop-ask hook (harness.ask_hook), then the pick's model and effort. Model and effort alone once started agy with neither, and it stopped on every command."""
     agent, model, effort = pick or (harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0]), None, None)
     agent = agent if agent in harness.H else "claude"  # as the Basement's normAgent: an unknown name runs Claude
     return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:]

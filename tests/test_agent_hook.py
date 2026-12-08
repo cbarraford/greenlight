@@ -142,6 +142,7 @@ def test_claude_stop_ask_sends_plain_text_questions_back_once():
     assert ask("Want me to merge [#5](https://x.test/pull/5)?")["decision"] == "block"  # a "?" ending a URL is still the question
     assert ask("**Merge https://x.test/pull/5?**")["decision"] == "block" and ask('Merge (https://x.test/5?)')["decision"] == "block"
     assert ask("Done.\n\nShould I push?\n\n(Tests: 412 passed.)")["decision"] == "block"  # a note after the ask
+    assert ask("Merge (https://x.test/5?)\n\n(note)")["decision"] == "block" and ask("Merge it. Let me know.\n\n(note)")["decision"] == "block"
     assert ask("## What changed?\n\nFixed x and added a test.") == {}  # a heading, answered below
     assert ask("## What changed?\nFixed x.") == {} and ask("## Next\nMerge it?\n\nCI: green.")["decision"] == "block"
     for m in ("#412 is green. Merge it?\n\n(CI: all passed)", "[Merge now?](https://x.test/5)", "_Merge https://x.test/5?_",
