@@ -346,7 +346,7 @@ class StandbyPool:
         for proc, name in self._retired:
             if proc.poll() is None:
                 still.append((proc, name))
-            else:
+            elif name:
                 self.kill_session(name)
         self._retired = still
 
@@ -419,6 +419,7 @@ class StandbyPool:
         target = resolve_cwd(cwd)
         if self.warm_cwd != target:
             return False
+        retired_proc: subprocess.Popen[bytes] | None = None
         if self.warm_proc is not None:
             try:
                 rc = self.warm_proc.wait(timeout=0.05)
@@ -427,8 +428,7 @@ class StandbyPool:
                 # Claim the usable session now and reap that client through the retired list.
                 if not self.has_session(self.warm_name):
                     return False
-                self._retired.append((self.warm_proc, self.warm_name))
-                self.warm_proc = None
+                retired_proc = self.warm_proc
                 rc = 0
             self.warm_proc = None
             if rc != 0:
@@ -442,7 +442,11 @@ class StandbyPool:
         self.warm_name = None
         self.warm_cwd = ""
         if self._run_quick(["rename-session", "-t", f"={name}", session], timeout=2.0) == 0:
+            if retired_proc is not None:
+                self._retired.append((retired_proc, ""))
             return True
+        if retired_proc is not None:
+            self._retired.append((retired_proc, name))
         if self.has_session(name):
             self.kill_session(name)
         return False
@@ -478,7 +482,8 @@ class StandbyPool:
                         proc.kill()
                     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                         proc.wait(timeout=0.3)
-            self.kill_session(name)
+            if name:
+                self.kill_session(name)
         self._retired.clear()
 
 
