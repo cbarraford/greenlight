@@ -1403,10 +1403,11 @@ def _reap_session_processes(root_dir: Path, pgid: int | None = None) -> None:
         if not pg_alive and not pids:
             return
         time.sleep(0.05)
+    pids = _find_session_pids(root_dir)  # before the group dies: a detached child is found only under its app
     if pgid and pgid > 1 and pgid != my_pgrp:
         with contextlib.suppress(OSError):
             os.killpg(pgid, signal.SIGKILL)
-    for pid in _find_session_pids(root_dir):
+    for pid in pids:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
     time.sleep(0.05)
@@ -1801,6 +1802,11 @@ def main():
             )
         if sess.harness_toggle is not None:
             out["harness_toggle"] = str(sess.harness_toggle)
+        out_file = os.environ.get("GREENLIGHT_UITEST_START_OUT")  # tryout's: a kill after we exit, before it reads stdout, still finds the app
+        with contextlib.suppress(OSError):  # never fail a started session over it: stdout still carries it
+            if out_file:
+                Path(out_file + ".tmp").write_text(json.dumps(out))
+                os.replace(out_file + ".tmp", out_file)
         print(json.dumps(out))
         return 0
     if a.cmd == "ping":

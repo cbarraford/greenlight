@@ -843,6 +843,49 @@ def test_killed_driver_leaves_no_tmux_server_app_or_tempdir(tmp_path, how):
     assert not kids, f"the apps' detached children outlived their killed driver: {len(kids)}"
 
 
+def test_screenshot_kill_after_start_exits_stops_its_app(tmp_path, monkeypatch):
+    """tryout's screenshots: a kill after a real `uitest.py start` exited (the app and its tmux server outlive it) but
+    before the collector read its stdout left them running for days on mini. `start` writes the session to the file
+    tryout named, and the collector's teardown stops it from there."""
+    import run_py_tests
+    import tryout
+
+    app = tmp_path / "Greenlight-fake"
+    app.write_text(f"#!{sys.executable}\n{FAKE_APP}")
+    app.chmod(0o755)
+    kids_file = tmp_path / "kids"
+    kids_file.touch()
+    monkeypatch.setenv("FAKE_KIDS", str(kids_file))
+    seen: list[dict] = []
+    real = run_py_tests.run_in_group
+
+    def start_then_killed(cmd, **kw):
+        res = real(cmd, **kw)
+        seen.append(json.loads(res[1]))
+        raise SystemExit(143)  # the SIGTERM's unwind, landing before `sock` is assigned
+
+    monkeypatch.setattr(run_py_tests, "run_in_group", start_then_killed)
+    monkeypatch.setattr(tryout.sys, "platform", "darwin")
+    try:
+        with pytest.raises(SystemExit):
+            tryout._capture_uitest_shots(ROOT, tmp_path / "out", {"UITEST_BINARY": str(app)})
+        uitest.time.sleep(0.3)  # a surviving writer would have put a removed tempdir back by now
+    finally:
+        kids = [int(x) for x in kids_file.read_text().split()]
+        kids = [k for k in kids if subprocess.run(["kill", "-0", str(k)], capture_output=True).returncode == 0]
+        apps = [s["pid"] for s in seen if subprocess.run(["kill", "-0", str(s["pid"])], capture_output=True).returncode == 0]
+        dirs = [Path(s["root"]).name for s in seen if Path(s["root"]).exists()]
+        for pid in kids + apps:  # never leak from a failing run
+            os.kill(pid, uitest.signal.SIGKILL)
+        for s in seen:
+            shutil.rmtree(s["root"], ignore_errors=True)
+    assert seen, "start never ran"
+    assert not apps, "the app outlived the killed screenshot run"
+    assert not kids, f"the app's detached children outlived the killed screenshot run: {len(kids)}"
+    assert not dirs, f"tempdirs left: {dirs}"
+    assert not (tmp_path / "out" / "screenshots" / ".uitest-start.json").exists()
+
+
 def test_on_kill_cuts_every_live_session_once(monkeypatch):
     cut = []
     s = mock.MagicMock()

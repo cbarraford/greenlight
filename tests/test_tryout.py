@@ -631,6 +631,32 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         shots, _, unp = tryout._capture_uitest_shots(repo, shot_out)
     assert len(shots) == 3 and not unp and signal.getsignal(signal.SIGTERM) is before
 
+    # killed after `start` exited but before its stdout was read: the session it wrote to GREENLIGHT_UITEST_START_OUT
+    # is stopped, with kills held off; one whose tempdir is gone (a killed `start` cut it) isn't stopped again
+    live_root = tmp_path / "gl-uitest-live"
+    live_root.mkdir()
+    stops.clear()
+
+    def killed_after_start(sock_dir):
+        def run(argv, timeout=None, env=None, **kw):
+            Path(env["GREENLIGHT_UITEST_START_OUT"]).write_text(json.dumps({"socket": str(sock_dir / "ui.sock")}))
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        return run
+
+    def record_stop(argv, **kw):
+        if "stop" in argv:
+            stops.append((argv[argv.index("--socket") + 1], signal.getsignal(signal.SIGTERM), kw.get("start_new_session")))
+        return fake_mac_sub(argv, **kw)
+
+    for sock_dir, want in ((live_root, [(str(live_root / "ui.sock"), signal.SIG_IGN, True)]), (tmp_path / "gone", [])):
+        stops.clear()
+        with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=record_stop),
+              mock.patch("run_py_tests.run_in_group", side_effect=killed_after_start(sock_dir)), pytest.raises(SystemExit)):
+            tryout._capture_uitest_shots(repo, shot_out)
+        assert stops == want and signal.getsignal(signal.SIGTERM) is before
+        assert not (shot_out / "screenshots" / ".uitest-start.json").exists()
+
     # exec_local low-disk guard & unknown gate
     low = tryout.exec_local(repo, tmp_path / "low", ["lint"], "python", locks, min_free_gb=999999.0)
     assert not low["ok"] and "insufficient disk space" in low["error"]
