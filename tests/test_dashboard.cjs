@@ -1562,6 +1562,12 @@ test("full send: Chief's own question (a ping, its agent not waiting) badges the
   await page.click("#main .abox .pchips button:has-text('Rebase')");
   assert.deepEqual(await posts(page, "answerPing"), [{cmd: "answerPing", id: "q1", text: "Rebase"}]);
 });
+const tabToFullSend = async page => {  // the sheet's scrim covers the bar and the native palette has no Full send: ⇧Tab (⇧⌥Tab on WebKit, as on a Mac) back out of the sheet, which traps no focus, up to the bar's segment
+  const on = () => page.evaluate(() => document.activeElement.matches("#bar .seg button[data-view=fullsend]"));
+  for (let i = 0; i < 80 && !await on(); i++) await page.keyboard.press(ENGINE === "webkit" ? "Shift+Alt+Tab" : "Shift+Tab");
+  assert.ok(await on(), "⇧Tab never reached the Full send segment");
+  await page.keyboard.press("Enter");
+};
 test("full send: its agent's question shows in the row with no last words, and its log answers it beside the row", async page => {
   const s = fsSnap(), q = "Which colour theme should the demo page use?";
   Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}});
@@ -1574,7 +1580,13 @@ test("full send: its agent's question shows in the row with no last words, and i
   assert.deepEqual(await page.$$eval(".fslog .fsans .aopts button", es => es.map(e => /Light|Dark/.exec(e.textContent)?.[0])), ["Light", "Dark"]);
   assert.match(await page.textContent(".fslog .fsans .aq"), /Which colour theme/);
   assert.equal(await page.locator(".fslog .fsask").count(), 0, "the question shows twice");
-  await page.click("#fsans-plan-c");  // Answer still opens the sheet: then it's the one box, never two with the same ids
+  // A Full send row's Answer goes to the Basement (#438) and the list and hexes leave Chief's workspaces out: plan-c's sheet
+  // comes from a board workspace's (plan-a's), moved on with its Next
+  await page.click("#bar .seg button[data-view=list]");
+  await page.click('.lrow[data-name="plan-a"] .lbtn');
+  await page.click("#anext");
+  await tabToFullSend(page);
+  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-c,plan-c,true", "the sheet didn't move on to plan-c over its log");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
 });
 test("full send: a click is a pick, typed words aren't; a failed send keeps its error, and the sheet on another workspace is the one box", async page => {
@@ -1589,17 +1601,41 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't showing that menu any more; answer it in words"}));
   await page.evaluate(() => mc.update(ui.raw));  // a later render
   assert.match(await page.textContent(".fslog .fsans .ast.err"), /isn't showing that menu/, "the failed send's error was wiped");
+  assert.equal(await page.locator(".toast").count(), 0, "the log's inline error came again as a toast");
   assert.equal((await posts(page, "ask")).length, asks, "a failed answer refetched the question (the user's picks gone with it)");
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now
   await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "3"}, "typed words are no pick");
-  const s2 = JSON.parse(JSON.stringify(s));  // plan-a's agent asks too: the sheet opens on it while plan-c stays selected
-  Object.assign(s2.pucks[0], {state: "needs", full_send: true, full_send_since: s2.pucks[2].full_send_since, agent: {...s2.pucks[0].agent, state: "waiting", last: "Ship it now?"}});
-  await page.evaluate(s => mc.update(s), s2);
-  await page.click("#fsans-plan-a");
-  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+  await page.click("#bar .seg button[data-view=list]");  // plan-a, a board workspace, asks too: its sheet opens from the list while plan-c stays selected
+  await page.click('.lrow[data-name="plan-a"] .lbtn');
+  await tabToFullSend(page);  // plan-c's log still open under the sheet
+  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-a,plan-c,true");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
   assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "boom"}));  // plan-c's "3" fails under plan-a's sheet: its box isn't drawn
+  assert.equal(await page.locator(".toast").count(), 1, "a failed answer under another workspace's sheet showed nowhere");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Ship it now?", options: []}));
+  await page.click("#areply"); await page.keyboard.type("yes"); await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "yes"}, "the sheet's typing reached another agent");
+});
+test("full send: a failed answer from the log toasts when the log can't show it (folded, or its agent stopped asking)", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: "How many retries?", cmd: ""}}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c'] .fsws");
+  await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries?", options: []}));
+  const send = async () => { await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter") };
+  await send(); await page.click("#fs-logtog");  // fold the log while it sends
+  assert.equal(await page.isVisible(".fslog .fsans"), false, "the log didn't fold");
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "boom"}));
+  assert.equal(await page.locator(".toast").count(), 1, "a folded log's failed answer showed nowhere");
+  await page.click("#fs-logtog");  // open it again
+  await send();
+  const s2 = JSON.parse(JSON.stringify(s)); s2.pucks[2].agent.state = "working";  // its agent stopped asking: the box goes
+  await page.evaluate(s => mc.update(s), s2);
+  assert.equal(await page.locator(".fslog .fsans").count(), 0);
+  await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't waiting on you any more"}));
+  assert.match(await page.textContent(".toast"), /isn't waiting on you any more/, "a failed answer with no box to show it in showed nowhere");
 });
 test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
