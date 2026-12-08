@@ -903,6 +903,7 @@ def lifecycle_doc(project):
 # A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
 BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>\n]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
+TIDY_ROUNDS = 20  # _as_saved: saves before a base must have settled (each nested Run:/Owner: token takes one)
 
 
 def _stamp(text):
@@ -973,8 +974,7 @@ def _follow_base(project, doc, stamp):
     """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
     them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
     your approval, a bundled file is gone, or this is another repo by the same name), all stays yours; so does a part of the
-    base no save could write (_as_saved's refused: a step lifecycle_md refuses, an option holding a bare CR), so your copy
-    still saves."""
+    base no save could write (_as_saved's refused: a step lifecycle_md refuses), so your copy still saves."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
     src = stamp.get("src", "")
@@ -992,11 +992,16 @@ def _follow_base(project, doc, stamp):
         doc["base"] = {"file": base["file"], "source": base["source"]}
 
 
-def stamped_lifecycle_md(project, doc):
+def stamped_lifecycle_md(project, doc, unsent=()):
     """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE), or with the stamp it
     had while this repo's playbook can't be followed from here (_keeps_stamp). A save for another repo by the same name
     stamps the copy with that repo's base instead. A part of the very base it had that no save could write keeps its old
-    hash, so what you left alone follows the base's fix."""
+    hash, so what you left alone follows the base's fix. unsent: the parts the caller didn't send (an older app's, or all
+    but the one it changes) stay as they are; one following its base keeps your saved text and its old hash, so it still
+    follows (and a dev copy's base, the PR's, never lands in your file)."""
+    cur = lifecycle_doc(project) if unsent else {}
+    held = {k for k in unsent if k in cur.get("follows_base", ())}
+    doc = {**doc, **{k: cur.get(k, "") for k in unsent}, **{k: cur["saved"][k] for k in held}}
     md = lifecycle_md(project, doc)
     prev = _stamp(own.read_text()) if (own := _own_lifecycle(project)) else {}
     # a copy saved over a bundled or default lifecycle keeps that base: one approved or shipped since would freeze what followed it
@@ -1006,7 +1011,7 @@ def stamped_lifecycle_md(project, doc):
         stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
         base, refused = _as_saved(project, f, text, kind)
-        kept = refused if (prev.get("src"), prev.get("id")) == (kind, bid) else set()
+        kept = refused | held if (prev.get("src"), prev.get("id")) == (kind, bid) else set()
         stamp = {"src": kind, **({"id": bid} if bid else {}),
                  **{k: prev[k] if k in kept and k in prev else _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
@@ -1014,14 +1019,21 @@ def stamped_lifecycle_md(project, doc):
 
 
 def _as_saved(project, f, text, kind):
-    """(base, refused): a base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only
-    on a sign-off), so a part you never changed hashes equal to its stamp. refused: the parts no save could write (steps
-    lifecycle_md refuses, an option holding a bare CR), kept as written."""
+    """(base, refused): a base as your saved copy of it reads back however often it's saved (lifecycle_md tidies a step's
+    whitespace and keeps Run: only on a sign-off; a token it drops can join two others, so it's saved until it settles), and
+    a part you never changed hashes equal to its stamp. refused: the parts no save could write, at any round (steps
+    lifecycle_md refuses; options are checked too, though a parsed file can't hold one it refuses), kept as written."""
     base = _parse_lifecycle(f, text, kind)
     stub = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, each checked alone
-    refused = {k for k in stub if not _writes(project, {**stub, k: base[k]})}
-    tidy = _parse_lifecycle(f, lifecycle_md(project, {**base, **{k: stub[k] for k in refused}}), kind)
-    return {**tidy, **{k: base[k] for k in refused}}, refused
+    cur, refused = base, set()
+    for _ in range(TIDY_ROUNDS):  # a round that changes a step drops a token from it: it settles
+        refused |= {k for k in stub if not _writes(project, {**stub, k: cur[k]})}
+        nxt = _parse_lifecycle(f, lifecycle_md(project, {**cur, **{k: stub[k] for k in refused}}), kind)
+        nxt = {**nxt, **{k: base[k] for k in refused}}
+        if all(_part_hash(nxt, k) == _part_hash(cur, k) for k in BASE_PARTS):
+            return nxt, refused
+        cur = nxt
+    return {**cur, "stages": base["stages"]}, refused | {"stages"}  # never settled: its steps aren't followed
 
 
 def _writes(project, doc):

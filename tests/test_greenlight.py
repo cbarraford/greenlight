@@ -809,6 +809,28 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base())
     _bf.write_text(_v(["merge"], "r5").replace("Why.", "Because."))
     assert greenlight.lifecycle_doc("acme/follow")["intro"] == "Why."  # the intro you never changed doesn't follow that file
 _own.unlink()
+# a save that doesn't send a part (the app never sends local checks; the host picker sends only options) keeps your saved text
+# of one that follows its base, and it keeps following: a dev copy's base is the PR's, and its checks never land in your file
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _lc = lambda c: _v(["ci_green", "merge"], "r1") + f"\n## Local Checks\n\n- `lint`: {c}\n"
+    _bf.write_text(_lc("make lint"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_lc("make lint2"))  # the base under test (a PR's) changes its checks
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert _d["follows_base"] == ["local_checks"] and "lint2" in _d["local_checks"], _d
+    _sent = {k: v for k, v in _d.items() if k != "local_checks"}
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_sent, "rules": "Mine."}, unsent=["local_checks"]))
+    assert "lint2" not in _own.read_text() and "make lint" in _own.read_text(), _own.read_text()
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {"options": {"solo": ""}},
+                                                    unsent=[k for k in greenlight.BASE_PARTS if k != "options"]))
+    _d = greenlight.lifecycle_doc("acme/follow")  # still following, and what you set stayed yours
+    assert "lint2" not in _own.read_text() and "lint2" in _d["local_checks"] and _d["follows_base"] == ["local_checks"], _d
+    assert (_d["rules"], _d["intro"], _d["options"]) == ("Mine.", "Mine.", {"solo": ""}), _d
+    _bf.write_text(_lc("make lint"))  # an unsent part of yours that the base later matches follows, like a sent one
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {"options": {}}, unsent=["intro", "stages", "rules", "checklist", "local_checks"]))
+    _bf.write_text(_lc("make lint3"))
+    assert "lint3" in greenlight.lifecycle_doc("acme/follow")["local_checks"]
+_own.unlink()
 # a copy saved over a bundled lifecycle keeps it as its base after a repo playbook is approved: a save never freezes what followed it
 _play = greenlight.STATE / "base-play.md"
 with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_play, _play.read_text(), "repo") if repo and _play.exists() else _base()):
@@ -853,7 +875,20 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_bf, _b
 _own.unlink()
 _own = greenlight.STATE / "lifecycles/follow.md"
 _cr = _v(["ci_green", "merge"], "c1").replace("Options: `automerge`", "Options: `automerge` `milestone=a\rb`")  # a playbook's raw bytes
-assert greenlight._as_saved("acme/follow", _bf, _cr, "repo")[1] == {"options"}  # an option no save could write: the steps still are
+assert greenlight._as_saved("acme/follow", _bf, _cr, "repo")[1] == {"options"}  # a guard: no parsed file holds such an option
+# a step a save rewrites again on the next save (a dropped Owner: joins Run: to a command) is read as it settles, so it follows
+_nest = lambda extra: f"# n\n\n1. `ci_green` — CI. Run: Owner: `me` `make ci`\n2. `qa` — QA.\n{extra}3. `merge` — m.\n"
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _bf.write_text(_v(["ci_green", "qa", "merge"], "n1"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_nest(""))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))
+    _bf.write_text(_nest("3. `docs` — Docs.\n").replace("3. `merge`", "4. `merge`"))
+    assert [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]] == ["ci_green", "qa", "docs", "merge"]
+    _deep = "# d\n\n1. `merge` — m.\n2. `deploy` — d. Done: Run: `x` `check=b`\n"  # settles into a check step after merge
+    assert greenlight._as_saved("acme/follow", _bf, _deep, "bundled")[1] == {"stages"}
+_own.unlink()
 # a playbook committed with CRLF line endings (trust reads its raw bytes) parses as read_text reads any other lifecycle: its
 # multi-line parts still follow, and a bare CR is a line break in the copy-less reading and in your copy's alike
 _raw = []
