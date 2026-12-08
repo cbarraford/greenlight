@@ -2633,6 +2633,74 @@ def remember_ask(ws_id, text):
         os.replace(tmp, STATE / "asked.json")
 
 
+REPLY_ASKS_RE = re.compile(r"\?|\b(?:tell me|let me know|your call|you decide|up to you|should I|shall I|do you want|want me to|"
+                     r"confirm|approve|which (?:one|option|way)|or I can)\b", re.I)
+REPLY_Q = ("This is an AI coding agent's last message before it stopped and handed back to the developer. Does it end by "
+           "asking the developer to decide, answer, approve or do something before the work can go on? A report of what was "
+           "done, or an optional suggestion the work doesn't wait on, is no.")
+
+
+REPLY_CHOICE_RE = re.compile(r"\bor\b|\b(?:which|what)\b.*\byou\b", re.I)  # a closing question that hands you a choice
+REPLY_OFFER_RE = re.compile(r"^\W*(?:(?:do|would) you )?(?:want|like|prefer)\b|^\W*(?:shall I|anything else|happy to|any preference)\b|"
+                            r"\b(?:also|too|next|optional(?:ly)?|if you (?:want|like|prefer))\b", re.I)
+# ...unless it's an offer ("Want me to also add a chart or a table?", "Would you like a chart or a table?", "Anything else, or
+# are we good?"): the model judges those. ponytail: an opener list; real Haiku said yes (0.82-0.93) to "Would you like / Do you
+# want milliseconds or seconds?" after the weighed essay and no (0.08-0.3) to these offers after finished work (verify of f7a0e7bf)
+REPLY_OPTIONAL_Q = ("This is an AI coding agent's last message before it stopped and handed back to the developer. It closes on "
+                    "a question. Is everything the developer asked for already done, so that question only offers optional extra or "
+                    "follow-up work the developer can skip? A choice the requested work still depends on (how to build it, which "
+                    "option to ship, whether to go ahead) is no.")
+
+
+def optional_offer(said):
+    """The model is SURE a reply's closing choice only offers optional extra work, its offer in an earlier sentence the opener
+    list can't see ("As a bonus, I can add a chart or a table. Which would you prefer?"); no answer keeps the hold. Real Haiku
+    (verify of 1ebc9df5): such offers 0.85-0.94, choices the work waits on 0.04-0.40 over four draws of the weighed essay."""
+    try:
+        r = decide.bool(said[-1000:], REPLY_OPTIONAL_Q)
+    except Exception:
+        return False
+    return r.get("provider") != "local" and r.get("prob", 0) >= SURE
+
+
+def reply_ask(ag):
+    """The closing paragraph of an agent's last reply when it asks you something the work waits on, else "": one System One
+    call per reply, two when it closes on a direct choice (decide caches them). ponytail: REPLY_ASKS_RE keeps replies with no
+    ask in them from costing a call; widen it if real asks slip by."""
+    said = (ag.get("said") or "").strip()
+    if not said or not REPLY_ASKS_RE.search(said[-600:]):
+        return ""
+    end = said.rstrip("*_` ")
+    last = re.split(r"(?<=[.!?])\s+", end)[-1]
+    if end.endswith("?") and REPLY_CHOICE_RE.search(last) and not REPLY_OFFER_RE.search(last) and not optional_offer(said):
+        return ask_para(said)  # it ends on a direct choice ("A or B?", "which … you"): it waits on you whatever REPLY_Q
+        # says (real Haiku read a long weighed "either works" ending "milliseconds or seconds?" as no, 0.40); an optional
+        # extra after finished work goes on to REPLY_Q, so it holds only on that yes
+    try:
+        r = decide.bool(said[-1000:], REPLY_Q)  # its end: 3000 chars of a weighed "either works" read as no (0.04) where 1000 read yes (0.85)
+    except Exception:  # no model answer: the reply stays a plain "done", as before
+        return ""
+    # a reply that ends on a question needs only the model's yes (a long one scored 0.65 while it waited on a choice);
+    # one whose ask sits higher up still needs SURE
+    if r.get("provider") == "local" or not r.get("value") or r.get("prob", 0) < (0.5 if end.endswith("?") else SURE):
+        return ""
+    return ask_para(said)
+
+
+def ask_para(said):
+    """The paragraph of a reply that asks, not a sign-off after it (else its last); its end, where the question is."""
+    paras = [x.strip() for x in str(said or "").split("\n\n") if x.strip()]
+    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1] if paras else "")[-300:]
+
+
+def reply_asking(ag, q):
+    """An agent that stopped on a reply asking q waits as a prompt would: its ask, tied to that reply (said_h) so the
+    dashboard holds it until the agent says more."""
+    t = ade_common.clean_prompt_str(q)
+    ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": "…" + t[-199:] if len(t) > 200 else t,  # its end: the question
+                                       "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
+
+
 EXTERNAL_STALE_H = 6  # an agent outside Greenlight running this long (since its process started: idle can't be seen)
                       # is the user's to close, not "working"
 SURE = 0.7  # how sure the screen reading must be before it overrides Orca's state or the step's owner
@@ -2643,6 +2711,11 @@ def agent_overlay(ws, terminals):
     which: logged out, out of usage, looping, a draft left in the box, or a stale "waiting" (a background task's
     or a restored session's alert, while the screen shows it working or done)."""
     nxt, ag, seen = ws["next"], ws["agent"], False  # False: not read yet
+    if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
+        reply_asking(ag, q)
+        nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
+        remember_ask(ws.get("id"), prompt_text(ag))
+        return
     if ag.get("state") == "done":  # it finished a turn after asking (a prompt is "waiting"): the answer came
         remember_ask(ws.get("id"), None)
     if ag.get("external") and nxt["owner"] in ("agent", "greenlight"):  # its terminal isn't ours to read or type into
@@ -2746,6 +2819,8 @@ def agent_overlay(ws, terminals):
     elif seen["state"] == "unsent_draft":
         nxt.update(owner="me", action=f"a draft sits unsent in {h}'s input box: send or clear it, then greenlight dispatches")
     elif seen["state"] == "waiting_for_user":
+        if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+            reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
         ag["state"] = "waiting"  # stopped on a prompt: never idle, so nothing dispatches over it or cleans it up
         nxt.update(owner="me", action=waiting_action(ag, f" in {h}"))
         remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
@@ -3207,7 +3282,8 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"external": True, "since": ext.get("stateStartedAt"), "ext_type": canonical_agent(ext.get("agentType"))}
                      if (ext := next((a for a in w.get("agents") or [] if a.get("external")), None)) else {}),
                   "pane_key": ag.get("paneKey"),
-                  "last": (ag.get("lastAssistantMessage") or "")[-400:],
+                  "last": (ag.get("lastAssistantMessage") or ag.get("said") or "")[-400:],
+                  **({"said": ag["said"][-3000:]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
                   # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)

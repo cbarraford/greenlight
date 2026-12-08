@@ -1977,10 +1977,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             let h = workspaceHost(name: name, fallback: winHost), pyH = pyCmd(on: h)
             let chat = b["chat"] as? Bool == true  // "Chat about this": talk the question over, don't answer it
+            let pick = b["pick"] as? Bool == true  // a menu option's key: refused once the menu is gone
             let batch = b["batch"] as? Bool == true  // every question of a picker at once: text is {"answers": [...]}
             let suggest = b["suggest"] as? Bool == true  // the second ask for an end-of-turn message: its reply suggestions (a model call)
             let designFbs = fallbackCLIArgs(greenlight.activeDesignFallbacks, explicit: greenlight.designFallbacks != nil)
-            let remote = cmd == "answer" ? "\(pyH)/dash.py answer '\(name)'\(chat ? " --chat" : "")\(batch ? " --batch" : "")"
+            let remote = cmd == "answer" ? "\(pyH)/dash.py answer '\(name)'\(chat ? " --chat" : "")\(pick ? " --pick" : "")\(batch ? " --batch" : "")"
                 : "\(pyH)/dash.py ask '\(name)'\(suggest ? " --suggest" : "") --model \(shellQuote(greenlight.designModel)) --effort \(shellQuote(greenlight.designEffort))\(designFbs)"
             var out = ""
             if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)") }
