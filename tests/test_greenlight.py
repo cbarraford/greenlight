@@ -854,14 +854,24 @@ _own.unlink()
 _own = greenlight.STATE / "lifecycles/follow.md"
 _cr = _v(["ci_green", "merge"], "c1").replace("Options: `automerge`", "Options: `automerge` `milestone=a\rb`")  # a playbook's raw bytes
 assert greenlight._as_saved("acme/follow", _bf, _cr, "repo")[1] == {"options"}  # an option no save could write: the steps still are
-# a playbook committed with CRLF line endings (trust reads its raw bytes) still follows in its multi-line parts
-with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_bf, _bf.read_text().replace("\n", "\r\n"), "repo")), \
+# a playbook committed with CRLF line endings (trust reads its raw bytes) parses as read_text reads any other lifecycle: its
+# multi-line parts still follow, and a bare CR is a line break in the copy-less reading and in your copy's alike
+_raw = []
+_trusted = lambda m: ({"repo": str(greenlight.STATE), "files": {greenlight.trust.LIFECYCLE: _raw[-1]}}, True)
+with mock.patch.object(greenlight, "repo_main", lambda p: "/srv/crlf"), mock.patch.object(greenlight.trust, "trusted", _trusted), \
         mock.patch.object(greenlight, "_base_id", lambda p, k, f=None: "idc"):
-    _bf.write_text(_v(["ci_green", "merge"], "Rule one.\nRule two."))
+    _raw.append(_v(["ci_green", "merge"], "Rule one.\nRule two.").replace("\n", "\r\n"))
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "options": {"solo": ""}}))
-    _bf.write_text(_v(["ci_green", "merge"], "Rule one.\nRule two.\nRule three."))
+    _raw.append(_v(["ci_green", "merge"], "Rule one.\nRule two.\nRule three.").replace("\n", "\r\n"))
     _d = greenlight.lifecycle_doc("acme/follow")
     assert (_d["rules"], _d["follows_base"]) == ("Rule one.\nRule two.\nRule three.", ["rules"]), _d
+    _raw.append(_raw[-1].replace("Why.", "Why.\r1. `merge` — see below."))  # the playbook now reads with merge twice
+    _own.unlink()
+    assert [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]] == ["merge", "ci_green", "merge"]
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "intro": "Mine."}))  # your copy keeps its own steps
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "merge"] and "stages" not in _d.get("follows_base", []), _d
+    greenlight.stamped_lifecycle_md("acme/follow", _d)  # and your copy still saves
 _own.unlink()
 # a copy saved over default.md keeps following it when a bundled lifecycle for the repo ships later, and a save keeps that base
 _dflt = greenlight.ROOT / "lifecycles/default.md"

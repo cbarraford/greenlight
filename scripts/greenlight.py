@@ -738,7 +738,6 @@ def ref(forge, n):
 
 REPO_MAIN: dict[str, tuple[float, str]] = {}  # project -> (when, its main checkout here): scan seeds it, repos.json fills misses
 REPO_MAIN_TTL = 300
-REPO_FAIL_TTL = 60  # _base_id: a git that never answered is asked again sooner (meanwhile nothing follows); one that did keeps its key
 UNTRUSTED: dict[str, dict] = {}  # main checkout -> trust.snapshot of an in-repo playbook held back this run (scan pings them)
 
 
@@ -801,7 +800,8 @@ def _repo_lifecycle(project):
         return None
     if trust.LIFECYCLE not in snap["files"]:
         return None
-    return Path(snap["repo"]) / trust.LIFECYCLE, snap["files"][trust.LIFECYCLE]
+    # trust reads its raw bytes: line endings as read_text gives every other lifecycle (and your copy), so all parse alike
+    return Path(snap["repo"]) / trust.LIFECYCLE, snap["files"][trust.LIFECYCLE].replace("\r\n", "\n").replace("\r", "\n")
 
 
 def lifecycle_source(project):
@@ -911,6 +911,7 @@ def _stamp(text):
 
 
 REPO_IDS: dict[str, tuple[float, str]] = {}  # main checkout -> (when, its forge project or checkout; "" git couldn't tell)
+REPO_FAIL_TTL = 60  # _base_id: a git that never answered is asked again sooner (meanwhile nothing follows); one that did keeps its key
 
 
 SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com", "altssh.bitbucket.org": "bitbucket.org"}
@@ -1015,13 +1016,11 @@ def stamped_lifecycle_md(project, doc):
 def _as_saved(project, f, text, kind):
     """(base, refused): a base as your saved copy of it reads back (lifecycle_md tidies a step's whitespace and keeps Run: only
     on a sign-off), so a part you never changed hashes equal to its stamp. refused: the parts no save could write (steps
-    lifecycle_md refuses, an option holding a bare CR), kept as written. A playbook's CRLF line endings (trust reads its raw
-    bytes) read back as your file's do."""
+    lifecycle_md refuses, an option holding a bare CR), kept as written."""
     base = _parse_lifecycle(f, text, kind)
     stub = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, each checked alone
     refused = {k for k in stub if not _writes(project, {**stub, k: base[k]})}
-    md = lifecycle_md(project, {**base, **{k: stub[k] for k in refused}})
-    tidy = _parse_lifecycle(f, md.replace("\r\n", "\n").replace("\r", "\n"), kind)  # as read_text reads your copy back
+    tidy = _parse_lifecycle(f, lifecycle_md(project, {**base, **{k: stub[k] for k in refused}}), kind)
     return {**tidy, **{k: base[k] for k in refused}}, refused
 
 
