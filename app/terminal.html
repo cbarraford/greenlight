@@ -1887,7 +1887,7 @@ function menu(e, tab, side = false){
 }
 // items: [label, kbd, fn, {danger, off: "why it's disabled"}] or null (a rule); head: a header above them
 function showMenu(e, items, head){
-  const m = $("menu");
+  const m = $("menu"); menuBack = e.from || ($("card").contains(document.activeElement) ? document.activeElement : null);  // from: the card ▾ (a click focuses no button in WebKit)
   m.replaceChildren(...(head ? [head, el("hr")] : []), ...items.filter((it, i, a) => it || (i && a[i - 1] && i < a.length - 1)).map(it => {
     if (!it) return el("hr");
     const b = el("button", it[3]?.danger ? "danger" : ""); b.type = "button"; b.setAttribute("role", "menuitem"); b.textContent = it[0];
@@ -1900,7 +1900,7 @@ function showMenu(e, items, head){
   m.querySelector("button:not(:disabled)")?.focus();
 }
 // a workspace's card: what it is and how it's doing (git facts arrive from dash.py tree info), then what you can do with it
-let cardWs = null, cardHost = null, cardHover = false, noAskDel = false;
+let cardWs = null, cardHost = null, cardHover = false, noAskDel = false, cardBack = null, menuBack = null;  // cardBack: where the keys were before the card took them; menuBack: the card button that opened #menu
 const dur = ms => { const s = (Date.now() - ms) / 1000; return s < 60 ? "now" : s < 3600 ? `${s / 60 | 0}m` : s < 86400 ? `${s / 3600 | 0}h` : `${s / 86400 | 0}d` };
 const ago = ms => dur(ms) === "now" ? "just now" : dur(ms) + " ago";
 const when = ms => ms ? `<span title="${new Date(ms).toLocaleString()}">${ago(ms)}</span>` : "";
@@ -1964,7 +1964,7 @@ function connSync(ws, force){
   if (had) (cb && !cb.disabled ? cb : c).focus();
 }
 function wsMenu(e, ws, w){
-  clearTimeout(hoverT);
+  clearTimeout(hoverT); if (e.hover) cardBack = null; else if (!$("card").contains(document.activeElement)) cardBack = document.activeElement;
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
   if (!ws || ws[0] === "@") return showMenu(e, [["New terminal here", "", () => newTab(ws)], ...hostOf(ws) === "local" ? [["Rename…", "", renameLocal]] : [], null, closeAll]);
   if (!w?.ade) return showMenu(e, [["New terminal here", "", () => newTab(ws)], ["Copy path", "", () => post({cmd: "copy", text: ws})], null, closeAll]);  // gone from every ADE
@@ -2007,7 +2007,7 @@ function wsMenu(e, ws, w){
   const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
   const ft = el("div", "ft");
   if (m.web_url) ft.append(btn("", `Open ${esc(m.ref || "MR")} ` + IC.ext, act(() => post({cmd: "url", url: m.web_url}))));
-  const cp = btn("", IC.copy + "Copy " + I.chev(10), () => { const r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
+  const cp = btn("", IC.copy + "Copy " + I.chev(10), () => { const r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: cp}, [
     w.branch && ["Branch name", "", () => post({cmd: "copy", text: w.branch})], ["Worktree path", "", () => post({cmd: "copy", text: ws})], m.web_url && ["MR link", "", () => post({cmd: "copy", text: m.web_url})]].filter(Boolean)) });
   ft.append(cp, btn("", I.x(12) + `Close ${n}`, act(() => wsTabs(ws).forEach(closeTab)), !n && "No terminals open here"));
   if (!w.main) ft.append(btn("del", "Delete…", act(() => delWs(ws))));
@@ -2024,7 +2024,7 @@ function wsMenu(e, ws, w){
       ? btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${shortL} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)))
       : btn("go", ico(MI[x.kind], 20) + `<span><b>${esc(label)}</b><small>${esc(busy ? "Unlocks when the agent stops" : att && att.reason ? `${att.reason} · ${sub}` : sub)}</small></span>`, run(x), busy);
     go.title = stuck ? `Inspect workspace (${label}: ${att.reason})` : label;
-    const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
+    const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
       ...(stuck ? [[`Retry ${shortL} anyway`, "", run(x)], ["Reset attempts", "", act(resetAttempts)]] : []),
       [pv.hidden ? "Show the prompt" : "Hide the prompt", "", () => pv.hidden = !pv.hidden], ["Copy prompt", "", () => post({cmd: "copy", text: x.prompt})],
       [`Edit ${x.repo}'s prompt…`, "", act(() => post({cmd: "settings", repo: x.repo, kind: x.kind}))]]) });
@@ -2040,7 +2040,7 @@ function wsMenu(e, ws, w){
     if (stuck) {
       const go = btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${stepName(w.step || "step")} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)));
       go.title = `Inspect workspace (${att.reason})`;
-      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = sugg.get(pk); showMenu({clientX: r.left, clientY: r.bottom + 4}, [
+      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = sugg.get(pk); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
         ...(s?.prompt ? [["Retry next step anyway", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })]] : []),
         ["Reset attempts", "", act(resetAttempts)]]) });
       mn.setAttribute("aria-label", "Inspect workspace options");
@@ -2059,6 +2059,14 @@ function wsMenu(e, ws, w){
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
   c.tabIndex = -1; if (!e.hover) c.focus();  // Tab reaches the buttons; a hover leaves your typing in the terminal
   if (!e.hover || !(Date.now() - (facts.get(ws)?.at || 0) < 30e3)) post({cmd: "tree", op: "info", path: ws});  // hovering along the list doesn't ssh for every row
+}
+// Tab cycles inside the open card or its menu (issue 365): WebKit on macOS leaves buttons out of the Tab order unless the system's keyboard navigation is on
+const seen = x => x.checkVisibility ? x.checkVisibility() : x.getClientRects().length > 0;  // not shut away in a closed <details> either
+function cycleKeys(box, e, back, sel = "button:not(:disabled), textarea"){
+  const f = [...box.querySelectorAll(sel)].filter(seen), k = f.indexOf(document.activeElement);
+  e.preventDefault(); e.stopPropagation(); if (!f.length) return box.focus();
+  const t = f[k < 0 ? (back ? f.length - 1 : 0) : (k + (back ? -1 : 1) + f.length) % f.length]; t.focus();
+  if (t.matches("input:is([type=text], [type=search], :not([type]))")) t.select();  // as the browser's own Tab does
 }
 // the lifecycle (dash.py progress) as a bar that opens into a checklist, and when it's on you what to do (dash.py advice; null: the suggestion's advice line)
 // ponytail: the step names and owner words are dashboard.html's too (STEP_NAMES, STEP_DONE, OWNER_SAY); keep them in step (tests/test_terminal.cjs checks)
@@ -2171,17 +2179,28 @@ function drawNext(){
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
 const EDITOR = q.get("editor") || "Editor";  // the app's pick: Zed, Cursor or VS Code
-let dlgClose = null;  // closes/resolves the active #dlg modal before another replaces it
+const DLG_KEYS = "button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), summary";  // what Tab reaches in a dialog
+let dlgClose = null, dlgAt = null;  // closes/resolves the active #dlg modal before another replaces it; dlgAt: the control in it that last had focus
+$("dlg").addEventListener("focusin", e => dlgAt = e.target);
+// a dialog that closes over the card or its menu gives the keys back there (what had them; the menu gone, its ▾; redrawn, the card), else to the terminal;
+// one that replaces another keeps where the first came from
+let dlgOrigin = null;
+const dlgFrom = () => { const a = document.activeElement, c = $("card");  // a dialog still open: this one replaces it
+  return dlgOrigin = !$("dlg").hidden && dlgOrigin ? dlgOrigin : {a, at: a?.closest?.("#menu") ? "menu" : c.contains(a) ? "card" : ""} };
+const dlgBack = ({a, at}) => { const c = $("card"), ok = x => x?.isConnected && !x.disabled && seen(x);
+  const to = at && ok(a) ? a : at === "menu" && c.contains(menuBack) && ok(menuBack) ? menuBack : (at === "card" || c.contains(menuBack)) && at && !c.hidden && !cardHover ? c : null;
+  to?.focus(); if (!to || document.activeElement !== to) cur?.focus.t.focus() };
 // a small modal: an icon, a title, some text (html) or risk rows, an optional checkbox → {checked}, null, or false (superseded)
 function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, cancel = "Cancel", safe}){
-  const prev = dlgClose; dlgClose = null; prev?.();
+  const from = dlgFrom(), prev = dlgClose; dlgClose = null; prev?.();
   const d = $("dlg"), f = el("form"); f.setAttribute("role", "dialog"); f.setAttribute("aria-label", title);
   f.innerHTML = (icon ? `<span class="ic ${icon === "trash" ? "k-r" : "k-o"}">${icon === "trash" ? IC.trash(17) : IC.warn}</span>` : "")
     + `<div><h3>${esc(title)}</h3>${text ? `<p>${text}</p>` : ""}</div>` + (note ? `<div class="note k-g">${g16(G.ok)}${note}</div>` : "")
     + (rows.length ? `<ul>${rows.map(([k, s, x]) => `<li><i class="k-${esc(k)}"></i><span>${esc(s)}</span>${x ? `<em class="k-${k === "r" ? "r" : "dim"}">${esc(x)}</em>` : ""}</li>`).join("")}</ul>` : "");
   const cb = check && Object.assign(el("input"), {type: "checkbox"});
   if (cb) { const l = el("label"); l.append(cb, check); f.append(l) }
-  const no = Object.assign(el("button", safe ? "pri" : ""), {type: "button", textContent: cancel}), yes = Object.assign(el("button", danger ? "danger" : "pri"), {type: "submit", textContent: ok});
+  const no = Object.assign(el("button", safe ? "pri" : ""), {type: "button", textContent: cancel}); no.dataset.esc = "";  // esc: where keys that slipped out go back to
+  const yes = Object.assign(el("button", danger ? "danger" : "pri"), {type: "submit", textContent: ok});
   const btns = el("div", "btns"); btns.append(...(cancel ? [no] : []), yes); f.append(btns);
   d.replaceChildren(f); d.hidden = false; (safe ? no : yes).focus();
   return new Promise(res => {
@@ -2190,7 +2209,7 @@ function ask({icon, title, text, note, rows = [], check, ok = "Close", danger, c
       if (closed) return;
       closed = true;
       if (dlgClose === close) dlgClose = null;
-      d.hidden = true; d.replaceChildren(); res(v); if (refocus) cur?.focus.t.focus();
+      d.hidden = true; d.replaceChildren(); res(v); if (refocus) dlgBack(from);
     };
     const close = () => end(false, false);
     dlgClose = close;
@@ -2330,7 +2349,7 @@ function hostCard(e, hostName){
   clearTimeout(hoverT);
   const c = $("card");
   hostCardContent(c, hostName);
-  c.dataset.kind = "host"; c.setAttribute("aria-label", `${hostName === "local" ? LOCALNAME : hostName} metrics`);
+  c.dataset.kind = "host"; cardBack = null; c.setAttribute("aria-label", `${hostName === "local" ? LOCALNAME : hostName} metrics`);
   c.hidden = false; cardWs = null; cardHost = hostName; cardHover = !!e.hover;
   const r = e.currentTarget?.getBoundingClientRect?.() || {right: e.clientX || 0, top: e.clientY || 0};
   const sideRight = $("side")?.getBoundingClientRect?.().right || 0;
@@ -2936,18 +2955,19 @@ setTitle();
 // a form in the modal: onOk() true closes it, false keeps it (a field said why). opt: cls "big" for the roomy layout (a title bar, a footer bar),
 // sub (a line by the title), head (nodes at the title bar's end), left/right (footer nodes either side of the gap), done (one Done button; the body has its own submit)
 function dlgForm(title, body, ok, onOk, onEnd, {cls = "wide", sub = "", head = [], left = [], right = [], done, icon} = {}){
-  const prev = dlgClose; dlgClose = null; prev?.();
+  const from = dlgFrom(), prev = dlgClose; dlgClose = null; prev?.();
   const d = $("dlg"), f = el("form", cls); f.setAttribute("role", "dialog"); f.setAttribute("aria-label", title);
   const tt = `<h3>${esc(title)}</h3>` + (sub ? `<span class="sub">${esc(sub)}</span>` : "");
   const h = el("div", "dh", icon ? `<span class="hic">${icon}</span><div class="stk">${tt}</div>` : tt); h.append(el("span", "gap"), ...head); f.append(h, body);
-  const no = Object.assign(el("button", done ? "go" : ""), {type: "button", textContent: done ? "Done" : "Cancel"}), yes = Object.assign(el("button", "pri"), {type: "submit", textContent: ok});
+  const no = Object.assign(el("button", done ? "go" : ""), {type: "button", textContent: done ? "Done" : "Cancel"}); no.dataset.esc = "";
+  const yes = Object.assign(el("button", "pri"), {type: "submit", textContent: ok});
   const btns = el("div", "btns"); btns.append(...left, ...left.length || right.length ? [el("span", "gap")] : [], ...right, no, ...done ? [] : [yes]); f.append(btns);
   let closed = false;
   const end = (refocus = true) => {
     if (closed) return;
     closed = true;
     if (dlgClose === close) dlgClose = null;
-    d.hidden = true; d.replaceChildren(); onEnd?.(); if (refocus) cur?.focus.t.focus();
+    d.hidden = true; d.replaceChildren(); onEnd?.(); if (refocus) dlgBack(from);
   };
   const close = () => end(false);
   dlgClose = close;
@@ -3515,9 +3535,26 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘F / ⌘E find (⌘G / ⌘⇧G next / previous while it's open), ⌘Home / End / PgUp / PgDn scroll, ⌘← / → / ⌫ line start / end / kill,
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
+  const ime = e.isComposing || e.keyCode === 229, mod = e.metaKey || e.ctrlKey || e.altKey || ime, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
+  // a dialog up holds Tab (it had no trap of its own): Tab cycles its controls; from behind it (a ⇧Tab or a click slipped out) Tab and Esc go back to
+  // where it was in the dialog, else its Cancel, never a disabled or danger control, and its own Esc closes it next
+  const dmod = e.metaKey || e.ctrlKey || ime;  // ⌥Tab is WebKit's every-control Tab: the dialog holds it too (an IME's Tab is its own)
+  if (dlg && !dmod && e.key === "Tab" && $("dlg").contains(document.activeElement)) return cycleKeys($("dlg"), e, e.shiftKey, DLG_KEYS);
+  if (dlg && e.key === "Enter" && e.target.matches?.("input[type=checkbox]") && e.target.form?.querySelector("[type=submit].danger")) return e.preventDefault();  // a checkbox's ↵ would submit Delete
+  const toDlg = dlg && !dmod && (e.key === "Tab" || e.key === "Escape") && !$("dlg").contains(document.activeElement)
+    && [dlgAt, $("dlg").querySelector("[data-esc]"), ...$("dlg").querySelectorAll(DLG_KEYS)].find(x => $("dlg").contains(x) && x.matches(DLG_KEYS) && !x.matches(".danger") && seen(x));
+  if (toDlg) { e.preventDefault(); e.stopPropagation(); return toDlg.focus() }
+  if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
+  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
+    || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
-  if (e.key === "Escape" && (!$("menu").hidden || !$("card").hidden)) { e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT); $($("menu").hidden ? "card" : "menu").hidden = true; cur && cur.focus.t.focus(); return }
-  if (e.key === "Escape" && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
+  if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden)) {
+    e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT);
+    const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
+    // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
+    const back = m ? !c.hidden && !cardHover && (menuBack?.isConnected && c.contains(menuBack) ? menuBack : c) : $("tree").contains(cardBack) && !document.body.classList.contains("noside") && cardBack.getClientRects().length && cardBack;  // not a row ⌘B hides
+    if (!m) cardBack = null; back ? back.focus() : cur && cur.focus.t.focus(); return }
+  if (e.key === "Escape" && !dlg && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
   if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey) { if (copyModeKey(e)) return }
   if (free && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.code === "Space" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); cm.on ? exitCopyMode() : enterCopyMode(cur.focus); return }

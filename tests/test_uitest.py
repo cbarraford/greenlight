@@ -159,6 +159,60 @@ def verify_terminal_pty_and_tabs(ui1: uitest.UITestSession, shot_dir: Path) -> N
     print("ok  openWorkspace switched terminal focus between fix-auth and add-metrics")
 
 
+def verify_card_keys(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Issue 365: the Basement's workspace card from the keyboard, in an instance without Full Keyboard Access (where WebKit's
+    own Tab skips buttons): a real right-click on a row puts focus in the card, native Tab reaches every enabled action and
+    wraps, ⇧Tab goes back, Space presses one, and Escape closes the card with the keys back on the row."""
+    ws_fix = str(ui1.root / "worktrees" / "fix-auth")
+    row = f"[...document.querySelectorAll('#tree .ws')].find(r => r._ws === {ws_fix!r})"
+    ui1.wait_for("terminal", f"{BASEMENT} && Boolean({row}) && Boolean(wsInfo({ws_fix!r})?.ade)", timeout=15)
+    tagged = ui1.eval("terminal", f"(() => {{ document.getElementById('uitest-row')?.removeAttribute('id'); {row}.id = 'uitest-row'; window.__cardT = Date.now(); return true }})()")
+    assert tagged["result"] is True, tagged
+    assert ui1.native_click("terminal", "#uitest-row", right=True)["ok"]
+    ui1.wait_for("terminal", "!$('card').hidden && document.activeElement === $('card')", timeout=5)
+    with contextlib.suppress(TimeoutError):  # the card's own tree info lands (it can add Connect or port rows); no answer, no redraw
+        ui1.wait_for("terminal", f"(facts.get({ws_fix!r})?.at || 0) > window.__cardT", timeout=8)
+    acts = "[...$('card').querySelectorAll('button:not(:disabled), textarea')].filter(x => x.getClientRects().length)"
+    at = f"{acts}.indexOf(document.activeElement)"
+
+    def focused(js: str, why: str) -> None:  # native keys reach the web process asynchronously
+        try:
+            ui1.wait_for("terminal", js, timeout=3)
+        except TimeoutError:
+            seen = ui1.eval("terminal", "(document.activeElement?.className || document.activeElement?.tagName || '')").get("result")
+            raise AssertionError(f"{why} (focus on {seen!r})") from None
+
+    # each Tab goes to the next action of the card as it is now (a trees poll may still add Connect), until it wraps to the first
+    seen = 0
+    for i in range(40):
+        ui1.eval("terminal", "(window.__prev = document.activeElement, true)")
+        assert ui1.key("terminal", "tab")["ok"]
+        focused(f"(() => {{ const f = {acts}, p = f.indexOf(window.__prev); return f.indexOf(document.activeElement) === (p + 1) % f.length }})()",
+                f"Tab {i + 1} did not reach the card's next action")
+        if ui1.eval("terminal", f"{at} === 0")["result"] and i:
+            break
+        seen += 1
+    n = ui1.eval("terminal", f"{acts}.length")["result"]
+    assert isinstance(n, int) and n >= 3 and seen == n, f"Tab walked {seen} of the card's {n} actions before wrapping"
+    assert ui1.key("terminal", "tab", shift=True)["ok"]
+    focused(f"{at} === {acts}.length - 1", "⇧Tab from the first action did not wrap to the last")
+    shot = shot_dir / "card-keys.png"
+    r = ui1.screenshot(shot, window="terminal")
+    assert r["ok"], r
+    assert_png(shot)
+    assert ui1.key("terminal", "tab")["ok"]
+    focused("document.activeElement === $('card').querySelector('.goal')", "Tab did not come back round to the goal")
+    assert ui1.key("terminal", "space")["ok"]
+    focused("document.activeElement === $('card').querySelector('textarea')", "Space on the goal did not open its box")
+    assert ui1.key("terminal", "escape")["ok"]
+    focused("document.activeElement === $('card').querySelector('.goal')", "Esc in the goal box did not hand the keys back to the goal")
+    assert ui1.key("terminal", "escape")["ok"]
+    focused("$('card').hidden && document.activeElement?.id === 'uitest-row'", "Esc did not close the card back to its row")
+    pane = ui1.eval("terminal", "(() => { document.getElementById('uitest-pane')?.removeAttribute('id'); cur.focus.box.id = 'uitest-pane'; return true })()")
+    assert pane["result"] is True and ui1.native_click("terminal", "#uitest-pane .t")["ok"]  # the keys back in the terminal for what follows
+    print(f"ok  workspace card by native keys: right-click focuses it, Tab walks its {n} actions and wraps, Space presses, Esc back to the row")
+
+
 def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Verify Chat send -> stub reply -> clear -> toggleChat, and full Inbox ping -> confirm -> clear -> close flow."""
     # Chat toggle hide -> show
@@ -1877,6 +1931,7 @@ def main() -> None:
 
         # 1. Terminal: Pipe -> Basement, PTY round-trip, ⌘J palette, multi-tab ops, openWorkspace
         verify_terminal_pty_and_tabs(ui1, shot_dir)
+        verify_card_keys(ui1, shot_dir)
 
         # 2. Ride up to Greenlight Center (dashboard.html + SwiftUI Chat) and verify live dash.py snapshot
         r = ui1.action("floor", to="center")

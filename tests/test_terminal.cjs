@@ -1289,6 +1289,118 @@ test("workspace card: the recommendation when it's on you, and the lifecycle bar
   assert.equal(await page.$("#card .rec"), null); assert.equal(await page.$("#card .sbar"), null);
 });
 
+test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cycles its actions and wraps, Esc goes back to the row (issue 365)", async page => {
+  await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "b", main: false,
+    agent: "done", goal: "x", steps: ["mr_open", "merge"], step_index: 0, step: "mr_open", owner: "agent"}]}));
+  const row = page.locator(".ws", {hasText: "sidebar"}).first();
+  await row.focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  const at = () => page.evaluate(() => { const a = document.activeElement; return a.id === "card" ? "card" : $("card").contains(a) ? [...$("card").querySelectorAll("button:not(:disabled), textarea")].indexOf(a) : a.className });
+  assert.equal(await at(), "card", "opening the card puts focus in it");
+  const n = await page.$$eval("#card button:not(:disabled)", b => b.length);
+  assert.ok(n >= 4, `the card's actions: ${n}`);
+  for (let i = 0; i < n; i++) { await page.keyboard.press("Tab"); assert.equal(await at(), i, `Tab ${i + 1} reaches action ${i}`) }
+  await page.keyboard.press("Tab"); assert.equal(await at(), 0, "Tab past the last action wraps to the first, never leaves the card");
+  await page.keyboard.press("Shift+Tab"); assert.equal(await at(), n - 1, "⇧Tab from the first wraps to the last");
+  await page.focus("#card .sbar"); await page.keyboard.press("Enter");
+  assert.equal(await page.getAttribute("#card .sbar", "aria-expanded"), "true", "↵ presses the focused action");
+  await page.keyboard.press("Space"); assert.equal(await page.getAttribute("#card .sbar", "aria-expanded"), "false", "so does space");
+  await page.click("#card .goal"); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "BUTTON", "Tab out of the goal box goes on to the next action");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#card", c => c.hidden), true, "Esc closes the card");
+  assert.ok(await row.evaluate(r => r === document.activeElement), "and the keys go back to the row that opened it");
+  await row.click({button: "right"}); await page.waitForSelector("#card:not([hidden])"); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => { const a = document.activeElement; return $("card").contains(a) && getComputedStyle(a).boxShadow !== "none" }), true,
+    "opened by a right-click, Tab's action still wears the focus ring");
+  await page.keyboard.press("Escape");
+  assert.ok(await row.evaluate(r => r === document.activeElement), "opened by a right-click too");
+  // an action that disables or redraws itself under the keys (Merge: armed, then Merging…) drops focus to body: Tab still stays in the card
+  await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "mg", path: "/w/mg", branch: "mg", main: false, agent: "done",
+    state: "needs", puck: "mg", mr: {ref: "!61", state: "opened"}, moves: [{kind: "merge", how: "Squash", target: "main"}]}]}));
+  await page.locator(".ws", {hasText: "mg"}).first().focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  await page.focus("#card .mg .go"); await page.keyboard.press("Enter"); await page.keyboard.press("Enter");
+  assert.match(await page.$eval("#card .mg", b => b.textContent), /Merging !61/, "Merge armed and pressed from the keyboard");
+  await page.evaluate(() => term.tree({op: "merge", path: "/w/mg", ok: true, ref: "!61", target: "main", how: "Squash"}));  // the box redrawn: its button gone
+  await page.keyboard.press("Tab");
+  assert.ok(await page.evaluate(() => $("card").contains(document.activeElement)), "Tab after the pressed Merge lands back in the card");
+  await page.keyboard.press("Escape"); assert.equal(await page.$eval("#card", c => c.hidden), true);
+  // the card's own menus (review ▾, Copy ▾): ↓ / ↑ and Tab walk every item, Esc goes back to the ▾ that opened it, the card still up
+  await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "rv", path: "/w/rv", branch: "rv", main: false, agent: "done",
+    state: "needs", puck: "rv", mr: {ref: "!58", state: "opened", web_url: "https://gl/mr/58"}, moves: [{kind: "review", prompt: "rv", own: true, repo: "greenlight"}]}]}));
+  const rv = page.locator(".ws", {hasText: "rv"}).first(); await rv.focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  for (let i = 0; i < 20 && !await page.evaluate(() => document.activeElement?.matches(".rv .mn")); i++) await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter"); await page.waitForSelector("#menu:not([hidden])");
+  const items = await page.$$eval("#menu button:not(:disabled)", b => b.map(x => x.textContent)), on = () => page.evaluate(() => document.activeElement.textContent);
+  assert.ok(items.length >= 2, `the review menu's items: ${items}`);
+  assert.equal(await on(), items[0], "the menu opens on its first item");
+  await page.keyboard.press("ArrowDown"); assert.equal(await on(), items[1], "↓ reaches the next item");
+  await page.keyboard.press("ArrowUp"); assert.equal(await on(), items[0], "↑ goes back");
+  await page.keyboard.press("Tab"); assert.equal(await on(), items[1], "so does Tab");
+  await page.keyboard.press("ArrowUp"); await page.keyboard.press("ArrowUp"); assert.equal(await on(), items[items.length - 1], "and wraps");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#menu", m => m.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement.matches("#card .rv .mn")), true, "Esc in the menu goes back to its ▾, the card still up");
+  await page.keyboard.press("Escape"); assert.ok(await rv.evaluate(r => r === document.activeElement), "then Esc to the row");
+  // a mouse-opened ▾ (WebKit's click focuses no button: the card keeps the keys) still takes Esc back to that ▾
+  await rv.focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  await page.$eval("#card .rv .mn", b => b.click()); await page.waitForSelector("#menu:not([hidden])"); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement.matches("#card .rv .mn")), true, "Esc from a clicked ▾'s menu goes back to that ▾");
+  await page.keyboard.press("Enter"); await page.waitForSelector("#menu:not([hidden])");  // the menu under a dialog doesn't hold Tab either
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab");
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "⇧Tab stays in a dialog over the menu");
+  await page.focus("#menu button"); await page.keyboard.press("ArrowUp");  // keys left behind it all the same: ↑ doesn't walk the menu, Tab goes back to the dialog
+  assert.ok(await page.evaluate(() => document.activeElement === document.querySelector("#menu button")), "↑ doesn't walk a menu behind a dialog");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab from the menu behind a dialog: back in the dialog");
+  await page.focus("#dlg button.pri"); await page.keyboard.press("Escape");
+  assert.ok(await page.evaluate(() => $("menu").contains(document.activeElement)), "the dialog closed: the keys are back in the menu under it, not the terminal");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true, true], "Esc, Esc: the dialog, then the menu");
+  await page.keyboard.press("Enter"); await page.waitForSelector("#menu:not([hidden])");  // closed by a click instead, which hides the menu first: the keys go to its ▾
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.click("#dlg button.pri"); await page.waitForSelector("#dlg", {state: "hidden"});
+  assert.deepEqual(await page.evaluate(() => [$("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true], "a dialog clicked shut over the menu: its ▾ has the keys");
+  // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
+  await page.click("#card .goal"); await page.waitForSelector("#card textarea"); await page.fill("#card textarea", "draft");  // the goal box open: WebKit's own ⇧Tab reaches a textarea
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.evaluate(() => { document.activeElement.blur(); term.tree({op: "goal", path: "/w/rv", error: "boom again"}) }); await page.waitForSelector("#dlg:not([hidden]) p:has-text('boom again')");  // a second replaces it
+  await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab under an open dialog goes to it, not the card behind it");
+  await page.focus("#dlg button.pri"); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "⇧Tab and Tab stay in a dialog over the card");
+  await page.focus("#card textarea"); await page.keyboard.press("Escape");  // keys left behind it, in the goal box
+  assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("dlg").contains(document.activeElement), document.querySelector("#card textarea")?.value]), [false, true, "draft"],
+    "Esc with the keys slipped behind a dialog: back to the dialog, the goal draft kept");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("card").hidden]), [true, false], "then Esc closes the dialog, not the card under it");
+  await page.evaluate(() => new Promise(r => setTimeout(r)));  // past the terminal's deferred refocus, were it called
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card textarea")), true, "and the keys go back to the goal box the first of the two opened over");
+  await page.focus("#card textarea"); await page.keyboard.press("Escape");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");  // from the Goal button, which then disables
+  await page.evaluate(() => { document.querySelector("#card .goal").disabled = true }); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement === $("card")), true, "what had the keys is disabled now: the card takes them, not a dead body");
+  await page.evaluate(() => { document.querySelector("#card .goal").disabled = false });
+  // the sidebar hidden (⌘B) under the card: Esc can't go back to a row nobody sees, so the terminal gets the keys
+  await page.focus("#card .goal"); await page.keyboard.press("Meta+b"); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => cur.focus.box.contains(document.activeElement)), true, "Esc with the sidebar hidden goes to the terminal");
+  await page.keyboard.press("Meta+b");
+  // a menu that isn't the card's (a tab's, by ⇧F10): a dialog over it gives the keys back to that menu, not the terminal
+  await page.evaluate(() => new Promise(r => setTimeout(r)));  // the terminal's deferred refocus from the Esc above lands first
+  await page.focus("#tree .tm"); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#menu:not([hidden])");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/rv", error: "boom"})); await page.waitForSelector("#dlg:not([hidden])");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => $("dlg").hidden && $("menu").contains(document.activeElement)), true, "a dialog shut over a tab's menu: the keys back in that menu");
+  await page.keyboard.press("Escape");
+  // a later card the row didn't open (a host's, on hover) doesn't send the keys back to that old row
+  await page.evaluate(() => cur.focus.t.focus());
+  await page.locator("#tree .hchip").first().hover(); await page.waitForSelector("#card[data-kind=host]:not([hidden])");
+  await page.click("#card"); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => $("card").contains(document.activeElement)), false, "a host card has no actions: Tab isn't caught in it");
+  await page.keyboard.press("Escape");
+  assert.equal(await rv.evaluate(r => r === document.activeElement), false, "Esc on the host card: not to the old row");
+}, "?hosts=" + encodeURIComponent(JSON.stringify(["mini"])));  // a host chip to hover
+
 test("workspace card Connect: a new tab resumes the agent's session ID, or attaches its live Basement session", async page => {
   const row = n => page.locator(".ws", {hasText: n}).first(), open = async () => { await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
   const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "term-sidebar", main: false, agent: "done", ...x});
@@ -1473,7 +1585,21 @@ test("workspace card: facts, agent actions, inline goal, delete asks once (or ne
   await page.keyboard.press("Escape"); assert.equal((await posts(page, "tree")).pop().op, "info", "Escape deletes nothing");
   // clean: confirm with "Don't ask again", then the server refuses (dirty since), and that asks to force
   await del({dirty: 0, unpushed: 0});
-  await page.waitForSelector("#dlg:not([hidden]) .note"); await page.check("#dlg input[type=checkbox]"); await page.click("#dlg button.danger");
+  await page.waitForSelector("#dlg:not([hidden]) .note");
+  await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");  // a click beside it, then Tab: back to Cancel, never the checkbox whose ↵ submits Delete
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel", "Tab after a click beside Delete's dialog: its Cancel");
+  const inDlg = () => page.evaluate(() => [$("dlg").contains(document.activeElement), document.activeElement.textContent || document.activeElement.type]);
+  const walk = []; for (let i = 0; i < 4; i++) { await page.keyboard.press("Tab"); walk.push(await inDlg()) }
+  assert.ok(walk.every(([i]) => i) && walk.some(([, t]) => t === "Cancel"), `Tab wraps inside the dialog, round to Cancel again: ${JSON.stringify(walk)}`);
+  await page.focus("#dlg input[type=checkbox]"); await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.type), "checkbox", "slipped out from its checkbox: back to it");
+  await page.keyboard.press("Enter"); assert.equal((await posts(page, "tree")).pop().op, "info", "↵ on Delete's checkbox deletes nothing");
+  await page.focus("#dlg button.danger"); await page.evaluate(() => document.activeElement.blur()); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel", "slipped out from Delete: Tab goes back to Cancel, not Delete");
+  await page.focus("#dlg [data-esc]"); await page.evaluate(() => { const c = document.querySelector("#dlg [data-esc]"); c.disabled = true; c.blur() }); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement) && !document.activeElement.matches(".danger, :disabled")), true, "where it was is disabled now: Esc still lands in the dialog, never dead");
+  await page.evaluate(() => { document.querySelector("#dlg [data-esc]").disabled = false });
+  await page.check("#dlg input[type=checkbox]"); await page.click("#dlg button.danger"); await page.evaluate(() => new Promise(r => setTimeout(r)));  // the terminal's deferred refocus lands before the next dialog
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "rm", path: "/w/sidebar"});
   assert.equal((await lastSave(page)).noAskDel, true);
   await page.evaluate(() => term.tree({op: "rm", path: "/w/sidebar", risks: ["3 uncommitted files", "1 commit no remote has (the local branch keeps them)"]}));
@@ -1555,6 +1681,14 @@ test("new workspace: the branch is the goal's slug; a taken branch opens Advance
   await page.selectOption("#dlg select", "/w/widgets");
   await page.keyboard.type("Fix login");
   assert.match(await page.$eval("#dlg .note2", d => d.textContent), /^Creates fix-login in acme\/widgets from the default branch$/);
+  // the dialog holds Tab (issue 365's trap): past the closed Advanced to Create workspace and round, and ⌥Tab (WebKit's every-control Tab) too
+  const walk = []; for (let i = 0; i < 12; i++) { await page.keyboard.press(i % 3 ? "Tab" : "Alt+Tab"); walk.push(await page.evaluate(() => [...$("dlg").querySelectorAll("*")].indexOf(document.activeElement))) }
+  const pri = await page.evaluate(() => [...$("dlg").querySelectorAll("*")].indexOf($("dlg").querySelector("button.pri")));
+  assert.ok(walk.every((x, i) => x >= 0 && x !== walk[i - 1]) && walk.includes(pri), `every Tab moves on inside the dialog, Advanced closed: ${walk}`);
+  assert.ok(await page.evaluate(() => { const t = $("dlg").querySelector("textarea"), ev = new KeyboardEvent("keydown", {key: "Tab", isComposing: true, bubbles: true, cancelable: true});
+    t.focus(); t.dispatchEvent(ev); return !ev.defaultPrevented && document.activeElement === t }), "an IME's Tab mid-composition is its own: the trap leaves it be");
+  assert.ok(await page.evaluate(() => { const t = $("dlg").querySelector("textarea"), ev = new KeyboardEvent("keydown", {key: "Tab", keyCode: 229, bubbles: true, cancelable: true});
+    t.focus(); t.dispatchEvent(ev); return !ev.defaultPrevented }), "so is its committing Tab (keyCode 229, Safari's isComposing false)");
   await page.click("#dlg button.pri");
   assert.equal(await page.$eval("#dlg .err", d => d.textContent), "acme/widgets already has a workspace on fix-login");
   assert.equal(await page.$eval("#dlg details", d => d.open), true);
