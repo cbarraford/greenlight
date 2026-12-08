@@ -1843,6 +1843,70 @@ test("workspace card: the most urgent move on top, the rest under it, Terminal a
   await page.click("#card .also button:text-is('Fix CI')");
   assert.equal((await posts(page, "in")).pop().d, "claude -- $'fix ci'\r");
 });
+test("workspace card: a trees poll redraws its agent's pill, buttons and held moves; a quiet one leaves the DOM, focus and a half-typed goal alone (#363)", async page => {
+  const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "fx", path: "/w/fx", branch: "fx", main: false, agent: "done", state: "needs", puck: "fx",
+    mr: {ref: "!60", state: "opened"}, moves: [{kind: "threads", n: 2, prompt: "fix threads", own: false, repo: "greenlight"}, {kind: "ci", prompt: "fix ci", own: false, repo: "greenlight"}], ...x});
+  const poll = x => page.evaluate(t => term.workspaces({trees: [t]}), tree(x));
+  const look = () => page.$eval("#card", c => ({pill: c.querySelector(".hd .pill")?.textContent ?? null,
+    acts: [...c.querySelectorAll(".acts > button")].slice(0, 2).map(b => `${b.className}|${b.disabled}|${b.textContent.trim()}`),
+    move: [c.querySelector(".rv").className, c.querySelector(".rv .go").disabled, c.querySelector(".rv .go small").textContent],
+    also: [...c.querySelectorAll(".also button")].map(b => b.disabled)}));
+  const open = async () => { await page.locator(".ws", {hasText: "fx"}).first().click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
+  const asks = async () => (await posts(page, "tree")).filter(o => o.op === "info").length + (await posts(page, "suggest")).length;
+  await poll({}); await open();
+  const idle = {pill: "Agent done", acts: ["|false|Terminal", "pri|false|Claude"], move: ["rv bl", false, "Claude fixes and drafts replies; you OK the push"], also: [false]};
+  assert.deepEqual(await look(), idle);
+  const a0 = await asks();
+  // the agent starts while the card stays open: pill, agent button and moves all say so; the focused agent button hands focus to the card
+  await page.focus("#card .acts > :nth-child(2)");
+  await poll({agent: "working"});
+  assert.deepEqual(await look(), {pill: "Agent working", acts: ["|false|Terminal", "pri|true|Claude"], move: ["rv busy", true, "Unlocks when the agent stops"], also: [true]});
+  assert.equal(await page.$eval("#card .acts > :nth-child(2)", b => b.title), "Its agent is working");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "focus stays in the card");
+  // a poll that changes nothing: every part is the same node, and focus stays on the button you're on
+  await page.focus("#card .acts > :nth-child(1)");
+  await page.evaluate(() => { window.__k = [".hd", ".acts > :nth-child(1)", ".acts > :nth-child(2)", ".rv", ".rvp", ".also", ".conn"].map(s => document.querySelector("#card " + s)) });
+  await poll({agent: "working"});
+  assert.deepEqual(await page.evaluate(() => window.__k.map((n, i) => n === document.querySelector("#card " + [".hd", ".acts > :nth-child(1)", ".acts > :nth-child(2)", ".rv", ".rvp", ".also", ".conn"][i]))),
+    [true, true, true, true, true, true, true], "an unchanged poll leaves the card alone");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), "Terminal");
+  // it stops: everything comes back, and focus on a redrawn but enabled control follows it to its replacement
+  await page.focus("#card .rv .mn");
+  await poll({});
+  assert.deepEqual(await look(), idle);
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card .rv .mn")), true, "focus follows the redrawn move's menu");
+  assert.equal(await asks(), a0, "a poll asks no tree info and no suggestion");
+  // a half-typed goal and a shown prompt survive a poll that redraws the move; the new move's menu hides its own preview
+  await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Show the prompt')");
+  await page.click("#card .goal"); await page.keyboard.type("half a goal");
+  await poll({agent: "working"});
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.tagName, document.activeElement.value]), ["TEXTAREA", "half a goal"]);
+  assert.equal(await page.$eval("#card .rvp", d => d.hidden), false, "the prompt stays shown");
+  await page.keyboard.press("Escape");
+  await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Hide the prompt')");
+  assert.equal(await page.$eval("#card .rvp", d => d.hidden), true, "the redrawn menu drives the preview on screen");
+  // it waits on you with a terminal open: Answer becomes the primary
+  await page.evaluate(() => newTab("/w/fx")); await page.waitForTimeout(100); await open();
+  await poll({agent: "waiting"});
+  assert.deepEqual((await look()).acts, ["pri|false|Answer", "|true|Claude"]);
+  assert.equal((await look()).pill, "Agent waiting");
+  // it finishes: a real click on the agent button the poll re-enabled starts the default agent in a new tab
+  await poll({agent: "done"});
+  const n = await page.evaluate(() => tabs.length);
+  await page.click("#card .acts > :nth-child(2)");
+  assert.equal(await page.evaluate(() => tabs.length), n + 1, "a new tab");
+  assert.equal(await page.$eval("#card", c => c.hidden), true);
+  // a card opened by hover never takes focus from the terminal on a poll
+  const before = await page.evaluateHandle(() => document.activeElement);  // the new tab's terminal
+  await page.hover("#stage"); await page.locator(".ws", {hasText: "fx"}).first().hover(); await page.waitForSelector("#card:not([hidden])");
+  await poll({agent: "working"});
+  assert.equal(await page.$eval("#card .hd .pill", p => p.textContent), "Agent working");
+  assert.equal(await page.evaluate(b => document.activeElement === b, before), true, "the terminal keeps the keys");
+  // the default agent changes in Settings: its button names the new one, never the one the card opened with
+  await page.evaluate(t => term.workspaces({trees: [t], agents: ["codex"]}), tree({agent: "done"}));
+  assert.equal(await page.$eval("#card .acts > :nth-child(2)", b => b.textContent.trim()), "Codex");
+  assert.ok(await page.$("#card .acts > :nth-child(2) [data-icon=openai]"), "and its mark");
+});
 test("workspace card: Merge asks once more, then merges; the forge's refusal shows verbatim", async page => {
   const t = ok => ({trees: [{ade: "cmux", project: "octo/greenlight", name: "mg", path: "/w/mg", branch: "mg", main: false, agent: "done", state: "needs", puck: "mg",
     mr: {ref: "!61", state: "opened"}, moves: [{kind: "merge", how: "Squash", target: "main"}, {kind: "review", prompt: "rv", own: false, repo: "greenlight"}]}]});

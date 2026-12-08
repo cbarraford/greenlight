@@ -1967,15 +1967,35 @@ function connSync(ws, force){
   if (old) old.replaceWith(...cb ? [cb] : []); else if (cb) acts.append(cb);
   if (had) (cb && !cb.disabled ? cb : c).focus();
 }
-function wsMenu(e, ws, w){
-  clearTimeout(hoverT); if (e.hover) cardBack = null; else if (!$("card").contains(document.activeElement)) cardBack = document.activeElement;
+// the open card's agent-state parts redrawn from a trees poll: the pill, Answer/Terminal, the default agent's
+// button and the moves its run holds back. Each is swapped only when it changed, so a quiet poll leaves the DOM and focus alone.
+// ponytail: a move that comes or goes (moves, a stuck count) waits for a reopen; only ones on both sides are redrawn
+function cardSync(ws){
+  connSync(ws);
+  const c = $("card"), w = !c.hidden && c.dataset.kind === "ws" && cardWs === ws && wsInfo(ws); if (!w?.ade) return;
+  const f = wsMenu({}, ws, w, el("div")), ae = document.activeElement, q = s => [c.querySelector(s), f.querySelector(s)];
+  const diff = ([a, b]) => a && b && a.outerHTML !== b.outerHTML;
+  const swap = ([a, b]) => {
+    if (!a || !b) return;
+    const had = a.contains(ae), k = had && (a === ae ? b : ae.classList[0] && b.querySelector("." + ae.classList[0]));
+    a.replaceWith(b); if (had) (k && !k.disabled ? k : c).focus();
+  };
+  const rv = q(".rv"), pv = q(".rvp"); if (pv[0] && pv[1]) pv[1].hidden = pv[0].hidden;  // a shown prompt stays shown
+  if (diff(rv) || diff(pv)) { swap(rv); swap(pv) }  // the move's menu toggles its own preview: both go together
+  [".hd", ".acts > :nth-child(1)", ".acts > :nth-child(2)", ".also"].map(q).forEach(x => diff(x) && swap(x));  // pairs first: a swap moves b out of f
+  const [nx, fx] = q(".nx");
+  if (nx && fx && nx.dataset.busy !== fx.dataset.busy) { if (fx.dataset.busy) nx.dataset.busy = fx.dataset.busy; else delete nx.dataset.busy; drawNext() }
+}
+// into: build the card off screen for cardSync, with none of opening's side effects (no info or suggest asked)
+function wsMenu(e, ws, w, into){
+  if (!into) { clearTimeout(hoverT); if (e.hover) cardBack = null; else if (!$("card").contains(document.activeElement)) cardBack = document.activeElement }
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
   if (!ws || ws[0] === "@") return showMenu(e, [["New terminal here", "", () => newTab(ws)], ...hostOf(ws) === "local" ? [["Rename…", "", renameLocal]] : [], null, closeAll]);
   if (!w?.ade) return showMenu(e, [["New terminal here", "", () => newTab(ws)], ["Copy path", "", () => post({cmd: "copy", text: ws})], null, closeAll]);  // gone from every ADE
-  const c = $("card"), m = w.mr || {}, open = m.state === "opened", busy = ["working", "waiting"].includes(w.agent) && "Its agent is " + w.agent, n = wsTabs(ws).length;
+  const c = into || $("card"), m = w.mr || {}, open = m.state === "opened", busy = ["working", "waiting"].includes(w.agent) && "Its agent is " + w.agent, n = wsTabs(ws).length;
   const [k, label, glyph] = AGENT[w.agent] || [];
   const btn = (cls, html, fn, off) => { const b = el("button", cls, html); b.type = "button"; if (off) { b.disabled = true; b.title = off } b.onclick = fn; return b };
-  const act = fn => () => { c.hidden = true; fn() };
+  const act = fn => () => { $("card").hidden = true; fn() };
   const tag = (k, glyph, text, t = "") => `<span class="tag k-${k}" title="${t}">${g16(glyph)}${text}</span>`;
   const thN = Number(m.threads) | 0;
   const tags = [m.ref && tag(open ? (m.draft ? "dim" : "g") : m.state === "merged" ? "p" : "dim", G.mr, esc(m.ref) + (open ? "" : " " + esc(m.state || "")), esc(m.title || "")),
@@ -2000,7 +2020,7 @@ function wsMenu(e, ws, w){
   let g = goal(); c.append(g);
   if (tags.length) c.append(el("div", "tags", tags.join("")));
   const st = el("div", "st", stats(facts.get(ws))), mt = el("div", "meta", meta(w, facts.get(ws)));
-  const life = lifeEls(w), rec = life.filter(x => x.classList.contains("rec")), pr = el("div", "ports"); portsFill(pr, ws, facts.get(ws));
+  const life = into ? [] : lifeEls(w), rec = life.filter(x => x.classList.contains("rec")), pr = el("div", "ports"); portsFill(pr, ws, facts.get(ws));
   c.append(...rec);
   const acts = el("div", "acts");
   // waiting on you: the one primary goes to its agent to answer; otherwise it's a new default agent here
@@ -2054,9 +2074,10 @@ function wsMenu(e, ws, w){
       nx.dataset.pk = pk; if (busy) nx.dataset.busy = busy;
       top.push(nx);
     }
-    if (!(Date.now() - (sugg.get(pk)?.at || 0) < 60e3)) post({cmd: "suggest", name: pk});
+    if (!into && !(Date.now() - (sugg.get(pk)?.at || 0) < 60e3)) post({cmd: "suggest", name: pk});
   }
-  c.append(...top, acts, ...life.filter(x => !rec.includes(x)), st, ...mt.innerHTML ? [mt] : [], pr, ft); drawNext(); drawRec();
+  c.append(...top, acts, ...life.filter(x => !rec.includes(x)), st, ...mt.innerHTML ? [mt] : [], pr, ft); if (into) return c;
+  drawNext(); drawRec();
   c.dataset.kind = "ws"; c.setAttribute("aria-label", w.name); c.hidden = false; cardWs = ws; cardHost = null; cardHover = !!e.hover;
   const r = e.currentTarget?.getBoundingClientRect?.() || {right: e.clientX, top: e.clientY};
   c.style.left = (r.right + 8 + c.offsetWidth > innerWidth - 6 ? Math.max(6, innerWidth - c.offsetWidth - 6) : r.right + 8) + "px";
@@ -4144,7 +4165,7 @@ window.term = {
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);
     applyPaneEvents(o?.pane_events);
-    setTitle(); render(); if (!$("pal").hidden) palRender(); connSync(cardWs); autoRun() },
+    setTitle(); render(); if (!$("pal").hidden) palRender(); cardSync(cardWs); autoRun() },
   setHostMetrics: m => applyHostMetrics(m, true),
   palette: open => restored && palette(open),
   paletteSnapshot: () => restored ? paletteSnapshot() : null,
