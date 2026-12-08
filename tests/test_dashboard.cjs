@@ -2777,9 +2777,10 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
     const e = await edge();
     assert.equal(e.gap, 0, `${where}: flush with the footer's right padding`); assert.ok(e.before && e.n > 0, `${where}: everything else sits to its left`);
   }
+  const resize = async width => { await page.setViewportSize({width, height: 800}); await page.evaluate(() => footer()) };  // the resize handler's footer() waits 60 ms: settle it now
   await page.evaluate(() => closePage());
   for (const width of [1280, 640]) {
-    await page.setViewportSize({width, height: 800});
+    await resize(width);
     await page.click("#foot .um[data-id=pi]");
     const b = await page.$eval("#umpop", p => ({l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, b: p.offsetTop + p.offsetHeight, f: document.getElementById("foot").getBoundingClientRect().top}));  // its box, not mid-way through the grow-in
     assert.ok(b.l >= 8 && b.r <= width - 8 && b.b <= b.f, `${width}px: the popover stays inside the window, above the footer: ${JSON.stringify(b)}`);
@@ -2789,10 +2790,8 @@ test("usage meters sit at the footer's right edge, on the board and on a workspa
   // the orb (Swift sets --orb-w to 72px while it shows) sits at the window's bottom right, above the footer: a popover keeps clear of it
   await page.evaluate(() => document.documentElement.style.setProperty("--orb-w", "72px"));
   for (const width of [1280, 480]) {
-    await page.setViewportSize({width, height: 800});
-    for (const id of ["claude", "codex", "opencode", "pi"]) {
-      const m = await page.$eval(`#foot .um[data-id=${id}]`, b => { const r = b.getBoundingClientRect(); return {l: r.left, r: r.right, w: r.width} });
-      if (!m.w || m.r > width) continue;  // clipped off a narrow footer: nothing to click
+    await resize(width);
+    for (const id of ["claude", "codex", "opencode", "pi"]) {  // all four fit once the footer settles, at 480 too
       await page.click(`#foot .um[data-id=${id}]`);
       const b = await page.$eval("#umpop", (p, id) => { const r = document.querySelector(`#foot .um[data-id=${id}]`).getBoundingClientRect();  // the meter as it is now, beside the popover
         return {l: p.offsetLeft, r: p.offsetLeft + p.offsetWidth, o: getComputedStyle(p).transformOrigin, mid: (r.left + r.right) / 2} }, id);
