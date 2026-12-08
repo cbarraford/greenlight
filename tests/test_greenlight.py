@@ -866,6 +866,12 @@ with mock.patch.object(greenlight, "gl", side_effect=[
 ]):
     gl_mr = greenlight.mr_details("org-a/api", 9, "gitlab")
     assert gl_mr["_checks"] == [{"name": "e2e-suite", "stage": "test", "status": "success"}], gl_mr["_checks"]
+# my newest diff note gives the review prompt both the head I last reviewed and its merge-base with the target
+note = lambda at, head, base: {"author": {"username": greenlight.ME}, "created_at": at, "position": {"head_sha": head, "base_sha": base}}
+with mock.patch.object(greenlight, "gl", side_effect=[{"iid": 9, "state": "opened"}, {"approved_by": []}]), \
+        mock.patch.object(greenlight, "gl_all", return_value=[{"notes": [note("2026-01-02", "h2", "b2"), note("2026-01-01", "h1", "b1")]}]):
+    gl_mr = greenlight.mr_details("org-a/api", 9, "gitlab")
+    assert (gl_mr["_reviewed_sha"], gl_mr["_reviewed_base"]) == ("h2", "b2"), gl_mr
 # pre-MR signoff carries over even when local branch differs from remote source_branch, and handles empty branch cleanly
 assert greenlight.evaluate(wa, mr(source_branch="remote-rl", assignees=[], reviewers=[]), None)["step"] == "review_bot"
 empty_br = {"project": "org-a/api", "forge": "github", "goal": "No branch", "name": "nb", "branch": ""}

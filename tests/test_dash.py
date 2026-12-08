@@ -692,6 +692,8 @@ assert "abc123" in mv[0]["prompt"] and "none" in mv[0]["prompt"] and "{" not in 
 assert "stdlib-only Python" in mv[0]["prompt"] and "`app/dashboard.html`" in mv[0]["prompt"]  # the bundled lifecycle's rules and checklist, filled in
 gv = dash.settings("prompt-get", "greenlight/verify", "")
 assert not gv["own"] and "Drive (at the real user surface)" in gv["default"] and {"rules", "checklist", "goal", "project", "iid"} <= set(gv["vars"]), gv
+rv = dash.moves({**r, "mr": {**r["mr"], "reviewed_sha": "def456", "reviewed_base": "0ba5e"}})[0]["prompt"]  # a re-review: the base guards the narrow diff
+assert 'git merge-base --is-ancestor 0ba5e "$(git merge-base origin/main abc123)" && git diff "$(git merge-tree --write-tree def456 ' in rv, rv
 assert dash.moves({**r, "next": {"owner": "them", "step": "review"}}) == []
 assert dash.moves({**r, "mr": {**r["mr"], "state": "merged"}}) == []
 dash.settings("prompt-set", "greenlight/review", "Mine for {mr} at {sha}, last {last_review_sha}, {threads}.\n{default}")

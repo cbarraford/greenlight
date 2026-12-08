@@ -147,13 +147,24 @@ sh(fetch)
 out = sh(cmd)
 assert "RESOLVED BY HAND" in out and "main-only2.txt" not in out and "feature.txt" not in out, out
 
-# the reviewer prompt (dash.py fills it the same way): the same command, and it reads the same scope
+# the reviewer prompt (dash.py fills it the same way, the base from my last GitLab diff note): the same command, the same scope
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prompts", "review.md")) as fh:
-    text = re.sub(r"\{(\w+)\}", lambda m: {"last_review_sha": r4, "sha": r5, "target": "main"}.get(m[1], m[0]), fh.read())
-prompt_cmd = re.search(r"addressed: (git diff \"\$\(.+?\)\" \S+) \(", text)[1]
-assert cmd.endswith(" && " + prompt_cmd), (prompt_cmd, cmd)
+    review_md = fh.read()
+
+
+def prompt(last_base):
+    filled = {"last_review_sha": r4, "last_review_base": last_base, "sha": r5, "target": "main"}
+    text = re.sub(r"\{(\w+)\}", lambda m: filled.get(m[1], m[0]), review_md)
+    return text, re.search(r"addressed: (git merge-base --is-ancestor .+? \S+) \(", text)[1]
+
+
+text, prompt_cmd = prompt(base)
+assert prompt_cmd == cmd, (prompt_cmd, cmd)
 assert sh(prompt_cmd) == out
 assert f"If {r4} is {r5} (nothing pushed since)" in text  # the same head reads empty, so the prompt sends it to the whole diff
+# no base on record (a GitHub review carries none; dash.py fills "none"): the command fails, so the reviewer reads the whole diff
+p = subprocess.run(prompt("none")[1], shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the prompt's command
+assert p.returncode and not p.stdout, (p.returncode, p.stdout)
 
 # when a git step fails (the last head force-pushed away, no origin/<target>, the head not fetched) the command errors,
 # never exits 0 with an empty diff, nor the working tree's diff when the checkout is dirty
@@ -169,8 +180,10 @@ git("rm", "-qf", "dirty.txt")
 # unreviewed, so the command fails rather than hide them
 git("push", "-qf", "origin", f"{c0}:main")
 git("fetch", "-q", "origin")
-p = subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the brief's command after a rewind
-assert p.returncode and not p.stdout, (p.returncode, p.stdout)
+for after in (cmd, prompt_cmd):  # the brief's and the reviewer prompt's, which would otherwise hide main-only.txt
+    p = subprocess.run(after, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the command after a rewind
+    assert p.returncode and not p.stdout, (after, p.returncode, p.stdout)
+assert "main-only.txt" in sh("git diff origin/main...HEAD")  # it is in the PR now
 
 lifestage._file("reviewed", "octo/app#1").unlink()
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))
