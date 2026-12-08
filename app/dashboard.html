@@ -4917,11 +4917,11 @@ function settle(snap){  // after mc.update: the hexes whose fresh state has land
   if (Object.values(ui.acting).some(a => a.done)) rescanFor();  // a scan already running when it answered may predate it: one more
 }
 document.addEventListener("click", e => {  // on a board hex, stack or row: ⌘-click hands it to Chief (Full send), ⌘⌥-click puts it in the chat's context or takes it out
-  const el = e.metaKey && e.target.closest && e.target.closest("[data-dock]"), it = el && ui.dk[el.dataset.dock];
+  const el = e.metaKey && !e.shiftKey && !e.ctrlKey && e.target.closest && e.target.closest("[data-dock]"), it = el && ui.dk[el.dataset.dock];
   if (!it || el.contains(e.target.closest("a,button"))) return;  // a row's own button (Answer, the next step) keeps its click
   e.preventDefault(); e.stopPropagation();
-  if (e.detail > 1) return;  // a double-click's second: the first already sent it, and what's under the pointer now is a neighbour that slid in
   if (e.altKey) return dockToggle(it);
+  if (e.detail > 1) return;  // a double-click's second: the first already sent it, and what's under the pointer now is a neighbour that slid in
   const names = (it.members || [it]).map(p => p.name);  // a stack: every member, as a drop on the Full send box
   fullSend(names, true);
   note("Sent to Full send", `${it.members ? `${names.length} workspaces` : it.name}: Chief drives it to merge. Return it from Full send.`);
