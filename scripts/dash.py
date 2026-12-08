@@ -2493,6 +2493,7 @@ def tree_reset_attempts(path):
 
 
 MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
+MENU_KEY_RE = re.compile(r"\d")  # what an option click sends: its digit, nothing else
 
 
 def waiting_term(name, done_ok=False):
@@ -2811,6 +2812,8 @@ def answer(name, text, chat=False):
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
     opts = [] if ag.get("state") == "done" else menu(rd.get("tail") or [])  # at its prompt, a numbered list in its reply isn't a picker
     text = " ".join(_strip_ctrl(text).split())  # one line: a newline would submit half the answer
+    if ag.get("state") == "done" and not chat and MENU_KEY_RE.fullmatch(text):  # an option click on a picker answered since
+        return {"error": "its agent isn't showing that menu any more; answer it in words"}
     key = chat_key(opts) if chat else None
     if chat and opts and not key:  # a permission prompt, say: Esc would turn it down
         return {"error": "the agent is asking something else now; answer that first"}

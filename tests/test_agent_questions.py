@@ -147,6 +147,34 @@ def test_dashboard_keeps_a_reply_ask_until_the_agent_says_more():
         assert row == {"state": "done"}, live
 
 
+def test_a_long_reply_ask_holds_across_the_scan_and_dashboard_cuts():
+    said = "Verified it end to end. " * 140 + "\n\nShould I record it as pass, or fail first?"  # over 3000 chars, as 3 of 39 real ones were
+    live = said[-4000:]  # ade_basement's listing keeps 4000; greenlight's scan row keeps 3000 of that
+    with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.9, "provider": "haiku"}), \
+            mock.patch.object(greenlight, "remember_ask"):
+        ws = _ws(live[-3000:])
+        greenlight.agent_overlay(ws, {})
+    row = {"state": "done"}
+    dash.hold_reply(row, ws["agent"]["asking"], {"state": "done", "said": live})
+    assert row["state"] == "waiting" and row["asking"]["kind"] == "reply"
+
+
+def test_a_stale_option_click_never_types_into_a_done_agent():
+    ag = {"state": "done", "agentType": "claude", "said": ENDS_ON_ASK}
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": ["❯ "]})), \
+            mock.patch.object(greenlight, "orca") as orca, mock.patch.object(dash, "_note_answer"):
+        assert "menu" in dash.answer("a", "2")["error"]  # the picker was answered in its terminal; the page's click is stale
+        assert orca.call_count == 0
+        assert dash.answer("a", "record pass")["ok"]  # words still answer its reply
+    assert orca.call_args.args == ("terminal", "send", "--terminal", "%9", "--text", "record pass", "--enter")
+
+
+def test_a_numbered_list_in_a_done_reply_is_no_picker():
+    done = ["● 1. Ran the suite"] + [f"  {i}. another step of the reply" for i in range(2, 9)] + ["   detail row"] * 10 \
+        + [RULE, "❯ ", RULE, "  ? for shortcuts"]  # the reply's list (Linux lead glyph ●) above its empty input box
+    assert ade_basement.state("✳ Demo", done, "claude") == "done"
+
+
 def test_ask_user_and_answer_reach_a_done_agent_with_its_reply():
     ag = {"state": "done", "agentType": "claude", "said": ENDS_ON_ASK}
     with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": ["❯ "]})):
