@@ -1226,52 +1226,79 @@ def fs_members(home: Path) -> list[str]:
         return []
 
 
+def fs_wait(ui: uitest.UITestSession, home: Path, name: str, on: bool, how: str) -> None:
+    """fullsend.json holds `name` (on) or not, as the real dash.py fullsend left it after a click."""
+    end = time.monotonic() + 30
+    while (name in fs_members(home)) is not on and time.monotonic() < end:
+        time.sleep(0.3)
+    assert (name in fs_members(home)) is on, f"{how}: dash.py fullsend {'on' if on else 'off'} never landed"
+
+
+def board_shots(ui: uitest.UITestSession, shot_dir: Path, tag: str, still: str = "true") -> None:
+    """Light and dark shots of the dashboard; `still`: a predicate that must hold after each (a toast still up)."""
+    for look in ("light", "dark"):
+        ui.action("setAppearance", mode=look)
+        time.sleep(0.4)
+        shot = shot_dir / f"{tag}-{look}.png"
+        assert ui.screenshot(shot, window="dashboard")["ok"]
+        assert_png(shot)
+        assert ui.eval("dashboard", still)["result"] is True, f"{tag}-{look}: the shot missed what it's of"
+
+
+def fs_cmd_click(ui: uitest.UITestSession, home: Path, name: str, sel: str, tag: str, shot_dir: Path) -> None:
+    """A native ⌘-click on `sel` hands `name` to Chief: the toast, the real fullsend.json, nothing opened or docked; then back."""
+    toast = "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')"
+    assert ui.native_click("dashboard", sel, mods=("cmd",))["ok"]
+    ui.wait_for("dashboard", toast, timeout=5)
+    board_shots(ui, shot_dir, tag, still=f"Boolean({toast})")
+    fs_wait(ui, home, name, True, f"a native ⌘-click on {sel}")
+    assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in ui.state()["attached"], "⌘-click opened it or docked it"
+    rescan(ui)
+    ui.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)
+    assert ui.eval("dashboard", f"!document.querySelector({sel!r})")["result"] is True, "it came back on the next snapshot"
+    ui.eval("dashboard", f"(() => {{ fullSend([{name!r}], false); return true }})()")  # back to the board for the next check
+    fs_wait(ui, home, name, False, "giving it back")
+    rescan(ui)
+    ui.wait_for("dashboard", f"Boolean(document.querySelector({sel!r}))", timeout=30)
+
+
 def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> None:
     """#419 through real AppKit clicks with the modifier flags on the event: ⌘⌥ on a hex docks it in the main chat's context
-    (Core.attached) and again takes it out; ⌘ hands it to Chief: the real dash.py fullsend writes fullsend.json, the toast
-    says so, and the next snapshot keeps it off the board. Neither opens the workspace's page."""
+    (Core.attached) and again takes it out; ⌘ on a hex, then on a List row, hands it to Chief: the real dash.py fullsend
+    writes fullsend.json, the toast says so, and the next snapshot keeps it off the board. Neither opens the page.
+    Not driven natively: a stack hub (the fixture has none) and a double-click (nativeClick sends clickCount 1)."""
     home = Path(ui.ping()["greenlightHome"])
     name = ui.eval("dashboard", "document.querySelector('#main .cell[data-dock]').dataset.dock")["result"]
-    hexsel = f'#main .cell[data-dock="{name}"]'
+    hexsel, rowsel = f'#main .cell[data-dock="{name}"]', f'.lrow[data-dock="{name}"] .lmain'
     try:
         assert ui.native_click("dashboard", hexsel, mods=("cmd", "alt"))["ok"]
         wait_state(ui, lambda st: name in st["attached"], "a native ⌘⌥-click docks the hex in the chat's context")
         assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in fs_members(home), "⌘⌥-click opened it or sent it"
-        for look in ("light", "dark"):
-            ui.action("setAppearance", mode=look)
-            time.sleep(0.4)
-            shot = shot_dir / f"board-dock-cmd-alt-{look}.png"
-            assert ui.screenshot(shot, window="dashboard")["ok"]
-            assert_png(shot)
+        board_shots(ui, shot_dir, "board-dock-cmd-alt", still=f"Boolean(document.querySelector({hexsel!r} + '.indock'))")
         assert ui.native_click("dashboard", hexsel, mods=("cmd", "alt"))["ok"]
         wait_state(ui, lambda st: name not in st["attached"], "a second native ⌘⌥-click takes it out")
         print("ok  native ⌘⌥-click docks a hex into chat context and takes it out again, opening nothing")
 
-        assert ui.native_click("dashboard", hexsel, mods=("cmd",))["ok"]
-        ui.wait_for("dashboard", "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')", timeout=5)
-        for look in ("light", "dark"):
-            ui.action("setAppearance", mode=look)
-            time.sleep(0.4)
-            shot = shot_dir / f"board-fullsend-cmd-toast-{look}.png"
-            assert ui.screenshot(shot, window="dashboard")["ok"]
-            assert_png(shot)
-        end = time.monotonic() + 30
-        while name not in fs_members(home) and time.monotonic() < end:
-            time.sleep(0.3)
-        assert name in fs_members(home), "a native ⌘-click never reached dash.py fullsend on"
-        assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in ui.state()["attached"], "⌘-click opened it or docked it"
-        rescan(ui)
-        ui.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)
-        assert ui.eval("dashboard", f"!document.querySelector({hexsel!r})")["result"] is True, "the hex came back on the next snapshot"
-        print("ok  native ⌘-click hands a hex to Full send: fullsend.json has it, the toast says so, the next snapshot keeps it off the board")
+        fs_cmd_click(ui, home, name, hexsel, "board-fullsend-cmd-hex", shot_dir)
+        print("ok  native ⌘-click hands a hex to Full send: fullsend.json has it, the toast says so, the next snapshot keeps it off")
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
+        ui.wait_for("dashboard", f"Boolean(document.querySelector({rowsel!r}))", timeout=10)
+        fs_cmd_click(ui, home, name, rowsel, "board-fullsend-cmd-row", shot_dir)
+        print("ok  native ⌘-click on a List row hands it to Full send the same way")
+
+        assert ui.key("dashboard", "?")["ok"]
+        ui.wait_for("dashboard", "/⌘⌥-click/.test(document.querySelector('.kdlg')?.textContent || '')", timeout=5)
+        board_shots(ui, shot_dir, "board-keys-sheet", still="Boolean(document.querySelector('.kdlg'))")
+        assert ui.key("dashboard", "escape")["ok"]
+        print("ok  ? lists ⌘-click and ⌘⌥-click")
     finally:
-        ui.eval("dashboard", f"(() => {{ fullSend([{name!r}], false); return true }})()")
-        end = time.monotonic() + 30
-        while name in fs_members(home) and time.monotonic() < end:
-            time.sleep(0.3)
+        if name in fs_members(home):
+            ui.eval("dashboard", f"(() => {{ fullSend([{name!r}], false); return true }})()")
+            fs_wait(ui, home, name, False, "cleanup")
+        ui.eval("dashboard", "(() => { document.querySelector('.kdlg') && document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); return mc.paletteAction('view', 'overview') })()")
         ui.action("setAppearance", mode="system")
         rescan(ui)
-        ui.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+        ui.wait_for("dashboard", f"Boolean(document.querySelector({hexsel!r}))", timeout=30)
 
 
 def verify_composer_keeps_keys(ui1: uitest.UITestSession) -> None:
