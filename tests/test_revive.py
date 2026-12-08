@@ -77,11 +77,18 @@ def test_note_live_never_overwrites_a_newer_or_dead_server(home, monkeypatch):
     server[0] = 100
     ab._note_live(100, [], {}, {})
     assert json.loads(ab._revive_file().read_text()) == {"server": 100, "agents": {}}
-    # Newer server record already on disk: late scan from server 100 never overwrites it
+    # Newer server record already on disk: late scan from server 100 never overwrites it (server 200 runs now)
     live_agents = {"mc-aaaa0001": {"path": "/w", "harness": "claude"}}
     ab._save_json_0600(ab._revive_file(), {"server": 200, "agents": {}})
+    server[0] = 200
     ab._note_live(100, [], {}, {})  # a scan that listed the old server's panes, finishing late
     assert json.loads(ab._revive_file().read_text()) == {"server": 200, "agents": {}}
+    # The same record while server 100 runs: a clock that went back across a reboot. Recorded, never skipped for good
+    server[0] = 100
+    assert ab.revive() == 100  # nothing to revive: the record has no agents
+    ab._note_live(100, [], {}, {})
+    assert json.loads(ab._revive_file().read_text()) == {"server": 100, "agents": live_agents}
+    ab._save_json_0600(ab._revive_file(), {"server": 200, "agents": {}})
     ab._note_live(None, [], {}, {})  # no server: the last one's record stands
     assert json.loads(ab._revive_file().read_text())["server"] == 200
 
@@ -101,7 +108,7 @@ def test_revive_once_per_server_and_never_beside_an_agent(home, monkeypatch, tmp
     monkeypatch.setattr(ab, "_server_start", lambda: next(starts, 200))
     monkeypatch.setattr(ab, "panes", lambda cmd=False: [pane("mc-bbbb0001", str(w2), "codex"), pane("mc-tab0003xyz", str(w3), "-zsh", "%3")])
     spawned, events = [], []
-    monkeypatch.setattr(ab, "_spawn", lambda s, path, agent, argv, respawn=False: spawned.append((s, path, argv, respawn)))
+    monkeypatch.setattr(ab, "_spawn", lambda s, path, agent, argv, respawn=False, **k: spawned.append((s, path, argv, respawn)))
     monkeypatch.setattr(ab.diag, "event", lambda kind, **f: events.append(f["did"]))
     assert ab.revive() == 200
     assert spawned == [("mc-aaaa0001", str(w1 / "sub"), harness.revive("claude", str(w1 / "sub"), "sid-1"), False),  # where it ran
@@ -133,7 +140,7 @@ def test_revive_refreshes_last_agent_within_refresh_window_so_scan_sees_working(
     ab._save_json_0600(ab._revive_file(), {"server": 100, "agents": {s: {"path": str(w), "cwd": str(w), "harness": "codex"}}})
     spawned = []
     monkeypatch.setattr(ab, "_server_start", lambda: 200)
-    monkeypatch.setattr(ab, "_spawn", lambda sess, path, agent, argv, respawn=False: spawned.append((sess, path, agent)))
+    monkeypatch.setattr(ab, "_spawn", lambda sess, path, agent, argv, respawn=False, **k: spawned.append((sess, path, agent)))
     # Before spawn, no panes exist; right after spawn, the pane is still running its startup shell (`zsh`)
     monkeypatch.setattr(ab, "panes", lambda cmd=False: [pane(s, str(w), "zsh")] if spawned else [])
     monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
@@ -173,7 +180,7 @@ def test_revive_aborts_before_spawn_when_home_cannot_write(home, monkeypatch, tm
     ab.REPOS.write_text(json.dumps([str(w)]))
     s = "mc-aaaa0001"
     saved = {"server": 100, "agents": {s: {"path": str(w), "cwd": str(w), "harness": "claude"}}}
-    (home / ".revive.lock").write_text("")  # already exists once _note_live ran
+    (ab._revive_file().with_name(ab._revive_file().name + ".lock")).write_text("")  # already exists once _note_live ran
     ab._write_json_0600(ab._revive_file(), saved)
     spawned = []
     monkeypatch.setattr(ab, "_server_start", lambda: 200)
@@ -258,7 +265,7 @@ def test_worktrees_mid_scan_server_death_preserves_revive_record(home, monkeypat
 
     # Next scan on server 200 revives the preserved agent
     spawned = []
-    monkeypatch.setattr(ab, "_spawn", lambda sess, path, agent, argv, respawn=False: spawned.append((sess, respawn)))
+    monkeypatch.setattr(ab, "_spawn", lambda sess, path, agent, argv, respawn=False, **k: spawned.append((sess, respawn)))
     monkeypatch.setattr(ab, "panes", lambda cmd=False: [pane(s, str(w), "zsh")])
     ab.worktrees()
     assert spawned == [(s, True)]
@@ -363,7 +370,7 @@ def test_real_tmux_mid_scan_death_and_readonly_home(home, monkeypatch, tmp_path)
         ab.worktrees()
         recorded = json.loads(ab._revive_file().read_text())
         assert recorded["agents"] == {s: {"path": str(w), "cwd": str(w), "harness": "claude"}}
-        assert (home / ".revive.lock").exists()
+        assert (ab._revive_file().with_name(ab._revive_file().name + ".lock")).exists()
 
         # Kill the real tmux server mid-scan right before panes() runs
         orig_panes = ab.panes
@@ -396,3 +403,92 @@ def test_real_tmux_mid_scan_death_and_readonly_home(home, monkeypatch, tmp_path)
         assert [p["session"] for p in ab.panes()] == [s]
     finally:
         kill()
+
+
+def test_revive_rechecks_the_tab_right_before_spawning(home, monkeypatch, tmp_path):
+    """The reopened tab is checked again just before respawn-pane -k: you may have started using it during the earlier
+    agents' process checks, and the scan's snapshot still shows its bare shell."""
+    s = "mc-aaaa0001"
+    ab._save_json_0600(ab._revive_file(), {"server": 100, "agents": {s: {"path": str(tmp_path), "harness": "claude"}}})
+    monkeypatch.setattr(ab, "_server_start", lambda: 200)
+    calls = []
+
+    def panes(cmd=False):  # revive()'s snapshot: a bare shell; every later read: you typed `vim notes` in it
+        calls.append(1)
+        return [pane(s, str(tmp_path), "-zsh" if len(calls) == 1 else "vim")]
+
+    monkeypatch.setattr(ab, "panes", panes)
+    monkeypatch.setattr(ab, "_spawn", lambda *a, **k: pytest.fail("respawned over the tab you started using"))
+    events = []
+    monkeypatch.setattr(ab.diag, "event", lambda kind, **f: events.append(f["did"]))
+    ab.revive()
+    assert events == ["busy"] and len(calls) >= 2
+
+
+def test_revive_takes_the_tab_the_app_reopened_mid_revive(home, monkeypatch, tmp_path):
+    """The app's `new-session -A` takes the name between revive's checks and its new-session: tmux says duplicate session,
+    and the agent goes into that bare shell instead of being lost with did=fail."""
+    s = "mc-aaaa0001"
+    ab._save_json_0600(ab._revive_file(), {"server": 100, "agents": {s: {"path": str(tmp_path), "harness": "claude"}}})
+    monkeypatch.setattr(ab, "_server_start", lambda: 200)
+    app_tab = []
+    monkeypatch.setattr(ab, "panes", lambda cmd=False: [pane(s, str(tmp_path), "zsh")] if app_tab else [])
+    spawned = []
+
+    def spawn(sess, path, agent, argv, respawn=False, env_path=None):
+        if not respawn and not spawned:
+            app_tab.append(1)  # the app won the race
+            spawned.append(("new", sess))
+            raise RuntimeError(f"tmux new-session: duplicate session: {sess}")
+        spawned.append(("respawn" if respawn else "new", sess))
+
+    monkeypatch.setattr(ab, "_spawn", spawn)
+    events = []
+    monkeypatch.setattr(ab.diag, "event", lambda kind, **f: events.append(f["did"]))
+    ab.revive()
+    assert spawned == [("new", s), ("respawn", s)] and events == ["respawn"]
+
+
+def test_revive_resumes_one_continue_per_folder_and_harness(home, monkeypatch, tmp_path):
+    """Two codex agents in one worktree have no session id: both would run `codex resume --last` and land on the same
+    conversation. Only the one last_agent saw last comes back (did=dup for the other); Claudes with ids all come back."""
+    w = tmp_path.resolve()
+    ab._save_json_0600(ab._revive_file(), {"server": 100, "agents": {
+        "mc-aaaa0001": {"path": str(w), "harness": "codex"},  # an older worker, idle
+        "mc-aaaa0002": {"path": str(w), "cwd": str(w), "harness": "codex"},  # the newest one
+        "mc-aaaa0003": {"path": str(w), "harness": "claude", "sid": "sid-3"},
+        "mc-aaaa0004": {"path": str(w), "harness": "claude", "sid": "sid-4"}}})
+    ab.last_agent.note({str(w): ("codex", "mc-aaaa0002", int(time.time() * 1000))}, force=True)
+    monkeypatch.setattr(ab, "_server_start", lambda: 200)
+    monkeypatch.setattr(ab, "panes", lambda cmd=False: [])
+    spawned, events = [], []
+    monkeypatch.setattr(ab, "_spawn", lambda sess, path, agent, argv, respawn=False, **k: spawned.append(sess))
+    monkeypatch.setattr(ab.diag, "event", lambda kind, **f: events.append((f["did"], f.get("harness"))))
+    ab.revive()
+    assert spawned == ["mc-aaaa0002", "mc-aaaa0003", "mc-aaaa0004"]
+    assert sorted(events) == [("dup", "codex"), ("start", "claude"), ("start", "claude"), ("start", "codex")]
+
+
+def test_spawn_takes_the_worktrees_isolation_env_from_a_subfolder(home, monkeypatch, tmp_path):
+    """An agent revived in a folder inside its worktree runs there, with the worktree's isolation env (keyed by the
+    worktree, not the folder)."""
+    import web_env
+
+    w = tmp_path.resolve()
+    (w / "sub").mkdir()
+    asked, argv = [], []
+    monkeypatch.setattr(web_env, "workspace_env", lambda p: asked.append(p) or {"GREENLIGHT_WEB_PORT": "4100"})
+    monkeypatch.setattr(ab, "tmux", lambda *a: argv.append(a) or "")
+    ab._spawn("mc-aaaa0001", str(w / "sub"), "claude", ["claude"], respawn=True, env_path=str(w))
+    assert asked == [str(w)]
+    assert argv[-1][:5] == ("respawn-pane", "-k", "-t", "=mc-aaaa0001:", "-c") and argv[-1][5] == str(w / "sub")
+    assert "GREENLIGHT_WEB_PORT=4100" in argv[-1]
+
+
+def test_tmux_read_racing_a_dying_server_is_no_server(monkeypatch):
+    """A list-panes that lands while the server exits ("server exited unexpectedly") reads as no server, like "no server
+    running", so a scan racing a crash lists nothing instead of failing; a write still raises."""
+    monkeypatch.setattr(ab.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "server exited unexpectedly\n"))
+    assert ab.tmux("list-panes", "-a") == ""
+    with pytest.raises(RuntimeError, match="server exited"):
+        ab.tmux("kill-session", "-t", "x")
