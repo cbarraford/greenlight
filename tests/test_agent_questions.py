@@ -158,6 +158,16 @@ def test_dashboard_keeps_a_reply_ask_until_the_agent_says_more():
         assert row == {"state": "done"}, live
 
 
+def test_a_reply_ask_holds_while_only_its_background_shells_run():
+    reply = {"agent": "claude", "kind": "reply", "text": "Record it as pass?", "cmd": "", "said_h": ade_common.said_hash(ENDS_ON_ASK)}
+    row, w = {"state": "waiting", "out_at": 5, "asking": reply}, {"lastOutputAt": 5}
+    live = {"state": "working", "shells": True, "said": ENDS_ON_ASK}  # its turn ended on the ask, a background shell still runs
+    row["state"] = dash.live_state(row, live, w)  # as dash.snapshot applies them
+    dash.live_asking(row, live)
+    dash.hold_reply(row, reply, live)
+    assert row == {"state": "waiting", "out_at": 5, "asking": reply}  # waiting with its question, not a bare "waiting"
+
+
 def test_a_long_reply_ask_holds_across_the_scan_and_dashboard_cuts():
     said = "Verified it end to end. " * 140 + "\n\nShould I record it as pass, or fail first?"  # over 3000 chars, as 3 of 39 real ones were
     live = said[-4000:]  # ade_basement's listing keeps 4000; greenlight's scan row keeps 3000 of that

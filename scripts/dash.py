@@ -773,8 +773,9 @@ def live_asking(row_agent, ag):
 
 def hold_reply(row_agent, reply, ag):
     """The scan's reply ask (greenlight.reply_ask: a turn that ended on a question for you) onto the row while the live agent
-    still sits on that same reply; it said more since, or works again: the ask is gone."""
-    if reply and ag and ag.get("state") == "done" and reply.get("said_h") == ade_common.said_hash(ag.get("said")):
+    still sits on that same reply (only its own background shells may run: live_state holds those); it said more since, or
+    works again: the ask is gone."""
+    if reply and ag and (ag.get("state") == "done" or ag.get("shells")) and reply.get("said_h") == ade_common.said_hash(ag.get("said")):
         row_agent.update(state="waiting", asking=reply)
 
 
