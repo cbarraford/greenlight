@@ -190,7 +190,8 @@ def ask_hook(name):
     --claude-stop-ask), so the app can answer it. Interactive launches only: headless runs (chat.py) have no such tool."""
     if name != "claude":
         return []
-    cmd = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--claude-stop-ask"])
+    # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
+    cmd = shlex.join(["python3", str(Path(__file__).resolve().parent / "agent_hook.py"), "--claude-stop-ask"]) + " || true"
     return ["--settings", json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd}]}]}})]
 
 

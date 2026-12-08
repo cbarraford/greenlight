@@ -101,7 +101,7 @@ def _brief_rules(doc):
         lines.append("- iterate with targeted tests, then run final lint/codegen/test suites concurrently before pushing to get CI green;")
     if not keys or "ready" in keys:
         lines.append("- keep drafts as drafts;")
-    lines += ["- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first), never in plain text, then stop; don't guess;",
+    lines += ["- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool (agy: ask_question; 2-4 options, your recommendation first) and act on my answer, never in plain text (an agent with neither tool: ask in plain text as your last message); don't guess;",
               "- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running `audit.py gate push --execute`;",
               "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh worker when new events arrive)."]
     return "\n".join(lines)

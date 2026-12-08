@@ -139,6 +139,8 @@ def test_claude_stop_ask_sends_plain_text_questions_back_once():
     assert ask("It's your call.")["decision"] == "block"
     assert ask("Why did it fail? A race.\n\nFixed and pushed.") == {}  # the question isn't the last paragraph
     assert ask("Pushed: https://x.test/pr?id=3 and `a?b`.\n\n```\nwhat?\n```") == {}  # URLs and code aren't questions
+    assert ask("Want me to merge [#5](https://x.test/pull/5)?")["decision"] == "block"  # a "?" ending a URL is still the question
+    assert ask("Done.\n\nShould I push?\n\n(Tests: 412 passed.)")["decision"] == "block"  # a note after the ask
     assert ask("Should I?", stop_hook_active=True) == {}  # once: never loops
     assert ask("") == {} and agent_hook.handle_claude_stop_ask({}) == {}
     with mock.patch.object(agent_hook, "_read_payload", return_value={"last_assistant_message": "OK?"}), \

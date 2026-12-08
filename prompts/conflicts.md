@@ -4,7 +4,7 @@ Fix the merge conflicts on {mr} ({url}), {branch} → {target}. Follow this repo
 
 2. Rebase onto origin/{target}. Merge instead if this repo's rules say so.
 
-3. For each conflict, read both sides and the {target} commits that touched it (git log origin/{target} -- <file>). Keep both intents. If they can't both hold, ask me with the AskUserQuestion tool and stop; don't pick one.
+3. For each conflict, read both sides and the {target} commits that touched it (git log origin/{target} -- <file>). Keep both intents. If they can't both hold, ask me with the AskUserQuestion tool (in plain text if you don't have it) and follow my answer; don't pick one.
 
 4. Generated files and lockfiles: regenerate them, don't hand-merge (for iOS repos with `project.yml` or `Project.swift`, regenerate `.xcodeproj` with `ios.py bootstrap --force` instead of hand-merging `project.pbxproj`).
 
