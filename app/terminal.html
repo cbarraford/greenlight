@@ -3455,12 +3455,12 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘F / ⌘E find (⌘G / ⌘⇧G next / previous while it's open), ⌘Home / End / PgUp / PgDn scroll, ⌘← / → / ⌫ line start / end / kill,
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
-  const mod = e.metaKey || e.ctrlKey || e.altKey;
-  if (!mod && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
-  if (e.key === "Tab" && !mod && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
-    || !cardHover && $("dlg").hidden && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
+  const mod = e.metaKey || e.ctrlKey || e.altKey, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
+  if (!mod && !dlg && !$("menu").hidden && $("menu").contains(document.activeElement) && ["Tab", "ArrowDown", "ArrowUp"].includes(e.key)) return cycleKeys($("menu"), e, e.key === "ArrowUp" || e.key === "Tab" && e.shiftKey);
+  if (e.key === "Tab" && !mod && !dlg && !$("card").hidden && cardWs && ($("card").contains(document.activeElement)  // a used card's actions that
+    || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cycleKeys($("card"), e, e.shiftKey);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
-  if (e.key === "Escape" && (!$("menu").hidden || !$("card").hidden)) {
+  if (e.key === "Escape" && !dlg && (!$("menu").hidden || !$("card").hidden)) {
     e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT);
     const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
     // the keys go back where they were: to the card button that opened its menu, to the sidebar row that opened the card, else the terminal
