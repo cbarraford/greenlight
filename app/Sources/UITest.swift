@@ -414,6 +414,11 @@ final class UITestServer {
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
+            case "floorBar":  // --window W --to greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
+                guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
+                else { return done(["ok": false, "error": "no floor bar"]) }
+                go(req["to"] as? String ?? "basement")
+                done(["ok": true])
             case "toggleChat":
                 app.setChat(hidden: !app.chatHidden)
                 done(["ok": true, "chatShown": app.chatShown])

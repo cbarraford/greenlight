@@ -156,6 +156,16 @@ def main():
         assert shown(ui, "dashboard") == both, "opening L1 windows changed the main one"
         st = l1(ui)
         assert other(st, a)["chip"] == "Auth" and other(st, b)["chip"] == "Metrics" and st["main"]["chip"] == "All projects", st
+
+        # down from L1 a's floor bar, then up from the Basement's: back to a, not to the main Center
+        assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="the Basement")
+        assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+        def back_on_a():
+            return other(l1(ui), a)["visible"] and not ui.state()["windows"]["terminal"]["visible"]
+        wait(back_on_a, what="L1 a back in front, the Basement aside")
+        print("ok  up from a Basement entered from L1 a goes back to a")
+        assert ui.action("floor", to="center")["ok"]
         assert other(st, a)["title"].endswith("· Auth") and other(st, b)["title"].endswith("· Metrics"), st
         assert other(st, a)["scope"] and other(st, b)["scope"] and other(st, a)["scope"] != other(st, b)["scope"], "each Chief has its own scope"
         for t, name in (("dashboard", "l1-main.png"), (f"l1:{a}", "l1-auth.png"), (f"l1:{b}", "l1-metrics.png")):

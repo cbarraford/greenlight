@@ -1015,6 +1015,11 @@ with mock.patch.object(dash, "live_agents", return_value={}), mock.patch.object(
      mock.patch.object(dash, "trees_payload", side_effect=RuntimeError("tmux gone")), mock.patch.object(dash, "oops") as _oops4:
     assert dash._frame(True) == {"pucks": []} and _oops4.call_count == 1  # Center's frame still goes out
 print("one feed ok")
+with mock.patch.object(dash, "ades", return_value=("native",)), mock.patch.object(dash, "mark_external"):
+    _rows = dash.trees([], {"native": [{**_wt, "branch": "refs/heads/one", "agents": [], "comment": "later (parked)"},
+                                       {**_wt, "path": "/w/two", "displayName": "two", "branch": "refs/heads/two", "agents": [], "comment": "ship it"}]})
+assert [r.get("parked") for r in _rows] == [True, None], _rows  # the sidebar's Parked: Center's `hidden`
+print("trees parked ok")
 
 # per-repo qualified lifecycles (org/repo) and pre-merge / pre-MR custom signoff moves
 _org = dash.settings("lifecycle-set", "team-a/shared", json.dumps({
