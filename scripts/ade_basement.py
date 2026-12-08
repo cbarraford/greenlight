@@ -47,6 +47,7 @@ TMUX_SOCKET = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
 
 
 READS = ("list-panes", "capture-pane", "display-message")
+_NO_SERVER_MSGS = ("no server running", "error connecting", "server exited unexpectedly")  # the last: a read racing its death
 _TARGET_GONE_RE = re.compile(r"can't find (?:pane|session|window)\b|session not found\b", re.I)
 
 
@@ -57,6 +58,14 @@ class TargetGone(RuntimeError):
 def is_target_gone(exc):
     """True when exc is a tmux read failure for a pane, window, or session that vanished."""
     return isinstance(exc, TargetGone) or bool(_TARGET_GONE_RE.search(str(exc)))
+
+
+def _is_untargeted_read(args):
+    return bool(
+        args
+        and args[0] in ("list-panes", "display-message")
+        and not any(a == "-t" or a.startswith("-t") for a in args[1:])
+    )
 
 
 def tmux_bin():
@@ -87,11 +96,11 @@ def tmux(*args):
         detail = f": {e.strerror}" if e.strerror else ""
         raise RuntimeError(f"tmux at {exe} can't run ({type(e).__name__}){detail}: check bins.tmux in config.json") from None
     if p.returncode:
-        gone = ("no server running", "error connecting", "server exited unexpectedly")  # the last: a read racing its death
-        if args and args[0] in READS and any(g in p.stderr for g in gone):
+        no_server = any(g in p.stderr for g in _NO_SERVER_MSGS)
+        if _is_untargeted_read(args) and no_server:
             return ""
         msg = f"tmux {args[0]}: {p.stderr.strip()[:300]}"
-        if args and args[0] in READS and _TARGET_GONE_RE.search(p.stderr):
+        if args and args[0] in READS and (no_server or _TARGET_GONE_RE.search(p.stderr)):
             raise TargetGone(msg)
         raise RuntimeError(msg)
     return p.stdout
@@ -689,6 +698,7 @@ def worktrees():
     kept: dict[str, int] = {}
     working: dict[str, tuple[int, list[dict]]] = {}
     seen_runs: dict[str, tuple[str, int, list[dict]]] = {}
+    gone_handles: set[str] = set()
     for path in dict.fromkeys(paths):
         mine = owned.get(path, [])
         live_mine = []
@@ -696,6 +706,7 @@ def worktrees():
         for p in mine:
             detected, det_s, ask, shells, gone = _pane_agent_status(p, path, recs, now_ms)
             if gone:
+                gone_handles.add(p["handle"])
                 continue
             live_mine.append(p)
             osc_st, osc_app, _ = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
@@ -729,7 +740,7 @@ def worktrees():
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     with contextlib.suppress(OSError):
-        _note_live(start, ps, pm, recs)
+        _note_live(start, [p for p in ps if p["handle"] not in gone_handles], pm, recs)
     return out
 
 

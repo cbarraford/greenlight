@@ -1085,13 +1085,25 @@ def test_question_over_background_shells_keeps_its_answer_through_the_dashboard(
 
 
 def test_basement_tmux_target_gone_classification():
-    """Missing pane/session/window on READS raises TargetGone (a RuntimeError subclass); other errors stay plain RuntimeError."""
+    """Missing pane/session/window (and no-server on targeted reads) raises TargetGone; untargeted list-panes returns ''."""
     for stderr in ("can't find pane: %99", "can't find session: mc-gone", "can't find window: 3", "session not found: mc-gone"):
         err = subprocess.CompletedProcess(["tmux"], 1, stdout="", stderr=stderr)
         with mock.patch.object(ade_basement.subprocess, "run", return_value=err):
             with pytest.raises(ade_basement.TargetGone):
                 ade_basement.tmux("capture-pane", "-p", "-t", "%99")
             assert ade_basement.screen("%99") is None
+            with pytest.raises(RuntimeError) as exc_info:
+                ade_basement.tmux("send-keys", "-t", "%99", "hi")
+            assert type(exc_info.value) is RuntimeError
+    for stderr in ("no server running on /tmp/tmux", "error connecting to /tmp/tmux"):
+        no_srv = subprocess.CompletedProcess(["tmux"], 1, stdout="", stderr=stderr)
+        with mock.patch.object(ade_basement.subprocess, "run", return_value=no_srv):
+            assert ade_basement.tmux("list-panes", "-a") == ""
+            assert ade_basement.screen("%99") is None
+            for targeted in (("capture-pane", "-p", "-t", "%99"), ("display-message", "-p", "-t", "=mc-x:", "#{pane_id}"),
+                             ("list-panes", "-t", "=mc-x"), ("list-panes", "-t=mc-x")):
+                with pytest.raises(ade_basement.TargetGone):
+                    ade_basement.tmux(*targeted)
             with pytest.raises(RuntimeError) as exc_info:
                 ade_basement.tmux("send-keys", "-t", "%99", "hi")
             assert type(exc_info.value) is RuntimeError
@@ -1113,6 +1125,7 @@ def test_basement_vanished_pane_mid_scan_and_turn_real_tmux(tmp_path):
     import dash
     import decide
     import osc
+    import pane
 
     tmux_bin = shutil.which("tmux")
     if not tmux_bin:
@@ -1180,8 +1193,20 @@ def test_basement_vanished_pane_mid_scan_and_turn_real_tmux(tmp_path):
             assert json.loads(buf.getvalue()) == {"session": "mc-dead", "state": "gone", "prob": 1.0}
             assert m_oops.call_count == 0
 
-            # Closing the last session shuts down the tmux server (no server running): turn() still reports gone cleanly
+            # Closing the last session shuts down the tmux server (no server running): every targeted read treats it as gone/fail-closed
             assert run_tmux("kill-session", "-t", "=mc-live").returncode == 0
+            assert ade_basement.screen(live_id) is None
+            with pytest.raises(ade_basement.TargetGone):
+                ade_basement.read(live_id, 60)
             assert dash.turn("mc-live") == {"state": "gone", "prob": 1.0}
+            last_stale = [{"handle": live_id, "session": "mc-live", "cwd": wt_s, "title": "✳ Idle", "at": "1700000015", "cmd": "claude", "created": "1700000000"}]
+            with mock.patch.object(ade_basement, "panes", return_value=last_stale):
+                wts_after = ade_basement.worktrees()
+                assert len(wts_after) == 1 and wts_after[0]["agents"] == [] and wts_after[0]["lastOutputAt"] is None
+                assert ade_basement.pane_states() == {}
+                assert pane.list_panes(home=tmp_path) == []
+                assert pane.wait_pane("mc-live", want="done", timeout=1, interval=0.05, home=tmp_path) == {"matched": False, "reason": "missing", "state": "missing"}
+        with mock.patch.object(ade_basement, "TMUX_SOCKET", sock):
+            assert ade_basement.panes() == []
     finally:
         run_tmux("kill-server")

@@ -1108,6 +1108,8 @@ test("alerts: greenlight's reading names how the turn ended; no answer falls bac
   }
   let ask = await end(); await page.evaluate(s => term.turn({session: s, state: "working", prob: 0.8}), ask.session);
   assert.equal(await badge(), "", "still working on screen: no ping");
+  ask = await end(); await page.evaluate(s => term.turn({session: s, state: "gone", prob: 1.0}), ask.session);
+  assert.equal(await badge(), "", "vanished session: no ping");
   ask = await end(); await feed("✶ Skedaddling… (4s)\r\n"); await page.waitForTimeout(700);
   await page.evaluate(s => term.turn({session: s, state: "finished", prob: 0.8}), ask.session);
   assert.equal(await badge(), "", "an answer for a pane that went back to work is dropped");

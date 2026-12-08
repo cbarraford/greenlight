@@ -222,7 +222,11 @@ def test_ade_basement_uses_osc7501_sidecar():
             {"handle": "%9", "session": "mc-9999", "cwd": "/tmp", "title": "zsh", "at": str(int(time.time())), "cmd": "opencode"},
             {"handle": "%10", "session": "mc-shell", "cwd": "/tmp", "title": "zsh", "at": str(int(time.time())), "cmd": "zsh"},
         ]
-        with mock.patch.object(ade_basement, "HOME", home), mock.patch.object(ade_basement, "panes", return_value=fake_panes):
+        with (
+            mock.patch.object(ade_basement, "HOME", home),
+            mock.patch.object(ade_basement, "panes", return_value=fake_panes),
+            mock.patch.object(ade_basement, "screen", return_value=[]),
+        ):
             ps = ade_basement.pane_states()
         assert "mc-9999" in ps
         assert ps["mc-9999"]["state"] == "waiting"

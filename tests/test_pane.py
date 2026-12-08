@@ -63,7 +63,7 @@ def test_list_panes_and_osc7501():
         ]
         with (
             mock.patch.object(ade_basement, "panes", return_value=fake_panes),
-            mock.patch.dict(os.environ, {"GREENLIGHT_SESSION": "mc-aa11"}),
+            mock.patch.dict(os.environ, {"GREENLIGHT_HOME": str(home), "GREENLIGHT_SESSION": "mc-aa11"}),
         ):
             rows = pane.list_panes(home=home)
             assert len(rows) == 2
@@ -242,6 +242,26 @@ def test_vanished_pane_mid_read():
             assert wdone == {"matched": False, "reason": "missing", "state": "missing"}
             wpat = pane.wait_pane("mc-gone", want="pattern", pattern="ok", timeout=1, interval=0.05, home=home)
             assert wpat == {"matched": False, "reason": "missing", "state": "missing"}
+
+        def bad_tmux(*args: str) -> str:
+            if args[:1] == ("capture-pane",):
+                raise RuntimeError("tmux capture-pane: unknown flag -Z")
+            return ""
+
+        with (
+            mock.patch.object(ade_basement, "panes", return_value=fake_panes),
+            mock.patch.object(ade_basement, "tmux", side_effect=bad_tmux),
+        ):
+            for call in (
+                lambda: pane.list_panes(home=home),
+                lambda: pane.wait_pane("mc-gone", want="done", timeout=1, interval=0.05, home=home),
+                lambda: pane.wait_pane("mc-gone", want="pattern", pattern="ok", timeout=1, interval=0.05, home=home),
+            ):
+                try:
+                    call()
+                    raise AssertionError("expected non-missing tmux error to propagate")
+                except RuntimeError as exc:
+                    assert "unknown flag" in str(exc)
 
 
 if __name__ == "__main__":
