@@ -606,3 +606,32 @@ def test_doctor_driver_flags_no_driver_overdue_microticks_and_stray_uitest_apps(
     out.clear()
     diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), {}, now=1400.0)
     assert not {"tick_driver", "stray_uitest_apps"} & {c["check"] for c in out}  # no process list: no verdict
+
+
+def test_doctor_flags_a_tmux_server_near_its_open_file_limit(diag_env, monkeypatch):
+    """Out of descriptors, the tmux server drops every new client: scans and the dashboard fail with \x27server exited
+    unexpectedly\x27 while the server looks alive (2026-12-07). Doctor names it before that."""
+    import tmux_server  # noqa: PLC0415
+
+    monkeypatch.setattr(diag.sys, "platform", "darwin")
+    monkeypatch.setattr(tmux_server, "status", lambda: {"running": True, "pid": 9, "launchd": True})
+    for n, ok in ((250, False), (120, True)):
+        monkeypatch.setattr(tmux_server, "fds", lambda pid, n=n: {"n": n, "limit": 256})
+        got = []
+        diag._doctor_driver(lambda name, good, **kw: got.append({"check": name, "ok": good, **kw}), {})
+        assert {"check": "tmux_fds", "ok": ok, "n": n, "limit": 256} in got, got
+
+
+def test_doctor_flags_a_second_tmux_server_or_one_that_holds_the_socket_without_answering(diag_env, monkeypatch):
+    """2026-12-07: a second server took the socket path and the first ran on with its agents, unreachable."""
+    import tmux_server  # noqa: PLC0415
+
+    monkeypatch.setattr(diag.sys, "platform", "darwin")
+    monkeypatch.setattr(tmux_server, "fds", lambda pid: None)
+    for st, ok in (({"running": True, "pid": 9, "launchd": True, "servers": 1}, True),
+                   ({"running": True, "pid": 9, "launchd": True, "servers": 2}, False),
+                   ({"running": False, "servers": 1}, False), ({"running": False, "servers": 0}, True)):
+        monkeypatch.setattr(tmux_server, "status", lambda st=st: st)
+        got = []
+        diag._doctor_driver(lambda name, good, **kw: got.append({"check": name, "ok": good, **kw}), {})
+        assert {"check": "tmux_servers", "ok": ok, "n": st["servers"]} in got, (st, got)

@@ -1,11 +1,26 @@
 """Tests for scripts/tmux_server.py: the guard (only the Mac's real socket, never in tests), the LaunchAgent it writes,
 and that ensure() never touches a live server. launchctl is faked: nothing here loads a real job."""
+import contextlib
 import plistlib
 import os
+import resource
+import shutil
+import signal
 import subprocess
+import time
 from unittest import mock
 
+import pytest
+
 import tmux_server as ts
+
+REAL_HOLDERS = ts.holders
+
+
+@pytest.fixture(autouse=True)
+def _no_real_holders(monkeypatch):
+    """The faked tests name the real socket: never let a live server on this machine (or its lsof) decide them."""
+    monkeypatch.setattr(ts, "holders", lambda socket: [])
 
 
 def test_wanted_only_the_real_socket_on_the_mac_outside_tests(monkeypatch):
@@ -63,11 +78,14 @@ def test_start_gives_up_when_launchctl_fails(monkeypatch, tmp_path):
 def test_status_says_launchd_only_for_the_jobs_own_pid(monkeypatch):
     monkeypatch.setattr(ts, "server_pid", lambda t, s: 50)
     monkeypatch.setattr(ts, "launchd_pid", lambda: 50)
-    assert ts.status("greenlight", "/bin/tmux") == {"running": True, "pid": 50, "launchd": True}
+    assert ts.status("greenlight", "/bin/tmux") == {"running": True, "pid": 50, "launchd": True, "servers": 1}
     monkeypatch.setattr(ts, "launchd_pid", lambda: None)  # an app's pane started it (its parent gone or not): not launchd
     assert ts.status("greenlight", "/bin/tmux")["launchd"] is False
     monkeypatch.setattr(ts, "server_pid", lambda t, s: None)
-    assert ts.status("greenlight", "/bin/tmux") == {"running": False}
+    assert ts.status("greenlight", "/bin/tmux") == {"running": False, "servers": 0}
+    monkeypatch.setattr(ts, "server_pid", lambda t, s: 50)
+    monkeypatch.setattr(ts, "holders", lambda s: [50, 61])  # a second server took the path
+    assert ts.status("greenlight", "/bin/tmux")["servers"] == 2
 
 
 def test_ensure_rechecks_under_the_lock_so_a_racing_caller_never_restarts_the_server(monkeypatch, tmp_path):
@@ -141,3 +159,140 @@ def test_start_gives_up_when_no_server_answers_in_time(monkeypatch, tmp_path):
     monkeypatch.setattr(ts, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
     monkeypatch.setattr(ts, "server_pid", lambda t, s: None)
     assert ts.start("/bin/tmux", "gl-x", {}, agents=tmp_path, wait=0) is None
+
+
+def test_plist_raises_the_open_file_limit():
+    assert ts.plist("/bin/tmux", "greenlight", {})["SoftResourceLimits"] == {"NumberOfFiles": ts.NOFILE}
+    assert ts.NOFILE > 256  # launchd\x27s default ran out at ~110 sessions: every new client then got \x27server exited unexpectedly\x27
+
+
+def test_fds_counts_numbered_descriptors_against_the_limit_the_server_started_with(monkeypatch, tmp_path):
+    lsof = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+            "tmux 9 me cwd DIR 1,1 0 2 /\ntmux 9 me txt REG 1,1 0 3 /bin/tmux\n"
+            "tmux 9 me 0r CHR 3,2 0 4 /dev/null\ntmux 9 me 5u unix 0x1 0t0 sock\ntmux 9 me 6u CHR 15,1 0t0 5 /dev/ptmx\n")
+    out = {"lsof": lsof, "ps": "  01:40:00\n", "launchctl": "\tmaxfiles    256            unlimited\n"}
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out[a[0]], ""))
+    f = tmp_path / f"{ts.LABEL}.plist"
+    assert ts.fds(9, agents=tmp_path) == {"n": 3, "limit": 256}  # no LaunchAgent: launchd\x27s default
+    f.write_bytes(plistlib.dumps(ts.plist("/bin/tmux", "greenlight", {})))
+    old = ts.time.time() - 7200
+    os.utime(f, (old, old))  # written before the server started (100 min ago): it runs with the new limit
+    assert ts.fds(9, agents=tmp_path) == {"n": 3, "limit": ts.NOFILE}
+    os.utime(f, None)  # rewritten after: the running server still has the old one until it restarts
+    assert ts.fds(9, agents=tmp_path)["limit"] == 256
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: (_ for _ in ()).throw(OSError("no lsof")))
+    assert ts.fds(9, agents=tmp_path) is None
+
+
+def test_holders_reads_lsof_for_the_socket_path_only(monkeypatch):
+    uid = os.getuid()
+    out = (f"p10\nf6\nn/private/tmp/tmux-{uid}/greenlight\nf7\nn/private/tmp/tmux-{uid}/greenlight\n"
+           f"p11\nf3\nn->0xabc\np12\nf6\nn/tmp/tmux-{uid}/greenlight type=STREAM (LISTEN)\n"  # a client; Linux's suffix
+           f"p13\nf6\nn/tmp/tmux-{uid}/greenlight-2\n")  # another socket
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""))
+    assert REAL_HOLDERS("greenlight") == [10, 12]
+
+    def boom(*a, **k):
+        raise FileNotFoundError("lsof")
+    monkeypatch.setattr(ts, "_run", boom)
+    assert REAL_HOLDERS("greenlight") == []  # can't say: start as before, or a fresh boot couldn't launch
+
+
+def test_raise_nofile_raises_the_soft_limit_and_never_lowers_it():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+        ts.raise_nofile(128)
+        assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == 128
+        ts.raise_nofile(100)
+        assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == 128
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.fixture
+def scratch_server(monkeypatch):
+    """A real tmux server on a scratch socket (never -L greenlight), killed after."""
+    tmux = shutil.which("tmux")
+    if not tmux or not shutil.which("lsof"):
+        pytest.skip("needs tmux and lsof")
+    sock = f"gl-deaf-{os.getpid()}"
+    monkeypatch.setattr(ts, "holders", REAL_HOLDERS)
+    subprocess.run([tmux, "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "agent"], check=True, timeout=10)
+    pid = ts.server_pid(tmux, sock)
+    path = subprocess.run([tmux, "-L", sock, "display", "-p", "#{socket_path}"], capture_output=True, text=True).stdout.strip()
+    yield tmux, sock, pid, path
+    for p in set(REAL_HOLDERS(sock)) | {pid}:  # the scratch servers only: every holder of this test's own socket
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(p, signal.SIGKILL)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def test_ensure_refuses_to_start_a_second_server_while_one_holds_the_socket(scratch_server, monkeypatch):
+    """2026-12-07: the server stopped answering on its path and a start-capable client put a second server there,
+    orphaning the first with every agent in it. Here the path is gone (as when tmux recreates it), the server lives."""
+    import ade_basement
+
+    tmux, sock, pid, path = scratch_server
+    assert REAL_HOLDERS(sock) == [pid] and ts.status(sock, tmux) == {"running": True, "pid": pid, "launchd": False, "servers": 1}
+    os.unlink(path)
+    events = []
+    monkeypatch.setattr(ts.diag, "event", lambda kind, **kw: events.append((kind, kw)))
+    with pytest.raises(ts.Deaf):
+        ts.ensure(sock, tmux)
+    assert events == [("tmux_server", {"did": "deaf", "n": 1})]
+    assert ts.status(sock, tmux) == {"running": False, "servers": 1}  # doctor's tmux_servers fails on it
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(ade_basement, "tmux_bin", lambda: tmux)
+    with pytest.raises(RuntimeError, match="not starting a second one"):
+        ade_basement.tmux("new-session", "-d", "-s", "launch")  # a launch: refused, never a second server
+    assert REAL_HOLDERS(sock) == [pid] and not os.path.exists(path)
+    rc = subprocess.run([ts.sys.executable, ts.__file__, "ensure"], env={**os.environ, "GREENLIGHT_TMUX_SOCKET": sock},
+                        capture_output=True, text=True, timeout=30)
+    assert rc.returncode == 3 and "not starting a second one" in rc.stderr  # the app's pane opens a plain shell on it
+
+
+def test_ensure_starts_nothing_and_says_nothing_with_no_server_at_all(monkeypatch, tmp_path):
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("needs tmux")
+    monkeypatch.setattr(ts, "holders", REAL_HOLDERS)
+    sock = f"gl-none-{os.getpid()}-{int(time.time())}"
+    assert ts.ensure(sock, tmux) is False  # not wanted (a test socket), and nothing holds it: the caller starts it as before
+
+
+def test_a_busy_server_is_not_deaf(scratch_server, monkeypatch):
+    """A stalled server still takes connections: a client waits on it and never starts another, so launches go on."""
+    tmux, sock, pid, _path = scratch_server
+    monkeypatch.setattr(ts, "ANSWER_SECS", 0.5)
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        assert ts.ensure(sock, tmux) is False  # no Deaf
+        assert REAL_HOLDERS(sock) == [pid]
+    finally:
+        os.kill(pid, signal.SIGCONT)
+
+
+def test_a_server_a_launch_starts_gets_the_raised_open_file_limit(tmp_path):
+    """However it starts: here ade_basement's new-session from a process with a low limit (an app's is 256)."""
+    tmux = shutil.which("tmux")
+    if not tmux:
+        pytest.skip("needs tmux")
+    sock = f"gl-nofile-{os.getpid()}"
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    want = ts.NOFILE if hard == resource.RLIM_INFINITY else min(ts.NOFILE, hard)
+    code = ("import resource, ade_basement; h = resource.getrlimit(resource.RLIMIT_NOFILE)[1]; "
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, h)); ade_basement.tmux('new-session', '-d', '-s', 'a')")
+    env = {**os.environ, "GREENLIGHT_TMUX_SOCKET": sock, "GREENLIGHT_HOME": str(tmp_path),
+           "PYTHONPATH": os.path.dirname(ts.__file__)}
+    try:
+        subprocess.run([ts.sys.executable, "-c", code], env=env, check=True, timeout=30, capture_output=True)
+        out = tmp_path / "nofile"  # tmux 3.4 prints nothing from a run-shell with no attached client: write a file
+        subprocess.run([tmux, "-L", sock, "run-shell", f"ulimit -n > {out}.tmp && mv {out}.tmp {out}"], check=True, timeout=10)
+        end = time.monotonic() + 10  # run-shell can return before its shell has run (Linux CI): wait for the whole file
+        while not out.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        assert out.read_text().strip() == str(want)
+    finally:
+        subprocess.run([tmux, "-L", sock, "kill-server"], capture_output=True, timeout=10)

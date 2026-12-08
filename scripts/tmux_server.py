@@ -6,8 +6,9 @@ started by the app (or anything it spawned) stays in it: on 2026-12-03 that ende
 gets a coalition of its own, so the server outlives any app. No KeepAlive: `tmux -D` against a live server exits 1,
 and launchd would respawn it forever; `ensure` kickstarts it on demand instead (never `-k`, which kills it).
 
-    tmux_server.py ensure    # start it if it isn't running (a no-op off the Mac, on other sockets and in tests)
-    tmux_server.py status    # {"running", "pid", "launchd"}: launchd is false when anything but the job started it
+    tmux_server.py ensure    # start it if it isn't running (a no-op off the Mac, on other sockets and in tests); rc 3: a
+                             # server holds the socket but doesn't answer, so start nothing (never a second server)
+    tmux_server.py status    # {"running", "pid", "launchd", "servers"}: launchd is false when anything but the job started it
 """
 import contextlib
 import fcntl
@@ -15,6 +16,7 @@ import json
 import os
 import plistlib
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -27,16 +29,20 @@ LABEL = "dev.greenlight.tmux"
 SOCKET = "greenlight"
 LOCK = f"/tmp/greenlight-tmux-server-{os.getuid()}.lock"  # noqa: S108 - never TMPDIR: the app, SSH and agents differ on it
 ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "GREENLIGHT_HOME")  # what panes inherit from the server: launchd's is bare
+NOFILE = 8192  # open files: about 2 per session (a pty, a socket); launchd's default 256 ran out at ~110 sessions on 2026-12-07
 
 
 def _run(*argv, timeout=10):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
 
 
+ANSWER_SECS = 5  # a server busier than this reads as not answering
+
+
 def server_pid(tmux, socket):
     """The server's pid, or None when no server answers on the socket."""
     try:
-        p = _run(tmux, "-L", socket, "display", "-p", "#{pid}", timeout=5)
+        p = _run(tmux, "-L", socket, "display", "-p", "#{pid}", timeout=ANSWER_SECS)
         return int(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip().isdigit() else None
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -51,7 +57,8 @@ def wanted(socket):
 def plist(tmux, socket, env=None):
     env = os.environ if env is None else env  # the caller's: term_bridge passes the env it gives panes
     return {"Label": LABEL, "ProgramArguments": [tmux, "-L", socket, "-f", "/dev/null", "-D"],
-            "EnvironmentVariables": {k: env[k] for k in ENV_KEYS if env.get(k)}, "ProcessType": "Interactive"}
+            "EnvironmentVariables": {k: env[k] for k in ENV_KEYS if env.get(k)}, "ProcessType": "Interactive",
+            "SoftResourceLimits": {"NumberOfFiles": NOFILE}}
 
 
 def start(tmux, socket, env=None, agents=None, wait=3.0):
@@ -79,12 +86,54 @@ def start(tmux, socket, env=None, agents=None, wait=3.0):
     return None
 
 
+class Deaf(RuntimeError):
+    """A tmux server still holds the socket but doesn't answer: a start-capable client (start-server, new-session) would
+    put a second server on the path and orphan the first with every agent in it (2026-12-07). Start nothing."""
+
+
+def raise_nofile(want=NOFILE):
+    """Raise this process's soft open-file limit to `want` (never lower it): a tmux server this process or its children
+    start inherits it, however it starts. launchd's plist covers only its own job."""
+    with contextlib.suppress(ValueError, OSError):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want if hard == resource.RLIM_INFINITY else min(want, hard), hard))
+
+
+def holders(socket):
+    """Pids of tmux servers holding the socket's path, answering or not (a client's end shows no path). [] when lsof can't
+    say. Two pids: a second server took the path, and the first runs on, unreachable."""
+    tail = f"/tmux-{os.getuid()}/{socket}"
+    try:
+        out = _run("lsof", "-n", "-a", "-U", "-c", "tmux", "-Fpn").stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    pids, pid = set(), None
+    for ln in out.splitlines():
+        if ln[:1] == "p" and ln[1:].isdigit():
+            pid = int(ln[1:])
+        elif ln[:1] == "n" and ln[1:].split(" ")[0].endswith(tail) and pid:  # Linux adds " type=STREAM (LISTEN)"
+            pids.add(pid)
+    return sorted(pids)
+
+
 def ensure(socket=None, tmux=None, env=None):
     """Start the server from launchd when none is running. -> True when this call started it. Never replaces a live
-    server, and on any failure leaves things as they were: the caller's own `start-server` then starts one as before."""
+    server, and on any failure leaves things as they were: the caller's own `start-server` then starts one as before.
+    Raises Deaf when a server holds the socket but doesn't answer: the caller must then start nothing on it."""
     socket = socket or os.environ.get("GREENLIGHT_TMUX_SOCKET") or SOCKET
     tmux = tmux or shutil.which("tmux")
-    if not tmux or not wanted(socket) or server_pid(tmux, socket):
+    raise_nofile()
+    if not tmux or server_pid(tmux, socket):
+        return False
+    if shutil.which(tmux) and (pids := holders(socket)):  # slow path only: an answering server never pays for lsof
+        time.sleep(1)  # one another client is starting binds the path a moment before it answers: not deaf
+        if not _refuses(tmux, socket):
+            return False  # it answers, or it's only busy: a client waits on a busy one and never starts another
+        diag.event("tmux_server", did="deaf", n=len(pids))
+        raise Deaf(f"a tmux server (pid {', '.join(map(str, pids))}) holds -L {socket} but isn't answering, likely out of "
+                   "open files: not starting a second one. Check `diag.py doctor`.")
+    if not wanted(socket):
         return False
     with _lock():  # the app and a tick may both find no server: one starts it, the other then finds it live
         if server_pid(tmux, socket):  # never bootout (start's rewrite) under a server another caller just started
@@ -92,6 +141,16 @@ def ensure(socket=None, tmux=None, env=None):
         pid = start(tmux, socket, env)
     diag.event("tmux_server", did="start" if pid else "fail")
     return bool(pid)
+
+
+def _refuses(tmux, socket):
+    """True when a client is turned away (dropped, refused, no path): the case where tmux's client starts a new server."""
+    try:
+        return _run(tmux, "-L", socket, "display", "-p", "#{pid}", timeout=ANSWER_SECS).returncode != 0
+    except subprocess.TimeoutExpired:
+        return False
+    except OSError:
+        return True
 
 
 @contextlib.contextmanager
@@ -111,19 +170,43 @@ def launchd_pid():
     return int(m.group(1)) if m else None
 
 
+def fds(pid, agents=None):
+    """The server's open descriptors and its limit, {n, limit}, or None when lsof or ps can't say. Out of them, tmux drops
+    every new client ('server exited unexpectedly'). The limit is the LaunchAgent's NumberOfFiles only when the server started
+    after that plist was written; an older server keeps launchd's default (`launchctl limit maxfiles`) until it restarts."""
+    f = (agents or Path.home() / "Library" / "LaunchAgents") / f"{LABEL}.plist"
+    try:
+        out = _run("lsof", "-n", "-P", "-p", str(pid)).stdout
+        up = diag._etime_secs(_run("ps", "-o", "etime=", "-p", str(pid)).stdout)
+        limit = int(_run("launchctl", "limit", "maxfiles").stdout.split()[1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return None
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        own = plistlib.loads(f.read_bytes()).get("SoftResourceLimits", {}).get("NumberOfFiles")
+        if own and f.stat().st_mtime < time.time() - up:
+            limit = own
+    n = sum(1 for ln in out.splitlines()[1:] if ln.split()[3:4] and ln.split()[3][:1].isdigit())  # numbered fds, not cwd/txt
+    return {"n": n, "limit": limit} if n else None
+
+
 def status(socket=None, tmux=None):
     socket = socket or os.environ.get("GREENLIGHT_TMUX_SOCKET") or SOCKET
     pid = server_pid(tmux or shutil.which("tmux") or "tmux", socket)
     if not pid:
-        return {"running": False}
-    return {"running": True, "pid": pid, "launchd": pid == launchd_pid()}  # else an app (or a shell) started it
+        return {"running": False, "servers": len(holders(socket))}  # 1+: a server holds the socket but doesn't answer
+    return {"running": True, "pid": pid, "launchd": pid == launchd_pid(),  # else an app (or a shell) started it
+            "servers": len(holders(socket)) or 1}  # 2+: a second server took the path; the older one runs on, orphaned
 
 
 if __name__ == "__main__":
     diag.install("tmux_server")
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "ensure":
-        ensure()
+        try:
+            ensure()
+        except Deaf as e:
+            print(e, file=sys.stderr)
+            sys.exit(3)  # the app's pane then opens a plain shell, no tmux (App.paneCmd)
     elif cmd == "status":
         print(json.dumps(status()))
     else:

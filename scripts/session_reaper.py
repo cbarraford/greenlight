@@ -13,8 +13,9 @@ sessions, multi-pane sessions, or any session that is:
   - waiting on a question (permission/approval prompt, unsent draft, trailing question or confirmation
     request, or an open workspace inbox question / owner=me row).
 
-Opt-in for automatic cleanup runs via config.json:
-    "orchestrator": {"reap_sessions": true}
+Cleanup runs apply it by default (since 2026-12-07: ~110 forgotten sessions ran the tmux server out of open files).
+Tune or turn it off in config.json:
+    "orchestrator": {"reap_sessions": false}
     # or {"enabled": true, "superseded_minutes": 15, "idle_minutes": 240, "orphan_minutes": 15}
 
 Stdlib only. Never deletes transcripts or pane logs so resume and history stay intact.
@@ -96,19 +97,17 @@ def _pos_mins(val: Any, default: float | None) -> float | None:
 
 
 def opts(config: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Parse orchestrator.reap_sessions config. Opt-in for automatic apply; defaults fill thresholds for scan."""
+    """Parse orchestrator.reap_sessions config: on unless set to false (or `enabled: false`); defaults fill thresholds."""
     cfg = greenlight.CONFIG if config is None else config
     orch = cfg.get("orchestrator") if isinstance(cfg, dict) else None
     raw = orch.get("reap_sessions") if isinstance(orch, dict) else None
-    out: dict[str, Any] = {"enabled": False, **DEFAULT_THRESHOLDS}
-    if raw is True:
-        out["enabled"] = True
+    out: dict[str, Any] = {"enabled": raw is None or raw is True, **DEFAULT_THRESHOLDS}  # anything else unknown: off
+    if not isinstance(raw, dict):
         return out
-    if isinstance(raw, dict):
-        out["enabled"] = bool(raw.get("enabled", True))
-        for k, default in DEFAULT_THRESHOLDS.items():
-            if k in raw:
-                out[k] = _pos_mins(raw[k], default)
+    out["enabled"] = bool(raw.get("enabled", True))
+    for k, default in DEFAULT_THRESHOLDS.items():
+        if k in raw:
+            out[k] = _pos_mins(raw[k], default)
     return out
 
 
@@ -1392,7 +1391,7 @@ def apply(
 
 
 def count_if_enabled(config: dict[str, Any] | None = None) -> int:
-    """Count closeable sessions when on the native backend and orchestrator.reap_sessions is enabled, else 0."""
+    """Count closeable sessions when on the native backend and orchestrator.reap_sessions isn't off, else 0."""
     if not ade.is_native():
         return 0
     conf = opts(config)
@@ -1402,7 +1401,7 @@ def count_if_enabled(config: dict[str, Any] | None = None) -> int:
 
 
 def apply_if_enabled(config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Run apply() only on the native backend when orchestrator.reap_sessions is enabled in config.json."""
+    """Run apply() only on the native backend, unless config.json turns orchestrator.reap_sessions off."""
     if not ade.is_native():
         return []
     conf = opts(config)
