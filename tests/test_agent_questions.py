@@ -99,7 +99,7 @@ def test_native_listing_carries_the_picker_question_and_reply(tmp_path):
     with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(tmp_path)}):
         _transcript(tmp_path, "/w/a", _asked())
         with mock.patch.object(ade_basement, "screen", return_value=ASK):
-            kind, s, ask = ade_basement._pane_agent(pane, "/w/a")
+            kind, s, ask, _ = ade_basement._pane_agent(pane, "/w/a")
         assert (kind, s, ask["text"]) == ("claude", "waiting", "Which colour theme should the demo page use?")
         assert dash.state_of({"agent": {"state": s, "asking": ask}, "next": {"step": "x", "owner": "me", "action": ""}})[1] \
             == "agent is waiting on your answer: Which colour theme should the demo page use?"
