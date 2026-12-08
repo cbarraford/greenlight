@@ -1614,8 +1614,9 @@ def mr_details(project, iid, forge="gitlab"):
         mr["_approvals_left"] = ap.get("approvals_left") or 0
         mr["_can_approve"] = ap.get("user_can_approve", True)  # False when my commits are in it
         mine = [n for d in mr["_discussions"] for n in d["notes"] if n["author"]["username"] == ME and (n.get("position") or {}).get("head_sha")]
-        # ponytail: the head your newest diff comment saw; an approval or a plain comment carries no sha
-        mr["_reviewed_sha"] = max(mine, key=lambda n: n["created_at"])["position"]["head_sha"] if mine else None
+        # ponytail: the head your newest diff comment saw, and its merge-base with the target; an approval or a plain comment carries no sha
+        pos = max(mine, key=lambda n: n["created_at"])["position"] if mine else {}
+        mr["_reviewed_sha"], mr["_reviewed_base"] = pos.get("head_sha"), pos.get("base_sha")
         pl = mr.get("head_pipeline") or {}
         if pl.get("status") == "failed":  # the Fix CI prompt's {failed_jobs}
             mr["_failed_jobs"] = [{"name": j["name"], "stage": j["stage"], "url": j["web_url"], "id": j.get("id")}
@@ -3366,6 +3367,7 @@ def mr_summary(r, mr):
         "milestone": (mr.get("milestone") or {}).get("title"), "approved_by": mr.get("_approved_by", []),
         "pipeline_url": (mr.get("head_pipeline") or {}).get("web_url"),
         "sha": mr.get("sha"), "reviewed_sha": mr.get("_reviewed_sha"),  # the review prompt's {sha} and {last_review_sha}
+        "reviewed_base": mr.get("_reviewed_base"),  # and {last_review_base}: GitLab's only, a GitHub review carries none
         "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
         "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
         "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),

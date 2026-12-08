@@ -53,6 +53,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -228,6 +229,34 @@ def scenarios_for(r):
     if not rec or not isinstance(rec.get("items"), list):
         return None
     return rec
+
+
+def reviewed_save(project, iid, sha, target, base):
+    """Record the head a review round read (not one pushed after it) and the target commit it was built on, as printed
+    right after the round's fetch (not recomputed at its end, when the target may have been rewound and refetched), so
+    the next round reads only what changed since."""
+    if not all(re.fullmatch(r"[0-9a-f]{7,40}", x or "") for x in (sha, base)) or not str(iid).isdigit() or not project or not target:
+        raise ValueError
+    save("reviewed", f"{project}#{iid}", {"sha": sha, "target": target, "base": base})
+
+
+def review_scope(target, head, rec):
+    """What a review round reads. The whole diff when no earlier round is on record (or it read this same head, so the
+    narrow diff would be empty, or another target); else only what changed since it: the last head replayed onto the target
+    commit this head is built on, diffed against the head. One command for a plain fix, a rebase and a merge of the target:
+    the target's own changes sit on both sides and drop out, and a conflict resolution shows against its markers. Both
+    commands read against `<base>`, the target commit the round's fetch printed and records, never `origin/<target>` (any
+    fetch moves it mid-round). A target rewritten under the last round (a stacked parent force-pushed) fails the command,
+    so the reviewers fall back to the whole diff."""
+    last, base = (rec or {}).get("sha") or "", (rec or {}).get("base") or ""
+    if not (last and base) or head.startswith(last) or rec.get("target") != target:
+        return f"the whole diff: `git diff \"<base>\" {head}`"
+    return (f"only what changed since the last round read {last[:12]}: "
+            f"`git merge-base --is-ancestor {base} \"<base>\" && git diff \"$(git merge-tree --write-tree {last} \"<base>\" | head -n1)\" {head}` "
+            f"({last[:12]} replayed onto the {target} commit {head[:12]} is built on, so {target}'s own changes, merged or "
+            "rebased in, stay out; `-` lines with conflict markers are a merge or rebase conflict, their `+` side its "
+            "resolution, which needs a review). If that command exits nonzero, even with no output, review the whole diff "
+            f"(`git diff \"<base>\" {head}`) and say so")
 
 
 def checks(r):
@@ -550,6 +579,13 @@ def main():
         sys.exit(selftest(cmd) if cmd else "usage: lifestage.py selftest [--] <test command...>")
     if sys.argv[1:2] == ["scenarios"]:
         sys.exit(_scenarios_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["reviewed"]:
+        try:
+            reviewed_save(*sys.argv[2:7])
+        except (TypeError, ValueError):
+            sys.exit("usage: lifestage.py reviewed <project> <iid> <sha> <target> <base>, the base the round's fetch step printed")
+        print(json.dumps({"reviewed": sys.argv[4]}))
+        return
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     found = [(r, of(r)) for r in rows() if not args or r["name"] in args or r["id"] in args]
     if "--json" in sys.argv:
