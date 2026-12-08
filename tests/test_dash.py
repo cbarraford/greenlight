@@ -251,6 +251,11 @@ _crow = {**_vrow, "next": {"step": "ci_green"}, "mr": {**_rrow["mr"], "role": "a
 assert "until I say so" in dash._saved_prompt(_crow, "ws", "ci", "")[0]
 _up = dash._saved_prompt(_crow, "ws", "ci", "Job 3 is the one.", unattended=True)[0]
 assert _up.startswith(dash.AUTO_HEAD) and "Don't push, post, resolve or retry anything until I say so." not in _up and _up.endswith("\n\nJob 3 is the one."), _up
+assert "no review move" in dash._saved_prompt(_rrow, "ws", "review", "", unattended=True)[1]  # only the card's own move, as orchestrate
+dash.settings("autorun-set", "widgets", json.dumps({"verify": 0}))  # an Auto-run gate on the move is kept, never the bare prompt
+_vrun = dash._saved_prompt({**_vrow, "next": {"step": "verified", "owner": "agent"}}, "ws", "verify", "", unattended=True)
+assert _vrun[0].startswith(dash.AUTO_HEAD + dash.AUTO["verify"][1][0][1]), _vrun
+dash.settings("autorun-set", "widgets", "{}")
 import peers  # noqa: E402 - a workspace on another host gets the saved prompt too
 assert peers.allowed("dash.py", ["run", "ws", "--kind", "ci", "--saved"]) is None
 import chat  # noqa: E402 - the chat's and the skill's dispatch instructions name the command

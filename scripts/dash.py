@@ -2431,7 +2431,7 @@ def _clear_suggest_cache(name):
 
 def _saved_prompt(row, name, kind, extra, unattended=False):
     """(prompt, error): kind's saved prompt filled for the row's open MR, then `extra` as typed (its {vars} left alone).
-    unattended: an automation's dispatch, through orchestrate's own _fix_prompt (your Auto-run gate, holds, author-only pushes)."""
+    unattended: an automation's dispatch, the card's move as orchestrate sends it (your Auto-run gate, holds, author-only pushes)."""
     mr = row.get("mr") or {}
     if kind not in KINDS:
         return "", f"--saved needs --kind {'|'.join(KINDS)}"
@@ -2439,10 +2439,14 @@ def _saved_prompt(row, name, kind, extra, unattended=False):
         return "", f"no saved {kind} prompt to fill: {name} has no open MR in the last scan"
     if kind == "verify" and (mr.get("verify") or {}).get("phase") == "fix":
         return "", "the verifier's defects go back to the builder: dispatch the fix, not another verifier"
-    text, own = filled_prompt(row, kind)
-    if unattended:
+    if unattended:  # orchestrate.brief's own path: the card's move, under its Auto-run gate (_attach_auto), then _fix_prompt
         import orchestrate  # noqa: PLC0415
-        text = orchestrate._fix_prompt(row, {"kind": kind, "own": own, "repo": row["project"].rsplit("/", 1)[-1], "prompt": text})
+        m = next((m for m in moves(row, full_send=fullsend.is_member(row)) if m["kind"] == kind), None)
+        if not m:
+            return "", f"no {kind} move on {name} now: an unattended dispatch sends only the card's own"
+        text = orchestrate._fix_prompt(row, m)
+    else:
+        text = filled_prompt(row, kind)[0]
     return "\n\n".join(x for x in (text, extra) if x), None
 
 
