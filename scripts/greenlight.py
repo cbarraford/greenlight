@@ -902,7 +902,7 @@ SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.co
 # Ports dropped from a key. Any other port stays in it, so one server's ssh on :2222 and its https get two keys; that only
 # stops a follow, it never merges two projects.
 DEFAULT_PORTS = {"22", "80", "443", "9418"}
-URL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*://")  # git's is_url: a remote that starts so is a URL, any other is scp or a path
+_SCHEME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*://")  # git's is_url: a remote that starts so is a URL
 
 
 def _forge_key(remote):
@@ -912,12 +912,14 @@ def _forge_key(remote):
     import adopt  # noqa: PLC0415 - adopt imports greenlight
     remote = remote.strip()
     # git's rule without a scheme: user@host:path when a colon comes before any slash (all after it is the path, an all-digit
-    # owner too, never a port), anything else a local path
-    if not URL_RE.match(remote):
+    # owner too, never a port), anything else a local path; a "://" later on is one git refuses
+    if not _SCHEME_RE.match(remote):
+        if "://" in remote:
+            return ""
         remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote, count=1)
         if not scp:
             return ""
-    m = re.match(URL_RE.pattern + r"(?:[^@/]+@)?[^/:]+:(\d+)/", remote)
+    m = re.match(_SCHEME_RE.pattern + r"(?:[^@/]+@)?[^/:]+:(\d+)/", remote)
     port = f":{m[1]}" if m and m[1] not in DEFAULT_PORTS else ""
     host, path = adopt.parse_remote(remote)
     host = (host or "").lower()

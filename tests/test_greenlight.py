@@ -908,8 +908,7 @@ assert greenlight._forge_key("https://git.example.com:3000/acme/app.git") == "gi
 assert greenlight._forge_key("ssh://git" + _at + "altssh.bitbucket.org:443/team/repo.git") == greenlight._forge_key("https://bitbucket.org/team/repo") == "bitbucket.org/team/repo"
 assert greenlight._forge_key("../app.git") == greenlight._forge_key("sibling/app.git") == "" and greenlight._forge_key("git" + _at + "srv:/git/App.git") != greenlight._forge_key("git" + _at + "srv:/git/app.git")
 assert greenlight._forge_key("ssh://git" + _at + "git.example.com:2222/acme/app.git") == "git.example.com:2222/acme/app"
-assert greenlight._forge_key("git" + _at + "h:2222/x://y") != greenlight._forge_key("git" + _at + "h:x://y")  # git reads both as scp
-assert greenlight._forge_key("y:x://h.example:3000/a") != greenlight._forge_key("ssh://y:3000/x://h.example:3000/a")
+assert {greenlight._forge_key(r) for r in ("git" + _at + "h:2222/x://y", "git" + _at + "h:x://y", "y:x://h.example:3000/a")} == {""}  # git refuses them
 assert greenlight._forge_key("/srv/repos/app") == ""
 assert greenlight._forge_key("git" + _at + "gitlab.com:acme/ops/app.git") == "gitlab.com/acme/ops/app" == greenlight._forge_key("ssh://git" + _at + "ALTSSH.GitLab.com:443/acme/ops/app.git")
 _own.unlink()
