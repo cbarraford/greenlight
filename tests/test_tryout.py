@@ -578,9 +578,84 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
             return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "width": int(argv[argv.index("--width") + 1])}), "")
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
-    with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=fake_mac_sub):
+    def fake_group(argv, timeout=None, **kw):
+        r = fake_mac_sub(argv, **kw)
+        return r.returncode, r.stdout, r.stderr, False
+
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=fake_mac_sub),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
         shots, tel, unp = tryout._capture_uitest_shots(repo, shot_out)
     assert len(shots) == 3 and tel["page_errors"] == 0 and not unp
+
+    # a `start` past its timeout is stopped through its group (SIGTERM first, so it cuts what it began); a failed stop is said
+    def hung_start(argv, timeout=None, **kw):
+        return -15, "", "", True
+
+    def failing_stop(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, "", "no socket") if "stop" in argv else fake_mac_sub(argv, **kw)
+
+    with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("run_py_tests.run_in_group", side_effect=hung_start):
+        _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert any("uitest screenshot timeout" in u for u in unp), unp
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=failing_stop),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
+        _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert any("uitest stop failed (1): no socket" in u for u in unp), unp
+
+    # killed mid-capture (a timed-out gate's SIGTERM): it unwinds, and `stop` still runs with further kills held off
+    import signal
+    stops = []
+
+    def killed_mid_shot(argv, **kw):
+        if "screenshot" in argv:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        if "stop" in argv:
+            stops.append(signal.getsignal(signal.SIGTERM))
+        return fake_mac_sub(argv, **kw)
+
+    before = signal.getsignal(signal.SIGTERM)
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=killed_mid_shot),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group), pytest.raises(SystemExit)):
+        tryout._capture_uitest_shots(repo, shot_out)
+    assert stops == [signal.SIG_IGN] and signal.getsignal(signal.SIGTERM) is before
+
+    # a first kill while `stop` runs is held off: `stop` finishes and the shots come back (no unwind cuts it short)
+    def killed_mid_stop(argv, **kw):
+        if "stop" in argv:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return fake_mac_sub(argv, **kw)
+
+    with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=killed_mid_stop),
+          mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
+        shots, _, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert len(shots) == 3 and not unp and signal.getsignal(signal.SIGTERM) is before
+
+    # killed after `start` exited but before its stdout was read: the session it wrote to GREENLIGHT_UITEST_START_OUT
+    # is stopped, with kills held off; one whose tempdir is gone (a killed `start` cut it) isn't stopped again
+    live_root = tmp_path / "gl-uitest-live"
+    live_root.mkdir()
+    stops.clear()
+
+    def killed_after_start(sock_dir):
+        def run(argv, timeout=None, env=None, **kw):
+            Path(env["GREENLIGHT_UITEST_START_OUT"]).write_text(json.dumps({"socket": str(sock_dir / "ui.sock")}))
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        return run
+
+    def record_stop(argv, **kw):
+        if "stop" in argv:
+            stops.append((argv[argv.index("--socket") + 1], signal.getsignal(signal.SIGTERM), kw.get("start_new_session")))
+        return fake_mac_sub(argv, **kw)
+
+    for sock_dir, want in ((live_root, [(str(live_root / "ui.sock"), signal.SIG_IGN, True)]), (tmp_path / "gone", [])):
+        stops.clear()
+        with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=record_stop),
+              mock.patch("run_py_tests.run_in_group", side_effect=killed_after_start(sock_dir)), pytest.raises(SystemExit)):
+            tryout._capture_uitest_shots(repo, shot_out)
+        assert stops == want and signal.getsignal(signal.SIGTERM) is before
+        assert not (shot_out / "screenshots" / ".uitest-start.json").exists()
 
     # exec_local low-disk guard & unknown gate
     low = tryout.exec_local(repo, tmp_path / "low", ["lint"], "python", locks, min_free_gb=999999.0)
@@ -945,3 +1020,20 @@ def test_run_require_rejects_empty_gates_and_preserves_existing_errors(isolated_
     assert fail_out["ok"] is False and "insufficient disk space" in fail_out["error"]
     saved_fail = json.loads(Path(fail_out["bundle_path"]).read_text())
     assert saved_fail["ok"] is False and saved_fail["error"] == fail_out["error"]
+
+
+def test_unwind_on_kill_raises_once_then_restores():
+    """Screenshot capture turns SIGTERM into SystemExit (its `finally` stops the app and tmux server `start` left);
+    a second signal mid-unwind is ignored, and the old handler is back afterwards."""
+    import signal
+
+    import tryout
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as e, tryout._unwind_on_kill():
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        finally:
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    assert e.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) is before

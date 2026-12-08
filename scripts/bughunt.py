@@ -2126,6 +2126,7 @@ def run_fuzz_matrix(
     fuzz_metrics: dict[str, dict] = {}
     eff_workers = _default_workers() if workers is None else workers
     binary = binary or uitest.build_test_binary()
+    uitest._catch_kills()  # here, on the main thread: the workers' sessions can't install it, and a kill cuts them all
 
     with diag.span("bughunt", phase="fuzz"):
         with ThreadPoolExecutor(max_workers=max(1, min(eff_workers, len(fixtures)))) as pool:

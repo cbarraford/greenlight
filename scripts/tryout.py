@@ -26,6 +26,7 @@ import re
 import shlex
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -570,6 +571,28 @@ def _capture_theme_shots(
     return shots, tel, unp
 
 
+@contextlib.contextmanager
+def _unwind_on_kill():
+    """SIGTERM/SIGHUP unwind through `finally` instead of dying on the spot; once (a second can't cut that short);
+    the old handlers come back after. Off the main thread it's a no-op."""
+    prev: dict[int, Any] = {}
+
+    def once(signum, _frame):
+        for caught in prev:
+            signal.signal(caught, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        with contextlib.suppress(ValueError):
+            prev[sig] = signal.signal(sig, once)
+    try:
+        yield
+    finally:
+        for num, h in prev.items():
+            signal.signal(num, h)
+
+
+@_unwind_on_kill()  # once `start` returns, the app and its tmux server outlive it: only the `stop` below ends them
 def _capture_uitest_shots(
     cwd: Path, out_dir: Path, extra_env: dict[str, str] | None = None, deadline: float | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
@@ -586,7 +609,9 @@ def _capture_uitest_shots(
     shot_dir.mkdir(parents=True, exist_ok=True)
     py = shutil.which("uv")
     prefix = [py, "run", "--no-project", "python", str(uitest_py)] if py else [sys.executable, str(uitest_py)]
-    run_env = {**os.environ, **extra_env} if extra_env else None
+    started = shot_dir / ".uitest-start.json"  # `start` writes its session here before it exits: see _stop_shot_app
+    started.unlink(missing_ok=True)
+    run_env = {**os.environ, **(extra_env or {}), "GREENLIGHT_UITEST_START_OUT": str(started)}
     start_cmd = [*prefix, "start", "--fixture", "default"]
     bin_path = (extra_env or {}).get("UITEST_BINARY", "")
     if bin_path and Path(bin_path).is_file() and os.access(bin_path, os.X_OK):
@@ -597,11 +622,14 @@ def _capture_uitest_shots(
         if start_to is not None and start_to <= 0:
             telemetry["budget_exceeded"] = True
             return shots, telemetry, ["screenshots skipped (tryout budget exhausted)"]
-        st = subprocess.run(start_cmd, cwd=str(cwd), capture_output=True, text=True, timeout=start_to,
-                            **({"env": run_env} if run_env else {}))
-        if st.returncode != 0:
-            return shots, telemetry, [f"uitest start failed: {(st.stderr or st.stdout).strip()[:160]}"]
-        sock = str(json.loads(st.stdout).get("socket") or "")
+        from run_py_tests import run_in_group  # its timeout SIGTERMs `start`, which then stops the app and tmux server it began
+
+        rc, out, err, timed_out = run_in_group(start_cmd, timeout=start_to, cwd=str(cwd), env=run_env)
+        if timed_out:
+            raise subprocess.TimeoutExpired(start_cmd, start_to or 0)
+        if rc != 0:
+            return shots, telemetry, [f"uitest start failed: {(err or out).strip()[:160]}"]
+        sock = str(json.loads(out).get("socket") or "")
         if not sock:
             return shots, telemetry, ["uitest start returned no socket"]
         t_shots, t_tel, t_unp = _capture_theme_shots(prefix, sock, cwd, shot_dir, deadline)
@@ -619,10 +647,31 @@ def _capture_uitest_shots(
     except Exception as e:  # noqa: BLE001
         unproven.append(f"uitest screenshot error: {type(e).__name__}: {str(e)[:140]}")
     finally:
-        if sock:
-            with contextlib.suppress(Exception):
-                subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20)
+        unproven.extend(_stop_shot_app(prefix, sock, cwd, started))
     return shots, telemetry, unproven
+
+
+def _stop_shot_app(prefix: list[str], sock: str, cwd: Path, started: Path) -> list[str]:
+    """`uitest.py stop` the screenshot app, with kills held off (a kill now would cut it short; `_unwind_on_kill`
+    restores them). A failed stop may leave the app and its tmux server running: say so. With no `sock` (a kill or
+    a timeout after `start` left the app running but before its stdout was read), the session `start` wrote to
+    `started` is the one to stop, unless its tempdir is gone (a killed `start` cut it itself)."""
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        with contextlib.suppress(ValueError):
+            signal.signal(sig, signal.SIG_IGN)
+    try:
+        if not sock:
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                sock = str(json.loads(started.read_text()).get("socket") or "")
+            if not sock or not Path(sock).parent.is_dir():
+                return []
+        sp = subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20,
+                            start_new_session=True)  # a kill sent to our group (make, a cancelled CI step) can't cut it
+    except (OSError, subprocess.SubprocessError) as e:
+        return [f"uitest stop failed: {type(e).__name__}"]
+    finally:
+        started.unlink(missing_ok=True)
+    return [f"uitest stop failed ({sp.returncode}): {(sp.stderr or sp.stdout).strip()[:120]}"] if sp.returncode else []
 
 
 def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | None:
