@@ -2457,7 +2457,7 @@ def _attempt_step(row, kind, saved):
     step = (row.get("next") or {}).get("step")
     if step and saved:
         import orchestrate  # noqa: PLC0415
-        return step if orchestrate.FIX_KIND.get(step) == kind else None
+        return step if orchestrate.FIX_KIND.get(step, step) == kind else None  # review: its own step name
     return step
 
 

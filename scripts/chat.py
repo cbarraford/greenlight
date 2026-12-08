@@ -273,7 +273,7 @@ PROMPT = (
     "`dash.py board --all` prints every workspace on this host). "
     "A board line ending `· lives on <host>` is a workspace on another host greenlight runs on (config `peers`): this host's "
     "scripts can't see or act on it, so a `no workspace` error for it is expected. Act on it there with `python3 " + SCRIPTS + "/peers.py "
-    "run <host> -- greenlight.py ade worktree rm|set|ps / ade agent launch / ade terminal read|send / history / note … / dash.py run <ws> --kind K --saved` (the same "
+    "run <host> -- greenlight.py ade worktree rm|set|ps / ade agent launch / ade terminal read|send / history / note … / dash.py run <ws> --kind K --saved` (no stdin reaches a peer, so no extra context there; the same "
     "arguments as here; it says what it allows); `peers.py boards --refresh` lists every host's workspaces now. "
     "To see the user's GitHub and GitLab work beyond the workspaces (asked what to pick up, what's waiting on them, about an issue "
     "or MR, or when the board is thin): `python3 " + SCRIPTS + "/dash.py forge` lists the open MRs/PRs they're asked to review, "
