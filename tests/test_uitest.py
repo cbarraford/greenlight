@@ -323,16 +323,22 @@ def _resume_silent(ui1: uitest.UITestSession, why: str) -> None:
     assert s["lastChatText"] != RESUMED and not s["coreBusy"] and not s.get("pointed"), f"{why}: Chief carried on ({s['lastChatText']!r})"
 
 
+def fake_claude(ui: uitest.UITestSession) -> str:
+    """A binary named claude (macOS names a script's interpreter, and kills a copied system binary): the board lists a pane
+    running it as an agent's."""
+    fake = ui.root / "fake-agent" / "claude"
+    if not fake.exists():
+        fake.parent.mkdir(exist_ok=True)
+        subprocess.run(["xcrun", "clang", "-x", "c", "-", "-o", str(fake)], input="#include <unistd.h>\nint main(void){for(;;)pause();}\n",
+                       text=True, check=True, capture_output=True)
+    return str(fake)
+
+
 def verify_agent_resume(ui1: uitest.UITestSession) -> None:
     """Chief's [console: …] on a waiting agent: the user's real keys in that worktree's pane, then the agent working again,
     and Chief carries on by itself, once; held while voice mode hears the user (Core.carryOn)."""
     ws_fix = str(ui1.root / "worktrees" / "fix-auth")
-    # a binary named claude (macOS names a script's interpreter, and kills a copied system binary): the board lists its session as the agent's
-    fake = ui1.root / "fake-agent" / "claude"
-    fake.parent.mkdir(exist_ok=True)
-    subprocess.run(["xcrun", "clang", "-x", "c", "-", "-o", str(fake)], input="#include <unistd.h>\nint main(void){for(;;)pause();}\n",
-                   text=True, check=True, capture_output=True)
-    ui1._seed_pane("mc-uitest-wait", ws_fix, "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=str(fake))
+    ui1._seed_pane("mc-uitest-wait", ws_fix, "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=fake_claude(ui1))
 
     _resume_point(ui1, "plain")
     n0 = ui1.state()["chatMsgCount"]
@@ -1033,6 +1039,55 @@ def verify_queue_keeps_composer_keys(ui1: uitest.UITestSession) -> None:
         ui1.eval("dashboard", "dqClose(true)")
 
 
+def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
+    """An answer sheet's own control (Next agent, reached by Tab) keeps its place while a click in the composer has the keys:
+    the sheet rebuilt meanwhile (its agent's screen changed: a refetch, then its reply) never focus()es it back natively, and
+    the rebuild after the first, with the focus dropped to the body, keeps Next agent as the target, not the heading.
+    Needs Full Keyboard Access (Tab reaches buttons; a click never focuses one)."""
+    be_on(ui, True, "up")
+    fake, names = fake_claude(ui), ("fix-auth", "add-metrics")
+
+    def menu(sess: str, opts: str) -> None:  # the agent's screen: a picker (a respawn, as a new question repaints it)
+        body = "".join(f"{'  ❯' if i == 0 else '   '} {i + 1}. {o}\\n" for i, o in enumerate(opts.split("/")))
+        cmd = f"printf '\\033]2;✳ Claude\\007{body}'; exec {fake} 600"
+        subprocess.run(["tmux", "-L", ui.tmux_socket, "respawn-pane", "-k", "-t", sess, "sh", "-c", cmd], check=True, capture_output=True)
+
+    for n in names:
+        ui._seed_pane(f"uitest-ask-{n}", str(ui.root / "worktrees" / n), "✳ Claude", "  ❯ 1. Proceed\\n    2. Hold\\n", wait_for="❯ 1.", exe=fake)
+    try:
+        poke_stream(ui)
+        wait_state(ui, lambda s: all(s.get("agentStates", {}).get(n) == "waiting" for n in names), "both agents wait on the user", timeout=30)
+        assert ui.native_click("dashboard", "button.open.ans")["ok"]  # a real click on Answer
+        ui.wait_for("dashboard", "Boolean(ui.answering && document.getElementById('anext') && !ui.ask[ui.answering]?.loading)", timeout=15)
+        for _ in range(20):  # Tab, as the user reaches it
+            if ui.eval("dashboard", "document.activeElement?.id")["result"] == "anext":
+                break
+            assert ui.key("dashboard", "tab")["ok"]
+        assert ui.eval("dashboard", "document.activeElement?.id")["result"] == "anext", "Tab never reached Next agent"
+        sess = f"uitest-ask-{ui.eval('dashboard', 'ui.answering')['result']}"
+        builds = "(() => { window.__sheets = 0; new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.classList?.contains('sheetbg')) window.__sheets++ }).observe(document.body, {childList: true}); return true })()"
+        assert ui.eval("dashboard", builds)["result"] is True  # counts the rebuilds; never causes one
+        composer_keys(ui)
+        for i, opts in enumerate(("Up/Down", "Yes/No/Later")):
+            menu(sess, opts)
+            poke_stream(ui)
+            ui.wait_for("dashboard", f"window.__sheets >= {2 * i + 2} && !ui.ask[ui.answering]?.loading", timeout=20)  # its refetch, then its reply
+            for t in range(5):
+                k = ui.state()["keys"]
+                assert k == "text", f"rebuild {i + 1}, {t / 10:.1f} s: the sheet took the keys out of the composer (to {k})"
+                time.sleep(0.1)
+        press(ui, "keys")
+        wait_state(ui, lambda st: st["keys"] == "page", "the page has the keys")
+        got = ui.eval("dashboard", "document.activeElement?.id")["result"]
+        assert got == "anext", f"after {ui.eval('dashboard', 'window.__sheets')['result']} rebuilds the keys came back to {got!r}, not Next agent"
+        print("ok  an answer sheet's Next agent keeps its place through rebuilds while the composer has the keys, and gets them back")
+    finally:
+        ui.eval("dashboard", "(() => { ui.answering = null; render(); return true })()")
+        for n in names:
+            subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", f"uitest-ask-{n}"], capture_output=True)
+        poke_stream(ui)
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -1406,6 +1461,7 @@ def main() -> None:
         assert ui3.action("floor", to="center")["ok"]
         ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
         verify_fullsend_panel(ui3, shot_dir)
+        verify_sheet_keeps_control(ui3)
         assert_clean_web(ui3, "ui3")
     print("all uitest checks passed")
 
