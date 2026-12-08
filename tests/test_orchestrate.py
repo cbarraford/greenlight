@@ -1661,4 +1661,37 @@ with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_l
 ws_state.save(ws_state.blank("rr-peer") | {"dispatches": []})
 with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_live_ok if x["id"] == _rr["id"] else {"agents": []}):
     assert orchestrate._rereview_live_ready(_rr, [_rr, _rr_peer]) is None
+# Standing ## Rules from the repo lifecycle must reach every dispatch brief (normal + fullsend),
+# including ci_green / no_conflicts / threads routed through prompts/{ci,conflicts,threads}.md.
+import fullsend
+_gl_doc = greenlight.lifecycle_doc("cbarraford/greenlight")
+_gl_rules = _gl_doc["rules"]
+assert "Once the PR has the `reviewed` label" in _gl_rules, _gl_rules
+_rule_cases = (
+    ("ci_green", {"pipeline": "failed", "failed_jobs": [{"name": "lint", "stage": "test", "url": "https://example.test/j/1"}]}, "Fix CI", "Repo standing rules:\n"),
+    ("no_conflicts", {"pipeline": "success", "failed_jobs": [], "conflicts": True}, "Rebase", "Repo standing rules:\n"),
+    ("threads", {"pipeline": "success", "failed_jobs": [], "threads": 1, "todo_threads": ["alice: check edge case"]}, "Resolve threads", "Repo standing rules:\n"),
+    ("reviewed", {"pipeline": "success", "failed_jobs": [], "labels": []}, "Run the three reviews", "The repo's standing rules:\n"),
+    ("verified", {"pipeline": "success", "failed_jobs": [], "labels": ["reviewed"]}, "Verify changes end to end", "Repo standing rules:\n"),
+    ("verified", {"pipeline": "success", "failed_jobs": [], "labels": ["reviewed"],
+                  "verify": {"verdict": "fail", "phase": "fix", "round": 1, "defects": ["major: fix it"]}}, "Fix verification defects", "The repo's standing rules:\n"),
+)
+for _i, (_step, _mrx, _act, _hdr) in enumerate(_rule_cases):
+    _r = row(f"rules-{_step}-{_i}", step=_step, action=_act, project="cbarraford/greenlight",
+             path=f"/tmp/gl-rules-{_step}-{_i}", mrx={"labels": ["reviewed"]} | _mrx)
+    _card = ws_state.blank(_r["name"])
+    _b = orchestrate.brief(_r, _card)
+    assert _hdr + _gl_rules in _b, (_step, _mrx, _b)
+    if _step in ("ci_green", "no_conflicts", "threads"):
+        fullsend.set_member(_r["path"], _r["name"], _r["name"], True, wid=_r["id"], branch=_r["branch"])
+        try:
+            _bf = orchestrate.brief(_r, _card)
+            assert _hdr + _gl_rules in _bf, ("fullsend", _step, _bf)
+        finally:
+            fullsend.set_member(_r["path"], _r["name"], _r["name"], False)
+_rev_row = row("rules-review", step="review", owner="me", action="review it", project="cbarraford/greenlight",
+               mrx={"pipeline": "success", "failed_jobs": [], "role": "review"})
+_rev_mv = [m for m in dash.moves(_rev_row) if m["kind"] == "review"]
+assert _rev_mv and "Repo standing rules:\n" + _gl_rules in _rev_mv[0]["prompt"], _rev_mv
+
 print("test_orchestrate ok")

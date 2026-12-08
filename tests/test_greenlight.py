@@ -574,7 +574,7 @@ assert (e["owner"], e["cmd"][:3], e["cmd"][-2:]) == ("me", ["gh", "pr", "merge"]
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": False, "failed": [], "error": "RuntimeError: no diff"}):
     assert ev(gh_pr())["owner"] == "me"  # an audit that couldn't run holds it too
 e = ev(gh_pr(labels={"nodes": []}))
-assert (e["step"], e["owner"]) == ("reviewed", "agent") and "`reviewed`" in e["action"]  # verified passed, now needs the three reviews
+assert (e["step"], e["owner"]) == ("reviewed", "agent") and "`reviewed`" in e["action"]  # even with a recorded verify pass, an unlabelled PR still stops at reviewed
 # a new head commit invalidates the SHA-pinned verification even if `reviewed` was already labeled
 assert ev(gh_pr(headRefOid="def9999", labels={"nodes": [{"name": "reviewed"}]}))["step"] == "verified"
 greenlight.verify_record("octo/greenlight", 23, "reset")
