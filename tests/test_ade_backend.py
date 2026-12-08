@@ -576,9 +576,13 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
 
     # On success only the worktree's own agents and bare shells die, never a session: one left with panes keeps them
     # and its sidecar. An editor there runs on, and so does a shell that left for another worktree or opened one during the remove.
+    # Run from %39, a shell in the first-listed session: its kill would end remove(), so every other pane goes first
+    monkeypatch.setenv("TMUX_PANE", "%39")
     monkeypatch.setattr(ade_basement.worktrunk, "remove", wt_rm)
     ade_basement.remove("/repo.feat", hooks=False)
     assert calls[:2] == [("wt_rm", "/repo.feat"), ("set_goal", "/repo.feat", "")]  # the goal goes before any pane does
+    kills = [c[2] for c in calls if c[0] == "kill-pane"]
+    assert kills[-1] == "%39" and set(kills) == {"%38", "%39", "%40", "%49"}, kills
     assert not any(c[0] == "kill-session" for c in calls)
     assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
                     "%47": "sh-editor01", "%48": "mc-claude001"}

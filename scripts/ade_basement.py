@@ -1178,8 +1178,9 @@ def _close_panes(targets, path, paths):
         now = {p["handle"]: (p.get("cwd") or "", p.get("cmd") or "") for p in panes()}
     except Exception:  # noqa: BLE001 - can't tell where they are now: leave them
         return
-    for sess, handles in targets.items():
-        for handle, was in handles:
+    me = os.environ.get("TMUX_PANE")  # run from one of these panes, it's killed last: its kill ends this process
+    for sess, handles in sorted(targets.items(), key=lambda t: any(h == me for h, _ in t[1])):
+        for handle, was in sorted(handles, key=lambda hw: hw[0] == me):
             cwd, cmd = now.get(handle, ("", ""))
             if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
                 continue
