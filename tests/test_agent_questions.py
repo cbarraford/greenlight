@@ -193,11 +193,11 @@ def test_a_reply_the_screen_sees_waiting_holds_its_ask_on_the_dashboard():
 
 def test_a_long_reply_ending_on_a_question_waits_on_the_models_yes():
     said = "Seconds suit Prometheus and give a wide range. " * 80 + "\n\nShould I use seconds for queue latency metrics?"
-    seen = {"state": "finished", "prob": 0.7, "provider": "haiku", "idle_prompt": True}  # the live run: reply_ask 0.65, screen finished 0.70
+    seen = {"state": "finished", "prob": 0.7, "provider": "haiku", "idle_prompt": True}  # as a live run: reply_ask 0.65, screen finished 0.70
     with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.65, "provider": "haiku"}) as d, \
             mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask"):
         ws = _ws(said[-3000:])
-        greenlight.agent_overlay(ws, {})
+        greenlight.agent_overlay(ws, {})  # a yes/no question, not a choice: the model's yes holds it (a choice holds on a no too, below)
     assert len(d.call_args.args[0]) <= 1000 and d.call_args.args[0].endswith("latency metrics?")  # the model reads its end, not the essay
     assert ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me"
     assert ws["agent"]["asking"]["text"] == "Should I use seconds for queue latency metrics?"
@@ -232,7 +232,10 @@ def test_a_closing_direct_choice_holds_whatever_the_model_says():
         with mock.patch.object(greenlight.decide, "bool", return_value={"value": False, "prob": 0.2, "provider": "haiku"}):
             assert greenlight.reply_ask({"said": "Checked both.\n\n" + text}) == text
     for text in ("Implemented the requested feature. Want me to also add a chart?", "Done. All checks passed.",
-                 "Which option you pick is up to you; I went with A. Merged."):
+                 "Which option you pick is up to you; I went with A. Merged.", "Done. Want me to also add a chart or a table?",
+                 "Merged. Anything else, or are we good?", "Pushed. What would you like me to work on next?",
+                 "All green. Want me to open the PR now or leave it?", "Would you like me to add tests or docs too?",
+                 "Shall I bump the version or leave it?"):
         with mock.patch.object(greenlight.decide, "bool", return_value={"value": False, "prob": 0.2, "provider": "haiku"}):
             assert greenlight.reply_ask({"said": text}) == "", text  # an offer, a report, a choice not asked at the end: the model's no stands
 

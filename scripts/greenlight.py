@@ -2640,8 +2640,9 @@ REPLY_Q = ("This is an AI coding agent's last message before it stopped and hand
            "done, or an optional suggestion the work doesn't wait on, is no.")
 
 
-CHOICE_RE = re.compile(r"\bor\b|\b(?:which|what)\b.*\byou\b", re.I)  # a closing question that hands you a choice: an
-# offer ("Want me to also add a chart?") has neither, so the model still judges it
+REPLY_CHOICE_RE = re.compile(r"\bor\b|\b(?:which|what)\b.*\byou\b", re.I)  # a closing question that hands you a choice
+REPLY_OFFER_RE = re.compile(r"^\W*(?:(?:do|would) you )?(?:want|like) me to\b|^\W*(?:shall I|anything else)\b|\b(?:also|too|next)\b", re.I)
+# ...unless it's an offer ("Want me to also add a chart or a table?", "Anything else, or are we good?"): the model judges those
 
 
 def reply_ask(ag):
@@ -2652,7 +2653,8 @@ def reply_ask(ag):
     if not said or not REPLY_ASKS_RE.search(said[-600:]):
         return ""
     end = said.rstrip("*_` ")
-    if end.endswith("?") and CHOICE_RE.search(re.split(r"(?<=[.!?])\s+", end)[-1]):
+    last = re.split(r"(?<=[.!?])\s+", end)[-1]
+    if end.endswith("?") and REPLY_CHOICE_RE.search(last) and not REPLY_OFFER_RE.search(last):
         return ask_para(said)  # it ends on a direct choice ("A or B?", "which … you"): it waits on you whatever the model
         # says (real Haiku read a long weighed "either works" ending "milliseconds or seconds?" as no, 0.40)
     try:
