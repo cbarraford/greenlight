@@ -1180,6 +1180,7 @@ def _close_panes(targets, path, paths):
         return
     me = os.environ.get("TMUX_PANE")  # run from one of these panes, it's killed last: its kill ends this process
     for sess, handles in sorted(targets.items(), key=lambda t: any(h == me for h, _ in t[1])):
+        kept = None
         for handle, was in sorted(handles, key=lambda hw: hw[0] == me):
             cwd, cmd = now.get(handle, ("", ""))
             if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
@@ -1187,6 +1188,7 @@ def _close_panes(targets, path, paths):
             if handle == me:  # its kill ends this process: when it's the session's last pane, its sidecar goes first
                 with contextlib.suppress(Exception):
                     if tmux("list-panes", "-s", "-t", f"={sess}", "-F", "#{pane_id}").split() == [me]:
+                        kept = osc.load_session_state(sess)  # put back below if the kill fails
                         osc.remove_session_state(sess)
             with contextlib.suppress(Exception):  # already exited
                 tmux("kill-pane", "-t", handle)
@@ -1194,6 +1196,9 @@ def _close_panes(targets, path, paths):
             tmux("has-session", "-t", f"={sess}")
         except Exception:  # noqa: BLE001 - gone
             osc.remove_session_state(sess)
+        else:
+            if kept:
+                osc.save_session_state(sess, kept)
 
 
 def remove(worktree_id, force=False, hooks=True):

@@ -529,8 +529,8 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False, "agents": agents},
     ]
     listed = [
-        {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "-zsh"},
         {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "node"},
+        {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "-zsh"},
         {"handle": "%40", "session": "mc-shared01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
         {"handle": "%41", "session": "mc-shared01", "cwd": "/repo", "title": "zsh", "at": "1", "cmd": "zsh"},
         {"handle": "%43", "session": "mc-hidden01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
@@ -544,13 +544,15 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     fake_panes = [dict(p) for p in listed]
     # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
     live = {p["handle"]: p["session"] for p in fake_panes} | {"%44": "mc-hidden01"}
-    calls, at_self_kill = [], {}
+    calls, at_self_kill, fail_self_kill = [], {}, []
 
     def tmux(*a):
         calls.append(a)
         if a[0] == "list-panes":
             return "\n".join(h for h, s in live.items() if s == a[3][1:])
         if a[0] == "kill-pane":
+            if a[2] == os.environ.get("TMUX_PANE") and fail_self_kill:
+                raise RuntimeError("tmux kill-pane: failed")
             if a[2] == os.environ.get("TMUX_PANE"):  # the caller's own pane: what's done before its kill is all that's done
                 at_self_kill.update(sidecar=osc.load_session_state("mc-06498300", home=home),
                                     checked={c[2][1:] for c in calls if c[0] == "has-session"})
@@ -581,14 +583,15 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
 
     # On success only the worktree's own agents and bare shells die, never a session: one left with panes keeps them
     # and its sidecar. An editor there runs on, and so does a shell that left for another worktree or opened one during the remove.
-    # Run from %39, a shell in the first-listed session: its kill would end remove(), so every other pane goes first
-    monkeypatch.setenv("TMUX_PANE", "%39")
+    # Run by %38's Codex (an agent pane reads as its agent while its tool call runs; a shell running remove() reads as
+    # python3 and is no target), first listed in the first-listed session: its kill ends remove(), so every other pane goes first
+    monkeypatch.setenv("TMUX_PANE", "%38")
     monkeypatch.setattr(ade_basement.worktrunk, "remove", wt_rm)
     ade_basement.remove("/repo.feat", hooks=False)
     assert calls[:2] == [("wt_rm", "/repo.feat"), ("set_goal", "/repo.feat", "")]  # the goal goes before any pane does
     kills = [c[2] for c in calls if c[0] == "kill-pane"]
-    assert kills[-1] == "%39" and set(kills) == {"%38", "%39", "%40", "%49"}, kills
-    # %39 was its session's last pane: the sidecar went before the kill, and every other session was checked by then
+    assert kills[-1] == "%38" and set(kills) == {"%38", "%39", "%40", "%49"}, kills
+    # %38 was its session's last pane: the sidecar went before the kill, and every other session was checked by then
     assert at_self_kill["sidecar"] is None
     assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01"}, at_self_kill
     assert not any(c[0] == "kill-session" for c in calls)
@@ -597,6 +600,18 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert osc.load_session_state("mc-06498300", home=home) is None  # every pane gone: tmux ended it
     for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01"):
         assert osc.load_session_state(sess, home=home) is not None
+
+    # Its own pane's kill failing leaves its session alive, so the sidecar it took first comes back
+    osc.save_session_state("mc-06498300", {"status": {"state": "done", "app": "codex"}}, home=home)
+    fake_panes[:] = [dict(p) for p in listed]
+    live["%38"] = "mc-06498300"
+    fail_self_kill.append(True)
+    ade_basement._close_panes({"mc-06498300": [("%38", "node")]}, "/repo.feat", ["/repo", "/repo.feat"])
+    assert live.get("%38") == "mc-06498300"
+    assert ("list-panes", "-s", "-t", "=mc-06498300", "-F", "#{pane_id}") in calls  # the sidecar-first path ran
+    assert (osc.load_session_state("mc-06498300", home=home) or {}).get("status", {}).get("app") == "codex"
+    fail_self_kill.clear()
+    live.pop("%38")
 
     # A failed re-listing after the remove kills nothing: it can't tell where the panes are now
     calls.clear()
