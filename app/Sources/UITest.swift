@@ -361,6 +361,7 @@ final class UITestServer {
                     // the inbox's questions (key, asking host, auto answer, answer) and its keyboard controls (InboxOverlay~n)
                     "inbox": app.greenlight.questions.filter(\.ping).map { ["key": $0.key ?? "", "host": app.greenlight.askedOn($0),
                                                                         "auto": $0.auto ?? "", "answer": $0.answer ?? ""] },
+                    "inboxShown": !app.inboxHost.isHidden, "autonomyNote": app.greenlight.autonomyNote,
                     "inboxKeys": app.inboxHost.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }.count,
                     "feedCount": app.greenlight.feed.lines.count,
                     "webErrors": errors,
@@ -956,9 +957,9 @@ extension UITestServer {
             guard String(describing: type(of: v)).contains(name) else { todo += v.subviews; continue }
             guard parts.count == 2, let n = Int(parts[1]) else { return v.convert(v.bounds, to: nil) }
             var keys = v.subviews.filter { String(describing: type(of: $0)) == "KeyViewProxy" }
-            if byPlace {  // by centre: a row's buttons of different heights share it
-                let row = { (k: NSView) in (v.isFlipped ? 1 : -1) * k.frame.midY.rounded() }
-                keys.sort { row($0) != row($1) ? row($0) < row($1) : $0.frame.minX < $1.frame.minX }
+            if byPlace {  // by centre (within 2 pt: a row's buttons of different heights share it), then left to right
+                let row = { (k: NSView) in (v.isFlipped ? 1 : -1) * k.frame.midY }
+                keys.sort { abs(row($0) - row($1)) > 2 ? row($0) < row($1) : $0.frame.minX < $1.frame.minX }
             }
             let i = n < 0 ? keys.count + n : n
             return keys.indices.contains(i) ? keys[i].convert(keys[i].bounds, to: nil) : nil

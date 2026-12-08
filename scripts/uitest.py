@@ -903,8 +903,10 @@ def _seed_dual_host_outbox(target_home: Path) -> None:
     # the record through decisions.asked in that home, so it has every field its readers index (a handwritten one lacked
     # answer/closed/via, and is_open raised KeyError on a clean launch); its situations come from that home's last.json
     code = "import sys, decisions; decisions.asked(sys.argv[1], key=sys.argv[2], ws=sys.argv[3:], kind='merge')"
-    subprocess.run([sys.executable, "-c", code, text, key, *ws_names], cwd=Path(__file__).resolve().parent, check=True,
-                   env={**os.environ, "GREENLIGHT_HOME": str(target_home)}, capture_output=True, text=True, timeout=30)
+    out = subprocess.run([sys.executable, "-c", code, text, key, *ws_names], cwd=Path(__file__).resolve().parent,
+                         env={**os.environ, "GREENLIGHT_HOME": str(target_home)}, capture_output=True, text=True, timeout=30)
+    if out.returncode:
+        raise RuntimeError(f"seeding {target_home}/decisions.jsonl failed: {out.stderr}")
 
 
 def _setup_dual_host(

@@ -1642,10 +1642,17 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
         rid = _in_home(homes[who], SEED_ASK, twin_text, twin_key, ws[who]).strip()
         put(who, {"record": rid, "text": twin_text, "key": twin_key, "ws": [ws[who]]})
     wait_state(ui, lambda st: all(any(not q["answer"] for q in inbox(st, w, twin_key)) for w in homes), "both twins wait", 20)
+    # a bystander: the server holds the same open question as one the Mac asks, which the app never got from the server
+    # (not in its outbox): only a dismissal sent to the wrong host closes it
+    only_text, only_key = "Ship the Mac-only fix?\nOptions: Ship | Wait", "@mac-only"
+    _in_home(homes["server"], SEED_ASK, only_text, only_key, ws["server"])
+    rid = _in_home(homes["local"], SEED_ASK, only_text, only_key, ws["local"]).strip()
+    put("local", {"record": rid, "text": only_text, "key": only_key, "ws": [ws["local"]]})
+    wait_state(ui, lambda st: any(not q["answer"] for q in inbox(st, "local", only_key)), "the Mac-only question waits", 20)
 
     assert ui.action("floor", to="center")["ok"]
     assert ui.action("openInbox")["ok"]
-    wait_state(ui, lambda st: st["inboxOpen"] and st["inboxKeys"] >= 3, "the inbox shows its controls")
+    wait_state(ui, lambda st: st["inboxShown"] and st["inboxKeys"] >= 4, "the inbox shows its rows, Ask agains and Clear all")
 
     def audit(who: str) -> dict:
         return next(e for e in _jsonl(Path(homes[who]) / "autonomy.jsonl") if e.get("id") == aid[who])
@@ -1668,6 +1675,8 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
             else:
                 assert not a.get("undone") and not lines, f"Ask again on {who} reached {w}: {a} {lines}"
                 assert any(q["auto"] == aid[w] for q in inbox(st, w, auto_key)), f"{w}'s Ask again went with {who}'s"
+    assert ui.action("undoAuto", key=auto_key) == {"ok": False, "error": "no auto answer"}, "an auto answer is left to ask again"
+    assert ui.state()["autonomyNote"] == "", "an Ask again also ran on a host that never answered it"
     print("ok  two hosts: each Ask again undoes only its own host's auto answer and re-asks there")
 
     press(ui, "click:InboxOverlay~-1@dashboard")  # Clear all, then its confirm (Cancel, Clear all)
@@ -1676,12 +1685,15 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
     wait_state(ui, lambda st: st["waitingCount"] == 0, "Clear all empties the inbox")
 
     def cleared(who: str) -> bool:
-        recs = [r for r in _jsonl(Path(homes[who]) / "decisions.jsonl") if r["key"] in (twin_key, f"@undo:{aid[who]}")]
-        return len(recs) == 2 and all(r["closed"] == "cleared" and r["answer"] is None for r in recs)
+        recs = [r for r in _jsonl(Path(homes[who]) / "decisions.jsonl") if r["key"] in (twin_key, f"@undo:{aid[who]}", only_key)]
+        mine = [r for r in recs if not (who == "server" and r["key"] == only_key)]
+        return len(recs) == 3 and all(r["closed"] == "cleared" and r["answer"] is None for r in mine)
     deadline = time.time() + 20
     while not all(cleared(w) for w in homes) and time.time() < deadline:
         time.sleep(0.2)
     assert all(cleared(w) for w in homes), {w: [r for r in _jsonl(Path(h) / "decisions.jsonl") if r["key"] != "@dual-host-sync"] for w, h in homes.items()}
+    bystander = [r for r in _jsonl(Path(homes["server"]) / "decisions.jsonl") if r["key"] == only_key]
+    assert len(bystander) == 1 and bystander[0]["closed"] is None, f"the Mac's Clear all reached the server: {bystander}"
     assert ui.action("closeInbox")["ok"]
     for w, h in homes.items():  # nothing on either host tripped over a record (the fixture's own included)
         errs = [e for e in _jsonl(Path(h) / "diag" / "events.jsonl") if e.get("err") == "KeyError"]

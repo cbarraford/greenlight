@@ -995,9 +995,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && gateHeld == true && gateAllowed == true)
     var qOther = qAuto; qOther.id = UUID(); qOther.auto = "aud-2"; qOther.host = isLocalHost(host) ? "other-host" : "local"
     mainC.questions = [qOther]
+    let undoFrom = sshLog.count
     mainC.undoAuto(qOther)
-    check("core: Ask again on an auto answer runs autonomy.py undo on the host that answered it",
-          sshLog.last { $0.remote.contains("autonomy.py undo") }.map { sameHost($0.host, qOther.host ?? "") } == true)
+    let undos = sshLog[undoFrom...].filter { $0.remote.contains("autonomy.py undo") }
+    check("core: Ask again on an auto answer runs autonomy.py undo once, on the host that answered it",
+          undos.count == 1 && sameHost(undos[0].host, qOther.host ?? ""))
     var twin = Question(text: "Rebase the twin?", options: ["Rebase"], ping: true, key: "@twin"); twin.host = host
     var twinOther = twin; twinOther.id = UUID(); twinOther.host = qOther.host
     mainC.questions = [twin, twinOther]
