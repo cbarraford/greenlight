@@ -1353,7 +1353,8 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   assert.ok(await page.evaluate(() => document.activeElement === document.querySelector("#menu button")), "↑ doesn't walk a menu behind a dialog");
   await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement)), true, "Tab from the menu behind a dialog: back in the dialog");
-  await page.focus("#dlg button.pri"); await page.keyboard.press("Escape"); await page.evaluate(() => new Promise(r => setTimeout(r)));  // the dialog hands the keys to the terminal, whose focus() refocuses on a timer: let it
+  await page.focus("#dlg button.pri"); await page.keyboard.press("Escape");
+  assert.ok(await page.evaluate(() => $("menu").contains(document.activeElement)), "the dialog closed: the keys are back in the menu under it, not the terminal");
   await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("menu").hidden, document.activeElement.matches("#card .rv .mn")]), [true, true, true], "Esc, Esc: the dialog, then the menu");
   // a dialog over the card keeps Tab: focus on body under the dialog doesn't fall into the card behind it
@@ -1368,7 +1369,8 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
     "Esc with the keys slipped behind a dialog: back to the dialog, the goal draft kept");
   await page.keyboard.press("Escape");
   assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("card").hidden]), [true, false], "then Esc closes the dialog, not the card under it");
-  await page.evaluate(() => new Promise(r => setTimeout(r)));
+  await page.evaluate(() => new Promise(r => setTimeout(r)));  // past the terminal's deferred refocus, were it called
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card textarea")), true, "and the keys go back to the goal box it opened over");
   await page.focus("#card textarea"); await page.keyboard.press("Escape");
   // the sidebar hidden (⌘B) under the card: Esc can't go back to a row nobody sees, so the terminal gets the keys
   await page.focus("#card .goal"); await page.keyboard.press("Meta+b"); await page.keyboard.press("Escape");
@@ -1581,7 +1583,7 @@ test("workspace card: facts, agent actions, inline goal, delete asks once (or ne
   await page.focus("#dlg [data-esc]"); await page.evaluate(() => { const c = document.querySelector("#dlg [data-esc]"); c.disabled = true; c.blur() }); await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => $("dlg").contains(document.activeElement) && !document.activeElement.matches(".danger, :disabled")), true, "where it was is disabled now: Esc still lands in the dialog, never dead");
   await page.evaluate(() => { document.querySelector("#dlg [data-esc]").disabled = false });
-  await page.check("#dlg input[type=checkbox]"); await page.click("#dlg button.danger");
+  await page.check("#dlg input[type=checkbox]"); await page.click("#dlg button.danger"); await page.evaluate(() => new Promise(r => setTimeout(r)));  // the terminal's deferred refocus lands before the next dialog
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "rm", path: "/w/sidebar"});
   assert.equal((await lastSave(page)).noAskDel, true);
   await page.evaluate(() => term.tree({op: "rm", path: "/w/sidebar", risks: ["3 uncommitted files", "1 commit no remote has (the local branch keeps them)"]}));
