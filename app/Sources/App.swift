@@ -2417,8 +2417,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let web, let wid = termId(web) else { return }
         if let win = web.window, win !== termWindow, win.isVisible { presentWindow(win) } else { down(from: paletteCenter) }
         let at = Date()  // the hold runs from the pick, not from a stalled page's late answer
-        web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self, weak web] r, _ in
-            guard r as? Int == 0, let self, let web, termId(web) == wid else { return }  // ran, or threw mid-run: never again
+        web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self, weak web] r, err in
+            let threw = (err as? WKError)?.code == .javaScriptExceptionOccurred
+            guard r as? Int == 0 || (r == nil && err != nil && !threw), let self, let web, termId(web) == wid else { return }  // ran, or threw mid-run: never again; navigation-abort errors still queue
             pendingPalette[wid, default: []].append((at, args)); flushPalette(web)  // restored since it answered: run now; else its ready does
         }
     }
@@ -2434,7 +2435,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// The palette's jump to a workspace: in the New window it was opened from (that window's tabs), else the main Basement.
     private func toWorkspaceHere(_ path: String) {
         guard let web = paletteTermWeb, let win = web.window, win !== termWindow, win.isVisible else { return toWorkspace(path, from: paletteCenter) }
-        web.callJS("window.term && term.ws", [path, [String: String]()]); presentWindow(win)
+        paletteRun(web, ["openWs", ["ws": path, "app": true]])
     }
     /// The second Greenlight Center window the palette opened over, if it did: a jump down from it comes back up to it.
     private var paletteL1: NSWindow? { paletteReturnWindow.flatMap { w in l1s.values.first { $0.w === w }?.w } }
@@ -2504,8 +2505,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case let .appAction(id):
             switch id {
             case "goCenter": goUp(from: paletteTermWeb)  // over an extra Basement window: up from it, not the main one's trip
-            case "goBasement":  // over a second Center: its own floor bar's way down, so up comes back to it
-                if let l = paletteL1, let go = floorGo[ObjectIdentifier(l)]?.1 { go("basement") } else { followDown(paletteCenter === window ? fluid : nil); basement(from: paletteCenter) }
+            case "goBasement":  // over a visible Center: its own floor bar's way down (opens the sidebar if on the Pipe, rides on main, returns to a second)
+                if let c = paletteCenter, c.isVisible, let go = floorGo[ObjectIdentifier(c)]?.1 { go("basement") } else { floorDown("basement"); down(from: nil) }
             case "toggleChat": appToggleChat()
             case "toggleLive": appLive()
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
@@ -4038,7 +4039,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func goUp(from web: WKWebView? = nil) {
         if !riding, !upstairs, web == nil || web === termWindow.contentView, let l = downFromL1,
            let into = l1s.values.first(where: { $0.w === l })?.web {  // the main Basement, entered from a second Center: back to it
-            downFromL1 = nil; followUp(web, into: into); hand(l, from: termWindow); stepAside(termWindow); hideFloaters(); return presentWindow(l)
+            downFromL1 = nil; followUp(web, into: into); hand(l, from: termWindow); stepAside(termWindow); hideFloaters()
+            if window.isVisible { upstairs = true; syncOrbs() }  // the main Center is still up beside it: orb, ⌘⇧T, Glance and ⌘⇧U stay on it
+            return presentWindow(l)
         }
         if headedUp { if !riding { show() }; return }
         if !riding { followUp(web) }  // mid-ride Center is as you left it: the Basement's tab may not have followed it yet

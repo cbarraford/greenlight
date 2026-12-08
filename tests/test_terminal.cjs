@@ -977,7 +977,16 @@ test("a terminal's deferred refocus doesn't take focus back from what took it ne
   assert.equal(await after("cur.focus.t.focus(); palette(true)"), "pq", "⌘J right after a pane took focus keeps the palette's input");
   await page.keyboard.press("Escape");
   assert.equal(await after("palette(true); palRun(() => find(true))"), "fq", "the palette's Find… keeps the find box");
-  assert.equal(await after("find(false); cur.focus.t.focus()"), "", "a terminal's own focus still lands");
+  assert.equal(await after("term.focus()"), "fq", "a late term.focus() after a ride down does not steal focus from Find");
+  assert.equal(await after("find(false); term.runPaletteAction('renameLocal'); term.focus()"), "", "term.focus() does not steal focus from an open dialog");
+  assert.ok(await page.evaluate(() => !$("dlg").hidden && $("dlg").contains(document.activeElement)), "dialog input keeps focus after term.focus()");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => term.runPaletteAction("renameTab"));
+  await page.waitForFunction(() => Boolean(editing) && document.activeElement?.tagName === "INPUT");
+  await after("term.focus()");
+  assert.ok(await page.evaluate(() => Boolean(editing) && document.activeElement?.tagName === "INPUT"), "inline tab rename stays open and focused after term.focus()");
+  await page.keyboard.press("Escape");
+  assert.equal(await after("cur.focus.t.focus()"), "", "a terminal's own focus still lands");
   assert.ok(await page.evaluate(() => cur.focus.box.contains(document.activeElement)));
 });
 
@@ -1123,6 +1132,8 @@ test("Settings' accent and code font reach an open Basement: chrome accent, ever
   assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), "teal");
   await page.evaluate(() => term.accent("x'];alert(1)//"));
   assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), "teal", "not an accent id");
+  await page.evaluate(() => { term.accent(null); term.accent(undefined); term.accent(true); });
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), "teal", "non-strings are refused (no regex ToString coercion)");
   await page.evaluate(() => term.font("JetBrains Mono"));
   assert.match(await page.evaluate(() => [...panes.values()][0].t.options.fontFamily), /^"JetBrains Mono", "Symbols Nerd Font"/);
   await page.evaluate(() => term.font('Bad"; x'));
@@ -2834,6 +2845,11 @@ test("command palette bridge: term.paletteSnapshot() and term.runPaletteAction()
   assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "/w/fix-login")), true);
   assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "")), true, "openWs allows empty string for primary host home");
   assert.equal(await page.evaluate(() => curWs), "", "openWs('') switches to primary host home");
+  assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "/w/fix-login")), true);
+  assert.equal(await page.evaluate(() => {
+    term.workspaces({trees: [...trees, {ade: "orca", project: "p", name: "live-ag", path: "/w/live-ag", branch: "ag", resume: {session: "mc-live-ag"}}]});
+    return term.runPaletteAction("openWs", {ws: "/w/live-ag", app: true}) && cur.focus.session;
+  }), "mc-live-ag", "openWs with app: true attaches the workspace's live agent session");
   assert.equal(await page.evaluate(() => term.runPaletteAction("openWs", "/w/fix-login")), true);
   const beforeTabs = await page.evaluate(() => tabs.length);
   assert.equal(await page.evaluate(() => term.runPaletteAction("savedCmd", "cmd:0")), true);

@@ -2554,10 +2554,11 @@ def test_phase3_review_mode_hardening_repro_isolation_and_disk_gate(tmp_path):
     # 4. _validate_repro_target excludes UI_SUITES; _verify_llm_repro_cmd isolates env + kills tmux
     repo = tmp_path / "repo"
     (repo / "tests").mkdir(parents=True)
-    for fname in ("test_uitest.py", "test_uitest_l1.py", "test_repro_iso.py"):
+    for fname in ("test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py", "test_repro_iso.py"):
         (repo / "tests" / fname).write_text("import sys; sys.exit(1)\n")
     assert bughunt._parse_safe_repro_cmd("python3 tests/test_uitest.py", repo_dir=repo) is None
     assert bughunt._parse_safe_repro_cmd("python3 tests/test_uitest_l1.py", repo_dir=repo) is None
+    assert bughunt._parse_safe_repro_cmd("python3 tests/test_uitest_palette.py", repo_dir=repo) is None
     assert bughunt._parse_safe_repro_cmd("python3 tests/test_repro_iso.py", repo_dir=repo) is not None
 
     captured_env: dict[str, str] = {}

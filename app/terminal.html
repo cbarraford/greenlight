@@ -3267,7 +3267,7 @@ function runPaletteAction(id, arg){
   switch (id) {
     case "showTab": { const t = tabByKey(arg); if (t) { show(t); return true } return false }
     case "showTabSplit": { const t = tabByKey(arg); if (t) { show(t); split(cur.focus); return true } return false }
-    case "openWs": { if (typeof arg === "string") { openWs(arg); return true } return false }
+    case "openWs": { if (typeof arg === "string") { openWs(arg); return true } if (arg && typeof arg.ws === "string") { openWs(arg.ws, {}, arg.app === true); return true } return false }
     case "openWsNewSet": { if (typeof arg === "string") { newTab(arg, undefined, true); return true } return false }
     case "openWsSplit": { if (typeof arg === "string") { const had = wsTabs(arg).length > 0; openWs(arg); if (had && cur) split(cur.focus); return true } return false }
     case "fixCI": { if (arg && typeof arg.ws === "string" && typeof arg.prompt === "string") { newTab(arg.ws, defCmd(arg.ws, arg.prompt)); return true } return false }
@@ -3972,7 +3972,7 @@ window.term = {
   ws: (path, r) => { if (typeof path !== "string") return; if (restored) openWs(path, r, true); else pendingWs = [path, r] },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
   font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; panes.forEach(p => { p.t.options.fontFamily = fontStack(); p.fit.fit() }) },  // Settings › Code font, live
   asked: names => { ASKED = new Set(Array.isArray(names) ? names.filter(n => typeof n === "string") : []); render() },  // greenlight's questions' workspaces (the app's bell)
-  accent: a => { if (/^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
+  accent: a => { if (typeof a === "string" && /^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
   showPane: (id, ws, session) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws) || (session && p.session !== session)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace
   follow: path => {  // a plain switch down (⌘⇧T, the orb, the floor bar): Center's workspace, only if it has a tab here; never a new one
     if (typeof path !== "string" || !path) return false;
@@ -4017,7 +4017,7 @@ window.term = {
     if (x.autoBusy) { x.autoBusy = false; if (name && !x.manual) x.name = name } else { x.naming = false; if (name) { x.name = name; x.manual = false; x.sig = sigOf(x) } }
     render();
   },
-  focus: () => { if (!ready || !restored) return; if (!tabs.length) { if (waitTrees.length) focusWait = true; else newTab(acctHome()) } else cur.focus.t.focus() },  // a waiting request opens the first tab
+  focus: () => { if (!ready || !restored || editing || !$("find").hidden || !$("dlg").hidden || !$("pal").hidden || !$("adopt").hidden || !$("menu").hidden) return; if (!tabs.length) { if (waitTrees.length) focusWait = true; else newTab(acctHome()) } else cur.focus.t.focus() },  // a waiting request opens the first tab; never steal focus from open Find/dialogs/rename
   restore,
   tree: o => { treeDone(o) },
   turn: o => turnRead(o),

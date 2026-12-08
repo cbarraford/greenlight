@@ -219,6 +219,7 @@ def both_centers_up(ui, a, down_and_up, on_main):
     from_a()
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: other(l1(ui), a)["visible"] and not ui.state()["windows"]["terminal"]["visible"], what="up again to L1 a")
+    assert ui.state()["upstairs"] is True, "returning to L1 a while main Center is visible must restore upstairs"
     down_and_up("dashboard", on_main)  # back up on L1 a, the main Center still up beside it
     from_a()  # the main Chief's [console:], typed in the main composer while L1 a's trip is on
     chief_console(ui, "dashboard", lambda: ui.state()["keys"])
@@ -244,7 +245,17 @@ def both_centers_up(ui, a, down_and_up, on_main):
     palette_jump(ui, tw, "#jump", "action", "Greenlight Center", "appAct:goCenter")
     wait(lambda: on_main(ui.state()), what="up from the extra Basement window: the main Center, not L1 a")
     assert ui.action("close", window=tw)["ok"]
-    print("ok  with both Centers up, the main Center's b, Chief and floor bar leave the main Center (after L1 a's trip and its return), and another window's palette goes up to it")
+    assert ui.action("floorBar", window="dashboard", to="pipe")["ok"]
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="main Center to Pipe")
+    ui.wait_for("terminal", "document.body.classList.contains('noside')")
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up from Pipe to main Center")
+    palette_jump(ui, "dashboard", "#pal-btn", "action", "Basement (Terminal)", "appAct:goBasement")
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"] and not ui.state()["windows"]["dashboard"]["visible"], what="palette goBasement over main Center")
+    ui.wait_for("terminal", "!document.body.classList.contains('noside')", timeout=15)
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up after palette goBasement over main Center")
+    print("ok  with both Centers up, the main Center's b, Chief and floor bar leave the main Center (after L1 a's trip and its return), another window's palette goes up to it, and palette Go to Basement opens the sidebar")
 
 
 def l1_ways_down(ui, a, ws, on_a):

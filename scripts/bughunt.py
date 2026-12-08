@@ -2924,7 +2924,7 @@ def _validate_repro_args(norm: str, rest: list[str]) -> bool:
     return rest == []
 
 
-_EXCLUDED_REPRO_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py"})
+_EXCLUDED_REPRO_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py"})
 
 
 def _tmux_socket_exists(socket_name: str) -> bool:

@@ -205,8 +205,11 @@ def main():
         print("skip test_uitest_palette.py (macOS only)")
         return
     binary = Path(os.environ["UITEST_BINARY"]) if os.environ.get("UITEST_BINARY") else uitest.build_test_binary()
-    ghostty_home = Path(tempfile.mkdtemp(prefix="gl-uitest-ghostty-"))  # the app reads Ghostty's config here, never the Mac's own
-    with uitest.UITestSession(fixture="projects", binary=binary, args=["-ghosttyHome", str(ghostty_home)]) as ui:
+    with (
+        tempfile.TemporaryDirectory(prefix="gl-uitest-ghostty-") as _ghostty_dir,  # the app reads Ghostty's config here, never the Mac's own
+        uitest.UITestSession(fixture="projects", binary=binary, args=["-ghosttyHome", _ghostty_dir]) as ui,
+    ):
+        ghostty_home = Path(_ghostty_dir)
         assert ui.action("floor", to="basement")["ok"]
         ui.wait_for("terminal", "Boolean(window.term && term.isRestored() && tabs.length)")
         wait(lambda: ui.state()["dashPuckCount"] >= 2, "palette workspace data")
@@ -282,12 +285,17 @@ def main():
         assert tabs(ui, target) == 1, "closed window's queued action replayed in its replacement"
         print("ok  closing a window discards its held action before the id is reused")
 
-        # A workspace chosen in an extra window changes its tabs, leaving the main Basement alone.
+        # A workspace chosen in an extra window changes its tabs (even if unrestored yet), leaving the main Basement alone.
         main_ws = ui.eval("terminal", "curWs")["result"]
+        hold(ui, target)
         palette(ui, target, "fix-auth", "ws:")
+        wait(lambda: pending(ui, wid) == 1, "extra window's plain-Return workspace jump held")
+        (ui.home / "app-support" / f"terminals-{wid}.json").write_text(json.dumps({"tabs": [], "cur": 0}))
+        assert ui.eval(target, "(post({cmd: 'ready'}), true)")["ok"]
+        wait(lambda: pending(ui, wid) == 0, "extra window's held workspace jump flushed")
         ui.wait_for(target, "curWs.endsWith('/fix-auth')")
         assert ui.eval("terminal", "curWs")["result"] == main_ws
-        print("ok  native palette workspace jump stays in its extra window")
+        print("ok  native palette workspace jump stays in its extra window (and queues if unrestored)")
 
         assert ui.action("floor", to="center")["ok"]
         assert not ui.state()["windows"]["terminal"]["visible"]
