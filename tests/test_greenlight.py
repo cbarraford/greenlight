@@ -871,25 +871,39 @@ assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."  # the scan's
 with mock.patch.object(greenlight, "repo_main", lambda p: None):  # a save that can't tell which repo this is keeps the stamp
     _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", greenlight.lifecycle_doc("cloneapp")))
 assert "src=repo " in _own.read_text() and greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."
-greenlight.REPO_IDS.clear()  # a git that fails to answer: no id, nothing cached, nothing follows, and a save keeps the stamp
+greenlight.REPO_IDS.clear()  # a git that fails to answer: no id (for a TTL, not 30 s per call), nothing follows, a save keeps the stamp
 _stamped = _own.read_text().splitlines()[1]
 with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
-    assert greenlight._base_id("acme/cloneapp", "repo") is None and not greenlight.REPO_IDS
+    assert greenlight._base_id("acme/cloneapp", "repo") is None and greenlight.ade_common.git.call_count == 1
+    assert greenlight._base_id("acme/cloneapp", "repo") is None and greenlight.ade_common.git.call_count == 1
     _d = greenlight.lifecycle_doc("cloneapp")
     assert "follows_base" not in _d, _d
     _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", _d))  # saves your copy's own, older text
 assert _own.read_text().splitlines()[1] == _stamped
+greenlight.REPO_IDS.clear()  # its TTL is up
 (_cl[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR3.\n")
 trust.allow(str(_cl[1]))
 assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R3."  # which still follows once git answers
 _main = greenlight.repo_main("acme/cloneapp")
 greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_MAIN_TTL - 1, "stale")  # a long-lived process
 assert greenlight._base_id("acme/cloneapp", "repo") == greenlight._base_id("cloneapp", "repo") and greenlight.REPO_IDS[_main][1] == "example.invalid/acme/cloneapp"
+_own.unlink()  # a first save while git can't answer: a stamp without its id, which follows nothing while unsure
+greenlight.REPO_IDS.clear()
+with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
+    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", greenlight.lifecycle_doc("cloneapp")))
+    assert "src=repo " in _own.read_text() and " id=" not in _own.read_text()
+    (_cl[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR5.\n")
+    trust.allow(str(_cl[1]))
+    assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R."  # the first clone's text, as saved: R5. never arrives
+greenlight.REPO_IDS.clear()  # its TTL is up
+assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R."  # nor once git answers, until a save that knows the id
 # one forge project however its remote is written
 _at = "@"  # fixtures spell the remotes' user part apart, so no scan reads them as an address
-assert {greenlight._forge_key(r) for r in ("git" + _at + "github.com:Acme/App.git", "https://github.com/acme/app",
+assert {greenlight._forge_key(r) for r in ("git" + _at + "GitHub.com:acme/app.git", "https://github.com/acme/app",
         "ssh://git" + _at + "github.com/acme/app.git", "ssh://git" + _at + "ssh.github.com:443/acme/app.git",
         "https://token" + _at + "github.com/acme/app.git/", "ssh://git" + _at + "github.com:22/acme/app")} == {"github.com/acme/app"}
+assert greenlight._forge_key("git" + _at + "github.com:1234/app.git") == "github.com/1234/app" != greenlight._forge_key("git" + _at + "github.com:5678/app")
+assert greenlight._forge_key("../app.git") == "" and greenlight._forge_key("git" + _at + "srv:/git/App.git") != greenlight._forge_key("git" + _at + "srv:/git/app.git")
 assert greenlight._forge_key("/srv/repos/app") == "" and greenlight._forge_key("git" + _at + "gitlab.com:acme/ops/app.git") == "gitlab.com/acme/ops/app"
 _own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
