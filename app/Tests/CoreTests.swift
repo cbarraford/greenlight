@@ -852,6 +852,17 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     check("inbox: asked list carries workspace names", c.asked.count == 1 && (c.asked[0]["ws"] as? [String]) == ["feat-3", "fix-1"])
     c.ping(#"{"resolve": "@lift", "why": "shipped"}"#)
     check("inbox: resolve empties asked", c.asked.isEmpty)
+    // a second outbox (this Mac's beside the server's): its own `seen`, its pings answer here, and each host's resolve closes only its own
+    let mac = isLocalHost(host) ? "other-host" : "local", seenServer = c.seen()  // the host the run isn't on
+    c.ping("#start 7", from: mac)
+    c.ping(#"{"text": "mac-ws: stuck?", "key": "@stuck"}"#, from: mac)
+    c.ping(#"{"text": "srv-ws: stuck?", "key": "@stuck"}"#)
+    c.ping(#"{"resolve": "@stuck"}"#)
+    let left = c.waiting.filter { $0.key == "@stuck" }
+    check("inbox: a second outbox keeps its host, seen and resolve: \(left.map { $0.host ?? "-" })",
+          c.seen(mac) == 8 && c.seen() == seenServer + 2 && left.count == 1 && left[0].host == mac && left[0].text == "mac-ws: stuck?")
+    c.ping(#"{"resolve": "@stuck"}"#, from: mac)
+    check("inbox: its own resolve closes its ping", c.waiting.allSatisfy { $0.key != "@stuck" })
     c.name = "  Jarvis "; c.doneNaming()
     check("core: rename trims and persists", c.name == "Jarvis" && !c.editingName && ud.string(forKey: "name") == "Jarvis")
     c.name = " "; c.doneNaming()
@@ -1187,7 +1198,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.watched([["name": "ws-old", "state": "working"]])
     mainC.watched([["name": "ws-old", "state": "working"], ["name": "ws-watch", "state": "needs", "why": "ci"]])
     mainC.ping("#start 42")
-    let seen42 = mainC.seen == 42 && mainC.connected
+    let seen42 = mainC.seen() == 42 && mainC.connected
     mainC.ping(#"{"text":"Auto q?\nOptions: a | b","key":"k-auto","auto":{"id":"a9","choice":"a"}}"#)
     mainC.ping(#"{"text":"Sug q?\nOptions: x | y","key":"k-sug","suggest":{"choice":"x","prob":0.88,"count":4,"agree":4}}"#)
     let sugQ = mainC.waiting.first { $0.key == "k-sug" }

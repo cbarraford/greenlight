@@ -1536,6 +1536,7 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     ui.wait_for("terminal", f"(t => {json.dumps([n.replace('-', ' ') for n in names.values()])}.every(n => t.includes(n)))({side})",
                 timeout=20)
     print("ok  two hosts: the server's and the Mac's streams run at once; Center and the Basement show both hosts' workspaces")
+    verify_two_host_pings(ui, names["local"])
     # the Basement's first pane is on the server: it runs through the fixture's ssh shim (sshBin), never a real ssh on this Mac
     shim = os.path.realpath(ui.root / "bin" / "ssh")  # the session's GREENLIGHT_SSH_BIN
     exes = wait_state(ui, lambda st: shim in {os.path.realpath(e) for e in st["ptyExes"]}, "the Basement's server pane is open", 20)["ptyExes"]
@@ -1566,6 +1567,28 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     settle("the Mac's stream recovers on its own", lambda x: x["macStreaming"] and x["localStreamAge"] < FRESH, 30)
     assert_clean_web(ui, "two hosts")
     print("ok  two hosts: the Mac's stream restarts on its own after the outage, no page errors")
+
+
+def verify_two_host_pings(ui: uitest.UITestSession, mac_ws: str) -> None:
+    """Both hosts' outboxes are tailed: a ping in this Mac's lifts its Mac workspace on the page with the Mac as its host,
+    the server's resolve of the same key leaves it open, and the Mac's own resolve closes it."""
+    meta = json.loads((ui.root / "dual-host.json").read_text())
+    key = f"@stuck:{mac_ws}"
+
+    def put(home: str, ev: dict) -> None:
+        with open(Path(home) / "outbox.jsonl", "a") as f:
+            f.write(json.dumps(ev) + "\n")
+
+    asked = f"(ui.bell.asked || []).some(q => q.host === 'local' && (q.ws || []).includes({json.dumps(mac_ws)}))"
+    lifted = f"!!(puckOf({json.dumps(mac_ws)}) || {{}}).asked"
+    put(meta["local_home"], {"ts": time.time(), "text": f"{mac_ws}: stuck?\nOptions: dispatch again | stop", "key": key, "ws": [mac_ws]})
+    assert ui.wait_for("dashboard", f"{asked} && {lifted}", timeout=20)
+    put(meta["remote_home"], {"ts": time.time(), "resolve": key, "why": "the server's own"})
+    time.sleep(3)  # the server's tail reads it within a beat; it must not close the Mac's
+    assert ui.eval("dashboard", asked)["result"], "the server's resolve closed this Mac's ping"
+    put(meta["local_home"], {"ts": time.time(), "resolve": key, "why": "done"})
+    ui.wait_for("dashboard", f"!({asked})", timeout=20)
+    print("ok  two hosts: this Mac's outbox lifts its workspace; only the Mac's own resolve closes it")
 
 
 # Settings › Ride animation, shorter than the 0.6 s default: the same animated ride (riding, rideNext, a press mid-ride), in a

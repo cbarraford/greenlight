@@ -1616,6 +1616,18 @@ test("full send: a long matrix keeps the view in place, ↑ never parks a row un
   assert.equal((await m())[2], 0, "↑ scrolled the whole view");
   assert.deepEqual(page._errs || [], []);
 });
+test("full send: a ping lifts only its own host's workspace: a same-named twin on the other host stays as it was", async page => {
+  const snap = fsSnap();
+  snap.pucks.find(p => p.name === "plan-c")._runHost = "local";
+  const ask = host => [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1, host}];
+  await page.evaluate(([s, a]) => { mc.update(s); mc.bell(1, false, a) }, [snap, ask("horcrux")]);
+  assert.equal(await page.evaluate(() => !!puckOf("plan-c").asked), false, "the server's ping lifted this Mac's plan-c");
+  await page.evaluate(a => mc.bell(1, false, a), ask("local"));
+  assert.equal(await page.evaluate(() => puckOf("plan-c").asked && puckOf("plan-c").asked.id), "q1", "this Mac's ping didn't lift its plan-c");
+  await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
+  assert.deepEqual(page._errs || [], []);
+});
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
   assert.equal(await page.evaluate(() => puckOf("plan-c").agent.state), "working", "the fixture's agent is waiting");

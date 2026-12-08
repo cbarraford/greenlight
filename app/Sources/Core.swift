@@ -711,7 +711,7 @@ final class Core: ObservableObject {
     var asked: [[String: Any]] {
         waiting.compactMap { q in
             guard let ws = q.ws, !ws.isEmpty else { return nil }
-            return ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws]
+            return ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "host": hostNorm(q.host ?? host)]
         }
     }
     var askedJSON: String {
@@ -785,9 +785,7 @@ final class Core: ObservableObject {
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text, on: q.host ?? (q.ping ? host : nil)) }
-        if !doSend && text == "(dismissed)" && !selftest, let d = try? JSONSerialization.data(withJSONObject: dismissal(q)) {
-            ssh("\(py)/decisions.py dismiss", stdin: String(decoding: d, as: UTF8.self))  // the ✕: autonomy.py's gate counts it against its kind
-        }
+        if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed") -> [String: Any] {
         ["text": q.text, "key": q.key as Any? ?? NSNull(), "ping": q.ping, "chat": session == 0 ? "" : "chat-\(session)", "reason": reason]
@@ -797,8 +795,13 @@ final class Core: ObservableObject {
         let w = waiting
         questions = questions.map { var q = $0; if q.answer == nil { q.answer = "(dismissed)" }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
-        if !w.isEmpty && !selftest, let d = try? JSONSerialization.data(withJSONObject: w.map { dismissal($0, "cleared") }) {
-            ssh("\(py)/decisions.py dismiss", stdin: String(decoding: d, as: UTF8.self))
+        if !selftest { dismissOn(w, "cleared") }
+    }
+    /// Tells each asking host's decisions.jsonl which of its questions were dismissed (a ping from this Mac's outbox closes here).
+    private func dismissOn(_ qs: [Question], _ reason: String = "dismissed") {
+        for (h, g) in Dictionary(grouping: qs, by: { hostNorm($0.host ?? ($0.ping ? host : chatHost)) }) {  // as answer() routes it
+            guard let d = try? JSONSerialization.data(withJSONObject: g.map { dismissal($0, reason) }) else { continue }
+            ssh("\(pyCmd(on: h))/decisions.py dismiss", on: h, stdin: String(decoding: d, as: UTF8.self))
         }
     }
     /// The inbox row that's open: the one picked, else the oldest.
@@ -1519,30 +1522,38 @@ final class Core: ObservableObject {
 
     // MARK: pings
 
-    var seen: Int {  // outbox lines already shown, so pings sent while the Mac slept still arrive
-        get { ud.object(forKey: "seen") as? Int ?? -1 }
-        set { ud.set(newValue, forKey: "seen") }
-    }
+    /// Outbox lines already shown, one count per host's outbox, so pings sent while the Mac slept still arrive. -1: never read,
+    /// so the first tail starts at the end instead of replaying old pings. `host` keeps the old "seen" key.
+    func seen(_ h: String = host) -> Int { ud.object(forKey: seenKey(h)) as? Int ?? -1 }
+    func setSeen(_ n: Int, _ h: String = host) { ud.set(n, forKey: seenKey(h)) }
+    private func seenKey(_ h: String) -> String { sameHost(h, host) ? "seen" : "seen-\(hostNorm(h))" }
 
-    var outboxProc: Process?
-    func tailOutbox() {
-        let from = seen < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(seen)"
-        outboxProc = ssh("f=\(shellPath(greenlightHome))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
-            onLine: { [weak self] l in self?.ping(l) },
+    var outboxProc: Process?, localOutboxProc: Process?
+    /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
+    func tailOutbox(on h: String = host) {
+        let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
+        let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
+            on: h,
+            onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
-                self?.serverConnected = false
-                self?.syncConnected()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox() }
+                if main { self?.serverConnected = false; self?.syncConnected() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
             })
+        if main { outboxProc = p } else { localOutboxProc = p }
     }
 
-    func ping(_ l: String) {
-        if l.hasPrefix("#start ") { seen = Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0; serverConnected = true; syncConnected(); return }
-        seen += 1
+    func ping(_ l: String, from h: String = host) {
+        if l.hasPrefix("#start ") {
+            setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
+            if sameHost(h, host) { serverConnected = true; syncConnected() }
+            return
+        }
+        setSeen(seen(h) + 1, h)
         guard let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        let mine = { (q: Question) in q.ping && sameHost(q.host ?? host, h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
-            for i in questions.indices where questions[i].answer == nil && questions[i].key == k {
+            for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
                 if replyingTo == questions[i].id { replyingTo = nil }
             }
@@ -1553,9 +1564,9 @@ final class Core: ObservableObject {
         let key = j["key"] as? String
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
-        if aid == nil, questions.contains(where: { $0.ping && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key }) { return }
+        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key }) { return }
         var fresh = true  // a newer ping about the same workspace replaces the open one
-        for i in questions.indices where questions[i].ping && questions[i].answer == nil &&
+        for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
             ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
             questions[i].answer = "(superseded)"
             if replyingTo == questions[i].id { replyingTo = nil }
@@ -1563,7 +1574,7 @@ final class Core: ObservableObject {
         }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil)
-        q.host = host  // tailOutbox reads the outbox on `host`; a ping saved before this field answers there too (answer())
+        q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid
             questions.append(q)

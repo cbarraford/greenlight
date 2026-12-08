@@ -1567,7 +1567,7 @@ function widget(spec, small){
 /* greenlight asked about these workspaces (mc.bell's asked, from `greenlight.py ping --ws`): they read "Needs you", never shelved or folded into a step stack (on a shared MR, its stack carries the bell),
    until the question is answered, superseded or resolved. Applied to the whole snapshot so every view, count and page agrees. */
 function lift(p){
-  const q = (ui.bell.asked || []).find(q => arr(q.ws).includes(p.name));
+  const q = (ui.bell.asked || []).find(q => arr(q.ws).includes(p.name) && (!q.host || !p._runHost || q.host === p._runHost));  // a same-named twin on the other host isn't asked
   return q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
 }
 function relift(){ if (ui.raw) ui.snap = Object.assign({}, ui.raw, {pucks: ui.raw.pucks.map(lift)}) }
