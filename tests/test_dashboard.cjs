@@ -1562,6 +1562,12 @@ test("full send: Chief's own question (a ping, its agent not waiting) badges the
   await page.click("#main .abox .pchips button:has-text('Rebase')");
   assert.deepEqual(await posts(page, "answerPing"), [{cmd: "answerPing", id: "q1", text: "Rebase"}]);
 });
+const tabToFullSend = async page => {  // the sheet's scrim covers the bar and the native palette has no Full send: ⇧Tab (⇧⌥Tab on WebKit, as on a Mac) back out of the sheet, which traps no focus, up to the bar's segment
+  const on = () => page.evaluate(() => document.activeElement.matches("#bar .seg button[data-view=fullsend]"));
+  for (let i = 0; i < 80 && !await on(); i++) await page.keyboard.press(ENGINE === "webkit" ? "Shift+Alt+Tab" : "Shift+Tab");
+  assert.ok(await on(), "⇧Tab never reached the Full send segment");
+  await page.keyboard.press("Enter");
+};
 test("full send: its agent's question shows in the row with no last words, and its log answers it beside the row", async page => {
   const s = fsSnap(), q = "Which colour theme should the demo page use?";
   Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}});
@@ -1579,7 +1585,7 @@ test("full send: its agent's question shows in the row with no last words, and i
   await page.click("#bar .seg button[data-view=list]");
   await page.click('.lrow[data-name="plan-a"] .lbtn');
   await page.click("#anext");
-  await page.evaluate(() => mc.paletteAction("view", "fullsend"));  // back to Full send from the palette (the sheet's scrim covers the bar)
+  await tabToFullSend(page);
   assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-c,plan-c,true", "the sheet didn't move on to plan-c over its log");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
 });
@@ -1602,7 +1608,7 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "3"}, "typed words are no pick");
   await page.click("#bar .seg button[data-view=list]");  // plan-a, a board workspace, asks too: its sheet opens from the list while plan-c stays selected
   await page.click('.lrow[data-name="plan-a"] .lbtn');
-  await page.evaluate(() => mc.paletteAction("view", "fullsend"));  // back to Full send from the palette, plan-c's log still open under the sheet
+  await tabToFullSend(page);  // plan-c's log still open under the sheet
   assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-a,plan-c,true");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
   assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
