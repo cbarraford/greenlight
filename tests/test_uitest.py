@@ -1505,8 +1505,11 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
                 time.sleep(0.1)
         press(ui, "keys")
         wait_state(ui, lambda st: st["keys"] == "page", "the page has the keys")
-        got = ui.eval("dashboard", "document.activeElement?.id")["result"]
-        assert got == "anext", f"after {ui.eval('dashboard', 'window.__sheets')['result']} rebuilds the keys came back to {got!r}, not Next agent"
+        try:  # the page refocuses it on its window focus event, which WebKit sends after the native handover
+            ui.wait_for("dashboard", "document.activeElement?.id === 'anext'", timeout=5)
+        except TimeoutError:
+            got = ui.eval("dashboard", "document.activeElement?.id")["result"]
+            raise AssertionError(f"after {ui.eval('dashboard', 'window.__sheets')['result']} rebuilds the keys came back to {got!r}, not Next agent") from None
         print("ok  an answer sheet's Next agent keeps its place through rebuilds while the composer has the keys, and gets them back")
     finally:
         ui.eval("dashboard", "(() => { ui.answering = null; render(); return true })()")
