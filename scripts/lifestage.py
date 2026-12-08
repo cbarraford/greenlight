@@ -251,10 +251,11 @@ def review_scope(path, target, head, rec):
     if subprocess.run(["git", "-C", str(path), "cat-file", "-e", f"{last}^{{commit}}"], capture_output=True, timeout=60).returncode:
         return whole
     return (f"only what changed since the last round read {last[:12]}: "
-            f"`git diff $(git merge-tree --write-tree {last} $(git merge-base origin/{target} {head}) | head -n1) {head}` "
+            f"`git diff \"$(git merge-tree --write-tree {last} \"$(git merge-base origin/{target} {head})\" | head -n1)\" {head}` "
             f"({last[:12]} replayed onto the {target} commit {head[:12]} is built on, so {target}'s own changes, merged or "
             "rebased in, stay out; `-` lines with conflict markers are a merge or rebase conflict, their `+` side its "
-            "resolution, which needs a review). If that command errors, review the whole diff and say so")
+            "resolution, which needs a review). If that command errors (it does when either git step fails, never an empty diff), "
+            "review the whole diff and say so")
 
 
 def checks(r):

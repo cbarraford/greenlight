@@ -90,7 +90,7 @@ r = {"id": "id-rv", "name": "rv", "path": repo, "branch": "feat", "project": "oc
             "sha": r3, "pipeline": "success", "failed_jobs": [], "conflicts": False, "threads": 0, "todo_threads": [],
             "source_branch": "feat", "target_branch": "main"}}
 b = orchestrate.brief(r, ws_state.blank("rv"))
-assert f"git merge-tree --write-tree {r1} $(git merge-base origin/main {r3})" in b and f"reviewed octo/app 1 {r3} main" in b, b
+assert f'git merge-tree --write-tree {r1} "$(git merge-base origin/main {r3})"' in b and f"reviewed octo/app 1 {r3} main" in b, b
 b = orchestrate.brief(r | {"next": r["next"] | {"step": "ci_green"}}, ws_state.blank("rv"))
 assert "Review scope" not in b  # only the `reviewed` step
 # the record command the brief hands the agent, run as it is: the next round narrows from the head it recorded
@@ -126,9 +126,19 @@ assert "RESOLVED BY HAND" in out and "main-only2.txt" not in out and "feature.tx
 # the reviewer prompt (dash.py fills it the same way): the same command, and it reads the same scope
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prompts", "review.md")) as fh:
     text = re.sub(r"\{(\w+)\}", lambda m: {"last_review_sha": r4, "sha": r5, "target": "main"}.get(m[1], m[0]), fh.read())
-prompt_cmd = re.search(r"addressed: (git diff \$\(.+?\) \S+) \(", text)[1]
+prompt_cmd = re.search(r"addressed: (git diff \"\$\(.+?\)\" \S+) \(", text)[1]
 assert prompt_cmd == cmd, (prompt_cmd, cmd)
 assert sh(prompt_cmd) == out
+
+# when a git step fails (the last head force-pushed away, no origin/<target>, the head not fetched) the command errors,
+# never exits 0 with an empty diff, nor the working tree's diff when the checkout is dirty
+with open(os.path.join(repo, "dirty.txt"), "w") as fh:
+    fh.write("uncommitted\n")
+git("add", "dirty.txt")
+for broken in (cmd.replace(r4, "deadbeef" * 5), cmd.replace("origin/main", "origin/gone"), cmd.replace(r5, "cafe" * 10)):
+    p = subprocess.run(broken, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the scope command, broken
+    assert p.returncode and "uncommitted" not in p.stdout, (broken, p.returncode, p.stdout)
+git("rm", "-qf", "dirty.txt")
 
 lifestage._file("reviewed", "octo/app#1").unlink()
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))
