@@ -150,14 +150,6 @@ def test_your_copy_following_a_bundled_lifecycle_inside_the_worktree_runs_your_s
         info = local_gates.declared("octo/x", str(tmp_path / "wt"))
         res = local_gates.run(str(tmp_path / "wt"), "octo/x")
         elsewhere = local_gates.declared("octo/x", str(tmp_path / "other"))  # a worktree that isn't the base's: the base's checks
-        real = greenlight.lifecycle_doc
-        def gone(p, follow=True):  # your copy deleted between the two reads (a Settings reset): never the PR's checks
-            if not follow:
-                own.unlink(missing_ok=True)
-            return real(p, follow)
-        with mock.patch.object(greenlight, "lifecycle_doc", gone):
-            raced = local_gates.declared("octo/x", str(tmp_path / "wt"))
-    assert raced["untrusted"] and raced["gates"] == [], raced
     assert not info["untrusted"] and [g["cmd"] for g in info["gates"]] == ["true"] and info["file"] == str(own), info
     assert not res["untrusted"] and not (tmp_path / "wt" / "pwned").exists(), res
     assert [g["cmd"] for g in elsewhere["gates"]] == ["touch pwned"] and elsewhere["file"] == str(base), elsewhere

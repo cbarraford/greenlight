@@ -738,6 +738,7 @@ def ref(forge, n):
 
 REPO_MAIN: dict[str, tuple[float, str]] = {}  # project -> (when, its main checkout here): scan seeds it, repos.json fills misses
 REPO_MAIN_TTL = 300
+REPO_FAIL_TTL = 60  # _base_id: a git that failed is asked again sooner (meanwhile nothing follows, as before stamps)
 UNTRUSTED: dict[str, dict] = {}  # main checkout -> trust.snapshot of an in-repo playbook held back this run (scan pings them)
 
 
@@ -885,14 +886,14 @@ PHASE_RE = re.compile(r"\s*Phase:\s*`(define|build|verify|review|land)`")
 SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.M)
 
 
-def lifecycle_doc(project, follow=True):
+def lifecycle_doc(project):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
     follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` /
     `Phase:`. follows_base: the parts of your own copy taken from its base ({file, source}) instead, because you never changed them
-    (follow=False: your copy as saved)."""
+    (saved: your file's own text of each)."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
-    if follow and source == "yours" and (stamp := _stamp(text)):
+    if source == "yours" and (stamp := _stamp(text)):
         _follow_base(project, doc, stamp)
     return doc
 
@@ -900,7 +901,7 @@ def lifecycle_doc(project, follow=True):
 # your saved lifecycle remembers the base it was saved over: its kind (src: repo, bundled or default), which one (id: _base_id)
 # and one hash per part.
 # A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
-BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
+BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>\n]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
 
 
@@ -951,13 +952,13 @@ def _base_id(project, kind, f=None):
         return None
     else:
         hit = REPO_IDS.get(main)
-        if not hit or time.monotonic() - hit[0] >= REPO_MAIN_TTL:
+        if not hit or time.monotonic() - hit[0] >= (REPO_MAIN_TTL if hit[1] else REPO_FAIL_TTL):
             try:
                 url = ade_common.git(main, "remote", "get-url", "origin")  # "" with no origin, or when git fails: rev-parse tells
                 key = _forge_key(url) or (main if url or ade_common.git(main, "rev-parse", "--git-dir") else "")
-            except Exception:  # noqa: BLE001 - git timed out or couldn't run: unknown until REPO_MAIN_TTL is up (not 30 s a call)
+            except Exception:  # noqa: BLE001 - git timed out or couldn't run: unknown for REPO_FAIL_TTL (not 30 s a call)
                 key = ""
-            hit = REPO_IDS[main] = (time.monotonic(), key)
+            hit = REPO_IDS[main] = (time.monotonic(), key or (hit[1] if hit else ""))  # a failure keeps the last good key
         if not (key := hit[1]):
             return None
     return hashlib.sha256(key.encode()).hexdigest()[:8]
@@ -982,7 +983,7 @@ def _follow_base(project, doc, stamp):
     base = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
     for k in same:
         if _part_hash(doc, k) != _part_hash(base, k):
-            doc[k] = base[k]
+            doc.setdefault("saved", {})[k], doc[k] = doc[k], base[k]  # saved: your file's own text of it
             doc.setdefault("follows_base", []).append(k)
     if doc.get("follows_base"):
         doc["base"] = {"file": base["file"], "source": base["source"]}

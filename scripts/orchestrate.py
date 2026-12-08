@@ -113,7 +113,8 @@ def _lifecycle_ref(doc):
     in your file, so the brief points at the base for those."""
     ref = doc.get("file") or "(no MR: free-form goal)"
     if parts := doc.get("follows_base"):
-        names = ", ".join({"stages": "steps", "local_checks": "local checks"}.get(k, k) for k in parts)
+        names = [{"stages": "steps", "local_checks": "local checks"}.get(k, k) for k in parts]
+        names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
         ref += f" (take its {names} from {doc['base']['file']} instead: my copy follows that base there)"
     return ref
 

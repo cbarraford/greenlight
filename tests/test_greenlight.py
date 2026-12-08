@@ -936,6 +936,12 @@ assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R3."  # which stil
 _main = greenlight.repo_main("acme/cloneapp")
 greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_MAIN_TTL - 1, "stale")  # a long-lived process
 assert greenlight._base_id("acme/cloneapp", "repo") == greenlight._base_id("cloneapp", "repo") and greenlight.REPO_IDS[_main][1] == "example.invalid/acme/cloneapp"
+_good = greenlight._base_id("acme/cloneapp", "repo")
+greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_MAIN_TTL - 1, "example.invalid/acme/cloneapp")
+with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
+    assert greenlight._base_id("acme/cloneapp", "repo") == _good  # a git that fails later keeps the key it gave before
+greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_FAIL_TTL - 1, "")  # a failure is asked again sooner
+assert greenlight._base_id("acme/cloneapp", "repo") == _good
 _own.unlink()  # a first save while git can't answer: a stamp without its id, which follows nothing while unsure
 greenlight.REPO_IDS.clear()
 with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
@@ -952,6 +958,7 @@ assert "src=repo " in _own.read_text() and " id=" not in _own.read_text()  # kee
 subprocess.run(["git", "-C", str(_clones[0]), "remote", "remove", "origin"], check=True)  # no origin at all: its checkout
 greenlight.REPO_IDS.clear()
 assert greenlight._base_id("cloneapp", "repo") == greenlight.hashlib.sha256(str(_clones[0]).encode()).hexdigest()[:8]
+assert greenlight._stamp("# t\n<!-- greenlight-base: src=default\nWhy. -->\n") == {}  # a stamp is one line (no scan to the end)
 # a stamp line with trailing blanks, or moved above the title, is still the stamp, and never part of the intro
 _txt = "# t lifecycle\n<!-- greenlight-base: src=default -->\n\nWhy.\n\n1. `merge` — m.\n"
 for _t in (_txt.replace("-->", "-->  "), "<!-- greenlight-base: src=default -->\n" + _txt.replace("<!-- greenlight-base: src=default -->\n", ""),

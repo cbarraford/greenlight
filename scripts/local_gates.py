@@ -145,12 +145,12 @@ def declared(project, path):
     # when it's the PR's, they're your copy's own text as you saved it (never the PR's, and never none).
     follows = "local_checks" in doc.get("follows_base", ())
     src = doc["base"] if follows else doc
+    checks = doc.get("local_checks", "")
     if path and src.get("source") not in ("yours", "repo") and _inside(src["file"], path):
-        if follows:  # that base is the PR's: your checks as you saved them (unless your copy went meanwhile)
-            src = doc = greenlight.lifecycle_doc(project, follow=False)
-        if not follows or doc["source"] != "yours":
+        if not follows:
             return {"gates": [], "invalid": [], "file": src["file"], "untrusted": True}
-    gates, bad = parse(doc.get("local_checks", ""))
+        src, checks = doc, doc["saved"]["local_checks"]  # that base is the PR's: your checks as you saved them
+    gates, bad = parse(checks)
     return {"gates": gates, "invalid": bad, "file": src["file"], "untrusted": False}
 
 
