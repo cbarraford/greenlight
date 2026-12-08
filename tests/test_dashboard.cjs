@@ -1637,6 +1637,18 @@ test("full send: a failed answer from the log toasts when the log can't show it 
   await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't waiting on you any more"}));
   assert.match(await page.textContent(".toast"), /isn't waiting on you any more/, "a failed answer with no box to show it in showed nowhere");
 });
+test("full send: an agent at a trust prompt has its log's Open workspace, and nothing to answer there", async page => {
+  const s = fsSnap();
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "trust", text: "Do you trust the files in this folder?", cmd: ""}}});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  await page.click(".fsrow[data-fs='plan-c'] .fsws");
+  assert.match(await page.textContent(".fslog .fsans"), /Do you trust the files in this folder\?.*workspace terminal/);
+  assert.equal(await page.locator(".fslog .fsans #areply, .fslog .fsans .aopts").count(), 0, "a trust prompt takes no answer from the log");
+  await page.click(".fslog .fsans #atrust");
+  assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-c");
+  assert.equal(await page.locator("#main .abox #atrust").count(), 0, "its own page needs no Open workspace");
+  assert.equal((await posts(page, "answer")).length, 0);
+});
 test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
   const said = "Seconds are the Prometheus base unit. " + "Milliseconds read better at the point of authoring. ".repeat(80) + "\n\n" + ask;  // the real run: one 4000-char paragraph, then the ask
