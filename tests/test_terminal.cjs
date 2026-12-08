@@ -1289,6 +1289,28 @@ test("workspace card: the recommendation when it's on you, and the lifecycle bar
   assert.equal(await page.$("#card .rec"), null); assert.equal(await page.$("#card .sbar"), null);
 });
 
+test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cycles its actions and wraps, Esc goes back to the row (issue 365)", async page => {
+  await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "b", main: false,
+    agent: "done", goal: "x", steps: ["mr_open", "merge"], step_index: 0, step: "mr_open", owner: "agent"}]}));
+  const row = page.locator(".ws", {hasText: "sidebar"}).first();
+  await row.focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  const at = () => page.evaluate(() => { const a = document.activeElement; return a.id === "card" ? "card" : $("card").contains(a) ? [...$("card").querySelectorAll("button:not(:disabled), textarea")].indexOf(a) : a.className });
+  assert.equal(await at(), "card", "opening the card puts focus in it");
+  const n = await page.$$eval("#card button:not(:disabled)", b => b.length);
+  assert.ok(n >= 4, `the card's actions: ${n}`);
+  for (let i = 0; i < n; i++) { await page.keyboard.press("Tab"); assert.equal(await at(), i, `Tab ${i + 1} reaches action ${i}`) }
+  await page.keyboard.press("Tab"); assert.equal(await at(), 0, "Tab past the last action wraps to the first, never leaves the card");
+  await page.keyboard.press("Shift+Tab"); assert.equal(await at(), n - 1, "⇧Tab from the first wraps to the last");
+  await page.focus("#card .sbar"); await page.keyboard.press("Enter");
+  assert.equal(await page.getAttribute("#card .sbar", "aria-expanded"), "true", "↵ presses the focused action");
+  await page.keyboard.press("Space"); assert.equal(await page.getAttribute("#card .sbar", "aria-expanded"), "false", "so does space");
+  await page.click("#card .goal"); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), "BUTTON", "Tab out of the goal box goes on to the next action");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#card", c => c.hidden), true, "Esc closes the card");
+  assert.ok(await row.evaluate(r => r === document.activeElement), "and the keys go back to the row that opened it");
+});
+
 test("workspace card Connect: a new tab resumes the agent's session ID, or attaches its live Basement session", async page => {
   const row = n => page.locator(".ws", {hasText: n}).first(), open = async () => { await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
   const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "term-sidebar", main: false, agent: "done", ...x});

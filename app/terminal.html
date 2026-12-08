@@ -1835,7 +1835,7 @@ function showMenu(e, items, head){
   m.querySelector("button:not(:disabled)")?.focus();
 }
 // a workspace's card: what it is and how it's doing (git facts arrive from dash.py tree info), then what you can do with it
-let cardWs = null, cardHost = null, cardHover = false, noAskDel = false;
+let cardWs = null, cardHost = null, cardHover = false, noAskDel = false, cardBack = null;  // cardBack: where the keys were before the card took them
 const dur = ms => { const s = (Date.now() - ms) / 1000; return s < 60 ? "now" : s < 3600 ? `${s / 60 | 0}m` : s < 86400 ? `${s / 3600 | 0}h` : `${s / 86400 | 0}d` };
 const ago = ms => dur(ms) === "now" ? "just now" : dur(ms) + " ago";
 const when = ms => ms ? `<span title="${new Date(ms).toLocaleString()}">${ago(ms)}</span>` : "";
@@ -1899,7 +1899,7 @@ function connSync(ws, force){
   if (had) (cb && !cb.disabled ? cb : c).focus();
 }
 function wsMenu(e, ws, w){
-  clearTimeout(hoverT);
+  clearTimeout(hoverT); if (e.hover) cardBack = null; else if (!$("card").contains(document.activeElement)) cardBack = document.activeElement;
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
   if (!ws || ws[0] === "@") return showMenu(e, [["New terminal here", "", () => newTab(ws)], ...hostOf(ws) === "local" ? [["Rename…", "", renameLocal]] : [], null, closeAll]);
   if (!w?.ade) return showMenu(e, [["New terminal here", "", () => newTab(ws)], ["Copy path", "", () => post({cmd: "copy", text: ws})], null, closeAll]);  // gone from every ADE
@@ -1994,6 +1994,12 @@ function wsMenu(e, ws, w){
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
   c.tabIndex = -1; if (!e.hover) c.focus();  // Tab reaches the buttons; a hover leaves your typing in the terminal
   if (!e.hover || !(Date.now() - (facts.get(ws)?.at || 0) < 30e3)) post({cmd: "tree", op: "info", path: ws});  // hovering along the list doesn't ssh for every row
+}
+// Tab cycles inside the open card (issue 365): WebKit on macOS leaves buttons out of the Tab order unless the system's keyboard navigation is on
+function cardTab(e){
+  const c = $("card"), f = [...c.querySelectorAll("button:not(:disabled), textarea")].filter(x => x.getClientRects().length), k = f.indexOf(document.activeElement);
+  e.preventDefault(); e.stopPropagation(); if (!f.length) return c.focus();
+  f[k < 0 ? (e.shiftKey ? f.length - 1 : 0) : (k + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
 }
 // the lifecycle (dash.py progress) as a bar that opens into a checklist, and when it's on you what to do (dash.py advice; null: the suggestion's advice line)
 // ponytail: the step names and owner words are dashboard.html's too (STEP_NAMES, STEP_DONE, OWNER_SAY); keep them in step (tests/test_terminal.cjs checks)
@@ -3449,8 +3455,14 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘F / ⌘E find (⌘G / ⌘⇧G next / previous while it's open), ⌘Home / End / PgUp / PgDn scroll, ⌘← / → / ⌫ line start / end / kill,
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
+  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey && !$("card").hidden && $("card").contains(document.activeElement)) return cardTab(e);
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
-  if (e.key === "Escape" && (!$("menu").hidden || !$("card").hidden)) { e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT); $($("menu").hidden ? "card" : "menu").hidden = true; cur && cur.focus.t.focus(); return }
+  if (e.key === "Escape" && (!$("menu").hidden || !$("card").hidden)) {
+    e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT);
+    const c = $("card"), m = !$("menu").hidden; $(m ? "menu" : "card").hidden = true;
+    // the keys go back where they were: into the card after its own menu, to the sidebar row that opened it, else the terminal
+    const back = m ? !c.hidden && !cardHover && c : cardBack?.isConnected && $("tree").contains(cardBack) && cardBack;
+    back ? back.focus() : cur && cur.focus.t.focus(); return }
   if (e.key === "Escape" && !$("find").hidden) { e.preventDefault(); e.stopPropagation(); find(false); return }
   const free = cur && !editing && $("pal").hidden && $("dlg").hidden;
   if (cm.on && $("find").hidden && $("pal").hidden && $("dlg").hidden && !e.metaKey) { if (copyModeKey(e)) return }
