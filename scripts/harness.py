@@ -245,6 +245,19 @@ def resume_cmd(name, sid, binary_override=None):
     return [b, "--resume", sid]
 
 
+CONTINUE = {"claude": ["--continue"], "codex": ["resume", "--last"], "opencode": ["--continue"], "gemini": ["--resume", "latest"],
+            "pi": ["--continue"], "agy": ["--continue"]}  # its last session in the folder it starts in: terminal.html's RESUME
+
+
+def revive(name, cwd, sid=None, launched=True):
+    """The command line that brings `name` back in cwd after its terminal died (a tmux server gone with a reboot): the
+    permission, trust and model args launch gave it (interactive; launched=False, one you started in a tab: none), then its
+    session by id when known, else its own "continue the last one here". Codex's is a subcommand, so it goes before the flags."""
+    base = interactive(name, None, cwd=cwd) if launched else [binary(canonical(name))]
+    tail = resume_cmd(name, sid)[1:] if sid else CONTINUE[canonical(name)]
+    return [base[0], *tail, *base[1:]] if tail[0] == "resume" else [*base, *tail]
+
+
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 

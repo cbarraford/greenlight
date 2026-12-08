@@ -25,6 +25,7 @@ import trust
 import ade
 import ade_common
 import bins
+import diag
 import worktrunk
 from ade_common import MENU_ITEM_RE, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
@@ -38,6 +39,8 @@ SEP = "\t"
 EXTERNAL_BUSY_S = 30  # an outside agent whose terminal printed within this is at work: a spinner redraws every second (Linux
 # keeps the time to 8 s). Short, so an idle session's occasional redraw shows as working no longer than this
 NAME = "native"
+CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"  # Claude's own record per process: {sessionId, kind, tmux: "session:@w.%p", …}
+LAUNCHED_RE = re.compile(r"mc-[0-9a-f]{8}")  # fullmatch: launch()'s own sessions (session_reaper's); a tab you open is mc-<base36>
 
 
 TMUX_SOCKET = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
@@ -74,7 +77,8 @@ def tmux(*args):
         detail = f": {e.strerror}" if e.strerror else ""
         raise RuntimeError(f"tmux at {exe} can't run ({type(e).__name__}){detail}: check bins.tmux in config.json") from None
     if p.returncode:
-        if args and args[0] in READS and ("no server running" in p.stderr or "error connecting" in p.stderr):
+        gone = ("no server running", "error connecting", "server exited unexpectedly")  # the last: a read racing its death
+        if args and args[0] in READS and any(g in p.stderr for g in gone):
             return ""
         raise RuntimeError(f"tmux {args[0]}: {p.stderr.strip()[:300]}")
     return p.stdout
@@ -385,17 +389,22 @@ def _load_starts():
     return _load_json_dict(STARTS)
 
 
+def _write_json_0600(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(data))
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
 def _save_json_0600(path, data):
     with contextlib.suppress(OSError):  # a listing never fails over it: the clock just restarts
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(json.dumps(data))
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        _write_json_0600(path, data)
 
 
 def _save_starts(starts):
@@ -635,6 +644,10 @@ def worktrees():
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
+    try:
+        start = revive()  # first: an agent a dead server took is back before this scan decides anything
+    except OSError:  # a read-only or full GREENLIGHT_HOME: a listing never fails over it
+        start = None
     before, run_before = _load_starts(), _load_run_starts()
     ps, g = panes(), goals()
     repos = dict.fromkeys([*saved(), *(git_info(p["cwd"])["repoId"] for p in {p["cwd"]: p for p in ps}.values())])
@@ -689,6 +702,8 @@ def worktrees():
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in mine), default=None)})
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
+    with contextlib.suppress(OSError):
+        _note_live(start, ps, pm, recs)
     return out
 
 
@@ -851,27 +866,44 @@ def launch(path, agent, prompt, model=None, effort=None):
             bf.write(prompt)
         prompt = f"Your brief is in {brief}. Read it and follow it."
     s = f"mc-{secrets.token_hex(4)}"
+    _spawn(s, path, agent, harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))
+    launch_ms = int(time.time() * 1000)
+    with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
+        last_agent.note({path: (agent, s, launch_ms)}, force=True)
+    handle = tmux("display-message", "-p", "-t", s, "#{pane_id}").strip()
+    if handle:
+        _note_run_start(f"{s}:{handle}", launch_ms)
+    return {"terminal": {"handle": handle, "session": s}}
+
+
+def _spawn(s, path, agent, argv, respawn=False, env_path=None):
+    """Run argv (an agent's command line) in path as tmux session s: a new detached one, or respawn: in place of the bare
+    shell s runs now (a tab the app reopened after a reboot, `new-session -A`). env_path: the worktree whose isolation env
+    (ios, macos_app, web_env) it gets, when path is a folder inside it."""
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
-    inner_cmd = f"cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(harness.interactive(agent, prompt, cwd=path, model=model, effort=effort))
+    inner_cmd = f"cd -- {shlex.quote(abs_path)} || exit 1; " + shlex.join(argv)
     shell_cmd = "$SHELL -lic " + shlex.quote(inner_cmd) + "; exec $SHELL -l"
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET}
     with contextlib.suppress(Exception):
         import ios
 
-        env_map.update(ios.workspace_env(path))
+        env_map.update(ios.workspace_env(env_path or path))
     with contextlib.suppress(Exception):
         import macos_app
 
-        env_map.update(macos_app.workspace_env(path))
+        env_map.update(macos_app.workspace_env(env_path or path))
     with contextlib.suppress(Exception):
         import web_env
 
-        env_map.update(web_env.workspace_env(path))
+        env_map.update(web_env.workspace_env(env_path or path))
     for k, v in sorted(env_map.items()):
         env_flags.extend(["-e", f"{k}={v}"])
+    if respawn:  # the tab's pane_log pipe and hooks stay on the pane
+        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, shell_cmd)
+        return
     tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, shell_cmd]
     try:
         import pane_log
@@ -884,13 +916,154 @@ def launch(path, agent, prompt, model=None, effort=None):
     except Exception:
         pass
     tmux(*tmux_args)
-    launch_ms = int(time.time() * 1000)
-    with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
-        last_agent.note({path: (agent, s, launch_ms)})
-    handle = tmux("display-message", "-p", "-t", s, "#{pane_id}").strip()
-    if handle:
-        _note_run_start(f"{s}:{handle}", launch_ms)
-    return {"terminal": {"handle": handle, "session": s}}
+
+
+def _revive_file():
+    """{"server": the tmux server's start (s), "agents": {session: {path, cwd, harness[, sid]}}} (revive()), one per socket: a
+    scan of another server (a test's, --uitest's) never records over, or revives, this one's."""
+    return HOME / f"revive.{TMUX_SOCKET}.json"
+
+
+def _server_start():
+    """When the tmux server started (s), or None: none runs. A new value means the agents of the last one are gone."""
+    out = tmux("display-message", "-p", "#{start_time}").strip()
+    return int(out) if out.isdigit() else None
+
+
+def _revive_lock():
+    return ade_common.locked(_revive_file())  # one per socket, like the record
+
+
+def _claude_sids():
+    """{our tmux session: the session id of the interactive Claude in it}, from Claude's own per-process records: what
+    `claude --resume` takes, where `--continue` could pick a headless audit run in the same folder."""
+    best: dict[str, tuple[int, str]] = {}
+    for f in CLAUDE_SESSIONS.glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+            d = json.loads(f.read_text())
+            s, sid, at = str(d.get("tmux") or "").split(":", 1)[0], d.get("sessionId"), int(d.get("updatedAt") or 0)
+            if (d.get("kind") == "interactive" and last_agent.SESSION_RE.fullmatch(s) and isinstance(sid, str)
+                    and harness.SESSION_ID_RE.fullmatch(sid) and at >= best.get(s, (-1, ""))[0]):
+                best[s] = (at, sid)
+    return {s: sid for s, (_, sid) in best.items()}
+
+
+def _live(ps, pm, recs):
+    """{session: {path, harness[, sid]}}: our sessions whose pane runs an agent now, by what runs (a quit Claude leaves its title)."""
+    out, sids = {}, None
+    for p in ps:
+        s, owner = p.get("session") or "", _owner_of(p["cwd"], pm)
+        kind = owner and last_agent.SESSION_RE.fullmatch(s) and _pane_kind(p, owner, recs)
+        if not kind or last_agent.cmd(p) not in last_agent.CMDS[kind]:
+            continue
+        if kind == "claude" and sids is None:
+            sids = _claude_sids()
+        sid = (sids or {}).get(s) if kind == "claude" else None
+        out[s] = {"path": owner, "cwd": p["cwd"], "harness": kind, **({"sid": sid} if sid else {})}  # cwd: where its session is kept
+    return out
+
+
+def _note_live(start, ps, pm, recs):
+    """Record which agents this server runs, for revive() once it's gone. Never over a newer server's record (a scan that
+    listed the old server's panes and finished after the new one started), or once this server is gone."""
+    if start is None:
+        return
+    new = {"server": start, "agents": _live(ps, pm, recs)}
+    with _revive_lock():
+        cur = _load_json_dict(_revive_file())
+        if cur == new:
+            return
+        # server died or restarted mid-scan: keep the dead server's agents for revive(). Never compare starts by size: a
+        # clock that went back across a reboot would stop this server's agents from ever being recorded
+        if _server_start() != start:
+            return
+        _write_json_0600(_revive_file(), new)
+
+
+def _revive_one(s, a, ps):
+    """Bring one agent back in session s; -> what it did (a diag token)."""
+    path, kind = a.get("path"), a.get("harness")
+    if kind not in last_agent.CMDS or not isinstance(path, str) or not os.path.isdir(path):
+        return "gone"
+    pm = _path_map([path])
+    names = set().union(*last_agent.CMDS.values())
+    inside = [p for p in ps if _owner_of(p["cwd"], pm)]
+    if any(last_agent.cmd(p) in names for p in inside) or outside(path, paths=[path]):
+        return "busy"  # never a second agent beside one at work there (a worker the tick sent, one you started)
+    sid = a.get("sid") if kind == "claude" and isinstance(a.get("sid"), str) else None
+    cwd = a["cwd"] if isinstance(a.get("cwd"), str) and _owner_of(a["cwd"], pm) and os.path.isdir(a["cwd"]) else path
+    # a tab you opened (mc-<base36>) gets the bare harness: never launch's permission args on an agent you started yourself
+    argv = harness.revive(kind, cwd, sid, launched=bool(LAUNCHED_RE.fullmatch(s)))
+    tab = _tab(s)  # now, not from ps: the app may have reopened it, or you started using it, during the checks above
+    if tab == "busy":
+        return "busy"  # you're using the tab the app reopened under that name
+    try:
+        _spawn(s, cwd, kind, argv, respawn=tab == "shell", env_path=path)
+    except RuntimeError as e:  # the app's `new-session -A` won the race for the name: take its bare shell instead
+        if tab or "duplicate session" not in str(e) or _tab(s) != "shell":
+            raise
+        tab = "shell"
+        _spawn(s, cwd, kind, argv, respawn=True, env_path=path)
+    with contextlib.suppress(OSError):  # a fresh record: the scan counts it as working while it starts (_pane_kind)
+        last_agent.note({path: (kind, s, int(time.time() * 1000))}, force=True)
+    return "respawn" if tab else "start"
+
+
+def _tab(s):
+    """What tmux session s holds now: None (no such session), "shell" (one pane at a bare shell, which revive may replace)
+    or "busy" (anything else: you're using it)."""
+    here = [p for p in panes() if p.get("session") == s]
+    if not here:
+        return None
+    return "shell" if len(here) == 1 and osc.is_bare_shell(here[0].get("cmd") or "") else "busy"
+
+
+def _revive_order(agents):
+    """[(session, record)] to revive: at most one per folder and harness without a session id, since each would run its
+    harness's "continue the last one here" and all would land on the same conversation. The one last_agent last saw there
+    goes first (it most likely owns that newest conversation); the others are dropped (None)."""
+    newest = {r.get("session") for r in last_agent.load().values()}
+    items = sorted(agents.items(), key=lambda kv: kv[0] not in newest)  # stable: else the record's own order
+    out, taken = [], set()
+    for s, a in items:
+        key = None
+        if isinstance(a, dict) and not (a.get("harness") == "claude" and isinstance(a.get("sid"), str)):
+            key = (os.path.realpath(str(a.get("cwd") or a.get("path") or "")), a.get("harness"))
+        out.append((s, None if key in taken else a))
+        if key:
+            taken.add(key)
+    return out
+
+
+def revive():
+    """Bring back the agents a dead tmux server took with it (a reboot, a crash): each session that ran an agent at the last
+    scan of the old server comes back under its own name, so a tab the app reopens attaches to it, running its harness's
+    resume (harness.revive). Once per new server, first thing in a scan, so the tick sees the agent before it dispatches a
+    worker. -> the server's start (s), None when none runs. ponytail: idle at its prompt, never told to carry on; the tick's
+    nudges and dispatches see it like any idle agent."""
+    start = _server_start()
+    rec = _load_json_dict(_revive_file())
+    if not rec.get("agents") or rec.get("server") in (None, start):
+        return start
+    with _revive_lock():
+        start = _server_start()
+        rec = _load_json_dict(_revive_file())  # another scan may have done it while we waited
+        if not isinstance(rec.get("agents"), dict) or not rec["agents"] or rec.get("server") in (None, start):
+            return start
+        _write_json_0600(_revive_file(), {"server": start, "agents": {}})  # once: before anything can fail and be retried each scan
+        ps = panes()
+        for s, a in _revive_order(rec["agents"]):
+            if a is None:
+                diag.event("revive", did="dup", harness=rec["agents"][s].get("harness"))
+                continue
+            try:
+                did = _revive_one(s, a, ps) if last_agent.SESSION_RE.fullmatch(s) and isinstance(a, dict) else "gone"
+            except Exception:  # noqa: BLE001 - one agent's failure never stops the others or the scan
+                did = "fail"
+            diag.event("revive", did=did, harness=a.get("harness") if isinstance(a, dict) else None)
+        start = _server_start()  # again: the first _spawn may have started the server, a new start
+        _write_json_0600(_revive_file(), {"server": start, "agents": {}})
+    return start
 
 
 def terminals():

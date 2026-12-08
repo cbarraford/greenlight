@@ -94,17 +94,18 @@ def _newer(old, rec, panes):
     return rec["used"] >= old["used"] + REFRESH_MS if same else rec["used"] > old["used"] or not old["used"]
 
 
-def note(seen, panes=()):
+def note(seen, panes=(), force=False):
     """Record {path: (harness, session or None, used ms)}, where newer than what's stored (panes: ade_basement.panes(cmd=True),
-    to tell a stored session's agent has quit). Writes only on a change; a write also drops records of worktrees gone for a
-    day. A read error raises (OSError) rather than overwrite the file with only these."""
+    to tell a stored session's agent has quit; force: record even within REFRESH_MS of the same agent, e.g. launch/revive).
+    Writes only on a change; a write also drops records of worktrees gone for a day. A read error raises (OSError) rather than
+    overwrite the file with only these."""
     recs = {p: r for p, (h, s, used) in seen.items() if isinstance(p, str) and p.startswith("/")
             and (r := _record({"harness": h, "session": s, "used": used}))}
     if not recs:
         return
     with _lock():
         cur, now = load(strict=True), int(time.time() * 1000)
-        new = {p: r for p, r in recs.items() if _newer(cur.get(p), r, panes)}
+        new = recs if force else {p: r for p, r in recs.items() if _newer(cur.get(p), r, panes)}
         if not new:
             return
         cur = {k: v for k, v in {**cur, **new}.items() if k in new or now - v["used"] < STALE_MS or os.path.isdir(k)}

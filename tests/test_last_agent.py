@@ -37,11 +37,14 @@ def test_note_records_newest_and_writes_only_on_a_change(home):
     assert strip(last_agent.load()) == {"/w/a": {"harness": "codex"}, "/w/b": {"harness": "claude", "session": "mc-1a2b3c4d"}}
     with mock.patch.object(last_agent.os, "replace") as rep:
         last_agent.note({"/w/a": ("codex", None, NOW + 5000)})  # the same agent seconds later: nothing written
+        last_agent.note({"/w/b": ("claude", "mc-1a2b3c4d", NOW + 30_000)})  # same session within REFRESH_MS: throttled
         last_agent.note({"/w/a": ("claude", None, NOW - 1)})  # an older agent the ADE still lists: kept out
         assert not rep.called
+    last_agent.note({"/w/b": ("claude", "mc-1a2b3c4d", NOW + 30_000)}, force=True)  # launch/revive: bypasses REFRESH_MS
+    assert last_agent.load()["/w/b"]["used"] == NOW + 30_000
     last_agent.note({"/w/a": ("codex", None, NOW + last_agent.REFRESH_MS)})  # a minute on: refreshed
     assert last_agent.load()["/w/a"]["used"] == NOW + last_agent.REFRESH_MS
-    last_agent.note({"/w/b": ("codex", None, NOW + 1)})  # a newer agent replaces the record, session and all
+    last_agent.note({"/w/b": ("codex", None, NOW + 30_001)})  # a newer agent replaces the record, session and all
     assert strip(last_agent.load())["/w/b"] == {"harness": "codex"}
 
 
