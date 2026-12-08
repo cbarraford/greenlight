@@ -900,13 +900,14 @@ function newPane(tab, cmd, session = sid()){
   panes.set(id, p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
   return {p, mount(){
-    t.open(host); ownBlocks(t); fit.fit(); fit.observeResize();
+    t.open(host); ownBlocks(t); edgeScroll(t); fit.fit(); fit.observeResize();
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
     t.attachCustomWheelEventHandler(e => wheel(p, e, host));
     host.addEventListener("mousemove", e => { clearTimeout(p.lnkT); p.lnkT = setTimeout(() => linkHover(p, e), 40) });  // after ghostty-web's own 16ms-throttled hover
     host.addEventListener("mouseleave", lnkHide);
+    host.addEventListener("mousedown", e => tmuxDrag(p, e));
     host.addEventListener("click", e => {
-      if (e.button !== 0 || e.ctrlKey || t.hasSelection()) return;
+      if (e.button !== 0 || e.ctrlKey || t.hasSelection() || p.dragged) return;
       const l = t.currentHoveredLink;  // a plain click opens web URLs; ⌘-click is ghostty-web's own
       if (l && !e.metaKey) return post({cmd: "url", url: fullUrl(t, l)});
       if (e.metaKey && !l) {  // OSC 8 and file:line links require ⌘-click (or #lnkOpen) so plain focus clicks can't be hijacked
@@ -941,18 +942,74 @@ const FRESH_MARK = "\x1b]6973;greenlight-fresh\x07";  // App.freshMark: tmux cre
 const tmuxMouse = p => !!p.tmux && p.t.getMode(1006) && [1000, 1002, 1003].some(m => p.t.getMode(m));
 function wheel(p, e, host){
   const t = p.t, side = e.shiftKey && !e.deltaY;  // macOS turns ⇧ and a mouse's wheel sideways; ghostty-web reads deltaY only
-  if (p.dead || !(side ? e.deltaX : !e.shiftKey && tmuxMouse(p))) return false;  // ghostty-web's own scrolling
+  const own = p.dead || !(side ? e.deltaX : !e.shiftKey && tmuxMouse(p)), sel = t.selectionManager?.isSelecting;
+  if (own && !sel) return false;  // ghostty-web's own scrolling (smooth, so a selection being dragged scrolls here: it moves its end along)
   const lh = t.renderer?.getMetrics?.()?.height || 17, d = side ? e.deltaX : e.deltaY;
   p.wheel = (p.wheel || 0) + (e.deltaMode === 1 ? d : e.deltaMode === 2 ? d * t.rows : d / lh);
   const n = Math.trunc(p.wheel); p.wheel -= n;
   if (!n) return true;
-  if (side) { t.scrollLines(n); return true }
+  if (own || side) { t.scrollLines(n); if (sel) dragTo(t, e); return true }
   // ⌃ and ⌥ scroll as the plain wheel does: tmux binds no modified wheel but ours
   const r = host.getBoundingClientRect(), cw = r.width / t.cols, ch = r.height / t.rows;
   const x = Math.max(1, Math.min(t.cols, Math.floor((e.clientX - r.left) / cw) + 1)), y = Math.max(1, Math.min(t.rows, Math.floor((e.clientY - r.top) / ch) + 1));
+  if (sel) p.dragMove?.(e, true);
   if (n < 0) p.hist = true;  // the next keystroke leaves copy-mode first
   post({cmd: "in", id: p.id, d: `\x1b[<${n < 0 ? 64 : 65};${x};${y}M`.repeat(Math.min(Math.abs(n), 20))});
   return true;
+}
+// A drag in Greenlight's tmux is tmux's (App.tmuxOpts): copy-mode selects in tmux's history, so output streaming in can't move
+// the selection, the wheel extends it, and the pane's top and bottom rows scroll it on; the release copies (OSC 52: clip52) and
+// leaves copy-mode. It stays ghostty-web's until the pointer leaves the press's cell (a click, a link), and its row when that's the
+// top or bottom one, as tmux scrolls a drag that starts there. ⇧-drag, or one over the page's own scrollback, stays ghostty-web's.
+const cellAt = (t, e) => {  // 1-based, raw: outside the screen it's 0 or rows + 1 and beyond
+  const r = t.renderer.getCanvas().getBoundingClientRect(), m = t.renderer.getMetrics();
+  return [Math.floor((e.clientX - r.left) / m.width) + 1, Math.floor((e.clientY - r.top) / m.height) + 1];
+};
+const clampCell = (t, [x, y]) => [Math.max(1, Math.min(t.cols, x)), Math.max(1, Math.min(t.rows, y))];
+function tmuxDrag(p, e){
+  const t = p.t; p.dragged = false;
+  if (e.button || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || p.dead || !tmuxMouse(p) || t.getViewportY() > 0) return;
+  const [x0, y0] = clampCell(t, cellAt(t, e)), edge = y0 === 1 || y0 === t.rows, send = d => post({cmd: "in", id: p.id, d});
+  let at = "";
+  const move = p.dragMove = (ev, wheeled) => {  // the wheel before the pointer has moved: tmux's from the press, scrolling with it
+    const raw = cellAt(t, ev), [x, y] = clampCell(t, raw), k = `${x};${y}`;
+    if (k === at || !p.dragged && !wheeled && (edge ? raw[1] === y0 : x === x0 && y === y0)) return;
+    if (!p.dragged) {
+      const sm = t.selectionManager; sm.markCurrentSelectionDirty(); sm.isSelecting = false; sm.selectionStart = sm.selectionEnd = null; sm.stopAutoScroll(); sm.requestRender();
+      p.dragged = p.hist = true; send(`\x1b[<0;${x0};${y0}M`);
+    }
+    at = k; send(`\x1b[<32;${k}M`);
+  };
+  const up = ev => {
+    removeEventListener("mousemove", move, true); removeEventListener("mouseup", up, true); p.dragMove = null;
+    if (p.dragged) { p.clipAt = Date.now(); send(`\x1b[<0;${clampCell(t, cellAt(t, ev)).join(";")}m`) }
+  };
+  addEventListener("mousemove", move, true); addEventListener("mouseup", up, true);
+}
+// tmux's copy at a drag's end: one OSC 52, taken only just after the page's own release, as allow-passthrough lets an app send one
+function clip52(p, s){
+  if (p.c52 == null) { const w = (p.c52t || "") + s, i = w.indexOf("\x1b]52;"); p.c52t = w.slice(-5); if (i < 0) return; p.c52 = ""; s = w.slice(i) }
+  p.c52 += s; p.c52t = "";
+  const m = p.c52.match(/^\x1b\]52;[^;\x07\x1b]*;([^\x07\x1b]*)[\x07\x1b]/);
+  if (!m && p.c52.length < 1 << 24) return;  // its end is in a later read
+  p.c52 = null;
+  if (!m || !p.tmux || !(Date.now() - (p.clipAt || 0) < 5000)) return;
+  p.clipAt = 0;
+  try { post({cmd: "copy", text: new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0)))}) } catch { /* "?" (a read) or not base64 */ }
+}
+// a selection being dragged follows the wheel: its end is the cell under the pointer after the scroll
+function dragTo(t, e){
+  const sm = t.selectionManager, [x, y] = clampCell(t, cellAt(t, e));
+  sm.markCurrentSelectionDirty(); sm.selectionEnd = {col: x - 1, absoluteRow: sm.viewportRowToAbsolute(y - 1)}; sm.requestRender();
+}
+// ghostty-web scrolls a selection whenever the pointer is within 30px of its top or bottom, one pressed there and nudged away
+// too: only toward the edge the pointer moved to
+function edgeScroll(t){
+  const sm = t.selectionManager, own = sm?.updateAutoScroll?.bind(sm), E = sm?.constructor.AUTO_SCROLL_EDGE_SIZE || 30;
+  if (!own) return;
+  let was = null;
+  t.renderer.getCanvas().addEventListener("mousedown", e => was = e.offsetY);
+  sm.updateAutoScroll = (y, h) => { const dy = y - (was ?? y); was = y; if (dy < 0 ? y < E : dy > 0 && y > h - E) own(y, h); else if (dy) sm.stopAutoScroll() };
 }
 // Keys ghostty-web gets wrong next to Ghostty's defaults (ghostty +list-keybinds --default): the bytes to send, "" when
 // handled here with nothing to send, null to leave it to ghostty-web. ⌘ keys are in the window listener below.
@@ -3966,7 +4023,7 @@ window.term = {
     if (reveal(path)) save();
     show(t); render(); return true },
   suggest: o => { sugg.set(o.name, {...o, at: Date.now()}); drawNext(); drawRec() },
-  feed: (id, b64) => { const p = panes.get(id); if (!p) return; const b = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)); p.t.write(b); p.out = Date.now(); sniff(p, p.dec.decode(b, {stream: true})); if (!p.tab.manual) settle(p.tab) },
+  feed: (id, b64) => { const p = panes.get(id); if (!p) return; const b = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)); p.t.write(b); p.out = Date.now(); const s = p.dec.decode(b, {stream: true}); clip52(p, s); sniff(p, s); if (!p.tab.manual) settle(p.tab) },
   exited: (id, code) => {
     const p = panes.get(id); if (!p) return;
     // ssh couldn't connect, or lost it (sleep, wifi): the session lives on remotely, so the pane (and the saved layout) stays
