@@ -822,7 +822,7 @@ def test_idle_redrawing_agent_on_non_merged_finished_workspaces(gl_home, monkeyp
 
 
 def test_unsent_draft_at_an_idle_prompt_keeps_the_workspace(gl_home, monkeypatch):
-    # removing a worktree kills its panes: text typed at an idle agent's prompt but not sent must keep it, merged or not.
+    # removing a worktree kills its panes: text typed at an idle agent's prompt but not sent keeps it while not merged.
     # The screens go through the native backend's real `terminal read` and ade_common.draft().
     import ade
     import ade_basement
@@ -865,15 +865,69 @@ def test_unsent_draft_at_an_idle_prompt_keeps_the_workspace(gl_home, monkeypatch
     del screens["%7"]  # unreadable: kept
     assert _evaluate(world, rev, busy=["/w/review-1766"]) == held
 
-    # apply's re-check, merged or not, sees a draft typed since the scan
+    # apply's re-check sees a draft typed since the scan: not merged, it keeps the workspace
     screens["%7"] = "Done.\n" + "─" * 60 + "\n❯ one more thing\n" + "─" * 60
     live[("terminal", "list")] = {"terminals": []}
     live[("worktree", "list")] = {"worktrees": [{"id": "/w/review-1766", "path": "/w/review-1766", "agents": [agent]}]}
     row = {"id": "/w/review-1766", "ids": ["/w/review-1766"], "path": "/w/review-1766", "merged_at": None}
     assert cleanup.still_busy(row) is True
-    assert cleanup.still_busy({**row, "merged_at": now_ms - 7.2e6}) is True
     screens["%7"] = "Done.\n" + "─" * 60 + "\n❯ \n" + "─" * 60
     assert cleanup.still_busy(row) is False
+
+
+def test_unsent_draft_after_merge_goes_once_the_agent_sat_quiet(gl_home, monkeypatch):
+    # merged: a draft keeps the workspace only while in_use does (its session wrote in the last ACTIVE_MINUTES, or a
+    # non-agent terminal printed). Once the agent sat quiet longer than that, the text goes, and the reason says so.
+    import ade
+    import ade_basement
+
+    now_ms = cleanup.NOW_MS
+    merged_ms = now_ms - 4 * 3600_000
+    merged = datetime.datetime.fromtimestamp(merged_ms / 1000, datetime.UTC).isoformat()
+    world = World([{**_mr(326, "merged", "fix/d", sha="t326"), "merged_at": merged}])
+    world.tree("/w/d", tip="t326", merge="fix/d")
+    turn = {"at": merged_ms - 6e5}  # its last turn: before the merge, four hours ago
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: turn["at"])
+    screens = {"%9": "Done.\n" + "─" * 60 + "\n❯ also bump the docs\n" + "─" * 60}
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: screens[a[4]])
+    out_at = {"ms": now_ms - 4 * 3600_000}  # the pane's last output: as old as the turn (genuinely quiet)
+    w = {"id": "/w/d", "repoId": "r", "path": "/w/d", "branch": "refs/heads/fix/d",
+         "agents": [{"state": "done", "agentType": "claude", "handle": "%9", "updatedAt": merged_ms}]}
+
+    def orca(*a):
+        if a[:2] == ("terminal", "read"):
+            return ade.call(*a)
+        if a[:2] == ("terminal", "list"):
+            return {"terminals": [{"worktreeId": "/w/d", "lastOutputAt": out_at["ms"], "agentIdentity": "claude"}]}
+        return {("worktree", "list"): {"worktrees": [w]}, ("repo", "list"): {"repos": [{"id": "r", "path": "/r"}]}}[a[:2]]
+
+    def scan():
+        with (mock.patch.object(cleanup, "Repo", return_value=_repo()), mock.patch.object(cleanup, "run", side_effect=world.run),
+              mock.patch.object(cleanup.os.path, "isdir", return_value=True)):
+            [row] = cleanup.scan()
+        return row
+
+    monkeypatch.setattr(cleanup, "orca", orca)
+    gone = ("candidate", "MR !326 merged; its agent's unsent text goes with it")
+    assert _evaluate(world, w, busy=[]) == gone  # quiet past ACTIVE_MINUTES
+    assert _evaluate(world, w, busy=["/w/d"]) == gone  # its prompt redrawing: still not a turn
+    row = scan()  # apply's re-check takes the scan's own row, through busy_terminals on that old lastOutputAt
+    assert (row["verdict"], row["reason"]) == gone and row["merged_at"] and cleanup.still_busy(row) is False
+    out_at["ms"] = time.time() * 1000
+    assert cleanup.still_busy(row) is False and row["reason"] == gone[1]  # noted once
+
+    active = ("skip", f"MR !326 merged, but a terminal was active in the last {cleanup.ACTIVE_MINUTES}m")
+    turn["at"] = now_ms - 6e5  # its session wrote ten minutes ago: kept
+    assert _evaluate(world, w, busy=["/w/d"]) == active
+    assert cleanup.still_busy(row) is True
+    turn["at"] = merged_ms - 6e5
+    assert _evaluate(world, {**w, "shell_busy": True}, busy=["/w/d"]) == active  # a shell beside it printed: kept
+
+    screens["%9"] = "Done.\n" + "─" * 60 + "\n❯ \n" + "─" * 60  # nothing typed: no note
+    row = scan()
+    assert (row["verdict"], row["reason"]) == ("candidate", "MR !326 merged")
+    screens["%9"] = "Done.\n" + "─" * 60 + "\n❯ one more thing\n" + "─" * 60  # typed since the scan: apply notes it
+    assert cleanup.still_busy(row) is False and row["reason"] == gone[1]
 
 
 def test_chief_question_goes_through_the_real_outbox(gl_home):
