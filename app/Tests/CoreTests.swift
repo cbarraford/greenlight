@@ -1688,6 +1688,22 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.checkIn()
     check("core: error notes, inbox R/1/Up, question fallback, tailOutbox, and voice-on DWIM paths",
           autErr && s1WriteErr && openedReply && pickedDigit && matchedFallback && mainC.waiting.contains { $0.key == "kt" })
+    // an open chat question asked since the last action holds the check-in; a ping, an answered one or an older one doesn't
+    mainC.questions = []; mainC.lastActive = Date(timeIntervalSinceNow: -120)
+    let noneOpen = !mainC.hasOpenChatQuestion
+    mainC.questions.append(Question(text: "Ping?", options: ["a"], ping: true))
+    let pingFree = !mainC.hasOpenChatQuestion
+    mainC.questions.append(Question(text: "Next?", options: ["x", "y"], ping: false))
+    let holds = mainC.hasOpenChatQuestion
+    mainC.checkedIn = false; sshLog = []
+    mainC.checkIn()
+    let noCheckInGate = !sshLog.contains { $0.remote.contains("check-in") } && !mainC.checkedIn
+    mainC.lastActive = Date()
+    let olderFree = !mainC.hasOpenChatQuestion
+    mainC.lastActive = Date(timeIntervalSinceNow: -120)
+    mainC.questions = mainC.questions.map { var q = $0; q.answer = "x"; return q }
+    let answeredFree = !mainC.hasOpenChatQuestion
+    check("core: an open chat question holds the idle check-in", noneOpen && pingFree && holds && noCheckInGate && olderFree && answeredFree)
 
     // 11. RulesStore full sshOverride lifecycle + Core helpers (localShown, hostPending, shortcut, showDockIcon, pasteFiles, maxTotal, gemini-4-neon migration)
     var removedStdin = [String]()

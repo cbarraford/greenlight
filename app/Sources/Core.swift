@@ -79,6 +79,9 @@ final class Core: ObservableObject {
         try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)
     }
     static let approvalTTL: TimeInterval = 3600  // matches chat.py APPROVAL_TTL
+    /// A reply's choices still open in this chat, asked since you last did anything here: the chat is already asking you,
+    /// so the idle check-in doesn't ask the same thing again. One asked before your last action doesn't hold it.
+    var hasOpenChatQuestion: Bool { waiting.contains { !$0.ping && $0.ts > lastActive && sameHost($0.host ?? chatHost, chatHost) } }
     var hasPendingApproval: Bool {
         let now = Date()
         return msgs.contains { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
@@ -1086,14 +1089,14 @@ final class Core: ObservableObject {
     func checkIn() {
         expireStaleApprovals()
         let atMac = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) < 120
-        guard checkInMins > 0, !checkedIn, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval, atMac, Date().timeIntervalSince(lastActive) > Double(checkInMins * 60) else { return }
+        guard checkInMins > 0, !checkedIn, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval, !hasOpenChatQuestion, atMac, Date().timeIntervalSince(lastActive) > Double(checkInMins * 60) else { return }
         checkedIn = true
         let activityAt = lastActive
         gate("check-in", text: "Idle check-in after \(checkInMins) minutes without Greenlight activity; ask what workspace to work on next") { [weak self] ok in
             guard let self, ok, self.checkedIn, self.lastActive == activityAt, self.checkInMins > 0,
                   Date().timeIntervalSince(self.lastActive) > Double(self.checkInMins * 60) else { return }
             self.expireStaleApprovals()
-            guard self.run == nil, self.clearing == 0, self.queue.isEmpty, !self.hasPendingApproval else {
+            guard self.run == nil, self.clearing == 0, self.queue.isEmpty, !self.hasPendingApproval, !self.hasOpenChatQuestion else {
                 self.checkedIn = false  // the timer can retry after the competing work finishes
                 return
             }
