@@ -1108,7 +1108,7 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
             ui1.wait_for("dashboard", f"bState(ui.ask[{BATCH!r}]).step === {want}", timeout=3)
         except TimeoutError:
             where = (f"[bState(ui.ask[{BATCH!r}]).step, document.activeElement && (document.activeElement.id || document.activeElement.tagName), "
-                     "Boolean(document.activeElement && document.activeElement.closest('.sheet')), keysAway]")
+                     "Boolean(document.activeElement && document.activeElement.closest('.sheet')), keysAway, window.__sent && __sent.length]")
             raise AssertionError(f"{why} ({ui1.eval('dashboard', where)})") from None
 
     def sent() -> list:
@@ -1124,7 +1124,6 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
         ok(f"mc.asked({{name: {BATCH!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'A'}}, {{key: '2', label: 'B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)
-        time.sleep(0.5)  # past justSwapped's 400 ms
         assert ui1.native_click("dashboard", "#ahead")["ok"]
         ui1.wait_for("dashboard", "document.activeElement?.id === 'ahead'", timeout=3)
         wait_step(0, "initial step wasn't 0")
@@ -1135,23 +1134,25 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
         assert ui1.key("dashboard", "1")["ok"]
         wait_step(1, "1 didn't pick and move to the second question")
         assert ui1.key("dashboard", "return", cmd=True)["ok"]
-        time.sleep(0.4)
-        assert not sent(), f"⌘↵ sent a batch with a question unanswered: {sent()}"
         assert ui1.key("dashboard", "2")["ok"]
-        wait_step(2, "2 didn't pick and move to Review")
+        wait_step(2, "2 didn't pick and move to Review")  # keys land in order: the ⌘↵ before it has been handled
+        assert not sent(), f"⌘↵ sent a batch with a question unanswered: {sent()}"
         assert ui1.key("dashboard", "return")["ok"]  # a plain Return on Review isn't ⌘↵
-        time.sleep(0.4)
+        assert ui1.key("dashboard", "left")["ok"]
+        wait_step(1, "← on Review didn't move back to the second question")  # so the Return has been handled
         assert not sent(), f"Return without ⌘ sent the batch: {sent()}"
+        assert ui1.key("dashboard", "right")["ok"]
+        wait_step(2, "→ didn't move back to Review")
         assert ui1.key("dashboard", "return", cmd=True)["ok"]
         ui1.wait_for("dashboard", "__sent.length === 1", timeout=5)
         m = sent()[0]
         assert m["name"] == BATCH and m.get("batch") is True, m
         assert [a["keys"] for a in json.loads(m["text"])["answers"]] == [["1"], ["2"]], m
         print("ok  the batch picker: → and ← step its questions, ⌘↵ waits for every answer, then sends them all at once")
-    finally:  # never an assert here: it would hide the failure that got us here
-        ui1.eval("dashboard", "(() => { if (ui.answering) closeAnswer(); if (ui.page) closePage(); "
-                 "if (window.__upd) { mc.update = __upd; post = __post } "
-                 f"mc.update({{...ui.raw, pucks: ui.raw.pucks.filter(p => p.name !== {BATCH!r})}}); return true }})()")
+    finally:  # never an assert here: it would hide the failure that got us here; a throw in one undo still runs the rest
+        ui1.eval("dashboard", "(() => { try { if (window.__upd) { mc.update = __upd; post = __post } } "
+                 "finally { try { if (ui.answering) closeAnswer() } "
+                 f"finally {{ mc.update({{...ui.raw, pucks: ui.raw.pucks.filter(p => p.name !== {BATCH!r})}}) }} }} return true }})()")
 
 
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:

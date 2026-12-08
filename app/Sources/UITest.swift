@@ -703,7 +703,7 @@ final class UITestServer {
         guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
         if win.firstResponder !== web { win.makeFirstResponder(web) }
         web.keyDown(with: down); web.keyUp(with: up)
-        done(["ok": true, "key": key, "shift": flags.contains(.shift), "cmd": flags.contains(.command)])
+        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command)])
     }
 
     private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
