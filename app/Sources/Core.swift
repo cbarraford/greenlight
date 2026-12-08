@@ -804,7 +804,7 @@ final class Core: ObservableObject {
         if !selftest { dismissOn(w, "cleared") }
     }
     /// Tells each asking host's decisions.jsonl which of its questions were dismissed (a ping from this Mac's outbox closes here).
-    private func dismissOn(_ qs: [Question], _ reason: String = "dismissed") {
+    func dismissOn(_ qs: [Question], _ reason: String = "dismissed") {
         for (h, g) in Dictionary(grouping: qs, by: { hostNorm(askedOn($0)) }) {
             guard let d = try? JSONSerialization.data(withJSONObject: g.map { dismissal($0, reason) }) else { continue }
             ssh("\(pyCmd(on: h))/decisions.py dismiss", on: h, stdin: String(decoding: d, as: UTF8.self))

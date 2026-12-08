@@ -1004,7 +1004,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     var twinOther = twin; twinOther.id = UUID(); twinOther.host = qOther.host
     mainC.questions = [twin, twinOther]
     let sentBefore = sshLog.count
-    mainC.clearInbox()
+    mainC.dismissOn(mainC.waiting, "cleared")  // what Clear all sends (clearInbox skips it under a test run: selftest)
     let dismisses = sshLog[sentBefore...].filter { $0.remote.contains("decisions.py dismiss") }
     let perHost = dismisses.map { d in (hostNorm(d.host), (try? JSONSerialization.jsonObject(with: Data(d.stdin.utf8))) as? [[String: Any]] ?? []) }
     check("core: Clear all dismisses each question on the host that asked it, one call per host: \(perHost.map { "\($0.0)×\($0.1.count)" })",

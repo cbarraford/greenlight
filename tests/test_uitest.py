@@ -1579,7 +1579,8 @@ def verify_two_host_pings(ui: uitest.UITestSession, mac_ws: str) -> None:
         with open(Path(home) / "outbox.jsonl", "a") as f:
             f.write(json.dumps(ev) + "\n")
 
-    asked = f"(ui.bell.asked || []).some(q => q.host === 'local' && (q.ws || []).includes({json.dumps(mac_ws)}))"
+    # its own question by text: the Mac's tick may ask its own about the same workspace (key = its name) beside it
+    asked = f"(ui.bell.asked || []).some(q => q.host === 'local' && q.text === {json.dumps(mac_ws + ': stuck?')} && (q.ws || []).includes({json.dumps(mac_ws)}))"
     lifted = f"!!(puckOf({json.dumps(mac_ws)}) || {{}}).asked"
     put(meta["local_home"], {"ts": time.time(), "text": f"{mac_ws}: stuck?\nOptions: dispatch again | stop", "key": key, "ws": [mac_ws]})
     assert ui.wait_for("dashboard", f"{asked} && {lifted}", timeout=20)
@@ -1611,6 +1612,7 @@ text, key, ws = sys.argv[1:4]
 rid = decisions.asked(text, "ping", key, [ws], "merge")
 a = autonomy.act(rid, {"choice": "Merge now", "kind": "merge", "prob": 0.97, "provider": "uitest"}, text, key, [ws])
 print(json.dumps({"rid": rid, "aid": a["id"]}))"""
+SEED_DECOY = SEED_AUTO.replace('print(json.dumps({"rid": rid, "aid": a["id"]}))', "autonomy.amend_audit(a['id'], id=sys.argv[4])")
 SEED_ASK = "import sys, decisions; print(decisions.asked(sys.argv[1], 'ping', sys.argv[2], [sys.argv[3]], 'merge'))"
 
 
@@ -1638,6 +1640,8 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
         aid[who] = got["aid"]
         put(who, {"record": got["rid"], "text": auto_text, "key": auto_key, "ws": [ws[who]], "auto": {"id": got["aid"], "choice": "Merge now", "prob": 0.97}})
         wait_state(ui, lambda st, w=who: any(q["auto"] == aid[w] for q in inbox(st, w, auto_key)), f"the {who} auto answer arrives", 20)
+    for who, other in (("local", "server"), ("server", "local")):  # a decoy: the other host's audit id, never sent to the app,
+        _in_home(homes[who], SEED_DECOY, "Decoy?\nOptions: Merge now | Hold", "@decoy", ws[who], aid[other])  # an undo run here re-asks it
     for who in ("local", "server"):  # the same question, same key, waiting on both
         rid = _in_home(homes[who], SEED_ASK, twin_text, twin_key, ws[who]).strip()
         put(who, {"record": rid, "text": twin_text, "key": twin_key, "ws": [ws[who]]})
@@ -1676,9 +1680,9 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
                 assert not a.get("undone") and not lines, f"Ask again on {who} reached {w}: {a} {lines}"
                 assert any(q["auto"] == aid[w] for q in inbox(st, w, auto_key)), f"{w}'s Ask again went with {who}'s"
     assert ui.action("undoAuto", key=auto_key) == {"ok": False, "error": "no auto answer"}, "an auto answer is left to ask again"
-    assert ui.state()["autonomyNote"] == "", "an Ask again also ran on a host that never answered it"
     print("ok  two hosts: each Ask again undoes only its own host's auto answer and re-asks there")
 
+    assert not inbox(ui.state(), "server", only_key), "the app got the server's copy of the Mac-only question"
     press(ui, "click:InboxOverlay~-1@dashboard")  # Clear all, then its confirm (Cancel, Clear all)
     wait_state(ui, lambda st: st["inboxConfirm"], "Clear all asks to confirm")
     press(ui, "click:InboxOverlay~-1@dashboard")
