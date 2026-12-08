@@ -812,14 +812,11 @@ def lifecycle_source(project):
     return _base_source(project)
 
 
-def _base_source(project, kind=None):
-    """What your own lifecycle overrides: lifecycle_source without it. kind "repo": only the repo's playbook (None while you
-    don't trust it); "bundled" or "default": never the repo's (so no trust ping for a playbook you overrode)."""
+def _base_source(project, repo=True):
+    """What your own lifecycle overrides: lifecycle_source without it. repo=False skips the repo's playbook (and its trust ping)."""
     names = _lifecycle_names(project)
-    if kind in (None, "repo") and (found := _repo_lifecycle(project)):
+    if repo and (found := _repo_lifecycle(project)):
         return found[0], found[1], "repo"
-    if kind == "repo":
-        return None
     f = next((f for f in (ROOT / "lifecycles" / n for n in names) if f.exists()), ROOT / "lifecycles" / "default.md")
     return f, f.read_text(), "default" if f.name == "default.md" else "bundled"
 
@@ -905,14 +902,13 @@ def _follow_base(project, doc, stamp):
     """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
     them, doc["base"] is that base's {file, source}. A base of another kind than the stamp's is no update but a different
     lifecycle (the repo's playbook you no longer trust, a bundled file gone): then everything stays yours."""
-    if not any(stamp.get(k) == _part_hash(doc, k) for k in BASE_PARTS):
+    if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
-    found = _base_source(project, stamp.get("src"))
-    if not found or found[2] != stamp.get("src"):
+    if (found := _base_source(project, repo=stamp.get("src") == "repo"))[2] != stamp.get("src"):
         return
     base = _parse_lifecycle(*found)
-    for k in BASE_PARTS:
-        if stamp.get(k) == _part_hash(doc, k) != _part_hash(base, k):
+    for k in same:
+        if _part_hash(doc, k) != _part_hash(base, k):
             doc[k] = base[k]
             doc.setdefault("follows_base", []).append(k)
     if doc.get("follows_base"):
@@ -920,16 +916,18 @@ def _follow_base(project, doc, stamp):
 
 
 def stamped_lifecycle_md(project, doc):
-    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE). A part still equal to
-    what the copy it replaces was stamped with keeps that hash: Settings loaded it before the base moved on, so it follows on."""
-    found = _base_source(project)
-    base, md = _parse_lifecycle(*found), lifecycle_md(project, doc)
-    mine, (_, old, source) = _parse_lifecycle(Path("yours.md"), md, "yours"), lifecycle_source(project)
-    prev = _stamp(old) if source == "yours" else {}
-    prev = prev if prev.get("src") == found[2] else {}
-    hashes = {k: prev[k] if prev.get(k) == _part_hash(mine, k) else _part_hash(base, k) for k in BASE_PARTS}
+    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE). While the repo playbook
+    the copy was saved over can't be read (an upstream edit waits for your approval), the copy keeps that stamp: a part you
+    left alone follows the playbook again once you approve it, and one you changed no longer matches it."""
+    md, (_, old, source) = lifecycle_md(project, doc), lifecycle_source(project)
+    f, text, kind = _base_source(project)
+    if (prev := _stamp(old) if source == "yours" else {}).get("src") == "repo" != kind:
+        stamp = {k: prev[k] for k in ("src", *BASE_PARTS) if k in prev}
+    else:
+        base = _parse_lifecycle(f, text, kind)
+        stamp = {"src": kind, **{k: _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
-    return f"{title}\n<!-- greenlight-base: src={found[2]} {' '.join(f'{k}={v}' for k, v in hashes.items())} -->\n{rest}"
+    return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
 
 
 def _parse_lifecycle(f, text, source):

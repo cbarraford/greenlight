@@ -114,7 +114,7 @@ def _lifecycle_ref(doc):
     ref = doc.get("file") or "(no MR: free-form goal)"
     if parts := doc.get("follows_base"):
         names = ", ".join({"stages": "steps", "local_checks": "local checks"}.get(k, k) for k in parts)
-        ref += f" (take its {names} from {doc['base']['file']} instead: your copy follows that base there)"
+        ref += f" (take its {names} from {doc['base']['file']} instead: my copy follows that base there)"
     return ref
 
 

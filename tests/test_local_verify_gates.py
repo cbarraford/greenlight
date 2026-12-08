@@ -139,7 +139,7 @@ def test_your_copy_following_a_bundled_lifecycle_inside_the_worktree_is_untruste
     lc.mkdir(parents=True)
     base = lc / "x.md"
     base.write_text("# x\n\n1. `merge` — m.\n\n## Local Checks\n\n- `ok` — `true`\n")
-    with mock.patch.object(greenlight, "_base_source", lambda p, kind=None: (base, base.read_text(), "bundled")):
+    with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (base, base.read_text(), "bundled")):
         doc = greenlight.lifecycle_doc("octo/x")
         own = greenlight.STATE / "lifecycles" / "x.md"
         own.parent.mkdir(parents=True, exist_ok=True)

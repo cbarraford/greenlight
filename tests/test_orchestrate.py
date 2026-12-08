@@ -1151,7 +1151,7 @@ _fdoc = {"file": "/srv/gl/lifecycles/x.md", "rules": "", "stages": [], "follows_
 with mock.patch.object(dash, "moves", return_value=[]), mock.patch.object(greenlight, "lifecycle_doc", return_value=_fdoc):
     _fb = orchestrate.brief(_fix, ws_state.blank("verfix"))
 assert ("Follow the lifecycle in /srv/gl/lifecycles/x.md (take its steps, local checks from /skill/lifecycles/x.md "
-        "instead: your copy follows that base there) end to end") in _fb, _fb
+        "instead: my copy follows that base there) end to end") in _fb, _fb
 hold_title = row("title-hold", goal="Merge !1: Hold\nHold until #67 merges", mrx={"title": "Hold"})
 assert "goal says hold: no merge" in ws_state.risks(hold_title)
 with mock.patch.object(greenlight, "orca", return_value={"terminals": []}), mock.patch.object(greenlight, "screen", return_value={"state": "working", "prob": 0.99}):
