@@ -1301,7 +1301,7 @@ def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> No
         ui.wait_for("dashboard", f"Boolean(document.querySelector({hexsel!r}))", timeout=30)
 
 
-LAYOUTS = {"min": 480, "1280": 1280, "wide": 2000}  # window widths: Center's minimum (clamped up; a list there), a 1280pt
+LAYOUTS = {"min": 480, "1280": 1280, "wide": 2000}  # window widths: Center's minimum (clamped up), a 1280pt
 # window (the page is ~840 beside the chat, under the page's 900 breakpoint), and one whose page is past 1280
 
 
@@ -1356,7 +1356,10 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
             fs_wait(ui, home, n, False, "giving the stack back")
         ui.wait_for("dashboard", f"Boolean(document.querySelector({hubsel!r})) && !({toast})", timeout=15)
 
-        page_width(ui, LAYOUTS["min"])  # the overview is a list here
+        page_width(ui, LAYOUTS["min"])
+        # List by its button, not the page's < 560 fallback: the chat pane keeps a share of the 2000pt window's growth, so
+        # back at Center's minimum the page can be ~574 wide, an overview (CI run 48039026555)
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", "document.querySelectorAll('#main .lrow[data-dock]').length >= 2", timeout=10)
         one, below = ui.eval("dashboard", "[...document.querySelectorAll('#main .lrow[data-dock]')].slice(0, 2).map(e => e.dataset.dock)")["result"]
         assert ui.eval("dashboard", "(() => { window.__det = []; addEventListener('click', e => __det.push(e.detail), true); return true })()")["result"]
@@ -1370,6 +1373,8 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         print("ok  native double ⌘-click on a List row (Center's narrowest) sends only that row, not the one that slides up")
         give([one])
         fs_wait(ui, home, one, False, "giving it back")
+        assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]  # the ? sheet's shots over the overview
+        ui.wait_for("dashboard", "ui.view === 'overview'", timeout=5)
 
         for label, size in LAYOUTS.items():
             page_width(ui, size)
