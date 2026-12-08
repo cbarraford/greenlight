@@ -2653,8 +2653,20 @@ def reply_ask(ag):
         return ""
     if r.get("provider") == "local" or r.get("prob", 0) < SURE:
         return ""
-    paras = [x.strip() for x in said.split("\n\n") if x.strip()]
-    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1])[:300]  # the paragraph that asks, not a sign-off after it
+    return ask_para(said)
+
+
+def ask_para(said):
+    """The paragraph of a reply that asks, not a sign-off after it (else its last)."""
+    paras = [x.strip() for x in str(said or "").split("\n\n") if x.strip()]
+    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1] if paras else "")[:300]
+
+
+def reply_asking(ag, q):
+    """An agent that stopped on a reply asking q waits as a prompt would: its ask, tied to that reply (said_h) so the
+    dashboard holds it until the agent says more."""
+    ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": ade_common.clean_prompt_str(q)[:200],
+                                       "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
 
 
 EXTERNAL_STALE_H = 6  # an agent outside Greenlight running this long (since its process started: idle can't be seen)
@@ -2668,8 +2680,7 @@ def agent_overlay(ws, terminals):
     or a restored session's alert, while the screen shows it working or done)."""
     nxt, ag, seen = ws["next"], ws["agent"], False  # False: not read yet
     if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
-        ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": ade_common.clean_prompt_str(q)[:200],
-                                           "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
+        reply_asking(ag, q)
         nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
         remember_ask(ws.get("id"), q)
         return
@@ -2776,6 +2787,8 @@ def agent_overlay(ws, terminals):
     elif seen["state"] == "unsent_draft":
         nxt.update(owner="me", action=f"a draft sits unsent in {h}'s input box: send or clear it, then greenlight dispatches")
     elif seen["state"] == "waiting_for_user":
+        if ag["state"] == "done" and not ag.get("asking") and (q := ask_para(ag.get("said"))):
+            reply_asking(ag, q)  # the screen, not reply_ask, saw its reply ask: same ask, so the dashboard holds it too
         ag["state"] = "waiting"  # stopped on a prompt: never idle, so nothing dispatches over it or cleans it up
         nxt.update(owner="me", action=waiting_action(ag, f" in {h}"))
         remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")

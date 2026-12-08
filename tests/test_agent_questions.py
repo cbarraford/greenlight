@@ -108,7 +108,7 @@ def test_native_listing_carries_the_picker_question_and_reply(tmp_path):
 
 
 def _ws(said, owner="agent"):
-    return {"id": "w", "agent": {"state": "done", "type": "claude", "pane_key": "basement:%9", "last": said[-400:], "said": said},
+    return {"id": "w", "agent": {"state": "done", "type": "claude", "pane_key": "basement:%9", "terminal": "%9", "last": said[-400:], "said": said},
             "next": {"step": "reviewed", "owner": owner, "action": "run the reviews"}}
 
 
@@ -157,6 +157,27 @@ def test_a_long_reply_ask_holds_across_the_scan_and_dashboard_cuts():
     row = {"state": "done"}
     dash.hold_reply(row, ws["agent"]["asking"], {"state": "done", "said": live})
     assert row["state"] == "waiting" and row["asking"]["kind"] == "reply"
+
+
+def test_a_reply_the_screen_sees_waiting_holds_its_ask_on_the_dashboard():
+    said = "Review is one layer of defense in depth. " * 100 + "\n\nShould I choose Light or Dark?"  # the real run: reply_ask 0.65, screen 0.82
+    seen = {"state": "waiting_for_user", "prob": 0.82, "provider": "haiku"}
+    with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.65, "provider": "haiku"}), \
+            mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask") as rem:
+        ws = _ws(said[-3000:])
+        greenlight.agent_overlay(ws, {})
+    assert ws["agent"]["state"] == "waiting" and ws["next"]["owner"] == "me"
+    assert ws["agent"]["asking"]["kind"] == "reply" and ws["agent"]["asking"]["text"] == "Should I choose Light or Dark?"
+    assert rem.call_args.args == ("w", "Should I choose Light or Dark?")  # kept past the session, as reply_ask's are
+    row = dict(ws["agent"], state="done")  # dash.snapshot: the live listing's state over the scan's
+    dash.hold_reply(row, ws["agent"]["asking"], {"state": "done", "said": said})
+    assert row["state"] == "waiting" and row["asking"]["text"] == "Should I choose Light or Dark?"
+    with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.65, "provider": "haiku"}), \
+            mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask"):
+        ws = _ws(said)
+        ws["agent"]["state"] = "working"  # mid-turn: its said is the last turn's, never an ask
+        greenlight.agent_overlay(ws, {})
+    assert ws["agent"]["state"] == "waiting" and "asking" not in ws["agent"]
 
 
 def test_a_stale_option_click_never_types_into_a_done_agent():
