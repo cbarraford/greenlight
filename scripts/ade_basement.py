@@ -664,9 +664,7 @@ def _match_prefix(path, pairs):
 
 def _deleted_cwd(cwd):
     """True when a pane's working directory was unlinked or moved into Worktrunk's trash."""
-    if not cwd:
-        return False
-    return cwd.endswith(" (deleted)") or "/.git/wt/trash/" in (cwd.rstrip("/") + "/")
+    return cwd.endswith(" (deleted)") or "/.git/wt/trash/" in cwd + "/"
 
 
 def _owner_of(cwd, paths):
@@ -1153,44 +1151,31 @@ ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
 
 
 def _worktree_pane_targets(path, all_panes, paths):
-    """(sessions_to_kill, pane_handles_to_kill) for panes owned by `path` (sessions spanning other worktrees only lose panes here)."""
-    if not all_panes:
-        return [], []
+    """{session: [pane handles]} for the panes owned by `path`."""
     pm = _path_map(paths)
-    by_session: dict[str, list[tuple[str, bool]]] = {}
+    out: dict[str, list[str]] = {}
     for p in all_panes:
         sess, handle = p.get("session") or "", p.get("handle") or ""
-        if not sess or not handle:
-            continue
-        by_session.setdefault(sess, []).append((handle, _owner_of(p.get("cwd") or "", pm) == path))
-    sessions, handles = [], []
-    for sess, items in by_session.items():
-        owned = [h for h, mine in items if mine]
-        if not owned:
-            continue
-        if len(owned) == len(items):
-            sessions.append(sess)
-        else:
-            handles.extend(owned)
-    return sessions, handles
+        if sess and handle.startswith("%") and _owner_of(p.get("cwd") or "", pm) == path:  # never `-t ''`: tmux's current pane
+            out.setdefault(sess, []).append(handle)
+    return out
 
 
-def _close_pane_targets(sessions, handles):
-    """Close tmux sessions/panes that belonged to a removed worktree (best-effort: already-exited ones are ignored)."""
-    state_home = Path(env_home) if (env_home := os.environ.get("GREENLIGHT_HOME")) else HOME
-    for sess in sessions:
-        with contextlib.suppress(Exception):
-            tmux("kill-session", "-t", f"={sess}")
-        with contextlib.suppress(Exception):
-            osc.remove_session_state(sess, state_home)
-    for handle in handles:
-        if handle.startswith("%"):
-            with contextlib.suppress(Exception):
+def _close_panes(targets):
+    """Kill a removed worktree's panes, never a whole session: a pane the listing missed or one opened during the remove
+    survives. tmux ends a session with its last pane; then its OSC sidecar goes too."""
+    for sess, handles in targets.items():
+        for handle in handles:
+            with contextlib.suppress(Exception):  # already exited
                 tmux("kill-pane", "-t", handle)
+        try:
+            tmux("has-session", "-t", f"={sess}")
+        except Exception:  # noqa: BLE001 - gone
+            osc.remove_session_state(sess)
 
 
 def remove(worktree_id, force=False, hooks=True):
-    """Delete a workspace's worktree (never its branch) and close its Basement tmux sessions. hooks: the repo's
+    """Delete a workspace's worktree (never its branch) and close its Basement tmux panes. hooks: the repo's
     .greenlight.json teardown runs first, only when trust.py says you approved it (adopt.py's and cleanup.py's removes come through here)."""
     if not worktree_id:
         raise RuntimeError(f"no workspace named: pass --worktree id:<its full path> ({ID_HELP})")
@@ -1210,12 +1195,12 @@ def remove(worktree_id, force=False, hooks=True):
         _teardown(ws["repoId"], ws["path"])
     rm_snap = harness.worktree_snapshot(ws["path"])
     try:
-        all_panes = panes(cmd=True)
+        all_panes = panes()
     except Exception:  # noqa: BLE001 - a tmux hiccup never blocks removing the worktree
         all_panes = []
-    sessions, handles = _worktree_pane_targets(ws["path"], all_panes, tree_paths)
+    targets = _worktree_pane_targets(ws["path"], all_panes, tree_paths)
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
-    _close_pane_targets(sessions, handles)
+    _close_panes(targets)
     ade_common.set_goal(ws["path"], "")
     harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
     with contextlib.suppress(Exception):

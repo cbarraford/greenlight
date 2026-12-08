@@ -821,6 +821,55 @@ def test_idle_redrawing_agent_on_non_merged_finished_workspaces(gl_home, monkeyp
     assert cleanup.still_busy({**row, "merged_at": now_ms - 7.2e6}) is True  # prompt appeared before apply
 
 
+def test_unsent_draft_at_an_idle_prompt_keeps_the_workspace(gl_home, monkeypatch):
+    # removing a worktree kills its panes: text typed at an idle agent's prompt but not sent must keep it, merged or not.
+    # The screens go through the native backend's real `terminal read` and ade_common.draft().
+    import ade
+    import ade_basement
+
+    now_ms = cleanup.NOW_MS
+    world = World([_mr(1766, "opened", "bob/fix", sha="h1766", author="bob")], approvals={1766: [cleanup.ME]})
+    world.tree("/w/review-1766", tip="h1766")
+    monkeypatch.setattr(cleanup, "last_turn_ms", lambda path: now_ms - 4 * 3600_000)
+    screens = {"%7": "Done. Updated tests.\n" + "─" * 60 + "\n❯ \n" + "─" * 60}
+
+    def tmux(*a):
+        if a[0] != "capture-pane":
+            raise AssertionError(a)
+        if a[4] not in screens:
+            raise RuntimeError("tmux capture-pane: can't find pane")
+        return screens[a[4]]
+
+    monkeypatch.setattr(ade_basement, "tmux", tmux)
+    live = {}
+    monkeypatch.setattr(cleanup, "orca", lambda *a: ade.call(*a) if a[:2] == ("terminal", "read") else live[a[:2]])
+    agent = {"state": "done", "agentType": "claude", "handle": "%7", "updatedAt": now_ms}
+    rev = {"path": "/w/review-1766", "comment": "Review !1766: x", "agents": [agent]}
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == ("candidate", "MR !1766 approved by me")
+
+    held = ("skip", "MR !1766 approved by me, but its agent holds text you haven't sent")
+    screens["%7"] = "Done. Updated tests.\n" + "─" * 60 + "\n❯ wait, also check the docs\n" + "─" * 60
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == held
+    assert _evaluate(world, rev, busy=[]) == held  # typed a while ago: the pane is quiet, the text still there
+    agy = {**agent, "agentType": "agy"}
+    screens["%7"] = "All checks passed.\n" + "─" * 60 + "\n>\n" + "─" * 60 + "\n[Gemini 4 Neon] 5% | feat"
+    assert _evaluate(world, {**rev, "agents": [agy]}, busy=["/w/review-1766"])[0] == "candidate"
+    screens["%7"] = "All checks passed.\n" + "─" * 60 + "\n> also fix lint\n" + "─" * 60 + "\n[Gemini 4 Neon] 5% | feat"
+    assert _evaluate(world, {**rev, "agents": [agy]}, busy=["/w/review-1766"]) == held
+    del screens["%7"]  # unreadable: kept
+    assert _evaluate(world, rev, busy=["/w/review-1766"]) == held
+
+    # apply's re-check, merged or not, sees a draft typed since the scan
+    screens["%7"] = "Done.\n" + "─" * 60 + "\n❯ one more thing\n" + "─" * 60
+    live[("terminal", "list")] = {"terminals": []}
+    live[("worktree", "list")] = {"worktrees": [{"id": "/w/review-1766", "path": "/w/review-1766", "agents": [agent]}]}
+    row = {"id": "/w/review-1766", "ids": ["/w/review-1766"], "path": "/w/review-1766", "merged_at": None}
+    assert cleanup.still_busy(row) is True
+    assert cleanup.still_busy({**row, "merged_at": now_ms - 7.2e6}) is True
+    screens["%7"] = "Done.\n" + "─" * 60 + "\n❯ \n" + "─" * 60
+    assert cleanup.still_busy(row) is False
+
+
 def test_chief_question_goes_through_the_real_outbox(gl_home):
     rows = [{"name": "a", "verdict": "skip", "reason": "MR !1 merged, but has uncommitted/untracked changes"}]
     cleanup.ask_chief(rows)

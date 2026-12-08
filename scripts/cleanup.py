@@ -24,8 +24,8 @@ HEADs (e.g. cache trees), pinned workspaces, the default branch, and anything wh
 can't be observed. A candidate is skipped (and reported) when it has uncommitted or untracked
 changes, a local tip that no MR/PR head, pushed MR version or remote contains (unless a squash or rebase merge
 already landed all of it: squash_landed), or a terminal that printed output in the last ACTIVE_MINUTES (an idle
-transcript-tracked agent redrawing its prompt doesn't count: in_use). `apply` asks Chief once about the finished
-workspaces it still skips (ask_chief).
+transcript-tracked agent redrawing its prompt doesn't count: in_use), or an agent holding text you typed but haven't
+sent (_unsent_draft). `apply` asks Chief once about the finished workspaces it still skips (ask_chief).
 
 A merged-looking branch with no MR could just be a fresh branch with no commits yet, so that case
 also requires the branch to have been pushed under its own name, or the workspace to be idle for
@@ -258,6 +258,20 @@ def _waiting_prompt(wt):
     return any(a.get("state") == "waiting" and (a.get("asking") or not ade.is_native()) for a in wt.get("agents") or [])
 
 
+def _unsent_draft(wt):
+    """An agent pane of the workspace holds text you typed but haven't sent: removing the worktree kills the pane, and
+    the text with it. Quiet, so the busy check misses it. Fails closed when a screen can't be read."""
+    for a in wt.get("agents") or []:
+        if a.get("external") or not a.get("handle"):
+            continue
+        try:
+            if orca("terminal", "read", "--terminal", a["handle"], "--limit", "80")["terminal"].get("draft") != "":
+                return True
+        except Exception:  # noqa: BLE001 - unreadable: keep it
+            return True
+    return False
+
+
 def busy_terminals():
     """({worktree ids with a terminal that printed in the last ACTIVE_MINUTES}, {those where one wasn't an agent's})."""
     cutoff = time.time() * 1000 - ACTIVE_MINUTES * 60_000
@@ -389,6 +403,8 @@ def evaluate(wt, repo, busy):
         return "skip", f"{reason}, but its agent is stopped on a prompt waiting for you"  # quiet, so the busy check misses it
     if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
+    if _unsent_draft(wt):
+        return "skip", f"{reason}, but its agent holds text you haven't sent"
     wt["merged_at"] = mrs[0].get("merged_at") if mrs and mrs[0]["state"] == "merged" else None
     if in_use(wt, busy, wt["merged_at"]):
         return "skip", f"{reason}, but a terminal was active in the last {ACTIVE_MINUTES}m"
@@ -497,12 +513,11 @@ def still_busy(r):
     busy, shells = busy_terminals()
     ids = r.get("ids") or [r["id"]]
     wt = {"id": r["id"], "ids": ids, "path": r["path"], "shell_busy": bool(shells & set(ids))}
-    if not wt["shell_busy"] and any(i in busy for i in ids):  # its agents, live
-        live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000").get("worktrees") or [])
-                if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
-        wt["agents"] = live[0].get("agents") if live else None
-        if _waiting_prompt(wt):
-            return True
+    live = [w for w in dedupe(orca("worktree", "list", "--limit", "10000").get("worktrees") or [])
+            if os.path.normpath(w["path"]) == os.path.normpath(r["path"])]
+    wt["agents"] = live[0].get("agents") if live else None  # its agents, live: a prompt or a draft may have come since the scan
+    if _waiting_prompt(wt) or _unsent_draft(wt):
+        return True
     return in_use(wt, busy, r.get("merged_at"))
 
 

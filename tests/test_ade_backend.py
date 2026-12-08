@@ -516,11 +516,11 @@ def test_unregister_by_name_forge_path_and_deleted_dir(home, repo, monkeypatch, 
         ade_basement.unregister("ghost")
 
 
-def test_remove_closes_worktree_tmux_sessions_and_ignores_trashed_cwds(home, monkeypatch):
+def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkeypatch):
     import osc
 
-    osc.save_session_state("mc-06498300", {"status": {"state": "done", "app": "agy"}}, home=home)
-    osc.save_session_state("mc-other123", {"status": {"state": "working", "app": "claude"}}, home=home)
+    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123"):
+        osc.save_session_state(sess, {"status": {"state": "done", "app": "agy"}}, home=home)
     fake_trees = [
         {"id": "/repo", "path": "/repo", "repoId": "/repo", "isMainWorktree": True},
         {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False},
@@ -530,32 +530,42 @@ def test_remove_closes_worktree_tmux_sessions_and_ignores_trashed_cwds(home, mon
         {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "zsh"},
         {"handle": "%40", "session": "mc-shared01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
         {"handle": "%41", "session": "mc-shared01", "cwd": "/repo", "title": "zsh", "at": "1", "cmd": "zsh"},
+        {"handle": "%43", "session": "mc-hidden01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
         {"handle": "%42", "session": "mc-other123", "cwd": "/repo", "title": "✳", "at": "1", "cmd": "claude"},
     ]
+    # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
+    live = {p["handle"]: p["session"] for p in fake_panes} | {"%44": "mc-hidden01"}
     calls = []
+
+    def tmux(*a):
+        calls.append(a)
+        if a[0] == "kill-pane":
+            live.pop(a[2])
+        if a[0] == "has-session" and a[2][1:] not in live.values():
+            raise RuntimeError("tmux has-session: can't find session")
+        return ""
+
     monkeypatch.setattr(ade_basement, "worktrees", lambda: fake_trees)
     monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: fake_panes)
     monkeypatch.setattr(ade_basement, "outside", lambda *a, **k: None)
     monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda *a, **k: None)
-    monkeypatch.setattr(ade_basement, "tmux", lambda *a: calls.append(("tmux", a)) or "")
+    monkeypatch.setattr(ade_basement, "tmux", tmux)
 
     # If worktrunk.remove fails, nothing is killed
     monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
     with pytest.raises(RuntimeError, match="dirty"):
         ade_basement.remove("/repo.feat", hooks=False)
     assert calls == []
-    assert osc.load_session_state("mc-06498300", home=home) is not None
 
-    # On successful removal, whole sessions inside the worktree are killed, spanning sessions only lose their pane here
+    # On success only the worktree's own panes die, never a session: one left with panes keeps them and its sidecar
     monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: calls.append(("wt_rm", a[1])))
     ade_basement.remove("/repo.feat", hooks=False)
-    assert calls == [
-        ("wt_rm", "/repo.feat"),
-        ("tmux", ("kill-session", "-t", "=mc-06498300")),
-        ("tmux", ("kill-pane", "-t", "%40")),
-    ]
-    assert osc.load_session_state("mc-06498300", home=home) is None
-    assert osc.load_session_state("mc-other123", home=home) is not None
+    assert calls[0] == ("wt_rm", "/repo.feat")
+    assert not any(c[0] == "kill-session" for c in calls)
+    assert live == {"%41": "mc-shared01", "%44": "mc-hidden01", "%42": "mc-other123"}
+    assert osc.load_session_state("mc-06498300", home=home) is None  # every pane gone: tmux ended it
+    for sess in ("mc-shared01", "mc-hidden01", "mc-other123"):
+        assert osc.load_session_state(sess, home=home) is not None
 
     # Orphaned panes whose cwd was moved to Worktrunk's trash or unlinked never attach to the main checkout
     assert ade_basement._owner_of("/repo/.git/wt/trash/repo.feat-1796220395 (deleted)", ["/repo"]) is None
