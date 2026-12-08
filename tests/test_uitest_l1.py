@@ -169,8 +169,8 @@ def queue_to_basement(ui, a):
     down_and_up(f"l1:{a}", on_a)
     assert ui.action("floor", to="center")["ok"]
     wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the ride up landed")
-    def on_main(s):
-        return s["upstairs"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"]
+    def on_main(s):  # landed: `upstairs` flips mid-ride, and a way down from L1 a mid-ride would race the ride's end
+        return s["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"]
     down_and_up("dashboard", on_main)
     both_centers_up(ui, a, down_and_up, on_main)
     l1_ways_down(ui, a, ws, on_a)
@@ -239,6 +239,8 @@ def both_centers_up(ui, a, down_and_up, on_main):
     wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
     tw = f"terminal:{wid}"
     ui.wait_for(tw, "Boolean(window.term && term.isRestored())", timeout=20)
+    assert ui.action("floorBar", window=tw, to="basement")["ok"]  # a New window opens on the Pipe: its sidebar holds the Jump button
+    ui.wait_for(tw, "!document.body.classList.contains('noside')")
     palette_jump(ui, tw, "#jump", "action", "Greenlight Center", "appAct:goCenter")
     wait(lambda: on_main(ui.state()), what="up from the extra Basement window: the main Center, not L1 a")
     assert ui.action("close", window=tw)["ok"]

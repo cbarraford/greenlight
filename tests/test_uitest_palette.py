@@ -240,6 +240,7 @@ def main():
         # A restored page whose action throws after it started (a tab opened, then an error): it never runs again
         wrap = "(o => (window.__orig = o, term.runPaletteAction = (...a) => { window.__ran = (window.__ran || 0) + 1; o(...a); throw new Error('uitest') }, true))"
         assert ui.eval("terminal", f"{wrap}(term.runPaletteAction)")["result"]
+        n_errs = [len(ui.eval("terminal", f"window.{k} || []")["result"]) for k in ("__uitestErrors", "__uitestConsoleErrors")]
         try:
             palette(ui, "terminal", "fix-auth", "ws:", mod="command")
             wait(lambda: ui.eval("terminal", "window.__ran")["result"] == 1, "the action ran")
@@ -248,6 +249,9 @@ def main():
             assert tabs(ui, "terminal") == before + 2, ui.eval("terminal", "tabs.map(t => t.ws)")
         finally:
             ui.eval("terminal", "(term.runPaletteAction = window.__orig, true)")
+        new = [e for k, n in zip(("__uitestErrors", "__uitestConsoleErrors"), n_errs) for e in ui.eval("terminal", f"window.{k} || []")["result"][n:]]
+        assert set(new) <= {"Script error."}, new  # only the throw this check made; drop it, so the suite's zero-errors check still sees the rest
+        ui.eval("terminal", f"(window.__uitestErrors?.splice({n_errs[0]}), window.__uitestConsoleErrors?.splice({n_errs[1]}), true)")
         print("ok  a palette action that throws mid-run on a restored page runs once, never queued again")
 
         palette(ui, "terminal", ">Find", "termAct:find")
