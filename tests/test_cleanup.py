@@ -615,7 +615,10 @@ def test_last_turn_ignores_untimed_metadata(gl_home, tmp_path, monkeypatch):
     proj = tmp_path / ".claude/projects" / ws.replace("/", "-").replace(".", "-").replace("_", "-")
     proj.mkdir(parents=True)
     lines = [{"type": "user", "timestamp": _iso(5000), "message": {"content": '{"timestamp": "2099-01-01T00:00:00Z"}'}},
-             {"type": "assistant", "timestamp": _iso(4000)}, {"type": "last-prompt"}, {"type": "session-owner"}]
+             {"type": "assistant", "timestamp": _iso(4000),  # a nested, unescaped one (a tool input, a snapshot) isn't the turn
+              "message": {"content": [{"type": "tool_use", "input": {"timestamp": "2099-01-01T00:00:00Z"}}]}},
+             {"type": "file-history-snapshot", "snapshot": {"timestamp": "2099-01-01T00:00:00Z"}},
+             {"type": "last-prompt"}, {"type": "session-owner"}]
     (proj / "s1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     os.utime(proj / "s1.jsonl", (9000, 9000))
     assert cleanup.last_turn_ms(ws) == 5000 * 1000  # not the mtime, nor a timestamp quoted inside a message
@@ -637,6 +640,28 @@ def test_idle_since_reads_head_moves_and_turns(gl_home, tmp_path, monkeypatch):
     (proj / "s.jsonl").write_text(json.dumps({"type": "user", "timestamp": _iso(5000)}) + "\n")
     assert cleanup.idle_since_ms({"path": str(ws)}) == 5000 * 1000  # a later agent turn
     assert cleanup.idle_since_ms({"path": str(tmp_path / "gone")}) == cleanup.NOW_MS  # nothing readable: keep
+
+
+def test_idle_since_fresh_worktree_off_old_commit(gl_home, tmp_path, monkeypatch):
+    # a worktree made now off a days-old main: its HEAD moved now (the reflog entry), though the commit is old (%ct)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    for k, v in {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "",
+                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": ""}.items():
+        monkeypatch.setenv(k, v)
+    old = int(cleanup.NOW_MS / 1000) - 72 * 3600
+    main, ws = tmp_path / "main", tmp_path / "ws"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"@{old} +0000")
+    _git(main, "commit", "-q", "--allow-empty", "-m", "old main")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    _git(main, "worktree", "add", "-q", "-b", "fresh", str(ws), "main")
+    assert _git(ws, "log", "-1", "--format=%ct") == str(old)  # the commit is 72h old
+    idle_h = (cleanup.NOW_MS - cleanup.idle_since_ms({"path": str(ws)})) / 3.6e6
+    assert idle_h < 1 < cleanup.FRESH_HOURS  # but the workspace was made just now: fresh, kept
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"@{old + 3600} +0000")
+    _git(ws, "reset", "-q", "--hard", "main")  # a HEAD move an hour after the commit, 71h ago: that's its idle time
+    assert cleanup.idle_since_ms({"path": str(ws)}) == (old + 3600) * 1000
 
 
 def test_no_mr_merged_branch_waits_for_idle(gl_home, monkeypatch):

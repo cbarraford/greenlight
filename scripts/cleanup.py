@@ -201,7 +201,13 @@ def squash_landed(path, tip, base):
     return p.returncode == 0 and p.stdout.split()[:1] == [git(path, "rev-parse", f"{base}^{{tree}}", check=False)]
 
 
-STAMP = re.compile(r'"timestamp":\s*"([^"]+)"')  # a top-level key only: one inside a message string is escaped (\")
+def _entry_stamp(line):
+    """A transcript line's own top-level `timestamp` (ms), else None: never one nested in a tool input or a snapshot."""
+    with contextlib.suppress(ValueError):
+        entry = json.loads(line)
+        if isinstance(entry, dict) and isinstance(entry.get("timestamp"), str):
+            return _ms(entry["timestamp"])
+    return None
 
 
 def _turn_ms(f):
@@ -212,7 +218,7 @@ def _turn_ms(f):
         size = fh.seek(0, os.SEEK_END)
         fh.seek(max(0, size - (1 << 18)))  # ponytail: last 256 KB; one bigger untimed line falls back to the mtime
         tail = fh.read().decode(errors="replace")
-    stamps = [t for t in map(_ms, STAMP.findall(tail)) if t]
+    stamps = [t for t in map(_entry_stamp, tail.splitlines()) if t]  # a cut first line won't parse: skipped
     return max(stamps) if stamps else f.stat().st_mtime * 1000
 
 
@@ -234,8 +240,10 @@ def idle_since_ms(wt):
     idle redraws, so the FRESH_HOURS rule read every workspace as idle 0h and never fired. None of them: now (keep)."""
     if wt.get("lastActivityAt"):
         return wt["lastActivityAt"]
-    head = git(wt["path"], "log", "-g", "-1", "--format=%ct", "HEAD", check=False)
-    times = [t for t in (last_turn_ms(wt["path"]), int(head) * 1000 if head.isdigit() else None) if t]
+    # the reflog entry's own time (HEAD@{<epoch>}), not %ct: a fresh worktree off an old main would read as idle for days
+    head = git(wt["path"], "log", "-g", "-1", "--date=unix", "--format=%gd", "HEAD", check=False)
+    moved = re.fullmatch(r"HEAD@\{(\d+)\}", head)
+    times = [t for t in (last_turn_ms(wt["path"]), int(moved[1]) * 1000 if moved else None) if t]
     return max(times, default=NOW_MS)
 
 
