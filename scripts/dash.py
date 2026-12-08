@@ -2529,14 +2529,20 @@ def menu(tail):
     return opts if len(opts) >= 2 else []
 
 
-KEY_HINT_RE = re.compile(r"(?:shift\+tab|ctrl\+\w|esc|tab)\s+to\s", re.I)  # "shift+tab to approve…", "ctrl+g to edit in Vim · <plan file>"
+KEY_HINT_RE = re.compile(r"(?:press\s+)?(?:shift\+tab|ctrl\+\w|esc|tab|enter|↑/↓)\s+to\s", re.I)  # "shift+tab to approve…", "ctrl+g to edit in
+# Vim · <plan file>", "↑/↓ to navigate · Enter to select" (Claude 2.1.339), Codex's "Press enter to confirm or esc to cancel"
+TYPE_RE = re.compile(r"type something(?: else)?\.?", re.I)  # the picker's free-text row: a second, typed step
 
 
 def rule_width(tail):
-    """The pane's text width, as the picker's last rule spans it (0: no rule on screen, or a line under it outruns it)."""
+    """The pane's text width, as the picker's last rule spans it (0: a line under it outruns it). With no rule on screen (Codex's
+    approval menu draws none): its longest line. ponytail: wrapped prose comes within a word of the width; a screen of short
+    lines reads narrower than it is, so a long label can take the description under it as its wrap."""
     lines = [str(x).rstrip() for x in tail]
     j = max((i for i, s in enumerate(lines) if is_rule(s)), default=-1)
-    return len(lines[j]) if j >= 0 and len(lines[j]) >= max(map(len, lines[j:])) else 0
+    if j < 0:
+        return max(map(len, lines), default=0)
+    return len(lines[j]) if len(lines[j]) >= max(map(len, lines[j:])) else 0
 
 
 def is_rule(s):
@@ -2568,7 +2574,7 @@ def picker(tail):
     for i, x in enumerate(lines):
         if (i and MENU_RE.match(lines[i - 1]) and wraps(lines, i - 1, w)) or KEY_HINT_RE.match(x.strip()):
             continue  # its option's wrapped label (menu() has it), or a key hint, never a description
-        if x.lstrip().startswith("☐") or TABS_RE.match(x) or (not opts and x.lstrip().startswith("─")):  # the picker's top
+        if x.lstrip().startswith(("☐", "Ask · ")) or TABS_RE.match(x) or (not opts and x.lstrip().startswith("─")):  # the picker's top
             q, details, cur, opts, top = [], {}, None, False, not x.lstrip().startswith("─")  # an AskUserQuestion's header chip or tabs
         elif (m := MENU_RE.match(x)):
             cur, opts = m[1], True
@@ -2598,14 +2604,14 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
         tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
     opts = menu(tail)
-    if opts:  # "Type something." needs a second, typed step in the picker; that one is answered in the workspace
+    if opts:  # "Type something." (2.1.339: "Type something else") needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = picker(tail)
         key = chat_key(opts)  # not an answer: the page offers it as a chat about the question (answer(chat=True)),
         chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None  # an ADE that says when a turn ends and what was said (not herdr, basement)
         qs = pending_questions(w.get("path") or "", ag.get("agentType"))
         return {"name": name, "question": (ask_q if plan else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
                 "questions": qs if _on_screen(qs, tail) else [],
-                "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if l != "Type something." and k != key]}
+                "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if not TYPE_RE.fullmatch(l) and k != key]}
     cache = DASH / "ask" / f"{safe(name)}.json"
     key = hashlib.sha1(q.encode()).hexdigest()[:12]
     try:

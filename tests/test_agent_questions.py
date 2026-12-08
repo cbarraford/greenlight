@@ -431,3 +431,42 @@ def test_a_new_session_never_shows_the_last_ones_reply(tmp_path):
         os.utime(f, (1000, 1000))
         assert ade_common.claude_turn("/w/f", since_ms=2_000_000) == (None, "")  # a claude opened after it: it hasn't said anything
         assert ade_common.claude_turn("/w/f", since_ms=500_000)[1] == "Should I open the PR now?"
+
+
+ASK339 = [RULE, "  Ask · Font", "  Which font should the demo page use?", "  ❯ 1. Serif", "       Traditional serif typeface",
+          "    2. Sans", "       Clean sans-serif typeface", "    3. Mono", "       Monospaced typeface", "    4. Type something else",
+          "  ↑/↓ to navigate · Enter to select · Esc to cancel"]  # Claude Code 2.1.339's single question, captured live at 80 columns
+CODEX_APPROVAL = ["• I’ll run the command to fetch the response headers from example.com.",
+                  "    ▸ 2 tool calls · Running curl -sI https://example.com", "  Would you like to run the following command?",
+                  "  Environment: local", "  Reason: May I run this curl command outside the sandbox to access", "  example.com?",
+                  "  $ curl -sI https://example.com", "› 1. Yes, proceed (y)",
+                  "  2. Yes, and don't ask again for commands that start with `curl -sI https://", "     example.com` (p)",
+                  "  3. No, and tell Codex what to do differently (esc)", "  Press enter to confirm or esc to cancel"]  # Codex 0.174, live
+
+
+def _ask(ag, tail):
+    with mock.patch.object(dash, "waiting_term", return_value=({"path": "/w/a"}, ag, "%9", {"tail": tail})), \
+            mock.patch.object(dash, "pending_questions", return_value=None):
+        return dash.ask_user("a")
+
+
+def test_a_single_question_picker_offers_only_its_answers():
+    assert ade_basement.state("✳ Demo font", ASK339, "claude") == "waiting"
+    q, det = dash.picker(ASK339)
+    assert q == "Which font should the demo page use?"  # under its "Ask · Font" header: no transcript needed
+    r = _ask({"state": "waiting", "agentType": "claude"}, ASK339)
+    assert r["question"] == q
+    assert [(o["key"], o["label"], o["detail"]) for o in r["options"]] == [
+        ("1", "Serif", "Traditional serif typeface"), ("2", "Sans", "Clean sans-serif typeface"), ("3", "Mono", "Monospaced typeface")]
+    # never "Type something else" (a second, typed step in its terminal) nor the footer's key hints as an option's detail
+
+
+def test_a_codex_approval_keeps_its_wrapped_label_and_no_footer():
+    ag = {"state": "waiting", "agentType": "codex", "lastAssistantMessage": "I’ll run the command to fetch the response headers.",
+          "asking": ade_common.prompt_ask(CODEX_APPROVAL)}
+    r = _ask(ag, CODEX_APPROVAL)
+    assert "curl -sI https://example.com" in r["question"] and "fetch" not in r["question"]  # the command, not the narration
+    assert [(o["key"], o["label"], o["detail"]) for o in r["options"]] == [
+        ("1", "Yes, proceed (y)", ""),
+        ("2", "Yes, and don't ask again for commands that start with `curl -sI https:// example.com` (p)", ""),  # no rule: its width is its longest line
+        ("3", "No, and tell Codex what to do differently (esc)", "")]
