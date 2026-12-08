@@ -88,7 +88,7 @@ func unitTest() {
 /// (send, Stop, answer buttons, Compact, Codex, Clear) on a scratch session where greenlight runs, plus the menubar width.
 func selfTest() {
     let d = ud
-    let keep = ["model", "effort", "context", "window", "name", "seen", "sent", "verboseActivity"].map { ($0, d.object(forKey: $0)) }
+    let keep = ["model", "effort", "context", "window", "name", "seen", "seen-\(hostNorm(host))", "sent", "verboseActivity"].map { ($0, d.object(forKey: $0)) }
     var failed = false
     func onMain<T>(_ f: () -> T) -> T { DispatchQueue.main.sync(execute: f) }
     func check(_ what: String, _ ok: Bool) { print(ok ? "ok  " : "FAIL", what); fflush(stdout); failed = failed || !ok }

@@ -1218,6 +1218,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             un.getNotificationSettings { s in NSLog("greenlight notifications: authorization %d, alert %d", s.authorizationStatus.rawValue, s.alertSetting.rawValue) }
         }
         greenlight.tailOutbox()
+        if macSide { greenlight.tailOutbox(on: "local") }  // this Mac's own scan pings about its workspaces
         pushTrees()
         streamDash()
         rescan()
@@ -4288,7 +4289,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     /// The workspaces waiting pings name: they count as needing you, as the dashboard lifts their hexes (mc.bell's asked).
-    var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { $0.ws ?? [] }) }
+    var askedWorkspaces: Set<String> { Set(greenlight.waiting.flatMap { q in (q.ws ?? []).map { askedKey($0, q.host) } }) }
 
     /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
     func glanceDid(_ a: GlanceAction) {
@@ -4447,6 +4448,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         dashProc?.terminate(); dashProc = nil
         localDashProc?.terminate(); localDashProc = nil
         greenlight.outboxProc?.terminate(); greenlight.outboxProc = nil
+        greenlight.localOutboxProc?.terminate(); greenlight.localOutboxProc = nil
         greenlight.proc?.terminate(); greenlight.proc = nil
         treesProc?.terminate(); treesProc = nil
         localTreesProc?.terminate(); localTreesProc = nil

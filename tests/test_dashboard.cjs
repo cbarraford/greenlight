@@ -1616,6 +1616,25 @@ test("full send: a long matrix keeps the view in place, ↑ never parks a row un
   assert.equal((await m())[2], 0, "↑ scrolled the whole view");
   assert.deepEqual(page._errs || [], []);
 });
+test("full send: a ping lifts only its own host's workspace: a same-named twin on the other host stays as it was", async page => {
+  const snap = fsSnap();
+  snap.pucks.find(p => p.name === "plan-c")._runHost = "local";
+  const ask = (host, primary) => [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1, host, primary}];
+  await page.evaluate(s => { mc.update(s); mc.bell(1, false, []) }, fsSnap());  // the server's snapshot alone (no _runHost): a Mac ping isn't about it
+  await page.evaluate(a => mc.bell(1, false, a), ask("local", false));
+  assert.equal(await page.evaluate(() => !!puckOf("plan-c").asked), false, "this Mac's ping lifted the server's unmerged plan-c");
+  await page.evaluate(a => mc.bell(1, false, a), ask("horcrux", true));
+  assert.equal(await page.evaluate(() => !!puckOf("plan-c").asked), true, "the server's ping didn't lift its own unmerged plan-c");
+  await page.evaluate(([s, a]) => { mc.update(s); mc.bell(1, false, a) }, [snap, ask("horcrux", true)]);
+  assert.equal(await page.evaluate(() => !!puckOf("plan-c").asked), false, "the server's ping lifted this Mac's plan-c");
+  await page.evaluate(a => mc.bell(1, false, a), ask("local", false));
+  assert.equal(await page.evaluate(() => puckOf("plan-c").asked && puckOf("plan-c").asked.id), "q1", "this Mac's ping didn't lift its plan-c");
+  assert.deepEqual(await page.evaluate(([l, r]) => [dqWs("plan-c", l).ws, dqWs("plan-c", r).ws], [ask("local", false)[0], ask("horcrux", true)[0]]),
+                   ["plan-c", undefined], "the Decision Queue's row jumps to the asking host's workspace, never its twin");
+  await page.click("#bar .seg button[data-view=fullsend]");
+  assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
+  assert.deepEqual(page._errs || [], []);
+});
 test("full send: Chief's own question (a ping, its agent not waiting) badges the segment, counts in the title, and Answer opens it", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
   assert.equal(await page.evaluate(() => puckOf("plan-c").agent.state), "working", "the fixture's agent is waiting");

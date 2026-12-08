@@ -562,10 +562,10 @@ final class Core: ObservableObject {
             self?.loadAutonomy()
         })
     }
-    func undoAudit(_ id: String) {
-        ssh("\(py)/autonomy.py undo \(shellQuote(id))", onExit: { [weak self] code in
+    func undoAudit(_ id: String, on h: String = host) {  // on the host whose autonomy.py answered it
+        ssh("\(pyCmd(on: h))/autonomy.py undo \(shellQuote(id))", on: h, onExit: { [weak self] code in
             guard let self else { return }
-            if code != 0 { self.autonomyNote = "Couldn't ask again on \(host)." }
+            if code != 0 { self.autonomyNote = "Couldn't ask again on \(hostDisplayName(h))." }
             else {
                 for i in self.questions.indices where self.questions[i].auto == id {
                     self.questions[i].auto = nil
@@ -712,8 +712,13 @@ final class Core: ObservableObject {
         waiting.compactMap { q in
             guard let ws = q.ws, !ws.isEmpty else { return nil }
             return ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws]
+                .merging(hostFields(q)) { $1 }
         }
     }
+    /// The host a question was asked on: a ping's outbox's (`host` for one saved before the field), a chat question's chat's.
+    func askedOn(_ q: Question) -> String { q.host ?? (q.ping ? host : chatHost) }
+    /// For the page's askedHere: the asking host, and whether it's `host` (a puck with no _runHost, an unmerged snapshot, is `host`'s).
+    func hostFields(_ q: Question) -> [String: Any] { let h = askedOn(q); return ["host": hostNorm(h), "primary": sameHost(h, host)] }
     var askedJSON: String {
         (try? JSONSerialization.data(withJSONObject: asked, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
     }
@@ -724,6 +729,7 @@ final class Core: ObservableObject {
         let pings: [[String: Any]] = waiting.map { q in
             let ws = (q.ws?.isEmpty == false ? q.ws : nil) ?? q.about.map { [$0] } ?? []
             var row: [String: Any] = ["id": q.id.uuidString, "text": q.text, "options": q.options, "ts": q.ts.timeIntervalSince1970, "ws": ws, "ping": q.ping]
+                .merging(hostFields(q)) { $1 }
             if let s = q.suggest { row["suggest"] = ["choice": s.choice, "prob": s.prob, "count": s.count, "agree": s.agree] }
             return row
         }
@@ -777,7 +783,7 @@ final class Core: ObservableObject {
 
     /// Answers an inbox question (chip, reply field, banner reply or chat chip). Any chat answer closes the other chat questions on the same host.
     func answer(_ q: Question, _ text: String, send doSend: Bool = true) {
-        let qHost = q.host ?? (q.ping ? host : chatHost)
+        let qHost = askedOn(q)
         for i in questions.indices where questions[i].answer == nil
             && (questions[i].id == q.id || (!q.ping && !questions[i].ping && sameHost(questions[i].host ?? chatHost, qHost))) {
             questions[i].answer = text
@@ -785,9 +791,7 @@ final class Core: ObservableObject {
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         if doSend { send(q.ping ? "(Replying to your question: \"\(q.text)\")\n\(text)" : text, shown: text, on: q.host ?? (q.ping ? host : nil)) }
-        if !doSend && text == "(dismissed)" && !selftest, let d = try? JSONSerialization.data(withJSONObject: dismissal(q)) {
-            ssh("\(py)/decisions.py dismiss", stdin: String(decoding: d, as: UTF8.self))  // the ✕: autonomy.py's gate counts it against its kind
-        }
+        if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
     }
     private func dismissal(_ q: Question, _ reason: String = "dismissed") -> [String: Any] {
         ["text": q.text, "key": q.key as Any? ?? NSNull(), "ping": q.ping, "chat": session == 0 ? "" : "chat-\(session)", "reason": reason]
@@ -797,8 +801,13 @@ final class Core: ObservableObject {
         let w = waiting
         questions = questions.map { var q = $0; if q.answer == nil { q.answer = "(dismissed)" }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
-        if !w.isEmpty && !selftest, let d = try? JSONSerialization.data(withJSONObject: w.map { dismissal($0, "cleared") }) {
-            ssh("\(py)/decisions.py dismiss", stdin: String(decoding: d, as: UTF8.self))
+        if !selftest { dismissOn(w, "cleared") }
+    }
+    /// Tells each asking host's decisions.jsonl which of its questions were dismissed (a ping from this Mac's outbox closes here).
+    func dismissOn(_ qs: [Question], _ reason: String = "dismissed") {
+        for (h, g) in Dictionary(grouping: qs, by: { hostNorm(askedOn($0)) }) {
+            guard let d = try? JSONSerialization.data(withJSONObject: g.map { dismissal($0, reason) }) else { continue }
+            ssh("\(pyCmd(on: h))/decisions.py dismiss", on: h, stdin: String(decoding: d, as: UTF8.self))
         }
     }
     /// The inbox row that's open: the one picked, else the oldest.
@@ -833,7 +842,7 @@ final class Core: ObservableObject {
     }
 
     /// Takes back an answer greenlight gave for you (autonomy.py undo): the question comes back to the inbox as a new ping.
-    func undoAuto(_ q: Question) { if let aid = q.auto { undoAudit(aid) } }
+    func undoAuto(_ q: Question) { if let aid = q.auto { undoAudit(aid, on: askedOn(q)) } }
 
     /// autonomy.py's anti-slop gate for a question nobody asked for (the idle check-in, the watch): may it interrupt now?
     /// Only a clear "held" stops it: a host that can't say (ssh down, a checkout without autonomy.py) lets it through.
@@ -1519,30 +1528,43 @@ final class Core: ObservableObject {
 
     // MARK: pings
 
-    var seen: Int {  // outbox lines already shown, so pings sent while the Mac slept still arrive
-        get { ud.object(forKey: "seen") as? Int ?? -1 }
-        set { ud.set(newValue, forKey: "seen") }
+    /// Outbox lines already shown, one count per host's outbox, so pings sent while the Mac slept still arrive. -1: never read,
+    /// so the first tail starts at the end instead of replaying old pings. Keyed by host name, so changing `host` keeps each
+    /// file's count; the single "seen" from before was `host`'s.
+    func seen(_ h: String = host) -> Int {
+        ud.object(forKey: "seen-\(hostNorm(h))") as? Int ?? (sameHost(h, host) ? ud.object(forKey: "seen") as? Int : nil) ?? -1
+    }
+    func setSeen(_ n: Int, _ h: String = host) {
+        ud.set(n, forKey: "seen-\(hostNorm(h))")
+        if sameHost(h, host) { ud.removeObject(forKey: "seen") }  // migrated: another host made `host` later starts at its own end
     }
 
-    var outboxProc: Process?
-    func tailOutbox() {
-        let from = seen < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(seen)"
-        outboxProc = ssh("f=\(shellPath(greenlightHome))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
-            onLine: { [weak self] l in self?.ping(l) },
+    var outboxProc: Process?, localOutboxProc: Process?
+    /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
+    func tailOutbox(on h: String = host) {
+        let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
+        let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
+            on: h,
+            onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
-                self?.serverConnected = false
-                self?.syncConnected()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox() }
+                if main { self?.serverConnected = false; self?.syncConnected() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h) }
             })
+        if main { outboxProc = p } else { localOutboxProc = p }
     }
 
-    func ping(_ l: String) {
-        if l.hasPrefix("#start ") { seen = Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0; serverConnected = true; syncConnected(); return }
-        seen += 1
+    func ping(_ l: String, from h: String = host) {
+        if l.hasPrefix("#start ") {
+            setSeen(Int(l.dropFirst(7).trimmingCharacters(in: .whitespaces)) ?? 0, h)
+            if sameHost(h, host) { serverConnected = true; syncConnected() }
+            return
+        }
+        setSeen(seen(h) + 1, h)
         guard let d = l.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
-            for i in questions.indices where questions[i].answer == nil && questions[i].key == k {
+            for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
                 questions[i].answer = "(resolved: \(why))"
                 if replyingTo == questions[i].id { replyingTo = nil }
             }
@@ -1553,9 +1575,9 @@ final class Core: ObservableObject {
         let key = j["key"] as? String
         let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
-        if aid == nil, questions.contains(where: { $0.ping && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key }) { return }
+        if aid == nil, questions.contains(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key }) { return }
         var fresh = true  // a newer ping about the same workspace replaces the open one
-        for i in questions.indices where questions[i].ping && questions[i].answer == nil &&
+        for i in questions.indices where mine(questions[i]) && questions[i].answer == nil &&
             ((key != nil && questions[i].key == key) || (key == nil && questions[i].key == nil && questions[i].text == text)) {
             questions[i].answer = "(superseded)"
             if replyingTo == questions[i].id { replyingTo = nil }
@@ -1563,11 +1585,12 @@ final class Core: ObservableObject {
         }
         var q = Question(text: text, options: options, ping: true, ts: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date(), key: key,
                          ws: ws?.isEmpty == false ? ws : nil)
-        q.host = host  // tailOutbox reads the outbox on `host`; a ping saved before this field answers there too (answer())
+        let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
+        q.host = h  // the reply goes to the host that asked; a ping saved before this field answers on `host` (answer())
         if let aid, let chose {  // answered for you (an opted-in kind, sure and inert): in Answered
             q.answer = "Auto: \(chose)"; q.auto = aid
             questions.append(q)
-            return notify(title: name, body: "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)", subtitle: nil, reply: false, id: key ?? "question:\(text)")
+            return notify(title: name, body: "Answered for you: \(chose). Ask again under Answered in the bell.\n\(text)", subtitle: nil, reply: false, id: nid)
         }
         if let s = j["suggest"] as? [String: Any], let ch = s["choice"] as? String, options.contains(ch) {
             q.suggest = Suggest(choice: ch, prob: (s["prob"] as? NSNumber)?.doubleValue ?? 0, count: (s["count"] as? NSNumber)?.intValue ?? 0,
@@ -1575,7 +1598,7 @@ final class Core: ObservableObject {
         }
         questions.append(q)
         if !popoverShown() && fresh { unread += 1; missed += 1 }
-        notify(title: name, body: text, subtitle: nil, reply: true, id: key ?? "question:\(text)", questionID: q.id)
+        notify(title: name, body: text, subtitle: nil, reply: true, id: nid, questionID: q.id)
     }
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.

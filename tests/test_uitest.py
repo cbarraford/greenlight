@@ -1536,6 +1536,7 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     ui.wait_for("terminal", f"(t => {json.dumps([n.replace('-', ' ') for n in names.values()])}.every(n => t.includes(n)))({side})",
                 timeout=20)
     print("ok  two hosts: the server's and the Mac's streams run at once; Center and the Basement show both hosts' workspaces")
+    verify_two_host_pings(ui, names["local"])
     # the Basement's first pane is on the server: it runs through the fixture's ssh shim (sshBin), never a real ssh on this Mac
     shim = os.path.realpath(ui.root / "bin" / "ssh")  # the session's GREENLIGHT_SSH_BIN
     exes = wait_state(ui, lambda st: shim in {os.path.realpath(e) for e in st["ptyExes"]}, "the Basement's server pane is open", 20)["ptyExes"]
@@ -1566,6 +1567,149 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     settle("the Mac's stream recovers on its own", lambda x: x["macStreaming"] and x["localStreamAge"] < FRESH, 30)
     assert_clean_web(ui, "two hosts")
     print("ok  two hosts: the Mac's stream restarts on its own after the outage, no page errors")
+
+
+def verify_two_host_pings(ui: uitest.UITestSession, mac_ws: str) -> None:
+    """Both hosts' outboxes are tailed: a ping in this Mac's lifts its Mac workspace on the page with the Mac as its host,
+    the server's resolve of the same key leaves it open, and the Mac's own resolve closes it."""
+    meta = json.loads((ui.root / "dual-host.json").read_text())
+    key = f"@stuck:{mac_ws}"
+
+    def put(home: str, ev: dict) -> None:
+        with open(Path(home) / "outbox.jsonl", "a") as f:
+            f.write(json.dumps(ev) + "\n")
+
+    # its own question by text: the Mac's tick may ask its own about the same workspace (key = its name) beside it
+    asked = f"(ui.bell.asked || []).some(q => q.host === 'local' && q.text === {json.dumps(mac_ws + ': stuck?')} && (q.ws || []).includes({json.dumps(mac_ws)}))"
+    # and it lifts the Mac's card: askedHere of this question, not the card's .asked (the tick's own ping may hold that)
+    mine = f"(ui.bell.asked || []).find(q => q.host === 'local' && q.text === {json.dumps(mac_ws + ': stuck?')})"
+    lifted = f"((q, p) => !!q && !!p && !!p.asked && p.state === 'needs' && askedHere(q, p))({mine}, puckOf({json.dumps(mac_ws)}))"
+    put(meta["local_home"], {"ts": time.time(), "text": f"{mac_ws}: stuck?\nOptions: dispatch again | stop", "key": key, "ws": [mac_ws]})
+    assert ui.wait_for("dashboard", f"{asked} && {lifted}", timeout=20)
+    put(meta["remote_home"], {"ts": time.time(), "resolve": key, "why": "the server's own"})
+    # a later line on the server: once it shows, its tail has read the resolve before it
+    put(meta["remote_home"], {"ts": time.time(), "text": "sentinel: read?", "key": "@sentinel", "ws": [mac_ws]})
+    ui.wait_for("dashboard", "(ui.bell.asked || []).some(q => q.text === 'sentinel: read?' && q.primary)", timeout=20)
+    assert ui.eval("dashboard", asked)["result"], "the server's resolve closed this Mac's ping"
+    put(meta["local_home"], {"ts": time.time(), "resolve": key, "why": "done"})
+    ui.wait_for("dashboard", f"!({asked})", timeout=20)
+    put(meta["remote_home"], {"ts": time.time(), "resolve": "@sentinel"})
+    print("ok  two hosts: this Mac's outbox lifts its workspace; only the Mac's own resolve closes it")
+
+
+def _in_home(home: str, code: str, *args: str) -> str:
+    """Runs `code` with the checkout's scripts under that host's GREENLIGHT_HOME (the real decisions/autonomy writers)."""
+    out = subprocess.run([sys.executable, "-c", code, *args], cwd=ROOT / "scripts", env={**os.environ, "GREENLIGHT_HOME": home},
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
+def _jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+
+
+SEED_AUTO = """import json, sys, decisions, autonomy
+text, key, ws = sys.argv[1:4]
+rid = decisions.asked(text, "ping", key, [ws], "merge")
+a = autonomy.act(rid, {"choice": "Merge now", "kind": "merge", "prob": 0.97, "provider": "uitest"}, text, key, [ws])
+print(json.dumps({"rid": rid, "aid": a["id"]}))"""
+SEED_DECOY = SEED_AUTO.replace('print(json.dumps({"rid": rid, "aid": a["id"]}))', "autonomy.amend_audit(a['id'], id=sys.argv[4])")
+assert SEED_DECOY != SEED_AUTO, "the decoy keeps its own audit id"
+SEED_ASK = "import sys, decisions; print(decisions.asked(sys.argv[1], 'ping', sys.argv[2], [sys.argv[3]], 'merge'))"
+
+
+def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
+    """The inbox's own Ask again and Clear all buttons (real AppKit clicks on the SwiftUI controls) with the same questions
+    asked on both hosts: each Ask again undoes the auto answer only on the host that gave it (its audit, its re-ask in its
+    outbox, back in the app from that host), and Clear all closes each host's questions in that host's decisions.jsonl."""
+    meta = json.loads((ui.root / "dual-host.json").read_text())
+    homes = {"local": meta["local_home"], "server": meta["remote_home"]}
+    ws = {"local": "local-auth", "server": "remote-payments"}
+    side = lambda h: "local" if h.lstrip("@") == "local" else "server" if h.lstrip("@") == uitest.DUAL_HOST_REMOTE else h  # noqa: E731
+    auto_text, twin_text = "Merge the twin MR now?\nOptions: Merge now | Hold", "Rebase the twin MR?\nOptions: Rebase | Merge main in"
+    auto_key, twin_key = "@twin-auto", "@twin-ask"
+
+    def put(who: str, ev: dict) -> None:
+        with open(Path(homes[who]) / "outbox.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), **ev}) + "\n")
+
+    def inbox(st: dict, who: str, key: str) -> list[dict]:
+        return [q for q in st["inbox"] if side(q["host"]) == who and q["key"] == key]
+
+    aid = {}
+    for who in ("local", "server"):  # the Mac's auto answer lands first, so it's the last Ask again (Answered lists newest first)
+        got = json.loads(_in_home(homes[who], SEED_AUTO, auto_text, auto_key, ws[who]))
+        aid[who] = got["aid"]
+        put(who, {"record": got["rid"], "text": auto_text, "key": auto_key, "ws": [ws[who]], "auto": {"id": got["aid"], "choice": "Merge now", "prob": 0.97}})
+        wait_state(ui, lambda st, w=who: any(q["auto"] == aid[w] for q in inbox(st, w, auto_key)), f"the {who} auto answer arrives", 20)
+    for who, other in (("local", "server"), ("server", "local")):  # a decoy: the other host's audit id, never sent to the app,
+        _in_home(homes[who], SEED_DECOY, "Decoy?\nOptions: Merge now | Hold", "@decoy", ws[who], aid[other])  # an undo run here re-asks it
+    for who in ("local", "server"):  # the same question, same key, waiting on both
+        rid = _in_home(homes[who], SEED_ASK, twin_text, twin_key, ws[who]).strip()
+        put(who, {"record": rid, "text": twin_text, "key": twin_key, "ws": [ws[who]]})
+    wait_state(ui, lambda st: all(any(not q["answer"] for q in inbox(st, w, twin_key)) for w in homes), "both twins wait", 20)
+    # a bystander: the server holds the same open question as one the Mac asks, which the app never got from the server
+    # (not in its outbox): only a dismissal sent to the wrong host closes it
+    only_text, only_key = "Ship the Mac-only fix?\nOptions: Ship | Wait", "@mac-only"
+    _in_home(homes["server"], SEED_ASK, only_text, only_key, ws["server"])
+    rid = _in_home(homes["local"], SEED_ASK, only_text, only_key, ws["local"]).strip()
+    put("local", {"record": rid, "text": only_text, "key": only_key, "ws": [ws["local"]]})
+    wait_state(ui, lambda st: any(not q["answer"] for q in inbox(st, "local", only_key)), "the Mac-only question waits", 20)
+
+    assert ui.action("floor", to="center")["ok"]
+    assert ui.action("openInbox")["ok"]
+    wait_state(ui, lambda st: st["inboxShown"] and st["inboxKeys"] >= 4, "the inbox shows its rows, Ask agains and Clear all")
+
+    def audit(who: str) -> dict:
+        return next(e for e in _jsonl(Path(homes[who]) / "autonomy.jsonl") if e.get("id") == aid[who])
+
+    def undo_lines(who: str) -> list[dict]:
+        return [e for e in _jsonl(Path(homes[who]) / "outbox.jsonl") if str(e.get("key", "")).startswith("@undo:")]
+
+    undone: set[str] = set()
+    for who in ("local", "server"):  # the last Ask again sits just above the footer's Clear all
+        press(ui, "click:InboxOverlay~-2@dashboard")
+        st = wait_state(ui, lambda st, w=who: any(not q["answer"] for q in inbox(st, w, f"@undo:{aid[w]}"))
+                        and not any(q["auto"] for q in inbox(st, w, auto_key)), f"Ask again re-asks on {who}", 20)
+        undone.add(who)
+        for w in homes:
+            a, lines = audit(w), undo_lines(w)
+            if w in undone:
+                assert a.get("undone") and [e["key"] for e in lines] == [f"@undo:{aid[w]}"], f"{w}: {a} {lines}"
+                reasked = [r for r in _jsonl(Path(homes[w]) / "decisions.jsonl") if r["id"] == a.get("reasked_record")]
+                assert reasked and reasked[0]["key"] == f"@undo:{aid[w]}", f"{w}'s re-ask isn't in its own decisions: {a}"
+            else:
+                assert not a.get("undone") and not lines, f"Ask again on {who} reached {w}: {a} {lines}"
+                assert any(q["auto"] == aid[w] for q in inbox(st, w, auto_key)), f"{w}'s Ask again went with {who}'s"
+    assert ui.action("undoAuto", key=auto_key) == {"ok": False, "error": "no auto answer"}, "an auto answer is left to ask again"
+    print("ok  two hosts: each Ask again undoes only its own host's auto answer and re-asks there")
+
+    assert not inbox(ui.state(), "server", only_key), "the app got the server's copy of the Mac-only question"
+    press(ui, "click:InboxOverlay~-1@dashboard")  # Clear all, then its confirm (Cancel, Clear all)
+    wait_state(ui, lambda st: st["inboxConfirm"], "Clear all asks to confirm")
+    press(ui, "click:InboxOverlay~-1@dashboard")
+    wait_state(ui, lambda st: st["waitingCount"] == 0, "Clear all empties the inbox")
+
+    def cleared(who: str) -> bool:
+        recs = [r for r in _jsonl(Path(homes[who]) / "decisions.jsonl") if r["key"] in (twin_key, f"@undo:{aid[who]}", only_key)]
+        mine = [r for r in recs if not (who == "server" and r["key"] == only_key)]
+        return len(recs) == 3 and all(r["closed"] == "cleared" and r["answer"] is None for r in mine)
+    deadline = time.time() + 20
+    while not all(cleared(w) for w in homes) and time.time() < deadline:
+        time.sleep(0.2)
+    assert all(cleared(w) for w in homes), {w: [r for r in _jsonl(Path(h) / "decisions.jsonl") if r["key"] != "@dual-host-sync"] for w, h in homes.items()}
+    # an undo the second click also ran on the other host has landed by now (ponytail: it would have to outlast the whole
+    # Clear all, seconds; a stray slower than that slips by): one re-ask each, never the decoy's
+    for w in homes:
+        assert [e["key"] for e in undo_lines(w)] == [f"@undo:{aid[w]}"], f"{w}: {undo_lines(w)}"
+    bystander = [r for r in _jsonl(Path(homes["server"]) / "decisions.jsonl") if r["key"] == only_key]
+    assert len(bystander) == 1 and bystander[0]["closed"] is None, f"the Mac's Clear all reached the server: {bystander}"
+    assert ui.action("closeInbox")["ok"]
+    for w, h in homes.items():  # nothing on either host tripped over a record (the fixture's own included)
+        errs = [e for e in _jsonl(Path(h) / "diag" / "events.jsonl") if e.get("err") == "KeyError"]
+        assert not errs, f"{w}: {errs}"
+    print("ok  two hosts: Clear all closes each host's twin and re-ask in that host's decisions.jsonl")
 
 
 # Settings › Ride animation, shorter than the 0.6 s default: the same animated ride (riding, rideNext, a press mid-ride), in a
@@ -1664,6 +1808,7 @@ def main() -> None:
     # 7. A Mac whose greenlight runs on a server: both hosts' streams through the real App (#318's one feed)
     with uitest.UITestSession(fixture="dual-host", binary=binary, server=True) as ui3:
         verify_two_host_feed(ui3)
+        verify_two_host_inbox(ui3)
 
     # 8. Verify clean teardown killed BOTH isolated tmux servers, processes, and tempdirs
     for sock in (tmux_sock_1, tmux_sock_2):

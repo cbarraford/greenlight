@@ -9,10 +9,17 @@ import SwiftUI
 /// names), what's working, what's ready to merge and what's blocked (crashed). Parked workspaces don't count.
 struct GlanceCounts: Equatable { var needs = 0, working = 0, merge = 0, blocked = 0 }
 
+/// A waiting ping's workspace as glanceCounts matches it: the bare name on greenlight's own host (a puck with no _runHost is its,
+/// as the dashboard's askedHere reads it), "<host>/<name>" on another, so a same-named twin there isn't lifted.
+func askedKey(_ name: String, _ h: String?, defaultHost: String = host) -> String {
+    guard let h, !sameHost(h, defaultHost) else { return name }
+    return "\(hostNorm(h))/\(name)"
+}
+
 func glanceCounts(_ pucks: [[String: Any]], asked: Set<String> = []) -> GlanceCounts {
     var n = GlanceCounts()
     for p in pucks where p["hidden"] as? Bool != true {
-        let state = asked.contains(p["name"] as? String ?? "") ? "needs" : p["state"] as? String ?? ""  // as the dashboard lifts them
+        let state = asked.contains(askedKey(p["name"] as? String ?? "", p["_runHost"] as? String)) ? "needs" : p["state"] as? String ?? ""  // as the dashboard lifts them
         switch state {
         case "needs", "raised": n.needs += 1
         case "working": n.working += 1

@@ -852,6 +852,19 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     check("inbox: asked list carries workspace names", c.asked.count == 1 && (c.asked[0]["ws"] as? [String]) == ["feat-3", "fix-1"])
     c.ping(#"{"resolve": "@lift", "why": "shipped"}"#)
     check("inbox: resolve empties asked", c.asked.isEmpty)
+    // a second outbox (this Mac's beside the server's): its own `seen`, its pings answer here, and each host's resolve closes only its own
+    ud.removeObject(forKey: "seen-\(hostNorm(host))"); ud.set(9, forKey: "seen")
+    check("inbox: the count from before per-host keys still holds for `host`", c.seen() == 9)
+    let mac = isLocalHost(host) ? "other-host" : "local", seenServer = c.seen()  // the host the run isn't on
+    c.ping("#start 7", from: mac)
+    c.ping(#"{"text": "mac-ws: stuck?", "key": "@stuck"}"#, from: mac)
+    c.ping(#"{"text": "srv-ws: stuck?", "key": "@stuck"}"#)
+    c.ping(#"{"resolve": "@stuck"}"#)
+    let left = c.waiting.filter { $0.key == "@stuck" }
+    check("inbox: a second outbox keeps its host, seen and resolve: \(left.map { $0.host ?? "-" })",
+          c.seen(mac) == 8 && c.seen() == seenServer + 2 && left.count == 1 && left[0].host == mac && left[0].text == "mac-ws: stuck?")
+    c.ping(#"{"resolve": "@stuck"}"#, from: mac)
+    check("inbox: its own resolve closes its ping", c.waiting.allSatisfy { $0.key != "@stuck" })
     c.name = "  Jarvis "; c.doneNaming()
     check("core: rename trims and persists", c.name == "Jarvis" && !c.editingName && ud.string(forKey: "name") == "Jarvis")
     c.name = " "; c.doneNaming()
@@ -980,6 +993,23 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           mainC.autonomy?.gate == 0.4 && mainC.questions.first?.auto == nil
           && mainC.questions.first?.answer?.hasPrefix("Reconsidering:") == true
           && gateHeld == true && gateAllowed == true)
+    var qOther = qAuto; qOther.id = UUID(); qOther.auto = "aud-2"; qOther.host = isLocalHost(host) ? "other-host" : "local"
+    mainC.questions = [qOther]
+    let undoFrom = sshLog.count
+    mainC.undoAuto(qOther)
+    let undos = sshLog[undoFrom...].filter { $0.remote.contains("autonomy.py undo") }
+    check("core: Ask again on an auto answer runs autonomy.py undo once, on the host that answered it",
+          undos.count == 1 && sameHost(undos[0].host, qOther.host ?? ""))
+    var twin = Question(text: "Rebase the twin?", options: ["Rebase"], ping: true, key: "@twin"); twin.host = host
+    var twinOther = twin; twinOther.id = UUID(); twinOther.host = qOther.host
+    mainC.questions = [twin, twinOther]
+    let sentBefore = sshLog.count
+    mainC.dismissOn(mainC.waiting, "cleared")  // what Clear all sends (clearInbox skips it under a test run: selftest)
+    let dismisses = sshLog[sentBefore...].filter { $0.remote.contains("decisions.py dismiss") }
+    let perHost = dismisses.map { d in (hostNorm(d.host), (try? JSONSerialization.jsonObject(with: Data(d.stdin.utf8))) as? [[String: Any]] ?? []) }
+    check("core: Clear all dismisses each question on the host that asked it, one call per host: \(perHost.map { "\($0.0)×\($0.1.count)" })",
+          perHost.count == 2 && Set(perHost.map(\.0)) == [hostNorm(host), hostNorm(qOther.host ?? "")]
+          && perHost.allSatisfy { $0.1.count == 1 && $0.1[0]["reason"] as? String == "cleared" && $0.1[0]["key"] as? String == "@twin" })
 
     // 4. System One: load, set (swap fallback), key, test
     responder = { r, _, _ in
@@ -1187,7 +1217,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.watched([["name": "ws-old", "state": "working"]])
     mainC.watched([["name": "ws-old", "state": "working"], ["name": "ws-watch", "state": "needs", "why": "ci"]])
     mainC.ping("#start 42")
-    let seen42 = mainC.seen == 42 && mainC.connected
+    let seen42 = mainC.seen() == 42 && mainC.connected
     mainC.ping(#"{"text":"Auto q?\nOptions: a | b","key":"k-auto","auto":{"id":"a9","choice":"a"}}"#)
     mainC.ping(#"{"text":"Sug q?\nOptions: x | y","key":"k-sug","suggest":{"choice":"x","prob":0.88,"count":4,"agree":4}}"#)
     let sugQ = mainC.waiting.first { $0.key == "k-sug" }
@@ -2404,6 +2434,12 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     check("glance: a workspace a waiting ping names needs you, as the dashboard lifts it: \(lifted)",
           lifted == GlanceCounts(needs: 4, working: 1, merge: 2, blocked: 1))
     check("glance: no snapshot yet counts nothing", glanceCounts([]) == GlanceCounts())
+    let other = isLocalHost(host) ? "other-host" : "local"  // the host the run isn't on
+    let twins: [[String: Any]] = [["name": "t", "state": "working", "_runHost": host], ["name": "t", "state": "working", "_runHost": other]]
+    let mine = glanceCounts(twins, asked: [askedKey("t", other)]), primary = glanceCounts(twins, asked: [askedKey("t", nil)])
+    check("glance: a ping lifts its own host's workspace, never a same-named twin on the other: \(mine) \(primary)",
+          mine == GlanceCounts(needs: 1, working: 1) && primary == GlanceCounts(needs: 1, working: 1)
+          && glanceCounts([["name": "t", "state": "working"]], asked: [askedKey("t", other)]) == GlanceCounts(working: 1))
 
     let now: TimeInterval = 1_000_000
     let usage: [[String: Any]] = [
