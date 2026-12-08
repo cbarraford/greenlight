@@ -634,7 +634,7 @@ def _board_rows():
         for r in rows:
             w, ag = live[r["id"]]
             if ag:  # the live agent, not the scan's: one started since shows as working
-                r["agent"] = {**r["agent"], "state": ag.get("state", r["agent"]["state"])}
+                r["agent"] = {**r["agent"], "state": live_state(r["agent"], ag, w)}
             elif isinstance(w.get("agents"), list):
                 r["agent"] = {**r["agent"], "state": "none"}
             live_asking(r["agent"], ag)
@@ -741,6 +741,25 @@ def forge(repo=None):
         if group:
             out += [f"{head} ({len(group)}):"] + [forge_line(i, ws, now) for i in group[:40]]
     return "\n".join(out + [f"(couldn't ask {e})" for e in errs]) or "Nothing open."
+
+
+def live_state(scanned, ag, w):
+    """The live agent's state over the scan's, except a question the scan read (agent_overlay) while only the agent's own
+    background shells keep it "working" and the worktree hasn't printed since that row's read (its `out_at`, per row: a
+    `scan --workspace` keeps the file's ts). An answer, a new turn or any other output drops the hold until a scan reads it."""
+    s = ag.get("state", scanned.get("state"))
+    held = s == "working" and ag.get("shells") and scanned.get("state") == "waiting"
+    return "waiting" if held and scanned.get("out_at") is not None and w.get("lastOutputAt") == scanned["out_at"] else s
+
+
+def _scan_of(wid):
+    """The last scan's row for worktree wid, or {}."""
+    try:
+        snap = json.loads((greenlight.STATE / "last.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    rows = snap.get("rows") if isinstance(snap, dict) else None
+    return next((r for r in rows if isinstance(r, dict) and r.get("id") == wid), {}) if isinstance(rows, list) else {}
 
 
 def live_asking(row_agent, ag):
@@ -952,7 +971,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
             repo_targets[key] = greenlight.resolve_repo_host(repo, path=mpath or None, check_mac=False)["target"]
         repo_target = repo_targets.get(key, "server")
         if ag:
-            r["agent"].update(state=ag.get("state", r["agent"]["state"]), type=greenlight.canonical_agent(ag.get("agentType")) or r["agent"]["type"],
+            r["agent"].update(state=live_state(r["agent"], ag, w), type=greenlight.canonical_agent(ag.get("agentType")) or r["agent"]["type"],
                               last=(ag.get("lastAssistantMessage") or r["agent"]["last"] or "")[-(20000 if full else 400):],
                               task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",
                               input=(ag.get("toolInput") or "")[:160], since=ag.get("stateStartedAt"),
@@ -1150,7 +1169,8 @@ def trees(failed=None, listings=None):
             if not w.get("isMainWorktree") and not greenlight.on_base(w, bases) and (r := scan.get(w["path"])):
                 _normalize_row(r)
                 out[-1]["puck"] = r.get("name") or out[-1]["name"]  # greenlight's name for it: `suggest` and the dashboard know it by this
-                r["agent"] = {**r["agent"], "state": out[-1]["agent"]}  # the live agent, not the scan's
+                r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": out[-1]["agent"]}, w)}  # the live agent, not the scan's
+                out[-1]["agent"] = r["agent"]["state"]  # a question held over its background shells: the sidebar asks too
                 live_asking(r["agent"], ag)
                 card = ws_state.load(r["card"]) if r.get("card") else ws_state.blank(r.get("name") or out[-1]["name"])
                 att = ws_state.stage_attempts(card, r, check_local=True)
@@ -2462,6 +2482,9 @@ def waiting_term(name, done_ok=False):
     if not w:
         return f"no workspace {name}"
     state = (ag or {}).get("state")
+    if ag and state == "working" and ag.get("shells"):  # at its prompt over its shells: only a question the scan read and nothing since
+        row = _scan_of(w["worktreeId"])
+        state = live_state(row.get("agent") if isinstance(row.get("agent"), dict) else {}, ag, w)
     if state != "waiting" and not (done_ok and state == "done"):
         return "its agent isn't waiting on you any more"
     pane = (ag or {}).get("paneKey")

@@ -124,6 +124,15 @@ def test_scan_marks_a_busy_shell(gl_home):
     assert seen == {"a": (True, True), "b": (False, True)}
 
 
+def test_keeps_a_merged_workspace_whose_agent_waits_on_its_background_shells(gl_home):
+    world = World([_mr(78, "merged", "me/fix", sha="t78")])
+    world.tree("/w/fix", tip="t78", merge="me/fix")
+    wt = {"repoId": "r", "path": "/w/fix", "branch": "refs/heads/me/fix", "linkedGitLabMR": 78}
+    shells = {"state": "working", "agentType": "claude", "shells": True}  # ade_basement: its pane is quiet, its shells run
+    assert _evaluate(world, {**wt, "agents": [shells]}) == ("skip", "MR !78 merged, but its agent is waiting on its background shells")
+    assert _evaluate(world, {**wt, "agents": [{**shells, "shells": None, "state": "done"}]}) == ("candidate", "MR !78 merged")
+
+
 def test_duplicate_worktree_entries_and_stale_open_mr(gl_home):
     # Orca lists a worktree twice, one entry with linkedGitLabMR null
     world = World([_mr(5302, "merged", "me/guards", sha="t5302"), _mr(5290, "opened", "me/guards")])
@@ -671,6 +680,7 @@ def test_skipped_finished_workspaces_become_one_chief_question(gl_home, monkeypa
     rows = [{"name": "a", "verdict": "skip", "reason": "MR !1 merged, but has uncommitted/untracked changes"},
             {"name": "b", "verdict": "skip", "reason": "MR lookup failed: 502"},  # transient: retried, not asked
             {"name": "c", "verdict": "skip", "reason": "MR !3 merged, but a terminal was active in the last 30m"},
+            {"name": "e", "verdict": "skip", "reason": "MR !5 merged, but its agent is waiting on its background shells"},  # transient too
             {"name": "d", "verdict": "candidate", "reason": "MR !4 merged"}]
     cleanup.ask_chief(rows)
     (text, kw), = asked

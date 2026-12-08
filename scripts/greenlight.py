@@ -2696,14 +2696,25 @@ def agent_overlay(ws, terminals):
             if isinstance(seen, dict) and seen.get("state") == "waiting_for_user":
                 remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
             return
-        if not seen or seen["state"] != "finished" or not seen.get("idle_prompt") or (seen["prob"] < SURE and not seen.get("idle_complete")):
+        if (ag.get("shells") or not isinstance(seen, dict) or seen["state"] != "finished" or not seen.get("idle_prompt")  # an idle prompt over
+                or (seen["prob"] < SURE and not seen.get("idle_complete"))):  # live background shells is still at work
             nxt["owner"] = "working"  # a mechanical step cannot run while an agent is editing
+        return
+    if nxt["owner"] == "greenlight" and ag["state"] == "done":  # Orca says done when a turn ends on running background shells
+        seen = screen(ws, terminals) if seen is False else seen
+        if isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "working":  # no merge or mark-ready under it, and its card shows
+            ag["state"] = nxt["owner"] = "working"
+        elif isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "waiting_for_user":  # nor over its question
+            ag["state"] = "waiting"
+            nxt.update(owner="me", action=waiting_action(ag, f" in {ag['terminal']}"))
+            remember_ask(ws.get("id"), prompt_text(ag) or ag.get("last") or "")
         return
     if nxt["owner"] != "agent":
         return
     if ag["state"] == "working":
         seen = screen(ws, terminals) if seen is False else seen
-        if seen and seen["state"] == "finished" and seen.get("idle_prompt") and (seen["prob"] >= SURE or seen.get("idle_complete")):
+        if (isinstance(seen, dict) and seen["state"] == "finished" and seen.get("idle_prompt")
+                and (seen["prob"] >= SURE or seen.get("idle_complete")) and not ag.get("shells")):
             ag["state"] = "done"
         elif not seen or seen["prob"] < SURE or seen["state"] in ("working", "finished"):
             nxt["owner"] = "working"
@@ -2717,7 +2728,7 @@ def agent_overlay(ws, terminals):
     if isinstance(seen, dict) and seen.get("state") == "finished":
         remember_ask(ws.get("id"), None)  # idle at its prompt: whatever it asked was answered
     if seen["state"] == "working":
-        nxt["owner"] = "working"
+        ag["state"] = nxt["owner"] = "working"  # the ADE said done (a turn ended on running background shells): its card shows
         remember_ask(ws.get("id"), None)  # an agent works here again: whatever it asked is answered or carried over
     elif seen["state"] == "logged_out":
         nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
@@ -3198,6 +3209,8 @@ def workspace_row(w, branch, forge, project, backfills):
                   "pane_key": ag.get("paneKey"),
                   "last": (ag.get("lastAssistantMessage") or "")[-400:],
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
+                  **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
+                  # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)
                   "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
     }
     return row, superseded

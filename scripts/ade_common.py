@@ -3,10 +3,12 @@
 storage for ADEs with no comment/description field."""
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import bins
@@ -483,6 +485,71 @@ def screen_state(lines, _ask_checked=False):
     return _state_result(label, HEURISTIC_P if label != "finished" else 0.5)
 
 
+BG_SHELLS_MAX_H = 2  # ponytail: a server an agent left running reads as work this long after its shells were first seen,
+# then done; the shells' own pids would tell a server from a slow test run if 2h proves wrong
+_SHELLS_CHIP_RE = re.compile(r"(?:^|\s·)\s*\d+ shells?(?:\s+·|$)")  # Claude's mode line: "-- INSERT -- ⏵⏵ … · 2 shells · ← 1 agent"
+_MODE_LINE_RE = re.compile(r"^(?:-- (?:INSERT|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|REPLACE) --|⏵⏵|⏸|\? for shor)")
+
+
+def _shells_first_seen(turn, now_ms):
+    """When this turn's shells were first seen running (ms), in bg-shells.json under a hash of the turn (the output rows
+    above the input box): a new turn, or another agent, shows other rows and has its own clock, and an unchanged screen
+    keeps its first sighting however long nobody looks. ponytail: an entry goes after 30 days, so a screen untouched that
+    long reads as working for one more BG_SHELLS_MAX_H."""
+    f, key = GOALS.with_name("bg-shells.json"), hashlib.sha256(turn.encode()).hexdigest()[:16]
+    try:
+        with locked(f):
+            try:
+                raw = json.loads(f.read_text())
+            except (OSError, ValueError):
+                raw = {}
+            seen = {k: v for k, v in (raw if isinstance(raw, dict) else {}).items()
+                    if isinstance(v, int) and 0 <= now_ms - v < 30 * 86_400_000}  # a future one: a broken clock
+            if key not in seen:
+                seen[key] = now_ms
+                tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(seen))
+                os.replace(tmp, f)
+    except OSError:  # no writable home: no clock, the chip alone counts
+        return now_ms
+    return seen[key]
+
+
+def bg_shells(lines, now_ms=None):
+    """Claude ended its turn but its own background shells still run: the mode line under the input box shows "· 2 shells"
+    only while they do, or the start of it ("· 1 shel") where a narrow pane cuts the line mid-chip. It can cut the chip
+    whole, so when it's cut (an ellipsis, or within 12 columns of the rule's width) the turn's own "✻ … · 2 shells still
+    running" row above the box decides, its wrapped rows joined: once they end, Claude posts the shell's notice and a new
+    turn row without the suffix. A whole mode line with no chip is no shells.
+    It counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev
+    server left running doesn't read as work forever. ponytail: the turn's rows rewrap on a resize, which restarts it."""
+    raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]  # indented: a reply's prose, never its spinner
+    rows = [t.strip() for t in raw]
+    rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))]
+    if not rules or len(rows) - rules[-1] > 10:
+        return False
+    top = rules[-2] if len(rules) > 1 else rules[-1]  # the box's top rule: a draft in the box isn't the turn
+    foot, width = rows[rules[-1] + 1:], len(rows[rules[-1]])
+    if spinner_above(raw[:top]):  # a reply saying "ctrl+c to stop" isn't one; full prefix catches spinners above tall task lists
+        return False  # mid-turn (a spinner): plain working, and no clock keyed on its ticking seconds
+    turn = max((i for i in range(top) if rows[i].startswith("✻")), default=top)
+    # a chip the cut took mid-word ("· 1 shel") is still the chip: after /plan, Claude redraws the turn row without its
+    # "still running" suffix and adds a ❯ row, so at 40 columns the cut chip is all that's left
+    part = any(re.search(r"·\s*\d+ sh(?:e(?:l(?:ls?)?)?)?…?$", t) and (t.endswith("…") or len(t) > width - 12) for t in foot)
+    if not part and not any(_SHELLS_CHIP_RE.search(t) for t in foot):
+        mode = next((t for t in foot if _MODE_LINE_RE.search(t)), foot[-1] if foot else "")  # notices ("✔ Update installed…") can sit below it
+        cut = bool(mode) and (mode.endswith("…") or len(mode) > width - 12)
+        # the user spoke since that turn ended, or a shell's own notice came: its row is history. Not any ⏺ row: Claude's
+        # own notices (plan mode's) print one under it while the shells run
+        if any(rows[i][:1] in "❯>!" or rows[i].startswith("⏺ Background command") for i in range(turn + 1, top)):
+            return False
+        if not cut or not re.search(r"·\s*\d+ shells? still running\b", " ".join(rows[turn:top])):
+            return False
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    key = rows[min(turn, max(0, top - 8)):top]  # the turn's own row too, however long a notice under it
+    return now_ms - _shells_first_seen("\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
+
+
 def agent_state(lines, agent=""):
     """The agent's state from its terminal's last ~60 lines, any harness: one System One choice over STATES
     ({state, prob, probs, provider}; `draft` too when it's unsent_draft). With no model set up (provider local), the patterns decide."""
@@ -494,6 +561,9 @@ def agent_state(lines, agent=""):
         invented = r["choice"] == "unsent_draft" and not draft(ls)  # nor imposed: a draft the box doesn't show (a dim hint) parks no one
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
+    # its turn ended, its background shells didn't: still at it. After the model, so a question it ended on reaches you
+    if h["state"] == "finished" and (not agent or "claude" in agent.lower()) and bg_shells(ls):
+        h = _state_result("working", HEURISTIC_P)
     if h["state"] == "unsent_draft":
         h["draft"] = draft(ls)
     return h

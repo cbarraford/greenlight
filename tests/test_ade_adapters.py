@@ -4,6 +4,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -882,3 +883,201 @@ def test_basement_panes_carry_their_session_start():
         got = {p["handle"]: p for p in ade_basement.panes()}
     assert got["%9"]["created"] == "1600000" and got["%9"]["at"] == "1700009"
     assert got["%1"]["created"] == "" and got["%1"]["cmd"] == ""
+
+
+def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_home):
+    """A turn that ended on running background shells ("· 2 shells" under the box) is working everywhere: worktree ps,
+    the scan row and its primary pane (over a newer idle agent in the same worktree), the step's owner, the merge block,
+    and the `shells` flag cleanup skips on (tests/test_cleanup.py drives that). Once the shells end, the scrollback's
+    "2 shells still running" row doesn't keep it working."""
+    import decide
+    import greenlight
+    import orchestrate
+
+    ade_basement.ade_common.set_goal("/w/widgets-fix", "Fix widgets")
+    rule, done = "─" * 100, "11:52 AM"
+    shells = "\n".join(["⏺ Waiting on the test loop and the coverage rerun.", f"✻ Cooked for 14s · done {done} · 2 shells still running",
+                        rule, "❯ ", rule, "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 🖥 dev-host1 | 📁 widgets-fix | ✏️ +3 -0",
+                        "  -- INSERT -- ⏵⏵ bypass permissions on · PR #12 · 2 shells · ← 1 agent"]) + "\n"
+    ended = shells.replace(" · 2 shells · ", " · ")
+    screens = {"%8": shells, "%9": "✻ Churned for 3s · done 9:01 AM\n" + rule + "\n❯ \n" + rule + "\n"}
+    panes = [  # the idle one printed last
+        {"handle": "%8", "session": "mc-shells", "cwd": "/w/widgets-fix", "title": "✳ Widgets fix", "at": "1700001", "cmd": "claude"},
+        {"handle": "%9", "session": "mc-idle", "cwd": "/w/widgets-fix", "title": "✳ Review", "at": "1700009", "cmd": "claude"},
+    ]
+    calls = []
+
+    def basement(*args, **kw):
+        calls.append(args)
+        if args[:2] in (("agent", "launch"), ("terminal", "send")):
+            raise AssertionError("never types into or dispatches over an agent waiting on its shells")
+        return ade_basement.call(*args)
+
+    def git_info(path):
+        return {"path": path, "repo": "widgets", "repoId": "/w", "projectId": "github:acme/widgets", "branch": "widgets-fix",
+                "isMainWorktree": False}
+
+    finished = {"choice": "finished", "confidence": 0.92, "probs": {"finished": 0.92}, "provider": "test"}
+    with (
+        mock.patch.object(greenlight, "orca", side_effect=basement),
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]),
+        mock.patch.object(greenlight, "gh", return_value=[]),
+        mock.patch.object(greenlight, "upstream_gone", return_value=False),
+        mock.patch.object(ade_basement, "saved", return_value=["/w"]),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets-fix\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=git_info),
+        mock.patch.object(ade_basement, "panes", return_value=panes),
+        mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else ""),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+        mock.patch.object(decide, "choice", return_value=finished),  # a model that reads the idle prompt as finished
+    ):
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells"), ags["%9"]["state"], ags["%9"].get("shells")) == ("working", True, "done", None)
+        row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+        assert (row["agent"]["state"], row["agent"]["pane_key"], row["next"]["owner"]) == ("working", "basement:%8", "working")
+        live = orchestrate.live_worktree(row)
+        assert orchestrate.merge_agent_blocks(live, row) is True
+
+        # a stale OSC 7501 "done" sidecar cannot demote a pane with live background shells to {"state": "done", "shells": True}
+        with mock.patch.object(ade_basement.osc, "load_all_states", return_value={"mc-shells": {"status": {"state": "done", "app": "claude"}}}):
+            ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+            assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("working", True)
+            assert ade_basement.pane_states()["mc-shells"]["state"] == "working"
+
+        screens["%8"] = ended  # the shells ended: the "2 shells still running" row stays in the scrollback
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)
+        row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+        assert row["agent"]["state"] == "done" and row["agent"]["pane_key"] == "basement:%9"
+
+        # a 40-column pane (Claude v2.1.336, captured): the mode line is cut before its chip, the turn's row wraps
+        narrow = ["⏺ Waiting.", f"✻ Baked for 4s · done {done} · 1 shell", "  still running", "─" * 40, "❯\xa0", "─" * 40,
+                  "  [Opus 5.5 ⚡high] ░░░░░░░░░░ 5% | 🖥…", "  -- INSERT -- ⏵⏵ bypass permissions"]
+        screens["%8"] = "\n".join(narrow) + "\n"
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("working", True)
+        row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+        assert (row["agent"]["state"], row["agent"]["pane_key"], row["next"]["owner"]) == ("working", "basement:%8", "working")
+        screens["%8"] = "\n".join([narrow[0], f"✻ Baked for 4s · done {done}", *narrow[3:]]) + "\n"  # ended: the row redrawn bare
+        ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+        assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)
+
+        # /plan in a 32-column pane: Claude redraws the turn's row without its suffix and the cut takes the chip whole, so
+        # nothing on screen says shells. The pane's processes do: Claude's Bash call shell (a real child of this test)
+        bare = ["⏺ Waiting.", f"✻ Baked for 4s · done {done}", "❯ /plan", "  ⎿  Enabled plan mode", "─" * 32, "❯\xa0",
+                "─" * 32, "  [Opus 5.5 ⚡high] ░░░░░░░…", "  ⏸ plan mode on (shift+tab…"]
+        screens["%8"] = "\n".join(bare) + "\n"
+        assert not ade_basement.bg_shells(bare)
+        sh = subprocess.Popen(["/bin/sh", "-c", "sleep 30; : /tmp/.claude/shell-snapshots/snapshot-zsh-1.sh"])
+        try:
+            pid = str(os.getpid())
+            tmux = mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: (
+                screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else pid if a[-1] == "#{pane_pid}" and a[3] == "%8" else ""))
+            with tmux:
+                for _ in range(50):  # ps lists the child once it has exec'd
+                    ade_basement._KIDS = (0.0, {})
+                    if ade_basement._live_shells("%8"):
+                        break
+                    time.sleep(0.05)
+                ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+                assert (ags["%8"]["state"], ags["%8"].get("shells"), ags["%9"]["state"]) == ("working", True, "done")
+                row = next(r for r in greenlight.scan(save=False)["rows"] if r["name"] == "widgets-fix")
+                assert (row["agent"]["state"], row["agent"].get("shells"), row["next"]["owner"]) == ("working", True, "working")
+                live = orchestrate.live_worktree(row)
+                assert orchestrate.merge_agent_blocks(live, row) is True  # its screen alone reads an idle box
+                stale = {**row, "agent": {**row["agent"], "state": "done"}}  # a tick's scan from before: no dispatch over it
+                assert orchestrate.active_agent_blocks(live, stale) is True
+                with mock.patch.object(ade_basement.ade_common, "BG_SHELLS_MAX_H", 0):  # a server left running: capped
+                    assert not ade_basement._live_shells("%8")
+                # pane pid from panes() avoids per-pane tmux display-message; external.TTL = 0 forces a fresh ps snapshot
+                panes[0]["pid"], panes[1]["pid"] = pid, "1"
+                with mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else (_ for _ in ()).throw(AssertionError(a))):
+                    assert ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]["shells"] is True
+                sh.kill()
+                sh.wait()
+                with mock.patch.object(ade_basement.external, "TTL", 0):  # fresh re-check (orchestrate.py) never serves stale _KIDS
+                    ags = {a["handle"]: a for a in ade_basement.call("worktree", "ps")["worktrees"][0]["agents"]}
+                assert (ags["%8"]["state"], ags["%8"].get("shells")) == ("done", None)  # the shell ended
+        finally:
+            sh.kill()
+            sh.wait()
+    assert not any(c[:2] in (("agent", "launch"), ("terminal", "send")) for c in calls)
+
+
+def test_question_over_background_shells_keeps_its_answer_through_the_dashboard(gl_home):
+    """A Claude turn that ends on a question while its background shell runs: worktree ps says working (shells), the scan's
+    screen reading says waiting_for_user. The dashboard's snapshot and the sidebar keep the question and its Answer, the
+    answer reaches the pane, and the next turn (shells no longer the only work) reads working again."""
+    import dash
+    import decide
+    import greenlight
+
+    ade_basement.ade_common.set_goal("/w/widgets-fix", "Fix widgets")
+    rule = "─" * 100
+    asked = "\n".join(["⏺ The check is still going. Two ways on:", "", "  1. Keep it running", "  2. Stop it now", "",
+                       "  Should I keep the background check running or stop it now?",
+                       "✻ Cooked for 4s · done 11:52 AM · 1 shell still running", rule,
+                       "❯ \x1b[2mkeep it running\x1b[0m", rule,  # Claude's dim reply suggestion, not a draft
+                       "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 📁 widgets-fix",
+                       "  -- INSERT -- ⏵⏵ bypass permissions on · 1 shell"]) + "\n"
+    screens = {"%8": asked}
+    panes = [{"handle": "%8", "session": "mc-q", "cwd": "/w/widgets-fix", "title": "✳ Widgets fix", "at": "1700001", "cmd": "claude"}]
+    sent = []
+
+    def basement(*args, **kw):
+        if args[:2] == ("terminal", "send"):
+            sent.append(args)
+            return {"ok": True}
+        return ade_basement.call(*args)
+
+    def git_info(path):
+        return {"path": path, "repo": "widgets", "repoId": "/w", "projectId": "github:acme/widgets", "branch": "widgets-fix",
+                "isMainWorktree": False}
+
+    waiting = {"choice": "waiting_for_user", "confidence": 0.85, "probs": {"waiting_for_user": 0.85}, "provider": "test"}
+    with (
+        mock.patch.object(greenlight, "orca", side_effect=basement),
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]),
+        mock.patch.object(greenlight, "gh", return_value=[]),
+        mock.patch.object(greenlight, "upstream_gone", return_value=False),
+        mock.patch.object(ade_basement, "saved", return_value=["/w"]),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets-fix\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=git_info),
+        mock.patch.object(ade_basement, "panes", return_value=panes),
+        mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else ""),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+        mock.patch.object(decide, "choice", return_value=waiting),  # the model's reading of the question at the idle prompt
+        mock.patch.object(dash.blocking, "cached", return_value={}),
+        mock.patch.object(dash.placement, "machines", return_value={}),
+        mock.patch.object(dash, "ADES", ()),  # the native listing (tests/test_dash.py sets others)
+    ):
+        ag = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]
+        assert (ag["state"], ag.get("shells")) == ("working", True)
+        row = next(r for r in greenlight.scan()["rows"] if r["name"] == "widgets-fix")
+        assert (row["agent"]["state"], row["next"]["owner"]) == ("waiting", "me")
+        puck = next(p for p in dash.snapshot()["pucks"] if p["name"] == "widgets-fix")
+        assert (puck["agent"]["state"], puck["state"]) == ("waiting", "needs")  # the page's asking(p): its Answer stays
+        tree = next(t for t in dash.trees() if t["name"] == "widgets-fix")
+        assert (tree["agent"], tree["state"]) == ("waiting", "needs")
+        assert next(r for r in dash._board_rows()[0] if r["name"] == "widgets-fix")["agent"]["state"] == "waiting"
+        asked_out = dash.ask_user("widgets-fix")
+        assert "error" not in asked_out and asked_out["kind"] == "prompt" and asked_out["options"] == [], asked_out
+        assert dash.answer("widgets-fix", "stop it") == {"ok": True, "since": ag.get("stateStartedAt")}
+        assert dash.answer("widgets-fix", "1") == {"ok": True, "since": ag.get("stateStartedAt")}  # a list in its reply isn't a picker
+        assert [c[-3:] for c in sent] == [("--text", "stop it", "--enter"), ("--text", "1", "--enter")]  # never Esc or a bare digit
+
+        # the pane printed since the scan (an answer typed there, its turn, a new end on the same shell): the scan's
+        # question is stale, so no hold and no click from the page types into it until the next scan reads it again
+        panes[0]["at"] = str(int(time.time()) + 60)
+        assert next(p for p in dash.snapshot()["pucks"] if p["name"] == "widgets-fix")["agent"]["state"] == "working"
+        assert next(t for t in dash.trees() if t["name"] == "widgets-fix")["agent"] == "working"
+        assert dash.answer("widgets-fix", "1") == {"error": "its agent isn't waiting on you any more"}
+        panes[0]["at"] = "1700001"
+
+        screens["%8"] = asked.replace("✻ Cooked for 4s · done 11:52 AM · 1 shell still running", "✶ Stopping… (2s · esc to interrupt)")
+        panes[0]["title"] = "⠂ Widgets fix"  # its next turn: working on its own, not on the shell alone
+        ag = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]
+        assert (ag["state"], ag.get("shells")) == ("working", None)
+        puck = next(p for p in dash.snapshot()["pucks"] if p["name"] == "widgets-fix")
+        assert puck["agent"]["state"] == "working"  # the scan's question is answered: no hold over a real turn
+        assert dash.answer("widgets-fix", "again") == {"error": "its agent isn't waiting on you any more"}
