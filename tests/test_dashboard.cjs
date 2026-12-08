@@ -1292,6 +1292,8 @@ test("full send: the log's top edge drags to resize it, by pointer and keys, bou
   assert.equal(await page.getAttribute("#fs-grip", "role"), "separator");
   const y = g0.grip.y + g0.grip.height / 2, x = g0.grip.x + g0.grip.width / 2;
   assert.ok(Math.abs(y - g0.top) <= 3, "the handle isn't on the log's top edge");
+  await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x, y + 1); await page.mouse.move(x, y); await page.mouse.up();  // a jitter, not a drag
+  assert.equal(await page.evaluate(() => localStorage.getItem("fsLogH")), null, "a 1px jitter pinned the default height");
   await page.mouse.move(x, y); await page.mouse.down();
   await page.mouse.move(x, y - 60, {steps: 4});
   assert.ok(Math.abs((await geo()).log - (g0.log + 60)) <= 1, "dragging up didn't make the log taller");
@@ -1335,6 +1337,10 @@ test("full send: the log's top edge drags to resize it, by pointer and keys, bou
   try {
     await p2.evaluate(s => mc.update(s), s);
     assert.ok(Math.abs((await geo(p2)).log - keyed) <= 1, "a reload lost the chosen height");
+    await p2.dblclick("#fs-grip");  // double-click: the default again, and a refresh keeps it
+    await p2.evaluate(s => mc.update({...s, ts: 8, pucks: s.pucks.map(p => ({...p, sig: p.sig + "r"}))}), s);
+    assert.ok(Math.abs((await geo(p2)).log - g0.log) <= 1, "double-click didn't restore the default");
+    assert.equal(await p2.evaluate(() => localStorage.getItem("fsLogH")), "");
     assert.deepEqual(p2._errs, []);
   } finally { await p2.close() }
   for (const bad of ["NaN", "Infinity", "-50"]) {  // a bad stored value: the default

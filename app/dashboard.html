@@ -2480,8 +2480,8 @@ function fsGripAria(){ const g = document.getElementById("fs-grip"); if (!g) ret
 function fsGrip(e){  // drag the top edge: tracked on the window, never the grip, so a refresh that rebuilds the panel mid-drag doesn't drop it
   if (e.button !== 0) return;
   e.preventDefault(); e.currentTarget.setPointerCapture?.(e.pointerId);  // capture: past the window's edge too
-  const y0 = e.clientY, h0 = e.currentTarget.parentElement.offsetHeight;
-  const move = ev => ev.buttons & 1 ? fsSetH(h0 + y0 - ev.clientY) : done();  // a release we never heard (outside the window) ends it
+  const y0 = e.clientY, h0 = e.currentTarget.parentElement.offsetHeight; let moved = false;
+  const move = ev => !(ev.buttons & 1) ? done() : (moved ||= Math.abs(ev.clientY - y0) >= 3) && fsSetH(h0 + y0 - ev.clientY);  // a release we never heard (outside the window) ends it; a jitter keeps the fluid default
   const done = () => { document.body.classList.remove("fsrsz"); removeEventListener("pointermove", move); removeEventListener("pointerup", done); removeEventListener("pointercancel", done); removeEventListener("blur", done) };
   document.body.classList.add("fsrsz"); addEventListener("pointermove", move); addEventListener("pointerup", done); addEventListener("pointercancel", done); addEventListener("blur", done);
 }
@@ -2489,11 +2489,12 @@ function fsGripKey(e){  // ↑ taller, ↓ shorter, in place: the grip keeps the
   const d = {ArrowUp: 16, ArrowDown: -16}[e.key]; if (!d) return;
   e.preventDefault(); e.stopPropagation(); fsSetH(e.currentTarget.parentElement.offsetHeight + d * (e.shiftKey ? 4 : 1));
 }
+function fsGripReset(){ ui.fsH = 0; localSet("fsLogH", ""); document.querySelector(".fslog")?.style.removeProperty("--fs-h"); fsGripAria() }  // double-click: back to the default
 function fsLog(label, title, head, body){  // the panel along the bottom: a header bar that folds it away, then its log
   const open = ui.fsLogOpen;
   return h("aside", {class: "fslog", "aria-label": label, style: ui.fsH ? `--fs-h:${ui.fsH}px` : null},
     h("div", {id: "fs-grip", class: "fsgrip", role: "separator", tabindex: "0", "aria-orientation": "horizontal", "aria-controls": "fslog-b", "aria-label": "Resize the log",
-      title: "Drag or use ↑ ↓ to resize the log", onpointerdown: fsGrip, onkeydown: fsGripKey, onfocus: fsGripAria}),
+      title: "Drag or use ↑ ↓ to resize the log; double-click for the default", onpointerdown: fsGrip, ondblclick: fsGripReset, onkeydown: fsGripKey, onfocus: fsGripAria}),
     h("div", {class: "fsph"}, h("h3", {}, h("button", {type: "button", id: "fs-logtog", class: "fstog", "aria-expanded": String(open), "aria-controls": "fslog-b",
       title: fsTip(title, open), onclick: fsLogToggle}, icon(open ? "chevron-down" : "chevron-up", 16), h("span", {}, title))), ...head),
     h("div", {id: "fslog-b", class: "fspb", hidden: !open}, ...body));
