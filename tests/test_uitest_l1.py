@@ -157,14 +157,23 @@ def main():
         st = l1(ui)
         assert other(st, a)["chip"] == "Auth" and other(st, b)["chip"] == "Metrics" and st["main"]["chip"] == "All projects", st
 
-        # down from L1 a's floor bar, then up from the Basement's: back to a, not to the main Center
-        assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
-        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="the Basement")
-        assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
-        def back_on_a():
-            return other(l1(ui), a)["visible"] and not ui.state()["windows"]["terminal"]["visible"]
-        wait(back_on_a, what="L1 a back in front, the Basement aside")
-        print("ok  up from a Basement entered from L1 a goes back to a")
+        # Hide the main Center: the old ride-to-main path must fail even though L1 a stays visible downstairs.
+        assert ui.action("close", window="dashboard")["ok"]
+        wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="main Center hidden")
+        for jump in (False, True):
+            assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+            wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="the Basement")
+            if jump:
+                path = str(ui.root / "worktrees" / "add-metrics")
+                assert ui.action("openWorkspace", path=path)["ok"]
+                ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
+            assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+            def back_on_a():
+                state = ui.state()
+                return (other(l1(ui), a)["visible"] and not state["windows"]["terminal"]["visible"]
+                        and not state["windows"]["dashboard"]["visible"] and not state["upstairs"])
+            wait(back_on_a, what="L1 a back in front, Basement and main Center hidden")
+        print("ok  up returns to L1 a, including after a workspace jump downstairs; main Center stays hidden")
         assert ui.action("floor", to="center")["ok"]
         assert other(st, a)["title"].endswith("· Auth") and other(st, b)["title"].endswith("· Metrics"), st
         assert other(st, a)["scope"] and other(st, b)["scope"] and other(st, a)["scope"] != other(st, b)["scope"], "each Chief has its own scope"
