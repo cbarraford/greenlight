@@ -69,26 +69,38 @@ INFRA = (  # (class, pattern): high-confidence infrastructure failures, first ma
                 r"Could not resolve host|Temporary failure in name resolution|RPC failed; curl"),
 )
 INFRA_RES = [(c, re.compile(p, re.I)) for c, p in INFRA]
-TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest
+UNITTEST_RE = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)")
+TAP_FAIL_RE = re.compile(r"^not ok(?:[ \t]+\d+)?(?:[ \t]+-[ \t]+|[ \t]+)(?!-\s|\d+\s*$)(\S.{1,238}?)\s*$")
+TAP_DIRECTIVE_RE = re.compile(r"#\s*(?:TODO|SKIP)\b", re.I)
+CJS_FAIL_RE = re.compile(r"^FAIL (\S.{2,238}?)\s*$")  # this repo's script-style .cjs suites: space (not Go's tab) + case name
+TEST_RES = (  # failing test ids: pytest, go, jest/vitest, cargo, unittest, TAP, script-style .cjs
     re.compile(r"^FAILED ([\w./-]+\.py(?:::[\w\[\]./-]+)+)"),
     re.compile(r"^\s*--- FAIL: ([\w/.-]+)"),
-    re.compile(r"^FAIL\s+([\w.-]+/[\w./-]+)\s"),
+    re.compile(r"^FAIL\s+([\w.-]+/[\w./-]+)(?:\t|\s+(?:\d+(?:\.\d+)?s\b|\[))"),
     re.compile(r"^\s*(?:FAIL|✕)\s+([\w./-]+\.(?:test|spec)\.[jt]sx?)"),
     re.compile(r"^test ([\w:]+) \.\.\. FAILED"),
-    re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)"),
-    re.compile(r"^(?:not ok|FAIL)\s+(\S.{2,158}?)\s*$"),  # this repo's script-style .cjs suites (and TAP): the case's name
+    UNITTEST_RE,
+    TAP_FAIL_RE,
+    CJS_FAIL_RE,
 )
+TB_ANY_FRAME_RE = re.compile(r'File "[^"]+", line \d+')
 TB_FRAME_RE = re.compile(r'File "(?:[^"]*/)?(tests/test_[\w-]+\.py)", line \d+, in (\w+)')  # a script-style test's frame
-TB_END_RE = re.compile(r"^(?:\w+\.)*\w*(?:Error|Exception)\b")  # the traceback's last line: what it raised
+TB_END_RE = re.compile(
+    r"^(?:(?:[A-Za-z_]\w*\.)+(?:Error|error|gaierror)|"
+    r"(?:[A-Za-z_]\w*\.)*(?:[A-Z]\w+(?:Error|Warning|Interrupt|Exit|Expired|Iteration|Disconnected|Fault|Timeout)"
+    r"|(?:[A-Z]\w*)?Exception(?:Group)?))\b(?::|\s*$)"
+)  # the traceback's last line: what it raised
+STEP_META_RE = re.compile(r"^(?:shell:\s|(?:with|env):\s*$)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # GitHub Actions (`<job>\t<step>\t<ISO-Z> `) and timestamped GitLab lines (`<ISO> `)
 PREFIX_RE = re.compile(r"^(?:[^\t\n]+\t){1,2}\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+|"
                        r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\s+")
 ERROR_RE = re.compile(r"\b(?:error|fail(?:ed|ure)?|fatal|panic|exception|traceback|assert(?:ion)?|killed)\b", re.I)
-NOISE_RE = re.compile(r"^(?:section_(?:start|end)|\$ |Running with gitlab-runner|Preparing|Getting source|Executing|"
-                      r"Cleaning up|Uploading artifacts|WARNING: |ok\b)|0 failed|no errors?\b|--fail", re.I)  # ok: a passing case
-TESTFILE_RE = re.compile(r"[\w-]*(?:_test\.go|test_[\w-]*\.py|[\w-]*_test\.py|\.(?:test|spec)\.[jt]sx?)\b")
+NOISE_RE = re.compile(r"^(?:section_(?:start|end)|##\[group\]|\$ |Running with gitlab-runner|Preparing|Getting source|Executing|"
+                      r"Cleaning up|Uploading artifacts|WARNING: |(?-i:ok[ \t]))|0 failed|no errors?\b|--fail", re.I)
+TESTFILE_RE = re.compile(r"[\w-]*(?:_test\.go|test_[\w-]*\.(?:py|cjs|mjs)|[\w-]*_test\.py|\.(?:test|spec)\.[jt]sx?)\b")
 PATH_RE = re.compile(r"(?<![\w/])((?:[\w.-]+/)*[\w.-]+\.(?:py|go|cjs|mjs|js|jsx|ts|tsx|rs|swift|rb|java|kt|c|cc|cpp|h|sh))\b")
+TMP_RE = re.compile(r"(?:/private)?/(?:tmp|var/folders|var/tmp)/[^\s:'\"]*(?::\d+)*")
 NORMALIZE = (  # order matters: the longest / most specific first
     (ANSI_RE, ""),
     (re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?"), "<ts>"),
@@ -96,7 +108,7 @@ NORMALIZE = (  # order matters: the longest / most specific first
     (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<uuid>"),
     (re.compile(r"\b0x[0-9a-f]+\b", re.I), "<addr>"),
     (re.compile(r"\b[0-9a-f]{7,40}\b"), "<sha>"),
-    (re.compile(r"(?:/private)?/(?:tmp|var/folders|var/tmp)/[^\s:'\"]*(?::\d+)*"), "<tmp>"),
+    (TMP_RE, "<tmp>"),
     (re.compile(r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):\d+"), "<host:port>"),
     (re.compile(r"(\.\w{1,6}):\d+(?::\d+)?"), r"\1:<n>"),
     (re.compile(r"\bline \d+"), "line <n>"),
@@ -122,21 +134,63 @@ def job_key(name):
     return normalize(re.sub(r"\s*\d+/\d+\s*$|\s*\[\d+\]$", "", str(name or ""))).lower()
 
 
+def _tb_test(frames):
+    """Pick the test function from a traceback's tests/ frames: prefer the innermost test_/verify_ case over shared helpers."""
+    non_main = [(f, fn) for f, fn in frames if fn != "main"]
+    if not non_main:
+        return None
+    named = [(f, fn) for f, fn in non_main if fn.startswith(("test_", "verify_"))]
+    f, fn = named[-1] if named else non_main[0]
+    return f"{f}::{fn}"
+
+
+def _match_test_line(line):
+    """(test_id, is_unittest) for one non-traceback line, or (None, False)."""
+    for rx in TEST_RES:
+        if m := rx.search(line):
+            val = "::".join(g for g in m.groups() if g) if len(m.groups()) > 1 else m[1]
+            if rx is TAP_FAIL_RE and TAP_DIRECTIVE_RE.search(val):
+                return None, False
+            if rx is CJS_FAIL_RE and (val.endswith(":") or TMP_RE.match(val) or any(irx.search(line) for _, irx in INFRA_RES)):
+                return None, False
+            return val, rx is UNITTEST_RE
+    return None, False
+
+
 def failing_tests(lines):
     """[test id] in log order, deduped, at most 20."""
-    out, frame = [], None
+    out: list[str] = []
+    frames: list[tuple[str, str]] = []
+    tb_gap: int | None = None
+    ut_pending, ut_skip = 0, False
     for line in lines:
-        if m := TB_FRAME_RE.search(line):  # a script-style test (no pytest summary): its innermost tests/ frame, once it raises
-            frame = f"{m[1]}::{m[2]}"
+        if line.lstrip().startswith("Traceback (most recent call last):"):
+            frames, tb_gap = [], None
+            ut_pending = max(0, ut_pending - 1)
             continue
-        if frame and TB_END_RE.match(line.strip()):
-            out.append(frame)
-            frame = None
+        if TB_ANY_FRAME_RE.search(line):
+            if ut_pending > 0:
+                ut_skip, ut_pending = True, 0
+            tb_gap = 0
+            if m := TB_FRAME_RE.search(line):
+                frames.append((m[1], m[2]))
             continue
-        for rx in TEST_RES:
-            if m := rx.search(line):
-                out.append("::".join(g for g in m.groups() if g) if len(m.groups()) > 1 else m[1])
-                break
+        if tb_gap is not None:
+            if TB_END_RE.match(line.strip()):
+                if not ut_skip and (tid := _tb_test(frames)):
+                    out.append(tid)
+                frames, tb_gap, ut_skip = [], None, False
+                continue
+            tb_gap += 1
+            if tb_gap > 20 or line.startswith("##["):
+                frames, tb_gap, ut_skip = [], None, False
+        elif ut_pending > 0:
+            ut_pending -= 1
+        tid, is_ut = _match_test_line(line)
+        if tid:
+            out.append(tid)
+            frames, tb_gap, ut_skip = [], None, False
+            ut_pending = 6 if is_ut else 0
     return list(dict.fromkeys(out))[:20]
 
 
@@ -145,7 +199,9 @@ def test_paths(tests, lines=()):
     out = []
     for t in tests:
         head = t.split("::", 1)[0]
-        if "/" in head or head.endswith((".py", ".js", ".ts", ".tsx", ".jsx")):
+        if not head or head.startswith("/") or head.endswith(":") or any(c.isspace() for c in head):
+            continue
+        if "/" in head or head.endswith((".py", ".cjs", ".mjs", ".js", ".ts", ".tsx", ".jsx")):
             out.append(head.split("/", 3)[-1] if head.startswith(("github.com/", "gitlab.com/")) else head)
     for line in lines:
         out += [p for p in PATH_RE.findall(line) if not p.startswith(("/", "<"))]
@@ -155,20 +211,39 @@ def test_paths(tests, lines=()):
 def step_output(lines):
     """Lines without GitHub's step headers (`##[group]Run <script>` … `##[endgroup]`): the echoed script and its env are
     the step's source, not its output (a guard's own `echo "::error::…"` there read as every failure's error)."""
-    out, header = [], False
+    out: list[str] = []
+    buf: list[str] | None = None
     for ln in lines:
-        if ln.startswith("##[group]Run "):
-            header = True
-        elif header:
-            header = not ln.startswith("##[endgroup]")
+        if ln.startswith("##[group]"):
+            if buf is not None:
+                out.extend(buf)
+                buf = None
+            if ln.startswith("##[group]Run "):
+                buf = []
+            else:
+                out.append(ln)
+        elif buf is not None:
+            if ln.startswith("##[endgroup]"):
+                if not any(STEP_META_RE.match(x) for x in buf):
+                    out.extend(buf)
+                buf = None
+            else:
+                buf.append(ln)
         else:
             out.append(ln)
+    if buf is not None:
+        out.extend(buf)
     return out
 
 
 def first_error(lines):
     """The first line that reads as the failure, not the runner's chatter after it."""
-    return next((ln for ln in lines if ERROR_RE.search(ln) and not NOISE_RE.search(ln.strip())), "")
+    cands = [ln for ln in lines if (ERROR_RE.search(ln) or TB_END_RE.match(ln.strip())) and not NOISE_RE.search(ln.strip())]
+    if not cands:
+        return ""
+    if cands[0].strip().startswith("Traceback (most recent call last):"):
+        return next((ln for ln in cands if TB_END_RE.match(ln.strip())), cands[0])
+    return cands[0]
 
 
 def classify(job_name, log):
@@ -180,9 +255,10 @@ def classify(job_name, log):
     infra = None if tests else next((c for c, rx in INFRA_RES if any(rx.search(ln) for ln in lines)), None)
     err = first_error(lines)
     kind = "test" if tests else "infra" if infra else "unknown"
-    basis = ",".join(sorted(normalize(t) for t in tests)) if tests else infra or normalize(err)  # a temp path in a name: stable
+    basis = ",".join(sorted(TMP_RE.sub("<tmp>", t) for t in tests)) if tests else infra or normalize(err)
     sig = hashlib.sha1(f"{job_key(job_name)}|{kind}|{basis}".encode()).hexdigest()[:12]
-    error_lines = [ln for ln in lines if ERROR_RE.search(ln) or TESTFILE_RE.search(ln)][:40]
+    error_lines = [ln for ln in lines if (ERROR_RE.search(ln) or TESTFILE_RE.search(ln))
+                   and not NOISE_RE.search(ln.strip())][-40:]
     return {"sig": sig, "kind": kind, "infra": infra, "tests": tests, "paths": test_paths(tests, error_lines),
             "line": normalize(err), "job": job_key(job_name)}
 

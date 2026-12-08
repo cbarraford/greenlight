@@ -78,14 +78,17 @@ def gh(step, *ls):
 
 HEADER = ("##[group]Run if ! command -v tmux; then brew install tmux; fi",
           "\x1b[36;1mcommand -v tmux || { echo \"::error::tmux is not on the runner PATH\"; exit 1; }\x1b[0m",
-          "##[endgroup]", "ok  invalid workspace name returns error cleanly")
+          "shell: /bin/bash -e {0}", "##[endgroup]", "ok  invalid workspace name returns error cleanly")
 
 
-def tb(fn, line, err):
+def tb(fn, line, err, helper_in_test=False):
+    inner = ('  File "/w/app/tests/test_ui.py", line 58, in wait_state' if helper_in_test
+             else '  File "/w/app/scripts/ui.py", line 9, in wait_for')
     return gh("E2E", *HEADER, "Traceback (most recent call last):",
               '  File "/w/app/tests/test_ui.py", line 1648, in <module>', "    main()",
+              '  File "/w/app/tests/test_ui.py", line 1600, in main', f"    {fn}()",
               f'  File "/w/app/tests/test_ui.py", line {line}, in {fn}', "    assert got",
-              '  File "/w/app/scripts/ui.py", line 9, in wait_for', err, "##[error]Process completed with exit code 1.")
+              inner, err, "##[error]Process completed with exit code 1.")
 
 
 one, two = ci_intel.classify("mac", tb("verify_sheet", 1185, "AssertionError: came back to ''")), ci_intel.classify("mac", tb("verify_log", 700, "RuntimeError: timed out"))
@@ -93,12 +96,79 @@ assert one["kind"] == "test" and one["tests"] == ["tests/test_ui.py::verify_shee
 assert "tmux" not in one["line"] and not one["line"].startswith("ok"), one["line"]  # the header and a passing case are skipped
 assert one["sig"] != two["sig"] and two["tests"] == ["tests/test_ui.py::verify_log"], (one, two)  # two failures, two signatures
 assert ci_intel.classify("mac", tb("verify_sheet", 1190, "AssertionError: x"))["sig"] == one["sig"]  # line numbers move; same test
+# Shared helpers inside tests/test_*.py don't collapse unrelated verify_* callers onto the helper's name
+h1, h2 = ci_intel.classify("mac", tb("verify_sheet", 1185, "AssertionError: a", True)), ci_intel.classify("mac", tb("verify_log", 700, "AssertionError: b", True))
+assert h1["tests"] == ["tests/test_ui.py::verify_sheet"] and h2["tests"] == ["tests/test_ui.py::verify_log"] and h1["sig"] != h2["sig"], (h1, h2)
+# Direct asserts in main() / <module> stay unknown, and different exceptions still get different error lines and signatures
+in_main = ci_intel.classify("mac", gh("E2E", "Traceback (most recent call last):",
+                                      '  File "/w/tests/test_uitest_l1.py", line 200, in main', "    assert a == b", "AssertionError: nope"))
+in_main2 = ci_intel.classify("mac", gh("E2E", "Traceback (most recent call last):",
+                                       '  File "/w/tests/test_uitest_l1.py", line 205, in main', "    x[k]", "KeyError: other"))
+assert in_main["kind"] == "unknown" and in_main["tests"] == [] and in_main["line"] == "AssertionError: nope", in_main
+assert in_main["sig"] != in_main2["sig"] and in_main2["line"] == "KeyError: other", (in_main, in_main2)
+# Multi-line Python 3.13 call sites (>4 lines under a frame) still attribute to verify_*, not the helper or unknown
+ml_tb = gh("E2E", "Traceback (most recent call last):",
+           '  File "/w/tests/test_ui.py", line 50, in verify_multi',
+           "    wait_state(", "        a,", "        b,", "        c,", "        d,", "        e,", "    )",
+           '  File "/w/tests/test_ui.py", line 58, in wait_state', "    raise AssertionError('x')", "AssertionError: x")
+assert ci_intel.classify("mac", ml_tb)["tests"] == ["tests/test_ui.py::verify_multi"]
+# Bare Exception, module.Error, socket.gaierror, TimeoutExpired, StopIteration close tracebacks
+for exc in ("Exception: sheet did not open", "shutil.Error: copy failed", "socket.gaierror: dns",
+            "subprocess.TimeoutExpired: Command timed out after 30 seconds", "StopIteration"):
+    c_exc = ci_intel.classify("mac", tb("verify_sheet", 1185, exc))
+    assert c_exc["kind"] == "test" and c_exc["tests"] == ["tests/test_ui.py::verify_sheet"], (exc, c_exc)
+# Stale frames clear on a new Traceback header (and on >20 non-frame lines), never blaming an unrelated OSError
+stale = ci_intel.classify("mac", gh("E2E", '  File "/w/tests/test_ui.py", line 10, in verify_stale', "    x()",
+                                    "debug done", "Traceback (most recent call last):",
+                                    '  File "/w/scripts/server.py", line 50, in serve', "    write()",
+                                    "OSError: no space left on device"))
+assert stale["kind"] == "infra" and stale["infra"] == "runner" and stale["tests"] == [], stale
+# unittest FAIL:/ERROR: (including setUp/tearDown failures) isn't duplicated into two test ids
+ut = ci_intel.classify("py", "ERROR: test_foo (tests.test_bar.MyCase)\n------\nTraceback (most recent call last):\n"
+                             '  File "/w/tests/test_bar.py", line 8, in setUp\n    raise RuntimeError("bad")\nRuntimeError: bad')
+assert ut["kind"] == "test" and ut["tests"] == ["test_foo::tests.test_bar.MyCase"], ut
+# Step header edge cases: real tmux failure after header IS kept; unclosed header, user ::group::Run (incl. infra / env: errors) aren't swallowed
 bare = ci_intel.classify("mac", gh("E2E", *HEADER, "##[error]Process completed with exit code 1."))
 assert bare["kind"] == "unknown" and "tmux" not in bare["line"], bare  # nothing else failed: the header still isn't the error
-cjs = ci_intel.classify("js", gh("JS", "ok  a passing case", "FAIL full send: the row answers its question", "##[error]tests/test_dash.cjs failed"))
-assert cjs["kind"] == "test" and cjs["tests"] == ["full send: the row answers its question"] and "tests/test_dash.cjs" in cjs["paths"], cjs
-tmp = [ci_intel.classify("py", f"FAIL /tmp/tmp{s}/test_empty.py: no executable tests found")["sig"] for s in ("ab12cd", "zz9yx8")]
-assert tmp[0] == tmp[1], tmp  # a temp path in a case's name doesn't split its signature
+real_tmux = ci_intel.classify("mac", gh("E2E", *HEADER, "##[error]tmux is not on the runner PATH"))
+assert "tmux is not on the runner PATH" in real_tmux["line"], real_tmux
+unclosed = ci_intel.classify("mac", "##[group]Run make test\nmake test\n##[error]real failure here")
+assert "real failure here" in unclosed["line"], unclosed
+user_grp = ci_intel.classify("unit", "##[group]Run unit tests\nFAILED tests/test_api.py::test_x\n##[endgroup]")
+assert user_grp["kind"] == "test" and user_grp["tests"] == ["tests/test_api.py::test_x"], user_grp
+user_infra = ci_intel.classify("build", "##[group]Run docker pull\nERROR: failed to pull image: toomanyrequests\n##[endgroup]")
+assert user_infra["kind"] == "infra" and user_infra["infra"] == "registry", user_infra
+user_env = ci_intel.classify("unit", "##[group]Run unit tests\nenv: python3: No such file or directory\n##[error]exit 127\n##[endgroup]")
+assert "##[error]exit" in user_env["line"], user_env
+grp_title = ci_intel.classify("unit", "##[group]Check error handling (1s)\nerror: actual failure\n##[endgroup]")
+assert grp_title["line"] == "error: actual failure", grp_title
+# .cjs FAIL <case> vs Go (both tabs and spaces): long names, prose `/` excluded from paths, noise filtered from error_lines
+ok_spam = [f"ok   case {i}: returns error cleanly" for i in range(45)]
+cjs = ci_intel.classify("js", gh("JS", *ok_spam, "FAIL full send: ↑/↓ move between rows", "##[error]tests/test_dash.cjs failed"))
+assert cjs["kind"] == "test" and cjs["tests"] == ["full send: ↑/↓ move between rows"] and cjs["paths"] == ["tests/test_dash.cjs"], cjs
+jk1 = ci_intel.classify("js", "FAIL j/k move a focus ring through the list")
+jk2 = ci_intel.classify("js", "FAIL j/k reach a stack's members in the hive")
+assert jk1["tests"] == ["j/k move a focus ring through the list"] and jk1["sig"] != jk2["sig"] and jk1["paths"] == [], (jk1, jk2)
+go_sp1, go_sp2 = ci_intel.classify("go", "FAIL github.com/a/b 0.12s"), ci_intel.classify("go", "FAIL github.com/a/b 0.31s")
+assert go_sp1["tests"] == ["github.com/a/b"] and go_sp1["sig"] == go_sp2["sig"], (go_sp1, go_sp2)
+long_case = "two hosts: " + "x" * 170
+assert ci_intel.classify("js", f"FAIL {long_case}")["tests"] == [long_case]
+# TAP sequence numbers, bare numbers, # TODO/# SKIP; local runner headers, /tmp decoys and infra FAIL lines don't hijack kind="test"
+assert ci_intel.classify("tap", "not ok 3 - parses rows")["sig"] == ci_intel.classify("tap", "not ok 4 - parses rows")["sig"]
+assert ci_intel.classify("tap", "not ok 3 - ok")["tests"] == ["ok"]
+assert ci_intel.classify("tap", "not ok 100")["tests"] == []
+assert ci_intel.classify("tap", "not ok 2 - future # TODO pending\nexit code 137")["kind"] == "infra"
+assert ci_intel.classify("py", "FAIL tests/test_ci_intel.py:\nexit code 137")["kind"] == "infra"
+assert ci_intel.classify("py", "FAIL /tmp/tmpab12cd/test_empty.py: no executable tests found\nexit code 137")["kind"] == "infra"
+assert ci_intel.classify("py", "FAIL could not reach registry: manifest unknown")["infra"] == "registry"
+# NOISE_RE only skips lowercase `ok ` / `ok\t`, not `ok.py:`, `ok=False`, or `OK, error:`
+for real_err in ("ok.py:12: error: bad syntax", "ok=False: assertion failed", "OK, error: connection refused"):
+    assert ci_intel.classify("t", real_err)["line"], real_err
+# Basis normalizes temp paths in test names without collapsing parameterized status codes or durations
+tmp = [ci_intel.classify("py", f"FAIL saves /tmp/tmp{s}/out.json")["sig"] for s in ("ab12cd", "zz9yx8")]
+assert tmp[0] == tmp[1], tmp
+assert ci_intel.classify("py", "FAILED tests/test_http.py::test_status[404]")["sig"] != ci_intel.classify("py", "FAILED tests/test_http.py::test_status[500]")["sig"]
+assert ci_intel.classify("js", "FAIL waits 5s")["sig"] != ci_intel.classify("js", "FAIL waits 30s")["sig"]
 
 
 # ---- rows
