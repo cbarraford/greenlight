@@ -14,7 +14,7 @@ CLI usage:
     python3 scripts/uitest.py eval       --socket SOCK --target dashboard|terminal|stage "<js>"
     python3 scripts/uitest.py click      --socket SOCK --target dashboard|terminal "<css-selector>"
     python3 scripts/uitest.py type       --socket SOCK --target dashboard|terminal "<css-selector>" "<text>"
-    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right]   (a real AppKit click)
+    python3 scripts/uitest.py nclick     --socket SOCK --target dashboard|terminal "<css-selector>" [--right] [--mod cmd|alt|shift|ctrl ...]   (a real AppKit click)
     python3 scripts/uitest.py key        --socket SOCK --target dashboard|terminal tab|escape|return|space|<char> [--shift]
     python3 scripts/uitest.py screenshot --socket SOCK --window dashboard|terminal|settings|active|titlebar:<window> --out FILE.png
     python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
@@ -98,9 +98,10 @@ def _swift_module_cache() -> Path:
     return cache
 
 
-def click_req(target, selector, right, count):
-    """nativeClick's request: a count only past one click."""
-    return {"cmd": "nativeClick", "target": target, "selector": selector, "right": right, **({"count": count} if count > 1 else {})}
+def click_req(target, selector, right, count=1, mods=()):
+    """nativeClick's request: a count only past one click, mods only when held."""
+    return {"cmd": "nativeClick", "target": target, "selector": selector, "right": right,
+            **({"count": count} if count > 1 else {}), **({"mods": list(mods)} if mods else {})}
 
 
 def drag_req(target, selector, dy, hold):
@@ -1655,12 +1656,13 @@ class UITestSession:
         self._record("type", {"target": target, "selector": selector, "text": text}, res, time.monotonic() - t0)
         return res
 
-    def native_click(self, target, selector, right=False, count=1):
+    def native_click(self, target, selector, right=False, count=1, mods=()):
         """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click(); right: a right click;
-        count 2: a double click."""
+        count 2: a double click; mods: modifiers held on the event ("cmd", "alt", "shift", "ctrl")."""
         t0 = time.monotonic()
-        res = rpc(self.socket_path, click_req(target, selector, right, count))
-        self._record("nclick", {"target": target, "selector": selector, "right": right, "count": count}, res, time.monotonic() - t0)
+        req = click_req(target, selector, right, count, mods)
+        res = rpc(self.socket_path, req)
+        self._record("nclick", {k: v for k, v in req.items() if k != "cmd"}, res, time.monotonic() - t0)
         return res
 
     def native_drag(self, target, selector, dy, hold=False):
@@ -1790,6 +1792,7 @@ def main():
     nc.add_argument("--target", default="dashboard")
     nc.add_argument("--right", action="store_true", help="a right click (the page's contextmenu)")
     nc.add_argument("--count", type=int, default=1, help="2: a double click")
+    nc.add_argument("--mod", action="append", choices=["cmd", "alt", "shift", "ctrl"], default=[], help="a modifier held (repeat for more)")
     nc.add_argument("selector")
 
     nd = sub.add_parser("ndrag", help="a real AppKit drag; no selector carries on a held one")
@@ -1864,7 +1867,7 @@ def main():
         print(json.dumps(rpc(a.socket, {"cmd": "eval", "target": a.target, "js": js})))
         return 0
     if a.cmd == "nclick":
-        print(json.dumps(rpc(a.socket, click_req(a.target, a.selector, a.right, a.count))))
+        print(json.dumps(rpc(a.socket, click_req(a.target, a.selector, a.right, a.count, a.mod))))
         return 0
     if a.cmd == "ndrag":
         print(json.dumps(rpc(a.socket, drag_req(a.target, a.selector, a.dy, a.hold))))

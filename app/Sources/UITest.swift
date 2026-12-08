@@ -355,6 +355,7 @@ final class UITestServer {
                     "pointed": app.greenlight.pointed.map { ["name": $0.name, "typed": $0.typed != nil, "moved": $0.moved ?? ""] } ?? [:],  // Core.point's agent
                     "pendingApproval": app.greenlight.hasPendingApproval,
                     "agentStates": Dictionary(app.greenlight.pucks.compactMap { p in (p["name"] as? String).map { ($0, agentState(p)) } }, uniquingKeysWith: { a, _ in a }),
+                    "attached": app.greenlight.attached.map(\.id),  // the main chat's context dock, as the page's "context" post left it
                     "inboxOpen": app.greenlight.inboxOpen,
                     "inboxConfirm": app.greenlight.inboxConfirm,
                     "waitingCount": app.greenlight.waiting.count,
@@ -402,7 +403,7 @@ final class UITestServer {
                 done(["ok": true, "result": NSNull()])
             }
 
-        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click)
+        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click; "mods": ["cmd", "alt", "shift", "ctrl"] held)
             nativeClick(req, app: app, done: done)
 
         case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
@@ -712,10 +713,14 @@ final class UITestServer {
         guard let sel = req["selector"] as? String, let web = webView(for: target, app: app), let win = web.window else {
             return done(["ok": false, "error": "invalid target or missing selector"])
         }
+        let keyed: [String: NSEvent.ModifierFlags] = ["cmd": .command, "alt": .option, "shift": .shift, "ctrl": .control]
+        let names = req["mods"] as? [String] ?? [], mods = names.compactMap { keyed[$0] }
+        guard mods.count == names.count else { return done(["ok": false, "error": "unknown modifier in \(names)"]) }
+        let flags = NSEvent.ModifierFlags(mods)
         centre(of: sel, in: web, done: done) { xy, p in
             let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false, count = max(1, req["count"] as? Int ?? 1)
             func ev(_ type: NSEvent.EventType, _ n: Int) -> NSEvent? {
-                NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
+                NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: t, windowNumber: win.windowNumber,
                                    context: nil, eventNumber: 0, clickCount: n, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
             }
             win.makeFirstResponder(web)

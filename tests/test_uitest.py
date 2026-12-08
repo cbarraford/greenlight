@@ -1218,6 +1218,62 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
 
 
+def fs_members(home: Path) -> list[str]:
+    """The names fullsend.py keeps handed to Chief, as the real `dash.py fullsend` wrote them."""
+    try:
+        return [m.get("name") for m in json.loads((home / "fullsend.json").read_text())["members"].values()]
+    except (OSError, ValueError, KeyError):
+        return []
+
+
+def verify_board_click_modifiers(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """#419 through real AppKit clicks with the modifier flags on the event: ⌘⌥ on a hex docks it in the main chat's context
+    (Core.attached) and again takes it out; ⌘ hands it to Chief: the real dash.py fullsend writes fullsend.json, the toast
+    says so, and the next snapshot keeps it off the board. Neither opens the workspace's page."""
+    home = Path(ui.ping()["greenlightHome"])
+    name = ui.eval("dashboard", "document.querySelector('#main .cell[data-dock]').dataset.dock")["result"]
+    hexsel = f'#main .cell[data-dock="{name}"]'
+    try:
+        assert ui.native_click("dashboard", hexsel, mods=("cmd", "alt"))["ok"]
+        wait_state(ui, lambda st: name in st["attached"], "a native ⌘⌥-click docks the hex in the chat's context")
+        assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in fs_members(home), "⌘⌥-click opened it or sent it"
+        for look in ("light", "dark"):
+            ui.action("setAppearance", mode=look)
+            time.sleep(0.4)
+            shot = shot_dir / f"board-dock-cmd-alt-{look}.png"
+            assert ui.screenshot(shot, window="dashboard")["ok"]
+            assert_png(shot)
+        assert ui.native_click("dashboard", hexsel, mods=("cmd", "alt"))["ok"]
+        wait_state(ui, lambda st: name not in st["attached"], "a second native ⌘⌥-click takes it out")
+        print("ok  native ⌘⌥-click docks a hex into chat context and takes it out again, opening nothing")
+
+        assert ui.native_click("dashboard", hexsel, mods=("cmd",))["ok"]
+        ui.wait_for("dashboard", "/Sent to Full send/.test(document.querySelector('.toast')?.textContent || '')", timeout=5)
+        for look in ("light", "dark"):
+            ui.action("setAppearance", mode=look)
+            time.sleep(0.4)
+            shot = shot_dir / f"board-fullsend-cmd-toast-{look}.png"
+            assert ui.screenshot(shot, window="dashboard")["ok"]
+            assert_png(shot)
+        end = time.monotonic() + 30
+        while name not in fs_members(home) and time.monotonic() < end:
+            time.sleep(0.3)
+        assert name in fs_members(home), "a native ⌘-click never reached dash.py fullsend on"
+        assert ui.eval("dashboard", "ui.page ?? null")["result"] is None and name not in ui.state()["attached"], "⌘-click opened it or docked it"
+        rescan(ui)
+        ui.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)
+        assert ui.eval("dashboard", f"!document.querySelector({hexsel!r})")["result"] is True, "the hex came back on the next snapshot"
+        print("ok  native ⌘-click hands a hex to Full send: fullsend.json has it, the toast says so, the next snapshot keeps it off the board")
+    finally:
+        ui.eval("dashboard", f"(() => {{ fullSend([{name!r}], false); return true }})()")
+        end = time.monotonic() + 30
+        while name in fs_members(home) and time.monotonic() < end:
+            time.sleep(0.3)
+        ui.action("setAppearance", mode="system")
+        rescan(ui)
+        ui.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+
+
 def verify_composer_keeps_keys(ui1: uitest.UITestSession) -> None:
     """A click in the chat composer keeps the keys while Center's page redraws: renders that land before the page hears
     the keys left (its window `blur` comes late) must not focus the ringed hex, which would take them back natively.
@@ -2014,6 +2070,7 @@ def main() -> None:
     with uitest.UITestSession(fixture="default", binary=binary, args=["-AppleKeyboardUIMode", "2", *RIDE]) as ui3:
         assert ui3.action("floor", to="center")["ok"]
         ui3.wait_for("dashboard", "document.querySelectorAll('#main .cell').length >= 2", timeout=15)
+        verify_board_click_modifiers(ui3, shot_dir)
         verify_fullsend_panel(ui3, shot_dir)
         verify_sheet_keeps_control(ui3)
         assert_clean_web(ui3, "ui3")
