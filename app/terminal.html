@@ -996,10 +996,11 @@ function clip52(p, s){
     const m = p.c52.match(/^\x1b\]52;(?:[^;\x07\x1b]*;([^\x07\x1b]*)|[^\x07\x1b]*)[\x07\x1b]/);
     if (!m && p.c52.length < 1 << 24) return;  // its end is in a later read
     s = m ? p.c52.slice(m[0].length - 1) : ""; p.c52 = null;
-    if (m?.[1] && p.tmux && p.clips > 0 && Date.now() - p.clipAt < 5000) {  // an empty one would wipe the clipboard
-      p.clips--;  // releases a slow link answers late each get their own: the last copy is the last drag's
+    if (m?.[1] != null && p.tmux && p.clips > 0 && Date.now() - p.clipAt < 5000) {
+      p.clips--;  // a release's own, an empty one too: a slow link's late copies each land, and the last is the last drag's
       // without the newline tmux 3.4's vi copy takes from a release past a line's end: pasted in a shell, it would run the line
-      try { post({cmd: "copy", text: new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))).replace(/\n$/, "")}) } catch { /* "?" (a read) or not base64 */ }
+      let text = ""; try { text = new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))).replace(/\n$/, "") } catch { /* "?" (a read) or not base64 */ }
+      if (text) post({cmd: "copy", text});  // an empty one (a drag over blank cells) would wipe the clipboard
     }
     if (!s) return;
   }

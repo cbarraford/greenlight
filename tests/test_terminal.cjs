@@ -1833,6 +1833,10 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.deepEqual(await sent(n), ["\x1b[<0;6;1m"], "the release: tmux copies and leaves copy-mode");
   await feed("\x1b]52;;\x07");
   assert.equal((await posts(page, "copy")).length, 0, "an empty copy leaves the clipboard alone");
+  const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
+  await drag(); await feed("\x1b]52;;" + Buffer.from("\n").toString("base64") + "\x07");
+  assert.equal((await posts(page, "copy")).length, 0, "nor vi's copy of blank cells, a lone newline");
+  await drag();  // each took its release's turn
   const big = "héllo ✓ " + "x".repeat(30000), b64 = Buffer.from(big + "\n").toString("base64");
   await feed("\x1b[H\x1b]52;;" + b64.slice(0, 20000)); await feed(b64.slice(20000) + "\x07more");
   assert.deepEqual((await posts(page, "copy")).map(m => m.text), [big], "tmux's copy, split across reads and past sniff's 16 KB carry, in UTF-8, without a newline at its end");
@@ -1870,12 +1874,12 @@ test("tmux's copies: one per release, a late one each; a malformed or empty OSC 
   const b = s => Buffer.from(s).toString("base64"), copies = async () => (await posts(page, "copy")).map(m => m.text);
   const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
   await feed("\x1b]52;c\x1b[0m");  // an app's, through passthrough: it ends at its ESC, so it can't swallow what follows
-  await drag(); await drag();  // a slow link: both released before either copy arrives
-  assert.equal((await ins()).filter(d => d === "\x1b[<0;6;7m").length, 2);
+  await drag(); await drag(); await drag();  // a slow link: all released before any copy arrives
+  assert.equal((await ins()).filter(d => d === "\x1b[<0;6;7m").length, 3);
   await feed(`\x1b]52;;\x07\x1b]52;;${b("A")}\x07`); await feed(`\x1b]52;;${b("B")}\x1b\\`);
-  assert.deepEqual(await copies(), ["A", "B"], "an empty one ahead of a copy in the same read, then the second release's: the clipboard ends on the last drag");
+  assert.deepEqual(await copies(), ["A", "B"], "an empty one (a drag over blank cells) and a copy in one read, then the last release's: the clipboard ends on the last drag");
   await feed(`\x1b]52;;${b("C")}\x07`);
-  assert.deepEqual(await copies(), ["A", "B"], "two releases, two copies");
+  assert.deepEqual(await copies(), ["A", "B"], "three releases, three copies, the empty one too: none spare for an app's");
 });
 
 test("a drag that ends on a link selects; it doesn't open the link. A plain click still does", async page => {
