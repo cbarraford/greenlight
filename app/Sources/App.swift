@@ -3275,11 +3275,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         "set -g history-limit 50000", "set -s 'terminal-overrides[90]' '*:smcup@:rmcup@'",  // no alternate screen: slow output also lands in the page's own scrollback
         // tmux draws screens, not lines: a fast burst reaches the page as its last screenful, so the history is tmux's. The page's
         // wheel sends SGR wheel events (after paneCmd's tmuxMark): copy-mode (-e: out again at the bottom), a line each; ⌃⌥⇧-wheel
-        // down leaves copy-mode before a keystroke, ⌃⌥⇧-wheel up is ⌘K's clear-history. ghostty-web sends no other mouse events, so clicks stay the page's.
-        "set -g mouse on", "bind -T copy-mode WheelUpPane send -X scroll-up", "bind -T copy-mode WheelDownPane send -X scroll-down",
-        "bind -T copy-mode-vi WheelUpPane send -X scroll-up", "bind -T copy-mode-vi WheelDownPane send -X scroll-down",
+        // down leaves copy-mode before a keystroke, ⌃⌥⇧-wheel up is ⌘K's clear-history. The page sends no clicks, so they stay its own; drags below.
+        // A selection being dragged stops the wheel a line short of the bottom, where -e would leave copy-mode and drop it.
+        "set -g mouse on", "bind -T copy-mode WheelUpPane send -X scroll-up", "bind -T copy-mode-vi WheelUpPane send -X scroll-up",
+        "bind -T copy-mode WheelDownPane if -F '#{&&:#{selection_present},#{e|<=:#{scroll_position},1}}' '' 'send -X scroll-down'",
+        "bind -T copy-mode-vi WheelDownPane if -F '#{&&:#{selection_present},#{e|<=:#{scroll_position},1}}' '' 'send -X scroll-down'",
         // ⌃⌥⇧ in the root table: copy-mode falls back to it, and an app that asked for the mouse never sees them
         "bind -n C-M-S-WheelDownPane if -F '#{pane_in_mode}' 'send -X cancel'", "bind -n C-M-S-WheelUpPane clear-history",
+        // the page's drags (terminal.html tmuxDrag): copy-mode selects in tmux's history, so output can't move it, the wheel extends it
+        // and the top and bottom rows scroll; the drag's end copies (OSC 52 to the page) and leaves. An app that asked for the mouse
+        // gets no clicks or drags, as before; the selection is drawn as ghostty-web draws its own, the screen's colours swapped.
+        "bind -n MouseDown1Pane select-pane -t =", "bind -n MouseDrag1Pane if -F '#{pane_in_mode}' 'send -M' 'copy-mode -M'",
+        "set -g mode-style 'fg=default,bg=default,reverse'",
         // a pane keeps copy-mode across a detach (quit, reload): a reattach leaves it, as the new page doesn't know to
         "set-hook -g client-attached 'if -F \"#{pane_in_mode}\" \"send -X cancel\"'",
         // the alternate screen (less, man) without the mouse gets arrow keys, as Ghostty's alternate scroll; an app that asked for the mouse, its events

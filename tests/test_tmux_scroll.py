@@ -168,3 +168,116 @@ def test_pane_cmd_and_launch_skip_outer_login_shells_and_support_ssh_mux():
     assert re.search(r'func sshBinary\(.*?"/usr/bin/ssh"\n\}', cfg, re.S), "sshBin is /usr/bin/ssh outside a uitest server session"
     assert "SshMux.slaveArgs" in launch and "SshMux.directArgs" in launch
     assert "final class SshMux" in src and "NSWorkspace.didWakeNotification" in src and "NWPathMonitor" in src
+
+
+# terminal.html's tmuxDrag: a press where the drag began, a drag report per cell, a release where it ended
+def press(x: int, y: int) -> bytes:
+    return f"\x1b[<0;{x};{y}M".encode()
+
+
+def drag(x: int, y: int) -> bytes:
+    return f"\x1b[<32;{x};{y}M".encode()
+
+
+def release(x: int, y: int) -> bytes:
+    return f"\x1b[<0;{x};{y}m".encode()
+
+
+def copied(pane: Pane) -> str:
+    m = re.findall(rb"\x1b\]52;[^;]*;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)", pane.out)
+    assert m, "the copy reached the page as OSC 52"
+    return __import__("base64").b64decode(m[-1]).decode()
+
+
+def test_a_drag_selects_in_tmux_history_and_its_end_copies_to_the_page(pane):
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    rows = pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()  # rows[y - 1] is row y
+    pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
+    assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "a drag starts a copy-mode selection"
+    pane.send(release(3, 8))
+    assert pane.fmt("#{pane_in_mode}") == "0", "the drag's end copies and leaves: nothing waits in copy-mode for the next key"
+    got = copied(pane).split("\n")
+    assert got[:3] == rows[4:7] and got[3] in (rows[7][:2], rows[7][:3]), "from the press to the release (vi's includes its cell)"
+
+
+def test_the_selection_stays_on_its_text_while_output_streams(pane):
+    pane.send(b"clear; i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo tick$i; sleep 0.01; done\r", 0.3)
+    end = time.time() + 8  # rows 3 and 4 hold ticks before the press
+    while not pane.tmux("capture-pane", "-p", "-t", "s1", "-S", "3", "-E", "3").startswith("tick") and time.time() < end:
+        pane.pump(0.1)
+    pane.send(press(1, 3) + drag(2, 3))
+    end = time.time() + 8  # a tick every 10 ms keeps coming (slower on a busy host): till row 3 shows one 100+ ticks on
+    while int(pane.fmt("#{history_size}")) <= 100 and time.time() < end:
+        pane.pump(0.2)
+    pane.send(drag(6, 4))
+    pane.send(release(6, 4))
+    first, second = copied(pane).splitlines()
+    n = int(first.removeprefix("tick"))
+    # to the release's column (tmux 3.4's vi takes the cell under it too)
+    assert n < 60 and second in (f"tick{n + 1}"[:5], f"tick{n + 1}"[:6]), "the lines under the press, not what scrolled in meanwhile"
+    assert int(pane.fmt("#{history_size}")) > 100
+
+
+def test_the_wheel_mid_drag_and_the_edges_extend_the_selection_into_history(pane):
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.send(press(1, 10) + drag(2, 10))
+    pane.send(UP * 20)
+    assert int(pane.fmt("#{scroll_position}")) > 0
+    pane.send(drag(2, 11))
+    pane.send(release(2, 11))
+    assert len(copied(pane).splitlines()) > 15, "the wheel extended it into the history"
+    pane.out = b""
+    pane.send(press(1, 10) + drag(2, 10) + drag(2, 1), 1.0)  # dragged up to the top row: tmux scrolls on its own
+    assert int(pane.fmt("#{scroll_position}")) > 5
+    pane.send(release(2, 1))
+    assert len(copied(pane).splitlines()) > 15
+    assert pane.fmt("#{pane_in_mode}") == "0"
+
+
+def test_a_press_in_an_edge_row_nudged_inward_scrolls_nothing(pane):
+    # tmux scrolls when a drag starts in its top or bottom row, so the page sends nothing while one stays in its press's
+    # edge row (ghostty-web's own selection has it): the first report is the row it moved into
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    for y, inward in ((1, 2), (24, 23)):
+        pane.send(UP * 6 + DOWN * 2)  # scrolled into the history, so the bottom row could scroll down too
+        assert pane.fmt("#{scroll_position}") == "3"
+        pane.send(press(5, y) + drag(7, inward), 1.0)
+        assert pane.fmt("#{scroll_position}") == "3", f"row {y}: only a move to the edge scrolls"
+        pane.send(release(7, inward))
+
+
+def test_a_drag_selects_even_when_the_app_asked_for_the_mouse(pane, tmp_path):
+    got = tmp_path / "in"
+    pane.send(f"printf '\\033[?1000h\\033[?1006h'; seq 1 30; od -c > {got}\r".encode(), 1.0)
+    pane.send(press(1, 5) + drag(3, 6))
+    pane.send(release(3, 6))  # the page posts each report as the mouse moves: never all in one read
+    assert copied(pane).removesuffix("\n") == "12\n13", "the selection is tmux's (3.4's vi adds the newline; the page drops it)"
+    pane.send(b"\x04", 0.8)
+    assert "[" not in got.read_text().replace("0000000", ""), "the app saw no clicks or drags"
+
+
+def test_the_wheel_down_mid_drag_keeps_a_selection_begun_in_history(pane):
+    # the wheel up enters copy-mode -e, which leaves at the bottom: a selection being dragged stops a line short of it
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.send(UP * 6)
+    pane.send(press(1, 5) + drag(3, 8))
+    pane.send(b"\x1b[<65;3;8M" * 8)
+    assert pane.fmt("#{pane_in_mode} #{selection_present} #{scroll_position}") == "1 1 1"
+    pane.send(release(3, 8))
+    assert pane.fmt("#{pane_in_mode}") == "0"
+    assert len(copied(pane).splitlines()) == 8, "from the press to the release, 5 lines further down for the wheel"
+
+
+def test_a_press_in_an_edge_row_then_the_wheel_scrolls_with_the_wheel(pane):
+    # the page reports the drag a row in until the pointer leaves the press's edge row: one held in it, tmux would scroll on its own
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.send(press(5, 24) + drag(5, 23) + b"\x1b[<64;5;24M" * 10 + drag(6, 23), 1.5)
+    assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 10", "bottom row, wheel up: up it stays"
+    pane.send(release(6, 24))
+    assert len(copied(pane).splitlines()) > 10
+    pane.out = b""
+    pane.send(UP * 6 + DOWN * 2)
+    pane.send(press(5, 1) + drag(5, 2) + b"\x1b[<65;5;1M" * 2 + drag(6, 2), 1.5)
+    assert pane.fmt("#{scroll_position}") == "1", "top row, wheel down: down it stays"
+    pane.send(release(6, 1))
+    assert pane.fmt("#{pane_in_mode}") == "0"

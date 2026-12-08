@@ -1798,6 +1798,127 @@ test("the wheel without Greenlight's tmux: an app's mouse modes get no ⌃⌥⇧
   assert.equal((await ins()).pop(), "k", "and no wheel reports until the new connection prints the mark");
 });
 
+// #344: a mouse selection sticks to its text while output streams in and the pane scrolls
+const selPane = async page => {
+  await page.evaluate(() => newTab()); await page.waitForTimeout(300);
+  const id = await page.evaluate(() => [...panes.keys()].pop());
+  const feed = s => page.evaluate(([i, b]) => term.feed(i, b), [id, Buffer.from(s).toString("base64")]);
+  const ins = async () => (await posts(page, "in")).filter(m => m.id === id).map(m => m.d);
+  const g = await page.evaluate(i => { const t = panes.get(i).t, r = t.renderer.getCanvas().getBoundingClientRect(), m = t.renderer.getMetrics();
+    return {x: r.x, y: r.y, w: m.width, h: m.height, rows: t.rows} }, id);
+  const at = (col, row, dy = 0) => [g.x + (col - 0.5) * g.w, g.y + (row - 0.5) * g.h + dy];  // the middle of a 1-based cell
+  const t = f => page.evaluate(([i, f]) => new Function("t", "p", "return " + f)(panes.get(i).t, panes.get(i)), [id, f]);
+  return {id, feed, ins, g, at, t};
+};
+
+test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; the wheel and the edges go with it; its OSC 52 copy, once", async page => {
+  const {feed, ins, g, at, t} = await selPane(page);
+  await feed(Array.from({length: 60}, (_, i) => `line ${i}\r\n`).join("") + "\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+  const sent = async n => (await ins()).slice(n);
+  await feed("\x1b]52;;" + Buffer.from("not asked").toString("base64") + "\x07");
+  assert.equal((await posts(page, "copy")).length, 0, "an OSC 52 nobody's release asked for (an app's, through allow-passthrough) copies nothing");
+  await page.mouse.move(...at(3, 5)); await page.mouse.down();
+  await page.mouse.move(...at(3, 5, 3));
+  assert.deepEqual(await ins(), [], "still in the press's cell: a click, nothing to tmux");
+  await page.mouse.move(...at(6, 7));
+  assert.deepEqual(await ins(), ["\x1b[<0;3;5M", "\x1b[<32;6;7M"], "past it: the press where it began, then the drag");
+  assert.equal(await t("t.hasSelection() || t.selectionManager.isSelecting"), false, "ghostty-web's own selection is gone");
+  await page.mouse.wheel(0, -3 * g.h);
+  assert.equal((await ins()).pop(), "\x1b[<64;6;7M".repeat(3), "the wheel mid-drag scrolls tmux's copy-mode, which moves the selection's end");
+  let n = (await ins()).length;
+  await page.mouse.move(at(6, 1)[0], g.y - 20, {steps: 3});  // past the top: tmux scrolls on its own while it's held there
+  assert.deepEqual((await sent(n)).slice(-1), ["\x1b[<32;6;1M"], "out of the pane: the edge row");
+  n = (await ins()).length;
+  await page.mouse.up();
+  assert.deepEqual(await sent(n), ["\x1b[<0;6;1m"], "the release: tmux copies and leaves copy-mode");
+  await feed("\x1b]52;;\x07");
+  assert.equal((await posts(page, "copy")).length, 0, "an empty copy leaves the clipboard alone");
+  const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
+  await drag(); await feed("\x1b]52;;" + Buffer.from("\n").toString("base64") + "\x07");
+  assert.equal((await posts(page, "copy")).length, 0, "nor vi's copy of blank cells, a lone newline");
+  await drag();  // each took its release's turn
+  const big = "héllo ✓ " + "x".repeat(30000), b64 = Buffer.from(big + "\n").toString("base64");
+  await feed("\x1b[H\x1b]52;;" + b64.slice(0, 20000)); await feed(b64.slice(20000) + "\x07more");
+  assert.deepEqual((await posts(page, "copy")).map(m => m.text), [big], "tmux's copy, split across reads and past sniff's 16 KB carry, in UTF-8, without a newline at its end");
+  await feed("\x1b]52;;" + Buffer.from("again").toString("base64") + "\x1b\\");
+  assert.equal((await posts(page, "copy")).length, 1, "one copy per release");
+  await page.evaluate(() => cur.focus.t.input("q", true));
+  assert.equal((await ins()).pop(), "\x1b[<93;1;1Mq", "a key after a drag leaves copy-mode first, should the release have gone missing");
+  // a press in the top row nudged sideways sends nothing (tmux would scroll a drag begun there); a move to the row under it does
+  n = (await ins()).length;
+  await page.mouse.move(...at(3, 1)); await page.mouse.down(); await page.mouse.move(...at(5, 1), {steps: 3}); await page.waitForTimeout(300);
+  assert.deepEqual(await sent(n), [], "sideways in the top row: ghostty-web's");
+  assert.equal(await t("t.getViewportY()"), 0, "and its own edge scroll stays put");
+  await page.mouse.move(...at(5, 2));
+  assert.deepEqual(await sent(n), ["\x1b[<0;3;1M", "\x1b[<32;5;2M"]);
+  await page.mouse.up();
+  n = (await ins()).length;
+  await page.mouse.move(...at(4, 8)); await page.mouse.down(); await page.mouse.wheel(0, -2 * g.h);
+  assert.deepEqual(await sent(n), ["\x1b[<0;4;8M", "\x1b[<32;4;8M", "\x1b[<64;4;8M".repeat(2)], "the wheel before the pointer moves: tmux's, from the press");
+  await page.mouse.up();
+  n = (await ins()).length;
+  const B = g.rows;
+  await page.mouse.move(...at(4, B)); await page.mouse.down(); await page.mouse.wheel(0, -2 * g.h); await page.mouse.move(...at(6, B)); await page.mouse.move(...at(6, B - 3));
+  assert.deepEqual(await sent(n), [`\x1b[<0;4;${B}M`, `\x1b[<32;4;${B - 1}M`, `\x1b[<64;4;${B}M`.repeat(2), `\x1b[<32;6;${B - 1}M`, `\x1b[<32;6;${B - 3}M`],
+    "a press in the bottom row, then the wheel: the drag a row in, where tmux doesn't scroll on its own, till the pointer leaves the row");
+  await page.mouse.up();
+  n = (await ins()).length;
+  await page.keyboard.down("Shift"); await page.mouse.move(...at(2, 9)); await page.mouse.down(); await page.mouse.move(...at(8, 10), {steps: 3}); await page.mouse.up(); await page.keyboard.up("Shift");
+  assert.deepEqual(await sent(n), [], "⇧-drag stays ghostty-web's");
+  assert.equal(await t("t.hasSelection()"), true);
+});
+
+test("tmux's copies: one per release, a late one each; a malformed or empty OSC 52 ahead of one loses nothing", async page => {
+  const {feed, ins, at} = await selPane(page);
+  await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+  const b = s => Buffer.from(s).toString("base64"), copies = async () => (await posts(page, "copy")).map(m => m.text);
+  const drag = async () => { await page.mouse.move(...at(3, 5)); await page.mouse.down(); await page.mouse.move(...at(6, 7), {steps: 2}); await page.mouse.up() };
+  await feed("\x1b]52;c\x1b[0m");  // an app's, through passthrough: it ends at its ESC, so it can't swallow what follows
+  await drag(); await drag(); await drag();  // a slow link: all released before any copy arrives
+  assert.equal((await ins()).filter(d => d === "\x1b[<0;6;7m").length, 3);
+  await feed(`\x1b]52;;\x07\x1b]52;;${b("A")}\x07`); await feed(`\x1b]52;;${b("B")}\x1b\\`);
+  assert.deepEqual(await copies(), ["A", "B"], "an empty one (a drag over blank cells) and a copy in one read, then the last release's: the clipboard ends on the last drag");
+  await feed(`\x1b]52;;${b("C")}\x07`);
+  assert.deepEqual(await copies(), ["A", "B"], "three releases, three copies, the empty one too: none spare for an app's");
+});
+
+test("a drag that ends on a link selects; it doesn't open the link. A plain click still does", async page => {
+  const {feed, ins, at} = await selPane(page);
+  const url = "https://example.com/some/long/path/to/a/page";
+  await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1006h" + `see ${url} now\r\n`);
+  await page.mouse.move(...at(10, 1)); await page.waitForTimeout(120); await page.mouse.move(...at(12, 1)); await page.waitForTimeout(120);
+  await page.mouse.down(); await page.mouse.move(...at(20, 2), {steps: 3}); await page.mouse.move(...at(14, 1), {steps: 3}); await page.waitForTimeout(80); await page.mouse.up();
+  assert.ok((await ins()).includes("\x1b[<0;12;1M"), "the drag went to tmux");
+  assert.equal((await posts(page, "url")).length, 0, "no link opened");
+  await page.mouse.move(...at(13, 1)); await page.waitForTimeout(120);
+  await page.mouse.click(...at(13, 1));
+  assert.equal((await posts(page, "url")).pop()?.url, url, "a click opens it");
+});
+
+test("a selection in a pane without tmux: the wheel mid-drag extends it, output streaming in leaves it on its text, the edge zone scrolls only when moved to", async page => {
+  const {feed, at, t, g} = await selPane(page);
+  await feed(Array.from({length: 200}, (_, i) => `line ${i}\r\n`).join(""));
+  await page.evaluate(() => cur.focus.t.scrollToBottom());
+  const row = async r => t(`t.buffer.active.getLine(t.selectionManager.viewportRowToAbsolute(${r - 1})).translateToString(true)`);
+  const first = await row(10);
+  await page.mouse.move(...at(1, 10)); await page.mouse.down(); await page.mouse.move(...at(4, 12), {steps: 3});
+  const before = await t("t.getSelection()");
+  assert.equal(before.split("\n")[0], first);
+  await feed(Array.from({length: 30}, (_, i) => `more ${i}\r\n`).join(""));
+  assert.equal(await t("t.getSelection()"), before, "streaming output: the same text stays selected");
+  await page.mouse.wheel(0, -80 * g.h); await page.waitForTimeout(50);  // the 30 new lines took it 30 rows up: 50 more past it
+  const sel = (await t("t.getSelection()")).split("\n");
+  assert.ok(sel.length > 45 && sel.at(-1) === first.slice(0, 1), `the wheel moved its end into the history: ${sel.length} lines`);
+  await page.mouse.up();
+  // scrolled up: a press inside the top edge zone, nudged down and held, scrolls nothing
+  const vy = await t("t.getViewportY()");
+  await page.mouse.move(...at(3, 1, -g.h / 4)); await page.mouse.down(); await page.mouse.move(...at(3, 1, g.h / 4), {steps: 2}); await page.waitForTimeout(400);
+  assert.equal(await t("t.getViewportY()"), vy, "nudged away from the edge it was pressed at");
+  await page.mouse.move(...at(3, 1, -g.h / 3), {steps: 2}); await page.waitForTimeout(400);
+  assert.ok(await t("t.getViewportY()") > vy, "moved toward it: it scrolls");
+  await page.mouse.up();
+});
+
 test("the tree from the keyboard: one tab stop; ↑↓ walk, ← folds or climbs, → unfolds, ↵ opens; row actions show on focus", async page => {
   const stops = () => page.$$eval("#tree [tabindex='0']", x => x.length);
   const at = () => page.evaluate(() => document.activeElement.dataset.k || "");
