@@ -83,6 +83,13 @@ b = orchestrate.brief(r, ws_state.blank("rv"))
 assert f"git range-diff origin/main {r1} {r3}" in b and f"reviewed octo/app 1 {r3} main" in b, b
 b = orchestrate.brief(r | {"next": r["next"] | {"step": "ci_green"}}, ws_state.blank("rv"))
 assert "Review scope" not in b  # only the `reviewed` step
+# the record command the brief hands the agent, run as it is: the next round narrows from the head it recorded
+lifestage._file("reviewed", "octo/app#1").unlink()
+rec_cmd = orchestrate.brief(r, ws_state.blank("rv")).split("record the head they read: `")[1].split("`")[0]
+r4 = commit("fix3.txt", "third fix")
+subprocess.run(rec_cmd, shell=True, check=True, capture_output=True, env=os.environ)  # noqa: S602 - the brief's own command line
+b = orchestrate.brief(r | {"mr": r["mr"] | {"sha": r4}}, ws_state.blank("rv"))
+assert f"git diff {r3}..{r4}" in b and "git fetch origin main" in b, b
 lifestage._file("reviewed", "octo/app#1").unlink()
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))
 print("ok")
