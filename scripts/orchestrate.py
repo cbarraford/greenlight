@@ -286,13 +286,17 @@ def ci_jobs(r):
     return ws_state.digest(" ".join(keys)) if keys else ""
 
 
-def ci_superseded(r, card, f, records):
+def ci_mark(r):
+    """The CI run a ci_green dispatch or fork verdict is about: {} for any other step, or when no failed jobs are listed."""
+    return {"ci": c} if r["next"]["step"] == "ci_green" and (c := ci_jobs(r)) else {}
+
+
+def ci_superseded(r, f, records):
     """An automatic fork verdict on a CI run that has since been re-run: the new failure is judged afresh, not held by the old
-    one. Never a verdict the user gave or answered. The run it was about is the newest same-situation dispatch made before it."""
-    if r["next"]["step"] != "ci_green" or not f or f.get("provider") == "user" or not (ci := ci_jobs(r)) or fork_answer(f, records):
+    one. Never a verdict the user gave or answered, or one from before verdicts kept their run (no `ci`)."""
+    if not f or f.get("provider") == "user" or not f.get("ci") or fork_answer(f, records):
         return False
-    was = f.get("ci") or next((d.get("ci") for d in card["dispatches"] if d.get("sig") == sig(r) and d.get("ts", 0) <= f.get("ts", 0)), None)
-    return bool(was) and was != ci
+    return f["ci"] != ci_mark(r).get("ci", f["ci"])
 
 
 def keyed(rows, migrate=True):
@@ -302,7 +306,7 @@ def keyed(rows, migrate=True):
 def fork(r, card):
     """Why this dispatch needs judgment, or None when it's mechanical."""
     s, step = sig(r), r["next"]["step"]
-    ci = ci_jobs(r) if step == "ci_green" else ""
+    ci = ci_mark(r).get("ci")
     # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
     same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)]
     nxt_agent = r["next"].get("agent")
@@ -1219,9 +1223,11 @@ def plan(rows, cards, judge=True):
                 act(do="cmd", cmd=cmd, action=nxt["action"])
         elif nxt["owner"] == "agent":
             s, why = sig(r), fork(r, card)
-            if (f := card["forks"].get(s)) and f.get("ping_key") and records is None:
+            if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
                 records = ws_state.decision_records()
-            if ci_superseded(r, card, f, records or []):  # this tick only: the card keeps it until a new verdict replaces it
+            if ci_superseded(r, f, records or []):  # a new run: its verdict goes, and the question it asked (a dry plan: this tick only)
+                if judge and set_fork(r["card"], s, None, ws_state.fork_token(card)) and f.get("ping_key") in greenlight.pinged():
+                    greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
                 card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
             pending = next((d for d in card["dispatches"] if d.get("pending")), None)
             if pending:
@@ -1270,7 +1276,8 @@ def plan(rows, cards, judge=True):
             latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
             if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
                 why = f"greenlight's judged '{cached['choice']}' didn't move it either"  # never a silent stall
-                cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "ts": int(time.time())}
+                cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "ts": int(time.time()),
+                          **ci_mark(r)}
             if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
                 cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}  # before it launched
                 if judge:
@@ -1292,7 +1299,7 @@ def plan(rows, cards, judge=True):
                                     context=ws_state.brief(card), model=fullsend.model() if fullsend.is_member(r) else None)
                 low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
-                          "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
+                          "provider": ans.get("provider"), "why": why, "ts": int(time.time()), **ci_mark(r)}
                 if stale and (cached := rejudged(stale, cached, ans)) is None:  # counted, so a model that's down isn't asked forever
                     fails = stale.get("rejudge_fails", 0) + 1
                     set_fork(r["card"], s, given_back(stale, fails), ws_state.fork_token(card))
@@ -1332,8 +1339,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None):
             mr = r.get("mr") or {}
             c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
-                                "assignment": assignment, "pending": True,
-                                **({"ci": ci} if r["next"]["step"] == "ci_green" and (ci := ci_jobs(r)) else {})}] + c["dispatches"]
+                                "assignment": assignment, "pending": True, **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
                 return False
@@ -1372,7 +1378,10 @@ def set_fork(name, s, v, expected=None, decision=None):
         c = ws_state.load(name)
         if expected is not None and ws_state.fork_token(c) != expected:
             return False
-        c["forks"][s] = v
+        if v is None:
+            c["forks"].pop(s, None)
+        else:
+            c["forks"][s] = v
         if decision:
             c["decisions_made"] = ws_state.push(c["decisions_made"], decision)
             c["noted_decisions"] = ws_state.push(c.get("noted_decisions", []), decision)
@@ -1815,11 +1824,12 @@ def fullsend_triage(rows):
                                {str(i): {"type": "choice", "question": TRIAGE_Q.format(gap=g), "options": TRIAGE_WHO} for i, g in enumerate(gaps)}, model=fullsend.model())
         except Exception:  # noqa: BLE001 - a backend error is a non-answer: the next tick asks again
             continue
-        if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()):
-            continue
-        who = [(ans.get(str(i)) or {}).get("choice") for i in range(len(gaps))]
-        provable = [g for g, w in zip(gaps, who) if w == "builder"]
-        rig = [g for g, w in zip(gaps, who) if w == "rig"]
+        if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()) or not fullsend.is_member(r):
+            continue  # a non-answer, or it left full send while the model ran: the verdict stays the user's
+        who = [ans.get(str(i)) or {} for i in range(len(gaps))]
+        provable = [g for g, a in zip(gaps, who) if a.get("choice") == "builder"]
+        # a rig's only when the model is sure: a torn call (person 0.33 / rig 0.34) is a person's
+        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and a.get("confidence", 0) >= OPTS["min_confidence"]]
         if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, rig_only=rig)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))

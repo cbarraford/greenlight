@@ -1180,18 +1180,11 @@ SIGNOFF_GAP_RE = re.compile(r"sign[- ]?off|maintainer|owner'?s|user'?s (ok|appro
 
 
 def fs_acceptable(rec):
-    """Full send may take an uncertain verdict as a pass itself: graded at or over the ship bar, gates run and all green, every
-    required score and gate there, none under the floor, no defect but minor ones. Only its unproven gaps held it back, and none
-    of them is a sign-off: that one is always the user's (verify_triage also needs the model to name every gap a rig's)."""
-    import verify_grade  # noqa: PLC0415
-    g = rec.get("grade") if isinstance(rec.get("grade"), dict) else {}
-    avg, bar = g.get("average"), (g.get("thresholds") or {}).get("pass_avg") or verify_grade.thresholds(CONFIG)["pass_avg"]
+    """Full send may take an uncertain verdict as a pass itself: the grader called it a pass but for its unproven gaps (grade.clean,
+    set when it was recorded), and none of them is a sign-off: that one is always the user's (verify_triage also needs the model to
+    name every gap a rig's)."""
     # a backstop: a sign-off worded some other way is caught by the triage's own question (orchestrate.TRIAGE_WHO: person)
-    if any(SIGNOFF_GAP_RE.search(str(u)) for u in rec.get("unproven") or ()):
-        return False
-    return (isinstance(avg, int | float) and avg >= bar and bool(rec.get("gates")) and bool(rec.get("tier"))
-            and not any(g.get(k) for k in ("failed_gates", "below_floor", "missing_dims", "missing_gates"))
-            and not verify_grade.blocking_defects(rec.get("defects") or []))
+    return (rec.get("grade") or {}).get("clean") is True and not any(SIGNOFF_GAP_RE.search(str(u)) for u in rec.get("unproven") or ())
 
 
 def verify_triage(project, iid, sha, provable, rig_only=None):
@@ -1305,9 +1298,11 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         if provider:
             grade["provider"] = str(provider)
         final_verdict = grade["verdict"]
+    # graded a pass but for its gaps: what a waiver (config verify.waivers) or full send's triage (fs_acceptable) may lift
+    clean = graded and final_verdict == "uncertain" and verify_grade.evaluate_grade(
+        unproven=(), requested_verdict="auto", **grading)["verdict"] == "pass"
     waived = waivable(defs, unp) if final_verdict == "uncertain" else []
-    # a waiver only lifts the gaps off a verdict that is otherwise a graded pass: never an ungraded one
-    if waived and verify_grade.evaluate_grade(unproven=(), requested_verdict="auto", **grading)["verdict"] == "pass":
+    if waived and clean:
         final_verdict = "pass"  # its only gaps are ones you waived (config verify.waivers); the receipt keeps them
         if grade:
             grade["reason"] = "pass: every unproven gap matches a waiver (config verify.waivers)"
@@ -1330,6 +1325,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
                         if k in grade}
         if grade.get("provider"):
             rec["grade"]["provider"] = grade["provider"]
+        if clean:
+            rec["grade"]["clean"] = True
         if grade.get("scores"):
             rec["scores"] = grade["scores"]
         if grade.get("gates"):
