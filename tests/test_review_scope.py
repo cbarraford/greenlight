@@ -6,7 +6,7 @@ if __name__ != "__main__":
     import pytest
     pytest.skip("standalone test script; CI runs it in its own process", allow_module_level=True)
 import tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_MEMORY=tempfile.mkdtemp())  # never the real ~/.greenlight
-import re, subprocess
+import contextlib, io, re, subprocess
 import lifestage, orchestrate, ws_state
 
 repo, up, bare = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()  # the checkout, another clone, origin
@@ -102,6 +102,27 @@ rec_cmd = b.split("record the head they read, not the one you pushed, from this 
 subprocess.run(rec_cmd, shell=True, cwd=repo, check=True, capture_output=True, env=os.environ)  # noqa: S602 - the brief's own command line
 base = lifestage.record("reviewed", {"name": "octo/app#1"})["base"]
 assert base == git("rev-parse", "origin/main") != c0, base
+# the same CLI in-process (coverage can't see the subprocess): a short or bad argv prints the usage, a good one records
+here, argv = os.getcwd(), sys.argv
+os.chdir(repo)
+try:
+    for bad in (["reviewed", "octo/app", "1"], ["reviewed", "octo/app", "1", r4, "gone"]):
+        sys.argv = ["lifestage.py", *bad]
+        try:
+            lifestage.main()
+            raise AssertionError(bad)
+        except SystemExit as e:
+            assert "usage: lifestage.py reviewed" in str(e.code), e.code
+    sys.argv = ["lifestage.py", "reviewed", "octo/app", "1", r4, "main"]
+    with contextlib.redirect_stdout(io.StringIO()) as so:
+        lifestage.main()
+    assert f'"reviewed": "{r4}"' in so.getvalue(), so.getvalue()
+finally:
+    os.chdir(here)
+    sys.argv = argv
+assert lifestage.record("reviewed", {"name": "octo/app#1"})["base"] == base
+# no head sha, target, iid or project on the MR: no scope line at all
+assert orchestrate._review_round(r, r["mr"] | {"sha": ""}) == "" == orchestrate._review_round(r | {"project": ""}, r["mr"])
 
 # main edits the same line, and the author merges it in elsewhere, resolving the conflict to text in neither parent; this
 # checkout fetches only the branch, so origin/main is stale when the brief is written
