@@ -181,6 +181,7 @@ def _install_stub_harnesses(bindir: Path):
         "      *uitest-console-deny*) R='Type 1 in its terminal, then approve the check.\\n[console: mc-uitest-wait]'\n"  # pointed, with a call to approve
         "        D=',\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_use_id\":\"uitest-deny\",\"tool_input\":{\"command\":\"echo uitest-approved\"}}]' ;;\n"
         "      *uitest-console*) R='Type 1 in its terminal.\\n[console: mc-uitest-wait]' ;;\n"  # Chief points at a waiting agent
+        "      *uitest-l1-console*) R='Over to it.\\n[console: mc-uitest-dq]' ;;\n"  # a second Center's Chief points at the queue test's agent
         "      *) R='Stub Chief reply (uitest offline).' ;;\n"
         "    esac\n"
         "    printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\\n' \"$R\"\n"

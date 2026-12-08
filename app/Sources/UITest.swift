@@ -511,15 +511,17 @@ final class UITestServer {
             case "chatClear":
                 app.greenlight.clear()
                 done(["ok": true])
-            case "sendChat":
+            case "sendChat":  // [--window l1:<id>]: that window's chat (its composer's send), else the main one's
                 guard let text = req["text"] as? String, !text.isEmpty else {
                     return done(["ok": false, "error": "missing text"])
                 }
-                app.greenlight.send(text)
+                (l1(req["window"] as? String ?? "", app: app)?.c ?? app.greenlight).send(text)
                 done(["ok": true])
-            case "voiceDemo":  // --to stage|transcript|off [--text "your words\nChief's"]: voice mode's screen without the mic, for screenshots
-                let v = app.greenlight.voice, to = req["to"] as? String ?? "stage"
+            case "voiceDemo":  // --to stage|transcript|off [--text "your words\nChief's"] [--window l1:<id>] [--board true]: voice mode's
+                // screen without the mic, for screenshots; --board: the idle board (what needs you, its rows' links), as voice mode's start draws it
+                let v = (l1(req["window"] as? String ?? "", app: app)?.c ?? app.greenlight).voice, to = req["to"] as? String ?? "stage"
                 v.on = to != "off"; v.transcript = to == "transcript"
+                if v.on && req["board"] as? Bool == true { v.listening() }
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
             case "agePointed":  // --secs N: Chief pointed at its agent N s ago (Core.pointed: the 10-minute cutoff)

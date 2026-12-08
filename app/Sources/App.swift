@@ -2415,8 +2415,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// right after its restore (the `ready` handler), not never: `termLoaded` said only that some terminal page had loaded once.
     private func paletteRun(_ web: WKWebView?, _ args: [Any]) {
         guard let web, let wid = termId(web) else { return }
-        if let win = web.window, win !== termWindow, win.isVisible { presentWindow(win) }
-        else { upstairs ? ride(up: false) : basement() }
+        if let win = web.window, win !== termWindow, win.isVisible { presentWindow(win) } else { down(from: paletteL1) }
         web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self, weak web] r, _ in
             guard r as? Int != 1, let self, let web, termId(web) == wid else { return }
             pendingPalette[wid, default: []].append((Date(), args)); flushPalette(web)  // restored since it answered: run now; else its ready does
@@ -2433,9 +2432,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// The palette's jump to a workspace: in the New window it was opened from (that window's tabs), else the main Basement.
     private func toWorkspaceHere(_ path: String) {
-        guard let web = paletteTermWeb, let win = web.window, win !== termWindow, win.isVisible else { return toWorkspace(path) }
+        guard let web = paletteTermWeb, let win = web.window, win !== termWindow, win.isVisible else { return toWorkspace(path, from: paletteL1) }
         web.callJS("window.term && term.ws", [path, [String: String]()]); presentWindow(win)
     }
+    /// The second Greenlight Center window the palette opened over, if it did: a jump down from it comes back up to it.
+    private var paletteL1: NSWindow? { paletteReturnWindow.flatMap { w in l1s.values.first { $0.w === w }?.w } }
     private func paletteTargetTermWeb() -> WKWebView? {
         if let w = paletteTermWeb, w.window?.isVisible == true { return w }
         return termWindow.contentView as? WKWebView
@@ -2500,7 +2501,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         case let .appAction(id):
             switch id {
             case "goCenter": appGoUp()
-            case "goBasement": followDown(); basement()
+            case "goBasement":  // over a second Center: its own floor bar's way down, so up comes back to it
+                if let l = paletteL1, let go = floorGo[ObjectIdentifier(l)]?.1 { go("basement") } else { followDown(); basement() }
             case "toggleChat": appToggleChat()
             case "toggleLive": appLive()
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
@@ -2807,7 +2809,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             l?.web.callJS("window.mc && mc.openPage", [name])
         }
-        c.openBasement = { [weak self] path in self?.toWorkspace(path) }
+        let downHere: (String) -> Void = { [weak self, weak w] p in self?.toWorkspace(p, from: w) }  // up comes back to this window, as its floor bar
+        c.openBasement = downHere; c.openConsole = downHere  // its stage and canvas links, and its Chief's [console: …]
         c.dockWorkspace = { [weak l] name in
             guard name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             l?.web.callJS("window.mc && mc.dock", [name])
@@ -3144,13 +3147,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// The dashboard's Basement buttons: B1 (the sidebar open) on that worktree. resume (a workspace page's button, issue 157):
     /// its last agent's live tmux session, else that agent continuing its last session there; else its latest tab or a new shell.
-    /// `l1`: the second Greenlight Center window it was asked from (its Decision Queue, a Basement button): down from there, as its floor bar.
+    /// `l1`: the second Greenlight Center window it was asked from (its Decision Queue, a Basement button, its Chief, its stage or canvas,
+    /// the palette over it): down from there, as its floor bar.
     func toWorkspace(_ path: String, resume: [String: String] = [:], from l1: NSWindow? = nil) {
         wantFloor = "basement"; wantWs = path; wantResume = resume
         (termWindow.contentView as? WKWebView)?.callJS("window.term && ((p, r, c) => (term.opens('basement', c), term.ws(p, r), 1))", [path, resume, !termWindow.isVisible]) { [weak self] r, _ in
             if r as? Int == 1 { self?.wantWs = nil; self?.wantResume = [:]; self?.wantFloor = nil }
         }
-        if let l1 { downFromL1 = l1; return basement(from: l1) }  // up comes back to it, not to the main Center
+        down(from: l1)
+    }
+    /// Down to the Basement. `l1`: the second Greenlight Center window it was asked from: up comes back to it, not to the main Center.
+    func down(from l1: NSWindow?) {
+        if let l1 { downFromL1 = l1; return basement(from: l1) }
         upstairs ? ride(up: false) : basement()
     }
     /// A plain switch down (⌘⇧T, the orb, the floor bar, the glance, the palette): the Basement shows the tab of the workspace
