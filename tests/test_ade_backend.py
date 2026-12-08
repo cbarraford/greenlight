@@ -529,8 +529,8 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False, "agents": agents},
     ]
     listed = [
-        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "node"},
         {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "-zsh"},
+        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "node"},
         {"handle": "%40", "session": "mc-shared01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
         {"handle": "%41", "session": "mc-shared01", "cwd": "/repo", "title": "zsh", "at": "1", "cmd": "zsh"},
         {"handle": "%43", "session": "mc-hidden01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
@@ -544,11 +544,16 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     fake_panes = [dict(p) for p in listed]
     # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
     live = {p["handle"]: p["session"] for p in fake_panes} | {"%44": "mc-hidden01"}
-    calls = []
+    calls, at_self_kill = [], {}
 
     def tmux(*a):
         calls.append(a)
+        if a[0] == "list-panes":
+            return "\n".join(h for h, s in live.items() if s == a[3][1:])
         if a[0] == "kill-pane":
+            if a[2] == os.environ.get("TMUX_PANE"):  # the caller's own pane: what's done before its kill is all that's done
+                at_self_kill.update(sidecar=osc.load_session_state("mc-06498300", home=home),
+                                    checked={c[2][1:] for c in calls if c[0] == "has-session"})
             live.pop(a[2])
         if a[0] == "has-session" and a[2][1:] not in live.values():
             raise RuntimeError("tmux has-session: can't find session")
@@ -583,6 +588,9 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert calls[:2] == [("wt_rm", "/repo.feat"), ("set_goal", "/repo.feat", "")]  # the goal goes before any pane does
     kills = [c[2] for c in calls if c[0] == "kill-pane"]
     assert kills[-1] == "%39" and set(kills) == {"%38", "%39", "%40", "%49"}, kills
+    # %39 was its session's last pane: the sidecar went before the kill, and every other session was checked by then
+    assert at_self_kill["sidecar"] is None
+    assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01"}, at_self_kill
     assert not any(c[0] == "kill-session" for c in calls)
     assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
                     "%47": "sh-editor01", "%48": "mc-claude001"}

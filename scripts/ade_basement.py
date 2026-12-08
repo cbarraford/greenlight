@@ -1184,6 +1184,10 @@ def _close_panes(targets, path, paths):
             cwd, cmd = now.get(handle, ("", ""))
             if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
                 continue
+            if handle == me:  # its kill ends this process: when it's the session's last pane, its sidecar goes first
+                with contextlib.suppress(Exception):
+                    if tmux("list-panes", "-s", "-t", f"={sess}", "-F", "#{pane_id}").split() == [me]:
+                        osc.remove_session_state(sess)
             with contextlib.suppress(Exception):  # already exited
                 tmux("kill-pane", "-t", handle)
         try:
