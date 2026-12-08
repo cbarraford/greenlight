@@ -1644,6 +1644,7 @@ test("full send: an agent at a trust prompt has its log's Open workspace, and no
   await page.click(".fsrow[data-fs='plan-c'] .fsws");
   assert.match(await page.textContent(".fslog .fsans"), /Do you trust the files in this folder\?.*workspace terminal/);
   assert.equal(await page.locator(".fslog .fsans #areply, .fslog .fsans .aopts").count(), 0, "a trust prompt takes no answer from the log");
+  assert.equal(await page.locator("#main .btn.primary:visible").count(), 1, "two primaries: the row's and the log's");
   await page.click(".fslog .fsans #atrust");
   assert.equal(await page.evaluate(() => ui.page && ui.page.name), "plan-c");
   assert.equal(await page.locator("#main .abox #atrust").count(), 0, "its own page needs no Open workspace");

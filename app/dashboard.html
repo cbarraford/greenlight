@@ -3104,7 +3104,7 @@ function answerBox(p, onPage){
       h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
     h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
     h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
-    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class:"btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,  // the sheet and Full send's log, never its own page
+    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,  // the sheet and Full send's log (its row holds the view's primary), never its own page
     onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
   const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
