@@ -6,6 +6,7 @@ approved-by-me review checkouts (kept as "detached HEAD" / "no MR/PR").
 import datetime
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.parse
@@ -622,6 +623,41 @@ def test_last_turn_ignores_untimed_metadata(gl_home, tmp_path, monkeypatch):
     (proj / "s1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     os.utime(proj / "s1.jsonl", (9000, 9000))
     assert cleanup.last_turn_ms(ws) == 5000 * 1000  # not the mtime, nor a timestamp quoted inside a message
+
+
+def test_last_turn_reads_every_transcript_shape(gl_home, tmp_path, monkeypatch):
+    # #423 review: Workflow agents sit a level deeper, agy stamps `created_at`, a raw U+2028 splits no line, nesting can't crash
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    ws = str(tmp_path / "ws")
+    proj = tmp_path / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", ws)
+    (proj / "s1/subagents/workflows/wf_1").mkdir(parents=True)
+    main = [{"type": "user", "timestamp": _iso(5000), "message": {"content": "pasted\u2028text"}}, {"type": "data-flow-records"}]
+    (proj / "s1.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in main) + "[" * 100_000 + "\n")
+    assert "\u2028" in (proj / "s1.jsonl").read_text()  # raw, as Node writes it
+    assert cleanup.last_turn_ms(ws) == 5000 * 1000  # the raw separator didn't cut the line; the deep one didn't crash
+    (proj / "s1/subagents/workflows/wf_1/agent-a.jsonl").write_text(json.dumps({"timestamp": _iso(6000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 6000 * 1000  # a Workflow agent still working: the parent waits untimed
+    agy = tmp_path / "agy.jsonl"
+    agy.write_text(json.dumps({"created_at": _iso(7000), "role": "user"}) + "\n" + json.dumps({"role": "meta"}) + "\n")
+    os.utime(agy, (9000, 9000))
+    assert cleanup._turn_ms(agy) == 7000 * 1000  # agy's own stamp, not the mtime
+
+
+def test_idle_since_reads_signed_head_moves(gl_home, tmp_path, monkeypatch):
+    # log.showSignature prints "No signature" on stdout ahead of the reflog selector for a signed commit
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    key, cfg = tmp_path / "key", tmp_path / "gitconfig"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    cfg.write_text(f"[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = {key}\n[log]\n\tshowSignature = true\n")
+    for k, v in {"GIT_CONFIG_GLOBAL": str(cfg), "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "",
+                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "", "GIT_COMMITTER_DATE": "@1000 +0000"}.items():
+        monkeypatch.setenv(k, v)
+    ws = tmp_path / "ws"
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    _git(ws, "commit", "-q", "-S", "--allow-empty", "-m", "signed")
+    assert cleanup.idle_since_ms({"path": str(ws)}) == 1000 * 1000
 
 
 def test_idle_since_reads_head_moves_and_turns(gl_home, tmp_path, monkeypatch):
