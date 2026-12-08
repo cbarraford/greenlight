@@ -1309,7 +1309,10 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   await page.keyboard.press("Escape");
   assert.equal(await page.$eval("#card", c => c.hidden), true, "Esc closes the card");
   assert.ok(await row.evaluate(r => r === document.activeElement), "and the keys go back to the row that opened it");
-  await row.click({button: "right"}); await page.waitForSelector("#card:not([hidden])"); await page.keyboard.press("Escape");
+  await row.click({button: "right"}); await page.waitForSelector("#card:not([hidden])"); await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => { const a = document.activeElement; return $("card").contains(a) && getComputedStyle(a).boxShadow !== "none" }), true,
+    "opened by a right-click, Tab's action still wears the focus ring");
+  await page.keyboard.press("Escape");
   assert.ok(await row.evaluate(r => r === document.activeElement), "opened by a right-click too");
   // an action that disables or redraws itself under the keys (Merge: armed, then Merging…) drops focus to body: Tab still stays in the card
   await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "mg", path: "/w/mg", branch: "mg", main: false, agent: "done",
