@@ -403,11 +403,11 @@ def _review_round(r, mr):
     sha, target, iid = mr.get("sha") or "", mr.get("target_branch") or "", mr.get("iid")
     if not (sha and target and iid and r.get("project")):
         return ""
-    rec = lifestage.record("reviewed", {"name": f"{r['project']}#{iid}"})
-    scope = lifestage.review_scope(r.get("path") or ".", target, sha, rec if r.get("path") else None)
+    scope = lifestage.review_scope(target, sha, lifestage.record("reviewed", {"name": f"{r['project']}#{iid}"}))
     cmd = shlex.join(["python3", str(Path(lifestage.__file__).resolve()), "reviewed", r["project"], str(iid), sha, target])
     return (f"\nReview scope (it wins over the step's \"whole diff\" for a later round): `git fetch origin {target}`, then give the "
-            f"three reviewers {scope}, and the goal. Once they've read it, before you fix anything, record the head they read: `{cmd}`.")
+            f"three reviewers {scope}, and the goal. When you're done (fixes pushed, the PR lists what each reviewer found), "
+            f"record the head they read, not the one you pushed, from this worktree: `{cmd}`.")
 
 
 NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",

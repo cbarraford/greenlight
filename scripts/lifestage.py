@@ -231,31 +231,34 @@ def scenarios_for(r):
     return rec
 
 
-def reviewed_save(project, iid, sha, target):
-    """Record the head a review round read (not one pushed after it), so the next round reads only what changed since."""
+def reviewed_save(project, iid, sha, target, path="."):
+    """Record the head a review round read (not one pushed after it) and the target commit it was built on, taken in this
+    checkout after the brief's fetch, so the next round reads only what changed since."""
     if not re.fullmatch(r"[0-9a-f]{7,40}", sha or "") or not str(iid).isdigit() or not project or not target:
-        raise ValueError("usage: lifestage.py reviewed <project> <iid> <sha> <target>")
-    save("reviewed", f"{project}#{iid}", {"sha": sha, "target": target})
+        raise ValueError
+    base = subprocess.run(["git", "-C", str(path), "merge-base", f"origin/{target}", sha], capture_output=True, text=True, timeout=60)
+    if base.returncode:
+        raise ValueError
+    save("reviewed", f"{project}#{iid}", {"sha": sha, "target": target, "base": base.stdout.strip()})
 
 
-def review_scope(path, target, head, rec):
+def review_scope(target, head, rec):
     """What a review round reads. The whole diff when no earlier round is on record (or it read this same head, so its
-    findings may be lost, or another target, or a commit this checkout lacks); else only what changed since it: the last
-    head replayed onto the target commit this head is built on, diffed against the head. One command for a plain fix, a
-    rebase and a merge of the target, resolved by git after the fetch the brief asks for (never from a stale ref here):
-    the target's own changes sit on both sides and drop out, and a conflict resolution shows against its markers."""
-    last = (rec or {}).get("sha") or ""
-    whole = f"the whole diff: `git diff origin/{target}...{head}`"
-    if not last or head.startswith(last) or last.startswith(head) or rec.get("target") != target:
-        return whole
-    if subprocess.run(["git", "-C", str(path), "cat-file", "-e", f"{last}^{{commit}}"], capture_output=True, timeout=60).returncode:
-        return whole
+    findings may be lost, or another target); else only what changed since it: the last head replayed onto the target
+    commit this head is built on, diffed against the head. One command for a plain fix, a rebase and a merge of the target,
+    resolved by git after the fetch the brief asks for (never from a stale ref here): the target's own changes sit on both
+    sides and drop out, and a conflict resolution shows against its markers. A target rewritten under the last round (a
+    stacked parent force-pushed) fails the command, so the reviewers fall back to the whole diff."""
+    last, base = (rec or {}).get("sha") or "", (rec or {}).get("base") or ""
+    if not (last and base) or head.startswith(last) or rec.get("target") != target:
+        return f"the whole diff: `git diff origin/{target}...{head}`"
+    mb = f'"$(git merge-base origin/{target} {head})"'
     return (f"only what changed since the last round read {last[:12]}: "
-            f"`git diff \"$(git merge-tree --write-tree {last} \"$(git merge-base origin/{target} {head})\" | head -n1)\" {head}` "
+            f"`git merge-base --is-ancestor {base} {mb} && git diff \"$(git merge-tree --write-tree {last} {mb} | head -n1)\" {head}` "
             f"({last[:12]} replayed onto the {target} commit {head[:12]} is built on, so {target}'s own changes, merged or "
             "rebased in, stay out; `-` lines with conflict markers are a merge or rebase conflict, their `+` side its "
-            "resolution, which needs a review). If that command errors (it does when either git step fails, never an empty diff), "
-            "review the whole diff and say so")
+            "resolution, which needs a review). If that command exits nonzero, even with no output, review the whole diff "
+            "and say so")
 
 
 def checks(r):
@@ -580,9 +583,9 @@ def main():
         sys.exit(_scenarios_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["reviewed"]:
         try:
-            reviewed_save(*sys.argv[2:6])
+            reviewed_save(*sys.argv[2:6])  # in the checkout, after the brief's fetch
         except (TypeError, ValueError):
-            sys.exit("usage: lifestage.py reviewed <project> <iid> <sha> <target>")
+            sys.exit("usage: lifestage.py reviewed <project> <iid> <sha> <target>, in the checkout after `git fetch origin <target>`")
         print(json.dumps({"reviewed": sys.argv[4]}))
         return
     args = [a for a in sys.argv[1:] if not a.startswith("--")]

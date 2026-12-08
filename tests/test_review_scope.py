@@ -43,7 +43,7 @@ git("init", "-q", "--bare", "-b", "main", at=bare)
 git("init", "-qb", "main")
 git("remote", "add", "origin", bare)
 commit("base.txt", "base")
-commit("value.txt", "base value")
+c0 = commit("value.txt", "base value")
 git("push", "-q", "origin", "main")
 git("fetch", "-q", "origin")
 git("clone", "-q", bare, up)
@@ -51,19 +51,19 @@ git("checkout", "-qb", "feat")
 r1 = commit("feature.txt", "feature")
 
 # first round, or nothing on record: the whole diff
-assert "whole diff" in lifestage.review_scope(repo, "main", r1, None)
-lifestage.reviewed_save("octo/app", 1, r1, "main")
+assert "whole diff" in lifestage.review_scope("main", r1, None)
+lifestage.reviewed_save("octo/app", 1, r1, "main", repo)
 rec = lifestage.record("reviewed", {"name": "octo/app#1"})
-assert rec["sha"] == r1 and rec["target"] == "main", rec
-# the round's own head again (its findings may be lost), another target, or a commit this checkout lacks: the whole diff
-assert "whole diff" in lifestage.review_scope(repo, "main", r1, rec)
-assert "whole diff" in lifestage.review_scope(repo, "main", r1, {"sha": r1[:12], "target": "main"})
+assert (rec["sha"], rec["target"], rec["base"]) == (r1, "main", c0), rec
+# the round's own head again (its findings may be lost), another target, or a record with no base: the whole diff
+assert "whole diff" in lifestage.review_scope("main", r1, rec)
+assert "whole diff" in lifestage.review_scope("main", r1, rec | {"sha": r1[:12]})
 r2 = commit("fix.txt", "fix")
-assert "whole diff" in lifestage.review_scope(repo, "release", r2, rec)
-assert "whole diff" in lifestage.review_scope(repo, "main", r2, {"sha": "deadbeef" * 5, "target": "main"})
+assert "whole diff" in lifestage.review_scope("release", r2, rec)
+assert "whole diff" in lifestage.review_scope("main", r2, {"sha": r1, "target": "main"})
 
 # a fix pushed on top: only the fix
-out = run(lifestage.review_scope(repo, "main", r2, rec))
+out = run(lifestage.review_scope("main", r2, rec))
 assert "fix.txt" in out and "feature.txt" not in out and "base.txt" not in out, out
 
 # main moves on and the branch is rebased onto it, with one more fix: main's change stays out of the scope
@@ -71,13 +71,14 @@ move_main("main-only.txt", "main moved")
 git("fetch", "-q", "origin")
 git("rebase", "-q", "origin/main")
 r3 = commit("fix2.txt", "second fix")
-out = run(lifestage.review_scope(repo, "main", r3, rec))
+out = run(lifestage.review_scope("main", r3, rec))
 assert "fix2.txt" in out and "fix.txt" in out and "main-only.txt" not in out and "feature.txt" not in out, out
 
-# validation: a sha, an iid, a project and a target, or nothing is recorded
-for bad in (("octo/app", 1, "HEAD", "main"), ("octo/app", "x", r1, "main"), ("", 1, r1, "main"), ("octo/app", 1, r1, "")):
+# validation: a sha, an iid, a project and a target with an origin ref in this checkout, or nothing is recorded
+for bad in (("octo/app", 1, "HEAD", "main"), ("octo/app", "x", r1, "main"), ("", 1, r1, "main"), ("octo/app", 1, r1, ""),
+            ("octo/app", 1, r1, "gone")):
     try:
-        lifestage.reviewed_save(*bad)
+        lifestage.reviewed_save(*bad, repo)
         raise AssertionError(bad)
     except ValueError:
         pass
@@ -93,12 +94,14 @@ b = orchestrate.brief(r, ws_state.blank("rv"))
 assert f'git merge-tree --write-tree {r1} "$(git merge-base origin/main {r3})"' in b and f"reviewed octo/app 1 {r3} main" in b, b
 b = orchestrate.brief(r | {"next": r["next"] | {"step": "ci_green"}}, ws_state.blank("rv"))
 assert "Review scope" not in b  # only the `reviewed` step
-# the record command the brief hands the agent, run as it is: the next round narrows from the head it recorded
+# the record command the brief hands the agent, run as it is from the worktree: the next round narrows from the head it recorded
 lifestage._file("reviewed", "octo/app#1").unlink()
-rec_cmd = orchestrate.brief(r, ws_state.blank("rv")).split("record the head they read: `")[1].split("`")[0]
-subprocess.run(rec_cmd, shell=True, check=True, capture_output=True, env=os.environ)  # noqa: S602 - the brief's own command line
 r4 = commit("value.txt", "feature value")
-subprocess.run(rec_cmd.replace(r3, r4), shell=True, check=True, capture_output=True, env=os.environ)  # noqa: S602 - a round read r4
+b = orchestrate.brief(r | {"mr": r["mr"] | {"sha": r4}}, ws_state.blank("rv"))
+rec_cmd = b.split("record the head they read, not the one you pushed, from this worktree: `")[1].split("`")[0]
+subprocess.run(rec_cmd, shell=True, cwd=repo, check=True, capture_output=True, env=os.environ)  # noqa: S602 - the brief's own command line
+base = lifestage.record("reviewed", {"name": "octo/app#1"})["base"]
+assert base == git("rev-parse", "origin/main") != c0, base
 
 # main edits the same line, and the author merges it in elsewhere, resolving the conflict to text in neither parent; this
 # checkout fetches only the branch, so origin/main is stale when the brief is written
@@ -127,8 +130,9 @@ assert "RESOLVED BY HAND" in out and "main-only2.txt" not in out and "feature.tx
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prompts", "review.md")) as fh:
     text = re.sub(r"\{(\w+)\}", lambda m: {"last_review_sha": r4, "sha": r5, "target": "main"}.get(m[1], m[0]), fh.read())
 prompt_cmd = re.search(r"addressed: (git diff \"\$\(.+?\)\" \S+) \(", text)[1]
-assert prompt_cmd == cmd, (prompt_cmd, cmd)
+assert cmd.endswith(" && " + prompt_cmd), (prompt_cmd, cmd)
 assert sh(prompt_cmd) == out
+assert f"If {r4} is {r5} (nothing pushed since)" in text  # the same head reads empty, so the prompt sends it to the whole diff
 
 # when a git step fails (the last head force-pushed away, no origin/<target>, the head not fetched) the command errors,
 # never exits 0 with an empty diff, nor the working tree's diff when the checkout is dirty
@@ -139,6 +143,13 @@ for broken in (cmd.replace(r4, "deadbeef" * 5), cmd.replace("origin/main", "orig
     p = subprocess.run(broken, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the scope command, broken
     assert p.returncode and "uncommitted" not in p.stdout, (broken, p.returncode, p.stdout)
 git("rm", "-qf", "dirty.txt")
+
+# the target rewritten under the last round (a stacked parent force-pushed back): its old commits come back into the PR
+# unreviewed, so the command fails rather than hide them
+git("push", "-qf", "origin", f"{c0}:main")
+git("fetch", "-q", "origin")
+p = subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the brief's command after a rewind
+assert p.returncode and not p.stdout, (p.returncode, p.stdout)
 
 lifestage._file("reviewed", "octo/app#1").unlink()
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))
