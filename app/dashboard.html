@@ -5588,7 +5588,8 @@ window.mc = {
     st.sending = false;
     const nt = ui.answerNote && ui.answerNote.name === r.name ? ui.answerNote : null;
     if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
-    const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering);  // moved on: the sheet's top line says it
+    const shownInline = ui.answering === r.name || ui.page?.name === r.name || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
+      || (ui.view === "fullsend" && !ui.page && ui.fsSel === r.name);  // Full send's log shows its answer box and the error in it
     if (r.error) { delete ui.dq.done["w:" + r.name]; if (!ui.acting[r.name] && !shownInline) note("The answer didn't send", String(r.error), true) }
     acted(r.name, r.error, null, shownInline);  // the sheet or page shows its own error
     if (r.error) { st.err = r.error; st.failed = !!st.pend && !!st.resp && st.resp.kind === "menu" }  // failed: a chat message over a picker, which may be gone now

@@ -1574,7 +1574,7 @@ test("full send: its agent's question shows in the row with no last words, and i
   assert.deepEqual(await page.$$eval(".fslog .fsans .aopts button", es => es.map(e => /Light|Dark/.exec(e.textContent)?.[0])), ["Light", "Dark"]);
   assert.match(await page.textContent(".fslog .fsans .aq"), /Which colour theme/);
   assert.equal(await page.locator(".fslog .fsask").count(), 0, "the question shows twice");
-  await page.click("#fsans-plan-c");  // Answer still opens the sheet: then it's the one box, never two with the same ids
+  await page.evaluate(() => openAnswer("plan-c"));  // the sheet (from its hex, the list or the queue; the row's Answer goes to the Basement, #438) is then the one box, never two with the same ids
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
 });
 test("full send: a click is a pick, typed words aren't; a failed send keeps its error, and the sheet on another workspace is the one box", async page => {
@@ -1589,6 +1589,7 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   await page.evaluate(() => mc.answered({name: "plan-c", error: "its agent isn't showing that menu any more; answer it in words"}));
   await page.evaluate(() => mc.update(ui.raw));  // a later render
   assert.match(await page.textContent(".fslog .fsans .ast.err"), /isn't showing that menu/, "the failed send's error was wiped");
+  assert.equal(await page.locator(".toast").count(), 0, "the log's inline error came again as a toast");
   assert.equal((await posts(page, "ask")).length, asks, "a failed answer refetched the question (the user's picks gone with it)");
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now
   await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter");
@@ -1596,7 +1597,7 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   const s2 = JSON.parse(JSON.stringify(s));  // plan-a's agent asks too: the sheet opens on it while plan-c stays selected
   Object.assign(s2.pucks[0], {state: "needs", full_send: true, full_send_since: s2.pucks[2].full_send_since, agent: {...s2.pucks[0].agent, state: "waiting", last: "Ship it now?"}});
   await page.evaluate(s => mc.update(s), s2);
-  await page.click("#fsans-plan-a");
+  await page.evaluate(() => openAnswer("plan-a"));  // the row's Answer goes to the Basement (#438): the sheet opens from its hex, the list or the queue
   assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
   assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
