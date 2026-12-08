@@ -1642,7 +1642,17 @@ def turn(session):
     (System One when set up, else the patterns). The page asks once the agent's spinner has stayed gone a few seconds, so its
     "Finished" means finished, not a question in prose, a loop, a usage limit or a logout."""
     import ade_basement  # here: its tmux socket is the app's (GREENLIGHT_TMUX_SOCKET)
-    lines = ade_basement.tmux("capture-pane", "-p", "-e", "-t", f"={session}:").splitlines()  # -e: a dim prompt suggestion isn't a draft
+    try:
+        raw = ade_basement.tmux("capture-pane", "-p", "-e", "-t", f"={session}:")  # -e: a dim prompt suggestion isn't a draft
+    except RuntimeError as e:
+        if not ade_basement.is_target_gone(e):
+            raise
+        raw = ""
+    if not raw:  # pane/session closed mid-read or tmux server exited
+        with diag.span("turn") as sp:
+            sp["provider"], sp["state"] = "local", "gone"
+        return {"state": "gone", "prob": 1.0}
+    lines = raw.splitlines()
     agent_label = "Claude Code"
     try:
         meta = ade_basement.tmux("display-message", "-p", "-t", f"={session}:", "#{pane_title}\t#{pane_current_command}").strip()

@@ -147,7 +147,10 @@ def list_panes(workspace: str = "", home: Path | str | None = None) -> list[dict
             state: str | None = osc_mapped
         elif detected:
             needs_tail = detected != "claude" or not ("⠀" <= p["title"][:1] <= "⣿")
-            state = ade_basement.state(p["title"], ade_basement.screen(p["handle"]) if needs_tail else None, cmd_name)
+            tail = ade_basement.screen(p["handle"]) if needs_tail else None
+            if needs_tail and tail is None:
+                continue
+            state = ade_basement.state(p["title"], tail, cmd_name)
         else:
             state = "shell" if osc.is_bare_shell(cmd_name) or not cmd_name else "working"
         out.append({
@@ -348,7 +351,10 @@ def _pane_live_state(handle: str, info: dict[str, str], home: Path) -> tuple[str
         return str(st_raw["state"]), st_raw
     detected = ade_basement.agent_type(info["title"], cmd_name)
     if detected:
-        st = ade_basement.state(info["title"], ade_basement.screen(handle), cmd_name)
+        tail = ade_basement.screen(handle)
+        if tail is None:
+            return "missing", None
+        st = ade_basement.state(info["title"], tail, cmd_name)
         return st or "done", None
     return ("idle" if osc.is_bare_shell(cmd_name) or not cmd_name else "working"), None
 
@@ -381,7 +387,12 @@ def wait_pane(
             return {"matched": False, "reason": "missing", "state": "missing"}
         assert info is not None
         if want == "pattern" and rx is not None:
-            cap = ade_basement.tmux("capture-pane", "-p", "-J", "-t", handle, "-S", "-120")
+            try:
+                cap = ade_basement.tmux("capture-pane", "-p", "-J", "-t", handle, "-S", "-120")
+            except RuntimeError as e:
+                if ade_basement.is_target_gone(e):
+                    return {"matched": False, "reason": "missing", "state": "missing"}
+                raise
             if rx.search(cap):
                 return {"matched": True, "reason": "pattern", "state": "matched", "session": info["session"], "text": cap}
             time.sleep(max(0.05, interval))
@@ -391,6 +402,8 @@ def wait_pane(
             time.sleep(max(0.05, interval))
             continue
         cur_state, st_raw = _pane_live_state(handle, info, resolved_home)
+        if cur_state == "missing":
+            return {"matched": False, "reason": "missing", "state": "missing"}
         last_state = cur_state
         if want in ("done", "idle") and cur_state in ("done", "idle"):
             return {"matched": True, "reason": want, "state": cur_state, "session": info["session"]}

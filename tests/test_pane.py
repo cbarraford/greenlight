@@ -218,10 +218,37 @@ def test_wait_for_rc_completion_and_timeout():
         assert r3["exit_code"] is None and r3["timed_out"] is False and r3["exited"] is True
 
 
+def test_vanished_pane_mid_read():
+    """A pane that closes between panes() and capture-pane is skipped in list_panes() and reported missing in wait_pane()."""
+    with tempfile.TemporaryDirectory(prefix="gl-pane-gone-") as td:
+        home = Path(td)
+        fake_panes = [
+            {"handle": "%1", "session": "mc-gone", "cwd": "/tmp", "title": "✳ Done", "at": "1700000000", "cmd": "claude"},
+            {"handle": "%2", "session": "mc-live", "cwd": "/tmp", "title": "⠋ Working", "at": "1700000001", "cmd": "claude"},
+        ]
+
+        def gone_tmux(*args: str) -> str:
+            if args[:1] == ("capture-pane",):
+                raise ade_basement.TargetGone("tmux capture-pane: can't find pane: %1")
+            return ""
+
+        with (
+            mock.patch.object(ade_basement, "panes", return_value=fake_panes),
+            mock.patch.object(ade_basement, "tmux", side_effect=gone_tmux),
+        ):
+            rows = pane.list_panes(home=home)
+            assert [r["session"] for r in rows] == ["mc-live"]
+            wdone = pane.wait_pane("mc-gone", want="done", timeout=1, interval=0.05, home=home)
+            assert wdone == {"matched": False, "reason": "missing", "state": "missing"}
+            wpat = pane.wait_pane("mc-gone", want="pattern", pattern="ok", timeout=1, interval=0.05, home=home)
+            assert wpat == {"matched": False, "reason": "missing", "state": "missing"}
+
+
 if __name__ == "__main__":
     test_events_enqueue_and_drain()
     test_list_panes_and_osc7501()
     test_split_send_capture_and_wait()
     test_status_and_skill_cli()
     test_wait_for_rc_completion_and_timeout()
+    test_vanished_pane_mid_read()
     print("ok  test_pane.py")

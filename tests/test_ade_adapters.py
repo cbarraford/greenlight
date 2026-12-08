@@ -1082,3 +1082,106 @@ def test_question_over_background_shells_keeps_its_answer_through_the_dashboard(
         puck = next(p for p in dash.snapshot()["pucks"] if p["name"] == "widgets-fix")
         assert puck["agent"]["state"] == "working"  # the scan's question is answered: no hold over a real turn
         assert dash.answer("widgets-fix", "again") == {"error": "its agent isn't waiting on you any more"}
+
+
+def test_basement_tmux_target_gone_classification():
+    """Missing pane/session/window on READS raises TargetGone (a RuntimeError subclass); other errors stay plain RuntimeError."""
+    for stderr in ("can't find pane: %99", "can't find session: mc-gone", "can't find window: 3", "session not found: mc-gone"):
+        err = subprocess.CompletedProcess(["tmux"], 1, stdout="", stderr=stderr)
+        with mock.patch.object(ade_basement.subprocess, "run", return_value=err):
+            with pytest.raises(ade_basement.TargetGone):
+                ade_basement.tmux("capture-pane", "-p", "-t", "%99")
+            assert ade_basement.screen("%99") is None
+            with pytest.raises(RuntimeError) as exc_info:
+                ade_basement.tmux("send-keys", "-t", "%99", "hi")
+            assert type(exc_info.value) is RuntimeError
+    bad = subprocess.CompletedProcess(["tmux"], 1, stdout="", stderr="unknown flag -Z")
+    with mock.patch.object(ade_basement.subprocess, "run", return_value=bad):
+        with pytest.raises(RuntimeError) as exc_info:
+            ade_basement.screen("%99")
+        assert not isinstance(exc_info.value, ade_basement.TargetGone)
+
+
+def test_basement_vanished_pane_mid_scan_and_turn_real_tmux(tmp_path):
+    """Real tmux socket: a pane/session closed between list-panes and capture-pane never crashes screen(),
+    _pane_agent(), worktrees(), pane_states(), or dash.turn() — it is omitted/gone while live panes survive."""
+    import io
+    import secrets
+    import shutil
+    import sys
+
+    import dash
+    import decide
+    import osc
+
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        pytest.skip("tmux not installed")
+    sock = f"gl-test-vanished-{os.getpid()}-{secrets.token_hex(4)}"
+    wt = tmp_path / "feat-vanish"
+    wt.mkdir()
+    wt_s = str(wt)
+
+    def run_tmux(*args):
+        return subprocess.run([tmux_bin, "-L", sock, *args], capture_output=True, text=True, timeout=10)
+
+    try:
+        assert run_tmux("new-session", "-d", "-s", "mc-live", "-c", wt_s, "sleep", "30").returncode == 0
+        assert run_tmux("new-session", "-d", "-s", "mc-dead", "-c", wt_s, "sleep", "30").returncode == 0
+        live_id = run_tmux("display-message", "-p", "-t", "=mc-live:", "#{pane_id}").stdout.strip()
+        dead_id = run_tmux("display-message", "-p", "-t", "=mc-dead:", "#{pane_id}").stdout.strip()
+        assert live_id and dead_id
+
+        # Simulate list-panes having seen both panes right before mc-dead closed (with a stale OSC sidecar on mc-dead)
+        osc.save_session_state("mc-dead", {"status": {"state": "done", "app": "claude"}}, home=tmp_path)
+        stale_panes = [
+            {"handle": dead_id, "session": "mc-dead", "cwd": wt_s, "title": "✳ Done", "at": "1700000010", "cmd": "claude", "created": "1700000000"},
+            {"handle": live_id, "session": "mc-live", "cwd": wt_s, "title": "⠋ Working", "at": "1700000005", "cmd": "claude", "created": "1700000000"},
+        ]
+        assert run_tmux("kill-session", "-t", "=mc-dead").returncode == 0
+
+        with (
+            mock.patch.object(ade_basement, "TMUX_SOCKET", sock),
+            mock.patch.object(ade_basement, "HOME", tmp_path),
+            mock.patch.object(ade_basement, "REPOS", tmp_path / "repos.json"),
+            mock.patch.object(ade_basement, "STARTS", tmp_path / "work-starts.json"),
+            mock.patch.object(ade_basement, "RUN_STARTS", tmp_path / "run-starts.json"),
+            mock.patch("ade_common.GOALS", tmp_path / "goals.json"),
+            mock.patch("importers.first_run"),
+            mock.patch.object(ade_basement, "panes", return_value=stale_panes),
+            mock.patch.object(ade_basement, "git", return_value=f"worktree {wt_s}\n"),
+            mock.patch.object(ade_basement, "git_info", side_effect=_fake_git_info),
+            mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+        ):
+            assert ade_basement.screen(dead_id) is None
+            assert isinstance(ade_basement.screen(live_id), list)
+            with pytest.raises(ade_basement.TargetGone):
+                ade_basement.read(dead_id, 60)
+            assert ade_basement._pane_agent(stale_panes[0], wt_s) == (None, None, None, False)
+
+            wts = ade_basement.worktrees()
+            assert len(wts) == 1
+            assert [a["session"] for a in wts[0]["agents"]] == ["mc-live"]
+            assert wts[0]["lastOutputAt"] == 1700000005 * 1000
+
+            ps = ade_basement.pane_states()
+            assert "mc-dead" not in ps and ps["mc-live"]["state"] == "working"
+
+            # Basement turn check on the vanished session returns gone without dash_error
+            with mock.patch.object(decide, "choice", return_value={"provider": "local", "confidence": 0, "choice": "", "probs": {}}):
+                assert dash.turn("mc-dead") == {"state": "gone", "prob": 1.0}
+                assert dash.turn("mc-live")["state"] == "finished"
+
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["dash.py", "turn", "mc-dead"]), \
+                 mock.patch.object(sys, "stdout", buf), \
+                 mock.patch.object(dash, "oops") as m_oops:
+                dash.main()
+            assert json.loads(buf.getvalue()) == {"session": "mc-dead", "state": "gone", "prob": 1.0}
+            assert m_oops.call_count == 0
+
+            # Closing the last session shuts down the tmux server (no server running): turn() still reports gone cleanly
+            assert run_tmux("kill-session", "-t", "=mc-live").returncode == 0
+            assert dash.turn("mc-live") == {"state": "gone", "prob": 1.0}
+    finally:
+        run_tmux("kill-server")

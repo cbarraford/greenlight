@@ -47,6 +47,16 @@ TMUX_SOCKET = os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight"
 
 
 READS = ("list-panes", "capture-pane", "display-message")
+_TARGET_GONE_RE = re.compile(r"can't find (?:pane|session|window)\b|session not found\b", re.I)
+
+
+class TargetGone(RuntimeError):
+    """Raised when a targeted tmux pane, window, or session closed before a read ran."""
+
+
+def is_target_gone(exc):
+    """True when exc is a tmux read failure for a pane, window, or session that vanished."""
+    return isinstance(exc, TargetGone) or bool(_TARGET_GONE_RE.search(str(exc)))
 
 
 def tmux_bin():
@@ -80,7 +90,10 @@ def tmux(*args):
         gone = ("no server running", "error connecting", "server exited unexpectedly")  # the last: a read racing its death
         if args and args[0] in READS and any(g in p.stderr for g in gone):
             return ""
-        raise RuntimeError(f"tmux {args[0]}: {p.stderr.strip()[:300]}")
+        msg = f"tmux {args[0]}: {p.stderr.strip()[:300]}"
+        if args and args[0] in READS and _TARGET_GONE_RE.search(p.stderr):
+            raise TargetGone(msg)
+        raise RuntimeError(msg)
     return p.stdout
 
 
@@ -296,7 +309,14 @@ def state(title, tail=None, cmd="", _ask_checked=False):
 
 
 def screen(handle):
-    return [x for x in tmux("capture-pane", "-p", "-t", handle).splitlines() if x.strip()]
+    """Non-blank lines of a Basement pane's screen, or None if the pane or session vanished before capture."""
+    try:
+        out = tmux("capture-pane", "-p", "-t", handle)
+    except RuntimeError as e:
+        if is_target_gone(e):
+            return None
+        raise
+    return [x for x in out.splitlines() if x.strip()]
 
 
 _STATE_PRIO = {"done": 0, "working": 1, "waiting": 2}
@@ -329,7 +349,9 @@ def pane_states():
         _KIDS = (0.0, {})
     for p in panes():
         owner = _owner_of(p["cwd"], rec_paths) if rec_paths else None
-        detected, det_s, _ask, shells = _pane_agent(p, owner, recs, now_ms)
+        detected, det_s, _ask, shells, gone = _pane_agent_status(p, owner, recs, now_ms)
+        if gone:
+            continue
         osc_st, osc_app, osc_raw = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
         kind = detected or osc_app
         s = osc_st or det_s
@@ -669,9 +691,13 @@ def worktrees():
     seen_runs: dict[str, tuple[str, int, list[dict]]] = {}
     for path in dict.fromkeys(paths):
         mine = owned.get(path, [])
+        live_mine = []
         ags = []
         for p in mine:
-            detected, det_s, ask, shells = _pane_agent(p, path, recs, now_ms)
+            detected, det_s, ask, shells, gone = _pane_agent_status(p, path, recs, now_ms)
+            if gone:
+                continue
+            live_mine.append(p)
             osc_st, osc_app, _ = _osc_status_for(p.get("session", ""), osc_states, cmd=p.get("cmd", ""), detected_agent=detected)
             # Never promote a bare interactive shell into worktrees()["agents"] via a stale/spoofed OSC 7501 sidecar
             kind = detected or (osc_app if osc_app in ("claude", "codex", "agy", "gemini", "opencode", "pi") else None)
@@ -699,7 +725,7 @@ def worktrees():
                         "stateStartedAt": ext_start, "runStartedAt": ext_start if ext_state == "working" else None})
         out.append({**git_info(path), "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
-                    "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in mine), default=None)})
+                    "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
     _sync_starts(before, working)
     _sync_run_starts(run_before, seen_runs, now_ms)
     with contextlib.suppress(OSError):
@@ -776,29 +802,36 @@ def _pane_kind(p, owner=None, recs=None, now_ms=None):
     return None
 
 
-def _pane_agent(p, owner=None, recs=None, now_ms=None):
-    """Identify (kind, state, prompt, shells) for a Basement tmux pane, falling back to last_agent for starting or wrapped
-    harnesses; prompt: the known prompt it's stopped on (ade_common.prompt_ask), else None; shells: its turn ended and
-    only its own background shells keep it working (quiet, so cleanup's busy-terminal check misses it)."""
+def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
+    """Identify (kind, state, prompt, shells, gone) for a Basement tmux pane; gone is True when the pane closed mid-read."""
     title, cmd = p["title"], p.get("cmd", "")
     direct = agent_type(title, cmd)
     rec = _pane_rec(p, owner, recs)
     fresh_rec = _is_fresh_rec(rec, now_ms)
     kind = direct or _pane_kind(p, owner, recs, now_ms)
     if not kind:
-        return None, None, None, False
+        return None, None, None, False, False
     if not direct and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ()):
-        return kind, "working", None, False
+        return kind, "working", None, False, False
     needs_tail = kind != "claude" or not ("⠀" <= title[:1] <= "⣿")
     tail = screen(p["handle"]) if needs_tail else None
+    if needs_tail and tail is None:
+        return None, None, None, False, True
     if ask := prompt_ask(tail or []):
-        return kind, "waiting", ask, False
+        return kind, "waiting", ask, False, False
     s, shells = _state(title, tail, kind, _ask_checked=True)
     if s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()):
         s = "working"
     if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
         s, shells = "working", True
-    return kind, s, None, shells
+    return kind, s, None, shells, False
+
+
+def _pane_agent(p, owner=None, recs=None, now_ms=None):
+    """Identify (kind, state, prompt, shells) for a Basement tmux pane, falling back to last_agent for starting or wrapped
+    harnesses; prompt: the known prompt it's stopped on (ade_common.prompt_ask), else None; shells: its turn ended and
+    only its own background shells keep it working (quiet, so cleanup's busy-terminal check misses it)."""
+    return _pane_agent_status(p, owner, recs, now_ms)[:4]
 
 
 _SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"  # Claude runs each Bash call as `zsh -c source ~/.claude/shell-snapshots/snapshot-… && eval '…'`
