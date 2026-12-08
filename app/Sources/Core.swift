@@ -79,6 +79,9 @@ final class Core: ObservableObject {
         try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)
     }
     static let approvalTTL: TimeInterval = 3600  // matches chat.py APPROVAL_TTL
+    /// A reply's choices still open in this chat, asked since you last did anything here: the chat is already asking you,
+    /// so the idle check-in doesn't ask the same thing again. One asked before your last action doesn't hold it.
+    var hasOpenChatQuestion: Bool { openChatQuestion.map { $0.ts > lastActive } ?? false }
     var hasPendingApproval: Bool {
         let now = Date()
         return msgs.contains { $0.decided == nil && !$0.approvals.isEmpty && ($0.approvalsAt.map { now.timeIntervalSince($0) < Self.approvalTTL } ?? true) }
@@ -702,6 +705,8 @@ final class Core: ObservableObject {
     var isClaude: Bool { harnessOf(model) == "claude" }
     var supportsEffort: Bool { modelSupportsEffort(model) }
     var waiting: [Question] { questions.filter { $0.answer == nil } }
+    /// This chat's open question: the newest reply with choices on the chat's host (answer() closes all of them at once).
+    var openChatQuestion: Question? { waiting.last { !$0.ping && sameHost($0.host ?? chatHost, chatHost) } }
     /// The waiting pings that name workspaces, for the dashboard (mc.bell's third argument).
     var asked: [[String: Any]] {
         waiting.compactMap { q in
@@ -952,7 +957,7 @@ final class Core: ObservableObject {
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
-        let q = t.isEmpty ? nil : waiting.last(where: { !$0.ping && sameHost($0.host ?? chatHost, chatHost) })  // typing answers this chat's open question
+        let q = t.isEmpty ? nil : openChatQuestion  // typing answers this chat's open question
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
@@ -1083,17 +1088,19 @@ final class Core: ObservableObject {
     @Published var checkInMins = ud.object(forKey: "checkInMins") as? Int ?? 30 { didSet { ud.set(checkInMins, forKey: "checkInMins") } }
     var lastActive = Date(), checkedIn = false
     func active() { lastActive = Date(); checkedIn = false; if session > 0 { delegate.greenlight.active() } }  // the check-in is the main chat's
+    /// Something else already has the chat (a turn, a Clear, queued messages, an approval or its own open question): hold the check-in.
+    var checkInHeld: Bool { run != nil || clearing != 0 || !queue.isEmpty || hasPendingApproval || hasOpenChatQuestion }
     func checkIn() {
         expireStaleApprovals()
         let atMac = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!) < 120
-        guard checkInMins > 0, !checkedIn, run == nil, clearing == 0, queue.isEmpty, !hasPendingApproval, atMac, Date().timeIntervalSince(lastActive) > Double(checkInMins * 60) else { return }
+        guard checkInMins > 0, !checkedIn, !checkInHeld, atMac, Date().timeIntervalSince(lastActive) > Double(checkInMins * 60) else { return }
         checkedIn = true
         let activityAt = lastActive
         gate("check-in", text: "Idle check-in after \(checkInMins) minutes without Greenlight activity; ask what workspace to work on next") { [weak self] ok in
             guard let self, ok, self.checkedIn, self.lastActive == activityAt, self.checkInMins > 0,
                   Date().timeIntervalSince(self.lastActive) > Double(self.checkInMins * 60) else { return }
             self.expireStaleApprovals()
-            guard self.run == nil, self.clearing == 0, self.queue.isEmpty, !self.hasPendingApproval else {
+            guard !self.checkInHeld else {
                 self.checkedIn = false  // the timer can retry after the competing work finishes
                 return
             }
