@@ -279,9 +279,19 @@ def l1_ways_down(ui, a, ws, on_a):
     via("the palette's Return over it", jump("ws", "fix-auth", "ws:"), at_ws)
     via("the palette's ⌘Return over it", jump("ws", "fix-auth", "ws:", command=True), at_ws)
     via("the palette's Go to Basement over it", jump("action", "Basement (Terminal)", "appAct:goBasement"), "Boolean(window.term)")
+
+    def main_chief():  # the main Chief's [console:] lands while you're downstairs from L1 a (a walk-through's next step, a voice turn)
+        assert ui.action("floorBar", window=target, to="basement")["ok"]
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="down from L1 a")
+        metrics = str(ui.root / "worktrees" / "add-metrics")
+        assert ui.action("openWorkspace", path=metrics)["ok"]
+        ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(metrics)}", timeout=15)
+        assert ui.action("sendChat", text="uitest-l1-console where now")["ok"]  # the main Center is closed: no composer to type in
+    via("the main Chief's [console:] with the main Center closed", main_chief, "cur.focus.session === 'mc-uitest-dq'")
     assert ui.action("floor", to="center")["ok"]
     wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the main Center back up")
-    print(f"ok  L1 {a}'s Chief [console:], voice stage link and palette (Return, ⌘Return, Go to Basement) go down from it and come back up to it")
+    print(f"ok  L1 {a}'s Chief [console:], voice stage link and palette (Return, ⌘Return, Go to Basement) go down from it and come back up to it;"
+          " so does a trip on which the main Chief's [console:] lands")
 
 
 def main():

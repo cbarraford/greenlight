@@ -3164,7 +3164,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// that one), nil when no Center asked (the Basement itself, a banner).
     func down(from c: NSWindow?) {
         if let c, c !== window { downFromL1 = c; return basement(from: c) }
-        upstairs ? ride(up: false) : basement(from: c)
+        upstairs ? ride(up: false) : basement(from: c?.isVisible == true ? c : nil)  // a hidden main Center (its Chief's walk-through, a voice turn) leaves nothing: a second Center's return stays
     }
     /// A plain switch down (⌘⇧T, the orb, the floor bar, the glance, the palette): the Basement shows the tab of the workspace
     /// Center's keys act on (its page or the ring), if it has one there; never a new tab (term.follow). `web`: the Center it leaves.
