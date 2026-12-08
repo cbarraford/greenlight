@@ -70,9 +70,9 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   assert.equal((await active(page)).name, "billing", "a refresh without focus lost the ring");
   assert.equal(await page.evaluate(() => [mc.ringPath("/w/nope"), mc.ringPath(""), mc.ringPath(null)].join()), "false,false,false");
   assert.equal((await active(page)).name, "billing", "an unknown path leaves the ring");
-  // the keys went to the chat composer or another window (the window's blur): a refresh never focus()es a hex, which would
-  // take the native keys back from the composer; the ring comes back once the page has them again (focus)
-  await page.evaluate(u => { dispatchEvent(new Event("blur")); mc.update(u) }, moved(SNAP, 3));
+  // the keys went to the chat composer (the app's keysLeft, at once) or another window (the window's blur, below): a refresh
+  // never focus()es a hex, which would take the native keys back from the composer; the ring comes back once the page has them again (focus)
+  await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP, 3));
   assert.notEqual((await active(page)).name, "billing", "a refresh with the keys in the composer focused the ringed hex");
   await page.evaluate(u => mc.update(u), moved(SNAP, 4));  // another refresh meanwhile keeps it waiting
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "the waiting ring isn't what the floor bar's way down follows");
@@ -102,6 +102,47 @@ test("floor handoff: mc.focus carries the ringed workspace's path; mc.ringPath r
   assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing", "an open page is the focus");
   assert.equal(await page.evaluate(() => mc.ringPath("/w/search-box")), false, "an open page stays");
   assert.equal(await page.evaluate(() => ui.page.name), "billing");
+});
+
+test("the Decision Queue and an answer sheet never refocus themselves on a refresh while the keys are in the composer; they get them back with the keys", async page => {
+  const inQ = () => page.evaluate(() => !!document.activeElement.closest("#dq"));
+  await page.evaluate(() => mc.queue()); assert.ok(await inQ(), "the queue didn't take the focus");
+  await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP, 2));  // focus() would take the native keys back from the composer
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a refresh refocused the queue with the keys in the composer");
+  await page.evaluate(u => mc.update(u), moved(SNAP, 3));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a second refresh refocused the queue");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  assert.ok(await inQ(), "the queue didn't get the focus back with the keys");
+  await page.evaluate(u => mc.update(u), moved(SNAP, 4)); assert.ok(await inQ(), "a refresh with the keys in the page lost the queue's focus");
+  await page.evaluate(() => { dqClose(); openAnswer("auth-login"); mc.asked({name: "auth-login", question: "Which one?", options: [{label: "Left"}, {label: "Right"}]}); document.getElementById("ahead").focus() });  // where an options sheet's keys wait
+  assert.equal((await active(page)).id, "ahead");
+  await page.evaluate(() => { keysLeft(); mc.asked({name: "auth-login", question: "Which other one?", options: [{label: "Up"}, {label: "Down"}]}) });  // a changed question: rebuilt
+  assert.ok(await page.$("text=Which other one?"), "the sheet wasn't rebuilt");
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a sheet rebuild refocused it with the keys in the composer");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  assert.equal((await active(page)).id, "ahead", "the sheet didn't get the focus back with the keys");
+});
+
+test("a refresh with the keys in the composer never focus()es the search field, a Full send row or a sheet's control; each gets them back with the keys", async page => {
+  const away = async (...us) => { await page.evaluate(us => { keysLeft(); us.forEach(u => mc.update(u)) }, us);  // two refreshes: the second sees the body, not the control
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a refresh focus()ed a control with the keys in the composer");
+    await page.evaluate(() => dispatchEvent(new Event("focus"))) };
+  await page.click("#q"); await page.keyboard.type("bil"); await page.evaluate(() => document.getElementById("q").setSelectionRange(1, 1));
+  await away(moved(SNAP, 2), moved(SNAP, 3));
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart]), ["q", "bil", 1], "the search field didn't get the keys back, caret and all");
+  await page.fill("#q", "");
+  const FS = {...SNAP, pucks: SNAP.pucks.map(p => ({...p, full_send: true, full_send_since: 1700000000}))};
+  await page.evaluate(u => mc.update(u), FS); await page.click("#bar .seg button[data-view=fullsend]"); await page.focus(".fsrow");
+  const row = (await active(page)).id; assert.ok(row.startsWith("fs-"), row);
+  await away(moved(FS, 4), moved(FS, 5));
+  assert.equal((await active(page)).id, row, "the Full send row didn't get the keys back");
+  await page.click("#bar .seg button:has-text('List')");
+  const TWO = {...SNAP, ts: 6, pucks: SNAP.pucks.map(p => p.name === "search-box" ? puck("search-box", "Search box", "needs", {repo: "search-web"}) : p)};
+  await page.evaluate(u => { mc.update(u); openAnswer("auth-login"); mc.asked({name: "auth-login", question: "Which one?", options: [{label: "Left"}, {label: "Right"}]}); document.getElementById("anext").focus() }, TWO);
+  await page.evaluate(() => { keysLeft(); for (const q of ["Which other one?", "And now?"]) mc.asked({name: "auth-login", question: q, options: [{label: "Up"}, {label: "Down"}]}) });  // rebuilt twice
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "a sheet rebuild focus()ed it with the keys in the composer");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  assert.equal((await active(page)).id, "anext", "a second rebuild lost the sheet control the keys left from");
 });
 
 test("j/k move a focus ring through the list and the hive; ↵ opens the page; Esc clears it; the ring survives a refresh", async page => {
