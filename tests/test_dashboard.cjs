@@ -1574,7 +1574,13 @@ test("full send: its agent's question shows in the row with no last words, and i
   assert.deepEqual(await page.$$eval(".fslog .fsans .aopts button", es => es.map(e => /Light|Dark/.exec(e.textContent)?.[0])), ["Light", "Dark"]);
   assert.match(await page.textContent(".fslog .fsans .aq"), /Which colour theme/);
   assert.equal(await page.locator(".fslog .fsask").count(), 0, "the question shows twice");
-  await page.evaluate(() => openAnswer("plan-c"));  // the sheet (from its hex, the list or the queue; the row's Answer goes to the Basement, #438) is then the one box, never two with the same ids
+  // A Full send row's Answer goes to the Basement (#438) and the list and hexes leave Chief's workspaces out: plan-c's sheet
+  // comes from a board workspace's (plan-a's), moved on with its Next
+  await page.click("#bar .seg button[data-view=list]");
+  await page.click('.lrow[data-name="plan-a"] .lbtn');
+  await page.click("#anext");
+  await page.evaluate(() => mc.paletteAction("view", "fullsend"));  // back to Full send from the palette (the sheet's scrim covers the bar)
+  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-c,plan-c,true", "the sheet didn't move on to plan-c over its log");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
 });
 test("full send: a click is a pick, typed words aren't; a failed send keeps its error, and the sheet on another workspace is the one box", async page => {
@@ -1594,15 +1600,17 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now
   await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "3"}, "typed words are no pick");
-  const s2 = JSON.parse(JSON.stringify(s));  // plan-a's agent asks too: the sheet opens on it while plan-c stays selected
-  Object.assign(s2.pucks[0], {state: "needs", full_send: true, full_send_since: s2.pucks[2].full_send_since, agent: {...s2.pucks[0].agent, state: "waiting", last: "Ship it now?"}});
-  await page.evaluate(s => mc.update(s), s2);
-  await page.evaluate(() => openAnswer("plan-a"));  // the row's Answer goes to the Basement (#438): the sheet opens from its hex, the list or the queue
-  assert.equal(await page.evaluate(() => ui.fsSel), "plan-c");
+  await page.click("#bar .seg button[data-view=list]");  // plan-a, a board workspace, asks too: its sheet opens from the list while plan-c stays selected
+  await page.click('.lrow[data-name="plan-a"] .lbtn');
+  await page.evaluate(() => mc.paletteAction("view", "fullsend"));  // back to Full send from the palette, plan-c's log still open under the sheet
+  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-a,plan-c,true");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
   assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
   await page.evaluate(() => mc.answered({name: "plan-c", error: "boom"}));  // plan-c's "3" fails under plan-a's sheet: its box isn't drawn
   assert.equal(await page.locator(".toast").count(), 1, "a failed answer under another workspace's sheet showed nowhere");
+  await page.evaluate(() => mc.asked({name: "plan-a", kind: "prompt", question: "Ship it now?", options: []}));
+  await page.click("#areply"); await page.keyboard.type("yes"); await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-a", text: "yes"}, "the sheet's typing reached another agent");
 });
 test("full send: a failed answer from the log toasts when the log can't show it (folded, or its agent stopped asking)", async page => {
   const s = fsSnap();
