@@ -1883,6 +1883,8 @@ test("workspace card: a trees poll redraws its agent's pill, buttons and held mo
   assert.deepEqual(await page.evaluate(() => [document.activeElement.tagName, document.activeElement.value]), ["TEXTAREA", "half a goal"]);
   assert.equal(await page.$eval("#card .rvp", d => d.hidden), false, "the prompt stays shown");
   await page.keyboard.press("Escape");
+  await poll({agent: "working", goal: "Set elsewhere"});
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /Set elsewhere/, "not editing: a goal set elsewhere shows");
   await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Hide the prompt')");
   assert.equal(await page.$eval("#card .rvp", d => d.hidden), true, "the redrawn menu drives the preview on screen");
   // it waits on you with a terminal open: Answer becomes the primary
@@ -1906,6 +1908,35 @@ test("workspace card: a trees poll redraws its agent's pill, buttons and held mo
   await page.evaluate(t => term.workspaces({trees: [t], agents: ["codex"]}), tree({agent: "done"}));
   assert.equal(await page.$eval("#card .acts > :nth-child(2)", b => b.textContent.trim()), "Codex");
   assert.ok(await page.$("#card .acts > :nth-child(2) [data-icon=openai]"), "and its mark");
+});
+test("workspace card: after any trees poll the open card matches a fresh reopen: a stuck step, moves that come or go, CI (#363)", async page => {
+  const mv = (kind, n) => ({kind, n, prompt: "fix " + kind, own: false, repo: "greenlight"}), stuck = {stuck: true, reason: "Failed 2× on this step"};
+  const mr = pipeline => ({ref: "!60", state: "opened", target_branch: "main", pipeline});
+  const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "fx", path: "/w/fx", branch: "fx", main: false, agent: "done", state: "needs", puck: "fx", mr: mr("running"), ...x});
+  const poll = x => page.evaluate(t => term.workspaces({trees: [t]}), tree(x));
+  const open = async () => { await page.locator(".ws", {hasText: "fx"}).first().click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
+  const html = () => page.$eval("#card", c => [...c.children].map(n => n.outerHTML).join("\n"));
+  await page.evaluate(() => term.suggest({name: "fx", label: "Next", prompt: "Do the next thing."}));
+  await poll({}); await open();
+  for (const x of [{agent: "working"}, {attempts: stuck}, {agent: "working", attempts: stuck}, {attempts: stuck}, {agent: "working"}, {},
+    {mr: mr("failed"), moves: [mv("ci"), mv("threads", 2)]}, {mr: mr("running"), moves: [mv("threads", 2)]}, {mr: mr("success"), moves: [mv("threads", 3), mv("ci")]},
+    {agent: "working", moves: [mv("threads", 3), mv("ci")]}, {moves: [mv("ci")]}, {}]) {
+    await poll(x); const live = await html();
+    await page.keyboard.press("Escape"); await open();
+    assert.equal(live, await html(), "after a poll to " + JSON.stringify(x));
+  }
+  // focus on the next step when the agent starts goes to the card; on an Also button it follows the redrawn one
+  await page.focus("#card .nx"); await poll({agent: "working"});
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "the disabled next step hands focus to the card");
+  await poll({moves: [mv("ci"), mv("threads", 2)]}); await page.keyboard.press("Escape"); await open();
+  await page.focus("#card .also button"); await poll({moves: [mv("ci"), mv("threads", 3)]});
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Resolve 3", "focus follows the Also button");
+  // a move's menu left open while a poll redraws the move closes, rather than toggling a preview that's gone
+  await page.click("#card .rv .mn"); assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await poll({agent: "working", moves: [mv("ci"), mv("threads", 3)]});
+  assert.equal(await page.$eval("#menu", m => m.hidden), true);
+  await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Show the prompt')");
+  assert.equal(await page.$eval("#card .rvp", d => d.hidden), false, "the redrawn move's menu shows its preview");
 });
 test("workspace card: Merge asks once more, then merges; the forge's refusal shows verbatim", async page => {
   const t = ok => ({trees: [{ade: "cmux", project: "octo/greenlight", name: "mg", path: "/w/mg", branch: "mg", main: false, agent: "done", state: "needs", puck: "mg",

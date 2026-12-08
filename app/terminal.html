@@ -1967,24 +1967,34 @@ function connSync(ws, force){
   if (old) old.replaceWith(...cb ? [cb] : []); else if (cb) acts.append(cb);
   if (had) (cb && !cb.disabled ? cb : c).focus();
 }
-// the open card's agent-state parts redrawn from a trees poll: the pill, Answer/Terminal, the default agent's
-// button and the moves its run holds back. Each is swapped only when it changed, so a quiet poll leaves the DOM and focus alone.
-// ponytail: a move that comes or goes (moves, a stuck count) waits for a reopen; only ones on both sides are redrawn
+// the open card redrawn from a trees poll (an agent that started or stopped, a move that came or went, CI): a fresh build off
+// screen, then each part keyed by its class swapped in only where it differs, so a quiet poll leaves the DOM and focus alone.
+// Kept: a goal you're editing, a Merge or Ready mid-click, and Connect (connSync); the actions row goes button by button
 function cardSync(ws){
   connSync(ws);
   const c = $("card"), w = !c.hidden && c.dataset.kind === "ws" && cardWs === ws && wsInfo(ws); if (!w?.ade) return;
-  const f = wsMenu({}, ws, w, el("div")), ae = document.activeElement, q = s => [c.querySelector(s), f.querySelector(s)];
-  const diff = ([a, b]) => a && b && a.outerHTML !== b.outerHTML;
-  const swap = ([a, b]) => {
-    if (!a || !b) return;
-    const had = a.contains(ae), k = had && (a === ae ? b : ae.classList[0] && b.querySelector("." + ae.classList[0]));
-    a.replaceWith(b); if (had) (k && !k.disabled ? k : c).focus();
+  const f = wsMenu({}, ws, w, el("div")), ae = document.activeElement;
+  const fv = f.querySelector(".rvp"), pv = c.querySelector(".rvp"); if (fv && pv) fv.hidden = pv.hidden;  // a shown prompt stays shown
+  const mv = n => [n.querySelector(":scope > .rv"), n.querySelector(":scope > .rvp")].map(x => x?.outerHTML).join(), pair = mv(c) !== mv(f);  // a move's menu toggles its own preview: both go together
+  drawNext(f.querySelector(".nx")); drawRec(f.querySelector(".rec"));
+  const gone = a => { if (a.matches(".rv")) $("menu").hidden = true; if (a.contains(ae)) c.focus() };  // its open menu would toggle the old preview
+  const swap = (a, b) => {  // focus follows by its place in the tree; a disabled or missing twin hands it to the card
+    const path = []; for (let n = ae; a.contains(n) && n !== a; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n));
+    const had = a.contains(ae); gone(a); a.replaceWith(b);
+    if (had) { const k = path.reduce((n, i) => n?.children[i], b); (k && !k.disabled ? k : c).focus() }
   };
-  const rv = q(".rv"), pv = q(".rvp"); if (pv[0] && pv[1]) pv[1].hidden = pv[0].hidden;  // a shown prompt stays shown
-  if (diff(rv) || diff(pv)) { swap(rv); swap(pv) }  // the move's menu toggles its own preview: both go together
-  [".hd", ".acts > :nth-child(1)", ".acts > :nth-child(2)", ".also"].map(q).forEach(x => diff(x) && swap(x));  // pairs first: a swap moves b out of f
-  const [nx, fx] = q(".nx");
-  if (nx && fx && nx.dataset.busy !== fx.dataset.busy) { if (fx.dataset.busy) nx.dataset.busy = fx.dataset.busy; else delete nx.dataset.busy; drawNext() }
+  const key = (n, seen) => { const k = n.classList[0] || n.tagName; return k + (seen[k] = (seen[k] || 0) + 1) };
+  const live = new Map(), sa = {}, sb = {}; let prev = null;
+  for (const a of [...c.children]) if (!a.matches("textarea, .hint")) live.set(key(a, sa), a);  // a goal being edited: left as it is
+  for (const b of [...f.children]) {
+    const k = key(b, sb), a = live.get(k); live.delete(k);
+    if (k === "goal1" && !a) prev = c.querySelector(":scope > .hint") || prev;  // mid-edit: your words stay
+    else if (a && (k === "acts1" || a.outerHTML === b.outerHTML && !(pair && a.matches(".rv, .rvp")) || a.matches(".mg") && a.className !== "mg")) prev = a;
+    else { if (a) swap(a, b); else prev ? prev.after(b) : c.prepend(b); prev = b }
+  }
+  live.forEach(a => { gone(a); a.remove() });
+  const A = c.querySelector(".acts").children, B = f.querySelector(".acts").children;
+  [0, 1, 2, 3].map(i => [A[i], B[i]]).forEach(([a, b]) => a && b && a.outerHTML !== b.outerHTML && swap(a, b));  // pairs first: a swap moves b out of f
 }
 // into: build the card off screen for cardSync, with none of opening's side effects (no info or suggest asked)
 function wsMenu(e, ws, w, into){
@@ -2020,7 +2030,7 @@ function wsMenu(e, ws, w, into){
   let g = goal(); c.append(g);
   if (tags.length) c.append(el("div", "tags", tags.join("")));
   const st = el("div", "st", stats(facts.get(ws))), mt = el("div", "meta", meta(w, facts.get(ws)));
-  const life = into ? [] : lifeEls(w), rec = life.filter(x => x.classList.contains("rec")), pr = el("div", "ports"); portsFill(pr, ws, facts.get(ws));
+  const life = lifeEls(w, !!into), rec = life.filter(x => x.classList.contains("rec")), pr = el("div", "ports"); portsFill(pr, ws, facts.get(ws));
   c.append(...rec);
   const acts = el("div", "acts");
   // waiting on you: the one primary goes to its agent to answer; otherwise it's a new default agent here
@@ -2102,11 +2112,11 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 let stepsOpen = store("stepsOpen") === "1";
 const stepName = k => STEP_DONE[k] || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
-function lifeEls(w){
+function lifeEls(w, quiet){  // quiet: cardSync's off-screen build asks for nothing
   const out = [];
   if (w.advice === null || w.advice) {  // "" or absent: not on you; null: no rule, the model writes it
     const r = el("div", "rec"); r.dataset.pk = w.puck || w.name; r.dataset.say = w.advice || ""; r.setAttribute("role", "note"); out.push(r);
-    if (w.advice === null && !sugg.has(r.dataset.pk) && /^[\w.@+/-]{1,200}$/.test(r.dataset.pk)) post({cmd: "suggest", name: r.dataset.pk});
+    if (!quiet && w.advice === null && !sugg.has(r.dataset.pk) && /^[\w.@+/-]{1,200}$/.test(r.dataset.pk)) post({cmd: "suggest", name: r.dataset.pk});
   }
   const st = w.steps || [], n = st.length; if (!n) return out;  // a goal-only tree has no lifecycle
   const i = w.state === "done" ? n : w.step_index ?? 0, after = st.indexOf("merge"), here = w.state === "done" ? "Done"  // the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the checklist says what each one is once done
@@ -2125,8 +2135,8 @@ function lifeEls(w){
   const box = el("div", "life"); box.append(bar, list); out.push(box);
   return out;
 }
-function drawRec(){  // the advice, or the suggestion's line once it lands; nothing if the model had none
-  const r = $("card").querySelector(".rec"); if (!r) return;
+function drawRec(r = $("card").querySelector(".rec")){  // the advice, or the suggestion's line once it lands; nothing if the model had none
+  if (!r) return;
   const s = sugg.get(r.dataset.pk), say = r.dataset.say || s?.advice;
   r.hidden = !say && !!s; r.classList.toggle("wait", !say);
   r.innerHTML = `<span class="lb">Recommended</span>${esc(say || "Working one out…")}`;
@@ -2194,8 +2204,8 @@ function mergeDone(o){
   box.className = "mg " + (o.error ? "no" : "ok");
   box.innerHTML = o.error ? `<b>Didn't merge</b><code>${esc(o.error)}</code>` : I.merge + `<span><b>Merged ${esc(o.ref)} into ${esc(o.target)}</b><small>${esc(o.how)}</small></span>`;
 }
-function drawNext(){
-  const nx = $("card").querySelector(".nx"); if (!nx) return;
+function drawNext(nx = $("card").querySelector(".nx")){
+  if (!nx) return;
   const s = sugg.get(nx.dataset.pk), busy = nx.dataset.busy;
   nx.hidden = !!s && !s.prompt;  // no goal to work toward, or the model had nothing
   nx.disabled = !s || !!busy; nx.title = busy || s?.prompt || "";
