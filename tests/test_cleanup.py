@@ -603,6 +603,54 @@ def test_last_turn_is_the_newest_transcript_write(gl_home, tmp_path, monkeypatch
     assert cleanup.last_turn_ms(ws) == 3000 * 1000
 
 
+def _iso(secs):
+    return datetime.datetime.fromtimestamp(secs, datetime.UTC).isoformat().replace("+00:00", "Z")
+
+
+def test_last_turn_ignores_untimed_metadata(gl_home, tmp_path, monkeypatch):
+    # reopening a session appends untimed metadata, which moves the mtime: the turn is the newest entry timestamp
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    ws = str(tmp_path / "ws")
+    proj = tmp_path / ".claude/projects" / ws.replace("/", "-").replace(".", "-").replace("_", "-")
+    proj.mkdir(parents=True)
+    lines = [{"type": "user", "timestamp": _iso(5000), "message": {"content": '{"timestamp": "2099-01-01T00:00:00Z"}'}},
+             {"type": "assistant", "timestamp": _iso(4000)}, {"type": "last-prompt"}, {"type": "session-owner"}]
+    (proj / "s1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    os.utime(proj / "s1.jsonl", (9000, 9000))
+    assert cleanup.last_turn_ms(ws) == 5000 * 1000  # not the mtime, nor a timestamp quoted inside a message
+
+
+def test_idle_since_reads_head_moves_and_turns(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    for k, v in {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "",
+                 "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "", "GIT_COMMITTER_DATE": "@1000 +0000"}.items():
+        monkeypatch.setenv(k, v)
+    ws = tmp_path / "ws"
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    _git(ws, "commit", "-q", "--allow-empty", "-m", "x")
+    assert cleanup.idle_since_ms({"path": str(ws), "lastActivityAt": 7}) == 7  # Orca's own signal wins
+    assert cleanup.idle_since_ms({"path": str(ws)}) == 1000 * 1000  # native: the HEAD reflog
+    proj = tmp_path / ".claude/projects" / str(ws).replace("/", "-").replace(".", "-").replace("_", "-")
+    proj.mkdir(parents=True)
+    (proj / "s.jsonl").write_text(json.dumps({"type": "user", "timestamp": _iso(5000)}) + "\n")
+    assert cleanup.idle_since_ms({"path": str(ws)}) == 5000 * 1000  # a later agent turn
+    assert cleanup.idle_since_ms({"path": str(tmp_path / "gone")}) == cleanup.NOW_MS  # nothing readable: keep
+
+
+def test_no_mr_merged_branch_waits_for_idle(gl_home, monkeypatch):
+    # the native engine lists no lastActivityAt: an untouched, merged, never-pushed branch is deleted after FRESH_HOURS
+    world = World()
+    world.tree("/nl/done", tip="base")
+    wt = {"path": "/nl/done", "branch": "refs/heads/done"}
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **k: None)
+    monkeypatch.setattr(cleanup, "idle_since_ms", lambda w: cleanup.NOW_MS - 3.6e6)
+    assert _evaluate(world, wt) == ("keep", "no MR/PR, tip in origin/develop but never pushed and idle only 1h (fresh branch?)")
+    monkeypatch.setattr(cleanup, "idle_since_ms", lambda w: cleanup.NOW_MS - (cleanup.FRESH_HOURS + 1) * 3.6e6)
+    assert _evaluate(world, wt) == ("candidate", "no MR/PR, branch merged into origin/develop")
+
+
 def test_idle_prompt_after_merge_is_not_activity(gl_home, monkeypatch):
     merged_ms = cleanup.NOW_MS - 7.2e6  # two hours ago
     merged = datetime.datetime.fromtimestamp(merged_ms / 1000, datetime.UTC).isoformat()
