@@ -35,7 +35,7 @@ RUN_OK = {
     "greenlight.py": (("ade", "worktree", "ps"), ("ade", "worktree", "list"), ("ade", "worktree", "set"),
                       ("ade", "worktree", "rm"), ("ade", "agent", "launch"), ("ade", "terminal", "list"),
                       ("ade", "terminal", "read"), ("ade", "terminal", "send"), ("history",), ("note",), ("scan",)),
-    "dash.py": (("board",),),
+    "dash.py": (("board",), ("run",)),  # run: `--kind K --saved` (#446); stdin isn't forwarded, so no extra context
     "placement.py": (("list",),),
     "ws_state.py": (("show",), ("brief",), ("top",), ("steward",)),
     "orchestrate.py": ((),),

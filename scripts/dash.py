@@ -8,8 +8,9 @@
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
     dash.py run <ws> < prompt                       launch an agent in that workspace with the prompt on stdin
-    dash.py run <ws> --kind K --saved [< extra]     the same with K's saved prompt (review|threads|ci|conflicts|verify: yours, the
-                                                    repo's, else the bundled one, filled for its MR, on its saved agent pick), extra text appended
+    dash.py run <ws> --kind K --saved [--unattended] [< extra]  the same with K's saved prompt (review|threads|ci|conflicts|verify:
+                                                    yours, the repo's, else the bundled one, filled for its open MR, on its saved agent pick),
+                                                    extra text appended; --unattended: under your Auto-run gate, as orchestrate.py sends it
     dash.py transcript <ws> [--before CURSOR]       one JSON line: the agents' conversation there, newest page first (the agent card's All output)
     dash.py logextras <ws>                          one JSON line: All output's extras: the sessions' tokens and estimated cost
                                                     (log_view.usage), and the files the branch touched (tree diff branch, else head)
@@ -349,8 +350,8 @@ def prompt_vals(r, ci=False):
 
 def filled_prompt(r, kind, vals=None):
     """(text, yours): the row's prompt for kind (prompt_of) with its {vars} filled, the one a card move sends."""
+    vals, ok = vals or prompt_vals(r, ci=kind == "ci"), set(COMMON + KINDS[kind])  # first: it seeds the main checkout repo_prompt reads
     text, own = prompt_of(r["project"].rsplit("/", 1)[-1], kind, r["project"])
-    vals, ok = vals or prompt_vals(r, ci=kind == "ci"), set(COMMON + KINDS[kind])
     text = re.sub(r"\{(\w+)\}", lambda m: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
     return _strip_ctrl(text), own
 
@@ -2428,7 +2429,24 @@ def _clear_suggest_cache(name):
             (DASH / "suggest" / f"{safe(name)}.json").unlink(missing_ok=True)
 
 
-def run(name, prompt, worktree_id=None, kind="", source="center", saved=False):
+def _saved_prompt(row, name, kind, extra, unattended=False):
+    """(prompt, error): kind's saved prompt filled for the row's open MR, then `extra` as typed (its {vars} left alone).
+    unattended: an automation's dispatch, through orchestrate's own _fix_prompt (your Auto-run gate, holds, author-only pushes)."""
+    mr = row.get("mr") or {}
+    if kind not in KINDS:
+        return "", f"--saved needs --kind {'|'.join(KINDS)}"
+    if mr.get("state") != "opened" or not row.get("project"):
+        return "", f"no saved {kind} prompt to fill: {name} has no open MR in the last scan"
+    if kind == "verify" and (mr.get("verify") or {}).get("phase") == "fix":
+        return "", "the verifier's defects go back to the builder: dispatch the fix, not another verifier"
+    text, own = filled_prompt(row, kind)
+    if unattended:
+        import orchestrate  # noqa: PLC0415
+        text = orchestrate._fix_prompt(row, {"kind": kind, "own": own, "repo": row["project"].rsplit("/", 1)[-1], "prompt": text})
+    return "\n\n".join(x for x in (text, extra) if x), None
+
+
+def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, unattended=False):
     """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
     saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
     appended as extra context: chat and skill dispatches send what the dashboard's buttons send (#446)."""
@@ -2443,9 +2461,9 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False):
         return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
     if saved:
-        if kind not in KINDS or not row.get("mr") or not row.get("project"):
-            return {"error": f"no saved {kind or 'kind'} prompt to fill: {name} has no MR in the last scan" if kind in KINDS else f"--saved needs --kind {'|'.join(KINDS)}"}
-        prompt = "\n\n".join(x for x in (filled_prompt(row, kind)[0], prompt) if x)  # filled first: the extra text's {vars} stay as typed
+        prompt, err = _saved_prompt(row, name, kind, prompt, unattended)
+        if err:
+            return {"error": err}
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt:
         card = ws_state.load(card_key)
@@ -2453,6 +2471,9 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False):
             prompt = f"{prompt}\n\n{note}"
     pick = prompt_agent(row["project"].rsplit("/", 1)[-1], kind) if kind in KINDS and row.get("project") else None
     agent = (pick or (None,))[0] or (row.get("next") or {}).get("agent") or greenlight.CONFIG["agents"][0]  # the prompt's own pick first
+    if saved and kind == "verify" and not pick and not (row.get("next") or {}).get("agent"):  # as orchestrate.route_order
+        import orchestrate  # noqa: PLC0415 - as its own verifier dispatch: a fresh verifier on another agent than the builder's
+        agent = orchestrate._cross_model_verifier(row, ws_state.load(card_key), greenlight.CONFIG["agents"]) or agent
     # ponytail: always a new agent tab; reusing the idle one needs greenlight's empty-input-box check first
     order = list(dict.fromkeys([agent, *greenlight.CONFIG["agents"]]))
     for a in order:
@@ -4030,9 +4051,10 @@ def main():
         kind = a[a.index("--kind") + 1] if "--kind" in a[:-1] else ""
         if kind and not re.fullmatch(r"[a-z_]{1,32}", kind):
             sys.exit("bad --kind")
-        prompt, saved = sys.stdin.read().strip()[:8000], "--saved" in a[2:]  # --saved: the cap is on the extra text, not the filled prompt
+        saved, unattended = "--saved" in a[2:], "--unattended" in a[2:]
+        prompt = "" if saved and sys.stdin.isatty() else sys.stdin.read().strip()[:8000]  # --saved: the cap is on the extra text, not the filled prompt
         try:
-            print(json.dumps({"name": a[1], **(run(a[1], prompt, kind=kind, saved=saved) if prompt or saved else {"error": "empty prompt"})}))
+            print(json.dumps({"name": a[1], **(run(a[1], prompt, kind=kind, saved=saved, unattended=unattended) if prompt or saved else {"error": "empty prompt"})}))
         except Exception as e:
             oops(a, e)
             print(json.dumps({"name": a[1], "error": str(e)[:200]}))

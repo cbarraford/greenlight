@@ -230,10 +230,29 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
 _p = _launches[0][_launches[0].index("--prompt") + 1]
 assert _launches[0][3] == "codex" and _launches[0][-2:] == ("--model", "gpt-5.5"), _launches[0]
 assert _p.startswith("My review of #7 (https://x/pull/7): Add index. Rules: none\n\nLook hard at {mr}'s migration."), _p
-with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_rrow, "mr": None}):
-    assert "no MR" in dash.run("ws", "", kind="review", saved=True)["error"] and "--saved needs" in dash.run("ws", "x", kind="suggest", saved=True)["error"]
+for _mr in (None, {**_rrow["mr"], "state": "merged"}):  # nothing to review: no MR, or one no longer open
+    with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_rrow, "mr": _mr}):
+        assert "no open MR" in dash.run("ws", "", kind="review", saved=True)["error"]
+assert "--saved needs" in dash._saved_prompt(_rrow, "ws", "suggest", "x")[1]
 dash.settings("prompt-set", "widgets/review", "")
 dash.settings("prompt-agent-set", "widgets/review", "{}")
+# verify: never a second verifier over unfixed defects; with no pick, a fresh verifier on another agent than the builder's
+_vrow = {**_rrow, "next": {"step": "verified", "owner": "agent"}, "mr": {**_rrow["mr"], "role": "author", "verify": {"phase": "fix"}}}
+assert "back to the builder" in dash._saved_prompt(_vrow, "ws", "verify", "")[1]
+_vrow["mr"]["verify"] = {}
+_launches.clear()
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value=_vrow), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.ws_state, "record_attempt"), \
+        mock.patch.object(dash.ws_state, "load", return_value={"dispatches": [{"agent": "claude", "step": "ci_green"}]}), \
+        mock.patch.dict(dash.greenlight.CONFIG, {"agents": ["claude", "codex"]}):
+    assert dash.run("ws", "", kind="verify", saved=True)["agent"] == "codex"
+# --unattended: an automation's CI fix goes out under your Auto-run gate (orchestrate._fix_prompt), not "until I say so"
+_crow = {**_vrow, "next": {"step": "ci_green"}, "mr": {**_rrow["mr"], "role": "author", "pipeline": "failed"}}
+assert "until I say so" in dash._saved_prompt(_crow, "ws", "ci", "")[0]
+_up = dash._saved_prompt(_crow, "ws", "ci", "Job 3 is the one.", unattended=True)[0]
+assert _up.startswith(dash.AUTO_HEAD) and "Don't push, post, resolve or retry anything until I say so." not in _up and _up.endswith("\n\nJob 3 is the one."), _up
+import peers  # noqa: E402 - a workspace on another host gets the saved prompt too
+assert peers.allowed("dash.py", ["run", "ws", "--kind", "ci", "--saved"]) is None
 import chat  # noqa: E402 - the chat's and the skill's dispatch instructions name the command
 assert "--saved" in chat.PROMPT and "--kind <review|threads|ci|conflicts|verify> --saved" in (Path(dash.greenlight.ROOT) / "SKILL.md").read_text()
 # console transcript: prompts, replies, tool calls; drops reminders, meta and subagent lines
