@@ -621,6 +621,8 @@ def _doctor_driver(add, autos, now=None, quick=False):
             st = tmux_server.status()
             if st.get("running") and st.get("launchd") is not None:
                 add("tmux_server", st["launchd"], state="launchd" if st["launchd"] else "app_coalition")
+            if st.get("running") and (fd := tmux_server.fds(st["pid"])):  # past the limit, every new tmux client is dropped
+                add("tmux_fds", fd["n"] < fd["limit"] * 0.8, n=fd["n"], limit=fd["limit"])
 
 
 def _doctor_ios(add, quick=False):

@@ -27,6 +27,7 @@ LABEL = "dev.greenlight.tmux"
 SOCKET = "greenlight"
 LOCK = f"/tmp/greenlight-tmux-server-{os.getuid()}.lock"  # noqa: S108 - never TMPDIR: the app, SSH and agents differ on it
 ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "GREENLIGHT_HOME")  # what panes inherit from the server: launchd's is bare
+NOFILE = 8192  # open files: about 2 per session (a pty, a socket); launchd's default 256 ran out at ~110 sessions on 2026-12-07
 
 
 def _run(*argv, timeout=10):
@@ -51,7 +52,8 @@ def wanted(socket):
 def plist(tmux, socket, env=None):
     env = os.environ if env is None else env  # the caller's: term_bridge passes the env it gives panes
     return {"Label": LABEL, "ProgramArguments": [tmux, "-L", socket, "-f", "/dev/null", "-D"],
-            "EnvironmentVariables": {k: env[k] for k in ENV_KEYS if env.get(k)}, "ProcessType": "Interactive"}
+            "EnvironmentVariables": {k: env[k] for k in ENV_KEYS if env.get(k)}, "ProcessType": "Interactive",
+            "SoftResourceLimits": {"NumberOfFiles": NOFILE}}
 
 
 def start(tmux, socket, env=None, agents=None, wait=3.0):
@@ -109,6 +111,25 @@ def launchd_pid():
         return None
     m = re.search(r"^\s*pid = (\d+)", out, re.M)
     return int(m.group(1)) if m else None
+
+
+def fds(pid, agents=None):
+    """The server's open descriptors and its limit, {n, limit}, or None when lsof or ps can't say. Out of them, tmux drops
+    every new client ('server exited unexpectedly'). The limit is the LaunchAgent's NumberOfFiles only when the server started
+    after that plist was written; an older server keeps launchd's default (`launchctl limit maxfiles`) until it restarts."""
+    f = (agents or Path.home() / "Library" / "LaunchAgents") / f"{LABEL}.plist"
+    try:
+        out = _run("lsof", "-n", "-P", "-p", str(pid)).stdout
+        up = diag._etime_secs(_run("ps", "-o", "etime=", "-p", str(pid)).stdout)
+        limit = int(_run("launchctl", "limit", "maxfiles").stdout.split()[1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return None
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        own = plistlib.loads(f.read_bytes()).get("SoftResourceLimits", {}).get("NumberOfFiles")
+        if own and f.stat().st_mtime < time.time() - up:
+            limit = own
+    n = sum(1 for ln in out.splitlines()[1:] if ln.split()[3:4] and ln.split()[3][:1].isdigit())  # numbered fds, not cwd/txt
+    return {"n": n, "limit": limit} if n else None
 
 
 def status(socket=None, tmux=None):

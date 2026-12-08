@@ -141,3 +141,26 @@ def test_start_gives_up_when_no_server_answers_in_time(monkeypatch, tmp_path):
     monkeypatch.setattr(ts, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
     monkeypatch.setattr(ts, "server_pid", lambda t, s: None)
     assert ts.start("/bin/tmux", "gl-x", {}, agents=tmp_path, wait=0) is None
+
+
+def test_plist_raises_the_open_file_limit():
+    assert ts.plist("/bin/tmux", "greenlight", {})["SoftResourceLimits"] == {"NumberOfFiles": ts.NOFILE}
+    assert ts.NOFILE > 256  # launchd\x27s default ran out at ~110 sessions: every new client then got \x27server exited unexpectedly\x27
+
+
+def test_fds_counts_numbered_descriptors_against_the_limit_the_server_started_with(monkeypatch, tmp_path):
+    lsof = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+            "tmux 9 me cwd DIR 1,1 0 2 /\ntmux 9 me txt REG 1,1 0 3 /bin/tmux\n"
+            "tmux 9 me 0r CHR 3,2 0 4 /dev/null\ntmux 9 me 5u unix 0x1 0t0 sock\ntmux 9 me 6u CHR 15,1 0t0 5 /dev/ptmx\n")
+    out = {"lsof": lsof, "ps": "  01:40:00\n", "launchctl": "\tmaxfiles    256            unlimited\n"}
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out[a[0]], ""))
+    f = tmp_path / f"{ts.LABEL}.plist"
+    assert ts.fds(9, agents=tmp_path) == {"n": 3, "limit": 256}  # no LaunchAgent: launchd\x27s default
+    f.write_bytes(plistlib.dumps(ts.plist("/bin/tmux", "greenlight", {})))
+    old = ts.time.time() - 7200
+    os.utime(f, (old, old))  # written before the server started (100 min ago): it runs with the new limit
+    assert ts.fds(9, agents=tmp_path) == {"n": 3, "limit": ts.NOFILE}
+    os.utime(f, None)  # rewritten after: the running server still has the old one until it restarts
+    assert ts.fds(9, agents=tmp_path)["limit"] == 256
+    monkeypatch.setattr(ts, "_run", lambda *a, **k: (_ for _ in ()).throw(OSError("no lsof")))
+    assert ts.fds(9, agents=tmp_path) is None
