@@ -803,6 +803,10 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base())
     _own.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "old"))  # a copy saved before stamps: all yours, as before
     _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r4"))
     assert _keys() == ["ci_green", "verified", "reviewed", "merge"] and "follows_base" not in greenlight.lifecycle_doc("acme/follow")
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", greenlight.lifecycle_doc("acme/follow")))
+    _bf = _bf.rename(_bf.with_name("other-follow.md"))  # now another bundled file is the base (app.md, then acme__app.md)
+    _bf.write_text(_v(["merge"], "r5").replace("Why.", "Because."))
+    assert greenlight.lifecycle_doc("acme/follow")["intro"] == "Why."  # the intro you never changed doesn't follow that file
 _own.unlink()
 # a copy follows only the kind of base it was saved over: a repo playbook whose trust lapsed is no reason to take default.md's steps
 from pathlib import Path as _Path
@@ -838,10 +842,10 @@ subprocess.run(["git", "init", "-q", str(_rb)], check=True)
 assert greenlight.lifecycle_doc(str(_rb))["rules"] == "Repo rule.\nMore."  # its playbook awaits approval: your file's text
 _own.write_text(greenlight.stamped_lifecycle_md(str(_rb), greenlight.lifecycle_doc(str(_rb))))  # saved meanwhile: re-stamped
 assert "src=default " in _own.read_text()
-_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), greenlight.lifecycle_doc(str(_rp))))
-trust.allow(str(_rb))
-_d = greenlight.lifecycle_doc(str(_rb))  # approved, it's still not the base you saved over: nothing of it follows
-assert _d["rules"] == "Repo rule.\nMore." and [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"] and "follows_base" not in _d, _d
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), greenlight.lifecycle_doc(str(_rp))))  # back on the first repo's
+trust.allow(str(_rb))  # stamp: its steps are still the ones you never changed (that save above made the rules yours)
+_d = greenlight.lifecycle_doc(str(_rb))  # approved, the other repo's playbook is still not the base you saved over
+assert [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"] and "follows_base" not in _d, _d  # its qa2 never comes in
 _own.unlink()
 _rl.write_text(_rl.read_text() + "Again.\n")  # untrusted again; a copy saved over default.md never reads (nor pings about) it
 greenlight.UNTRUSTED.clear()
@@ -849,6 +853,24 @@ _own.write_text(greenlight.stamped_lifecycle_md(str(_rp), {**greenlight.lifecycl
 assert "src=default " in _own.read_text()
 greenlight.UNTRUSTED.clear()
 assert greenlight.lifecycle_doc(str(_rp))["intro"] == "Mine." and not greenlight.UNTRUSTED
+_own.unlink()
+# two clones of one forge project are one base: Settings (by folder name) and the scan (by forge path) may pick either
+_cl = [_Path(tempfile.mkdtemp()) / n for n in ("cloneapp", "cloneapp-review")]
+for _c in _cl:
+    (_c / ".greenlight").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(_c)], check=True)
+    subprocess.run(["git", "-C", str(_c), "remote", "add", "origin", "https://example.invalid/acme/cloneapp.git"], check=True)
+    (_c / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR.\n")
+    trust.allow(str(_c))
+greenlight.REPO_MAIN.update({"cloneapp": (greenlight.time.monotonic(), str(_cl[0])), "acme/cloneapp": (greenlight.time.monotonic(), str(_cl[1]))})
+_own = greenlight.STATE / "lifecycles/cloneapp.md"
+_own.write_text(greenlight.stamped_lifecycle_md("cloneapp", {**greenlight.lifecycle_doc("cloneapp"), "intro": "Mine."}))
+(_cl[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR2.\n")
+trust.allow(str(_cl[1]))
+assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."  # the scan's clone: the same playbook, so it follows
+with mock.patch.object(greenlight, "repo_main", lambda p: None):  # a save that can't tell which repo this is (two registered
+    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", greenlight.lifecycle_doc("cloneapp")))  # by that name)
+assert "src=repo " in _own.read_text() and greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."  # keeps the stamp
 _own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
 assert greenlight.evaluate(cw, mr(labels=[]), None)["step"] == "qa"

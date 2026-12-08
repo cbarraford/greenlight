@@ -895,9 +895,24 @@ def _stamp(text):
     return dict(x.split("=", 1) for x in m[1].split() if "=" in x) if m else {}
 
 
-def _base_id(project, kind, f):
-    """Which base: a repo playbook by its main checkout (one repo's stamp never follows another's), else the file's name."""
-    return hashlib.sha256(str(repo_main(project) if kind == "repo" else Path(f).name).encode()).hexdigest()[:8]
+REPO_IDS: dict[str, str] = {}  # main checkout -> its forge project (origin), for _base_id: one git call per repo and process
+
+
+def _base_id(project, kind, f=None):
+    """Which base: a repo playbook by its forge project (so two clones agree and another repo by the same name doesn't; its
+    main checkout when it has no origin), None when the repo can't be found here; else the file's name."""
+    if kind != "repo":
+        key = Path(f or "").name
+    elif not (main := repo_main(project)):
+        return None
+    else:
+        if main not in REPO_IDS:
+            remote = ""
+            with contextlib.suppress(Exception):  # a slow or broken git: the checkout stands in
+                remote = ade_common.git(main, "remote", "get-url", "origin")
+            REPO_IDS[main] = ade_common.project_id(remote) or main
+        key = REPO_IDS[main]
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
 
 
 def _part_hash(doc, k):
@@ -906,8 +921,8 @@ def _part_hash(doc, k):
 
 def _follow_base(project, doc, stamp):
     """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
-    them, doc["base"] is that base's {file, source}. Another base than the stamp's (src and id) is no update but a different
-    lifecycle (the playbook awaiting your approval, a bundled file gone, another repo by the same name): then all stays yours."""
+    them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
+    your approval, a bundled file is gone, or this is another repo by the same name), all stays yours."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
     found = _base_source(project, repo=stamp.get("src") == "repo")
@@ -923,13 +938,14 @@ def _follow_base(project, doc, stamp):
 
 
 def stamped_lifecycle_md(project, doc):
-    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE). While the repo playbook
-    the copy was saved over can't be read (an upstream edit waits for your approval), the copy keeps that stamp: a part you
-    left alone follows the playbook again once you approve it, and one you changed no longer matches it."""
+    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE). While this repo's
+    playbook the copy was saved over can't be read (an upstream edit waits for your approval), the copy keeps that stamp: a
+    part you left alone follows the playbook again once you approve it, and one you changed no longer matches it. A save for
+    another repo by the same name stamps the copy with that repo's base instead."""
     md, (_, old, source) = lifecycle_md(project, doc), lifecycle_source(project)
     f, text, kind = _base_source(project)
     prev = _stamp(old) if source == "yours" else {}
-    if prev.get("src") == "repo" != kind and prev.get("id") == _base_id(project, "repo", None):
+    if prev.get("src") == "repo" != kind and _base_id(project, "repo") in (None, prev.get("id")):  # None: can't tell here
         stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
         base = _parse_lifecycle(f, text, kind)
