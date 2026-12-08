@@ -518,26 +518,31 @@ def test_unregister_by_name_forge_path_and_deleted_dir(home, repo, monkeypatch, 
 
 
 def test_runs_harness_reads_the_real_process_tree(tmp_path):
-    """A harness that runs as node is told from a REPL by its argv, under the pane's shell, through a real `ps`."""
-    codex = tmp_path / "bin" / "codex"
-    codex.parent.mkdir()
-    codex.write_text("import time\ntime.sleep(30)\n")
-    shell = subprocess.Popen(["/bin/sh", "-c", f"{sys.executable} {codex}; :"])  # the pane's shell, its agent a child
-    repl = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])  # a REPL: no harness in its argv
+    """A harness that runs under a launcher is told from a REPL or a dev server by its argv, found under the pane's
+    shell (whose own argv never names it) through a real `ps`."""
+    codex, dev = tmp_path / "bin" / "codex", tmp_path / "codex" / "feat" / "dev.py"  # dev: a server in a `codex/` folder
+    for f in (codex, dev):
+        f.parent.mkdir(parents=True)
+        f.write_text("import time\ntime.sleep(30)\n")
+    (tmp_path / "pane.sh").write_text(f"{sys.executable} {codex}\n:\n")
+    shell = subprocess.Popen(["/bin/sh", str(tmp_path / "pane.sh")])  # the pane's shell, its agent a child
+    repl = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    server = subprocess.Popen([sys.executable, str(dev)])
     try:
         for _ in range(50):
-            procs = ade_basement._proc_args()
-            if any(pp == str(shell.pid) for pp, _ in procs.values()):
+            ade_basement._KIDS = (0.0, {})
+            if ade_basement._kids().get(shell.pid):
                 break
             time.sleep(0.1)
-        assert ade_basement._runs_harness(shell.pid, "codex", procs)
-        assert not ade_basement._runs_harness(shell.pid, "gemini", procs)
-        assert not ade_basement._runs_harness(repl.pid, "codex", procs)
-        assert not ade_basement._runs_harness(None, "codex", procs) and not ade_basement._runs_harness(shell.pid, "codex", {})
+        assert ade_basement._runs_harness(shell.pid, "codex")
+        assert not ade_basement._runs_harness(shell.pid, "gemini")
+        assert not ade_basement._runs_harness(repl.pid, "codex") and not ade_basement._runs_harness(server.pid, "codex")
+        assert not ade_basement._runs_harness(None, "codex")
     finally:
-        for pr in (shell, repl):
+        for pr in (shell, repl, server):
             pr.kill()
         subprocess.run(["pkill", "-f", str(codex)], check=False)
+    ade_basement._KIDS = (0.0, {})
 
 
 def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkeypatch):
@@ -599,8 +604,8 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda path, goal: calls.append(("set_goal", path, goal)))
     monkeypatch.setattr(ade_basement, "tmux", tmux)
     # %38's login shell runs Codex under node; %51 runs a bare REPL
-    monkeypatch.setattr(ade_basement, "_proc_args", lambda: {"938": ("1", "-zsh"), "939": ("938", "node /opt/homebrew/bin/codex --yolo"),
-                                                             "951": ("1", "node --interactive")})
+    monkeypatch.setattr(ade_basement, "_kids", lambda: {1: [(938, "1:00", "-zsh"), (951, "1:00", "node --interactive")],
+                                                         938: [(939, "1:00", "node /opt/homebrew/bin/codex --yolo")]})
 
     # If worktrunk.remove fails, nothing is killed
     monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
