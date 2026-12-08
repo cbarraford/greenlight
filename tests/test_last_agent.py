@@ -302,3 +302,21 @@ def test_an_idle_outside_agent_keeps_the_basement_button_from_continuing_beside_
     assert dash.resume_agent({"state": "done", "agentType": "claude"}, {"agents": [{"state": "done", "external": True}]})["external"]
     monkeypatch.setattr(ade_basement, "worktrees", lambda: [{"path": p} for p in ws])
     assert dash.outside_agent("/srv/w/idle") == "claude"  # the card's Connect (tree info's `outside`): idle counts there too
+
+
+def test_snapshot_marks_busy_when_an_idle_outside_agent_sits_beside_our_own(home):
+    """#364 through snapshot()'s own call: our codex pane is the primary agent (its session isn't the claude record's), and an
+    outside claude sits idle beside it. Only the worktree's agent list shows the outside one, so the button must not continue."""
+    import greenlight
+    row = {"id": "/w/a", "name": "a", "path": "/w/a", "project": "o/r", "goal": "g", "mr": None,
+           "next": {"step": "freeform", "owner": "agent", "action": ""}, "agent": {"state": "done", "type": "claude", "last": ""}}
+    (home / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+    last_agent.note({"/w/a": ("claude", None, NOW)})
+    ags = [{"state": "done", "agentType": "codex", "handle": "%2", "session": "mc-a", "updatedAt": 1000},
+           {"state": "done", "agentType": "claude", "external": True, "pid": 21, "updatedAt": 0}]
+    wt = {"worktreeId": "/w/a", "id": "/w/a", "displayName": "a", "path": "/w/a", "repo": "r", "branch": "refs/heads/f", "agents": ags}
+    assert not greenlight.primary_agent(ags).get("external")  # ours is primary: the outside one is only in the list
+    with (mock.patch.object(ade_basement, "panes", return_value=[]), mock.patch.object(dash.blocking, "cached", return_value={}),
+          mock.patch.object(dash.placement, "machines", return_value={})):
+        snap = dash.snapshot(live={"/w/a": (wt, greenlight.primary_agent(ags))})
+    assert snap["pucks"][0]["resume"] == {}  # a plain shell, not `claude --continue` beside the open one

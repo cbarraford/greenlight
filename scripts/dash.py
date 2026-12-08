@@ -1052,7 +1052,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
         pucks[-1]["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""} \
             if fresh_suggest(sg, pucks[-1]) and sg.get("prompt") else None
     # an agent outside Greenlight has no Basement session: it never replaces the one the button reattaches to (no
-    # identity), but it keeps the worktree busy, so the button never starts a second agent beside it (its state stays)
+    # identity), but any one open in the worktree, idle at its prompt too, keeps it busy (resume_agent's `external`, #364)
     add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in rows])
     add_sessions(pucks, [(r["path"], live[r["id"]][1]) for r in rows])
     pucks.sort(key=lambda p: (STATES.index(p["state"]), p["name"]))
