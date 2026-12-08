@@ -250,6 +250,26 @@ def test_a_closing_direct_choice_holds_whatever_the_model_says():
             assert greenlight.reply_ask({"said": text}) == "", text  # an offer, a report, a choice not asked at the end: the model's no stands
 
 
+def test_an_optional_choice_after_finished_work_stays_done_on_the_models_no():
+    # verify of f7a0e7bf (offer.jsonl and a rerun), replayed byte for byte with real Haiku's recorded answers
+    seen = {"state": "finished", "prob": 0.7, "provider": "haiku", "idle_prompt": True}
+    for said, prob in (("All requested work is complete and every check passed. Would you like a chart or a table?", 0.08),
+                       ("All requested work is complete and every check passed. Want a chart or a table?", 0.08),
+                       ("I implemented both features and verified them. Would you prefer a chart or a table for an optional follow-up?", 0.15),
+                       ("Shipped and verified. Happy to add either, a chart or a table?", 0.3),
+                       ("Done, all tests pass. Any preference between a chart or a table if you want one?", 0.2)):
+        with mock.patch.object(greenlight.decide, "bool", return_value={"value": False, "prob": prob, "provider": "haiku"}), \
+                mock.patch.object(greenlight, "screen", return_value=seen), mock.patch.object(greenlight, "remember_ask"):
+            ws = _ws(said, owner="greenlight")
+            greenlight.agent_overlay(ws, {})
+        assert ws["agent"]["state"] == "done" and "asking" not in ws["agent"], said
+        assert ws["next"]["owner"] == "greenlight", said  # Full send goes on
+    # the same openers on a choice the work waits on go to the model, whose yes holds them (real Haiku: 0.93, 0.93)
+    for q in ("Would you like milliseconds or seconds?", "Do you want milliseconds or seconds?"):
+        with mock.patch.object(greenlight.decide, "bool", return_value={"value": True, "prob": 0.93, "provider": "haiku"}):
+            assert greenlight.reply_ask({"said": "Either works for the alert rules.\n\n" + q}) == q
+
+
 PLAN80 = [  # a real capture of Claude Code's plan approval in an 80-column pane, the whole screen
     '',
     '  ⎿ \xa0/plan to preview',

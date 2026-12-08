@@ -2641,8 +2641,11 @@ REPLY_Q = ("This is an AI coding agent's last message before it stopped and hand
 
 
 REPLY_CHOICE_RE = re.compile(r"\bor\b|\b(?:which|what)\b.*\byou\b", re.I)  # a closing question that hands you a choice
-REPLY_OFFER_RE = re.compile(r"^\W*(?:(?:do|would) you )?(?:want|like) me to\b|^\W*(?:shall I|anything else)\b|\b(?:also|too|next)\b", re.I)
-# ...unless it's an offer ("Want me to also add a chart or a table?", "Anything else, or are we good?"): the model judges those
+REPLY_OFFER_RE = re.compile(r"^\W*(?:(?:do|would) you )?(?:want|like|prefer)\b|^\W*(?:shall I|anything else|happy to|any preference)\b|"
+                            r"\b(?:also|too|next|optional(?:ly)?|if you (?:want|like|prefer))\b", re.I)
+# ...unless it's an offer ("Want me to also add a chart or a table?", "Would you like a chart or a table?", "Anything else, or
+# are we good?"): the model judges those. ponytail: an opener list; real Haiku said yes (0.82-0.93) to "Would you like / Do you
+# want milliseconds or seconds?" after the weighed essay and no (0.08-0.3) to these offers after finished work (verify of f7a0e7bf)
 
 
 def reply_ask(ag):
