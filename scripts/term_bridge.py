@@ -248,6 +248,7 @@ class StandbyPool:
         self.warm_at = 0.0
         self.last_size: tuple[int, int] = (80, 24)
         self._retired: list[tuple[subprocess.Popen[bytes], str]] = []
+        self._retired_at: dict[subprocess.Popen[bytes], float] = {}
         self._swept = False
 
     def set_opts(self, tmux_opts: list[str], hooks: list[str]) -> None:
@@ -338,16 +339,29 @@ class StandbyPool:
             if name and self.has_session(name):
                 self.kill_session(name)
 
+    def _poll_retired(self, proc: subprocess.Popen[bytes], now: float) -> int | None:
+        rc = proc.poll()
+        started = self._retired_at.get(proc)
+        if rc is None and started is not None and now - started > WARM_DEADLINE:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                rc = proc.wait(timeout=0.5)
+        return rc
+
     def tick(self) -> None:
         self._reap_proc()
         if not self._retired:
             return
+        now = time.monotonic()
         still: list[tuple[subprocess.Popen[bytes], str]] = []
         for proc, name in self._retired:
-            if proc.poll() is None:
+            if self._poll_retired(proc, now) is None:
                 still.append((proc, name))
             else:
-                self.kill_session(name)
+                self._retired_at.pop(proc, None)
+                if name:
+                    self.kill_session(name)
         self._retired = still
 
     def _retire_current(self) -> None:
@@ -414,30 +428,52 @@ class StandbyPool:
             self.warm_cwd = ""
             self.warm_proc = None
 
+    def _retire_claimed(self, proc: subprocess.Popen[bytes], started: float, kill: bool) -> None:
+        if proc.poll() is not None:
+            return
+        if kill:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        self._retired.append((proc, ""))
+        self._retired_at[proc] = started
+
     def claim(self, cwd: str, session: str) -> bool:
         if not self.tmux_bin or not self.warm_name:
             return False
         target = resolve_cwd(cwd)
         if self.warm_cwd != target:
             return False
+        retired_proc: subprocess.Popen[bytes] | None = None
+        retired_at = self.warm_at if self.warm_at else time.monotonic()
         if self.warm_proc is not None:
             try:
                 rc = self.warm_proc.wait(timeout=0.05)
             except subprocess.TimeoutExpired:
-                return False
+                # tmux creates the session before its client process has fully exited.
+                # Claim the usable session now and reap that client through the retired list.
+                if not self.has_session(self.warm_name):
+                    return False
+                retired_proc = self.warm_proc
+                rc = 0
             self.warm_proc = None
             if rc != 0:
                 name = self.warm_name
                 self.warm_name = None
                 self.warm_cwd = ""
+                self.warm_at = 0.0
                 if name and self.has_session(name):
                     self.kill_session(name)
                 return False
         name = self.warm_name
         self.warm_name = None
         self.warm_cwd = ""
+        self.warm_at = 0.0
         if self._run_quick(["rename-session", "-t", f"={name}", session], timeout=2.0) == 0:
+            if retired_proc is not None:
+                self._retire_claimed(retired_proc, retired_at, kill=False)
             return True
+        if retired_proc is not None:
+            self._retire_claimed(retired_proc, retired_at, kill=True)
         if self.has_session(name):
             self.kill_session(name)
         return False
@@ -473,8 +509,10 @@ class StandbyPool:
                         proc.kill()
                     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                         proc.wait(timeout=0.3)
-            self.kill_session(name)
+            if name:
+                self.kill_session(name)
         self._retired.clear()
+        self._retired_at.clear()
 
 
 def _in_dir(cwd: str, cmd: str) -> str:

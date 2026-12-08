@@ -160,6 +160,153 @@ def test_ade_basement_panes_ignores_warm_standby_sessions(monkeypatch):
     assert [p["session"] for p in got] == ["mc-real1"]
 
 
+def test_standby_claims_session_ready_before_warm_client_exits(tmp_path, monkeypatch):
+    """A ready tmux session is claimable even while its creating client is finishing."""
+    class _FinishingProc:
+        def __init__(self) -> None:
+            self.rc: int | None = None
+            self.killed = False
+            self.terminated = False
+
+        def wait(self, timeout: float) -> int:
+            if self.rc is not None:
+                return self.rc
+            raise subprocess.TimeoutExpired("tmux", timeout)
+
+        def poll(self) -> int | None:
+            return self.rc
+
+        def kill(self) -> None:
+            self.killed = True
+            self.rc = -9
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.rc = -15
+
+    # Rename succeeds: session is claimed and retired proc is reaped without spawning kill-session.
+    pool = term_bridge.StandbyPool("/usr/bin/tmux", "gl-test", {})
+    name = "gl-warm-123-deadbeef"
+    proc = _FinishingProc()
+    pool.warm_name = name
+    pool.warm_cwd = str(tmp_path)
+    pool.warm_proc = proc  # type: ignore[assignment]
+    quick_calls: list[list[str]] = []
+    monkeypatch.setattr(pool, "has_session", lambda session: session == name)
+    monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 0)[1])
+
+    assert pool.claim(str(tmp_path), "mc-claimed") is True
+    assert pool._retired == [(proc, "")] and proc in pool._retired_at
+    assert quick_calls == [["rename-session", "-t", f"={name}", "mc-claimed"]]
+    proc.rc = 0
+    pool.tick()
+    assert pool._retired == [] and not pool._retired_at and len(quick_calls) == 1
+
+    # Hung claimed-and-retired proc past WARM_DEADLINE is SIGKILLed and reaped by tick() without kill-session.
+    proc_hung = _FinishingProc()
+    pool.warm_name = name
+    pool.warm_cwd = str(tmp_path)
+    pool.warm_proc = proc_hung  # type: ignore[assignment]
+    pool.warm_at = time.monotonic() - term_bridge.WARM_DEADLINE - 1.0
+    quick_calls.clear()
+    assert pool.claim(str(tmp_path), "mc-claimed-hung") is True
+    assert pool._retired == [(proc_hung, "")]
+    pool.tick()
+    assert proc_hung.killed and pool._retired == [] and not pool._retired_at
+    assert quick_calls == [["rename-session", "-t", f"={name}", "mc-claimed-hung"]]
+
+    # If the client finishes before rename completes, claim() does not append a dead proc to _retired.
+    proc_done = _FinishingProc()
+    pool.warm_name = name
+    pool.warm_cwd = str(tmp_path)
+    pool.warm_proc = proc_done  # type: ignore[assignment]
+    pool.warm_at = time.monotonic()
+
+    def _finish_during_rename(args: list[str], timeout: float = 3.0) -> int:
+        quick_calls.append(args)
+        proc_done.rc = 0
+        return 0
+
+    quick_calls.clear()
+    monkeypatch.setattr(pool, "_run_quick", _finish_during_rename)
+    assert pool.claim(str(tmp_path), "mc-claimed-fast") is True
+    assert pool._retired == [] and not pool._retired_at
+
+    # Cleanup with a still-running claimed-and-retired proc (empty session name) terminates it without kill-session.
+    proc_clean = _FinishingProc()
+    pool._retired.append((proc_clean, ""))  # type: ignore[arg-type]
+    pool._retired_at[proc_clean] = time.monotonic()  # type: ignore[index]
+    quick_calls.clear()
+    monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 0)[1])
+    pool.cleanup()
+    assert proc_clean.terminated and pool._retired == [] and not pool._retired_at and quick_calls == []
+
+    # Rename fails: retired proc is SIGKILLed, retired with empty name, session killed once, and tick() reaps cleanly.
+    proc2 = _FinishingProc()
+    pool.warm_name = name
+    pool.warm_cwd = str(tmp_path)
+    pool.warm_proc = proc2  # type: ignore[assignment]
+    pool.warm_at = time.monotonic()
+    quick_calls.clear()
+    monkeypatch.setattr(pool, "_run_quick", lambda args, timeout=3.0: (quick_calls.append(args), 1)[1])
+
+    assert pool.claim(str(tmp_path), "mc-claimed") is False
+    assert proc2.killed and pool._retired == [(proc2, "")]
+    assert quick_calls == [
+        ["rename-session", "-t", f"={name}", "mc-claimed"],
+        ["kill-session", "-t", f"={name}"],
+    ]
+    pool.tick()
+    assert pool._retired == [] and not pool._retired_at and len(quick_calls) == 2
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_standby_claim_with_real_tmux_and_lingering_warm_proc(tmp_path):
+    """Real tmux end-to-end: claim fails while session is absent and succeeds once created even if warm_proc lingers."""
+    sock = f"gl-tb-race-{os.getpid()}"
+    env = term_bridge.build_env({"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SHELL": "/bin/sh"})
+    tmux_bin = shutil.which("tmux", path=env["PATH"])
+    assert tmux_bin
+    pool = term_bridge.StandbyPool(tmux_bin, sock, env)
+    lingering = subprocess.Popen(["/bin/sh", "-c", "exec sleep 30"])
+    try:
+        # 1. Session does not exist yet + warm_proc still running -> claim returns False and keeps warm state
+        missing_name = f"gl-warm-{os.getpid()}-00000001"
+        pool.warm_name = missing_name
+        pool.warm_cwd = str(tmp_path)
+        pool.warm_proc = lingering
+        assert pool.claim(str(tmp_path), "mc-miss") is False
+        assert pool.warm_name == missing_name and pool.warm_proc is lingering and not pool._retired
+
+        # 2. Session already exists on tmux server while warm_proc is still exiting -> claim renames & retires proc
+        ready_name = f"gl-warm-{os.getpid()}-00000002"
+        subprocess.run(
+            [tmux_bin, "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", ready_name, "-c", str(tmp_path)],
+            check=True,
+            env=env,
+        )
+        pool.warm_name = ready_name
+        pool.warm_cwd = str(tmp_path)
+        pool.warm_proc = lingering
+        assert pool.claim(str(tmp_path), "mc-ready") is True
+        sessions = _tmux_sessions(sock)
+        assert "mc-ready" in sessions and ready_name not in sessions
+        assert pool._retired == [(lingering, "")]
+
+        # Reaping the finished warm_proc on tick() leaves the claimed mc-ready session intact
+        lingering.terminate()
+        lingering.wait(timeout=3)
+        pool.tick()
+        assert pool._retired == []
+        assert "mc-ready" in _tmux_sessions(sock)
+    finally:
+        if lingering.poll() is None:
+            lingering.kill()
+            lingering.wait(timeout=3)
+        pool.cleanup()
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
 def test_term_bridge_multiplex_standby_claim_run_and_cleanup(tmp_path):
     sock = f"gl-tb-test-{os.getpid()}"
@@ -436,10 +583,13 @@ def test_stale_select_event_surrogates_backpressure_and_spawn_failure(tmp_path, 
         fake_pool.warm_name = "gl-warm-1-bbbb"
         fake_pool.warm_cwd = str(tmp_path)
         fake_pool.warm_proc = _FailProc(None)  # type: ignore[assignment]
-        assert fake_pool.claim(str(tmp_path), "mc-x") is False
+        with monkeypatch.context() as mp:
+            mp.setattr(fake_pool, "has_session", lambda _s: False)
+            assert fake_pool.claim(str(tmp_path), "mc-x") is False
+        assert fake_pool.warm_name == "gl-warm-1-bbbb" and not fake_pool._retired and "gl-warm-1-bbbb" not in killed
         fake_pool.warm_proc = _FailProc(1)  # type: ignore[assignment]
         assert fake_pool.claim(str(tmp_path), "mc-x") is False
-        assert "gl-warm-1-bbbb" in killed
+        assert fake_pool.warm_name is None and "gl-warm-1-bbbb" in killed
 
         ret_proc = subprocess.Popen(["/bin/sh", "-c", "sleep 30"])
         fake_pool._retired.append((ret_proc, "gl-warm-1-cccc"))
