@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import types
 from unittest import mock
 
@@ -516,20 +517,44 @@ def test_unregister_by_name_forge_path_and_deleted_dir(home, repo, monkeypatch, 
         ade_basement.unregister("ghost")
 
 
+def test_runs_harness_reads_the_real_process_tree(tmp_path):
+    """A harness that runs as node is told from a REPL by its argv, under the pane's shell, through a real `ps`."""
+    codex = tmp_path / "bin" / "codex"
+    codex.parent.mkdir()
+    codex.write_text("import time\ntime.sleep(30)\n")
+    shell = subprocess.Popen(["/bin/sh", "-c", f"{sys.executable} {codex}; :"])  # the pane's shell, its agent a child
+    repl = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])  # a REPL: no harness in its argv
+    try:
+        for _ in range(50):
+            procs = ade_basement._proc_args()
+            if any(pp == str(shell.pid) for pp, _ in procs.values()):
+                break
+            time.sleep(0.1)
+        assert ade_basement._runs_harness(shell.pid, "codex", procs)
+        assert not ade_basement._runs_harness(shell.pid, "gemini", procs)
+        assert not ade_basement._runs_harness(repl.pid, "codex", procs)
+        assert not ade_basement._runs_harness(None, "codex", procs) and not ade_basement._runs_harness(shell.pid, "codex", {})
+    finally:
+        for pr in (shell, repl):
+            pr.kill()
+        subprocess.run(["pkill", "-f", str(codex)], check=False)
+
+
 def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkeypatch):
     import osc
 
-    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01"):
+    for sess in ("mc-06498300", "mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001"):
         osc.save_session_state(sess, {"status": {"state": "done", "app": "agy"}}, home=home)
-    # %45: nvim and %48: a node dev server, each named its session's agent by the session's OSC sidecar
+    # %45: nvim, %48: a node dev server and %51: a node REPL holding unsaved state, each named its session's agent by the
+    # session's OSC sidecar (%51's Codex quit; Codex runs as node too, so only its argv tells them apart)
     agents = [{"handle": h, "agentType": t} for h, t in (("%38", "codex"), ("%40", "agy"), ("%43", "agy"), ("%45", "agy"),
-                                                         ("%48", "claude"), ("%49", "claude"))]
+                                                         ("%48", "claude"), ("%49", "claude"), ("%51", "codex"))]
     fake_trees = [
         {"id": "/repo", "path": "/repo", "repoId": "/repo", "isMainWorktree": True},
         {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False, "agents": agents},
     ]
     listed = [
-        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "node"},
+        {"handle": "%38", "session": "mc-06498300", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "node", "pid": "938"},
         {"handle": "%39", "session": "mc-06498300", "cwd": "/repo.feat/sub", "title": "zsh", "at": "1", "cmd": "-zsh"},
         {"handle": "%40", "session": "mc-shared01", "cwd": "/repo.feat", "title": "devbox", "at": "1", "cmd": "agy"},
         {"handle": "%41", "session": "mc-shared01", "cwd": "/repo", "title": "zsh", "at": "1", "cmd": "zsh"},
@@ -540,6 +565,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         {"handle": "%47", "session": "sh-editor01", "cwd": "/repo.feat", "title": "zsh", "at": "1", "cmd": "zsh"},
         {"handle": "%48", "session": "mc-claude001", "cwd": "/repo.feat", "title": "npm", "at": "1", "cmd": "node"},
         {"handle": "%49", "session": "mc-claude001", "cwd": "/repo.feat", "title": "✳ Claude Code", "at": "1", "cmd": "2.1.339"},
+        {"handle": "%51", "session": "mc-repl0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "951"},
     ]
     fake_panes = [dict(p) for p in listed]
     # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
@@ -572,6 +598,9 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     monkeypatch.setattr(ade_basement, "outside", lambda *a, **k: None)
     monkeypatch.setattr(ade_basement.ade_common, "set_goal", lambda path, goal: calls.append(("set_goal", path, goal)))
     monkeypatch.setattr(ade_basement, "tmux", tmux)
+    # %38's login shell runs Codex under node; %51 runs a bare REPL
+    monkeypatch.setattr(ade_basement, "_proc_args", lambda: {"938": ("1", "-zsh"), "939": ("938", "node /opt/homebrew/bin/codex --yolo"),
+                                                             "951": ("1", "node --interactive")})
 
     # If worktrunk.remove fails, nothing is killed
     monkeypatch.setattr(ade_basement.worktrunk, "remove", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dirty")))
@@ -594,9 +623,9 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01"}, at_self_kill
     assert not any(c[0] == "kill-session" for c in calls)
     assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
-                    "%47": "sh-editor01", "%48": "mc-claude001"}
+                    "%47": "sh-editor01", "%48": "mc-claude001", "%51": "mc-repl0001"}
     assert osc.load_session_state("mc-06498300", home=home) is None  # every pane gone: tmux ended it
-    for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01"):
+    for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001"):
         assert osc.load_session_state(sess, home=home) is not None
 
     # Not its session's last pane (an editor stays beside it): the session lives on, and so does its sidecar

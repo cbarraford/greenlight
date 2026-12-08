@@ -1153,19 +1153,53 @@ def _teardown(main, path):
 ID_HELP = "`greenlight.py ade worktree list` shows each one's id"
 
 
+def _proc_args():
+    """{pid: (ppid, argv string)} for every process, or {} when ps fails."""
+    try:
+        out = subprocess.run(["ps", "-ww", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    rows = {}
+    for line in out.splitlines():
+        f = line.split(None, 2)
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            rows[f[0]] = (f[1], f[2] if len(f) > 2 else "")
+    return rows
+
+
+def _runs_harness(pid, h, procs):
+    """Whether the process tree under a pane's pid names harness `h` in some argv (`node …/bin/codex`): a generic `node`
+    or `bun` pane is an agent only on that proof; `node --interactive` beside an agent isn't."""
+    names = last_agent.CMDS.get(h, set()) - {"node", "bun"}
+    tree, todo = set(), [str(pid or "")]
+    while todo:  # ponytail: O(procs × depth) walk, fine for one remove
+        p = todo.pop()
+        if p in procs and p not in tree:
+            tree.add(p)
+            todo += [c for c, (pp, _) in procs.items() if pp == p]
+    return any(c.split(".")[0] in names for p in tree for tok in procs[p][1].split() for c in tok.split("/"))
+
+
 def _worktree_pane_targets(path, all_panes, paths, agents):
     """{session: [(pane handle, what runs in it)]} for the panes owned by `path` that run a bare shell, or one of its agents
     (`agents`: handle -> agentType) still running its own harness's command (an OSC sidecar is per session, so it can name
-    an editor split beside the agent). Anything else (an editor with unsaved buffers, a REPL, a quiet server) runs on.
-    ponytail: a `node` REPL beside a Codex/Gemini/opencode/pi agent (their harness runs as node too) still goes."""
-    pm = _path_map(paths)
+    an editor split beside the agent, or a REPL after the agent quit). Anything else (an editor with unsaved buffers, a
+    REPL, a quiet server) runs on: a harness that runs as node or bun counts only when its process tree's argv names it."""
+    pm, procs = _path_map(paths), None
     out: dict[str, list[tuple[str, str]]] = {}
     for p in all_panes:
-        sess, handle = p.get("session") or "", p.get("handle") or ""
-        if (sess and handle.startswith("%")  # never `-t ''`: tmux's current pane
-                and (osc.is_bare_shell(p.get("cmd") or "") or last_agent.cmd(p) in last_agent.CMDS.get(last_agent.harness_of(agents.get(handle)) or "", ()))
-                and _owner_of(p.get("cwd") or "", pm) == path):
-            out.setdefault(sess, []).append((handle, p.get("cmd") or ""))
+        sess, handle, c = p.get("session") or "", p.get("handle") or "", last_agent.cmd(p)
+        h = last_agent.harness_of(agents.get(handle)) or ""
+        if not (sess and handle.startswith("%") and _owner_of(p.get("cwd") or "", pm) == path):  # never `-t ''`: tmux's current pane
+            continue
+        if not osc.is_bare_shell(p.get("cmd") or ""):
+            if c not in last_agent.CMDS.get(h, ()):
+                continue
+            if c in ("node", "bun"):
+                procs = _proc_args() if procs is None else procs
+                if not _runs_harness(p.get("pid"), h, procs):
+                    continue
+        out.setdefault(sess, []).append((handle, p.get("cmd") or ""))
     return out
 
 
