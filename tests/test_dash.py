@@ -214,6 +214,28 @@ with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.obje
     assert _launches[0][3] == "claude" and "--model" not in _launches[0]
 dash.settings("prompt-agent-set", "widgets/ci", "{}")
 assert dash.prompt_agent("widgets", "ci") is None and not dash._agents_file("widgets").exists()
+import io  # noqa: E402
+# #446: a chat/skill review dispatch (`run --kind review --saved`) carries your saved review prompt, filled, on its agent pick,
+# even when the card has no Review move, with the chat's extra text appended as typed (its {mr} not filled)
+_rrow = {"project": "octo/widgets", "name": "ws", "next": {"step": "approved", "owner": "reviewers"},
+         "mr": {"state": "opened", "role": "reviewer", "iid": 7, "ref": "#7", "web_url": "https://x/pull/7", "title": "Add index"}}
+assert not [m for m in dash.moves(_rrow) if m["kind"] == "review"]
+dash.settings("prompt-set", "widgets/review", "My review of {mr} ({url}): {title}. Rules: {rules}")
+dash.settings("prompt-agent-set", "widgets/review", json.dumps({"model": "codex:gpt-5.5"}))
+_launches.clear()
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value=_rrow), \
+        mock.patch.object(dash.greenlight, "orca", side_effect=lambda *a: _launches.append(a)), mock.patch.object(dash.sys, "argv", ["dash.py", "run", "ws", "--kind", "review", "--saved"]), \
+        mock.patch.object(dash.sys, "stdin", io.StringIO("Look hard at {mr}'s migration.")), mock.patch.object(dash.ws_state, "record_attempt"):
+    dash.main()
+_p = _launches[0][_launches[0].index("--prompt") + 1]
+assert _launches[0][3] == "codex" and _launches[0][-2:] == ("--model", "gpt-5.5"), _launches[0]
+assert _p.startswith("My review of #7 (https://x/pull/7): Add index. Rules: none\n\nLook hard at {mr}'s migration."), _p
+with mock.patch.object(dash, "live_agents", return_value=_live), mock.patch.object(dash, "_scanned_row_for", return_value={**_rrow, "mr": None}):
+    assert "no MR" in dash.run("ws", "", kind="review", saved=True)["error"] and "--saved needs" in dash.run("ws", "x", kind="suggest", saved=True)["error"]
+dash.settings("prompt-set", "widgets/review", "")
+dash.settings("prompt-agent-set", "widgets/review", "{}")
+import chat  # noqa: E402 - the chat's and the skill's dispatch instructions name the command
+assert "--saved" in chat.PROMPT and "--kind <review|threads|ci|conflicts|verify> --saved" in (Path(dash.greenlight.ROOT) / "SKILL.md").read_text()
 # console transcript: prompts, replies, tool calls; drops reminders, meta and subagent lines
 import json
 import tempfile

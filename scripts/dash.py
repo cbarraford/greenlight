@@ -8,6 +8,8 @@
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
     dash.py run <ws> < prompt                       launch an agent in that workspace with the prompt on stdin
+    dash.py run <ws> --kind K --saved [< extra]     the same with K's saved prompt (review|threads|ci|conflicts|verify: yours, the
+                                                    repo's, else the bundled one, filled for its MR, on its saved agent pick), extra text appended
     dash.py transcript <ws> [--before CURSOR]       one JSON line: the agents' conversation there, newest page first (the agent card's All output)
     dash.py logextras <ws>                          one JSON line: All output's extras: the sessions' tokens and estimated cost
                                                     (log_view.usage), and the files the branch touched (tree diff branch, else head)
@@ -332,6 +334,27 @@ def _ci_notes(r):
         return []
 
 
+def prompt_vals(r, ci=False):
+    """The {vars} a row's move prompts fill in (COMMON + KINDS). ci: read the CI notes ledger too."""
+    mr = r.get("mr") or {}
+    lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
+    greenlight.seed_row_main(r)
+    doc = greenlight.lifecycle_doc(r["project"])
+    return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
+                             doc["rules"] or None, doc["checklist"] or None)),
+                last_review_sha=mr.get("reviewed_sha"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
+                failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
+                goal=r.get("goal") or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if ci else None)
+
+
+def filled_prompt(r, kind, vals=None):
+    """(text, yours): the row's prompt for kind (prompt_of) with its {vars} filled, the one a card move sends."""
+    text, own = prompt_of(r["project"].rsplit("/", 1)[-1], kind, r["project"])
+    vals, ok = vals or prompt_vals(r, ci=kind == "ci"), set(COMMON + KINDS[kind])
+    text = re.sub(r"\{(\w+)\}", lambda m: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
+    return _strip_ctrl(text), own
+
+
 def moves(r, blk=None, card=None, attempts=None, full_send=False):
     """Both hover cards' (and the page's) buttons for this row's open MR, most urgent first: conflicts › ci › threads (the MR's fixes) ›
     review (your review is the next move) › merge (greenlight can merge now; never beside a fix) › ready (take it out of
@@ -363,22 +386,12 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
     on_auto = {} if held_or_parked or r.get("_stale_forge") else {**autorun().get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
-    lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
-    greenlight.seed_row_main(r)
-    doc = greenlight.lifecycle_doc(r["project"])
-    vals = dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
-                             doc["rules"] or None, doc["checklist"] or None)),
-                last_review_sha=mr.get("reviewed_sha"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
-                failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
-                goal=goal or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if on["ci"] else None)
+    vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
     picks = prompt_agents(repo)
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
-            text, own = prompt_of(repo, kind, r["project"])
-            ok = set(COMMON + KINDS[kind])
-            text = re.sub(r"\{(\w+)\}", lambda m, ok=ok: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
-            text = _strip_ctrl(text)
+            text, own = filled_prompt(r, kind, vals)
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
             out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": [j["name"] for j in mr.get("failed_jobs") or []]})
@@ -2415,8 +2428,10 @@ def _clear_suggest_cache(name):
             (DASH / "suggest" / f"{safe(name)}.json").unlink(missing_ok=True)
 
 
-def run(name, prompt, worktree_id=None, kind="", source="center"):
-    """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer."""
+def run(name, prompt, worktree_id=None, kind="", source="center", saved=False):
+    """Launch an agent in the workspace with `prompt`. Refuses while its agent is working or waiting on an answer.
+    saved: start from kind's saved prompt filled for the workspace's MR (the card move's own, filled_prompt), with `prompt`
+    appended as extra context: chat and skill dispatches send what the dashboard's buttons send (#446)."""
     w, ag = next(((w, ag) for w, ag in live_agents().values() if w["worktreeId"] == worktree_id), (None, None)) if worktree_id else \
         next(((w, ag) for w, ag in live_agents().values() if w["displayName"] == name), (None, None))
     if not w:
@@ -2427,6 +2442,10 @@ def run(name, prompt, worktree_id=None, kind="", source="center"):
     if ag.get("state") == "waiting":
         return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
+    if saved:
+        if kind not in KINDS or not row.get("mr") or not row.get("project"):
+            return {"error": f"no saved {kind or 'kind'} prompt to fill: {name} has no MR in the last scan" if kind in KINDS else f"--saved needs --kind {'|'.join(KINDS)}"}
+        prompt = "\n\n".join(x for x in (filled_prompt(row, kind)[0], prompt) if x)  # filled first: the extra text's {vars} stay as typed
     card_key = row.get("card") or name
     if row and "Prior attempt failed" not in prompt:
         card = ws_state.load(card_key)
@@ -4011,9 +4030,9 @@ def main():
         kind = a[a.index("--kind") + 1] if "--kind" in a[:-1] else ""
         if kind and not re.fullmatch(r"[a-z_]{1,32}", kind):
             sys.exit("bad --kind")
-        prompt = sys.stdin.read().strip()[:8000]
+        prompt, saved = sys.stdin.read().strip()[:8000], "--saved" in a[2:]  # --saved: the cap is on the extra text, not the filled prompt
         try:
-            print(json.dumps({"name": a[1], **(run(a[1], prompt, kind=kind) if prompt else {"error": "empty prompt"})}))
+            print(json.dumps({"name": a[1], **(run(a[1], prompt, kind=kind, saved=saved) if prompt or saved else {"error": "empty prompt"})}))
         except Exception as e:
             oops(a, e)
             print(json.dumps({"name": a[1], "error": str(e)[:200]}))
