@@ -280,6 +280,40 @@ def sig(r):
     return f"{step}@{(r.get('mr') or {}).get('sha') or head(r)}"
 
 
+def ci_jobs(r):
+    """Which run failed: a re-run's jobs get new ids (GitLab) or run URLs (GitHub). '' when none are listed."""
+    keys = sorted(str(j.get("id") or j.get("url") or j.get("name")) for j in (r.get("mr") or {}).get("failed_jobs") or []
+                  if isinstance(j, dict))
+    return ws_state.digest(" ".join(keys)) if keys else ""
+
+
+def ci_mark(r):
+    """The CI run a ci_green dispatch or fork verdict is about: {} for any other step, or when no failed jobs are listed."""
+    return {"ci": c} if r["next"]["step"] == "ci_green" and (c := ci_jobs(r)) else {}
+
+
+def ci_superseded(r, f, records):
+    """An automatic fork verdict on a CI run that has since been re-run: the new failure is judged afresh, not held by the old
+    one. Never a verdict the user gave or answered, or one from before verdicts kept their run (no `ci`)."""
+    if not f or f.get("provider") == "user" or not f.get("ci") or fork_answer(f, records):
+        return False
+    return bool((c := ci_jobs(r)) and c != f["ci"])  # f is keyed by sig(r): a ci_green verdict
+
+
+def drop_superseded(r, s, f, card):
+    """A superseded CI verdict: close its question, then drop it. False, keeping the verdict for the next tick, when the user
+    answered its question since the tick read the journal (checked after the close, which never closes an answered one), the card changed,
+    or a write failed."""
+    try:
+        if f.get("ping_key") in greenlight.pinged():
+            greenlight.resolve(f["ping_key"], "the CI run it asked about was re-run and failed again: a new situation")
+        if fork_answer(f, ws_state.decision_records()):
+            return False
+        return set_fork(r["card"], s, None, ws_state.fork_token(card))
+    except Exception:  # noqa: BLE001 - the outbox or the card couldn't be written: the verdict stays, so the next tick retries
+        return False
+
+
 def keyed(rows, migrate=True):
     return ws_state.keyed(rows, migrate=migrate)
 
@@ -287,7 +321,9 @@ def keyed(rows, migrate=True):
 def fork(r, card):
     """Why this dispatch needs judgment, or None when it's mechanical."""
     s, step = sig(r), r["next"]["step"]
-    same = [d for d in card["dispatches"] if d.get("sig") == s]
+    ci = ci_mark(r).get("ci")
+    # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
+    same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)]
     nxt_agent = r["next"].get("agent")
     if same and "out of tokens" in r["next"]["action"] and nxt_agent and nxt_agent not in {d["agent"] for d in same}:
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
@@ -1202,6 +1238,13 @@ def plan(rows, cards, judge=True):
                 act(do="cmd", cmd=cmd, action=nxt["action"])
         elif nxt["owner"] == "agent":
             s, why = sig(r), fork(r, card)
+            if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
+                records = ws_state.decision_records()
+            if ci_superseded(r, f, records or []):  # a new run: its verdict goes, and the question it asked (a dry plan: this tick only)
+                if judge and not drop_superseded(r, s, f, card):
+                    act(do="skip", why="the old CI run's question was just answered, or its verdict couldn't be dropped; the next tick looks again")
+                    continue
+                card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
             pending = next((d for d in card["dispatches"] if d.get("pending")), None)
             if pending:
                 if time.time() - pending.get("ts", 0) < 120:
@@ -1249,7 +1292,8 @@ def plan(rows, cards, judge=True):
             latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
             if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
                 why = f"greenlight's judged '{cached['choice']}' didn't move it either"  # never a silent stall
-                cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "ts": int(time.time())}
+                cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "ts": int(time.time()),
+                          **ci_mark(r)}
             if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
                 cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}  # before it launched
                 if judge:
@@ -1271,7 +1315,7 @@ def plan(rows, cards, judge=True):
                                     context=ws_state.brief(card), model=fullsend.model() if fullsend.is_member(r) else None)
                 low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
                 cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
-                          "provider": ans.get("provider"), "why": why, "ts": int(time.time())}
+                          "provider": ans.get("provider"), "why": why, "ts": int(time.time()), **ci_mark(r)}
                 if stale and (cached := rejudged(stale, cached, ans)) is None:  # counted, so a model that's down isn't asked forever
                     fails = stale.get("rejudge_fails", 0) + 1
                     set_fork(r["card"], s, given_back(stale, fails), ws_state.fork_token(card))
@@ -1311,7 +1355,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None):
             mr = r.get("mr") or {}
             c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
-                                "assignment": assignment, "pending": True}] + c["dispatches"]
+                                "assignment": assignment, "pending": True, **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
                 return False
@@ -1350,7 +1394,10 @@ def set_fork(name, s, v, expected=None, decision=None):
         c = ws_state.load(name)
         if expected is not None and ws_state.fork_token(c) != expected:
             return False
-        c["forks"][s] = v
+        if v is None:
+            c["forks"].pop(s, None)
+        else:
+            c["forks"][s] = v
         if decision:
             c["decisions_made"] = ws_state.push(c["decisions_made"], decision)
             c["noted_decisions"] = ws_state.push(c.get("noted_decisions", []), decision)
@@ -1761,14 +1808,28 @@ def _seed_asked_repos(rows, cards, open_keys, live_snapshot, load_decisions):
     return asked
 
 
-TRIAGE_Q = ("A fresh verifier couldn't prove this about the change: \"{gap}\". Can a coding agent working in this repo prove it with "
-            "the repo's own tools and test harness (tests, the uitest app on the test Mac, a scripted repro), with no human sign-off, "
-            "no physical hardware or input it can't drive, and no environment the repo doesn't have?")
+TRIAGE_Q = "A fresh verifier couldn't prove this about the change: \"{gap}\". Who can close this gap?"
+TRIAGE_WHO = {  # the user's first: the catch-all, and what a model that didn't answer says (decide.local)
+    "person": "a person must decide, approve, confirm, review or give a go-ahead on something; or it's not clearly one of the other two "
+              "(pick this when a gap is mixed)",
+    "builder": "a coding agent working in this repo can prove it with the repo's own tools and test harness (tests, the uitest app on "
+               "the test Mac, a scripted repro), with no person's input",
+    "rig": "only physical hardware, real-world input or an environment the repo doesn't have could prove it, and no person needs to "
+           "decide or approve anything",
+}
+
+
+# a gap is a rig's only on a majority: real-model replays (claude-opus-5-5, 3 runs) put real rig gaps (no mic, Xcode, SSH, hosted
+# CI, the DESIGN §13 matrix) at rig 0.45-0.88 and every person's call and mixed gap at rig <= 0.10; min_confidence (0.75) passed
+# only the mic and SSH. Under half (a torn person 0.33 / rig 0.34) is a person's.
+TRIAGE_RIG_MIN = 0.5
+TRIAGE_MAX = 12  # gaps asked about in one call; a verdict with more is never accepted on triage alone (greenlight.verify_triage)
 
 
 def fullsend_triage(rows):
     """Full send: an uncertain verify escalated to the user is triaged once on the full-send model. The gaps a builder can prove go
-    back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and the verdict stays the user's. A model that didn't
+    back to it (greenlight.verify_phase: fix, then a fresh verifier); none, and every gap named as one only a missing rig holds back
+    (never a person's call), it's a pass when greenlight.fs_acceptable, else the user's. A model that didn't
     answer leaves it untriaged for the next tick. The row's next step is re-read in place, so this tick dispatches the builder."""
     out = []
     for r in rows:
@@ -1777,25 +1838,31 @@ def fullsend_triage(rows):
         if (nxt.get("step") != "verified" or nxt.get("owner") != "me" or v.get("phase") != "escalated" or v.get("verdict") != "uncertain"
                 or v.get("stale") or v.get("fs_triage") or v.get("fs_sent_back") or not v.get("unproven") or not fullsend.is_member(r)):
             continue
-        gaps = [u for u in v["unproven"] if isinstance(u, str) and u.strip()][:12]
+        gaps = [u for u in v["unproven"] if isinstance(u, str) and u.strip()][:TRIAGE_MAX]
         try:
             import decide  # noqa: PLC0415
             ans = decide.batch({"workspace": r["name"], "goal": r.get("goal") or mr.get("title") or ""},
-                               {str(i): {"type": "bool", "question": TRIAGE_Q.format(gap=g)} for i, g in enumerate(gaps)}, model=fullsend.model())
+                               {str(i): {"type": "choice", "question": TRIAGE_Q.format(gap=g), "options": TRIAGE_WHO} for i, g in enumerate(gaps)}, model=fullsend.model())
         except Exception:  # noqa: BLE001 - a backend error is a non-answer: the next tick asks again
             continue
-        if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()):
-            continue
-        provable = [g for i, g in enumerate(gaps) if (ans.get(str(i)) or {}).get("value")]
-        if not greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable):
+        if any(str(a.get("provider") or "local").startswith("local") for a in ans.values()) or not fullsend.is_member(r):
+            continue  # a non-answer, or it left full send while the model ran: the verdict stays the user's
+        who = [ans.get(str(i)) or {} for i in range(len(gaps))]
+        provable = [g for g, a in zip(gaps, who) if a.get("choice") == "builder"]
+        rig = [g for g, a in zip(gaps, who) if a.get("choice") == "rig" and a.get("confidence", 0) >= TRIAGE_RIG_MIN]
+        if not (rec := greenlight.verify_triage(r["project"], mr["iid"], v.get("sha"), provable, rig_only=rig)):
             continue
         mr["verify"] = greenlight.verify_status(r["project"], mr["iid"], mr.get("sha"))
+        accepted = rec.get("verdict") == "pass"
         if provable and (chk := greenlight._check_verify(r["project"], mr)):
             r["next"] = {**nxt, "owner": chk[0], "action": chk[1], "cmd": chk[2]}
+        elif accepted:  # off the user's queue now (phase_me runs next); the next scan finds the step after verified
+            r["next"] = {**nxt, "owner": "working", "action": "full send took the verdict as a pass: only a rig the repo doesn't have holds back each gap", "cmd": None}
         ws_state.record_activity(r["card"], f"Chief: {len(provable)} of {len(gaps)} unproven gaps go back to the builder" if provable
+                                 else "Chief: only a rig the repo doesn't have holds back each unproven gap and the grade clears the bar; verified" if accepted
                                  else "Chief: no unproven gap is one a builder can prove; the verdict is yours", kind="decided",
-                                 step="verified", ok=bool(provable), model=fullsend.model())
-        out.append(f"triaged {r['name']}: {len(provable)}/{len(gaps)} provable")
+                                 step="verified", ok=bool(provable) or accepted, model=fullsend.model())
+        out.append(f"triaged {r['name']}: {len(provable)}/{len(gaps)} provable" + (", accepted" if accepted else ""))
     return out
 
 

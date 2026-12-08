@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import autonomy  # noqa: E402
 import dash  # noqa: E402
 import decide  # noqa: E402
+import decisions  # noqa: E402
 import fullsend  # noqa: E402
 import greenlight  # noqa: E402
 import orchestrate  # noqa: E402
@@ -546,7 +547,7 @@ def test_tick_triage_runs_on_the_full_send_model_and_hands_the_row_to_the_builde
 
     def fake_batch(state: Any, qs: dict[str, Any], model: Any = None, **kw: Any) -> dict[str, Any]:
         asked.append((model, [q["question"] for q in qs.values()]))
-        return {k: {"value": "gated push" in q["question"], "prob": 0.9, "provider": "haiku"} for k, q in qs.items()}
+        return {k: {"choice": "builder" if "gated push" in q["question"] else "rig", "provider": "haiku"} for k, q in qs.items()}
 
     monkeypatch.setattr(decide, "batch", fake_batch)
     r = _escalated_row(str(wt))
@@ -564,9 +565,177 @@ def test_tick_triage_runs_on_the_full_send_model_and_hands_the_row_to_the_builde
     # a model that didn't answer leaves it untriaged, for the next tick
     greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
     _uncertain()
-    monkeypatch.setattr(decide, "batch", lambda state, qs, **kw: {k: {"value": False, "prob": 0.5, "provider": "local"} for k in qs})
+    monkeypatch.setattr(decide, "batch", lambda state, qs, **kw: {k: decide.local(decide.norm_q(q)) for k, q in qs.items()})
     assert orchestrate.fullsend_triage([_escalated_row(str(wt))]) == []
     assert "fs_triage" not in greenlight.verifications()["octo/greenlight#7"]
+
+
+def _graded_uncertain(avg: float = 4.5, unproven: tuple[str, ...] = ("a real mic",), defects: tuple[str, ...] = (),
+                      tier: str = "python") -> None:
+    import verify_grade  # noqa: PLC0415
+    greenlight.verify_record("octo/greenlight", 7, "auto", sha="abc1234567", unproven=unproven, defects=defects, tier=tier,
+                             scores={d: avg for d in verify_grade.DIM_KEYS}, gates=[{"name": "lint", "ok": True}, {"name": "test-py", "ok": True}],
+                             trigger_microtick=False)
+    assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain"
+
+
+def test_full_send_accepts_an_uncertain_whose_gaps_no_builder_can_prove(
+        gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most full-send stops were an uncertain verify held only by rig limits (a mic, real SSH): with no gap a builder can prove and a
+    grade over the ship bar, full send takes it as a pass. Under the bar, a blocking defect or a sign-off gap: still the user's."""
+    wt = tmp_path / "wt7"
+    wt.mkdir()
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+
+    def who(state: Any, qs: dict[str, Any], **kw: Any) -> dict[str, Any]:  # the model's call on each gap, from its wording
+        assert all(q["options"] == orchestrate.TRIAGE_WHO and list(q["options"])[0] == "person" for q in qs.values())
+        if any("leaves full send" in q["question"] for q in qs.values()):  # the user turns full send off while the model runs
+            fullsend.set_member(str(wt), "ws-7", "ws-7", False, wid="wt-7", branch="b7")
+        torn = {"choice": "rig", "confidence": 0.34, "provider": "haiku"}  # person 0.33 / builder 0.33 / rig 0.34
+        return {k: torn if "torn" in q["question"] else {"choice": "person" if "go-ahead" in q["question"] else "rig", "confidence": 0.6,
+                                                          "provider": "haiku"} for k, q in qs.items()}
+
+    monkeypatch.setattr(decide, "batch", who)
+    _graded_uncertain()
+    r = _escalated_row(str(wt))
+    assert orchestrate.fullsend_triage([r]) == ["triaged ws-7: 0/1 provable, accepted"]
+    rec = greenlight.verifications()["octo/greenlight#7"]
+    assert rec["verdict"] == "pass" and rec["accepted"]["by"] == "fullsend" and rec["accepted"]["gaps"] == ["a real mic"]
+    assert r["next"]["owner"] == "working" and r["mr"]["verify"]["phase"] == "pass"
+    assert greenlight._check_verify("octo/greenlight", {"iid": 7, "sha": "abc1234567"}) is None
+    assert greenlight.verify_status("octo/greenlight", 7, "def9999999")["phase"] == "verify"  # a new commit is verified again
+
+    # a person's call the sign-off regex doesn't know: the model names it a person's, so it's never waived as a missing rig
+    go_ahead = "A human on the product team must give the final go-ahead on the chosen behavior before this can merge."
+    assert not greenlight.SIGNOFF_GAP_RE.search(go_ahead)
+    for kw in ({"avg": 3.8}, {"unproven": ("the maintainer's sign-off on the screenshots",)}, {"unproven": (go_ahead,)},
+               {"unproven": ("a real mic", go_ahead)}, {"unproven": ("a torn call on the new default",)},
+               {"tier": "go"}):  # a tier the grader doesn't know: no gate list says what had to run
+        fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+        greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+        _graded_uncertain(**kw)  # type: ignore[arg-type]
+        r = _escalated_row(str(wt))
+        assert orchestrate.fullsend_triage([r]) == [f"triaged ws-7: 0/{len(kw.get('unproven', 'x'))} provable"], kw
+        rec = greenlight.verifications()["octo/greenlight#7"]
+        assert rec["verdict"] == "uncertain" and "accepted" not in rec and r["next"]["owner"] == "me", kw
+    # more gaps than one triage call asks about: the unasked ones were never classified, so it's never accepted on triage
+    greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+    _graded_uncertain(unproven=tuple(f"a real mic {i}" for i in range(orchestrate.TRIAGE_MAX)) + ("run the Python tests",))
+    r = _escalated_row(str(wt))
+    assert orchestrate.fullsend_triage([r]) == [f"triaged ws-7: 0/{orchestrate.TRIAGE_MAX} provable"]
+    assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain" and r["next"]["owner"] == "me"
+    # it left full send while the model ran: the rig-only verdict stays the user's
+    greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+    _graded_uncertain(unproven=("a real mic; the user leaves full send",))
+    r = _escalated_row(str(wt))
+    assert orchestrate.fullsend_triage([r]) == [] and greenlight.verifications()["octo/greenlight#7"]["verdict"] == "uncertain"
+    fullsend.set_member(str(wt), "ws-7", "ws-7", True, wid="wt-7", branch="b7")
+    # a minor defect doesn't hold it, a blocking one fails it outright; a receipt from before `clean` stays the user's
+    greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+    _graded_uncertain(defects=("minor: a typo",))
+    ok = greenlight.verifications()["octo/greenlight#7"]
+    assert greenlight.fs_acceptable(ok) and not greenlight.fs_acceptable({**ok, "grade": {**ok["grade"], "clean": None}})
+    greenlight.verify_record("octo/greenlight", 7, "reset", trigger_microtick=False)
+    greenlight.verify_record("octo/greenlight", 7, "auto", sha="abc1234567", unproven=("a real mic",), defects=("major: drops the queue",),
+                             tier="python", scores=ok["scores"], gates=ok["gates"], trigger_microtick=False)
+    assert greenlight.verifications()["octo/greenlight#7"]["verdict"] == "fail"
+
+
+def test_a_ci_rerun_that_fails_again_is_a_new_situation(gl_home: Path, tmp_path: Path) -> None:
+    """A Fix CI agent that re-runs a flaky job leaves the head alone: a re-run that failed again (new job URLs) isn't the same
+    situation, so it's no "didn't move it" fork. The same failed jobs still are, and a dispatch from before (no `ci`) still counts."""
+    r = _row(str(tmp_path))
+    r["mr"]["failed_jobs"] = [{"name": "tests", "url": "https://github.com/o/r/actions/runs/1/job/11"}]
+    ws_state.observe(r)
+    assert orchestrate.record_dispatch(r, orchestrate.sig(r))
+    card = ws_state.load("ws-7")
+    assert card["dispatches"][0]["ci"] == orchestrate.ci_jobs(r) != ""
+    assert orchestrate.fork(r, card) and "didn't move it" in orchestrate.fork(r, card)  # the same failure: a repeat
+    r["mr"]["failed_jobs"] = [{"name": "tests", "url": "https://github.com/o/r/actions/runs/1/job/12"}]  # re-run, failed again
+    assert orchestrate.fork(r, card) is None
+    del card["dispatches"][0]["ci"]  # recorded before jobs were kept: still a repeat
+    assert orchestrate.fork(r, card)
+    assert orchestrate.ci_jobs({"mr": {}}) == ""  # no failed jobs listed: nothing to tell runs apart, so every dispatch counts
+
+
+def test_a_ci_rerun_drops_an_automatic_fork_but_not_the_users(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The "didn't move it" verdict for one run asked the user again after a re-run failed with new jobs: through plan, an automatic
+    verdict on a superseded run is judged afresh (here: dispatched), and the question it asked is resolved, not left beside a new one.
+    The same run, a verdict the user gave, or one from before verdicts kept their run (no `ci`) still holds."""
+    r = _row(str(tmp_path))
+    r["mr"]["failed_jobs"] = [{"name": "tests", "url": "https://github.com/o/r/actions/runs/1/job/11"}]
+    ws_state.observe(r)
+    s = orchestrate.sig(r)
+    a = orchestrate.record_dispatch(r, s)
+    assert orchestrate.record_dispatch(r, s, "claude", expected=a)
+    card = ws_state.load("ws-7")
+    card["dispatches"][0]["ts"] -= 600
+    card["forks"][s] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "rule", "why": "same", "ts": int(time.time()) - 300,
+                        "ping_key": "@stuck:ws-7:q1", **orchestrate.ci_mark(r)}
+    with ws_state.lock():
+        ws_state.save(card)
+    greenlight.pinged({"@stuck:ws-7:q1": int(time.time()) - 300})
+
+    def did(judge: bool = False) -> str:  # a tick's rows come from the scan, which holds a row whose question is still open
+        rows = [{**r, "next": dict(r["next"])}]
+        greenlight.asking_holds(rows)
+        return "held" if rows[0]["next"]["owner"] == "me" else orchestrate.plan(rows, {}, judge=judge)[0]["do"]
+    assert did() == "held"  # the same run: its verdict holds
+    r["mr"]["failed_jobs"][0]["url"] = "https://github.com/o/r/actions/runs/1/job/12"  # re-run, failed again
+    assert did() == "dispatch" and s in ws_state.load("ws-7")["forks"]  # a dry plan changes nothing
+    # closing the old question failed, or the user answered it after the tick read the journal: both stay, for the next tick
+    def broken(key: str, why: str) -> None:
+        raise OSError("outbox")
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "resolve", broken)
+        assert did(judge=True) == "skip"
+    assert ws_state.load("ws-7")["forks"][s]["ping_key"] == "@stuck:ws-7:q1" and "@stuck:ws-7:q1" in greenlight.pinged()
+    late = [{"key": "@stuck:ws-7:q1", "answered": time.time(), "choice": 1}]
+    assert not orchestrate.ci_superseded(r, ws_state.load("ws-7")["forks"][s], late)  # once read, the answer holds it
+    # the user answers just as the tick closes the question: the real close leaves an answered one, and the verdict stays
+    decisions.asked("ws-7: greenlight won't continue on its own\nOptions: dispatch again | leave it", key="@stuck:ws-7:q1", infer_ws=False)
+    real_resolve = greenlight.resolve
+
+    def answer_then_resolve(key: str, why: str) -> None:
+        with decisions.book() as recs:
+            decisions.settle(next(x for x in recs if x["key"] == key), "leave it", "chat")
+        real_resolve(key, why)
+    with monkeypatch.context() as mp:
+        mp.setattr(greenlight, "resolve", answer_then_resolve)
+        assert not orchestrate.drop_superseded(r, s, ws_state.load("ws-7")["forks"][s], ws_state.load("ws-7"))
+    assert s in ws_state.load("ws-7")["forks"]
+    assert next(x for x in decisions.load() if x["key"] == "@stuck:ws-7:q1")["answer"] == "leave it"
+    with decisions.book() as recs:  # the rest of the test: no answer on file
+        recs.clear()
+    greenlight.pinged({"@stuck:ws-7:q1": int(time.time()) - 300})
+    assert did(judge=True) == "dispatch"
+    assert s not in ws_state.load("ws-7")["forks"] and "@stuck:ws-7:q1" not in greenlight.pinged()  # gone, with its question
+    # the fix agent re-ran it and run 12 failed again: the model's verdict on it carries run 12, so the next tick keeps it
+    # (no re-judge and no new question every tick)
+    a = orchestrate.record_dispatch(r, s)
+    assert orchestrate.record_dispatch(r, s, "claude", expected=a)
+    card = ws_state.load("ws-7")
+    card["dispatches"][0]["ts"] -= 600
+    with ws_state.lock():
+        ws_state.save(card)
+    asked: list[str] = []
+    monkeypatch.setattr(orchestrate, "decide_choice", lambda state, q, opts, **kw: asked.append(q) or
+                        {"choice": opts[0], "confidence": 0.4, "provider": "haiku"})
+    assert did(judge=True) == "fork" and len(asked) == 1
+    assert ws_state.load("ws-7")["forks"][s]["ci"] == orchestrate.ci_jobs(r)
+    orchestrate.set_fork("ws-7", s, ws_state.load("ws-7")["forks"][s] | {"done": True, "ping_key": "@stuck:ws-7:q2"})  # act asked
+    assert did(judge=True) == "held" and len(asked) == 1
+    card = ws_state.load("ws-7")
+    del card["forks"][s]["ci"]  # a verdict from before verdicts kept their run: nothing says it was for another one
+    with ws_state.lock():
+        ws_state.save(card)
+    r["mr"]["failed_jobs"][0]["url"] = "https://github.com/o/r/actions/runs/1/job/13"
+    assert did() == "held"
+    card = ws_state.load("ws-7")
+    card["forks"][s] |= {"ci": "old-run", "provider": "user"}  # the user's own call stays, re-run or not
+    with ws_state.lock():
+        ws_state.save(card)
+    assert did(judge=True) == "held" and s in ws_state.load("ws-7")["forks"]
 
 
 def test_a_members_fix_brief_runs_unattended(gl_home: Path, tmp_path: Path) -> None:

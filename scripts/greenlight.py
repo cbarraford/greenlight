@@ -1176,9 +1176,23 @@ def verify_status(project, iid, head_sha):
     return out
 
 
-def verify_triage(project, iid, sha, provable):
-    """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove (none: it stays the user's). Once per
-    verdict, and never on one that follows a send-back (fs_sent_back). Returns the record, or None when it no longer applies."""
+SIGNOFF_GAP_RE = re.compile(r"sign[- ]?off|maintainer|owner'?s|user'?s (ok|approval|review)|approv", re.I)
+
+
+def fs_acceptable(rec):
+    """Full send may take an uncertain verdict as a pass itself: the grader called it a pass but for its unproven gaps (grade.clean,
+    set when it was recorded), and none of them is a sign-off: that one is always the user's (verify_triage also needs the model to
+    name every gap a rig's)."""
+    # a backstop: a sign-off worded some other way is caught by the triage's own question (orchestrate.TRIAGE_WHO: person)
+    return (rec.get("grade") or {}).get("clean") is True and not any(SIGNOFF_GAP_RE.search(str(u)) for u in rec.get("unproven") or ())
+
+
+def verify_triage(project, iid, sha, provable, rig_only=None):
+    """Full send's triage of an uncertain verdict at sha: the unproven gaps a builder can prove. None, and it's a pass when
+    fs_acceptable (accepted by fullsend), else the user's. Once per verdict, and never on one that follows a send-back
+    (fs_sent_back). rig_only: the gaps the model named as held back only by a rig the repo doesn't have (no person's call);
+    it's accepted only when that's every gap on the receipt: one unasked, unanswered or a person's keeps it the user's.
+    Returns the record, or None when it no longer applies."""
     key, f = f"{project}#{iid}", STATE / "verify.json"
     with (STATE / "verify.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1187,6 +1201,10 @@ def verify_triage(project, iid, sha, provable):
         if not rec or rec.get("verdict") != "uncertain" or rec.get("sha") != sha or rec.get("fs_triage") or rec.get("fs_sent_back"):
             return None
         rec["fs_triage"] = {"sha": sha, "provable": [u for u in provable if isinstance(u, str) and u.strip()], "ts": int(time.time())}
+        gaps = {u for u in rec.get("unproven") or () if isinstance(u, str) and u.strip()}
+        if not rec["fs_triage"]["provable"] and gaps <= set(rig_only or ()) and fs_acceptable(rec):  # every gap, of all, is a rig's
+            rec["accepted"] = {"by": "fullsend", "ts": int(time.time()), "was": "uncertain", "gaps": list(rec.get("unproven") or [])}
+            rec["verdict"] = "pass"
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(vs, indent=1))
         os.replace(tmp, f)
@@ -1280,9 +1298,11 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
         if provider:
             grade["provider"] = str(provider)
         final_verdict = grade["verdict"]
+    # graded a pass but for its gaps: what a waiver (config verify.waivers) or full send's triage (fs_acceptable) may lift
+    clean = graded and final_verdict == "uncertain" and verify_grade.evaluate_grade(
+        unproven=(), requested_verdict="auto", **grading)["verdict"] == "pass"
     waived = waivable(defs, unp) if final_verdict == "uncertain" else []
-    # a waiver only lifts the gaps off a verdict that is otherwise a graded pass: never an ungraded one
-    if waived and verify_grade.evaluate_grade(unproven=(), requested_verdict="auto", **grading)["verdict"] == "pass":
+    if waived and clean:
         final_verdict = "pass"  # its only gaps are ones you waived (config verify.waivers); the receipt keeps them
         if grade:
             grade["reason"] = "pass: every unproven gap matches a waiver (config verify.waivers)"
@@ -1305,6 +1325,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
                         if k in grade}
         if grade.get("provider"):
             rec["grade"]["provider"] = grade["provider"]
+        if clean:
+            rec["grade"]["clean"] = True
         if grade.get("scores"):
             rec["scores"] = grade["scores"]
         if grade.get("gates"):
@@ -4162,6 +4184,8 @@ def _held_stuck_agent(row, card, records, steward=False):
         return False
     cached = forks.get(orchestrate.sig(row))
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
+        return False
+    if orchestrate.ci_superseded(row, cached, records):  # a CI re-run failed again: the tick judges it afresh
         return False
     pkey = cached.get("ping_key")
     if not pkey:
