@@ -53,6 +53,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -228,6 +229,36 @@ def scenarios_for(r):
     if not rec or not isinstance(rec.get("items"), list):
         return None
     return rec
+
+
+def reviewed_save(project, iid, sha, target):
+    """Record the head a review round read (not one pushed after it), so the next round reads only what changed since."""
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha or "") or not str(iid).isdigit() or not project or not target:
+        raise ValueError("usage: lifestage.py reviewed <project> <iid> <sha> <target>")
+    save("reviewed", f"{project}#{iid}", {"sha": sha, "target": target})
+
+
+def review_scope(path, target, head, rec):
+    """What a review round reads. The whole diff when no earlier round is on record (or it read this same head, so its
+    findings may be lost, or another target, or a commit this checkout lacks); else only what changed since it: a plain
+    diff, or after a rebase or force-push a range-diff against the target, so the target's own commits aren't reviewed."""
+    last = (rec or {}).get("sha") or ""
+    whole = f"the whole diff: `git diff origin/{target}...{head}`"
+    if not last or head.startswith(last) or last.startswith(head) or rec.get("target") != target:
+        return whole
+
+    def git(*a):
+        return subprocess.run(["git", "-C", str(path), *a], capture_output=True, text=True, timeout=60)
+
+    if git("cat-file", "-e", f"{last}^{{commit}}").returncode:
+        return whole
+    base = f"origin/{target}"
+    if not git("merge-base", "--is-ancestor", last, head).returncode and \
+            git("merge-base", base, last).stdout == git("merge-base", base, head).stdout:
+        return f"only what changed since the last round read {last[:12]}: `git diff {last}..{head}`"
+    return (f"only what changed since the last round read {last[:12]} (rebased or force-pushed since): "
+            f"`git range-diff {base} {last} {head}`. Its `!` entries show how a commit's patch changed; "
+            "review each `>` (new) commit with `git show`; `=` entries were already reviewed")
 
 
 def checks(r):
@@ -550,6 +581,13 @@ def main():
         sys.exit(selftest(cmd) if cmd else "usage: lifestage.py selftest [--] <test command...>")
     if sys.argv[1:2] == ["scenarios"]:
         sys.exit(_scenarios_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["reviewed"]:
+        try:
+            reviewed_save(*sys.argv[2:6])
+        except (TypeError, ValueError):
+            sys.exit("usage: lifestage.py reviewed <project> <iid> <sha> <target>")
+        print(json.dumps({"reviewed": sys.argv[4]}))
+        return
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     found = [(r, of(r)) for r in rows() if not args or r["name"] in args or r["id"] in args]
     if "--json" in sys.argv:

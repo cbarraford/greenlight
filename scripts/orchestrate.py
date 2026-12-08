@@ -354,6 +354,8 @@ def brief(r, card, handoff=""):
             doc = {"file": "(unknown)", "rules": "", "stages": []}
         extra = "".join(f"\nFailed job: {j.get('name')} ({j.get('stage')}): {j.get('url')}" for j in (mr.get("failed_jobs") or [])[:10])
         extra += "".join(f"\nThread: {t}" for t in (mr.get("todo_threads") or [])[:10])
+        if nxt["step"] == "reviewed":
+            extra += _review_round(r, mr)
         if nxt.get("cascade") == "rebase":
             extra += "\nStack cascade rebase: push the rebased branch with `audit.py gate push --execute --force-with-lease` after running tests."
         if (v := mr.get("verify") or {}).get("phase") == "fix":  # the verified step's defects, back to the builder: fix and push, don't record a verdict
@@ -392,6 +394,20 @@ def brief(r, card, handoff=""):
                  f"> {q}\nIf the user's answer isn't in this brief, ask it again with the AskUserQuestion tool (agy: ask_question; in plain text, ending your last message on the question, if you have neither) and act on the answer; don't guess.")
     return (body + _intake_context(r) + (f"\n\n{prebake_ctx}" if prebake_ctx else "")
             + (f"\n\n{handoff}" if handoff else "") + (f"\n\n{overlap}" if overlap else "") + "\n\n" + ws_state.brief(card))
+
+
+def _review_round(r, mr):
+    """The `reviewed` step's scope: the first round reads the whole diff, a later one only what changed since the head the
+    last round read (lifestage.py reviewed records it), so a fix round isn't billed for the whole PR again."""
+    import lifestage  # noqa: PLC0415
+    sha, target, iid = mr.get("sha") or "", mr.get("target_branch") or "", mr.get("iid")
+    if not (sha and target and iid and r.get("project")):
+        return ""
+    rec = lifestage.record("reviewed", {"name": f"{r['project']}#{iid}"})
+    scope = lifestage.review_scope(r.get("path") or ".", target, sha, rec if r.get("path") else None)
+    cmd = shlex.join(["python3", str(Path(lifestage.__file__).resolve()), "reviewed", r["project"], str(iid), sha, target])
+    return (f"\nReview scope: give the three reviewers {scope}, and the goal. Once they've read it, before you fix anything, "
+            f"record the head they read: `{cmd}`.")
 
 
 NO_PUSH_LINES = (("Don't push, post, resolve or retry anything until I say so.",
