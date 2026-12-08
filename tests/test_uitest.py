@@ -1214,6 +1214,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ok(f"mc.asked({{name: {TRUST!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'Old A'}}, {{key: '2', label: 'Old B'}}], "
            "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
         ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)  # the picker, about to go stale
+        ok(f"Object.assign(bState(ui.ask[{TRUST!r}]), {{step: 2, picks: {{0: [0], 1: [0]}}}})")  # both answered, not sent: on a question sheet ⌘↵ would send it
         ok(trusting)  # the puck turns trust under the stale batch (the ask's reply still holds it)
         ui1.wait_for("dashboard", trust_sheet, timeout=5)
         assert ui1.eval("dashboard", f"Boolean(batchQs(ui.ask[{TRUST!r}]))")["result"] is True, "no stale batch left to guard"
@@ -1227,7 +1228,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         keys = ui1.eval("dashboard", "(() => { document.removeEventListener('keydown', __kd, true); return __keys })()")["result"]
         assert keys == ["1", "ArrowRight", "2", "ArrowLeft", "Meta+Enter"], f"the page saw {keys}"
         step, picks = ui1.eval("dashboard", f"(b => [b.step || 0, Object.keys(b.picks || {{}}).length])(ui.ask[{TRUST!r}].b || {{}})")["result"]
-        assert ui1.eval("dashboard", trust_sheet)["result"] is True and not sent() and (step, picks) == (0, 0), \
+        assert ui1.eval("dashboard", trust_sheet)["result"] is True and not sent() and (step, picks) == (2, 2), \
             f"the trust sheet took an answer: step {step}, {picks} picks, {sent()}"
         opens = "[...document.querySelectorAll('.sheet button')].filter(b => b.textContent.trim() === 'Open workspace').length"
         assert ui1.eval("dashboard", opens)["result"] == 1, "one Open workspace on the trust sheet"
