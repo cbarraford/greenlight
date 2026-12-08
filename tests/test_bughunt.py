@@ -22,7 +22,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import bughunt  # noqa: E402
+import diag  # noqa: E402
 import uitest  # noqa: E402
+
+# diag reads the git SHA once, through subprocess.run: do it before a test mocks that, or a lone test run
+# (pytest -k) hands the mock an extra git call and a side_effect list runs dry (StopIteration).
+diag.version()
 
 
 def test_normalize_and_fingerprint():
