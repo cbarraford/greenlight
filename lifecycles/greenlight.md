@@ -31,6 +31,7 @@ Options: `automerge`
 ## Checklist
 
 - `scripts/*.py`: Run `make lint` and `make test-py`.
+- `.github/workflows/*.yml` (a job watching other jobs, like runner-health's `queued`): Run the head's workflow file, only its trigger changed, in a scratch repo with no self-hosted runners. Confirm the watcher fails at its timeout naming the queued jobs, record the run's status, then cancel the run.
 - `scripts/greenlight.py` (scan, lifecycle, or `last.json` schema): Check backward compatibility with an existing `~/.greenlight/last.json`, and that `lifecycle_doc` / `lifecycle_md` round-trip.
 - `scripts/term_bridge.py`, `scripts/ade_basement.py`, `scripts/tmux_server.py` or `app/Sources/App.swift` `paneCmd` (anything that starts `tmux -L greenlight`): On the Mac the server must still come from `tmux_server.py ensure` (launchd): after a fresh start `python3 scripts/tmux_server.py status` shows `"launchd": true`, and no test's `gl-*` socket ever gets a LaunchAgent.
 - `scripts/tryout.py`, `scripts/verify_grade.py`: Run `tests/test_tryout.py`, verify diff-tier classification, rubric threshold enforcement, and `tryout.py doctor --host mini` when `mini` is reachable.
