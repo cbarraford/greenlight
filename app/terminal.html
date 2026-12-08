@@ -3455,7 +3455,8 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘F / ⌘E find (⌘G / ⌘⇧G next / previous while it's open), ⌘Home / End / PgUp / PgDn scroll, ⌘← / → / ⌫ line start / end / kill,
 // ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
-  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey && !$("card").hidden && $("card").contains(document.activeElement)) return cardTab(e);
+  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey && !$("card").hidden && ($("card").contains(document.activeElement)  // a used card's actions that
+    || !cardHover && (!document.activeElement || document.activeElement === document.body))) return cardTab(e);  // disable or redraw themselves (Merge…) drop focus to body
   if (e.target.closest?.("#card textarea")) return;  // the goal box keeps its own keys (this listener captures)
   if (e.key === "Escape" && (!$("menu").hidden || !$("card").hidden)) {
     e.preventDefault(); e.stopPropagation(); clearTimeout(hoverT);

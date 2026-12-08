@@ -1309,6 +1309,18 @@ test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cy
   await page.keyboard.press("Escape");
   assert.equal(await page.$eval("#card", c => c.hidden), true, "Esc closes the card");
   assert.ok(await row.evaluate(r => r === document.activeElement), "and the keys go back to the row that opened it");
+  await row.click({button: "right"}); await page.waitForSelector("#card:not([hidden])"); await page.keyboard.press("Escape");
+  assert.ok(await row.evaluate(r => r === document.activeElement), "opened by a right-click too");
+  // an action that disables or redraws itself under the keys (Merge: armed, then Merging…) drops focus to body: Tab still stays in the card
+  await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "mg", path: "/w/mg", branch: "mg", main: false, agent: "done",
+    state: "needs", puck: "mg", mr: {ref: "!61", state: "opened"}, moves: [{kind: "merge", how: "Squash", target: "main"}]}]}));
+  await page.locator(".ws", {hasText: "mg"}).first().focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  await page.focus("#card .mg .go"); await page.keyboard.press("Enter"); await page.keyboard.press("Enter");
+  assert.match(await page.$eval("#card .mg", b => b.textContent), /Merging !61/, "Merge armed and pressed from the keyboard");
+  await page.evaluate(() => term.tree({op: "merge", path: "/w/mg", ok: true, ref: "!61", target: "main", how: "Squash"}));  // the box redrawn: its button gone
+  await page.keyboard.press("Tab");
+  assert.ok(await page.evaluate(() => $("card").contains(document.activeElement)), "Tab after the pressed Merge lands back in the card");
+  await page.keyboard.press("Escape"); assert.equal(await page.$eval("#card", c => c.hidden), true);
 });
 
 test("workspace card Connect: a new tab resumes the agent's session ID, or attaches its live Basement session", async page => {
