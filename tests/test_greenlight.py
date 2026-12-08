@@ -886,6 +886,11 @@ with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base())
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))
     _bf.write_text(_nest("3. `docs` — Docs.\n").replace("3. `merge`", "4. `merge`"))
     assert [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]] == ["ci_green", "qa", "docs", "merge"]
+    _own.unlink()  # a first save over such a base (the page shows it as read) follows it too, however deep it nests
+    _bf.write_text(_nest("").replace("Run: Owner:", "Run: Owner: Phase:").replace("`me` `make ci`", "`build` `me` `make ci`"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_bf.read_text().replace("3. `merge`", "3. `docs` — Docs.\n4. `merge`"))
+    assert greenlight.lifecycle_doc("acme/follow")["follows_base"] == ["stages"]
     _deep = "# d\n\n1. `merge` — m.\n2. `deploy` — d. Done: Run: `x` `check=b`\n"  # settles into a check step after merge
     assert greenlight._as_saved("acme/follow", _bf, _deep, "bundled")[1] == {"stages"}
 _own.unlink()

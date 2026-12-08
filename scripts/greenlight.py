@@ -985,7 +985,7 @@ def _follow_base(project, doc, stamp):
         return  # another base: the playbook awaits your approval, or a bundled file is gone
     base, refused = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
     for k in same:
-        if k not in refused and _part_hash(doc, k) != _part_hash(base, k):
+        if k not in refused and stamp[k] != _part_hash(base, k):  # the base moved since the stamp
             doc.setdefault("saved", {})[k], doc[k] = doc[k], base[k]  # saved: your file's own text of it
             doc.setdefault("follows_base", []).append(k)
     if doc.get("follows_base"):
@@ -1002,7 +1002,7 @@ def stamped_lifecycle_md(project, doc, unsent=()):
     cur = lifecycle_doc(project) if unsent else {}
     held = {k for k in unsent if k in cur.get("follows_base", ())}
     doc = {**doc, **{k: cur.get(k, "") for k in unsent}, **{k: cur["saved"][k] for k in held}}
-    md = lifecycle_md(project, doc)
+    md = _settled_md(project, doc)
     prev = _stamp(own.read_text()) if (own := _own_lifecycle(project)) else {}
     # a copy saved over a bundled or default lifecycle keeps that base: one approved or shipped since would freeze what followed it
     f, text, kind = _kind_base(project, prev.get("src"))
@@ -1016,6 +1016,21 @@ def stamped_lifecycle_md(project, doc, unsent=()):
                  **{k: prev[k] if k in kept and k in prev else _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
+
+
+def _settled_md(project, doc):
+    """lifecycle_md, saved again until it reads back as written: the text _as_saved hashes a base by, so a first save of a base
+    that settles over several saves still follows it. A later round it refuses leaves the one-save text."""
+    md = lifecycle_md(project, doc)
+    for _ in range(TIDY_ROUNDS):
+        try:
+            nxt = lifecycle_md(project, _parse_lifecycle(STATE / "lifecycles" / "settle.md", md, "yours"))
+        except ValueError:
+            return md
+        if nxt == md:
+            break
+        md = nxt
+    return md
 
 
 def _as_saved(project, f, text, kind):

@@ -619,10 +619,9 @@ dash.settings("lifecycle-set", "greenlight", json.dumps({**g2, "checklist": ""})
 assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == ""
 # the app never sends local checks, and the host picker only options: a followed base's (a dev copy's is the PR's) never
 # lands in your file, and they keep following it
-from unittest import mock as _mock
 _lb = Path(tempfile.mkdtemp()) / "lc-base.md"
 _lcv = lambda c: f"# lc\n\nWhy.\n\n1. `ci_green` — CI.\n2. `merge` — Merge.\n\n## Local Checks\n\n- `lint`: {c}\n"
-with _mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
     _lb.write_text(_lcv("make lint"))
     _g = dash.settings("lifecycle-get", "lc", "")
     dash.settings("lifecycle-set", "lc", json.dumps({k: _g[k] for k in ("stages", "options", "checklist", "intro")} | {"rules": "Mine."}))
