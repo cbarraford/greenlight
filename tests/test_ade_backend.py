@@ -535,7 +535,7 @@ def test_runs_harness_reads_the_real_process_tree(tmp_path):
     try:
         for _ in range(50):
             ade_basement._KIDS = (0.0, {})
-            if ade_basement._kids().get(shell.pid):
+            if ade_basement._runs_harness(shell.pid, "codex"):
                 break
             time.sleep(0.1)
         assert ade_basement._runs_harness(shell.pid, "codex")
@@ -557,7 +557,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     # %45: nvim, %48: a node dev server and %51: a node REPL holding unsaved state, each named its session's agent by the
     # session's OSC sidecar (%51's Codex quit; Codex runs as node too, so only its argv tells them apart)
     agents = [{"handle": h, "agentType": t} for h, t in (("%38", "codex"), ("%40", "agy"), ("%43", "agy"), ("%45", "agy"),
-                                                         ("%48", "claude"), ("%49", "claude"), ("%51", "codex"), ("%52", "codex"))]
+                                                         ("%48", "claude"), ("%49", "claude"), ("%51", "codex"), ("%52", "codex"), ("%53", "codex"))]
     fake_trees = [
         {"id": "/repo", "path": "/repo", "repoId": "/repo", "isMainWorktree": True},
         {"id": "/repo.feat", "path": "/repo.feat", "repoId": "/repo", "isMainWorktree": False, "agents": agents},
@@ -576,6 +576,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         {"handle": "%49", "session": "mc-claude001", "cwd": "/repo.feat", "title": "✳ Claude Code", "at": "1", "cmd": "2.1.339"},
         {"handle": "%51", "session": "mc-repl0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "951"},
         {"handle": "%52", "session": "mc-quit0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "952"},
+        {"handle": "%53", "session": "mc-quit0001", "cwd": "/repo.feat", "title": "node", "at": "1", "cmd": "node", "pid": "955"},
     ]
     fake_panes = [dict(p) for p in listed]
     # the live server: %44 sits in mc-hidden01 but the listing missed it (a tab in its folder splits the row)
@@ -602,7 +603,9 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
         now["%46"]["cwd"] = "/repo"
         now["%47"]["cmd"] = "vim"
         now["%38"]["cwd"] = "/repo/.git/wt/trash/repo.feat-1796220395"
-        procs[952] = [(954, "0:01", "node --interactive")]
+        procs[952] = [(954, "0:01", "node --interactive")]  # and %53's Codex quit into a server that runs a Gemini
+        procs[955] = [(956, "0:01", "node server.js")]
+        procs[956] = [(957, "0:01", "node /opt/homebrew/bin/gemini")]
 
     monkeypatch.setattr(ade_basement, "worktrees", lambda: fake_trees)
     monkeypatch.setattr(ade_basement, "panes", lambda cmd=False: [dict(p) for p in fake_panes])
@@ -612,9 +615,9 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     # %38's login shell runs Codex under node; %51 runs a bare REPL
     # %52's Codex quits into a node REPL during the remove: re-read before the kill, it runs on
     # (only a fresh ps read sees that: a cached one still holds the listing's). %38's Codex is _spawn's grandchild
-    procs = {1: [(938, "1:00", "-zsh"), (951, "1:00", "node --interactive"), (952, "1:00", "-zsh")],
+    procs = {1: [(938, "1:00", "-zsh"), (951, "1:00", "node --interactive"), (952, "1:00", "-zsh"), (955, "1:00", "-zsh")],
              938: [(939, "1:00", "zsh -lic codex --yolo")], 939: [(940, "1:00", "node /opt/homebrew/bin/codex --yolo")],
-             952: [(953, "1:00", "node /opt/homebrew/bin/codex")]}
+             952: [(953, "1:00", "node /opt/homebrew/bin/codex")], 955: [(958, "1:00", "node /opt/homebrew/bin/codex")]}
     cached = dict(procs)
     monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: procs if fresh else cached)
 
@@ -639,7 +642,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     assert at_self_kill["checked"] == {"mc-shared01", "mc-hidden01", "mc-claude001", "sh-editor01", "mc-quit0001"}, at_self_kill
     assert not any(c[0] == "kill-session" for c in calls)
     assert live == {"%41": "mc-shared01", "%43": "mc-hidden01", "%44": "mc-hidden01", "%42": "mc-other123", "%45": "sh-editor01", "%46": "sh-editor01",
-                    "%47": "sh-editor01", "%48": "mc-claude001", "%51": "mc-repl0001", "%52": "mc-quit0001"}
+                    "%47": "sh-editor01", "%48": "mc-claude001", "%51": "mc-repl0001", "%52": "mc-quit0001", "%53": "mc-quit0001"}
     assert osc.load_session_state("mc-06498300", home=home) is None  # every pane gone: tmux ended it
     for sess in ("mc-shared01", "mc-hidden01", "mc-other123", "sh-editor01", "mc-repl0001", "mc-quit0001"):
         assert osc.load_session_state(sess, home=home) is not None
@@ -650,7 +653,7 @@ def test_remove_closes_worktree_tmux_panes_and_ignores_trashed_cwds(home, monkey
     osc.save_session_state("mc-06498300", {"status": {"state": "done", "app": "codex"}}, home=home)
     fake_panes[:] = [dict(p) for p in listed]
     live.update({"%38": "mc-06498300", "%50": "mc-06498300"})  # %50: nvim, no target
-    ade_basement._close_panes({"mc-06498300": [("%38", "node")]}, "/repo.feat", ["/repo", "/repo.feat"])
+    ade_basement._close_panes({"mc-06498300": [("%38", "node", "codex")]}, "/repo.feat", ["/repo", "/repo.feat"])
     assert ("list-panes", "-s", "-t", "=mc-06498300", "-F", "#{pane_id}") in calls and "%38" not in live
     assert at_self_kill["sidecar"] is not None and osc.load_session_state("mc-06498300", home=home) is not None
     live.pop("%50")
