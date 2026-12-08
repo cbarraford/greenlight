@@ -1280,6 +1280,74 @@ test("full send: Chief's moves sit in a panel along the bottom that folds to its
     assert.deepEqual(p2._errs, []);
   } finally { await p2.close() }
 });
+test("full send: the log's top edge drags to resize it, by pointer and keys, bounded, kept across a refresh mid-drag, a fold and a reload", async page => {
+  const now = Math.floor(Date.now() / 1000), s = fsSnap();
+  s.pucks[2].activity = Array.from({length: 12}, (_, k) => ({ts: now - 60 * k, kind: "decided", summary: `Move ${k}`}));
+  await page.setViewportSize({width: 1300, height: 900});
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const geo = (pg = page) => pg.evaluate(() => { const r = q => document.querySelector(q).getBoundingClientRect();
+    return {log: r(".fslog").height, top: r(".fslog").top, rows: r(".fsmain").height, view: r(".fsv").height, grip: r("#fs-grip"), pb: document.querySelector(".fspb").scrollTop} });
+  const g0 = await geo();
+  assert.equal(await page.$eval("#fs-grip", e => getComputedStyle(e).cursor), "row-resize", "no resize cursor on the handle");
+  assert.equal(await page.getAttribute("#fs-grip", "role"), "separator");
+  const y = g0.grip.y + g0.grip.height / 2, x = g0.grip.x + g0.grip.width / 2;
+  assert.ok(Math.abs(y - g0.top) <= 3, "the handle isn't on the log's top edge");
+  await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(x, y + 1); await page.mouse.move(x, y); await page.mouse.up();  // a jitter, not a drag
+  assert.equal(await page.evaluate(() => localStorage.getItem("fsLogH")), null, "a 1px jitter pinned the default height");
+  await page.mouse.move(x, y); await page.mouse.down();
+  await page.mouse.move(x, y - 60, {steps: 4});
+  assert.ok(Math.abs((await geo()).log - (g0.log + 60)) <= 1, "dragging up didn't make the log taller");
+  await page.evaluate(s => mc.update({...s, ts: 5, pucks: s.pucks.map(p => ({...p, sig: p.sig + "d"}))}), s);  // a refresh mid-drag rebuilds the panel
+  assert.ok(Math.abs((await geo()).log - (g0.log + 60)) <= 1, "a refresh mid-drag reset the height");
+  await page.mouse.move(x, y - 100, {steps: 4});
+  assert.ok(Math.abs((await geo()).log - (g0.log + 100)) <= 1, "a refresh mid-drag dropped the drag");
+  await page.mouse.move(x, -400, {steps: 4});  // past the top: the rows above keep their least
+  let g = await geo(); assert.ok(g.rows >= 159 && g.view - g.log >= 159, `the rows were squeezed away (${g.rows}px)`);
+  await page.mouse.move(x, 2000, {steps: 4});  // past the bottom: the log keeps its least
+  g = await geo(); assert.ok(g.log >= 119 && g.log < 130, `the log was squeezed away (${g.log}px)`);
+  await page.mouse.move(x, y - 40, {steps: 4}); await page.mouse.up();
+  const chosen = (await geo()).log;
+  assert.ok(Math.abs(chosen - (g0.log + 40)) <= 1);
+  await page.mouse.move(x, y + 200);  // released: moving no longer resizes
+  assert.equal((await geo()).log, chosen, "the drag outlived the release");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("fsrsz")), false);
+  assert.equal(Number(await page.evaluate(() => localStorage.getItem("fsLogH"))), Math.round(chosen));
+  await page.focus("#fs-grip"); await page.keyboard.press("ArrowUp"); await page.keyboard.press("ArrowUp");  // the keyboard
+  assert.ok(Math.abs((await geo()).log - (chosen + 32)) <= 1, "↑ didn't make it taller");
+  await page.keyboard.press("ArrowDown");
+  const keyed = (await geo()).log; assert.ok(Math.abs(keyed - (chosen + 16)) <= 1, "↓ didn't make it shorter");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-grip", "the arrows moved the keys off the handle");
+  assert.equal(Number(await page.getAttribute("#fs-grip", "aria-valuenow")), Math.round(keyed));
+  await page.evaluate(s => mc.update({...s, ts: 6, pucks: s.pucks.map(p => ({...p, sig: p.sig + "k"}))}), s);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "fs-grip", "a refresh dropped the handle's keys");
+  assert.equal((await geo()).log, keyed, "a refresh reset the height");
+  await page.evaluate(() => { document.querySelector(".fspb").scrollTop = 50 });
+  await page.click("#fs-logtog");  // folded: the header bar alone, and no handle
+  assert.ok((await page.evaluate(() => document.querySelector(".fslog").getBoundingClientRect().height)) <= 48, "folded, it kept the chosen height");
+  assert.ok(await page.locator("#fs-grip").isHidden(), "folded, the handle still shows");
+  await page.click("#fs-logtog");
+  g = await geo(); assert.equal(g.log, keyed, "unfolding lost the chosen height"); assert.equal(g.pb, 50, "unfolding lost the log's place");
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 1300, height: 420}); await page.evaluate(() => window.__rz);  // the window shrinks under the chosen height
+  g = await geo(); assert.ok(g.rows >= 159 && g.log >= 119, `a short window squeezed one away (rows ${g.rows}px, log ${g.log}px)`);
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 1300, height: 900}); await page.evaluate(() => window.__rz);
+  assert.equal((await geo()).log, keyed, "growing the window back lost the chosen height");
+  const p2 = await boot(page.context().browser(), {view: "fullsend", fsLogH: String(Math.round(keyed))});  // a reload keeps it
+  try {
+    await p2.evaluate(s => mc.update(s), s);
+    assert.ok(Math.abs((await geo(p2)).log - keyed) <= 1, "a reload lost the chosen height");
+    await p2.dblclick("#fs-grip");  // double-click: the default again, and a refresh keeps it
+    await p2.evaluate(s => mc.update({...s, ts: 8, pucks: s.pucks.map(p => ({...p, sig: p.sig + "r"}))}), s);
+    assert.ok(Math.abs((await geo(p2)).log - g0.log) <= 1, "double-click didn't restore the default");
+    assert.equal(await p2.evaluate(() => localStorage.getItem("fsLogH")), "");
+    assert.deepEqual(p2._errs, []);
+  } finally { await p2.close() }
+  for (const bad of ["NaN", "Infinity", "-50"]) {  // a bad stored value: the default
+    const p3 = await boot(page.context().browser(), {view: "fullsend", fsLogH: bad});
+    try { await p3.evaluate(s => mc.update(s), s); assert.ok(Math.abs((await geo(p3)).log - g0.log) <= 1, `a stored ${bad} broke the default`) } finally { await p3.close() }
+  }
+});
 test("full send: when Chief stops to ask, the segment shows the needs badge and the row's Answer goes down to its session (issue 421)", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "needs"}); Object.assign(s.pucks[2].agent, {state: "waiting", last: "Rebase or merge main?"});

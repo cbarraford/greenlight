@@ -12,6 +12,8 @@ final class UITestServer {
     let socketPath: String
     private var listenFD: Int32 = -1
     private var stopped = false
+    /// nativeDrag's held press (hold: true): the page, and where the pointer is in its window.
+    private var held: (web: WKWebView, at: NSPoint)?
     /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
     /// macDown: the Mac's stream is out (macStream).
     final class Trees { var asks = 0, ends = 0, hold = false, held: Process?, stream: Process?, macDown = false }
@@ -395,8 +397,11 @@ final class UITestServer {
                 done(["ok": true, "result": NSNull()])
             }
 
-        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click)
+        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click)
             nativeClick(req, app: app, done: done)
+
+        case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
+            nativeDrag(req, app: app, done: done)  // unless "hold"; no selector: carry on the held press from where it is
 
         case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space, Left, Right or one character; "meta": with ⌘) into the target's page
             nativeKey(req, app: app, done: done)
@@ -666,22 +671,92 @@ final class UITestServer {
         guard let sel = req["selector"] as? String, let web = webView(for: target, app: app), let win = web.window else {
             return done(["ok": false, "error": "invalid target or missing selector"])
         }
+        centre(of: sel, in: web, done: done) { xy, p in
+            let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false, count = max(1, req["count"] as? Int ?? 1)
+            func ev(_ type: NSEvent.EventType, _ n: Int) -> NSEvent? {
+                NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
+                                   context: nil, eventNumber: 0, clickCount: n, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
+            }
+            win.makeFirstResponder(web)
+            for n in 1...count {  // "count": 2 a double click, as AppKit numbers one: each press carries its click's number
+                guard let down = ev(right ? .rightMouseDown : .leftMouseDown, n), let up = ev(right ? .rightMouseUp : .leftMouseUp, n) else {
+                    return done(["ok": false, "error": "no event"])
+                }
+                if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
+            }
+            done(["ok": true, "x": xy[0], "y": xy[1]])
+        }
+    }
+
+    /// A selector's centre: in the page (scrolled into view first), and in its window's coordinates.
+    private func centre(of sel: String, in web: WKWebView, done: @escaping ([String: Any]) -> Void, then: @escaping ([Double], NSPoint) -> Void) {
         let js = "((s) => { const e = document.querySelector(s); if (!e) return null; e.scrollIntoView({block: 'nearest'}); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] })"
         web.callJS(js, [sel], done: { val, _ in
             guard let xy = val as? [Double], xy.count == 2 else { return done(["ok": false, "error": "no element for selector"]) }
-            let p = web.convert(NSPoint(x: xy[0], y: web.isFlipped ? xy[1] : web.bounds.height - xy[1]), to: nil)
-            let t = ProcessInfo.processInfo.systemUptime, right = req["right"] as? Bool ?? false
-            func ev(_ type: NSEvent.EventType) -> NSEvent? {
-                NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber,
-                                   context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown || type == .rightMouseDown ? 1 : 0)
-            }
-            guard let down = ev(right ? .rightMouseDown : .leftMouseDown), let up = ev(right ? .rightMouseUp : .leftMouseUp) else {
-                return done(["ok": false, "error": "no event"])
-            }
-            win.makeFirstResponder(web)
-            if right { web.rightMouseDown(with: down); web.rightMouseUp(with: up) } else { web.mouseDown(with: down); web.mouseUp(with: up) }
-            done(["ok": true, "x": xy[0], "y": xy[1]])
+            then(xy, web.convert(NSPoint(x: xy[0], y: web.isFlipped ? xy[1] : web.bounds.height - xy[1]), to: nil))
         })
+    }
+
+    /// A drag as the window routes one to the WKWebView: mouseDown, mouseDragged every 4 points (WebKit coalesces a burst: the
+    /// page may see one pointermove, at the end), mouseUp. While it's held,
+    /// NSEvent.pressedMouseButtons (which WebKit reads for a pointer event's `buttons`) says the left button is down, as the
+    /// hardware would: synthesized events never press it. "hold": keep it pressed, for a snapshot to land mid-drag.
+    private func nativeDrag(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let dy = (req["dy"] as? NSNumber)?.doubleValue ?? 0, hold = req["hold"] as? Bool ?? false
+        // a bound before the press: past Int.max the step count traps, and a huge one blocks the main thread
+        guard dy.isFinite, abs(dy) <= 10_000 else { return done(["ok": false, "error": "dy out of range (±10000)"]) }
+        func ev(_ type: NSEvent.EventType, _ at: NSPoint, _ win: NSWindow) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+        }
+        func drag(_ web: WKWebView, from: NSPoint) {
+            guard let win = web.window else { held = nil; UITestServer.pressed(false); return done(["ok": false, "error": "no window"]) }
+            let steps = max(1, Int((abs(dy) / 4).rounded(.up)))
+            var at = from
+            for i in 1...steps where dy != 0 {
+                at = NSPoint(x: from.x, y: from.y - dy * Double(i) / Double(steps))  // window y runs up, the page's down
+                if let e = ev(.leftMouseDragged, at, win) { web.mouseDragged(with: e) }
+            }
+            if hold {
+                held = (web, at)
+            } else {
+                held = nil
+                UITestServer.pressed(false)  // first: WebKit reads the buttons as it takes the up, and one still down makes it a pointermove
+                if let up = ev(.leftMouseUp, at, win) { web.mouseUp(with: up) }
+            }
+            done(["ok": true, "held": hold])
+        }
+        if let sel = req["selector"] as? String {
+            let target = req["target"] as? String ?? "dashboard"
+            guard held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
+            guard let web = webView(for: target, app: app), let win = web.window else { return done(["ok": false, "error": "invalid target"]) }
+            centre(of: sel, in: web, done: done) { _, p in
+                // again here: another request may have pressed while the lookup ran (drag() is synchronous, so this holds)
+                guard self.held == nil else { return done(["ok": false, "error": "a drag is held: carry it on, or release it, first"]) }
+                guard let down = ev(.leftMouseDown, p, win) else { return done(["ok": false, "error": "no event"]) }
+                win.makeFirstResponder(web)
+                UITestServer.pressed(true)
+                web.mouseDown(with: down)
+                drag(web, from: p)
+            }
+        } else if let (web, at) = held {
+            drag(web, from: at)
+        } else {
+            done(["ok": false, "error": "no drag held: give a selector"])
+        }
+    }
+
+    /// The left button's state for NSEvent.pressedMouseButtons, its getter swapped once for one that adds it to the hardware's.
+    private static var leftDown = false, swapped = false
+    private static func pressed(_ down: Bool) {
+        leftDown = down
+        let sel = #selector(getter: NSEvent.pressedMouseButtons)
+        guard !swapped, let m = class_getClassMethod(NSEvent.self, sel) else { return }
+        swapped = true
+        typealias Getter = @convention(c) (AnyObject, Selector) -> Int
+        let real = unsafeBitCast(method_getImplementation(m), to: Getter.self)
+        let mine: @convention(block) (AnyObject) -> Int = { me in real(me, sel) | (UITestServer.leftDown ? 1 : 0) }
+        method_setImplementation(m, imp_implementationWithBlock(mine))
     }
 
     private static let nativeKeys: [String: (UInt16, String)] = ["tab": (48, "\t"), "escape": (53, "\u{1b}"), "return": (36, "\r"), "space": (49, " "),

@@ -98,6 +98,16 @@ def _swift_module_cache() -> Path:
     return cache
 
 
+def click_req(target, selector, right, count):
+    """nativeClick's request: a count only past one click."""
+    return {"cmd": "nativeClick", "target": target, "selector": selector, "right": right, **({"count": count} if count > 1 else {})}
+
+
+def drag_req(target, selector, dy, hold):
+    """nativeDrag's request: no selector carries on the held press."""
+    return {"cmd": "nativeDrag", "target": target, "dy": dy, "hold": hold, **({"selector": selector} if selector else {})}
+
+
 def build_test_binary():
     """Compile an unoptimized scratch Greenlight test binary cached by Swift source hash."""
     srcs = swift_sources(include_tests=True)
@@ -1644,11 +1654,20 @@ class UITestSession:
         self._record("type", {"target": target, "selector": selector, "text": text}, res, time.monotonic() - t0)
         return res
 
-    def native_click(self, target, selector, right=False):
-        """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click(); right: a right click."""
+    def native_click(self, target, selector, right=False, count=1):
+        """A real AppKit mouse click (trusted, with WebKit's own focus rules), unlike click()'s el.click(); right: a right click;
+        count 2: a double click."""
         t0 = time.monotonic()
-        res = rpc(self.socket_path, {"cmd": "nativeClick", "target": target, "selector": selector, "right": right})
-        self._record("nclick", {"target": target, "selector": selector, "right": right}, res, time.monotonic() - t0)
+        res = rpc(self.socket_path, click_req(target, selector, right, count))
+        self._record("nclick", {"target": target, "selector": selector, "right": right, "count": count}, res, time.monotonic() - t0)
+        return res
+
+    def native_drag(self, target, selector, dy, hold=False):
+        """A real AppKit drag: press on selector's centre, move dy px down (negative: up), release unless hold.
+        selector None: carry on the held press."""
+        t0 = time.monotonic()
+        res = rpc(self.socket_path, drag_req(target, selector, dy, hold))
+        self._record("ndrag", {"target": target, "selector": selector, "dy": dy, "hold": hold}, res, time.monotonic() - t0)
         return res
 
     def key(self, target, key, shift=False, cmd=False):
@@ -1769,7 +1788,15 @@ def main():
     nc.add_argument("--socket", required=True)
     nc.add_argument("--target", default="dashboard")
     nc.add_argument("--right", action="store_true", help="a right click (the page's contextmenu)")
+    nc.add_argument("--count", type=int, default=1, help="2: a double click")
     nc.add_argument("selector")
+
+    nd = sub.add_parser("ndrag", help="a real AppKit drag; no selector carries on a held one")
+    nd.add_argument("--socket", required=True)
+    nd.add_argument("--target", default="dashboard")
+    nd.add_argument("--dy", type=float, required=True, help="points down (negative: up)")
+    nd.add_argument("--hold", action="store_true", help="keep the button pressed at the end")
+    nd.add_argument("selector", nargs="?")
 
     ky = sub.add_parser("key")
     ky.add_argument("--socket", required=True)
@@ -1836,7 +1863,10 @@ def main():
         print(json.dumps(rpc(a.socket, {"cmd": "eval", "target": a.target, "js": js})))
         return 0
     if a.cmd == "nclick":
-        print(json.dumps(rpc(a.socket, {"cmd": "nativeClick", "target": a.target, "selector": a.selector, "right": a.right})))
+        print(json.dumps(rpc(a.socket, click_req(a.target, a.selector, a.right, a.count))))
+        return 0
+    if a.cmd == "ndrag":
+        print(json.dumps(rpc(a.socket, drag_req(a.target, a.selector, a.dy, a.hold))))
         return 0
     if a.cmd == "key":
         print(json.dumps(rpc(a.socket, {"cmd": "nativeKey", "target": a.target, "key": a.key, "shift": a.shift})))
