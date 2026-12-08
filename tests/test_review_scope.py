@@ -52,10 +52,10 @@ r1 = commit("feature.txt", "feature")
 
 # first round, or nothing on record: the whole diff
 assert "whole diff" in lifestage.review_scope("main", r1, None)
-lifestage.reviewed_save("octo/app", 1, r1, "main", repo)
+lifestage.reviewed_save("octo/app", 1, r1, "main", c0)
 rec = lifestage.record("reviewed", {"name": "octo/app#1"})
 assert (rec["sha"], rec["target"], rec["base"]) == (r1, "main", c0), rec
-# the round's own head again (its findings may be lost), another target, or a record with no base: the whole diff
+# the round's own head again (nothing to narrow to), another target, or a record with no base: the whole diff
 assert "whole diff" in lifestage.review_scope("main", r1, rec)
 assert "whole diff" in lifestage.review_scope("main", r1, rec | {"sha": r1[:12]})
 r2 = commit("fix.txt", "fix")
@@ -74,11 +74,11 @@ r3 = commit("fix2.txt", "second fix")
 out = run(lifestage.review_scope("main", r3, rec))
 assert "fix2.txt" in out and "fix.txt" in out and "main-only.txt" not in out and "feature.txt" not in out, out
 
-# validation: a sha, an iid, a project and a target with an origin ref in this checkout, or nothing is recorded
-for bad in (("octo/app", 1, "HEAD", "main"), ("octo/app", "x", r1, "main"), ("", 1, r1, "main"), ("octo/app", 1, r1, ""),
-            ("octo/app", 1, r1, "gone")):
+# validation: a sha, an iid, a project, a target and a base sha, or nothing is recorded
+for bad in (("octo/app", 1, "HEAD", "main", c0), ("octo/app", "x", r1, "main", c0), ("", 1, r1, "main", c0), ("octo/app", 1, r1, "", c0),
+            ("octo/app", 1, r1, "main", "<base>"), ("octo/app", 1, r1, "main", "")):
     try:
-        lifestage.reviewed_save(*bad, repo)
+        lifestage.reviewed_save(*bad)
         raise AssertionError(bad)
     except ValueError:
         pass
@@ -98,7 +98,12 @@ assert "Review scope" not in b  # only the `reviewed` step
 lifestage._file("reviewed", "octo/app#1").unlink()
 r4 = commit("value.txt", "feature value")
 b = orchestrate.brief(r | {"mr": r["mr"] | {"sha": r4}}, ws_state.blank("rv"))
-rec_cmd = b.split("record the head they read, not the one you pushed, from this worktree: `")[1].split("`")[0]
+fetch = b.split("Review scope")[1].split("`")[1]
+assert fetch == f"git fetch origin main && git merge-base origin/main {r4}", fetch
+read_base = sh(fetch).strip()  # what the round's fetch step prints, kept to the end
+rec_cmd = b.split("never one taken again now: `")[1].split("`")[0]
+assert rec_cmd.endswith(" <base>"), rec_cmd
+rec_cmd = rec_cmd.replace("<base>", read_base)
 subprocess.run(rec_cmd, shell=True, cwd=repo, check=True, capture_output=True, env=os.environ)  # noqa: S602 - the brief's own command line
 base = lifestage.record("reviewed", {"name": "octo/app#1"})["base"]
 assert base == git("rev-parse", "origin/main") != c0, base
@@ -106,14 +111,14 @@ assert base == git("rev-parse", "origin/main") != c0, base
 here, argv = os.getcwd(), sys.argv
 os.chdir(repo)
 try:
-    for bad in (["reviewed", "octo/app", "1"], ["reviewed", "octo/app", "1", r4, "gone"]):
+    for bad in (["reviewed", "octo/app", "1"], ["reviewed", "octo/app", "1", r4, "main"]):
         sys.argv = ["lifestage.py", *bad]
         try:
             lifestage.main()
             raise AssertionError(bad)
         except SystemExit as e:
             assert "usage: lifestage.py reviewed" in str(e.code), e.code
-    sys.argv = ["lifestage.py", "reviewed", "octo/app", "1", r4, "main"]
+    sys.argv = ["lifestage.py", "reviewed", "octo/app", "1", r4, "main", base]
     with contextlib.redirect_stdout(io.StringIO()) as so:
         lifestage.main()
     assert f'"reviewed": "{r4}"' in so.getvalue(), so.getvalue()
@@ -142,8 +147,8 @@ assert git("merge-base", "--is-ancestor", r4, r5) == "" and "main-only2.txt" not
 b = orchestrate.brief(r | {"mr": r["mr"] | {"sha": r5}}, ws_state.blank("rv"))
 scope = b.split("Review scope")[1]
 fetch, cmd = scope.split("`")[1], scope.split("`")[3]
-assert fetch == "git fetch origin main", scope
-sh(fetch)
+assert fetch == f"git fetch origin main && git merge-base origin/main {r5}", scope
+read_base = sh(fetch).strip()  # the base this round read: main's tip, with main-only2.txt
 out = sh(cmd)
 assert "RESOLVED BY HAND" in out and "main-only2.txt" not in out and "feature.txt" not in out, out
 
@@ -184,6 +189,15 @@ for after in (cmd, prompt_cmd):  # the brief's and the reviewer prompt's, which 
     p = subprocess.run(after, shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the command after a rewind
     assert p.returncode and not p.stdout, (after, p.returncode, p.stdout)
 assert "main-only.txt" in sh("git diff origin/main...HEAD")  # it is in the PR now
+
+# the target rewound during a round, after its fetch and before its record (the push gate refetches a stale target): the
+# round records the base it read, not the rewound one, so the next round's command fails rather than hide main's commits
+lifestage.reviewed_save("octo/app", 1, r5, "main", read_base)
+r6 = commit("fix3.txt", "third fix")
+p = subprocess.run(lifestage.review_scope("main", r6, lifestage.record("reviewed", {"name": "octo/app#1"})).split("`")[1],
+                   shell=True, cwd=repo, capture_output=True, text=True)  # noqa: S602 - the next round's command
+assert p.returncode and not p.stdout, (p.returncode, p.stdout)
+assert "main-only2.txt" in sh(f"git diff origin/main...{r6}")
 
 lifestage._file("reviewed", "octo/app#1").unlink()
 assert "the whole diff" in orchestrate.brief(r, ws_state.blank("rv"))

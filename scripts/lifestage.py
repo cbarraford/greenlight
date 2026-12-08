@@ -231,20 +231,18 @@ def scenarios_for(r):
     return rec
 
 
-def reviewed_save(project, iid, sha, target, path="."):
-    """Record the head a review round read (not one pushed after it) and the target commit it was built on, taken in this
-    checkout after the brief's fetch, so the next round reads only what changed since."""
-    if not re.fullmatch(r"[0-9a-f]{7,40}", sha or "") or not str(iid).isdigit() or not project or not target:
+def reviewed_save(project, iid, sha, target, base):
+    """Record the head a review round read (not one pushed after it) and the target commit it was built on, as printed
+    right after the round's fetch (not recomputed at its end, when the target may have been rewound and refetched), so
+    the next round reads only what changed since."""
+    if not all(re.fullmatch(r"[0-9a-f]{7,40}", x or "") for x in (sha, base)) or not str(iid).isdigit() or not project or not target:
         raise ValueError
-    base = subprocess.run(["git", "-C", str(path), "merge-base", f"origin/{target}", sha], capture_output=True, text=True, timeout=60)
-    if base.returncode:
-        raise ValueError
-    save("reviewed", f"{project}#{iid}", {"sha": sha, "target": target, "base": base.stdout.strip()})
+    save("reviewed", f"{project}#{iid}", {"sha": sha, "target": target, "base": base})
 
 
 def review_scope(target, head, rec):
-    """What a review round reads. The whole diff when no earlier round is on record (or it read this same head, so its
-    findings may be lost, or another target); else only what changed since it: the last head replayed onto the target
+    """What a review round reads. The whole diff when no earlier round is on record (or it read this same head, so the
+    narrow diff would be empty, or another target); else only what changed since it: the last head replayed onto the target
     commit this head is built on, diffed against the head. One command for a plain fix, a rebase and a merge of the target,
     resolved by git after the fetch the brief asks for (never from a stale ref here): the target's own changes sit on both
     sides and drop out, and a conflict resolution shows against its markers. A target rewritten under the last round (a
@@ -583,9 +581,9 @@ def main():
         sys.exit(_scenarios_cli(sys.argv[2:]))
     if sys.argv[1:2] == ["reviewed"]:
         try:
-            reviewed_save(*sys.argv[2:6])  # in the checkout, after the brief's fetch
+            reviewed_save(*sys.argv[2:7])
         except (TypeError, ValueError):
-            sys.exit("usage: lifestage.py reviewed <project> <iid> <sha> <target>, in the checkout after `git fetch origin <target>`")
+            sys.exit("usage: lifestage.py reviewed <project> <iid> <sha> <target> <base>, the base the round's fetch step printed")
         print(json.dumps({"reviewed": sys.argv[4]}))
         return
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
