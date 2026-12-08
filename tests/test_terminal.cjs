@@ -2055,6 +2055,42 @@ test("workspace card: poll edge cases — newly needed suggest, fresh move/foote
     mr: {ref: "!60", state: "opened", pipeline: "failed", conflicts: true, threads: 3},
     moves: [{kind: "threads", n: 3, prompt: "p", own: false, repo: "greenlight"}, {kind: "ci", prompt: "c", own: false, repo: "greenlight"}]});
   assert.ok(await page.$eval("#card", c => c.getBoundingClientRect().bottom <= innerHeight - 5), "taller card re-clamps on screen");
+  // Rebase integration (#365 + #363): cardSync keeps cardBack for Esc-to-row and rebinds menuBack across .ft/.rv swaps
+  await page.keyboard.press("Escape");
+  const row = page.locator('#tree .ws[data-k="w/w/fx"]');
+  await row.focus(); await page.keyboard.press("Shift+F10");
+  await page.waitForSelector("#card:not([hidden])");
+  await poll({goal: "C", agent: "working", mr: {ref: "!60", state: "opened"}, moves: []});  // no web_url, redraws card
+  await page.click("#card .ft button:has-text('Copy')");
+  assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await poll({goal: "C", agent: "done", mr: {ref: "!60", web_url: "https://gl/mr/60", state: "opened"}, moves: []});  // swaps .ft (adds Open !60 before Copy)
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#menu", m => m.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.k), "copy", "Esc from Copy menu after .ft swap returns to the replacement Copy button");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#card", c => c.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.k), "w/w/fx", "Esc from polled card still returns focus to the sidebar row");
+  // Dialog over the card's move menu while a poll swaps .rv: closing the dialog returns to the replacement ▾ button
+  await row.focus(); await page.keyboard.press("Shift+F10");
+  await page.waitForSelector("#card:not([hidden])");
+  await poll({goal: "C", agent: "done", moves: [{kind: "verify", prompt: "v1", agent: "claude", own: false, repo: "greenlight"}]});
+  await page.click("#card .rv .mn"); assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await page.evaluate(() => { window.__d = ask({title: "Notice", text: "hi", cancel: false}) });
+  await page.waitForSelector("#dlg:not([hidden])");
+  await poll({goal: "C", agent: "working", moves: [{kind: "verify", prompt: "v1", agent: "claude", own: false, repo: "greenlight"}]});
+  assert.equal(await page.$eval("#menu", m => m.hidden), true, "poll swapping .rv closes its move menu under the dialog");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#dlg[hidden]", {state: "attached"});
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card .rv .mn")), true, "closing dialog over redrawn move menu returns to the replacement ▾");
+  // Dialog over the card's move menu while a poll removes .rv completely: closing the dialog returns to #card, not the terminal
+  await page.click("#card .rv .mn"); assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await page.evaluate(() => { window.__d = ask({title: "Notice 2", text: "hi", cancel: false}) });
+  await page.waitForSelector("#dlg:not([hidden])");
+  await poll({goal: "C", agent: "working", moves: []});
+  assert.equal(await page.$eval("#menu", m => m.hidden), true, "poll removing .rv closes its move menu under the dialog");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#dlg[hidden]", {state: "attached"});
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "closing dialog after .rv removal returns focus to #card");
 });
 test("workspace card: Merge asks once more, then merges; the forge's refusal shows verbatim", async page => {
   const t = ok => ({trees: [{ade: "cmux", project: "octo/greenlight", name: "mg", path: "/w/mg", branch: "mg", main: false, agent: "done", state: "needs", puck: "mg",

@@ -1981,12 +1981,20 @@ function cardSync(ws){
   const pair = mv(c) !== mv(f);
   drawNext(f.querySelector(".nx")); drawRec(f.querySelector(".rec"));
   const closeRvMenu = a => { if (!a.matches(".rv") || menu.hidden || menu.dataset.for !== "rv") return false; const had = menu.contains(ae); menu.hidden = true; return had };  // only this move's menu (never Copy's), and catch focus stranded inside it
-  const gone = a => { if (closeRvMenu(a) || a.contains(ae)) c.focus() };
-  const swap = (a, b) => {  // focus follows by identity (data-k) else tree path; a disabled, hidden or missing twin hands it to the card
-    const had = a.contains(ae), fk = had ? ae.dataset?.k : null, path = [];
-    if (had && !fk) for (let n = ae; a.contains(n) && n !== a; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n));
+  const gone = a => { if (a.contains(menuBack)) menuBack = cardHover ? null : c; if (closeRvMenu(a) || a.contains(ae)) c.focus() };
+  const twin = (a, b, t) => {
+    if (!t || !a.contains(t)) return null;
+    if (t === a) return b;
+    if (t.dataset?.k) return [...b.querySelectorAll("[data-k]")].find(n => n.dataset.k === t.dataset.k) || null;
+    const path = [];
+    for (let n = t; a.contains(n) && n !== a; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n));
+    return path.reduce((n, i) => n?.children[i], b) || null;
+  };
+  const swap = (a, b) => {  // focus and menuBack follow by identity (data-k) else tree path; a disabled, hidden or missing twin hands focus to the card
+    const had = a.contains(ae), k = twin(a, b, ae), hadMb = a.contains(menuBack), mb = hadMb ? twin(a, b, menuBack) : null;
     const fromMenu = closeRvMenu(a); a.replaceWith(b);
-    if (had) { const k = fk ? [...b.querySelectorAll("[data-k]")].find(n => n.dataset.k === fk) : path.reduce((n, i) => n?.children[i], b); (k && !k.disabled && !k.hidden ? k : c).focus() }
+    if (hadMb) menuBack = mb || (cardHover ? null : c);
+    if (had) (k && !k.disabled && !k.hidden ? k : c).focus();
     else if (fromMenu) c.focus();
   };
   const key = (n, seen) => { const k = n.dataset?.mg ? "mg:" + n.dataset.mg : (n.classList[0] || n.tagName); return k + (seen[k] = (seen[k] || 0) + 1) };
