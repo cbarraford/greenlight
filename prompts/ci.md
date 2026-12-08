@@ -1,5 +1,8 @@
 Fix the failed pipeline on {mr} ({url}), {branch} at {sha}: {pipeline_url}. Follow this repo's rules for agents. Don't push, post, resolve or retry anything until I say so.
 
+Repo standing rules:
+{rules}
+
 Failed jobs:
 {failed_jobs}
 

@@ -535,10 +535,14 @@ assert p["_approved_by"] == ["alice"] and {"username": "alice"} in p["reviewers"
 # lifecycle on GitHub: gh commands, solo repo asks me to merge, stacked PRs never auto-merge into their base
 gws = lambda goal="Merge MR for #20", project="octo/greenlight": {"project": project, "forge": "github", "goal": goal, "branch": "b"}
 ev = lambda m, w=None: greenlight.evaluate(w or gws(), m, None)
-# greenlight.md puts verified before reviewed: without a SHA-pinned verify pass, it stops at verified first
+# greenlight.md puts reviewed before verified (review fixes are commits, which would void a passed verify's SHA pin):
+# an unreviewed PR stops at reviewed, a reviewed one without a SHA-pinned verify pass at verified
+e_unr = ev(gh_pr(labels={"nodes": []}))
+assert (e_unr["step"], e_unr["owner"], e_unr["lifecycle"]) == ("reviewed", "agent", "greenlight.md")
 e_unv = ev(gh_pr(labels={"nodes": [{"name": "reviewed"}]}))
 assert (e_unv["step"], e_unv["owner"], e_unv["lifecycle"]) == ("verified", "agent", "greenlight.md")
 greenlight.verify_record("octo/greenlight", 23, "pass", sha="abc", summary="verified end to end", **GRADED)
+assert ev(gh_pr(isDraft=True, labels={"nodes": []}))["step"] == "reviewed"  # a verify pass never skips the reviews
 e = ev(gh_pr(isDraft=True))
 assert (e["step"], e["owner"], e["cmd"]) == ("ready", "greenlight", ["gh", "pr", "ready", "23", "-R", "octo/greenlight"])
 assert e["lifecycle"] == "greenlight.md"
@@ -570,7 +574,7 @@ assert (e["owner"], e["cmd"][:3], e["cmd"][-2:]) == ("me", ["gh", "pr", "merge"]
 with mock.patch.object(audit, "merge_verdict", return_value={"ok": False, "failed": [], "error": "RuntimeError: no diff"}):
     assert ev(gh_pr())["owner"] == "me"  # an audit that couldn't run holds it too
 e = ev(gh_pr(labels={"nodes": []}))
-assert (e["step"], e["owner"]) == ("reviewed", "agent") and "`reviewed`" in e["action"]  # verified passed, now needs the three reviews
+assert (e["step"], e["owner"]) == ("reviewed", "agent") and "`reviewed`" in e["action"]  # even with a recorded verify pass, an unlabelled PR still stops at reviewed
 # a new head commit invalidates the SHA-pinned verification even if `reviewed` was already labeled
 assert ev(gh_pr(headRefOid="def9999", labels={"nodes": [{"name": "reviewed"}]}))["step"] == "verified"
 greenlight.verify_record("octo/greenlight", 23, "reset")
