@@ -1133,7 +1133,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.web(showing: "hex").callJS("window.mc && mc.openPage", [name])
             if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
         }
-        greenlight.openBasement = { [weak self] path in self?.toWorkspace(path) }
+        greenlight.openBasement = { [weak self] path in self?.toWorkspace(path, from: self?.window) }
         greenlight.dockWorkspace = { [weak self] name in  // the stage's attach link (#14): the dashboard docks it, and tells the chat
             guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
             self.web(showing: "hex").callJS("window.mc && mc.dock", [name])
@@ -1427,7 +1427,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
         l1Floor.at = "greenlight"; syncL1()
         let go: (String) -> Void = { [unowned self] f in  // down from Greenlight: the Basement or the Pipe
-            floorDown(f); ride(up: false) }
+            floorDown(f); down(from: window) }
         floorGo[ObjectIdentifier(w)] = (l1Floor, go)
         floorBar(w, Floors(s: l1Floor, c: greenlight, pick: { [unowned self] in l1Pick() }, go: go))
         let root = NSView()  // the dashboard and its overlays, left of the chat
@@ -1853,7 +1853,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             fluid.callJS("window.mc && mc.openPage", [name]); show()  // the hive lives in the main window
         }
         // A workspace's Basement button: down to B1, on that worktree.
-        if cmd == "basement", let path = b["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") { toWorkspace(path, resume: resumeOf(b["resume"]), from: l?.w) }
+        if cmd == "basement", let path = b["path"] as? String, path.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !path.contains("..") { toWorkspace(path, resume: resumeOf(b["resume"]), from: l?.w ?? (from === fluid ? window : nil)) }
         // Agents view Connect button: a new Terminal window in the workspace with the session-resume command typed and submitted.
         if cmd == "connectSession", let path = b["path"] as? String,
            path.range(of: #"^/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil, !path.contains("..") {
@@ -2415,10 +2415,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// right after its restore (the `ready` handler), not never: `termLoaded` said only that some terminal page had loaded once.
     private func paletteRun(_ web: WKWebView?, _ args: [Any]) {
         guard let web, let wid = termId(web) else { return }
-        if let win = web.window, win !== termWindow, win.isVisible { presentWindow(win) } else { down(from: paletteL1) }
+        if let win = web.window, win !== termWindow, win.isVisible { presentWindow(win) } else { down(from: paletteCenter) }
+        let at = Date()  // the hold runs from the pick, not from a stalled page's late answer
         web.callJS("(...a) => window.term?.isRestored?.() ? (term.runPaletteAction(...a), 1) : 0", args) { [weak self, weak web] r, _ in
-            guard r as? Int != 1, let self, let web, termId(web) == wid else { return }
-            pendingPalette[wid, default: []].append((Date(), args)); flushPalette(web)  // restored since it answered: run now; else its ready does
+            guard r as? Int == 0, let self, let web, termId(web) == wid else { return }  // ran, or threw mid-run: never again
+            pendingPalette[wid, default: []].append((at, args)); flushPalette(web)  // restored since it answered: run now; else its ready does
         }
     }
     var pendingPalette: [Int: [(at: Date, args: [Any])]] = [:]
@@ -2432,11 +2433,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// The palette's jump to a workspace: in the New window it was opened from (that window's tabs), else the main Basement.
     private func toWorkspaceHere(_ path: String) {
-        guard let web = paletteTermWeb, let win = web.window, win !== termWindow, win.isVisible else { return toWorkspace(path, from: paletteL1) }
+        guard let web = paletteTermWeb, let win = web.window, win !== termWindow, win.isVisible else { return toWorkspace(path, from: paletteCenter) }
         web.callJS("window.term && term.ws", [path, [String: String]()]); presentWindow(win)
     }
     /// The second Greenlight Center window the palette opened over, if it did: a jump down from it comes back up to it.
     private var paletteL1: NSWindow? { paletteReturnWindow.flatMap { w in l1s.values.first { $0.w === w }?.w } }
+    /// The Greenlight Center the palette opened over (the main one or a second), if it did: a way down leaves that one.
+    private var paletteCenter: NSWindow? { paletteReturnWindow === window ? window : paletteL1 }
     private func paletteTargetTermWeb() -> WKWebView? {
         if let w = paletteTermWeb, w.window?.isVisible == true { return w }
         return termWindow.contentView as? WKWebView
@@ -2462,7 +2465,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func executePaletteAction(_ target: PaletteActionTarget) {
         switch target {
-        case let .showTab(key, _, split):
+        case let .showTab(key, split):
             paletteRun(paletteTargetTermWeb(), [split ? "showTabSplit" : "showTab", key])
         case let .openWorkspace(path, newSet, split):
             if !newSet && !split {
@@ -2500,9 +2503,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             paletteRun(paletteTargetTermWeb(), arg.map { [id, $0] } ?? [id])
         case let .appAction(id):
             switch id {
-            case "goCenter": appGoUp()
+            case "goCenter": goUp(from: paletteTermWeb)  // over an extra Basement window: up from it, not the main one's trip
             case "goBasement":  // over a second Center: its own floor bar's way down, so up comes back to it
-                if let l = paletteL1, let go = floorGo[ObjectIdentifier(l)]?.1 { go("basement") } else { followDown(); basement() }
+                if let l = paletteL1, let go = floorGo[ObjectIdentifier(l)]?.1 { go("basement") } else { followDown(); basement(from: paletteCenter) }
             case "toggleChat": appToggleChat()
             case "toggleLive": appLive()
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
@@ -2821,7 +2824,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         l.floor.at = "greenlight"
         let go: (String) -> Void = { [unowned self] f in  // ponytail: down to the Basement or the Pipe is a cut; the ride is the main window's
-            downFromL1 = l1s[id]?.w; floorDown(f, from: l1s[id]?.web); basement(from: l1s[id]?.w) }
+            floorDown(f, from: l1s[id]?.web); down(from: l1s[id]?.w) }
         floorGo[ObjectIdentifier(w)] = (l.floor, go)
         floorBar(w, Floors(s: l.floor, c: greenlight, pick: { [weak self, weak l] in if let l { self?.l1Pick(in: l) } }, go: go))
         l1s[id] = l; syncL1()
@@ -3157,10 +3160,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         down(from: l1)
     }
-    /// Down to the Basement. `l1`: the second Greenlight Center window it was asked from: up comes back to it, not to the main Center.
-    func down(from l1: NSWindow?) {
-        if let l1 { downFromL1 = l1; return basement(from: l1) }
-        upstairs ? ride(up: false) : basement()
+    /// Down to the Basement. `c`: the Greenlight Center it was asked from (the main `window`, or a second one: up comes back to
+    /// that one), nil when no Center asked (the Basement itself, a banner).
+    func down(from c: NSWindow?) {
+        if let c, c !== window { downFromL1 = c; return basement(from: c) }
+        upstairs ? ride(up: false) : basement(from: c)
     }
     /// A plain switch down (⌘⇧T, the orb, the floor bar, the glance, the palette): the Basement shows the tab of the workspace
     /// Center's keys act on (its page or the ring), if it has one there; never a new tab (term.follow). `web`: the Center it leaves.
@@ -3200,14 +3204,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
         web.callJS("window.term && ((id, ws, session) => term.showPane(id, ws, session) || term.follow(ws))", [pane, ws, session])
         if wid != 0 { return presentWindow(w) }
-        upstairs ? ride(up: false) : basement()
+        down(from: nil)
     }
     /// The Basement in front. `from`: the window it replaces (default: Center when it's up), whose frame it takes.
     func basement(from: NSWindow? = nil) {
-        let center = upstairs && window.isVisible ? window : nil
-        hand(termWindow, from: from ?? center)
-        if from == nil && upstairs { downFromL1 = nil }  // only a new trip from the main Center replaces the return window
-        if from == nil, let center { stepAside(center); hideFloaters() }  // as show() steps the Basement aside: one floor in front (a ride has already)
+        // a trip from the main Center: when it's up, or when it asked though a second Center's trip left `upstairs` false
+        let leaving = from === window || from == nil && upstairs
+        let center = leaving && window.isVisible ? window : nil
+        hand(termWindow, from: leaving ? center : from)
+        if leaving { downFromL1 = nil }  // only a new trip from the main Center replaces the return window
+        if let center { stepAside(center); hideFloaters() }  // as show() steps the Basement aside: one floor in front (a ride has already)
         if Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }  // the sidebar as Center has it, 2–5 s on (dash.py trees); the last list until then
         upstairs = false
         if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
@@ -4030,7 +4036,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     @objc func appGoUp() { goUp() }
     /// Up to Center, the tab you were on ringed there (followUp). `from`: the terminal page asking (default: the main window's).
     func goUp(from web: WKWebView? = nil) {
-        if !riding, !upstairs, let l = downFromL1, let into = l1s.values.first(where: { $0.w === l })?.web {  // down from a second Center: back to it
+        if !riding, !upstairs, web == nil || web === termWindow.contentView, let l = downFromL1,
+           let into = l1s.values.first(where: { $0.w === l })?.web {  // the main Basement, entered from a second Center: back to it
             downFromL1 = nil; followUp(web, into: into); hand(l, from: termWindow); stepAside(termWindow); hideFloaters(); return presentWindow(l)
         }
         if headedUp { if !riding { show() }; return }

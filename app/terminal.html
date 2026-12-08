@@ -2501,10 +2501,11 @@ const FILLED = {needs: "needs-fill", crashed: "crashed-fill", done: "done-fill"}
 const pillHTML = (b, cls = "badge") => `<span class="${cls} k-${b[1]}">${g16(FILLED[b[2]] || b[2])}${esc(b[0])}</span>`;
 // the one most urgent thing about a workspace: [label, colour, glyph]
 let ASKED = new Set();  // workspaces greenlight's own questions name (term.asked): they need you, as Center lifts them
+const needsYou = w => w.agent === "waiting" || w.state === "needs" || ASKED.has(w.puck);  // one rule for the badge, the section and the footer
 function badge(w){
   const m = w.mr?.state === "opened" ? w.mr : {};
   // Center's words and order (dashboard.html STATE): needs you, crashed, your move, then what's red on the MR, then working
-  if (w.agent === "waiting" || w.state === "needs" || ASKED.has(w.puck)) return ["Needs you", "o", G.needs];
+  if (needsYou(w)) return ["Needs you", "o", G.needs];
   if (w.parked) return ["Parked", "dim", "pause"];  // its goal says (parked): Center hides it until Show parked
   if (w.external) return ["Elsewhere", "b", G.run];  // an agent another ADE or terminal runs here (issue 195): greenlight keeps off it
   if (w.state === "crashed") return ["Crashed", "r", G.bad];
@@ -2535,8 +2536,8 @@ function sideGroups(){
   // a workspace that's gone from every ADE stays while it has open terminals
   const vis = visTrees();
   const all = [...vis, ...[...new Set(tabs.map(x => x.ws))].filter(ws => ws && ws[0] !== "@" && !vis.some(w => w.path === ws)).map(ws => ({project: made.get(ws) || "", name: ws.split("/").pop(), path: ws}))];
-  const sec = w => ASKED.has(w.puck) || w.agent === "waiting" ? "ws" : w.parked && w.state !== "needs" ? "quiet" : ["quiet", "done"].includes(w.state) ? w.state : "ws";  // as Center: asked lifts, parked waits
-  const mine = w => ASKED.has(w.puck) || w.agent === "waiting" || w.state === "needs" || w.state === "raised" && !w.parked ? 0 : 1;
+  const sec = w => needsYou(w) ? "ws" : w.parked ? "quiet" : ["quiet", "done"].includes(w.state) ? w.state : "ws";  // as Center: asked lifts, parked waits
+  const mine = w => needsYou(w) || w.state === "raised" && !w.parked ? 0 : 1;
   all.sort((a, b) => mine(a) - mine(b));
   const label = w => projOf(w)?.name || w.project || NML;  // a repo in no project keeps its own header
   return SECS.map(([k, name]) => [k, name, all.filter(w => sec(w) === k)
@@ -3933,7 +3934,7 @@ const scanFoot = {at: 0, scanned: 0, skew: 0, err: null, rescanning: false, resc
 function foot(list = UM.list){
   const f = $("bfoot"), fid = umFocusId(f), um = umMeters(list), S = scanFoot, live = S.at && Date.now() - S.at < 90e3, now = Date.now() / 1000 - S.skew, n = {};
   for (const w of trees) if (inView(w)) {
-    const state = ASKED.has(w.puck) || w.agent === "waiting" || w.state === "needs" ? "needs" : w.parked ? "quiet" : w.state;
+    const state = needsYou(w) ? "needs" : w.parked ? "quiet" : w.state;
     if (state) n[state] = (n[state] || 0) + 1;
   }
   const st = el("span", "live" + (live ? "" : S.at ? " off" : " connecting")); st.textContent = live ? "Live" : S.at ? `Last update ${ago(S.at)}` : "Connecting…";

@@ -34,7 +34,8 @@ def open_palette(ui, target):
         wait(lambda: ui.action("paletteState")["visible"], f"Jump button's native panel ({ui.action('paletteState')})")
 
 
-def palette(ui, target, text, selected, command=False):
+def palette(ui, target, text, selected, mod=None, before_return=None):
+    """⌘J over `target`, `text` typed, Return (⌘ or ⌥ with `mod`) on the `selected` hit; `before_return` runs just before the key."""
     open_palette(ui, target)
     if selected == "ws:":
         assert ui.key("palette", "tab")["ok"] and ui.key("palette", "tab")["ok"]
@@ -43,7 +44,9 @@ def palette(ui, target, text, selected, command=False):
         wait(lambda: ui.action("paletteState")["selected"].startswith(selected), f"palette hit {selected}")
     except AssertionError as error:
         raise AssertionError(ui.action("paletteState")) from error
-    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", "command": command})["ok"]
+    if before_return:
+        before_return()
+    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", **({mod: True} if mod else {})})["ok"]
     wait(lambda: not ui.action("paletteState")["visible"], "palette closing")
 
 
@@ -209,7 +212,7 @@ def main():
         wait(lambda: ui.state()["dashPuckCount"] >= 2, "palette workspace data")
         before = tabs(ui, "terminal")
         hold(ui, "terminal")
-        palette(ui, "terminal", "fix-auth", "ws:", command=True)
+        palette(ui, "terminal", "fix-auth", "ws:", mod="command")
         wait(lambda: pending(ui, 0) == 1, "action held for restore")
         assert tabs(ui, "terminal") == before, "an unrestored page executed the action"
         # A valid empty layout keeps the fixture tabs without restoring duplicates.
@@ -220,16 +223,32 @@ def main():
         assert tabs(ui, "terminal") == before + 1, "held action ran twice"
         print("ok  native palette action waits for restore and runs exactly once")
 
-        hold(ui, "terminal")  # a page that doesn't restore in time (hung, reloading): its held action is dropped, never run late
-        palette(ui, "terminal", "fix-auth", "ws:", command=True)
-        wait(lambda: pending(ui, 0) == 1, "action held for restore")
-        time.sleep(10.5)  # App.paletteHoldSecs
+        # A page that doesn't restore in time (hung): its held action is dropped, never run late. The hold runs from the pick:
+        # the page is busy for 6 s as Return lands, so its "not restored" comes late, and it restores 4.5 s after that.
+        hold(ui, "terminal")
+        busy = "(setTimeout(() => { const t = Date.now(); while (Date.now() - t < 6000); }, 0), true)"
+        palette(ui, "terminal", "fix-auth", "ws:", mod="command", before_return=lambda: ui.eval("terminal", busy))
+        wait(lambda: pending(ui, 0) == 1, "the busy page's late answer: held", timeout=20)
+        time.sleep(4.5)  # App.paletteHoldSecs (10) from the pick, but not from that answer
         (ui.home / "app-support" / "terminals.json").write_text(json.dumps({"tabs": [], "cur": 0}))  # as above: no duplicates
         assert ui.eval("terminal", "(post({cmd: 'ready'}), true)")["ok"]
         wait(lambda: pending(ui, 0) == 0 and ui.eval("terminal", "term.isRestored()")["result"], "the late restore")
         time.sleep(0.5)
         assert tabs(ui, "terminal") == before + 1, ("a held action ran after the hold cutoff", ui.eval("terminal", "tabs.map(t => t.ws)"))
-        print("ok  a held palette action past the cutoff is dropped when the page finally restores")
+        print("ok  a held palette action past the cutoff (counted from the pick) is dropped when the page finally restores")
+
+        # A restored page whose action throws after it started (a tab opened, then an error): it never runs again
+        wrap = "(o => (window.__orig = o, term.runPaletteAction = (...a) => { window.__ran = (window.__ran || 0) + 1; o(...a); throw new Error('uitest') }, true))"
+        assert ui.eval("terminal", f"{wrap}(term.runPaletteAction)")["result"]
+        try:
+            palette(ui, "terminal", "fix-auth", "ws:", mod="command")
+            wait(lambda: ui.eval("terminal", "window.__ran")["result"] == 1, "the action ran")
+            time.sleep(0.5)
+            assert ui.eval("terminal", "window.__ran")["result"] == 1 and pending(ui, 0) == 0, "an action that threw ran again"
+            assert tabs(ui, "terminal") == before + 2, ui.eval("terminal", "tabs.map(t => t.ws)")
+        finally:
+            ui.eval("terminal", "(term.runPaletteAction = window.__orig, true)")
+        print("ok  a palette action that throws mid-run on a restored page runs once, never queued again")
 
         palette(ui, "terminal", ">Find", "termAct:find")
         ui.wait_for("terminal", "!$('find').hidden && document.activeElement.id === 'fq'")
@@ -247,7 +266,7 @@ def main():
         old_banner = banner(ui, target)
         assert old_banner["pane"]["wid"] == wid and old_banner["pane"]["windowNumber"] == old_number, old_banner
         hold(ui, target)
-        palette(ui, target, "fix-auth", "ws:", command=True)
+        palette(ui, target, "fix-auth", "ws:", mod="command")
         wait(lambda: pending(ui, wid) == 1, "extra window's held action")
         assert ui.action("close", window=target)["ok"]
         wait(lambda: all(t["id"] != wid for t in ui.action("l1State")["l1"]["terms"]), "extra window closing")
@@ -261,11 +280,7 @@ def main():
 
         # A workspace chosen in an extra window changes its tabs, leaving the main Basement alone.
         main_ws = ui.eval("terminal", "curWs")["result"]
-        open_palette(ui, target)
-        assert ui.key("palette", "tab")["ok"] and ui.key("palette", "tab")["ok"]
-        wait(lambda: ui.action("paletteText", text="fix-auth")["ok"], "workspace query input")
-        wait(lambda: ui.action("paletteState")["selected"].startswith("ws:"), "workspace hit")
-        assert ui.key("palette", "return")["ok"]
+        palette(ui, target, "fix-auth", "ws:")
         ui.wait_for(target, "curWs.endsWith('/fix-auth')")
         assert ui.eval("terminal", "curWs")["result"] == main_ws
         print("ok  native palette workspace jump stays in its extra window")
@@ -275,11 +290,7 @@ def main():
         before = tabs(ui, target)
         for modifier in ("command", "option"):
             old_panes = ui.eval(target, "paneOf(cur).length")["result"]
-            open_palette(ui, target)
-            assert ui.key("palette", "tab")["ok"] and ui.key("palette", "tab")["ok"]
-            wait(lambda: ui.action("paletteText", text="fix-auth")["ok"], "workspace query input")
-            wait(lambda: ui.action("paletteState")["selected"].startswith("ws:"), "workspace hit")
-            assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", modifier: True})["ok"]
+            palette(ui, target, "fix-auth", "ws:", mod=modifier)
             ui.wait_for(target, "curWs.endsWith('/fix-auth')")
             if modifier == "option":
                 ui.wait_for(target, f"paneOf(cur).length === {old_panes + 1}")

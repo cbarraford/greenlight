@@ -553,7 +553,7 @@ _mr = _t[-1].pop("mr")
 assert [m["kind"] for m in _t[-1].pop("moves")] == ["ci"]  # its pipeline failed: Fix CI, though the MR isn't yours
 assert _mr["ref"] == "!7" and _mr["threads"] == 2 and _mr["rebase"] and "author" not in _mr and _mr["by"] == {"name": "x", "avatar": "u"}, _mr  # the card byline
 # the live agent (working) wins over the scan's (waiting): not "needs you"
-assert _t[-1] == {"ade": "cmux", "project": "r", "name": "a", "path": "/r/a", "branch": "x", "main": False, "agent": "working", "parked": False,
+assert _t[-1] == {"ade": "cmux", "project": "r", "name": "a", "path": "/r/a", "branch": "x", "main": False, "agent": "working",
                   "goal": "", "pinned": False, "active": None, "since": None, "created": None,
                   "puck": "r-a", "state": "working", "why": "agent working",
                   "steps": [], "step_index": None, "step": "ci_green", "owner": "agent", "advice": "", "life": {"stage_name": "Review", "sub_name": "Respond"}}, _t[-1]

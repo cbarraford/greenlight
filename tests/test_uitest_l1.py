@@ -157,6 +157,8 @@ def queue_to_basement(ui, a):
         assert cur == ws, (target, cur, ui.eval(target, "dqItems().map(i => i.key)"))
         assert ui.key(target, "b")["ok"]
         wait(lambda: ui.state()["windows"]["terminal"]["visible"], what=f"{target}: the Basement")
+        if target == "dashboard":  # one floor in front: the main Center steps aside, even when a second Center's trip left it up
+            wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Center to step aside")
         ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(ws)} && cur.focus.session === 'mc-uitest-dq'", timeout=15)
         assert ui.eval("terminal", f"tabs.filter(t => t.ws === {json.dumps(ws)}).length")["result"] == 1, "b opened a second tab, not the agent's"
         assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
@@ -167,12 +169,46 @@ def queue_to_basement(ui, a):
     down_and_up(f"l1:{a}", on_a)
     assert ui.action("floor", to="center")["ok"]
     wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the ride up landed")
-    down_and_up("dashboard", lambda s: s["upstairs"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"])
+    def on_main(s):
+        return s["upstairs"] and s["windows"]["dashboard"]["visible"] and not s["windows"]["terminal"]["visible"]
+    down_and_up("dashboard", on_main)
+    both_centers_up(ui, a, down_and_up, on_main)
     l1_ways_down(ui, a, ws, on_a)
     subprocess.run(["tmux", "-L", ui.tmux_socket, "kill-session", "-t", "mc-uitest-dq"], capture_output=True)
     for t in ("dashboard", f"l1:{a}"):  # the board settles before the next step reads it
         ui.wait_for(t, f"ui.snap?.pucks.find(p => p.path === {json.dumps(ws)})?.agent?.state !== 'waiting'", timeout=40)
     print("ok  the Decision Queue's b attaches the agent's own session, and up returns to the Center it came from (second, then main)")
+
+
+def both_centers_up(ui, a, down_and_up, on_main):
+    """The main Center left on screen beside L1 a (the checks above and below close it): after a trip down from L1 a, the main
+    Center's own b goes down from the main Center, and an extra Basement window's palette goes up to it, never to L1 a."""
+    def from_a():
+        assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="down from L1 a")
+    from_a()
+    down_and_up("dashboard", on_main)  # still in the Basement L1 a went down to
+    from_a()
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: other(l1(ui), a)["visible"] and not ui.state()["windows"]["terminal"]["visible"], what="up again to L1 a")
+    down_and_up("dashboard", on_main)  # back up on L1 a, the main Center still up beside it
+    from_a()
+    assert ui.action("newWindow", window="terminal")["ok"]
+    wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
+    tw = f"terminal:{wid}"
+    ui.wait_for(tw, "Boolean(window.term && term.isRestored())", timeout=20)
+    assert ui.native_click(tw, "#jump")["ok"]
+    wait(lambda: ui.action("paletteState")["visible"], what="⌘J over the extra Basement window")
+    for _ in range(5):  # Tab steps all → tab → ws → host → action
+        if ui.action("paletteState")["scope"] == "action":
+            break
+        assert ui.key("palette", "tab")["ok"]
+    wait(lambda: ui.action("paletteText", text="Greenlight Center")["ok"], what="the palette's input")
+    wait(lambda: ui.action("paletteState")["selected"] == "appAct:goCenter", what="the palette's Go to Greenlight Center")
+    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return"})["ok"]
+    wait(lambda: on_main(ui.state()), what="up from the extra Basement window: the main Center, not L1 a")
+    assert ui.action("close", window=tw)["ok"]
+    print("ok  with both Centers up, the main Center's b leaves the main Center (after L1 a's trip and its return), and another window's palette goes up to it")
 
 
 def l1_ways_down(ui, a, ws, on_a):

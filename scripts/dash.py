@@ -1196,7 +1196,8 @@ def trees(failed=None, listings=None):
                         except (OSError, subprocess.TimeoutExpired):
                             out[-1]["pushed"] = None
                 if mr := r.get("mr"):
-                    out[-1]["parked"] = bool(out[-1].get("parked") and mr.get("state") not in ("merged", "closed"))
+                    if mr.get("state") in ("merged", "closed"):  # done: Center shows it, no longer parked
+                        out[-1].pop("parked", None)
                     out[-1]["mr"] = {k: mr.get(k) for k in ("ref", "web_url", "title", "state", "draft", "pipeline", "conflicts",
                                                              "rebase", "threads", "mergeable", "by", "assignees",
                                                              "target_branch", "labels", "milestone", "description", "sha", "verify")}

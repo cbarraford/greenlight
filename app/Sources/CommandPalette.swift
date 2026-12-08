@@ -132,7 +132,7 @@ struct PaletteMove: Identifiable, Equatable, Sendable {
 }
 
 enum PaletteActionTarget: Equatable, Sendable {
-    case showTab(key: String, ws: String, split: Bool)
+    case showTab(key: String, split: Bool)
     case openWorkspace(path: String, newSet: Bool, split: Bool)
     case openCenterPage(name: String)
     case openHost(hostKey: String, newSet: Bool, split: Bool)
@@ -217,7 +217,7 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
     /// Target executed on ⌥↵ (jump and split right in Basement).
     var optEnterTarget: PaletteActionTarget {
         switch target {
-        case let .showTab(key, ws, _): return .showTab(key: key, ws: ws, split: true)
+        case let .showTab(key, _): return .showTab(key: key, split: true)
         case let .openWorkspace(path, _, _): return .openWorkspace(path: path, newSet: false, split: true)
         case let .openHost(hostKey, _, _): return .openHost(hostKey: hostKey, newSet: false, split: true)
         default: return target
@@ -623,7 +623,7 @@ enum PaletteBuilder {
             previewTitle: lastLines.isEmpty ? "" : "Last lines",
             previewText: lastLines,
             previewIsCode: !lastLines.isEmpty,
-            target: .showTab(key: key, ws: ws, split: false),
+            target: .showTab(key: key, split: false),
             wsPath: ws.isEmpty ? nil : ws,
             mrURL: mr?["web_url"] as? String,
             mrRef: mr?["ref"] as? String,
