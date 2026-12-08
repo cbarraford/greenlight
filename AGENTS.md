@@ -26,30 +26,14 @@ the host: the checkout is `~/.claude/skills/greenlight`.
   `hang {secs}` (the main thread didn't answer for over 2 s) and, every 5 min, `sample {rss_mb, cpu_pct, up_mins}`.
 - `summary.crashes`: the app's macOS crash reports (`~/Library/Logs/DiagnosticReports/Greenlight*.ips`), exception,
   signal and the crashed thread's frames as `image:symbol`. Only when `diag.py` runs on the Mac (not with a remote host).
-- `summary.stage`: the voice stage's draws by who asked (`chief`, `dwim`, `app`; `fast` was the Haiku card, gone since #208 phase 3) and by draw
-  (`wait`, `hold`, `text`, `spec`, `chart`, `html`), and per turn p50/p95 seconds to the first card and to the last draw (a wait card or the turn's held card counts as neither).
-  Each `stage` event carries `draw`, `by` and `card` (an allowlisted kind or `other`). One drawn for a turn also has `turn` and `at`,
-  and `n` (its place) when it lands in that turn; the fast model's (and the app's fallback for it) and dwim's carry `req_secs`, the fast model's and its fallback's `mid` (a mid-reply card).
-  A card the app draws for a workspace switch is never timed.
-- `summary.usage`: chat turns and automation runs per `harness.model`, with tokens in and out and cost. `chat_turn` and
-  `automation` events (and `auto/runs.jsonl`) carry `in_tokens`, `out_tokens` and `cost_cents`; only Claude reports a cost.
-  `in_tokens` counts cache reads and sums every request of the turn, so it runs far above `context` (one request's size).
-  A resumed Codex turn is its thread's total minus the one in its rollout before the turn; none if that's unreadable.
-- `bench` (scripts/bench.py; the Center's Stats sheet is `dash.py stats`, the same with repo names resolved locally) joins
-  `orch` dispatches (`harness`, `step`, `repo_h`, `wt_h`, `mrid_h`), `audit` spans (`harness` from the agent CLI's env, `wt_h`),
-  `verify` (`score`), `step_move` (a workspace leaving a step: `step`, `to`, `secs` spent there), `auto/runs.jsonl` and
-  `decisions.jsonl` (step and time only). Every rate sits beside its `n`; cost is only Claude's own `cost_cents`, never an estimate.
+- Field lists for `summary.stage`, `summary.usage` and `bench` live in `scripts/diag.py` (`KEYS`) and `scripts/bench.py`.
 
 **How to read it**
 - Every event has `ts`, `v` (git short SHA), `comp` (the script, or `app`), `run`, `pid` and `kind`.
 - `run` is a correlation id: one tick's `auto` → `orchestrate` → `adopt` / `greenlight` / `cleanup` share it. `tail --run ID` follows one.
 - Spans (`cmd`, `scan`, `audit`, `chat_turn`, `decide`) carry `secs` and either `ok: true` or `err` (exception type),
   `msg_class` (`auth`, `rate_limit`, `timeout`, `network`, `not_found`, …) and `where` (`file.py:line:func`, our frames only).
-- The answer sheet's `dash.py` calls are spans too: `ask` (`op`: the question's kind, `suggest` for the reply suggestions'
-  second call, or `error`) and `answer` (`op`: `answer`/`chat`/`batch`; `result`: `keys` or `text` for how a batch went, else `pass`/`fail`).
-- `local_gate` (local_gates.py, a lifecycle's `## Local Checks` run before any LLM audit or fresh verifier): `on` (`push`/`verify`),
-  `result` (`pass`/`fail`/`timeout`/`skipped`/`budget`, `invalid` with `n` unparsable lines, `dirty` when orchestrate
-  skips a dirty worktree), `rc`, `cached`, `edited` and `name_h`; never the command or its output.
+- `dash.py` (`ask`/`answer`) and `local_gates.py` (`local_gate`) emit spans too; see their `diag.span` calls for fields.
 - Point events: `script` and `phase` (orchestrator steps), `orch` / `adopt` / `cleanup` (what a tick did), `guard` (`guard`: `routing`,
   `concurrency`, `quota` or `watchdog`; `did`: what it did), `automation`,
   `ping`, `dash_error`, and `uncaught` (a script's crash, with `err` and `where`).
