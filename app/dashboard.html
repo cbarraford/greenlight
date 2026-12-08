@@ -4161,8 +4161,7 @@ function renderMain(){
   main.querySelectorAll(".w-log").forEach((e, i) => { if (inner[i]) e.scrollTop = inner[i] });
   const fsv2 = fsKeep && main.querySelector(".fsv");
   if (fsv2) { const tw = fsv2.querySelector(".fstw"), pb = fsv2.querySelector(".fspb"); if (tw) tw.scrollTop = fsKeep.tw; if (pb && ui.fsPb && fsv2.dataset.k === ui.fsPb[0]) pb.scrollTop = ui.fsPb[1] }  // ponytail: matched by order; key them if a layout ever reorders logs
-  const fi = fid && document.getElementById(fid);
-  if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} }
+  if (fid) keysHere(() => { const fi = document.getElementById(fid); if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} } });  // a Full send row, Retry: never focus() with the keys in the composer
   if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false);  // the same hex (no card replayed), never scrolled
@@ -4203,7 +4202,7 @@ function syncSheet(){  // keep the open sheet mounted across renders so .sheet's
       if (newSh && sTop) newSh.scrollTop = sTop;
       const aq = fresh.querySelector(".aq"); if (aq && qTop) aq.scrollTop = qTop;
       const th = fresh.querySelector(".athread"); if (th && tTop) th.scrollTop = tTop;
-      if (own(inside) && !fresh.contains(document.activeElement)) keysHere(() => (document.getElementById(inside || "ahead") || document.getElementById("ahead"))?.focus({preventScroll: true}));  // a pick rebuilt it: the keys still reach the sheet
+      if (own(inside) && (inside || !focusLater) && !fresh.contains(document.activeElement)) keysHere(() => (document.getElementById(inside || "ahead") || document.getElementById("ahead"))?.focus({preventScroll: true}));  // a pick rebuilt it: the keys still reach the sheet (dropped to the body with them away: a refocus already waiting knows better)
       return true;
     }
   }
@@ -4240,10 +4239,10 @@ function render(){
   syncSheet();
   syncQueue();
   if (ui.task.fresh) hl(ui.task.fresh, true);  // the task just started: ring its card and hex until the toast goes
-  if (q) { const i = document.getElementById(q); if (i && document.activeElement !== i) {
+  if (q) keysHere(() => { const i = document.getElementById(q); if (i && document.activeElement !== i) {  // the search field, a reply: the same wait for the keys
     if (i.tagName === "TEXTAREA") grow(i);
     i.focus(); try { if (sel && sel[0] != null) { i.setSelectionRange(sel[0], sel[1]); i.scrollTop = sel[2] }
-    else i.setSelectionRange(i.value.length, i.value.length) } catch {} } }
+    else i.setSelectionRange(i.value.length, i.value.length) } catch {} } });
 }
 
 /* ---------- pages ---------- */
