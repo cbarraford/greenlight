@@ -288,7 +288,11 @@ def test_a_server_a_launch_starts_gets_the_raised_open_file_limit(tmp_path):
            "PYTHONPATH": os.path.dirname(ts.__file__)}
     try:
         subprocess.run([ts.sys.executable, "-c", code], env=env, check=True, timeout=30, capture_output=True)
-        got = subprocess.run([tmux, "-L", sock, "run-shell", "ulimit -n"], capture_output=True, text=True, timeout=10).stdout
-        assert got.strip() == str(want)
+        out = tmp_path / "nofile"  # tmux 3.4 prints nothing from a run-shell with no attached client: write a file
+        subprocess.run([tmux, "-L", sock, "run-shell", f"ulimit -n > {out}.tmp && mv {out}.tmp {out}"], check=True, timeout=10)
+        end = time.monotonic() + 10  # run-shell can return before its shell has run (Linux CI): wait for the whole file
+        while not out.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        assert out.read_text().strip() == str(want)
     finally:
         subprocess.run([tmux, "-L", sock, "kill-server"], capture_output=True, timeout=10)
