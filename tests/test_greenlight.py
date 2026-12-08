@@ -827,6 +827,21 @@ trust.allow(str(_rp))  # approved: the playbook's new rules reach your copy, you
 _d = greenlight.lifecycle_doc(str(_rp))
 assert (_d["rules"], _d["intro"], _d["follows_base"], _d["base"]["source"]) == ("Repo rule.\nMore.", "Mine.", ["rules"], "repo"), _d
 assert _d["options"] == {"solo": ""} and [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"], _d
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), _d))  # a save while trusted takes the playbook's current hashes
+_rl.write_text(_rl.read_text() + "Most.\n")
+trust.allow(str(_rp))
+assert greenlight.lifecycle_doc(str(_rp))["rules"] == "Repo rule.\nMore.\nMost.", _own.read_text()  # so its next edit arrives too
+_rb = _Path(tempfile.mkdtemp()) / "followapp"  # another repo by the same name shares that copy, never its stamp
+(_rb / ".greenlight").mkdir(parents=True)
+subprocess.run(["git", "init", "-q", str(_rb)], check=True)
+(_rb / ".greenlight/lifecycle.md").write_text(_rl.read_text().replace("Repo rule.", "Other rule.").replace("3. `merge`", "3. `qa2` — Q.\n4. `merge`"))
+assert greenlight.lifecycle_doc(str(_rb))["rules"] == "Repo rule.\nMore."  # its playbook awaits approval: your file's text
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rb), greenlight.lifecycle_doc(str(_rb))))  # saved meanwhile: re-stamped
+assert "src=default " in _own.read_text()
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), greenlight.lifecycle_doc(str(_rp))))
+trust.allow(str(_rb))
+_d = greenlight.lifecycle_doc(str(_rb))  # approved, it's still not the base you saved over: nothing of it follows
+assert _d["rules"] == "Repo rule.\nMore." and [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"] and "follows_base" not in _d, _d
 _own.unlink()
 _rl.write_text(_rl.read_text() + "Again.\n")  # untrusted again; a copy saved over default.md never reads (nor pings about) it
 greenlight.UNTRUSTED.clear()

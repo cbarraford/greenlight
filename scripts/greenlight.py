@@ -883,7 +883,8 @@ def lifecycle_doc(project):
     return doc
 
 
-# your saved lifecycle remembers the base it was saved over: its kind (src: repo, bundled or default) and one hash per part.
+# your saved lifecycle remembers the base it was saved over: its kind (src: repo, bundled or default), which one (id: _base_id)
+# and one hash per part.
 # A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
 BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>]*) -->$", re.M)
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
@@ -894,17 +895,23 @@ def _stamp(text):
     return dict(x.split("=", 1) for x in m[1].split() if "=" in x) if m else {}
 
 
+def _base_id(project, kind, f):
+    """Which base: a repo playbook by its main checkout (one repo's stamp never follows another's), else the file's name."""
+    return hashlib.sha256(str(repo_main(project) if kind == "repo" else Path(f).name).encode()).hexdigest()[:8]
+
+
 def _part_hash(doc, k):
     return hashlib.sha256(json.dumps(doc.get(k), sort_keys=True).encode()).hexdigest()[:12]
 
 
 def _follow_base(project, doc, stamp):
     """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
-    them, doc["base"] is that base's {file, source}. A base of another kind than the stamp's is no update but a different
-    lifecycle (the repo's playbook you no longer trust, a bundled file gone): then everything stays yours."""
+    them, doc["base"] is that base's {file, source}. Another base than the stamp's (src and id) is no update but a different
+    lifecycle (the playbook awaiting your approval, a bundled file gone, another repo by the same name): then all stays yours."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
-    if (found := _base_source(project, repo=stamp.get("src") == "repo"))[2] != stamp.get("src"):
+    found = _base_source(project, repo=stamp.get("src") == "repo")
+    if found[2] != stamp.get("src") or stamp.get("id") != _base_id(project, found[2], found[0]):
         return
     base = _parse_lifecycle(*found)
     for k in same:
@@ -921,11 +928,12 @@ def stamped_lifecycle_md(project, doc):
     left alone follows the playbook again once you approve it, and one you changed no longer matches it."""
     md, (_, old, source) = lifecycle_md(project, doc), lifecycle_source(project)
     f, text, kind = _base_source(project)
-    if (prev := _stamp(old) if source == "yours" else {}).get("src") == "repo" != kind:
-        stamp = {k: prev[k] for k in ("src", *BASE_PARTS) if k in prev}
+    prev = _stamp(old) if source == "yours" else {}
+    if prev.get("src") == "repo" != kind and prev.get("id") == _base_id(project, "repo", None):
+        stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
     else:
         base = _parse_lifecycle(f, text, kind)
-        stamp = {"src": kind, **{k: _part_hash(base, k) for k in BASE_PARTS}}
+        stamp = {"src": kind, "id": _base_id(project, kind, f), **{k: _part_hash(base, k) for k in BASE_PARTS}}
     title, _, rest = md.partition("\n")
     return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
 
