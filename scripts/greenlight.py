@@ -899,24 +899,27 @@ REPO_IDS: dict[str, tuple[float, str]] = {}  # main checkout -> (when, its forge
 
 
 SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com", "altssh.bitbucket.org": "bitbucket.org"}
-DEFAULT_PORTS = {"22", "80", "443", "9418"}  # ssh, http, https, git: any other port is another server on that host
+DEFAULT_PORTS = {"22", "80", "443", "9418"}  # dropped from a key; any other port keeps it apart (maybe another server, even
+# if that splits one server's ssh on :2222 from its https: two keys never merge projects, they only stop a follow)
 
 
 def _forge_key(remote):
     """A remote's host/path however it's written (adopt.parse_remote), its host lowercased (a path's case can matter); "" when
-    it names no host (a plain local or relative path). A port other than a protocol's default stays in it; the forges'
-    SSH-over-443 hosts are the forge's own (SSH_443_HOSTS)."""
+    it names no host (a plain local or relative path). A port outside DEFAULT_PORTS stays in it; the forges' SSH-over-443
+    hosts are the forge's own (SSH_443_HOSTS)."""
     import adopt  # noqa: PLC0415 - adopt imports greenlight
+    remote = remote.strip()
     # git's rule without a scheme: user@host:path when a colon comes before any slash (all after it is the path, an all-digit
     # owner too, never a port), anything else a local path
     if "://" not in remote:
-        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote.strip(), count=1)
+        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote, count=1)
         if not scp:
             return ""
-    port = m[1] if (m := re.match(r"[\w+.-]+://(?:[^@/]+@)?[^/:]+:(\d+)/", remote.strip())) and m[1] not in DEFAULT_PORTS else ""
+    m = re.match(r"[^/]+://(?:[^@/]+@)?[^/:]+:(\d+)/", remote)
+    port = f":{m[1]}" if m and m[1] not in DEFAULT_PORTS else ""
     host, path = adopt.parse_remote(remote)
     host = (host or "").lower()
-    return f"{SSH_443_HOSTS.get(host, host)}{':' * bool(port)}{port}/{path}" if host else ""
+    return f"{SSH_443_HOSTS.get(host, host)}{port}/{path}" if host else ""
 
 
 def _base_id(project, kind, f=None):
