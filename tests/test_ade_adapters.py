@@ -1002,3 +1002,79 @@ def test_scan_counts_a_claude_waiting_on_its_background_shells_as_working(gl_hom
             sh.kill()
             sh.wait()
     assert not any(c[:2] in (("agent", "launch"), ("terminal", "send")) for c in calls)
+
+
+def test_question_over_background_shells_keeps_its_answer_through_the_dashboard(gl_home):
+    """A Claude turn that ends on a question while its background shell runs: worktree ps says working (shells), the scan's
+    screen reading says waiting_for_user. The dashboard's snapshot and the sidebar keep the question and its Answer, the
+    answer reaches the pane, and the next turn (shells no longer the only work) reads working again."""
+    import dash
+    import decide
+    import greenlight
+
+    ade_basement.ade_common.set_goal("/w/widgets-fix", "Fix widgets")
+    rule = "─" * 100
+    asked = "\n".join(["⏺ Should I keep the background check running or stop it now?",
+                       "✻ Cooked for 4s · done 11:52 AM · 1 shell still running", rule, "❯ ", rule,
+                       "  [Opus 5.5 ⚡high] █░░░░░░░░░ 14% | 📁 widgets-fix",
+                       "  -- INSERT -- ⏵⏵ bypass permissions on · 1 shell"]) + "\n"
+    screens = {"%8": asked}
+    panes = [{"handle": "%8", "session": "mc-q", "cwd": "/w/widgets-fix", "title": "✳ Widgets fix", "at": "1700001", "cmd": "claude"}]
+    sent = []
+
+    def basement(*args, **kw):
+        if args[:2] == ("terminal", "send"):
+            sent.append(args)
+            return {"ok": True}
+        return ade_basement.call(*args)
+
+    def git_info(path):
+        return {"path": path, "repo": "widgets", "repoId": "/w", "projectId": "github:acme/widgets", "branch": "widgets-fix",
+                "isMainWorktree": False}
+
+    waiting = {"choice": "waiting_for_user", "confidence": 0.85, "probs": {"waiting_for_user": 0.85}, "provider": "test"}
+    with (
+        mock.patch.object(greenlight, "orca", side_effect=basement),
+        mock.patch.object(greenlight, "gh_open_prs", return_value=[]),
+        mock.patch.object(greenlight, "gh", return_value=[]),
+        mock.patch.object(greenlight, "upstream_gone", return_value=False),
+        mock.patch.object(ade_basement, "saved", return_value=["/w"]),
+        mock.patch.object(ade_basement, "git", return_value="worktree /w/widgets-fix\n"),
+        mock.patch.object(ade_basement, "git_info", side_effect=git_info),
+        mock.patch.object(ade_basement, "panes", return_value=panes),
+        mock.patch.object(ade_basement, "tmux", side_effect=lambda *a: screens[a[a.index("-t") + 1]] if a[0] == "capture-pane" else ""),
+        mock.patch.object(ade_basement.external, "by_worktree_safe", return_value={}),
+        mock.patch.object(decide, "choice", return_value=waiting),  # the model's reading of the question at the idle prompt
+        mock.patch.object(dash.blocking, "cached", return_value={}),
+        mock.patch.object(dash.placement, "machines", return_value={}),
+        mock.patch.object(dash, "ADES", ()),  # the native listing (tests/test_dash.py sets others)
+    ):
+        ag = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]
+        assert (ag["state"], ag.get("shells")) == ("working", True)
+        row = next(r for r in greenlight.scan()["rows"] if r["name"] == "widgets-fix")
+        assert (row["agent"]["state"], row["next"]["owner"]) == ("waiting", "me")
+        puck = next(p for p in dash.snapshot()["pucks"] if p["name"] == "widgets-fix")
+        assert (puck["agent"]["state"], puck["state"]) == ("waiting", "needs")  # the page's asking(p): its Answer stays
+        tree = next(t for t in dash.trees() if t["name"] == "widgets-fix")
+        assert (tree["agent"], tree["state"]) == ("waiting", "needs")
+        assert next(r for r in dash._board_rows()[0] if r["name"] == "widgets-fix")["agent"]["state"] == "waiting"
+        asked_out = dash.ask_user("widgets-fix")
+        assert "error" not in asked_out and asked_out["kind"] == "prompt" and asked_out["options"] == [], asked_out
+        assert dash.answer("widgets-fix", "stop it") == {"ok": True, "since": ag.get("stateStartedAt")}
+        assert sent and sent[-1][-3:] == ("--text", "stop it", "--enter")
+
+        # the pane printed since the scan (an answer typed there, its turn, a new end on the same shell): the scan's
+        # question is stale, so no hold and no click from the page types into it until the next scan reads it again
+        panes[0]["at"] = str(int(time.time()) + 60)
+        assert next(p for p in dash.snapshot()["pucks"] if p["name"] == "widgets-fix")["agent"]["state"] == "working"
+        assert next(t for t in dash.trees() if t["name"] == "widgets-fix")["agent"] == "working"
+        assert dash.answer("widgets-fix", "1") == {"error": "its agent isn't waiting on you any more"}
+        panes[0]["at"] = "1700001"
+
+        screens["%8"] = asked.replace("✻ Cooked for 4s · done 11:52 AM · 1 shell still running", "✶ Stopping… (2s · esc to interrupt)")
+        panes[0]["title"] = "⠂ Widgets fix"  # its next turn: working on its own, not on the shell alone
+        ag = ade_basement.call("worktree", "ps")["worktrees"][0]["agents"][0]
+        assert (ag["state"], ag.get("shells")) == ("working", None)
+        puck = next(p for p in dash.snapshot()["pucks"] if p["name"] == "widgets-fix")
+        assert puck["agent"]["state"] == "working"  # the scan's question is answered: no hold over a real turn
+        assert dash.answer("widgets-fix", "again") == {"error": "its agent isn't waiting on you any more"}
