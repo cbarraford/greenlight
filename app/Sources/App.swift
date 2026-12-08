@@ -1427,7 +1427,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
         l1Floor.at = "greenlight"; syncL1()
         let go: (String) -> Void = { [unowned self] f in  // down from Greenlight: the Basement or the Pipe
-            floorDown(f); down(from: window) }
+            floorDown(f, from: fluid); down(from: window) }  // fluid: the Basement follows it even when a second Center's trip left `upstairs` false
         floorGo[ObjectIdentifier(w)] = (l1Floor, go)
         floorBar(w, Floors(s: l1Floor, c: greenlight, pick: { [unowned self] in l1Pick() }, go: go))
         let root = NSView()  // the dashboard and its overlays, left of the chat
@@ -2505,7 +2505,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             switch id {
             case "goCenter": goUp(from: paletteTermWeb)  // over an extra Basement window: up from it, not the main one's trip
             case "goBasement":  // over a second Center: its own floor bar's way down, so up comes back to it
-                if let l = paletteL1, let go = floorGo[ObjectIdentifier(l)]?.1 { go("basement") } else { followDown(); basement(from: paletteCenter) }
+                if let l = paletteL1, let go = floorGo[ObjectIdentifier(l)]?.1 { go("basement") } else { followDown(paletteCenter === window ? fluid : nil); basement(from: paletteCenter) }
             case "toggleChat": appToggleChat()
             case "toggleLive": appLive()
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
@@ -3137,7 +3137,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Chief's [console: …]: a tmux session (mc-…), a worktree path or the end of one, or a tab's name; terminal.html's term.ws finds the tab.
     /// ponytail: the key window's tabs only; a tab in another Basement window isn't found
-    func toConsole(_ w: String) { toWorkspace(w) }
+    func toConsole(_ w: String) { toWorkspace(w, from: window) }  // the main Center's Chief (a second one's has its own)
     var wantWs: String?, wantResume: [String: String] = [:]  // the worktree a dashboard Basement button asked for, if the terminal page wasn't loaded yet
     /// A puck's `resume` (dash.py add_resume / connectSession) as the page may get it: a harness greenlight knows, a tmux session's name, an agent session ID, and a plain absolute binary path, nothing else.
     func resumeOf(_ o: Any?) -> [String: String] {

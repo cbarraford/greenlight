@@ -180,6 +180,34 @@ def queue_to_basement(ui, a):
     print("ok  the Decision Queue's b attaches the agent's own session, and up returns to the Center it came from (second, then main)")
 
 
+def chief_console(ui, target, keys):
+    """Typed in `target`'s own composer (a real click, keys, Return); the stub Chief answers [console: mc-uitest-dq]. `keys`: who has its keys."""
+    for left in (2, 1, 0):  # a click as the page redraws can lose the keys to it (keysAway's async blur: #382)
+        assert ui.action("press", steps=[f"click:AppKitTextField@{target}"])["ok"]
+        try:
+            wait(lambda: keys() == "text", what=f"{target}'s composer has the keys", timeout=3)
+            break
+        except AssertionError:
+            if not left:
+                raise
+    r = ui.action("press", steps=[f"key:{c}@{target}" for c in "uitest-l1-console where now"] + [f"key:return@{target}"])
+    assert r["ok"], r
+
+
+def palette_jump(ui, target, button, scope, text, hit, command=False):
+    """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
+    assert ui.native_click(target, button)["ok"]
+    wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over {target}")
+    for _ in range(5):  # Tab steps all → tab → ws → host → action
+        if ui.action("paletteState")["scope"] == scope:
+            break
+        assert ui.key("palette", "tab")["ok"]
+    assert ui.action("paletteState")["scope"] == scope, ui.action("paletteState")
+    wait(lambda: ui.action("paletteText", text=text)["ok"], what="the palette's input")
+    wait(lambda: ui.action("paletteState")["selected"].startswith(hit), what=f"the palette's {hit} hit")
+    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", "command": command})["ok"]
+
+
 def both_centers_up(ui, a, down_and_up, on_main):
     """The main Center left on screen beside L1 a (the checks above and below close it): after a trip down from L1 a, the main
     Center's own b goes down from the main Center, and an extra Basement window's palette goes up to it, never to L1 a."""
@@ -192,23 +220,29 @@ def both_centers_up(ui, a, down_and_up, on_main):
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: other(l1(ui), a)["visible"] and not ui.state()["windows"]["terminal"]["visible"], what="up again to L1 a")
     down_and_up("dashboard", on_main)  # back up on L1 a, the main Center still up beside it
+    from_a()  # the main Chief's [console:], typed in the main composer while L1 a's trip is on
+    chief_console(ui, "dashboard", lambda: ui.state()["keys"])
+    wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Chief's [console:]: the main Center steps aside")
+    ui.wait_for("terminal", "cur.focus.session === 'mc-uitest-dq'", timeout=20)
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up after the main Chief's [console:]: the main Center, not L1 a")
+    from_a()  # the main Center's floor bar while L1 a's trip is on: down from it, its ringed workspace's tab in front
+    metrics = str(ui.root / "worktrees" / "add-metrics")
+    assert ui.eval("dashboard", f"mc.ringPath({json.dumps(metrics)})")["result"] is True
+    assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
+    wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main floor bar: the main Center steps aside")
+    ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(metrics)}", timeout=15)
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+    wait(lambda: on_main(ui.state()), what="up after the main floor bar: the main Center, not L1 a")
     from_a()
     assert ui.action("newWindow", window="terminal")["ok"]
     wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
     tw = f"terminal:{wid}"
     ui.wait_for(tw, "Boolean(window.term && term.isRestored())", timeout=20)
-    assert ui.native_click(tw, "#jump")["ok"]
-    wait(lambda: ui.action("paletteState")["visible"], what="⌘J over the extra Basement window")
-    for _ in range(5):  # Tab steps all → tab → ws → host → action
-        if ui.action("paletteState")["scope"] == "action":
-            break
-        assert ui.key("palette", "tab")["ok"]
-    wait(lambda: ui.action("paletteText", text="Greenlight Center")["ok"], what="the palette's input")
-    wait(lambda: ui.action("paletteState")["selected"] == "appAct:goCenter", what="the palette's Go to Greenlight Center")
-    assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return"})["ok"]
+    palette_jump(ui, tw, "#jump", "action", "Greenlight Center", "appAct:goCenter")
     wait(lambda: on_main(ui.state()), what="up from the extra Basement window: the main Center, not L1 a")
     assert ui.action("close", window=tw)["ok"]
-    print("ok  with both Centers up, the main Center's b leaves the main Center (after L1 a's trip and its return), and another window's palette goes up to it")
+    print("ok  with both Centers up, the main Center's b, Chief and floor bar leave the main Center (after L1 a's trip and its return), and another window's palette goes up to it")
 
 
 def l1_ways_down(ui, a, ws, on_a):
@@ -226,18 +260,8 @@ def l1_ways_down(ui, a, ws, on_a):
         assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
         wait(lambda: on_a(ui.state()), what=f"{what}: up again to L1 {a}, not the main Center")
 
-    def console():  # typed in its own composer (a real click, keys, Return); the stub Chief answers [console: mc-uitest-dq]
-        for left in (2, 1, 0):  # a click as the page redraws can lose the keys to it (keysAway's async blur: #382)
-            assert ui.action("press", steps=[f"click:AppKitTextField@{target}"])["ok"]
-            try:
-                wait(lambda: other(l1(ui), a)["keys"] == "text", what=f"L1 {a}'s composer has the keys", timeout=3)
-                break
-            except AssertionError:
-                if not left:
-                    raise
-        r = ui.action("press", steps=[f"key:{c}@{target}" for c in "uitest-l1-console where now"] + [f"key:return@{target}"])
-        assert r["ok"], r
-    via("its Chief's [console:], typed in its composer", console, "cur.focus.session === 'mc-uitest-dq'")
+    via("its Chief's [console:], typed in its composer", lambda: chief_console(ui, target, lambda: other(l1(ui), a)["keys"]),
+        "cur.focus.session === 'mc-uitest-dq'")
 
     link = "a.wsa[href^='greenlight-basement:']"  # the idle board's row action (stage.html wsActs): fix-auth needs you
 
@@ -251,18 +275,7 @@ def l1_ways_down(ui, a, ws, on_a):
         assert ui.action("voiceDemo", window=target, to="off")["ok"]
 
     def jump(scope, text, hit, command=False):
-        def go():
-            assert ui.native_click(target, "#pal-btn")["ok"]
-            wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over L1 {a}")
-            for _ in range(5):  # Tab steps all → tab → ws → host → action
-                if ui.action("paletteState")["scope"] == scope:
-                    break
-                assert ui.key("palette", "tab")["ok"]
-            assert ui.action("paletteState")["scope"] == scope, ui.action("paletteState")
-            wait(lambda: ui.action("paletteText", text=text)["ok"], what="the palette's input")
-            wait(lambda: ui.action("paletteState")["selected"].startswith(hit), what=f"the palette's {hit} hit")
-            assert uitest.rpc(ui.socket_path, {"cmd": "nativeKey", "target": "palette", "key": "return", "command": command})["ok"]
-        return go
+        return lambda: palette_jump(ui, target, "#pal-btn", scope, text, hit, command)
     via("the palette's Return over it", jump("ws", "fix-auth", "ws:"), at_ws)
     via("the palette's ⌘Return over it", jump("ws", "fix-auth", "ws:", command=True), at_ws)
     via("the palette's Go to Basement over it", jump("action", "Basement (Terminal)", "appAct:goBasement"), "Boolean(window.term)")
