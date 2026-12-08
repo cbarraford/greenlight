@@ -1004,6 +1004,8 @@ def test_dash_trust_prompt_ask_user_answer_and_picker_safety():
               mock.patch.object(dash.greenlight, "orca") as o):
             err = dash.answer("ws", "sounds good", chat=True)
         assert "error" in err and "trust prompt" in err["error"] and not o.called, (err, o.call_args_list)
+        with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "Done."}, "%7", {"draft": "", "tail": tail})):
+            assert dash.ask_user("ws")["kind"] == "trust", "a chat's reply box over a trust prompt"
         # Cached asking kind="trust" also blocks even when tail is empty
         with (mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "waiting", "asking": ask}, "%7", {"draft": "", "tail": []})),
               mock.patch.object(dash.greenlight, "orca") as o):

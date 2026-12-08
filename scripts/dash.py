@@ -2611,13 +2611,13 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         return {"name": name, "error": t}
     w, ag, h, rd = t
     q = (ag.get("lastAssistantMessage") or ag.get("said") or "").strip()  # said: the native engine's, from the transcript
-    if ag.get("state") == "done":
-        return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     tail = rd.get("tail") or []
-    asking = _live_ask(ag, tail)
+    asking = _live_ask(ag, tail)  # a "done" agent's only one: a trust prompt still on screen
     ask_q = ade_common.format_prompt_text(asking)  # live screen first, then ADE's cached asking (_live_ask): never a stale command
     if isinstance(asking, dict) and asking.get("kind") == "trust":
         return {"name": name, "question": (ask_q or q)[-4000:], "kind": "trust", "options": []}
+    if ag.get("state") == "done":
+        return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
     plan = isinstance(asking, dict) and asking.get("kind") == "plan"
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
         i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
