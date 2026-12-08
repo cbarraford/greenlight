@@ -1890,8 +1890,8 @@ function menu(e, tab, side = false){
   showMenu(e, items);
 }
 // items: [label, kbd, fn, {danger, off: "why it's disabled"}] or null (a rule); head: a header above them
-function showMenu(e, items, head){
-  const m = $("menu"); menuBack = e.from || ($("card").contains(document.activeElement) ? document.activeElement : null);  // from: the card ▾ (a click focuses no button in WebKit)
+function showMenu(e, items, head, owner = ""){
+  const m = $("menu"); m.dataset.for = owner; menuBack = e.from || ($("card").contains(document.activeElement) ? document.activeElement : null);  // from: the card ▾ (a click focuses no button in WebKit)
   m.replaceChildren(...(head ? [head, el("hr")] : []), ...items.filter((it, i, a) => it || (i && a[i - 1] && i < a.length - 1)).map(it => {
     if (!it) return el("hr");
     const b = el("button", it[3]?.danger ? "danger" : ""); b.type = "button"; b.setAttribute("role", "menuitem"); b.textContent = it[0];
@@ -1915,7 +1915,9 @@ const IC = {
   ext: ico("external", 12), copy: ico("copy", 12), trash: w => ico("trash", w), warn: ico("alert", 17),
 };
 // forge avatar, username on hover; the initial shows through if the image fails (bots, offline)
-const face = u => { const nm = String(u?.name || ""), av = typeof u?.avatar === "string" && /^https?:\/\//i.test(u.avatar) ? u.avatar : ""; return `<span class="av" title="${esc(nm)}">${esc(nm[0] || "?")}${av ? `<img src="${esc(av)}" alt="" onerror="this.remove()">` : ""}</span>` };
+const badAvatars = new Set();
+const face = u => { const nm = String(u?.name || ""), av = typeof u?.avatar === "string" && /^https?:\/\//i.test(u.avatar) ? u.avatar : ""; return `<span class="av" title="${esc(nm)}">${esc(nm[0] || "?")}${av && !badAvatars.has(av) ? `<img src="${esc(av)}" data-av="${esc(av)}" alt="">` : ""}</span>` };
+$("card").addEventListener("error", e => { if (e.target.tagName === "IMG") { if (e.target.dataset.av) badAvatars.add(e.target.dataset.av); e.target.remove() } }, true);
 const stats = o => [[o?.dirty, "uncommitted", o?.dirty ? "k-o" : ""], [o?.unpushed, "unpushed", ""], [o?.commit && dur(o.commit), "last commit", "", o?.commit && new Date(o.commit).toLocaleString()]]
   .map(([v, l, k, t]) => `<div class="${k}"${t ? ` title="${esc(t)}"` : ""}><b>${!o ? "·" : esc(v ?? "–")}</b><span>${l}</span></div>`).join("");
 const meta = (w, o) => [w.why && esc(w.why), w.created && "Created " + when(w.created), w.active && "last output " + when(w.active), o?.error && `<span class="k-r">Git: ${esc(o.error)}</span>`].filter(Boolean).join(" · ");
@@ -1973,30 +1975,35 @@ function connSync(ws, force){
 function cardSync(ws){
   connSync(ws);
   const c = $("card"), w = !c.hidden && c.dataset.kind === "ws" && cardWs === ws && wsInfo(ws); if (!w?.ade) return;
-  const f = wsMenu({}, ws, w, el("div")), ae = document.activeElement;
+  const f = wsMenu({}, ws, w, el("div")), ae = document.activeElement, menu = $("menu");
   const fv = f.querySelector(".rvp"), pv = c.querySelector(".rvp"); if (fv && pv) fv.hidden = pv.hidden;  // a shown prompt stays shown
-  const mv = n => [n.querySelector(":scope > .rv"), n.querySelector(":scope > .rvp")].map(x => x?.outerHTML).join(), pair = mv(c) !== mv(f);  // a move's menu toggles its own preview: both go together
+  const mv = n => { const r = n.querySelector(":scope > .rv"), v = n.querySelector(":scope > .rvp"); return JSON.stringify([r?.outerHTML, r?._sig, v?.outerHTML]) };  // a move's menu toggles its own preview, and its payload may change without HTML changing: both go together
+  const pair = mv(c) !== mv(f);
   drawNext(f.querySelector(".nx")); drawRec(f.querySelector(".rec"));
-  const gone = a => { if (a.matches(".rv")) $("menu").hidden = true; if (a.contains(ae)) c.focus() };  // its open menu would toggle the old preview
-  const swap = (a, b) => {  // focus follows by its place in the tree; a disabled or missing twin hands it to the card
-    const path = []; for (let n = ae; a.contains(n) && n !== a; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n));
-    const had = a.contains(ae); gone(a); a.replaceWith(b);
-    if (had) { const k = path.reduce((n, i) => n?.children[i], b); (k && !k.disabled ? k : c).focus() }
+  const closeRvMenu = a => { if (!a.matches(".rv") || menu.hidden || menu.dataset.for !== "rv") return false; const had = menu.contains(ae); menu.hidden = true; return had };  // only this move's menu (never Copy's), and catch focus stranded inside it
+  const gone = a => { if (closeRvMenu(a) || a.contains(ae)) c.focus() };
+  const swap = (a, b) => {  // focus follows by identity (data-k) else tree path; a disabled, hidden or missing twin hands it to the card
+    const had = a.contains(ae), fk = had ? ae.dataset?.k : null, path = [];
+    if (had && !fk) for (let n = ae; a.contains(n) && n !== a; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n));
+    const fromMenu = closeRvMenu(a); a.replaceWith(b);
+    if (had) { const k = fk ? [...b.querySelectorAll("[data-k]")].find(n => n.dataset.k === fk) : path.reduce((n, i) => n?.children[i], b); (k && !k.disabled && !k.hidden ? k : c).focus() }
+    else if (fromMenu) c.focus();
   };
-  const key = (n, seen) => { const k = n.classList[0] || n.tagName; return k + (seen[k] = (seen[k] || 0) + 1) };
-  const live = new Map(), sa = {}, sb = {}; let prev = null;
+  const key = (n, seen) => { const k = n.dataset?.mg ? "mg:" + n.dataset.mg : (n.classList[0] || n.tagName); return k + (seen[k] = (seen[k] || 0) + 1) };
+  const live = new Map(), sa = {}, sb = {}, hasMg = !!f.querySelector(".mg"); let prev = null;
   for (const a of [...c.children]) if (!a.matches("textarea, .hint")) live.set(key(a, sa), a);  // a goal being edited: left as it is
   for (const b of [...f.children]) {
     const k = key(b, sb), a = live.get(k); live.delete(k);
     if (k === "goal1" && !a) prev = c.querySelector(":scope > .hint") || prev;  // mid-edit: your words stay
-    else if (a && (k === "acts1" || a.outerHTML === b.outerHTML && !(pair && a.matches(".rv, .rvp")) || a.matches(".mg") && a.className !== "mg")) prev = a;
+    else if (a && (k === "acts1" || a.outerHTML === b.outerHTML && a._sig === b._sig && !(pair && a.matches(".rv, .rvp")) || a.matches(".mg") && a.className !== "mg")) prev = a;
     else { if (a) swap(a, b); else prev ? prev.after(b) : c.prepend(b); prev = b }
   }
-  live.forEach(a => { gone(a); a.remove() });
+  live.forEach(a => { if (a.matches(".mg.st, .mg.no") || a.matches(".mg.ok") && !hasMg) return; gone(a); a.remove() });  // keep an in-flight spinner, refusal error, or unreplaced confirmation even if a poll drops the move
   const A = c.querySelector(".acts").children, B = f.querySelector(".acts").children;
   [0, 1, 2, 3].map(i => [A[i], B[i]]).forEach(([a, b]) => a && b && a.outerHTML !== b.outerHTML && swap(a, b));  // pairs first: a swap moves b out of f
+  c.style.top = Math.max(6, Math.min(parseFloat(c.style.top) || 6, innerHeight - c.offsetHeight - 6)) + "px";  // taller after a poll: still on screen
 }
-// into: build the card off screen for cardSync, with none of opening's side effects (no info or suggest asked)
+// into: build the card off screen for cardSync, with none of opening's side effects (no info asked; suggest only when newly needed)
 function wsMenu(e, ws, w, into){
   if (!into) { clearTimeout(hoverT); if (e.hover) cardBack = null; else if (!$("card").contains(document.activeElement)) cardBack = document.activeElement }
   const closeAll = ["Close all terminals here", "", () => wsTabs(ws).forEach(closeTab), wsTabs(ws).length ? {} : {off: "No terminals open here"}];
@@ -2016,21 +2023,22 @@ function wsMenu(e, ws, w, into){
   c.insertAdjacentHTML("beforeend", `<div class="hd"><b>${esc(w.name)}</b>${label ? `<span class="pill k-${k}">${g16(glyph)}${label}${w.since ? " · " + dur(w.since) : ""}</span>` : ""}</div>`
     + (w.branch ? `<div class="br" title="${esc(ws)}">${g16(G.branch)}<span>${esc(w.branch)}</span></div>` : "")
     + (m.by ? `<div class="by">by <i>${face(m.by)}</i>${m.assignees?.length ? ` · assigned <i>${m.assignees.map(face).join("")}</i>` : ""}</div>` : ""));
-  const goal = () => btn("goal" + (w.goal ? "" : " none"), `<span><em class="lb">Goal</em>${w.goal ? esc(w.goal) : "What does done look like?<small>Set the end state to work toward</small>"}</span>`, editGoal);
+  const curGoal = () => goalOf(ws, w);
+  const goal = () => { const gv = curGoal(); return btn("goal" + (gv ? "" : " none"), `<span><em class="lb">Goal</em>${gv ? esc(gv) : "What does done look like?<small>Set the end state to work toward</small>"}</span>`, editGoal) };
   function editGoal(){
-    const box = Object.assign(el("textarea"), {value: w.goal || "", rows: 3, maxLength: 500}), hint = el("div", "hint", `<span><kbd>↩</kbd> save</span><span><kbd>esc</kbd> cancel</span><span class="sp"></span><span class="n"></span>`);
+    const box = Object.assign(el("textarea"), {value: curGoal(), rows: 3, maxLength: 500}), hint = el("div", "hint", `<span><kbd>↩</kbd> save</span><span><kbd>esc</kbd> cancel</span><span class="sp"></span><span class="n"></span>`);
     box.setAttribute("aria-label", "Goal"); const cnt = () => hint.querySelector(".n").textContent = `${box.value.length} / 500`; cnt(); box.oninput = cnt;
     const done = () => { box.replaceWith(g = goal()); hint.remove(); g.focus() };
     box.onkeydown = e => {
       if (e.key === "Escape") { e.stopPropagation(); done() }
-      else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); const v = box.value.trim(); if (v !== (w.goal || "")) { w.goal = v; post({cmd: "tree", op: "goal", path: ws, text: v}) } done() }
+      else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); const v = box.value.trim(), prev = curGoal(); if (v !== prev) { goalHold.set(ws, {from: new Set([...goalHold.get(ws)?.from || [], prev]), v, at: Date.now()}); post({cmd: "tree", op: "goal", path: ws, text: v}) } done() }
     };
     g.replaceWith(box); box.after(hint); box.focus(); box.select();
   }
   let g = goal(); c.append(g);
   if (tags.length) c.append(el("div", "tags", tags.join("")));
   const st = el("div", "st", stats(facts.get(ws))), mt = el("div", "meta", meta(w, facts.get(ws)));
-  const life = lifeEls(w, !!into), rec = life.filter(x => x.classList.contains("rec")), pr = el("div", "ports"); portsFill(pr, ws, facts.get(ws));
+  const life = lifeEls(w), rec = life.filter(x => x.classList.contains("rec")), pr = el("div", "ports"); portsFill(pr, ws, facts.get(ws));
   c.append(...rec);
   const acts = el("div", "acts");
   // waiting on you: the one primary goes to its agent to answer; otherwise it's a new default agent here
@@ -2039,18 +2047,19 @@ function wsMenu(e, ws, w, into){
     btn(asks ? "" : "pri", agentIcon(defAgent, 16) + esc(agentLabel(defAgent)), act(() => newTab(ws, defCmd(ws))), busy),
     btn("df", ico("diff", 16) + `Diff<small>${dfn(facts.get(ws))}</small>`, act(() => diffOpen(ws))), btn("", I.edit(16) + esc(EDITOR), act(() => post({cmd: "edit", ws}))));
   const cb = connBtn(ws, w, facts.get(ws)); if (cb) acts.append(cb);  // a hover reopen within 30 s asks no info: the last answer's session
-  const ft = el("div", "ft");
-  if (m.web_url) ft.append(btn("", `Open ${esc(m.ref || "MR")} ` + IC.ext, act(() => post({cmd: "url", url: m.web_url}))));
-  const cp = btn("", IC.copy + "Copy " + I.chev(10), () => { const r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: cp}, [
-    w.branch && ["Branch name", "", () => post({cmd: "copy", text: w.branch})], ["Worktree path", "", () => post({cmd: "copy", text: ws})], m.web_url && ["MR link", "", () => post({cmd: "copy", text: m.web_url})]].filter(Boolean)) });
-  ft.append(cp, btn("", I.x(12) + `Close ${n}`, act(() => wsTabs(ws).forEach(closeTab)), !n && "No terminals open here"));
-  if (!w.main) ft.append(btn("del", "Delete…", act(() => delWs(ws))));
+  const ft = el("div", "ft"), tagK = (b, k) => { b.dataset.k = k; return b };
+  if (m.web_url) ft.append(tagK(btn("", `Open ${esc(m.ref || "MR")} ` + IC.ext, act(() => { const u = (wsInfo(ws) || w).mr?.web_url || m.web_url; post({cmd: "url", url: u}) })), "open"));
+  const cp = tagK(btn("", IC.copy + "Copy " + I.chev(10), () => { const cw = wsInfo(ws) || w, cm = cw.mr || {}, r = cp.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: cp}, [
+    cw.branch && ["Branch name", "", () => post({cmd: "copy", text: cw.branch})], ["Worktree path", "", () => post({cmd: "copy", text: ws})], cm.web_url && ["MR link", "", () => post({cmd: "copy", text: cm.web_url})]].filter(Boolean)) }), "copy");
+  ft.append(cp, tagK(btn("", I.x(12) + `Close ${n}`, act(() => wsTabs(ws).forEach(closeTab)), !n && "No terminals open here"), "close"));
+  if (!w.main) ft.append(tagK(btn("del", "Delete…", act(() => delWs(ws))), "del"));
   // the smart button: this MR's most urgent move (dash.py moves, in order); the others it also needs sit under it as "Also"
   const all = w.moves || [], land = all.filter(x => ["merge", "ready", "signoff"].includes(x.kind)), mv = all.filter(x => !land.includes(x) && Object.hasOwn(MOVE, x.kind)), top = [];
   const att = w.attempts || null, stuck = !!(att && att.stuck && !busy);
   const recordAttempt = (kind, source = "basement", agent = defAgent) => post({cmd: "tree", op: "attempt", path: ws, text: JSON.stringify({kind, agent, source})});
   const resetAttempts = () => { post({cmd: "tree", op: "reset-attempts", path: ws}); const info = wsInfo(ws); if (info) delete info.attempts };
   const run = x => act(() => { recordAttempt(x.kind, "basement", x.agent || defAgent); newTab(ws, moveCmd(x)); cur.job = x.kind; save() });  // job: auto-run won't start the same one beside it
+  const mvSig = x => JSON.stringify([x.kind, x.prompt, x.agent, x.flags, x.repo]);
   if (mv[0]) {
     const x = mv[0], [label, sub, shortL] = MOVE[x.kind](m, x), pv = el("pre", "rvp");
     pv.textContent = x.prompt; pv.hidden = true;
@@ -2061,13 +2070,13 @@ function wsMenu(e, ws, w, into){
     const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
       ...(stuck ? [[`Retry ${shortL} anyway`, "", run(x)], ["Reset attempts", "", act(resetAttempts)]] : []),
       [pv.hidden ? "Show the prompt" : "Hide the prompt", "", () => pv.hidden = !pv.hidden], ["Copy prompt", "", () => post({cmd: "copy", text: x.prompt})],
-      [`Edit ${x.repo}'s prompt…`, "", act(() => post({cmd: "settings", repo: x.repo, kind: x.kind}))]]) });
+      [`Edit ${x.repo}'s prompt…`, "", act(() => post({cmd: "settings", repo: x.repo, kind: x.kind}))]], null, "rv") });
     mn.setAttribute("aria-label", (stuck ? "Inspect workspace" : label) + " options");
-    const box = el("div", "rv " + (busy ? "busy" : stuck ? "or stuck" : mv.length > 1 ? "bl" : TONE[x.kind])); box.append(go, mn);
+    const box = el("div", "rv " + (busy ? "busy" : stuck ? "or stuck" : mv.length > 1 ? "bl" : TONE[x.kind])); box.append(go, mn); box._sig = mvSig(x);
     top.push(box, pv);
   }
   const also = mv.slice(1);
-  if (also.length) { const a = el("div", "also", "<span>Also</span>"); also.forEach(x => a.append(btn("", ico(MI[x.kind], 12) + esc(MOVE[x.kind](m, x)[2]), run(x), busy))); top.push(a) }
+  if (also.length) { const a = el("div", "also", "<span>Also</span>"); also.forEach(x => a.append(tagK(btn("", ico(MI[x.kind], 12) + esc(MOVE[x.kind](m, x)[2]), run(x), busy), x.kind))); a._sig = JSON.stringify(also.map(mvSig)); top.push(a) }
   land.forEach(x => top.push(x.kind === "merge" ? mergeBtn(ws, m, x) : x.kind === "signoff" ? signoffBtn(ws, m, x) : readyBtn(ws, m)));  // under a review it still waits on: merge when you're happy
   const pk = !all.length && ["needs", "raised"].includes(w.state) && (w.puck || w.name);  // only when it waits on you: you block its MR, or the next move is yours
   if (pk && /^[\w.@+/-]{1,200}$/.test(pk)) {  // greenlight's next step toward the goal, as a prompt (dash.py suggest: the Next model, Haiku by default)
@@ -2076,15 +2085,15 @@ function wsMenu(e, ws, w, into){
       go.title = `Inspect workspace (${att.reason})`;
       const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = sugg.get(pk); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
         ...(s?.prompt ? [["Retry next step anyway", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })]] : []),
-        ["Reset attempts", "", act(resetAttempts)]]) });
+        ["Reset attempts", "", act(resetAttempts)]], null, "rv") });
       mn.setAttribute("aria-label", "Inspect workspace options");
-      const box = el("div", "rv or stuck"); box.append(go, mn); top.push(box);
+      const box = el("div", "rv or stuck"); box.append(go, mn); box._sig = "sugg:" + pk; top.push(box);
     } else {
       const nx = btn("nx", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, sugg.get(pk).prompt)) }));
       nx.dataset.pk = pk; if (busy) nx.dataset.busy = busy;
       top.push(nx);
     }
-    if (!into && !(Date.now() - (sugg.get(pk)?.at || 0) < 60e3)) post({cmd: "suggest", name: pk});
+    askSugg(pk, !into);
   }
   c.append(...top, acts, ...life.filter(x => !rec.includes(x)), st, ...mt.innerHTML ? [mt] : [], pr, ft); if (into) return c;
   drawNext(); drawRec();
@@ -2112,11 +2121,11 @@ const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conf
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 let stepsOpen = store("stepsOpen") === "1";
 const stepName = k => STEP_DONE[k] || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
-function lifeEls(w, quiet){  // quiet: cardSync's off-screen build asks for nothing
+function lifeEls(w){
   const out = [];
   if (w.advice === null || w.advice) {  // "" or absent: not on you; null: no rule, the model writes it
     const r = el("div", "rec"); r.dataset.pk = w.puck || w.name; r.dataset.say = w.advice || ""; r.setAttribute("role", "note"); out.push(r);
-    if (!quiet && w.advice === null && !sugg.has(r.dataset.pk) && /^[\w.@+/-]{1,200}$/.test(r.dataset.pk)) post({cmd: "suggest", name: r.dataset.pk});
+    if (w.advice === null) askSugg(r.dataset.pk, false);
   }
   const st = w.steps || [], n = st.length; if (!n) return out;  // a goal-only tree has no lifecycle
   const i = w.state === "done" ? n : w.step_index ?? 0, after = st.indexOf("merge"), here = w.state === "done" ? "Done"  // the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the checklist says what each one is once done
@@ -2141,7 +2150,15 @@ function drawRec(r = $("card").querySelector(".rec")){  // the advice, or the su
   r.hidden = !say && !!s; r.classList.toggle("wait", !say);
   r.innerHTML = `<span class="lb">Recommended</span>${esc(say || "Working one out…")}`;
 }
-const sugg = new Map();  // greenlight's name → dash.py suggest's {label, prompt} (or {error}), stamped when it came
+const sugg = new Map(), suggAsked = new Map(), goalHold = new Map();  // greenlight's name → dash.py suggest's {label, prompt} (or {error}), stamped when it came
+const goalOf = (ws, w) => { const h = goalHold.get(ws); if (h) { if (Date.now() - h.at <= 15e3) return h.v; goalHold.delete(ws) } return (wsInfo(ws) || w)?.goal || "" };
+function askSugg(pk, refresh){  // refresh: card open re-asks after 60 s; cardSync asks once when pk has never been suggested
+  if (!/^[\w.@+/-]{1,200}$/.test(pk)) return;
+  const now = Date.now(), had = sugg.get(pk);
+  if (refresh ? now - (had?.at || 0) < 60e3 : had) return;
+  if (now - (suggAsked.get(pk) || 0) < 60e3) return;
+  suggAsked.set(pk, now); post({cmd: "suggest", name: pk});
+}
 // a move's [button, its subline, its "Also" label]
 const MOVE = {
   review: m => [`Review ${m.ref || ""}`, `${agentLabel(defAgent)} drafts it; nothing posts until you pick`, "Review"],
@@ -2166,7 +2183,7 @@ function mergeBtn(ws, m, x){
     clearTimeout(t); cancel.remove(); box.className = "mg st"; b.disabled = true; b.innerHTML = I.spin + `<span><b>Merging ${esc(m.ref)}…</b></span>`;
     post({cmd: "tree", op: "merge", path: ws});
   };
-  cancel.onclick = idle; idle(); box.append(b); box.dataset.ws = ws;
+  cancel.onclick = idle; idle(); box.append(b); box.dataset.ws = ws; box.dataset.mg = "merge";
   return box;
 }
 // Mark ready: takes the draft out of draft (greenlight's own ready cmd). One click: it's undone by marking it draft again.
@@ -2174,7 +2191,7 @@ function readyBtn(ws, m){
   const box = el("div", "mg"), b = el("button", "go"); b.type = "button";
   b.innerHTML = I.check + `<span><b>Mark ${esc(m.ref || "MR")} ready for review</b><small>Takes it out of draft</small></span>`;
   b.onclick = () => { box.className = "mg st"; b.disabled = true; b.innerHTML = I.spin + `<span><b>Marking ${esc(m.ref || "MR")} ready…</b></span>`; post({cmd: "tree", op: "ready", path: ws}) };
-  box.append(b); box.dataset.ws = ws; return box;
+  box.append(b); box.dataset.ws = ws; box.dataset.mg = "ready"; return box;
 }
 // Deploy (any step after the merge): runs the step's Run command from the lifecycle on the host, then signs it off. One click.
 const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
@@ -2183,7 +2200,7 @@ function signoffBtn(ws, m, x){
   b.innerHTML = I.check + `<span><b>${x.run ? esc(t) + " " + esc(ref) : "Sign off " + esc(x.step.replace(/_/g, " "))}</b><small>${x.run ? "Runs " + esc(x.run.length > 60 ? x.run.slice(0, 59) + "…" : x.run) + ", then signs it off" : "Done: marks the step finished"}</small></span>`;
   b.title = x.run || "";
   b.onclick = () => { box.className = "mg st"; b.disabled = true; b.innerHTML = I.spin + `<span><b>${x.run ? esc(t) + "ing" : "Signing off"}…</b></span>`; post({cmd: "tree", op: "signoff", path: ws}) };
-  box.append(b); box.dataset.ws = ws; return box;
+  box.append(b); box.dataset.ws = ws; box.dataset.mg = "signoff:" + (x.step || ""); return box;
 }
 function signoffDone(o){
   const box = cardWs === o.path && !$("card").hidden && $("card").querySelector(".mg.st"), t = stepTitle(o.step || "step"), ref = o.ref || wsName(o.path);
@@ -2323,7 +2340,7 @@ async function treeDone(o){
     const rows = o.risks.map(s => /uncommitted/.test(s) ? ["r", s, "lost"] : /commit/.test(s) ? ["o", s.replace(/ \(.*\)/, ""), /keeps/.test(s) && "branch keeps it"] : ["dim", s[0].toUpperCase() + s.slice(1)]);
     const r = await ask({icon: "warn", title: `${wsName(o.path)} has unsaved work`, text: "Deleting the worktree loses what's not committed.", rows, cancel: "Keep it", safe: true, ok: "Delete anyway", danger: true});
     if (r) post({cmd: "tree", op: "rm", path: o.path, force: true, ...teardown(o.path) && {text: teardown(o.path)}});
-  } else if (o.error) ask({icon: "warn", title: o.op === "rm" ? `Couldn't delete ${wsName(o.path)}` : "Couldn't save the goal", text: esc(o.error), cancel: false});
+  } else if (o.error) { if (o.op === "goal") { goalHold.delete(o.path); cardSync(o.path) } ask({icon: "warn", title: o.op === "rm" ? `Couldn't delete ${wsName(o.path)}` : "Couldn't save the goal", text: esc(o.error), cancel: false}) }
   else if (o.op === "rm") { if (o.warn) toast(o.warn); facts.delete(o.path); wsTabs(o.path).forEach(t => closeTab(t, {end: true})); if (cardWs === o.path) $("card").hidden = true }
 }
 addEventListener("mousedown", e => { if (!e.target.closest("#menu")) $("menu").hidden = true; if (!e.target.closest("#card, #menu, #dlg")) { clearTimeout(hoverT); $("card").hidden = true; cardHost = null } else cardHover = false }, true);
@@ -3269,7 +3286,7 @@ const kbd = (k, c = "") => k ? `<kbd class="${c}">${k}</kbd>` : "";
 // [label, text] pairs a query's words can hit, besides the name
 const hay = (w, tab) => [
   ...(tab ? paneOf(tab).flatMap(p => [["Pane", (p.title || "").replace(SPIN, "")], ["Folder", p.cwd]]) : []),
-  ...(w ? [["Project", projOf(w)?.name], ["Repo", w.project], ["Branch", w.branch], ["Goal", w.goal], ["Status", w.why], ["State", badge(w)?.[0]], ["Agent", AGENT[w.agent]?.[1]], ["greenlight", w.puck], ["Path", w.path]] : []),
+  ...(w ? [["Project", projOf(w)?.name], ["Repo", w.project], ["Branch", w.branch], ["Goal", goalOf(w.path, w)], ["Status", w.why], ["State", badge(w)?.[0]], ["Agent", AGENT[w.agent]?.[1]], ["greenlight", w.puck], ["Path", w.path]] : []),
   ...(m => m ? [["MR", m.ref && `${m.ref} ${m.ref.replace(/^\D+/, "")}`], ["MR", m.title], ["Target", m.target_branch], ["Milestone", m.milestone], ["Author", m.by?.name],
     ["Assigned", (m.assignees || []).map(a => a.name).join(", ")], ["Labels", (m.labels || []).join(", ")], ["Failing", (w.moves || []).flatMap(x => x.jobs || []).join(", ")], ["Description", m.description]] : [])(w?.mr),
 ].filter(x => x[1]);
@@ -3547,7 +3564,7 @@ function palPv(it){
     const src = it.tab || ts[0];
     if (src) { const b = src.focus.t.buffer.active, l = []; for (let y = Math.max(0, b.length - 80); y < b.length; y++) { const s = b.getLine(y)?.translateToString(true); if (s?.trim()) l.push(s) } text = l.slice(-12).join("\n") }
     if (w?.agent === "waiting") tt = "Asking you";
-    else if (!text) [tt, prose] = w?.why ? ["Latest", w.why] : w?.goal ? ["Goal", w.goal] : home ? ["Here", `↵ opens a shell ${hh === "local" ? "here" : "on " + hh}.\n⌘↵ opens it as its own set.`] : ["", ""];  // prose, not a terminal box
+    else if (!text) { const gl = w && goalOf(w.path, w); [tt, prose] = w?.why ? ["Latest", w.why] : gl ? ["Goal", gl] : home ? ["Here", `↵ opens a shell ${hh === "local" ? "here" : "on " + hh}.\n⌘↵ opens it as its own set.`] : ["", ""] }  // prose, not a terminal box
   }
   pv.innerHTML = `<div><div class="k">${it.kind === "act" ? "Action · " + esc(it.where.toLowerCase()) : {tab: "Terminal", ws: "Workspace", host: hostOf(it.ws) === "local" ? "Host · this Mac" : "Host · ssh"}[it.kind]}</div></div>`
     + (rows.length ? `<dl>${rows.join("")}</dl>` : "") + body
@@ -4115,7 +4132,7 @@ window.term = {
     const t = latestTab(t => t.ws === path); if (!t) return false;
     if (reveal(path)) save();
     show(t); render(); return true },
-  suggest: o => { sugg.set(o.name, {...o, at: Date.now()}); drawNext(); drawRec() },
+  suggest: o => { suggAsked.delete(o.name); sugg.set(o.name, {...o, at: Date.now()}); drawNext(); drawRec() },
   feed: (id, b64) => { const p = panes.get(id); if (!p) return; const b = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)); p.t.write(b); p.out = Date.now(); const s = p.dec.decode(b, {stream: true}); clip52(p, s); sniff(p, s); if (!p.tab.manual) settle(p.tab) },
   exited: (id, code) => {
     const p = panes.get(id); if (!p) return;
@@ -4175,6 +4192,7 @@ window.term = {
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);
     applyPaneEvents(o?.pane_events);
+    for (const [p, h] of goalHold) { const w = wsInfo(p); if (!w) { if (Date.now() - h.at > 15e3 || (listOk && !hostsPending)) goalHold.delete(p); continue } const g = w.goal || ""; if (g === h.v || !h.from.has(g) || Date.now() - h.at > 15e3) goalHold.delete(p) }
     setTitle(); render(); if (!$("pal").hidden) palRender(); cardSync(cardWs); autoRun() },
   setHostMetrics: m => applyHostMetrics(m, true),
   palette: open => restored && palette(open),
