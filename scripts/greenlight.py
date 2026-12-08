@@ -825,6 +825,15 @@ def _base_source(project, repo=True):
     return f, f.read_text(), "default" if f.name == "default.md" else "bundled"
 
 
+def _kind_base(project, src):
+    """The base a copy stamped src= follows, or is saved over again: the repo's playbook only for src=repo (or a first save,
+    src None), and for src=default default.md itself, even once a bundled lifecycle for this repo ships."""
+    if src == "default":
+        f = ROOT / "lifecycles" / "default.md"
+        return f, f.read_text(), "default"
+    return _base_source(project, repo=src in (None, "repo"))
+
+
 def lifecycle_file(project):
     return lifecycle_source(project)[0]
 
@@ -937,7 +946,7 @@ def _base_id(project, kind, f=None):
     main checkout when origin isn't a forge URL or there is none), None when that can't be told here (no checkout, git
     failed or timed out); else the file's name."""
     if kind != "repo":
-        key = Path(f or "").name
+        key = Path(f).name
     elif not (main := repo_main(project)):
         return None
     else:
@@ -964,10 +973,13 @@ def _follow_base(project, doc, stamp):
     your approval, a bundled file is gone, or this is another repo by the same name), all stays yours."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
-    found = _base_source(project, repo=stamp.get("src") == "repo")
-    if found[2] != stamp.get("src") or not (bid := _base_id(project, found[2], found[0])) or stamp.get("id") != bid:
-        return  # another base, or one that can't be told apart: no id here now, or none in the stamp
-    base = _parse_lifecycle(*found)
+    src = stamp.get("src", "")
+    if src == "repo" and (not stamp.get("id") or _base_id(project, "repo") != stamp["id"]):
+        return  # another repo by that name, or one that can't be told apart: its playbook isn't even read (nor pinged about)
+    found = _kind_base(project, src)
+    if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
+        return  # another base: the playbook awaits your approval, or a bundled file is gone
+    base = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
     for k in same:
         if _part_hash(doc, k) != _part_hash(base, k):
             doc[k] = base[k]
@@ -982,8 +994,8 @@ def stamped_lifecycle_md(project, doc):
     stamps the copy with that repo's base instead."""
     md = lifecycle_md(project, doc)
     prev = _stamp(own.read_text()) if (own := _own_lifecycle(project)) else {}
-    # a copy saved over a bundled or default lifecycle keeps that base: a playbook approved since would freeze what followed it
-    f, text, kind = _base_source(project, repo=prev.get("src") in (None, "repo"))
+    # a copy saved over a bundled or default lifecycle keeps that base: one approved or shipped since would freeze what followed it
+    f, text, kind = _kind_base(project, prev.get("src"))
     bid = _base_id(project, kind, f)
     if _keeps_stamp(project, prev, kind, bid):
         stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
@@ -1012,7 +1024,7 @@ def _keeps_stamp(project, prev, kind, bid):
         return False
     if kind == "repo":
         return bid is None
-    return _base_id(project, "repo") in (None, prev.get("id"))
+    return not prev.get("id") or _base_id(project, "repo") in (None, prev["id"])
 
 
 def _parse_lifecycle(f, text, source):
@@ -1034,7 +1046,7 @@ def _parse_lifecycle(f, text, source):
     m = re.search(r"^Options:(.*)$", head, re.M)
     first = STAGE_RE.search(head) or m
     intro = "" if f.name == "default.md" and f.parent == ROOT / "lifecycles" else \
-        re.sub(r"^Options:.*$|\A#.*$", "", BASE_RE.sub("", head[:first.start()] if first else head), flags=re.M).strip()
+        re.sub(r"^Options:.*$|\A#.*$", "", BASE_RE.sub("", head[:first.start()] if first else head).lstrip(), flags=re.M).strip()
     return {"stages": stages, "options": dict(re.findall(r"`(\w+)=?([^`]*)`", m[1])) if m else {},
             "rules": sections.get("rules", ""), "checklist": sections.get("checklist", ""),
             "local_checks": sections.get("local_checks", ""), "intro": intro, "file": str(f),
