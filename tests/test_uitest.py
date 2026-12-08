@@ -740,6 +740,7 @@ SETTINGS_PANES = ("General", "Appearance", "Chat & voice", "Keyboard", "Terminal
 LONG_MODEL = ("OpenRouter Anthropic Claude Sonnet 5.5 Thinking Extended Beta", "opencode:openrouter/anthropic/claude-sonnet-5-5-thinking-extended-beta")
 GONE_MODEL = "opencode:gone/a-saved-model-opencode-no-longer-lists-under-a-long-id"
 SAVED_NARROW_SETTINGS = ["-NSWindow Frame settings", "100 100 620 600 0 0 1024 768"]  # the frame autosave, as the old 620 minimum let it be
+LEGACY_SCROLLERS = ["-AppleShowScrollBars", "Always"]  # the scroll bar takes its width out of the pane; Automatic follows the pointing device
 CUSTOM_STAGES = """# widgets lifecycle
 
 1. `mr_open` — An MR exists for the branch.
@@ -759,22 +760,31 @@ def settings_fit(ui: uitest.UITestSession, left: int, what: str) -> None:
     assert r["minX"] == left and not r["outside"], (what, r)
 
 
+def settings_panes_fit(ui: uitest.UITestSession, how: str) -> int:
+    """Every pane at the minimum width, light and dark; the sidebar search field's x in a wide window, for settings_fit."""
+    assert ui.action("openSettings", tab="General")["ok"]
+    assert ui.action("resize", window="settings", width=1000, height=720)["width"] == 1000
+    time.sleep(0.3)
+    left = ui.action("settingsFit")["minX"]
+    r = ui.action("resize", window="settings", width=400, height=720)
+    assert r["ok"] and r["width"] == SETTINGS_MIN_W, r
+    for theme in ("light", "dark"):
+        assert ui.action("setAppearance", to=theme)["ok"]
+        for tab in SETTINGS_PANES:
+            assert ui.action("openSettings", tab=tab)["ok"]
+            time.sleep(0.3)
+            settings_fit(ui, left, f"{tab} {theme} {how}")
+            if tab == "Automation":  # its scan schedule loads over dash.py; a failed load adds a banner (that pushed it 1pt wide)
+                time.sleep(1.5)
+                settings_fit(ui, left, f"{tab} {theme} {how}, schedule loaded")
+    return left
+
+
 def verify_settings_fit(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """Issue 372: at Settings' minimum width every pane fits inside the window (light and dark, and Repositories with your own
     lifecycle stages), and a ~60-character model name in the chat
     model's Fallbacks (in the list, picked, saved but no longer listed) never pushes it past the edge, light and dark."""
-    assert ui1.action("openSettings", tab="General")["ok"]
-    assert ui1.action("resize", window="settings", width=1000, height=720)["width"] == 1000
-    time.sleep(0.3)
-    left = ui1.action("settingsFit")["minX"]
-    r = ui1.action("resize", window="settings", width=400, height=720)
-    assert r["ok"] and r["width"] == SETTINGS_MIN_W, r
-    for theme in ("light", "dark"):
-        assert ui1.action("setAppearance", to=theme)["ok"]
-        for tab in SETTINGS_PANES:
-            assert ui1.action("openSettings", tab=tab)["ok"]
-            time.sleep(0.3)
-            settings_fit(ui1, left, f"{tab} {theme}")
+    left = settings_panes_fit(ui1, "the Mac's scroll bars")
     assert ui1.home
     (ui1.home / "lifecycles").mkdir(exist_ok=True)
     (ui1.home / "lifecycles" / "widgets.md").write_text(CUSTOM_STAGES)
@@ -1996,7 +2006,7 @@ def main() -> None:
     # Launch TWO concurrent instances simultaneously (default + adversarial) to verify parallel isolation
     with (
         uitest.UITestSession(fixture="default", binary=binary, args=RIDE) as ui1,
-        uitest.UITestSession(fixture="adversarial", binary=binary, args=SAVED_NARROW_SETTINGS) as ui2,
+        uitest.UITestSession(fixture="adversarial", binary=binary, args=SAVED_NARROW_SETTINGS + LEGACY_SCROLLERS) as ui2,
     ):
         p1, p2 = ui1.ping(), ui2.ping()
         assert p1["ok"] and p2["ok"]
@@ -2067,7 +2077,10 @@ def main() -> None:
         print("ok  invalid workspace name returns error cleanly instead of hanging page/ask")
         assert ui2.action("openSettings")["ok"]  # its frame was saved 620 wide, under the old minimum (#372)
         assert ui2.state()["windows"]["settings"]["width"] == SETTINGS_MIN_W, ui2.state()["windows"]["settings"]
+        settings_panes_fit(ui2, "always-on scroll bars")
+        assert ui2.action("setAppearance", to="system")["ok"]
         assert ui2.action("closeSettings")["ok"]
+        print(f"ok  Settings fits at {SETTINGS_MIN_W}pt with always-on scroll bars: every pane, light and dark")
 
         # 6. Exercise clearErrors RPC and verify zero webErrors and zero consoleErrors in both instances
         assert_clean_web(ui1, "ui1")

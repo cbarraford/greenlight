@@ -1153,8 +1153,10 @@ struct SettingsView: View {
     func banner(_ icon: String, _ text: String, failed: Bool = false, @ViewBuilder action: () -> some View = { EmptyView() }) -> some View {
         HStack(spacing: DS.Space.s8) {
             Image(ds: failed ? "crashed" : icon).foregroundColor(failed ? StatusInk.crashedInk : sub).accessibilityLabel(failed ? "Failed" : "").accessibilityHidden(!failed)
+            // minWidth 0, not a Spacer beside it: a wrapped Text can report a fraction of a point past the width it's offered, and that
+            // pushed Automation's pane (its scan banner) 1pt past Settings' 820pt minimum with always-on scroll bars (#372)
             Text(text).font(ds(DS.TypeRole.body)).foregroundColor(fg).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: DS.Space.s8)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(.trailing, DS.Space.s16)  // the Spacer's 8 + its spacing
             action()
         }.padding(DS.Space.s12)
             .background(RoundedRectangle(cornerRadius: DS.Radius.md).fill(failed ? Color(DS.Palette.statusCrashedBg, dark: isDark) : surface))
