@@ -1581,7 +1581,9 @@ def verify_two_host_pings(ui: uitest.UITestSession, mac_ws: str) -> None:
 
     # its own question by text: the Mac's tick may ask its own about the same workspace (key = its name) beside it
     asked = f"(ui.bell.asked || []).some(q => q.host === 'local' && q.text === {json.dumps(mac_ws + ': stuck?')} && (q.ws || []).includes({json.dumps(mac_ws)}))"
-    lifted = f"!!(puckOf({json.dumps(mac_ws)}) || {{}}).asked"
+    # and it lifts the Mac's card: askedHere of this question, not the card's .asked (the tick's own ping may hold that)
+    mine = f"(ui.bell.asked || []).find(q => q.host === 'local' && q.text === {json.dumps(mac_ws + ': stuck?')})"
+    lifted = f"(q => !!q && !!puckOf({json.dumps(mac_ws)}) && askedHere(q, puckOf({json.dumps(mac_ws)})))({mine})"
     put(meta["local_home"], {"ts": time.time(), "text": f"{mac_ws}: stuck?\nOptions: dispatch again | stop", "key": key, "ws": [mac_ws]})
     assert ui.wait_for("dashboard", f"{asked} && {lifted}", timeout=20)
     put(meta["remote_home"], {"ts": time.time(), "resolve": key, "why": "the server's own"})
@@ -1613,6 +1615,7 @@ rid = decisions.asked(text, "ping", key, [ws], "merge")
 a = autonomy.act(rid, {"choice": "Merge now", "kind": "merge", "prob": 0.97, "provider": "uitest"}, text, key, [ws])
 print(json.dumps({"rid": rid, "aid": a["id"]}))"""
 SEED_DECOY = SEED_AUTO.replace('print(json.dumps({"rid": rid, "aid": a["id"]}))', "autonomy.amend_audit(a['id'], id=sys.argv[4])")
+assert SEED_DECOY != SEED_AUTO, "the decoy keeps its own audit id"
 SEED_ASK = "import sys, decisions; print(decisions.asked(sys.argv[1], 'ping', sys.argv[2], [sys.argv[3]], 'merge'))"
 
 
@@ -1696,6 +1699,8 @@ def verify_two_host_inbox(ui: uitest.UITestSession) -> None:
     while not all(cleared(w) for w in homes) and time.time() < deadline:
         time.sleep(0.2)
     assert all(cleared(w) for w in homes), {w: [r for r in _jsonl(Path(h) / "decisions.jsonl") if r["key"] != "@dual-host-sync"] for w, h in homes.items()}
+    for w in homes:  # an undo the second click also ran on the other host has landed by now: one re-ask each, never the decoy
+        assert [e["key"] for e in undo_lines(w)] == [f"@undo:{aid[w]}"], f"{w}: {undo_lines(w)}"
     bystander = [r for r in _jsonl(Path(homes["server"]) / "decisions.jsonl") if r["key"] == only_key]
     assert len(bystander) == 1 and bystander[0]["closed"] is None, f"the Mac's Clear all reached the server: {bystander}"
     assert ui.action("closeInbox")["ok"]
