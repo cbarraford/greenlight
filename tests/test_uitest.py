@@ -1170,6 +1170,107 @@ def verify_batch_keys(ui1: uitest.UITestSession) -> None:
                  f"finally {{ mc.update({{...ui.raw, pucks: ui.raw.pucks.filter(p => p.name !== {BATCH!r})}}) }} }} return true }})()")
 
 
+TRUST = "trust-probe"
+
+
+def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """A trust prompt is confirmed or declined in the workspace, never answered from Center (#341). Through real clicks and keys:
+    the answer sheet's batch picker turns into the trust sheet when the agent's prompt turns trust under it, and digits pick
+    and send nothing (the stale batch still sits in its ask state) while Return opens the workspace; its card's button
+    and the Decision Queue item open the workspace, and the queue's r, 2, 3 send nothing. Light and dark shots of the sheet and the queue."""
+    be_on(ui1, True, "up")
+    agent = {"state": "waiting", "type": "codex", "last": "Pick one", "since": int(time.time() * 1000) - 60000}
+    probe = {"name": TRUST, "path": f"/w/{TRUST}", "project": "acme/widgets", "goal": "Trust prompt probe", "state": "needs", "steps": [],
+             "step": "freeform", "owner": "parked", "hidden": False, "agent": agent, "mr": None, "branch": TRUST, "built": True}
+
+    def ok(body: str) -> None:  # statements, so an IIFE (uitest's eval takes one expression)
+        r = ui1.eval("dashboard", f"(() => {{ {body}; return true }})()")
+        assert r["ok"] and r["result"] is True, f"{body[:80]}: {r}"
+
+    def sent() -> list:
+        return ui1.eval("dashboard", "__sent.filter(m => m.cmd === 'answer')")["result"]
+
+    def shots(tag: str) -> None:
+        for look in ("light", "dark"):
+            assert ui1.action("setAppearance", mode=look)["ok"]
+            ui1.eval("dashboard", uitest.SETTLE_JS)
+            time.sleep(0.4)
+            shot = shot_dir / f"trust-{tag}-{look}.png"
+            assert ui1.screenshot(shot, window="dashboard")["ok"]
+            assert_png(shot)
+
+    trusting = ("__probe.agent = {...__probe.agent, last: '', asking: {agent: 'codex', kind: 'trust', "
+                "text: 'Do you trust the files in this folder?', cmd: ''}}; mc.update(ui.raw)")
+    trust_sheet = "Boolean(document.querySelector('.sheet #atrust') && !document.querySelector('.sheet .aopts, .sheet textarea'))"
+    on_page = f"Boolean(ui.page && ui.page.name === {TRUST!r} && !ui.answering)"
+    # the stream keeps sending frames: each one gets the probe (set up in the page; every step after this is a real click or key)
+    try:
+        ok(f"window.__probe = {json.dumps(probe)}; window.__upd = mc.update; "
+           "mc.update = s => __upd(s.pucks ? {...s, pucks: [...s.pucks.filter(p => p.name !== __probe.name), __probe]} : s); "
+           "window.__sent = []; window.__post = post; post = m => { __sent.push(m); __post(m) }; mc.update(ui.raw)")
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.acard[data-name={TRUST}] .open.ans'))", timeout=10)
+        assert ui1.native_click("dashboard", f".acard[data-name={TRUST}] .open")["ok"]
+        ui1.wait_for("dashboard", f"Boolean(document.querySelector('.sheet') && ui.ask[{TRUST!r}] && !ui.ask[{TRUST!r}].loading)", timeout=15)
+        ok(f"mc.asked({{name: {TRUST!r}, kind: 'menu', question: 'Pick one', options: [{{key: '1', label: 'Old A'}}, {{key: '2', label: 'Old B'}}], "
+           "questions: [{header: 'Q1', question: 'First?', options: ['A', 'B']}, {header: 'Q2', question: 'Second?', options: ['C', 'D']}]})")
+        ui1.wait_for("dashboard", "Boolean(document.querySelector('.sheet .aopts button'))", timeout=5)  # the picker, about to go stale
+        ok(f"Object.assign(bState(ui.ask[{TRUST!r}]), {{step: 2, picks: {{0: [0], 1: [0]}}}})")  # both answered, not sent: on a question sheet ⌘↵ would send it
+        ok(trusting)  # the puck turns trust under the stale batch (the ask's reply still holds it)
+        ui1.wait_for("dashboard", trust_sheet, timeout=5)
+        assert ui1.eval("dashboard", f"Boolean(batchQs(ui.ask[{TRUST!r}]))")["result"] is True, "no stale batch left to guard"
+        assert ui1.eval("dashboard", "document.querySelector('.sheet').getAttribute('aria-label')")["result"].startswith("Trust prompt")
+        shots("sheet")
+        assert ui1.native_click("dashboard", "#ahead")["ok"]
+        ok("window.__keys = []; document.addEventListener('keydown', window.__kd = e => __keys.push((e.metaKey ? 'Meta+' : '') + e.key), true)")
+        for k, cmd in (("1", False), ("right", False), ("2", False), ("left", False), ("return", True)):  # real keys: ←/→ and ⌘↵ (nativeKey's meta)
+            assert ui1.key("dashboard", k, cmd=cmd)["ok"]
+        ui1.wait_for("dashboard", "__keys.length >= 5", timeout=5)  # AppKit → WebKit delivery is async
+        keys = ui1.eval("dashboard", "(() => { document.removeEventListener('keydown', __kd, true); return __keys })()")["result"]
+        assert keys == ["1", "ArrowRight", "2", "ArrowLeft", "Meta+Enter"], f"the page saw {keys}"
+        step, picks = ui1.eval("dashboard", f"(b => [b.step || 0, Object.keys(b.picks || {{}}).length])(ui.ask[{TRUST!r}].b || {{}})")["result"]
+        assert ui1.eval("dashboard", trust_sheet)["result"] is True and not sent() and (step, picks) == (2, 2), \
+            f"the trust sheet took an answer: step {step}, {picks} picks, {sent()}"
+        opens = "[...document.querySelectorAll('.sheet button')].filter(b => b.textContent.trim() === 'Open workspace').length"
+        assert ui1.eval("dashboard", opens)["result"] == 1, "one Open workspace on the trust sheet"
+        print("ok  a stale batch picker under a trust prompt: digits, ←/→ and ⌘↵ pick, step and send nothing, the sheet stays")
+        assert ui1.key("dashboard", "return")["ok"]
+        ui1.wait_for("dashboard", on_page, timeout=5)
+        assert not sent()
+        print("ok  Return on the trust sheet opens the workspace")
+
+        ok("closePage()")
+        btn = f".acard[data-name={TRUST}] .open"
+        ui1.wait_for("dashboard", f"document.querySelector({btn!r})?.textContent === 'Open'", timeout=5)
+        assert ui1.native_click("dashboard", btn)["ok"]
+        ui1.wait_for("dashboard", on_page, timeout=5)
+        print("ok  the card of an agent at a trust prompt says Open, and opens the workspace")
+        ok("closePage()")
+        assert ui1.native_click("dashboard", ".dqbtn")["ok"]
+        ui1.wait_for("dashboard", "ui.dq.open && Boolean(document.querySelector('#dq'))", timeout=5)
+        ui1.wait_for("dashboard", f"dqItems().some(i => i.key === 'w:{TRUST}')", timeout=5)
+        for k in "j" * 12 + "k" * 24:  # j (then k) to the probe's item
+            if ui1.eval("dashboard", "dqSel()")["result"] == f"w:{TRUST}":
+                break
+            assert ui1.key("dashboard", k)["ok"]
+        assert ui1.eval("dashboard", "dqSel()")["result"] == f"w:{TRUST}", "j never reached the trust item"
+        for k in ("r", "2", "3"):
+            assert ui1.key("dashboard", k)["ok"]
+        time.sleep(0.4)
+        assert not ui1.eval("dashboard", "Boolean(document.querySelector('#dq textarea, #dq input, #dq-reply'))")["result"], "a reply box on a trust item"
+        assert not sent() and ui1.eval("dashboard", "ui.dq.open")["result"] is True
+        assert "reply" not in ui1.eval("dashboard", "document.querySelector('#dq .dqft').textContent")["result"], "the footer offers R reply"
+        shots("queue")
+        assert ui1.key("dashboard", "1")["ok"]
+        ui1.wait_for("dashboard", f"{on_page} && !ui.dq.open", timeout=5)
+        assert not sent()
+        print("ok  the queue's trust item: r, 2, 3 send nothing and open no reply; 1 opens the workspace")
+    finally:  # never an assert here: it would hide the failure that got us here
+        ui1.action("setAppearance", mode="system")
+        ui1.eval("dashboard", "(() => { if (ui.dq.open) dqClose(true); if (ui.answering) closeAnswer(); if (ui.page) closePage(); "
+                 "if (window.__upd) { mc.update = __upd; post = __post } "
+                 "mc.update({...ui.raw, pucks: ui.raw.pucks.filter(p => p.name !== 'trust-probe')}); return true })()")
+
+
 def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
     """⌘⇧U goes by where the floors are headed (headedUp): mid-ride down it turns the ride back up, mid-ride up it rides
     along, at rest down it rides up; each time the queue is open, focused, with Center's keys, once it lands."""
@@ -1494,6 +1595,7 @@ def main() -> None:
         verify_agent_resume(ui1)
         verify_dashboard_min_width(ui1)
         verify_batch_keys(ui1)
+        verify_trust_prompt(ui1, shot_dir)
 
         # 4. Viewport resize (small/large) + rescan + Settings open/close
         verify_resize_rescan_and_settings(ui1, shot_dir)

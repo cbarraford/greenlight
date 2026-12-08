@@ -833,8 +833,8 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     tail = screen(p["handle"]) if needs_tail else None
     if needs_tail and tail is None:
         return None, None, None, False, True
-    if ask := prompt_ask(tail or []):
-        return kind, "waiting", ask, False, False
+    if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
+        return kind, "waiting", {**ask, "agent": kind}, False, False
     s, shells = _state(title, tail, kind, _ask_checked=True)
     if s == "done" and fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()):
         s = "working"
@@ -1160,10 +1160,13 @@ def remove(worktree_id, force=False, hooks=True):
         raise RuntimeError(f"{worktree_id} is a repo's main checkout: it is never removed")
     if out := outside(ws["path"], [w["path"] for w in trees], idle_ok=True):
         raise RuntimeError(f"{out} runs in {worktree_id} outside Greenlight: it isn't removed under it")
+    harness.keep_untrusted_verdict(ws["path"])  # its branch stays: so does a goal- or scan-only verdict
     if hooks:
         _teardown(ws["repoId"], ws["path"])
+    rm_snap = harness.worktree_snapshot(ws["path"])
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
     ade_common.set_goal(ws["path"], "")
+    harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
     with contextlib.suppress(Exception):
         import ios
 
@@ -1192,8 +1195,29 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True)
         repo = named[0]
     if not (main := main_checkout(repo)):
         raise RuntimeError(f"not a git checkout: {repo}")
-    path = worktrunk.create(main, name, base)
+    # An untrusted verdict goes on the branch before it exists: a create that fails partway (Worktrunk under a held
+    # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
+    pre = not ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}") \
+        and harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
+    if pre:
+        harness.flag_untrusted_branch(main, name)
+    try:
+        path = worktrunk.create(main, name, base)
+    except Exception:
+        if pre:
+            harness.unflag_missing_branch(main, name)
+        raise
     remember(main)
+    if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
+        try:
+            harness.mark_untrusted_worktree(path)
+        except Exception:  # fail closed: leave no unflagged branch a child could be based on and auto-trusted
+            with contextlib.suppress(Exception):
+                worktrunk.remove(main, path, force=True)
+            ade_common.git(main, "update-ref", "-d", f"refs/heads/{name}")  # new from `wt switch --create`; no config needed
+            raise
+    else:
+        harness.mark_own_worktree(path)
     with contextlib.suppress(Exception):
         import ios
 

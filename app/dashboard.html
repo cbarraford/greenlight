@@ -1602,7 +1602,7 @@ const mrRef = mr => mr.ref || "!" + mr.iid;  // "!5131" (GitLab MR) or "#23" (Gi
 const forgeName = mr => mr.forge === "github" ? "GitHub" : "GitLab";
 function hexLabel(p){
   return {num: p.mr && p.mr.iid ? mrRef(p.mr) : "No MR",
-    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? "Answer" : "Needs you") : p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
+    sub: p.state === "needs" && p.step !== "review" ? (p.agent && p.agent.state === "waiting" ? (trustAsking(p) ? "Open" : "Answer") : "Needs you") : p.state === "crashed" ? "Crashed" : fixCI(p) ? "Fix CI" : !(p.mr && p.mr.iid) ? "Goal" : HEXSUB[p.step] || STEP_NAMES[p.step] || p.step || ""};
 }
 const fixCI = p => p.step === "ci_green" && p.mr && p.mr.pipeline === "failed";  // the step is green CI and the last pipeline failed
 /* opts: {num, sub} override the label, stacked draws two cards behind, compact = number only, who = the workspace's name in place of the number */
@@ -1872,7 +1872,7 @@ function sessionControls(p, scope){
 const branchOf = p => String((p.mr && p.mr.source_branch) || (p.branch !== "HEAD" && p.branch) || "");
 const CI_GLYPH = {success: ["done", ""], failed: ["crashed", "bad"], running: ["working", "run"], pending: ["queued", ""], canceled: ["queued", ""]};
 function agentCard(p){  // one size everywhere: title + action, status + step bar, current question or tool output, then quiet MR signals and session actions
-  const a = p.agent, wait = asking(p), ag = agentMeta(a.type), mr = p.mr || {}, crash = p.state === "crashed" && !wait && a.state !== "working";
+  const a = p.agent, wait = asking(p), trust = trustAsking(p), ag = agentMeta(a.type), mr = p.mr || {}, crash = p.state === "crashed" && !wait && a.state !== "working";
   const said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
   const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : short(said || "Working", 160);
   const {n, i} = stepsOf(p), t0 = crash ? null : agentSince(p), title = String(mr.title || p.goal || p.name).replace(/^Draft:\s*/i, ""), steps = p.steps || [];
@@ -1896,7 +1896,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait ? openAnswer(p.name) : openPage(p.name)}, wait ? "Answer" : crash ? askLabel(p) : "Open"))),
+        h("button", {class:"open" + (wait ? " ans" : ""), onclick: () => wait && !trust ? openAnswer(p.name) : openPage(p.name)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working"),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -1914,7 +1914,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
     metaItems.length || sessEl ? h("div", {class:"afoot"}, metaItems.length ? h("div", {class:"ameta"}, ...metaItems) : null, sessEl) : null);
 }
 /* the action a human request asks for, said the same in every row that offers it */
-const askLabel = p => asking(p) ? "Answer" : p.mr && p.mr.role === "review" ? "Review MR" : p.step === "merge" ? "Review merge"
+const askLabel = p => asking(p) ? (trustAsking(p) ? "Open workspace" : "Answer") : p.mr && p.mr.role === "review" ? "Review MR" : p.step === "merge" ? "Review merge"
   : p.step === "milestone" ? "Set milestone" : p.state === "crashed" ? "Inspect failure" : p.state === "needs" ? "View request" : "Review MR";  // only an agent asking (a question, or a chat's reply) has one
 const agentRank = p => asking(p) ? 0 : p.state === "crashed" && p.agent.state !== "working" ? 1 : 2;  // urgency order: needs you, crashed, working
 function agentsStrip(docked){  // docked: the overview's strip, where idle crashed workspaces show only in the "N crashed" chip; every live agent shows, whatever its workspace's state
@@ -2270,7 +2270,8 @@ function listAgent(p){
   const av = () => a.type ? agentAv(a.type, 9, "av xs") : null;
   const sub = (...k) => h("span", {class:"lsub"}, ...k), el = () => h("span", {class:"el", "data-since": t0}, clock(t0));
   if (asking(p)) return h("div", {class:"lag"}, sub(av(), "waiting ", el()),
-    h("button", {class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
+    trustAsking(p) ? h("button", {class:"lbtn", onclick: go, title: "Open workspace"}, "Open")  // short: the row's clock keeps its room
+      : h("button", {class:"lbtn", onclick: e => { e.stopPropagation(); openAnswer(p.name) }}, "Answer"));
   if (a.state === "working") { const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : DOING[p.step];  // nothing to add: "working" alone says it
     return h("div", {class:"lag"}, sub(av(), "working ", el()), act ? sub(h("span", {class:"mono", title: act}, act)) : null) }
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
@@ -2915,9 +2916,13 @@ function chatLive(st){ return !!(st && st.chat && (st.chat.thread.length || st.c
 function chatOn(p){ return chatLive(ui.ask[p.name]) && ["working", "done"].includes(p.agent.state) }  // a chat goes on past "waiting": the agent replies, or ends its turn with its reply
 function asking(p){ return p.agent.state === "waiting" || (p.agent.state === "done" && chatOn(p)) }  // waits on you: a question, or a chat's reply
 function agentAsk(p){ const k = p.agent.asking; return String((k && k.text) || p.agent.last || "").trim() }  // what it asks: the prompt read off its screen (or its transcript), else its last words
+const askKey = a => [a.state, a.since, a.last, a.asking && a.asking.kind, a.asking && a.asking.text].join("|");  // since: an agent can ask again with no text in between
+const trustSheet = p => { const st = ui.ask[p.name]; return trustAsking(p) || !!(st && st.key === askKey(p.agent) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
+function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
-  const a = p.agent, st = ui.ask[p.name], key = [a.state, a.since, a.last].join("|");  // since: an agent can ask again with no text in between
+  const a = p.agent, st = ui.ask[p.name], key = askKey(a);
   if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
+  if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.key !== key && !st.loading && !st.sending) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
@@ -3052,9 +3057,10 @@ function batchReview(st, qs, busy){
    click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
 function answerKeys(e){
   const p = ui.answering && puckOf(ui.answering); if (!p || e.altKey) return;
-  const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) ? batchQs(st) : null, b = qs && bState(st);
+  const st = ui.ask[p.name] || {}, qs = !st.loading && asking(p) && !trustSheet(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
   if (isTyping(e.target) || e.metaKey || e.ctrlKey) return;
+  if (e.key === "Enter" && e.target.tagName !== "BUTTON" && trustSheet(p)) { e.preventDefault(); closeAnswer(); return openPage(p.name) }  // its one action: answered in the workspace, never sent from here
   if (qs && (e.key === "ArrowRight" || e.key === "ArrowLeft")) { e.preventDefault(); b.step = Math.max(0, Math.min(qs.length, b.step + (e.key === "ArrowRight" ? 1 : -1))); return bNext() }
   if (e.key === "j" || e.key === "J") { const nx = nextWaiting(p.name); if (nx && !e.repeat) { e.preventDefault(); ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() } return }
   if (!/^[1-9]$/.test(e.key) || e.repeat || justSwapped()) return;  // a held key or a double tap never answers the agent that just came up
@@ -3089,15 +3095,25 @@ function answerBox(p, onPage){
       : h("div", {class:"ast"}, h("span", {class:"spin", style:"width:11px;height:11px;display:inline-block;vertical-align:-1px;margin-right:6px"}), st.sending ? "Sending…" : "The agent is replying…"));
   if (!open) return h("div", {class:"ast"}, st.sent ? "Sent. The agent is back to work." : p.state === "needs" && (p.action || p.why)  // a request with no question: say what it is
     ? `Nothing to answer: ${short(p.action || p.why, 200).replace(/\.$/, "")}. Open the workspace to act on it.` : "The agent isn't waiting on you any more.");
-  const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const q = String(rs.question || agentAsk(p)).trim(), ag = agentMeta(a.type);
+  const trust = trustAsking(p) || rs.kind === "trust";
+  const mins = waitMins(p);
+  if (trust) return h("div", {class:"abox"},
+    h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),
+      agentAv(a.type, 12, "av sm"),
+      h("small", {style:"flex-grow:1"}, `${ag.name} is waiting on a trust prompt`, mins != null ? h("span", {class:"el"}, ` · ${mins < 1 ? "just now" : ago(mins / 60) + " ago"}`) : null)),
+    h("p", {class:"aq", id:"aq"}, q || "Trust prompt"),
+    h("div", {class:"ast"}, "Confirm or decline this trust prompt in the workspace terminal."),
+    !(ui.page && ui.page.name === p.name) ? h("div", {class:"srow"}, h("button", {type:"button", id:"atrust", class: onPage ? "btn" : "btn primary", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace")) : null,  // the sheet and Full send's log (its row holds the view's primary), never its own page
+    onPage && sessionInfo(p) ? h("div", {class:"afoot"}, sessionControls(p, "wp")) : null);
+  const qs = !st.loading && batchQs(st); if (qs) return batchBox(p, st, qs, onPage);
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
   const said = talking && !fresh && menu && String(rs.said || "").trim(), heard = arr(st.chat && st.chat.thread).filter(e => e.who === "agent").map(e => e.text);
   const more = said && said !== q && !heard.includes(said) ? [{who: "agent", text: said}] : [];  // asked again: its reply came before the picker
   const whole = q ? q.split(/\n\s*\n/).slice(-3).join("\n\n") : "Waiting on you.", full = menu ? (whole.length > 1600 ? whole.slice(0, 1599) + "…" : whole) : askTail(whole);  // a picker asks at its top (its options are buttons), a reply at its end
   const LI = /^\s*(\d+[.)]|[-*•])\s+/, items = full.split("\n").filter(l => LI.test(l));
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
-  const folds = lean && (lean !== full || full !== whole), mins = waitMins(p), val = o => menu ? o.key : o.label;
+  const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
   const reply = () => sendAnswer(p.name, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   return h("div", {class:"abox"},
     h("div", {class:"shd"}, onPage ? null : statusPill("wait", "Needs you"),  // the page title already carries the pill
@@ -3151,18 +3167,18 @@ function pingBox(q){
       h("button", {type:"submit", class:"btn", disabled: st.sending}, "Send")),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
-function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+function openAnswer(name){ ui.answering = name; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
 function answerSheet(){
   const p = ui.answering && puckOf(ui.answering);
   if (!p || ui.page) { ui.answering = null; return null }
   const nx = nextWaiting(p.name), waiting = waitingQueue().length;
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
-    h("div", {class:"sheet", role:"dialog", "aria-label":`Answer the agent on ${mrTitle(p)}`, onkeydown: answerKeys},
+    h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
         waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
           onclick: () => { ui.answering = nx.name; ui.afull = false; ui.answerAt = Date.now(); render(); document.getElementById("ahead")?.focus() }}, icon("chevron-down", 14)) : null,
-        h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace"),
+        trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPage(p.name) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerNoteEl(),
       answerBox(p)));
@@ -4383,7 +4399,9 @@ function hoverCard(p, tab = "overview"){
   }
   const mv = arr(p.moves);  // open MRs' moves, pre-MR signoffs, and post-merge steps (dash.py moves)  // dash.py moves: the smart button replaces the next step
   const open = h("button", {class: "btn sm", onclick: () => { hideCard(); openPage(p.name) }}, "Open workspace");
-  const acts = asking(p) ? h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openAnswer(p.name) }}, "Answer"), open)  // its question, answered from here
+  const acts = asking(p) ? (trustAsking(p)
+        ? h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openPage(p.name) }}, "Open workspace"))
+        : h("div", {class: "hacts"}, h("button", {class: "btn sm ans", onclick: () => { hideCard(); openAnswer(p.name) }}, "Answer"), open))  // its question, answered from here
       : a.state === "working" ? null
       : ["needs", "raised", "crashed"].includes(p.state) ? h("div", {class: "hacts"}, mv.length ? null : nextBtn(p), h("button", {class: "btn sm", onclick: () => { hideCard(); openPage(p.name) }}, askLabel(p)))
       : mv.length ? null : nextBtn(p);
@@ -5094,6 +5112,11 @@ function dqApprovalItem(a){
       {label: live.length ? "Deny" : "Dismiss", disabled: busy, run: () => post({cmd: "deny", id: a.id})}]};
 }
 function dqAgentItem(p){
+  if (trustSheet(p)) { const a = p.agent;  // answered in the workspace, never from here: no reply, and the item stays until it's done
+    return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
+      text: String((trustAsking(p) ? a.asking.text : ui.ask[p.name].resp.question) || a.last || "Trust prompt"),  // the trust prompt's own text, as its sheet shows
+      meta: `${agentMeta(a.type).name} is waiting on a trust prompt · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path,
+      actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPage(p.name) }}]} }
   const a = p.agent, on = ui.dq.open && dqSel() === "w:" + p.name, st = on ? askState(p) : ui.ask[p.name] || {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p.name);  // its suggested replies, now that it's the one shown
   return {key: "w:" + p.name, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
@@ -5223,7 +5246,7 @@ function queueEl(){
       h("div", {class: "dqhd"}, h("h2", {}, "Decision queue"), h("span", {class: "dqm"}, n ? `${n} waiting on you` : items.length ? "Only updates" : "All clear"),
         h("button", {type: "button", class: "btn ico", "aria-label": "Close", title: "Close  Esc", onclick: dqClose}, icon("close", 14))),
       body,
-      h("div", {class: "dqft"}, items.length ? [h("span", {}, KBD("J"), KBD("K"), " move"), h("span", {}, KBD("1–9"), " choose"), h("span", {}, KBD("R"), " reply"),
+      h("div", {class: "dqft"}, items.length ? [h("span", {}, KBD("J"), KBD("K"), " move"), h("span", {}, KBD("1–9"), " choose"), cur && cur.reply ? h("span", {}, KBD("R"), " reply") : null,
         h("span", {}, KBD("S"), " skip"), h("span", {}, KBD("Z"), " snooze"), h("span", {}, KBD("B"), " Basement")] : null, h("span", {}, KBD("Esc"), " close"),
         h("span", {class: "dqfl"},
           snzN ? h("button", {type: "button", class: "lnk", title: "Show snoozed items again", onclick: dqUnsnooze}, `${snzN} snoozed`) : null,
@@ -5312,6 +5335,7 @@ function answerFor(name){
   const p = puckOf(name);
   if (!p || !asking(p)) return note("Nothing to answer", `${name}'s agent isn't waiting on you`);
   hideCard();
+  if (trustAsking(p)) { openPage(name); return }
   if (ui.page && ui.page.name === name) { const t = document.getElementById("preply") || document.querySelector("#main .abox textarea, #main .abox button"); if (t) return t.focus() }
   ui.answerBack = ringNow();  // closing the sheet puts the ring back on this row or hex
   if (!ui.page) openAnswer(name); else { closePage(); openAnswer(name) }

@@ -783,8 +783,10 @@ def state_of(r, blk=None):
     """(state, why) from greenlight's next step plus the live agent and what I'm blocking."""
     nxt, ag = r["next"], r["agent"]
     if ag["state"] == "waiting":
+        is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
         what = greenlight.prompt_text(ag)
-        return "needs", f"agent is waiting on your answer: {what[:200]}" if what else "agent is waiting on your answer"
+        lead = "agent is waiting on a trust prompt" if is_trust else "agent is waiting on your answer"
+        return "needs", f"{lead}: {what[:200]}" if what else lead
     if nxt["step"] == "error" or "logged out" in nxt.get("action", ""):
         return "crashed", nxt.get("action", "")
     if b := block_of(r, blk):
@@ -871,6 +873,8 @@ def advice(r, attempts=None):
     covers it (your own steps, mostly), so `suggest` writes one; "" for pucks that don't get advice at all."""
     nxt, ag = r["next"], r.get("agent") or {}
     if ag.get("state") == "waiting":
+        if isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust":
+            return "Confirm or decline the trust prompt in the workspace."
         return "Answer it from here, or open the workspace if it needs more than a reply."
     if attempts and attempts.get("stuck") and ag.get("state") != "working":
         if local := attempts.get("local"):
@@ -2565,6 +2569,9 @@ def chat_key(opts):
     return next((k for k, label in opts if CHAT_RE.fullmatch(label.strip())), None)
 
 
+_PICKER_FOOT_PREFIXES = ("─", "enter to select", "enter continue", "↑/↓ navigate", "press enter to", "esc to cancel")
+
+
 def picker(tail):
     """The on-screen question above a menu and each option's description: (question, {digit: detail})."""
     lines = [str(x).rstrip() for x in tail][-30:]
@@ -2580,11 +2587,20 @@ def picker(tail):
             cur, opts = m[1], True
         elif not opts and x.strip() and (top or x.startswith("│")):  # its question: boxed (│) or, under an AskUserQuestion's header as Claude Code draws it now, bare (never a permission prompt's command)
             q.append(x.strip().removeprefix("│").strip())
+        elif not x.strip() or x.lstrip().lower().startswith(_PICKER_FOOT_PREFIXES):  # a footer ("enter continue · esc back") ends it
+            cur = None if x.strip() else cur
         elif cur and x[:1].isspace() and x.strip():
             details[cur] = (details.get(cur, "") + " " + x.strip()).strip()
-        elif not x.strip() or x.lstrip().startswith(("─", "Enter to select")):
-            cur = None if x.lstrip().startswith("─") else cur
     return " ".join(q), details
+
+
+def _live_ask(ag, tail):
+    """The prompt dict for a live waiting agent: live screen reading first, falling back to cached ag['asking'].
+    A "done" agent has no prompt, except a trust prompt still on screen: Enter there would accept it."""
+    ask = ade_common.prompt_ask(tail) or (ag.get("asking") if isinstance(ag.get("asking"), dict) else None)
+    if ag.get("state") == "done":
+        return ask if isinstance(ask, dict) and ask.get("kind") == "trust" else None
+    return ask
 
 
 def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
@@ -2595,11 +2611,14 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         return {"name": name, "error": t}
     w, ag, h, rd = t
     q = (ag.get("lastAssistantMessage") or ag.get("said") or "").strip()  # said: the native engine's, from the transcript
+    tail = rd.get("tail") or []
+    asking = _live_ask(ag, tail)  # a "done" agent's only one: a trust prompt still on screen
+    ask_q = ade_common.format_prompt_text(asking)  # live screen first, then ADE's cached asking (_live_ask): never a stale command
+    if isinstance(asking, dict) and asking.get("kind") == "trust":
+        return {"name": name, "question": (ask_q or q)[-4000:], "kind": "trust", "options": []}
     if ag.get("state") == "done":
         return {"name": name, "question": q[-4000:], "kind": "prompt", "options": []}
-    tail = rd.get("tail") or []
-    ask_q = greenlight.prompt_text(ag) or ade_common.format_prompt_text(ade_common.prompt_ask(tail))
-    plan = (ag.get("asking") or {}).get("kind") == "plan"
+    plan = isinstance(asking, dict) and asking.get("kind") == "plan"
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
         i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
         tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
@@ -2612,6 +2631,8 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
         return {"name": name, "question": (ask_q if plan else pq or ask_q or q)[-4000:], "kind": "menu", "chat": chat, "said": q[-4000:] if chat else "",  # said: in a chat, its reply
                 "questions": qs if _on_screen(qs, tail) else [],
                 "options": [{"key": k, "label": l[:200], "detail": det.get(k, "")[:400]} for k, l in opts if not TYPE_RE.fullmatch(l) and k != key]}
+    if ask_q or not q:  # a permission prompt names its command, never the narration before it (nor replies made from that)
+        return {"name": name, "question": (ask_q or q)[-4000:], "kind": "prompt", "options": []}
     cache = DASH / "ask" / f"{safe(name)}.json"
     key = hashlib.sha1(q.encode()).hexdigest()[:12]
     try:
@@ -2810,6 +2831,8 @@ def answer_batch(name, answers):
     w, ag, h, rd = t
     if (rd.get("draft") or "").strip():
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
+    if (_live_ask(ag, rd.get("tail") or []) or {}).get("kind") == "trust":  # keys would answer the trust prompt itself
+        return {"error": "confirm or decline this trust prompt in the workspace terminal"}
     keys = [a["keys"][0] if len(a["keys"]) == 1 and not a["text"] and not a["multi"] else None for a in answers]
     pressed = _press_picker(h, keys) if all(keys) and menu(rd.get("tail") or []) else None
     if pressed is not None:  # a key went in: never a second answer by text on top
@@ -2844,7 +2867,11 @@ def answer(name, text, chat=False, pick=False):
     w, ag, h, rd = t
     if (rd.get("draft") or "").strip():
         return {"error": "there's unsent text in that agent's input box; answer it in its workspace"}
-    opts = [] if ag.get("state") == "done" else menu(rd.get("tail") or [])  # at its prompt, a numbered list in its reply isn't a picker
+    tail = rd.get("tail") or []
+    asking = _live_ask(ag, tail)
+    if isinstance(asking, dict) and asking.get("kind") == "trust":
+        return {"error": "confirm or decline this trust prompt in the workspace terminal"}
+    opts = [] if ag.get("state") == "done" else menu(tail)  # at its prompt, a numbered list in its reply isn't a picker
     text = " ".join(_strip_ctrl(text).split())  # one line: a newline would submit half the answer
     if pick and MENU_KEY_RE.fullmatch(text) and text not in {k for k, _ in opts}:  # an option click on a picker answered since (whatever state the ADE still reports); a typed "3" answers a reply
         return {"error": "its agent isn't showing that menu any more; answer it in words"}

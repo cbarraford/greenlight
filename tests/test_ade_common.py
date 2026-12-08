@@ -217,7 +217,7 @@ def test_scan_overlay_says_waiting_with_the_command():
     no_term = _ws("waiting")
     no_term["agent"]["asking"] = ade_common.prompt_ask(AGY_TRUST)
     greenlight.agent_overlay(no_term, {})
-    assert no_term["next"]["action"] == "agent is waiting on you: Do you trust the contents of this project?", no_term
+    assert no_term["next"]["action"] == "agent is waiting on a trust prompt: Do you trust the contents of this project?", no_term
 
 
 def test_dashboard_and_lifestage_name_the_prompt():
@@ -228,7 +228,7 @@ def test_dashboard_and_lifestage_name_the_prompt():
     assert greenlight.prompt_text({}) == "" and greenlight.waiting_action({}) == "agent is waiting on you"
     assert greenlight.waiting_action({}, " in %7") == "agent is waiting on you in %7"
     row = {"agent": {"state": "waiting", "asking": ask}, "next": {"step": "reviewed", "owner": "me", "action": "x"}}
-    assert dash.state_of(row) == ("needs", "agent is waiting on your answer: Do you trust the contents of this project?")
+    assert dash.state_of(row) == ("needs", "agent is waiting on a trust prompt: Do you trust the contents of this project?")
     life = lifestage.now(lifestage.place({**row, "goal": "g", "mr": None}), "waiting", asking=ask)
     assert life["pile"] == "yours" and "Do you trust the contents" in life["do"], life
     life_cmd = lifestage.now(lifestage.place({**row, "goal": "g", "mr": None}), "waiting", asking=cmd_ask)
@@ -777,3 +777,283 @@ def test_codex_footer_under_an_older_bottom_rule():
         assert ade_common.draft(finished) == "" and ade_common.screen_state(finished)["state"] == "finished", name
     seen, ws = _claude_overlay([*banner, *turn, *done, *box])
     assert seen["state"] == "finished" and seen["idle_prompt"] is True and ws["next"]["owner"] == "greenlight", (seen, ws)
+
+
+AGY_REAL_TRUST = """\
+Accessing workspace:
+
+/work/widgets.mr-42
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+[Gemini 4 Neon ⚡high] ░░░░░░░░░░ 0% | 🖥 Mac | 📁 widgets.mr-42 (mr-42) | ✏️ +0 -0
+""".splitlines()
+
+AGY_REAL_TRUST_NO = """\
+Accessing workspace:
+
+/work/widgets.mr-42
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+  Yes, I trust this folder
+> No, exit
+
+  ↑/↓ Navigate · enter Confirm
+[Gemini 4 Neon ⚡high] ░░░░░░░░░░ 0% | 🖥 Mac | 📁 widgets.mr-42 (mr-42) | ✏️ +0 -0
+""".splitlines()
+
+CODEX_REAL_TRUST = """\
+  Folder access
+  /work/widgets.mr-42
+
+  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings
+  can run code automatically, even without a model request. Continue only if you trust these files. Your trust
+  decision will be saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back
+""".splitlines()
+
+
+# Claude Code 2.1.339 in a linked worktree (every Greenlight workspace), captured live at 80 columns: no numbers, and the
+# yes option names the repository. Codex 0.174's in the same worktree adds a note above its question.
+CLAUDE_REAL_WT_TRUST = """\
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/wt-feat
+
+ Quick safety check: Is this a project you created or one you trust? (Like your
+ own code, a well-known open source project, or work from your team). If not,
+ take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ This folder is part of the repository at:
+ /work/repo
+ Saying yes trusts that whole repository, including anything added there later,
+ and its settings can run commands.
+
+ ❯ No, exit
+   Yes, I trust this folder and its repository
+
+ Enter to confirm · Esc to cancel
+""".splitlines()
+
+# Gemini CLI 0.72.1 in a linked worktree, captured live through ade_basement.launch: its question is word for word Claude's
+GEMINI_REAL_WT_TRUST = """\
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │                                                                                                │
+ │ Do you trust the files in this folder?                                                         │
+ │                                                                                                │
+ │ Trusting a folder allows Gemini CLI to load its local configurations, including custom         │
+ │ commands, hooks, MCP servers, agent skills, and settings. These configurations could execute   │
+ │ code on your behalf or change the behavior of the CLI.                                         │
+ │                                                                                                │
+ │                                                                                                │
+ │ ● 1. Trust folder (wt-feat)                                                                    │
+ │   2. Trust parent folder (trees)                                                               │
+ │   3. Don't trust                                                                               │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+""".splitlines()
+
+CODEX_REAL_WT_TRUST = """\
+  Folder access
+  /work/wt-feat
+
+  Note: You’re in a subdirectory of a Git project. Trusting will apply to the
+  repository root:
+  /work/repo
+
+  Trust this folder? Codex can read, edit, and run files here, subject to your
+  permission settings. Folder settings can run code automatically, even
+  without a model request. Continue only if you trust these files. Your trust
+  decision will be saved.
+
+› 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue · esc back · ⌃c quit
+""".splitlines()
+
+
+def test_worktree_trust_prompts_read_as_trust_never_a_draft():
+    """The trust dialogs a workspace's agent meets (a linked worktree's): a trust ask, never an unsent draft (the
+    board would call the agent done, and a chat's text + Enter would pick the dialog's default)."""
+    claude = {"agent": "claude", "kind": "trust", "text": "Quick safety check: Is this a project you created or one you trust?", "cmd": ""}
+    yes = [x.replace("❯ No", "  No").replace("  Yes, I", "❯ Yes, I") for x in CLAUDE_REAL_WT_TRUST]
+    for screen, ask in ((CLAUDE_REAL_WT_TRUST, claude), (yes, claude),
+                        (CODEX_REAL_WT_TRUST, {"agent": "codex", "kind": "trust", "text": "Trust this folder?", "cmd": ""})):
+        assert ade_common.prompt_ask(screen) == ask, (screen[-3], ade_common.prompt_ask(screen))
+        assert ade_common.draft(screen) == "", ade_common.draft(screen)
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"  # ask_user and answer: the dash trust test's loops
+
+
+def test_trust_prompt_variants_wrapping_draft_and_scrollback_fps():
+    # Newer Claude Code and Gemini CLI trust prompts (with trailing prose trimmed and 2-line wraps)
+    claude_new = [
+        "Accessing workspace:", "/work/widgets.mr-42",
+        "Quick safety check: Is this a project you created or one you trust? (like your own code, a well-known open source project).",
+        "❯ 1. Yes, I trust this folder", "  2. No, exit", "Enter to confirm · Esc to cancel",
+    ]
+    assert ade_common.prompt_ask(claude_new) == {
+        "agent": "claude", "kind": "trust",
+        "text": "Quick safety check: Is this a project you created or one you trust?", "cmd": "",
+    }
+    claude_bare = ["Is this a project you created or one you trust?", "❯ 1. Yes, I trust this folder", "  2. No, exit"]
+    assert ade_common.prompt_ask(claude_bare)["kind"] == "trust"
+    claude_wrapped = ["Quick safety check: Is this a project you", "created or one you trust? More details.", "❯ 1. Yes, proceed", "  2. No, exit"]
+    assert ade_common.prompt_ask(claude_wrapped) == {
+        "agent": "claude", "kind": "trust",
+        "text": "Quick safety check: Is this a project you created or one you trust?", "cmd": "",
+    }
+    gemini_trust = ["Do you trust this folder?", "Trusting a folder allows Gemini CLI to load settings.",
+                    "● 1. Trust folder (widgets.mr-42)", "  2. Trust parent folder", "  3. Don't trust"]
+    assert ade_common.prompt_ask(gemini_trust) == {
+        "agent": "gemini", "kind": "trust", "text": "Do you trust this folder?", "cmd": "",
+    }
+
+    # Narrow-pane 2-line wrapped unnumbered agy trust prompt
+    wrapped_agy_trust = [
+        "Accessing workspace:", "/work/widgets.mr-42", "Do you trust the contents of", "this project?",
+        "Antigravity CLI requires permission", "to read, edit, and execute files here.",
+        "> Yes, I trust this folder", "  No, exit", "  ↑/↓ Navigate · enter Confirm",
+    ]
+    assert ade_common.prompt_ask(wrapped_agy_trust) == {
+        "agent": "agy", "kind": "trust", "text": "Do you trust the contents of this project?", "cmd": "",
+    }
+
+    # Unnumbered agy trust prompt without a col-0 status bar is never misread as an unsent draft
+    assert ade_common.draft(AGY_REAL_TRUST[:-1]) == ""
+    assert ade_common.draft(AGY_REAL_TRUST_NO[:-1]) == ""
+    assert ade_common.screen_state(AGY_REAL_TRUST[:-1], _ask_checked=True)["state"] != "unsent_draft"
+    # A numbered draft under an agent's question isn't a trust menu: the draft stays, so an answer is never typed into it
+    numbered = ["⏺ Do you want to proceed with the migration?", "─" * 40, "❯ yes, but first:", "  1. back up the db",
+                "  2. run it on staging", "─" * 40, "  ⏵⏵ auto mode on"]
+    assert ade_common.draft(numbered).startswith("yes, but first:"), ade_common.draft(numbered)
+    # A real draft typed AFTER an answered trust prompt is still preserved
+    assert ade_common.draft(AGY_REAL_TRUST + ["• Ran git status", "> fix tests"]) == "fix tests"
+
+    # Scrollback FPs: old trust prompt + prose + unsent draft starting with Yes/No/Exit
+    for base, draft_line in (
+        (CODEX_REAL_TRUST, "› Yes, fix it"),
+        (AGY_REAL_TRUST, "> Yes, continue"),
+        (AGY_REAL_TRUST, "> Yes"),
+    ):
+        scr = base + ["I reviewed the repository and all tests pass.", draft_line]
+        assert ade_common.prompt_ask(scr) is None, (draft_line, ade_common.prompt_ask(scr))
+        assert ade_common.screen_state(scr)["state"] == "unsent_draft", draft_line
+
+    # Answered agy trust prompt + plain prose ending in "No issues found." / "Exit code 0"
+    prose_tail = AGY_REAL_TRUST + [f"line {i}" for i in range(10)] + ["No issues found.", "Exit code 0"]
+    assert ade_common.prompt_ask(prose_tail) is None
+    # Answered agy trust prompt + answered numbered command prompt + prose past PROMPT_TAIL must NOT resurrect either prompt
+    resurrect = AGY_REAL_TRUST + AGY_RUN + [f"check {i} ok" for i in range(5)] + ["No issues found.", "Exit code 0"]
+    assert ade_common.prompt_ask(resurrect) is None
+    # An older numbered prompt followed by a live unnumbered trust prompt still detects the trust prompt
+    live_after_num = AGY_RUN + ["● Ran git status"] + AGY_REAL_TRUST
+    assert ade_common.prompt_ask(live_after_num)["kind"] == "trust"
+
+
+def test_dash_trust_prompt_ask_user_answer_and_picker_safety():
+    # dash.menu and dash.picker on real trust & command prompts (footer lines never leak into option details)
+    assert dash.menu(AGY_REAL_TRUST) == []
+    assert dash.menu(CODEX_REAL_TRUST) == [("1", "Trust and continue"), ("2", "Back to Agent Command Center")]
+    assert dash.picker(CODEX_REAL_TRUST) == ("", {})
+    assert dash.picker(AGY_RUN) == ("", {})
+
+    # ask_user() on trust prompts never calls the LLM and never returns a free-text kind="prompt"
+    for tail in (AGY_REAL_TRUST, CODEX_REAL_TRUST, CLAUDE_REAL_WT_TRUST, CODEX_REAL_WT_TRUST, GEMINI_REAL_WT_TRUST):
+        ask = ade_common.prompt_ask(tail)
+        for ag in ({"state": "waiting", "asking": ask}, {"state": "waiting"}):
+            with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, ag, "%7", {"tail": tail})),
+                  mock.patch.object(dash, "ask", side_effect=AssertionError("trust prompt must not call LLM"))):
+                res = dash.ask_user("ws")
+            assert res == {"name": "ws", "question": ask["text"], "kind": "trust", "options": []}, (tail[0], res)
+
+    # Non-trust waiting prompt with empty lastAssistantMessage also skips LLM call
+    with (mock.patch.object(dash, "waiting_term", return_value=({"path": ""}, {"state": "waiting"}, "%7", {"tail": ["Waiting..."]})),
+          mock.patch.object(dash, "ask", side_effect=AssertionError("empty q must not call LLM"))):
+        empty_res = dash.ask_user("ws")
+    assert empty_res == {"name": "ws", "question": "", "kind": "prompt", "options": []}
+
+    # dash.answer() refuses ALL trust prompts (never sends --text ... --enter)
+    for tail in (AGY_REAL_TRUST, CODEX_REAL_TRUST, CLAUDE_REAL_WT_TRUST, CODEX_REAL_WT_TRUST, GEMINI_REAL_WT_TRUST):
+        ask = ade_common.prompt_ask(tail)
+        for ag in ({"state": "waiting", "asking": ask}, {"state": "waiting"}):
+            with (mock.patch.object(dash, "waiting_term", return_value=({}, ag, "%7", {"draft": "", "tail": tail})),
+                  mock.patch.object(dash.greenlight, "orca") as o):
+                err = dash.answer("ws", "No, exit")
+            assert "error" in err and "trust prompt" in err["error"] and not o.called, (err, o.call_args_list)
+        # A "done" agent with a trust prompt still on screen: a chat's text + Enter would accept it, so it's refused too
+        with (mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "stateStartedAt": 1}, "%7", {"draft": "", "tail": tail})),
+              mock.patch.object(dash.greenlight, "orca") as o):
+            err = dash.answer("ws", "sounds good", chat=True)
+        assert "error" in err and "trust prompt" in err["error"] and not o.called, (err, o.call_args_list)
+        with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "Done."}, "%7", {"draft": "", "tail": tail})):
+            assert dash.ask_user("ws")["kind"] == "trust", "a chat's reply box over a trust prompt"
+        # Cached asking kind="trust" also blocks even when tail is empty
+        with (mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "waiting", "asking": ask}, "%7", {"draft": "", "tail": []})),
+              mock.patch.object(dash.greenlight, "orca") as o):
+            err = dash.answer("ws", "No")
+        assert "error" in err and "trust prompt" in err["error"] and not o.called
+
+
+def test_trust_prompt_surfaces_across_state_board_waiting_action_basement_and_lifestage(gl_home):
+    agy_ask = ade_common.prompt_ask(AGY_REAL_TRUST)
+    codex_ask = ade_common.prompt_ask(CODEX_REAL_TRUST)
+
+    # greenlight.waiting_action & agent_overlay (both owner="agent" and owner="greenlight")
+    assert greenlight.waiting_action({"asking": agy_ask}, " in %7") == "agent is waiting on a trust prompt in %7: Do you trust the contents of this project?"
+    assert greenlight.waiting_action({"asking": {"kind": "trust", "text": ""}}) == "agent is waiting on a trust prompt"
+    for owner in ("agent", "greenlight"):
+        ws = _overlay(_ws("working", owner), AGY_REAL_TRUST)
+        assert ws["agent"]["state"] == "waiting" and ws["agent"]["asking"]["kind"] == "trust"
+        assert "trust prompt" in ws["next"]["action"] and agy_ask["text"] in ws["next"]["action"], (owner, ws["next"])
+
+    # ade_basement._pane_agent on real agy, codex and gemini trust screens: asking names the pane's own agent, even where
+    # the question alone reads as another harness's (Gemini 0.72's is Claude's, word for word)
+    gemini_ask = {**ade_common.prompt_ask(GEMINI_REAL_WT_TRUST), "agent": "gemini"}
+    assert gemini_ask["kind"] == "trust" and gemini_ask["text"] == "Do you trust the files in this folder?"
+    for cmd, screen, expected in (("agy", AGY_REAL_TRUST, agy_ask), ("codex", CODEX_REAL_TRUST, codex_ask),
+                                  ("gemini", GEMINI_REAL_WT_TRUST, gemini_ask)):
+        pane = {"handle": "%7", "session": "mc-a", "cwd": "/w/a", "title": "widgets", "at": "0", "cmd": cmd}
+        with mock.patch.object(ade_basement, "screen", return_value=screen):
+            assert ade_basement._pane_agent(pane) == (cmd, "waiting", expected, False)
+
+    # dash.state_of, dash.board_json, dash.trees, and lifestage.now (with text and with empty text)
+    assert dash.state_of({"agent": {"state": "waiting", "asking": {"kind": "trust", "text": ""}}, "next": {"step": "review", "owner": "me", "action": ""}}) == ("needs", "agent is waiting on a trust prompt")
+    row = {"id": "/w/mr-42", "name": "mr-42", "path": "/w/mr-42", "project": "acme/widgets", "goal": "Review !42", "mr": None,
+           "next": {"step": "review", "owner": "me", "action": "review it"},
+           "agent": {"state": "done", "type": "agy", "last": ""},
+           "life": lifestage.place({"goal": "Review !42", "mr": None, "next": {"step": "review", "owner": "me", "action": "review it"}})}
+    (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": [row]}))
+    live_wt = {"worktreeId": "/w/mr-42", "id": "/w/mr-42", "displayName": "mr-42", "path": "/w/mr-42", "repo": "widgets", "branch": "refs/heads/mr-42",
+               "agents": [{"state": "waiting", "agentType": "agy", "asking": agy_ask}]}
+    with (mock.patch.object(dash, "live_agents", return_value={"/w/mr-42": (live_wt, live_wt["agents"][0])}),
+          mock.patch.object(dash.blocking, "cached", return_value={})):
+        bj = dash.board_json()
+        assert "trust prompt" in bj["rows"][0]["detail"] and agy_ask["text"] in bj["rows"][0]["detail"], bj
+    with (mock.patch.object(dash, "ades", return_value=["native"]),
+          mock.patch.object(dash, "ade_call", return_value=lambda *a: {"worktrees": [live_wt]}),
+          mock.patch.object(dash.blocking, "cached", return_value={})):
+        tr = dash.trees()
+        assert "trust prompt" in tr[0]["why"] and agy_ask["text"] in tr[0]["why"], tr[0]
+    empty_life = lifestage.now(row["life"], "waiting", asking={"kind": "trust", "text": ""})
+    assert empty_life["pile"] == "yours" and "trust prompt" in empty_life["why"]
+    assert empty_life["do"] == "Your agent is stopped on a trust prompt until you answer it."
+    assert empty_life["suggestion"]["label"] == "Answer trust prompt"
