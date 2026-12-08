@@ -370,17 +370,22 @@ def _load_starts():
     return _load_json_dict(STARTS)
 
 
+def _write_json_0600(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(data))
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
 def _save_json_0600(path, data):
     with contextlib.suppress(OSError):  # a listing never fails over it: the clock just restarts
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(json.dumps(data))
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        _write_json_0600(path, data)
 
 
 def _save_starts(starts):
@@ -898,14 +903,17 @@ def _live(ps, pm, recs):
 
 def _note_live(start, ps, pm, recs):
     """Record which agents this server runs, for revive() once it's gone. Never over a newer server's record (a scan that
-    listed the old server's panes and finished after the new one started)."""
+    listed the old server's panes and finished after the new one started), or once this server is gone."""
     if start is None:
         return
     new = {"server": start, "agents": _live(ps, pm, recs)}
     with _revive_lock():
         cur = _load_json_dict(_revive_file())
-        if cur != new and (cur.get("server") or 0) <= start:
-            _save_json_0600(_revive_file(), new)
+        if cur == new or (cur.get("server") or 0) > start:
+            return
+        if _server_start() != start:  # server died or restarted mid-scan: keep the dead server's agents for revive()
+            return
+        _write_json_0600(_revive_file(), new)
 
 
 def _revive_one(s, a, ps):
@@ -941,10 +949,11 @@ def revive():
     if not rec.get("agents") or rec.get("server") in (None, start):
         return start
     with _revive_lock():
+        start = _server_start()
         rec = _load_json_dict(_revive_file())  # another scan may have done it while we waited
         if not isinstance(rec.get("agents"), dict) or not rec["agents"] or rec.get("server") in (None, start):
             return start
-        _save_json_0600(_revive_file(), {"server": start, "agents": {}})  # once: before anything can fail and be retried each scan
+        _write_json_0600(_revive_file(), {"server": start, "agents": {}})  # once: before anything can fail and be retried each scan
         ps = panes()
         for s, a in rec["agents"].items():
             try:
@@ -953,7 +962,7 @@ def revive():
                 did = "fail"
             diag.event("revive", did=did, harness=a.get("harness") if isinstance(a, dict) else None)
         start = _server_start()
-        _save_json_0600(_revive_file(), {"server": start, "agents": {}})
+        _write_json_0600(_revive_file(), {"server": start, "agents": {}})
     return start
 
 

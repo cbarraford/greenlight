@@ -58,10 +58,27 @@ def test_live_records_running_agents_and_claude_session_ids(home):
     assert ab._live(ps, pm, {}) == {"mc-aaaa0001": {"path": "/w", "cwd": "/w/sub", "harness": "claude", "sid": "new-sid"}}
 
 
-def test_note_live_never_overwrites_a_newer_server(home, monkeypatch):
-    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {"mc-aaaa0001": {"path": "/w", "harness": "claude"}})
+def test_note_live_never_overwrites_a_newer_or_dead_server(home, monkeypatch):
+    live_agents = {"mc-aaaa0001": {"path": "/w", "harness": "claude"}}
+    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: live_agents)
+    server = [100]
+    monkeypatch.setattr(ab, "_server_start", lambda: server[0])
     ab._note_live(100, [], {}, {})
-    assert json.loads(ab._revive_file().read_text())["server"] == 100
+    assert json.loads(ab._revive_file().read_text()) == {"server": 100, "agents": live_agents}
+    # Mid-scan server death or restart: empty panes must not wipe server 100's agents
+    live_agents = {}
+    server[0] = None
+    ab._note_live(100, [], {}, {})
+    assert json.loads(ab._revive_file().read_text()) == {"server": 100, "agents": {"mc-aaaa0001": {"path": "/w", "harness": "claude"}}}
+    server[0] = 200
+    ab._note_live(100, [], {}, {})
+    assert json.loads(ab._revive_file().read_text()) == {"server": 100, "agents": {"mc-aaaa0001": {"path": "/w", "harness": "claude"}}}
+    # Same live server with user-closed agents: clears agents to {}
+    server[0] = 100
+    ab._note_live(100, [], {}, {})
+    assert json.loads(ab._revive_file().read_text()) == {"server": 100, "agents": {}}
+    # Newer server record already on disk: late scan from server 100 never overwrites it
+    live_agents = {"mc-aaaa0001": {"path": "/w", "harness": "claude"}}
     ab._save_json_0600(ab._revive_file(), {"server": 200, "agents": {}})
     ab._note_live(100, [], {}, {})  # a scan that listed the old server's panes, finishing late
     assert json.loads(ab._revive_file().read_text()) == {"server": 200, "agents": {}}
@@ -145,6 +162,135 @@ def test_revive_skips_busy_agent_through_symlink(home, monkeypatch, tmp_path):
                           [pane("mc-bbbb0002", str(link_w / "sub"), "codex")]) == "busy"
 
 
+def test_revive_aborts_before_spawn_when_home_cannot_write(home, monkeypatch, tmp_path):
+    """When .revive.lock already exists (as after _note_live) and GREENLIGHT_HOME is read-only or full, revive()
+    propagates OSError before spawning so worktrees() aborts cleanly instead of re-spawning on every scan."""
+    import errno
+
+    w = (tmp_path / "w").resolve()
+    w.mkdir()
+    subprocess.run(["git", "init", "-q", str(w)], check=True)
+    ab.REPOS.write_text(json.dumps([str(w)]))
+    s = "mc-aaaa0001"
+    saved = {"server": 100, "agents": {s: {"path": str(w), "cwd": str(w), "harness": "claude"}}}
+    (home / ".revive.lock").write_text("")  # already exists once _note_live ran
+    ab._write_json_0600(ab._revive_file(), saved)
+    spawned = []
+    monkeypatch.setattr(ab, "_server_start", lambda: 200)
+    monkeypatch.setattr(ab, "panes", lambda cmd=False: [])
+    monkeypatch.setattr(ab, "_spawn", lambda *a, **k: spawned.append(a))
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+
+    # 1. Full disk (ENOSPC) on temp-file creation: open(".revive.lock", "a") succeeds, _write_json_0600 raises
+    real_open = os.open
+
+    def enospc_open(path, flags, mode=0o777):
+        if str(path).endswith(".tmp"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", enospc_open)
+    with pytest.raises(OSError):
+        ab.revive()
+    assert spawned == []
+    assert json.loads(ab._revive_file().read_text()) == saved
+    ab.worktrees()
+    ab.worktrees()
+    assert spawned == []
+    assert json.loads(ab._revive_file().read_text()) == saved
+    monkeypatch.setattr(os, "open", real_open)
+
+    # 2. Read-only GREENLIGHT_HOME (0500) with writable .revive.lock (skip chmod check only if root)
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        home.chmod(0o500)
+        try:
+            with pytest.raises(OSError):
+                ab.revive()
+            ab.worktrees()
+            ab.worktrees()
+            assert spawned == []
+            assert json.loads(ab._revive_file().read_text()) == saved
+        finally:
+            home.chmod(0o700)
+
+    # Once writable again, worktrees() revives exactly once
+    ab.worktrees()
+    assert len(spawned) == 1
+    assert json.loads(ab._revive_file().read_text()) == {"server": 200, "agents": {}}
+    ab.worktrees()
+    assert len(spawned) == 1
+
+
+def test_worktrees_mid_scan_server_death_preserves_revive_record(home, monkeypatch, tmp_path):
+    """If tmux dies (or dies and restarts) between revive() and panes() inside worktrees(), _note_live() must not
+    overwrite revive.<socket>.json with empty agents; if the same server stays alive with no agents, it does clear."""
+    w = (tmp_path / "w").resolve()
+    w.mkdir()
+    subprocess.run(["git", "init", "-q", str(w)], check=True)
+    ab.REPOS.write_text(json.dumps([str(w)]))
+    s = "mc-aaaa0001"
+    saved = {"server": 100, "agents": {s: {"path": str(w), "cwd": str(w), "harness": "claude"}}}
+    ab._write_json_0600(ab._revive_file(), saved)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+
+    # Server 100 is alive for revive(), then dies before panes() returns []
+    server = [100]
+    monkeypatch.setattr(ab, "_server_start", lambda: server[0])
+
+    def panes_after_death(cmd=False):
+        server[0] = None
+        return []
+
+    monkeypatch.setattr(ab, "panes", panes_after_death)
+    ab.worktrees()
+    assert json.loads(ab._revive_file().read_text()) == saved
+
+    # Server 100 is alive for revive(), then dies and restarts as server 200 with a bare shell before panes()
+    server[0] = 100
+
+    def panes_after_restart(cmd=False):
+        server[0] = 200
+        return [pane(s, str(w), "zsh")]
+
+    monkeypatch.setattr(ab, "panes", panes_after_restart)
+    ab.worktrees()
+    assert json.loads(ab._revive_file().read_text()) == saved
+
+    # Next scan on server 200 revives the preserved agent
+    spawned = []
+    monkeypatch.setattr(ab, "_spawn", lambda sess, path, agent, argv, respawn=False: spawned.append((sess, respawn)))
+    monkeypatch.setattr(ab, "panes", lambda cmd=False: [pane(s, str(w), "zsh")])
+    ab.worktrees()
+    assert spawned == [(s, True)]
+
+    # Live server 200 where user legitimately closed all agents (e.g. only gl-warm-* standby remains): clears agents
+    ab._write_json_0600(ab._revive_file(), {"server": 200, "agents": {s: {"path": str(w), "cwd": str(w), "harness": "claude"}}})
+    monkeypatch.setattr(ab, "panes", lambda cmd=False: [])
+    ab.worktrees()
+    assert json.loads(ab._revive_file().read_text()) == {"server": 200, "agents": {}}
+
+
+def test_revive_rechecks_server_start_inside_lock(home, monkeypatch, tmp_path):
+    """A scan waiting on _revive_lock() refreshes _server_start() after acquiring it so it never treats a sibling
+    scan's newly revived server as dead using a stale pre-lock timestamp."""
+    s = "mc-aaaa0001"
+    w = str(tmp_path)
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {s: {"path": w, "harness": "claude"}}})
+    new_rec = {"server": 200, "agents": {s: {"path": w, "harness": "claude"}}}
+    starts = iter([None, 200])
+    monkeypatch.setattr(ab, "_server_start", lambda: next(starts))
+
+    @ab.contextlib.contextmanager
+    def sibling_revived_while_waiting():
+        ab._write_json_0600(ab._revive_file(), new_rec)
+        yield
+
+    monkeypatch.setattr(ab, "_revive_lock", sibling_revived_while_waiting)
+    monkeypatch.setattr(ab, "_spawn", lambda *a, **k: pytest.fail("stale pre-lock start triggered duplicate revive"))
+    assert ab.revive() == 200
+    assert json.loads(ab._revive_file().read_text()) == new_rec
+
+
 def _wait_cmd(session, want, secs=20):
     end = time.time() + secs
     while time.time() < end:
@@ -192,5 +338,61 @@ def test_real_tmux_server_death(home, monkeypatch, tmp_path):
             assert [p["session"] for p in ab.panes()] == [s]
             kill()
             time.sleep(1.1)
+    finally:
+        kill()
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_real_tmux_mid_scan_death_and_readonly_home(home, monkeypatch, tmp_path):
+    """Real tmux: a kill-server between revive() and panes() preserves revive.<socket>.json, a read-only HOME with
+    an existing .revive.lock prevents any spawns across scans, and restoring write access revives once."""
+    monkeypatch.setattr(ab, "TMUX_SOCKET", f"gl-revive-race-{os.getpid()}")
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    w = tmp_path.resolve() / "w"
+    w.mkdir()
+    subprocess.run(["git", "init", "-q", str(w)], check=True)
+    ab.REPOS.write_text(json.dumps([str(w)]))
+    monkeypatch.setitem(ab.last_agent.CMDS, "claude", {"sleep"})
+    monkeypatch.setattr(ab.harness, "revive", lambda name, cwd, sid=None, launched=True: ["sleep", "301"])
+    kill = lambda: subprocess.run(["tmux", "-L", ab.TMUX_SOCKET, "kill-server"], capture_output=True)  # noqa: E731
+    s = "mc-aaaa0001"
+    try:
+        ab.tmux("new-session", "-d", "-s", s, "-c", str(w), "exec sleep 300")
+        _wait_cmd(s, "sleep")
+        ab.last_agent.note({str(w): ("claude", s, int(time.time() * 1000))}, force=True)
+        ab.worktrees()
+        recorded = json.loads(ab._revive_file().read_text())
+        assert recorded["agents"] == {s: {"path": str(w), "cwd": str(w), "harness": "claude"}}
+        assert (home / ".revive.lock").exists()
+
+        # Kill the real tmux server mid-scan right before panes() runs
+        orig_panes = ab.panes
+        killed_once = [False]
+
+        def kill_then_panes(cmd=False):
+            if not killed_once[0]:
+                killed_once[0] = True
+                kill()
+            return orig_panes(cmd=cmd)
+
+        monkeypatch.setattr(ab, "panes", kill_then_panes)
+        ab.worktrees()
+        monkeypatch.setattr(ab, "panes", orig_panes)
+        assert json.loads(ab._revive_file().read_text()) == recorded
+
+        time.sleep(1.1)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            home.chmod(0o500)
+            try:
+                ab.worktrees()
+                ab.worktrees()
+                assert ab.panes() == []
+                assert json.loads(ab._revive_file().read_text()) == recorded
+            finally:
+                home.chmod(0o700)
+
+        ab.worktrees()
+        _wait_cmd(s, "sleep")
+        assert [p["session"] for p in ab.panes()] == [s]
     finally:
         kill()
