@@ -812,11 +812,14 @@ def lifecycle_source(project):
     return _base_source(project)
 
 
-def _base_source(project):
-    """What your own lifecycle overrides: lifecycle_source without it."""
+def _base_source(project, kind=None):
+    """What your own lifecycle overrides: lifecycle_source without it. kind "repo": only the repo's playbook (None while you
+    don't trust it); "bundled" or "default": never the repo's (so no trust ping for a playbook you overrode)."""
     names = _lifecycle_names(project)
-    if found := _repo_lifecycle(project):
+    if kind in (None, "repo") and (found := _repo_lifecycle(project)):
         return found[0], found[1], "repo"
+    if kind == "repo":
+        return None
     f = next((f for f in (ROOT / "lifecycles" / n for n in names) if f.exists()), ROOT / "lifecycles" / "default.md")
     return f, f.read_text(), "default" if f.name == "default.md" else "bundled"
 
@@ -874,34 +877,59 @@ SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.
 
 def lifecycle_doc(project):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
-    follows_base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` / `Phase:`.
-    follows_base: the parts of your own copy taken from its base instead, because you never changed them (BASE_RE)."""
+    follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` /
+    `Phase:`. follows_base: the parts of your own copy taken from its base ({file, source}) instead, because you never changed them."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
-    if source == "yours" and (m := BASE_RE.search(text)):
-        stamp, base = dict(x.split("=", 1) for x in m[1].split() if "=" in x), _parse_lifecycle(*_base_source(project))
-        for k in BASE_PARTS:  # a part you never changed since you saved follows the base's newer one (a reorder, a new rule)
-            if stamp.get(k) == _part_hash(doc, k) != _part_hash(base, k):
-                doc[k] = base[k]
-                doc["follows_base"] = [*doc.get("follows_base", []), k]
+    if source == "yours" and (stamp := _stamp(text)):
+        _follow_base(project, doc, stamp)
     return doc
 
 
-# your saved lifecycle remembers the base (repo, bundled or default) it was saved over, one hash per part: a part still equal to
-# that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
+# your saved lifecycle remembers the base it was saved over: its kind (src: repo, bundled or default) and one hash per part.
+# A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
 BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>]*) -->$", re.M)
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
+
+
+def _stamp(text):
+    m = BASE_RE.search(text)
+    return dict(x.split("=", 1) for x in m[1].split() if "=" in x) if m else {}
 
 
 def _part_hash(doc, k):
     return hashlib.sha256(json.dumps(doc.get(k), sort_keys=True).encode()).hexdigest()[:12]
 
 
+def _follow_base(project, doc, stamp):
+    """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
+    them, doc["base"] is that base's {file, source}. A base of another kind than the stamp's is no update but a different
+    lifecycle (the repo's playbook you no longer trust, a bundled file gone): then everything stays yours."""
+    if not any(stamp.get(k) == _part_hash(doc, k) for k in BASE_PARTS):
+        return  # you changed every part: the base needn't even be read
+    found = _base_source(project, stamp.get("src"))
+    if not found or found[2] != stamp.get("src"):
+        return
+    base = _parse_lifecycle(*found)
+    for k in BASE_PARTS:
+        if stamp.get(k) == _part_hash(doc, k) != _part_hash(base, k):
+            doc[k] = base[k]
+            doc.setdefault("follows_base", []).append(k)
+    if doc.get("follows_base"):
+        doc["base"] = {"file": base["file"], "source": base["source"]}
+
+
 def stamped_lifecycle_md(project, doc):
-    """lifecycle_md for your own saved copy: stamped with the base it overrides as of now (see BASE_RE)."""
-    base = _parse_lifecycle(*_base_source(project))
-    title, _, rest = lifecycle_md(project, doc).partition("\n")
-    return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={_part_hash(base, k)}' for k in BASE_PARTS)} -->\n{rest}"
+    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE). A part still equal to
+    what the copy it replaces was stamped with keeps that hash: Settings loaded it before the base moved on, so it follows on."""
+    found = _base_source(project)
+    base, md = _parse_lifecycle(*found), lifecycle_md(project, doc)
+    mine, (_, old, source) = _parse_lifecycle(Path("yours.md"), md, "yours"), lifecycle_source(project)
+    prev = _stamp(old) if source == "yours" else {}
+    prev = prev if prev.get("src") == found[2] else {}
+    hashes = {k: prev[k] if prev.get(k) == _part_hash(mine, k) else _part_hash(base, k) for k in BASE_PARTS}
+    title, _, rest = md.partition("\n")
+    return f"{title}\n<!-- greenlight-base: src={found[2]} {' '.join(f'{k}={v}' for k, v in hashes.items())} -->\n{rest}"
 
 
 def _parse_lifecycle(f, text, source):
@@ -923,7 +951,7 @@ def _parse_lifecycle(f, text, source):
     m = re.search(r"^Options:(.*)$", head, re.M)
     first = STAGE_RE.search(head) or m
     intro = "" if f.name == "default.md" and f.parent == ROOT / "lifecycles" else \
-        re.sub(r"^Options:.*$|\A#.*$|^<!-- greenlight-base:.*$", "", head[:first.start()] if first else head, flags=re.M).strip()
+        re.sub(r"^Options:.*$|\A#.*$", "", BASE_RE.sub("", head[:first.start()] if first else head), flags=re.M).strip()
     return {"stages": stages, "options": dict(re.findall(r"`(\w+)=?([^`]*)`", m[1])) if m else {},
             "rules": sections.get("rules", ""), "checklist": sections.get("checklist", ""),
             "local_checks": sections.get("local_checks", ""), "intro": intro, "file": str(f),

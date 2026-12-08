@@ -141,10 +141,12 @@ def declared(project, path):
     doc = greenlight.lifecycle_doc(project)
     # yours is yours; a repo's own .greenlight/lifecycle.md is the snapshot you approved (trust.py), never the branch's file.
     # A bundled one read from inside the worktree under test means the skill runs from that worktree: its lifecycle is the PR's.
-    if path and doc.get("source") not in ("yours", "repo") and _inside(doc["file"], path):
-        return {"gates": [], "invalid": [], "file": doc["file"], "untrusted": True}
+    # Your copy's local checks that follow its base (greenlight._follow_base) are that base's, and that file is the one to judge.
+    src = doc["base"] if "local_checks" in doc.get("follows_base", ()) else doc
+    if path and src.get("source") not in ("yours", "repo") and _inside(src["file"], path):
+        return {"gates": [], "invalid": [], "file": src["file"], "untrusted": True}
     gates, bad = parse(doc.get("local_checks", ""))
-    return {"gates": gates, "invalid": bad, "file": doc["file"], "untrusted": False}
+    return {"gates": gates, "invalid": bad, "file": src["file"], "untrusted": False}
 
 
 def _git(path, *a):

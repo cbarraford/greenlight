@@ -778,16 +778,20 @@ _v = lambda order, rules: ("# follow\n\nWhy.\n\nOptions: `automerge`\n\n" + "\n"
     f"{i}. `{k}` — {k}." + (" Done: `label=reviewed`" if k == "reviewed" else "") for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n")
 _own = greenlight.STATE / "lifecycles/follow.md"
 _keys = lambda: [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]]
-with mock.patch.object(greenlight, "_base_source", lambda p: _base()):
+with mock.patch.object(greenlight, "_base_source", lambda p, kind=None: _base()):
     _bf.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "r1"))
     _d = greenlight.lifecycle_doc("acme/follow")
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))  # you changed only the options
     _d = greenlight.lifecycle_doc("acme/follow")
     assert (_d["source"], _d["intro"], _d.get("follows_base")) == ("yours", "Why.", None), _d  # the stamp is no part of the intro
+    _bf.write_text(_v(["ci_green", "verified", "reviewed", "milestone", "merge"], "r1"))  # a deploy moves the base while Settings
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "intro": "Mine."}))  # still shows the old one: saved
+    assert _keys() == ["ci_green", "verified", "reviewed", "milestone", "merge"], _keys()  # the steps you never touched still follow
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Why."}))
     _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r2"))  # the base reorders and rewrites its rules
     _d = greenlight.lifecycle_doc("acme/follow")
     assert _keys() == ["ci_green", "reviewed", "verified", "merge"] and _d["rules"] == "r2" and _d["options"] == {"solo": ""}, _d
-    assert _d["follows_base"] == ["stages", "rules"], _d
+    assert _d["follows_base"] == ["stages", "rules"] and _d["base"] == {"file": str(_bf), "source": "bundled"}, _d
     _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "stages": _d["stages"][::-1][1:] + [_d["stages"][-1]]}))
     _mine = _keys()  # you reordered the steps yourself: a later base change never takes that back
     _bf.write_text(_v(["ci_green", "verified", "merge"], "r3"))
@@ -795,6 +799,34 @@ with mock.patch.object(greenlight, "_base_source", lambda p: _base()):
     _own.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "old"))  # a copy saved before stamps: all yours, as before
     _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r4"))
     assert _keys() == ["ci_green", "verified", "reviewed", "merge"] and "follows_base" not in greenlight.lifecycle_doc("acme/follow")
+_own.unlink()
+# a copy follows only the kind of base it was saved over: a repo playbook whose trust lapsed is no reason to take default.md's steps
+from pathlib import Path as _Path
+_rp = _Path(tempfile.mkdtemp()) / "followapp"
+(_rp / ".greenlight").mkdir(parents=True)
+subprocess.run(["git", "init", "-q", str(_rp)], check=True)
+_rl = _rp / ".greenlight/lifecycle.md"
+_rl.write_text("# app\n\nOptions: `automerge`\n\n1. `ci_green` — CI.\n2. `qa` — QA. Done: `signoff`\n3. `merge` — m.\n\n## Rules\n\nRepo rule.\n")
+import trust
+trust.allow(str(_rp))
+_own = greenlight.STATE / "lifecycles/followapp.md"
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), {**greenlight.lifecycle_doc(str(_rp)), "intro": "Mine."}))
+assert "src=repo " in _own.read_text()
+_rl.write_text(_rl.read_text() + "More.\n")  # an upstream edit: the playbook waits for your approval again
+greenlight.UNTRUSTED.clear()
+_d = greenlight.lifecycle_doc(str(_rp))
+assert [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"] and _d["rules"] == "Repo rule." and "follows_base" not in _d, _d
+assert len(greenlight.UNTRUSTED) == 1  # and you're asked to approve it again
+trust.allow(str(_rp))  # approved: the playbook's new rules reach your copy, your intro stays
+_d = greenlight.lifecycle_doc(str(_rp))
+assert (_d["rules"], _d["intro"], _d["follows_base"], _d["base"]["source"]) == ("Repo rule.\nMore.", "Mine.", ["rules"], "repo"), _d
+_own.unlink()
+_rl.write_text(_rl.read_text() + "Again.\n")  # untrusted again; a copy saved over default.md never reads (nor pings about) it
+greenlight.UNTRUSTED.clear()
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), {**greenlight.lifecycle_doc(str(_rp)), "intro": "Mine."}))
+assert "src=default " in _own.read_text()
+greenlight.UNTRUSTED.clear()
+assert greenlight.lifecycle_doc(str(_rp))["intro"] == "Mine." and not greenlight.UNTRUSTED
 _own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
 assert greenlight.evaluate(cw, mr(labels=[]), None)["step"] == "qa"

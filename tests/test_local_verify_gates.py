@@ -133,6 +133,25 @@ def test_lifecycle_inside_the_worktree_is_untrusted(gl_home, tmp_path):
     assert not (tmp_path / "wt" / "pwned").exists()
 
 
+def test_your_copy_following_a_bundled_lifecycle_inside_the_worktree_is_untrusted(gl_home, tmp_path):
+    """Your saved copy's local checks that follow its base (greenlight._follow_base) are the base's: judged by the base's file."""
+    lc = tmp_path / "wt" / "lifecycles"
+    lc.mkdir(parents=True)
+    base = lc / "x.md"
+    base.write_text("# x\n\n1. `merge` — m.\n\n## Local Checks\n\n- `ok` — `true`\n")
+    with mock.patch.object(greenlight, "_base_source", lambda p, kind=None: (base, base.read_text(), "bundled")):
+        doc = greenlight.lifecycle_doc("octo/x")
+        own = greenlight.STATE / "lifecycles" / "x.md"
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_text(greenlight.stamped_lifecycle_md("octo/x", {**doc, "rules": "Mine."}))  # you changed only the rules
+        base.write_text(base.read_text().replace("`true`", "`touch pwned`"))  # the branch under test rewrites its checks
+        assert greenlight.lifecycle_doc("octo/x")["follows_base"] == ["local_checks"]
+        info = local_gates.declared("octo/x", str(tmp_path / "wt"))
+        res = local_gates.run(str(tmp_path / "wt"), "octo/x")
+    assert info["untrusted"] and info["gates"] == [] and info["file"] == str(base) and res["untrusted"] and not res["ran"]
+    assert not (tmp_path / "wt" / "pwned").exists()
+
+
 def test_approved_repo_lifecycle_and_yours_are_trusted_wherever_they_live(gl_home, tmp_path):
     wt = tmp_path / "wt"
     (wt / ".greenlight").mkdir(parents=True)
