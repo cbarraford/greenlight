@@ -285,7 +285,7 @@ def in_use(wt, busy, merged_ms=None):
     activity when every agent there is transcript-tracked (TRANSCRIPTS) and no non-agent shell printed (wt's shell_busy):
     - Recent transcript write (within ACTIVE_MINUTES): mid-turn -> in use.
     - After a merge (merged_ms): idle prompts can be misread as working (#311), so only a turn written after the merge
-      while working/waiting counts.
+      while working counts.
     - Otherwise (closed MR, approved review checkout, no-MR merged branch): any non-done agent (working/waiting) still
       counts as in use; only idle `done` agents whose last transcript write predates ACTIVE_MINUTES are clear.
     The terminal rule stands when no agent is present, shell_busy is set, any agent isn't in TRANSCRIPTS, or no
@@ -300,7 +300,7 @@ def in_use(wt, busy, merged_ms=None):
     if last > NOW_MS - ACTIVE_MINUTES * 60_000:
         return True
     if merged_ms:
-        return last > merged_ms and any(a.get("state") in ("working", "waiting") for a in ags)
+        return last > merged_ms and any(a.get("state") == "working" for a in ags)
     return any(a.get("state") != "done" for a in ags)
 
 

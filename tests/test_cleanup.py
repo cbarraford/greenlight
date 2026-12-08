@@ -856,6 +856,12 @@ def test_unsent_draft_at_an_idle_prompt_keeps_the_workspace(gl_home, monkeypatch
     assert _evaluate(world, {**rev, "agents": [agy]}, busy=["/w/review-1766"])[0] == "candidate"
     screens["%7"] = "All checks passed.\n" + "─" * 60 + "\n> also fix lint\n" + "─" * 60 + "\n[Gemini 4 Neon] 5% | feat"
     assert _evaluate(world, {**rev, "agents": [agy]}, busy=["/w/review-1766"]) == held
+    codex = {**agent, "agentType": "codex"}  # idle Codex: its placeholder over the status line and hint row reads empty
+    footer = "\n\n  GPT-6.1-Sol medium · Context 73% left · my-branch\n  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts\n"
+    screens["%7"] = "• Checked it.\n\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m" + footer
+    assert _evaluate(world, {**rev, "agents": [codex]}, busy=["/w/review-1766"])[0] == "candidate"
+    screens["%7"] = "• Checked it.\n\n\x1b[1m›\x1b[0m also fix lint" + footer
+    assert _evaluate(world, {**rev, "agents": [codex]}, busy=["/w/review-1766"]) == held
     del screens["%7"]  # unreadable: kept
     assert _evaluate(world, rev, busy=["/w/review-1766"]) == held
 
