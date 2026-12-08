@@ -2648,10 +2648,12 @@ def reply_ask(ag):
     if not said or not REPLY_ASKS_RE.search(said[-600:]):
         return ""
     try:
-        r = decide.bool(said[-3000:], REPLY_Q)
+        r = decide.bool(said[-1000:], REPLY_Q)  # its end: 3000 chars of a weighed "either works" read as no (0.04) where 1000 read yes (0.85)
     except Exception:  # no model answer: the reply stays a plain "done", as before
         return ""
-    if r.get("provider") == "local" or r.get("prob", 0) < SURE:
+    # a reply that ends on a question needs only the model's yes (a long one scored 0.65 while it waited on a choice);
+    # one whose ask sits higher up still needs SURE
+    if r.get("provider") == "local" or not r.get("value") or r.get("prob", 0) < (0.5 if said.rstrip("*_` ").endswith("?") else SURE):
         return ""
     return ask_para(said)
 

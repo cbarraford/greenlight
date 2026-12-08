@@ -2523,8 +2523,31 @@ def menu(tail):
     lines = [str(x).rstrip() for x in tail][-30:]
     if any(re.fullmatch(r"(?:[│┃|]\s*)?[❯›>](?:\s*[│┃|])?", x.strip()) for x in lines):  # empty input box: plain end-of-turn question
         return []
-    opts = [(m[1], m[2].strip()) for x in lines if (m := MENU_RE.match(x))]
+    w = rule_width(tail)
+    opts = [(m[1], m[2].strip() + (" " + lines[i + 1].strip() if wraps(lines, i, w) else "")) for i, x in enumerate(lines) if (m := MENU_RE.match(x))]
     return opts if len(opts) >= 2 else []
+
+
+KEY_HINT_RE = re.compile(r"(?:shift\+tab|ctrl\+\w|esc|tab)\s+to\s", re.I)  # "shift+tab to approve…", "ctrl+g to edit in Vim · <plan file>"
+
+
+def rule_width(tail):
+    """The pane's text width, as the picker's last rule spans it (0: no rule on screen, or a line under it outruns it)."""
+    lines = [str(x).rstrip() for x in tail]
+    j = max((i for i, s in enumerate(lines) if is_rule(s)), default=-1)
+    return len(lines[j]) if j >= 0 and len(lines[j]) >= max(map(len, lines[j:])) else 0
+
+
+def is_rule(s):
+    return set(str(s).strip()) == {"─"}
+
+
+def wraps(lines, i, width):
+    """lines[i + 1] carries on option line lines[i]: the pane wrapped its label (the next word didn't fit), not a description.
+    ponytail: a description under a label that fills the width reads as its wrap; no pane says which it is."""
+    nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+    return bool(width and nxt and lines[i + 1][:1].isspace() and not MENU_RE.match(lines[i + 1]) and not is_rule(nxt)
+                and len(lines[i]) + 1 + len(nxt.split()[0]) > width)
 
 
 CHAT_RE = re.compile(r"chat about (?:this|it)\.?", re.I)  # Claude Code's picker: "Chat about this" sets the question aside to talk it over
@@ -2540,8 +2563,10 @@ def picker(tail):
     lines = [str(x).rstrip() for x in tail][-30:]
     q: list[str] = []
     details: dict[str, str] = {}
-    cur, opts, top = None, False, False
-    for x in lines:
+    cur, opts, top, w = None, False, False, rule_width(tail)
+    for i, x in enumerate(lines):
+        if (i and MENU_RE.match(lines[i - 1]) and wraps(lines, i - 1, w)) or KEY_HINT_RE.match(x.strip()):
+            continue  # its option's wrapped label (menu() has it), or a key hint, never a description
         if x.lstrip().startswith("☐") or TABS_RE.match(x) or (not opts and x.lstrip().startswith("─")):  # the picker's top
             q, details, cur, opts, top = [], {}, None, False, not x.lstrip().startswith("─")  # an AskUserQuestion's header chip or tabs
         elif (m := MENU_RE.match(x)):
@@ -2569,7 +2594,8 @@ def ask_user(name, model=None, effort="low", fallbacks=None, suggest=False):
     ask_q = greenlight.prompt_text(ag) or ade_common.format_prompt_text(ade_common.prompt_ask(tail))
     plan = (ag.get("asking") or {}).get("kind") == "plan"
     if plan:  # a plan's own numbered steps sit above its approval menu: only the rows under the question are options
-        tail = tail[max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0):]  # from its own "1.", the last one
+        i = max((i for i, x in enumerate(tail) if (m := MENU_RE.match(ade_common.plain(str(x)))) and m[1] == "1"), default=0)
+        tail = ["─" * rule_width(tail)] + tail[i:]  # from its own "1.", the last one; the rule keeps the pane's width (a wrapped label)
     opts = menu(tail)
     if opts:  # "Type something." needs a second, typed step in the picker; that one is answered in the workspace
         pq, det = picker(tail)
