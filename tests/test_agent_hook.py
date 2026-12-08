@@ -130,3 +130,18 @@ def test_fast_lint_checks_all_app_shell_scripts_and_claude_post_edit(tmp_path):
     assert agent_hook.handle_claude_post_edit({"tool_input": {"file_path": "missing.py"}, "cwd": str(tmp_path)}, root=tmp_path) == (0, "")
     assert agent_hook.handle_claude_post_edit({"tool_input": {}}, root=tmp_path) == (0, "")
     assert json.loads(json.dumps(agent_hook.handle_agy_pre_tool({}))) == {"decision": "ask"}
+
+
+def test_claude_stop_ask_sends_plain_text_questions_back_once():
+    ask = lambda m, **kw: agent_hook.handle_claude_stop_ask({"last_assistant_message": m, **kw})  # noqa: E731
+    assert ask("Done.\n\nShould I run a fifth verifier, or do you want to look first?")["decision"] == "block"
+    assert ask("Two options above. Let me know which.")["decision"] == "block"
+    assert ask("It's your call.")["decision"] == "block"
+    assert ask("Why did it fail? A race.\n\nFixed and pushed.") == {}  # the question isn't the last paragraph
+    assert ask("Pushed: https://x.test/pr?id=3 and `a?b`.\n\n```\nwhat?\n```") == {}  # URLs and code aren't questions
+    assert ask("Should I?", stop_hook_active=True) == {}  # once: never loops
+    assert ask("") == {} and agent_hook.handle_claude_stop_ask({}) == {}
+    with mock.patch.object(agent_hook, "_read_payload", return_value={"last_assistant_message": "OK?"}), \
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+        assert agent_hook.main(["--claude-stop-ask"]) == 0
+    assert json.loads(out.getvalue())["reason"].startswith("You ended your turn on a question")

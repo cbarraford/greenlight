@@ -7,6 +7,8 @@ Modes:
                      asks the agent to fix them before stopping (never loops when continuationActive).
   --claude-pre-bash  Claude Code PreToolUse (Bash): blocks `--no-verify` / `core.hooksPath` bypasses.
   --claude-post-edit Claude Code PostToolUse (Edit|Write): fast lint/safety on the edited file.
+  --claude-stop-ask  Claude Code Stop (greenlight's interactive launches, harness.interactive): a turn that ends on a
+                     plain-text question is sent back once to ask it with AskUserQuestion, which the app answers.
 """
 import argparse
 import json
@@ -198,6 +200,23 @@ def handle_agy_stop(payload, root=ROOT):
     return {}
 
 
+# ponytail: last paragraph has a "?" (or "let me know"/"your call"); a false hit costs one turn, stop_hook_active stops loops
+ASK_RE = re.compile(r"\?|\blet me know\b|\byour call\b", re.I)
+ASK_NOISE = re.compile(r"```.*?```|`[^`\n]*`|\S+://\S+", re.S)  # code and URLs: a query string isn't a question
+ASK_REASON = ("You ended your turn on a question to me in plain text, which I can only answer from the terminal. "
+              "If you can't go on without my answer, ask it with the AskUserQuestion tool (2-4 options, your recommendation "
+              "first) so I can answer from the app. If you don't need an answer, end your turn without the question.")
+
+
+def handle_claude_stop_ask(payload):
+    """Claude Stop: {"decision": "block", "reason"} when the turn's last paragraph asks me something, else {}."""
+    if payload.get("stop_hook_active"):
+        return {}
+    text = ASK_NOISE.sub("", str(payload.get("last_assistant_message") or "")).strip()
+    last = re.split(r"\n\s*\n", text)[-1] if text else ""
+    return {"decision": "block", "reason": ASK_REASON} if ASK_RE.search(last) else {}
+
+
 def handle_claude_pre_bash(payload):
     cmd = str(((payload.get("tool_input") or {}).get("command")) or "")
     reason = detect_hook_bypass(cmd)
@@ -240,6 +259,7 @@ def main(argv=None):
     group.add_argument("--agy-stop", action="store_true")
     group.add_argument("--claude-pre-bash", action="store_true")
     group.add_argument("--claude-post-edit", action="store_true")
+    group.add_argument("--claude-stop-ask", action="store_true")
     args = ap.parse_args(argv)
     payload = _read_payload()
 
@@ -248,6 +268,9 @@ def main(argv=None):
         return 0
     if args.agy_stop:
         print(json.dumps(handle_agy_stop(payload)))
+        return 0
+    if args.claude_stop_ask:
+        print(json.dumps(handle_claude_stop_ask(payload)))
         return 0
     code, msg = handle_claude_pre_bash(payload) if args.claude_pre_bash else handle_claude_post_edit(payload)
     if msg:
