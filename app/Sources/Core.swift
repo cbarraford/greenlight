@@ -18,6 +18,7 @@ final class Core: ObservableObject {
     let transcriptFile: URL, questionsURL: URL
     init(session: Int = 0) {
         self.session = session
+        _chatOut = Published(initialValue: ud.bool(forKey: Core.chatOutKey(session)))
         transcriptFile = session == 0 ? transcript : support.appendingPathComponent("transcript-\(session).json")
         questionsURL = session == 0 ? questionsFile : support.appendingPathComponent("questions-\(session).json")
         msgs = ((try? JSONDecoder().decode([Msg.Saved].self, from: Data(contentsOf: transcriptFile)))?.map(Msg.init)) ?? msgs
@@ -496,7 +497,9 @@ final class Core: ObservableObject {
     var recorder: Dictation?
     var shortcut: String { shortcutName(voiceMods, voiceKey) }
     var popoverShown: () -> Bool = { false }  // the chat visible and in front
-    @Published var chatOut = ud.bool(forKey: "chatOut") { didSet { ud.set(chatOut, forKey: "chatOut") } }  // in its own window, not the right pane
+    /// In its own window, not the right pane: each Center window's chat on its own (a second window's from that window's knob).
+    @Published var chatOut = false { didSet { ud.set(chatOut, forKey: Core.chatOutKey(session)) } }
+    static func chatOutKey(_ session: Int) -> String { session == 0 ? "chatOut" : "chatOut-\(session)" }
     var popChat: (Bool) -> Void = { _ in }  // true: its own window; false: back in the right pane
     var openPage: (String) -> Void = { _ in }  // show a workspace's page in the dashboard (the inbox's Open workspace)
     var openBasement: (String) -> Void = { _ in }  // a worktree's path: the Basement on it (the dashboard's Basement button)

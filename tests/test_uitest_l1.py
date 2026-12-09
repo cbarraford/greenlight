@@ -11,6 +11,8 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
   5. Each window's title and Chief scope follow its projects; after a relaunch every L1 window comes back with its
      projects, and one left on a monitor that's gone is put back on a screen.
   6. Its close button forgets it.
+  7. Its chat pane is the main window's (issue 455): the pane's edge, the header's style, voice and pop-out knobs, its own
+     chat toggle and pop-out window.
   Terminal windows too, the main window's Basement included: each has its own projects (Show projects in one changes no
   other window, the main one's pick changes none of them) and gets them back after a relaunch. The Command Palette's
   project items (⌘J) pick for the window it opened over, never another; over Settings or the popped-out chat, for the main
@@ -307,6 +309,59 @@ def l1_ways_down(ui, a, ws, on_a):
           " so does a trip on which the main Chief's [console:] lands")
 
 
+def chat_pane(ui, a, shots):
+    """Issue 455: L1 a's chat pane is the main window's: its left edge, the chat filling the pane (nothing past its right
+    wall), the header's style, voice and pop-out knobs, and a chat toggle and pop-out that work, by real clicks."""
+    def chats():
+        st = l1(ui)
+        return st["main"]["chat"], other(st, a)["chat"]
+    main, mine = chats()
+    for who, c in (("main", main), (f"l1:{a}", mine)):
+        assert c["inPane"] and not c["paneHidden"] and not c["out"] and c["edgeWidth"] == 1, (who, c)
+        assert c["paneWidth"] >= 320 and c["chatWidth"] == c["paneWidth"], ("the chat fills its pane, no wider", who, c)
+    assert mine["headerKnobs"] == main["headerKnobs"] >= 4, ("style, voice and pop-out in L1's header too", main, mine)
+    knobs = mine["headerKnobs"]
+    print(f"ok  L1 {a}'s chat pane matches the main one's: 1px edge, chat {mine['chatWidth']}pt in a {mine['paneWidth']}pt pane, {knobs} header controls")
+
+    # the header's knobs, by real clicks; counted from the end of its row each time (the style changes what's left of them):
+    # style, voice, pop-out. Voice isn't pressed: the test Mac has no microphone grant.
+    def knob(back):
+        return f"click:ChatView~{chats()[1]['headerKnobs'] - back}@l1:{a}"
+
+    look = mine["look"]
+    for want in ("other", look):  # one style for every window's chat: the main one follows
+        assert ui.action("press", steps=[knob(3)])["ok"]
+        wait(lambda want=want: (chats()[1]["look"] != look if want == "other" else chats()[1]["look"] == look) and chats()[0]["look"] == chats()[1]["look"],
+             what=f"the style knob ({want}), in both windows")
+    print(f"ok  L1 {a}'s style knob restyles every chat, the main one's too")
+
+    # the pop-out knob: its own window; closing that window docks it back in L1, never in the main one
+    assert ui.action("press", steps=[knob(1)])["ok"]
+    wait(lambda: chats()[1]["out"] and chats()[1]["chatInWindow"] and chats()[1]["windowVisible"] and chats()[1]["paneHidden"], what="L1's chat in its own window")
+    assert not chats()[0]["out"] and chats()[0]["inPane"], ("the main chat popped out too", chats()[0])
+    r = ui.screenshot(shots / "l1-chat-out.png", window=f"l1:{a}:chat")
+    assert r["ok"], r
+    assert ui.action("close", window=f"l1:{a}:chat")["ok"]
+    wait(lambda: not chats()[1]["out"] and chats()[1]["inPane"] and not chats()[1]["paneHidden"] and not chats()[1]["windowVisible"], what="L1's chat docked back")
+    main, mine = chats()
+    assert mine["chatWidth"] == mine["paneWidth"] >= 320 and mine["edgeWidth"] == 1 and main["inPane"] and not main["out"], (main, mine)
+    print(f"ok  L1 {a}'s pop-out knob gives its chat its own window; closing it docks it back in L1 {a}")
+
+    # the page's chat toggle (a real click): this window's chat hides and comes back; the main one's stays
+    toggle = 'button[aria-label^="Hide the chat"], button[aria-label^="Show the chat"]'
+    for hide in (True, False):
+        time.sleep(0.35)  # past the app's 0.3 s ⌘⇧C dedupe (the menu and the page may both catch one press)
+        r = ui.native_click(f"l1:{a}", toggle)
+        assert r["ok"], r
+        wait(lambda hide=hide: chats()[1]["hidden"] == hide and chats()[1]["paneHidden"] == hide, what=f"L1 {a}'s chat {'hidden' if hide else 'back'}")
+        ui.wait_for(f"l1:{a}", f"ui.chat.open === {json.dumps(not hide)}")
+        assert not chats()[0]["hidden"] and not chats()[0]["paneHidden"], ("the main window's chat followed L1's toggle", chats()[0])
+        if hide:
+            r = ui.screenshot(shots / "l1-chat-hidden.png", window=f"l1:{a}")
+            assert r["ok"], r
+    print(f"ok  L1 {a}'s chat toggle hides and shows its own chat (main's stays)")
+
+
 def main():
     if sys.platform != "darwin":
         print("skip test_uitest_l1.py (macOS only)")
@@ -355,6 +410,7 @@ def main():
             r = ui.screenshot(shots / name, window=t)
             assert r["ok"] and (shots / name).read_bytes().startswith(b"\x89PNG") and r["bytes"] > 2000, r
         print(f"ok  L1 windows {a} (Auth) and {b} (Metrics) each show only their project; titles {other(st, a)['title']!r}, {other(st, b)['title']!r}")
+        chat_pane(ui, a, shots)
 
         # 2. Open projects in one window changes only it; the main window's pick changes only the main one
         pick(ui, f"l1:{b}", ["pauth", "pmetrics"])

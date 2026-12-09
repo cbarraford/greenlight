@@ -1897,7 +1897,7 @@ struct HeaderTips {
     var style: (help: String, label: String) { ("Style: \(look). Click for \(next)", "Chat style: \(look). Switch to \(next)") }
     var voice: (help: String, label: String) { voiceButtonText(on: on, starting: starting) }
     var pop: (help: String, label: String) {
-        out ? ("Put the chat back in the main window's right pane", "Put back in the main window")
+        out ? ("Put the chat back in its window's right pane", "Put back in its window")
             : ("Pop the chat out into its own window (close it to bring it back)", "Move to its own window")
     }
 }

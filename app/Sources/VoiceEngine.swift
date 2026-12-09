@@ -26,6 +26,7 @@ final class Voice: NSObject, ObservableObject {
     @Published var look = lookNamed(ud.string(forKey: "stageStyle")) {
         didSet {
             ud.set(look.id, forKey: "stageStyle"); chatLookId = look.id; core?.look += 1
+            for v in Voice.all.allObjects where v !== self && v.look.id != look.id { v.look = look }  // one style for every window's chat and stage
             if stageWebLoaded {
                 stageWeb.appearance = stageAppearance
                 if stageNav?.ready == true { stageWeb.evaluateJavaScript(look.vars) }  // safety-ok: hardcoded Theme look.vars
@@ -282,8 +283,11 @@ final class Voice: NSObject, ObservableObject {
         pendingRestart = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
     }
+    /// Every chat's voice: the main window's and each second Greenlight Center's (Core.voice).
+    static let all = NSHashTable<Voice>.weakObjects()
     override init() {
         super.init()
+        Voice.all.add(self)
         resignObs = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.pttUp()  // the app lost the keys mid-hold: its key-up won't come, so let go now
         }
@@ -340,6 +344,10 @@ final class Voice: NSObject, ObservableObject {
     var staleEngine = false  // the next start begins on a new engine: a restart failed, or this one was pinned to Settings' devices
     func start() {
         guard !on, !starting else { return }
+        for v in Voice.all.allObjects where v !== self && (v.on || v.starting) {  // one voice mode in the app: two would both hear you and answer over each other
+            v.stopAll()
+            v.core?.msgs.append(Msg(.note, "Voice mode moved to another Greenlight Center window, so this one stopped listening."))
+        }
         starting = true; startGen += 1
         core?.refused = []  // refusals from before voice mode were shown in the composer: Chief isn't told them now
         start(attempt: 0, gen: startGen)

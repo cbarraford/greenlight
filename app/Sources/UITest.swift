@@ -244,7 +244,9 @@ final class UITestServer {
         case "settings": return app.settingsWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
-        default: return l1(target, app: app)?.w ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
+        default:
+            if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
+            return l1(target, app: app)?.w ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
         }
     }
 
@@ -300,12 +302,28 @@ final class UITestServer {
         let screens = NSScreen.screens.map { s in [Int(s.visibleFrame.minX), Int(s.visibleFrame.minY), Int(s.visibleFrame.width), Int(s.visibleFrame.height)] }
         let others: [[String: Any]] = app.l1s.values.sorted { $0.id < $1.id }.map { l in
             ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
-             "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web)]
+             "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web),
+             "chat": chatState(l.c, l.chat, slot: l.slot, hidden: l.hidden, shown: l.chatShown, win: l.chatWin)]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
-                         "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull()] as [String: Any],
+                         "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
+                         "chat": chatState(app.greenlight, app.chat, slot: app.chatSlot, hidden: app.chatHidden, shown: app.chatShown,
+                                           win: app.greenlight.chatOut ? app.chatWindow : nil)] as [String: Any],
                 "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens,
                 "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull(), "windowNumber": app.termWins[$0]?.windowNumber ?? -1] as [String: Any] }]
+    }
+
+    /// A Center window's chat as it's laid out: in its pane (under the pane's 1px edge) or its own window, hidden or not, and how many
+    /// controls its header bar holds (SwiftUI's KeyViewProxy in the top bar: New chat, then style, voice and pop-out).
+    static func chatState(_ c: Core, _ chat: NSView, slot: NSView, hidden: Bool, shown: Bool, win: NSWindow?) -> [String: Any] {
+        let edge = slot.subviews.first { $0 is NSBox }
+        let knobs = chat.subviews.filter { k in
+            String(describing: type(of: k)) == "KeyViewProxy" && (chat.isFlipped ? k.frame.minY : chat.bounds.height - k.frame.maxY) < DS.Layout.barHeight
+        }
+        return ["hidden": hidden, "out": c.chatOut, "shown": shown, "inPane": chat.superview === slot, "paneHidden": slot.isHidden,
+                "paneWidth": Int(slot.frame.width), "chatWidth": Int(chat.frame.width), "edgeWidth": edge.map { Int($0.frame.width) } ?? 0,
+                "headerKnobs": knobs.count, "missed": c.missed, "windowVisible": win?.isVisible ?? false,
+                "chatInWindow": win.map { chat.window === $0 } ?? false, "look": c.voice.look.id, "voiceOn": c.voice.on || c.voice.starting]
     }
 
     private func dispatch(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {

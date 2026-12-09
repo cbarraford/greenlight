@@ -246,7 +246,7 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
               off.voice.label == "Start voice mode" && live.voice.label == "End voice mode"
               && off.view.label == "Show the transcript" && live.view.label == "Show the stage" && live.view.help.contains("Ada")
               && off.caption.label == "Turn captions on" && live.caption.label == "Turn captions off"
-              && off.pop.label == "Move to its own window" && live.pop.label == "Put back in the main window"
+              && off.pop.label == "Move to its own window" && live.pop.label == "Put back in its window"
               && live.style.help == "Style: Phosphor. Click for Default" && live.style.label.contains("Default")
               && [off.attach, off.view, off.caption, off.style, off.voice, off.pop, live.view, live.caption, live.pop].allSatisfy { !$0.help.isEmpty && $0.help.count <= 100 && !$0.label.isEmpty })
         let unmuted = HeaderTips(on: true, name: "Ada"), muted = HeaderTips(on: true, micMuted: true, name: "Ada")
