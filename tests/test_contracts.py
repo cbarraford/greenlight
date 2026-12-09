@@ -14,6 +14,10 @@ def _swift_source() -> str:
     return "\n".join(p.read_text(encoding="utf-8") for p in check_safety.swift_files(ROOT))
 
 
+def _read(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
 def _exported_js_methods(html_path: Path, namespace: str) -> set[str]:
     """Extract method names attached to `window.<namespace> = { ... }` in an HTML page."""
     text = html_path.read_text(encoding="utf-8")
@@ -30,7 +34,7 @@ def _exported_js_methods(html_path: Path, namespace: str) -> set[str]:
 
 
 def test_swift_to_js_bridge_exports_exist():
-    """Every `callJS("...<ns>.<method>")` in Swift must exist on window.<ns> in its HTML page."""
+    """Every `callJS` / `callJSRawJSON` invoking `<ns>.<method>` in Swift must exist on window.<ns> in its HTML page."""
     swift = _swift_source()
     bridges = {
         "mc": _exported_js_methods(ROOT / "app" / "dashboard.html", "mc"),
@@ -38,11 +42,11 @@ def test_swift_to_js_bridge_exports_exist():
         "stage": _exported_js_methods(ROOT / "app" / "stage.html", "stage"),
     }
     for ns, exported in bridges.items():
-        called = set(re.findall(rf'callJS\(\s*"[^"]*\b{ns}\.([A-Za-z_$][\w$]*)"', swift))
+        called = set(re.findall(rf'(?:callJS|callJSRawJSON|broadcastJS|broadcastRawJSON)\(\s*"[^"]*\b{ns}\.([A-Za-z_$][\w$]*)"', swift))
         if ns == "stage":  # voice mode's js(_:_:) helper calls the stage by name too
             called |= set(re.findall(r'\bjs\(\s*"stage\.([A-Za-z_$][\w$]*)"', swift))
         missing = called - exported
-        assert not missing, f"Swift callJS invokes missing {ns}.<method> not exported in HTML: {sorted(missing)}"
+        assert not missing, f"Swift bridge invokes missing {ns}.<method> not exported in HTML: {sorted(missing)}"
 
 
 def test_dash_snapshot_contract_shape(tmp_path, monkeypatch):
@@ -73,9 +77,12 @@ def test_model_selector_swift_contracts():
     """Reusable ModelSelector avoids SwiftUI macros, uses valid DS icons, and powers all 6 Settings model pickers."""
     import icons
 
-    selector_src = (ROOT / "app" / "Sources" / "ModelSelector.swift").read_text(encoding="utf-8")
-    views_src = (ROOT / "app" / "Sources" / "Views.swift").read_text(encoding="utf-8")
-    config_src = (ROOT / "app" / "Sources" / "Config.swift").read_text(encoding="utf-8")
+    selector_src = _read("app/Sources/ModelSelector.swift")
+    views_src = "\n".join(
+        _read(f"app/Sources/{name}")
+        for name in ("SettingsMacPanes.swift", "SettingsHostPanes.swift", "SettingsView.swift", "Views.swift")
+    )
+    catalog_src = _read("app/Sources/ModelCatalog.swift")
 
     # Command Line Tools swiftc has no SwiftUI macro plugin: @State and @Observable are disallowed
     assert "@State " not in selector_src and "@Observable" not in selector_src
@@ -88,10 +95,79 @@ def test_model_selector_swift_contracts():
     # Every icon returned by ModelManufacturer.icon, modelIcon(for:harness:), and harnessIcon exists in brand/icons
     available_icons, errs = icons.load(ROOT)
     assert errs == []
-    m_mfg = re.search(r"enum ModelManufacturer.*?^\}", config_src, re.S | re.M)
-    m_ico = re.search(r"func modelIcon\(.*?^\}", config_src, re.S | re.M)
-    m_har = re.search(r"func harnessIcon\(.*?^\}", config_src, re.S | re.M)
+    m_mfg = re.search(r"enum ModelManufacturer.*?^\}", catalog_src, re.S | re.M)
+    m_ico = re.search(r"func modelIcon\(.*?^\}", catalog_src, re.S | re.M)
+    m_har = re.search(r"func harnessIcon\(.*?^\}", catalog_src, re.S | re.M)
     assert m_mfg and m_ico and m_har
     referenced = set(re.findall(r'return\s+"([a-z0-9-]+)"', m_mfg.group(0) + "\n" + m_ico.group(0) + "\n" + m_har.group(0)))
     assert referenced and referenced <= set(available_icons), f"unknown icons: {referenced - set(available_icons)}"
 
+
+def test_approval_ttl_parity_between_chat_py_and_core_swift():
+    chat_src = _read("scripts/chat.py")
+    core_src = _read("app/Sources/Core.swift")
+    m_py = re.search(r"^APPROVAL_TTL\s*=\s*(\d+)", chat_src, re.M)
+    m_sw = re.search(r"static let approvalTTL:\s*TimeInterval\s*=\s*(\d+)", core_src)
+    assert m_py and m_sw
+    assert int(m_py.group(1)) == int(m_sw.group(1))
+
+
+def test_session_id_and_resume_contracts_across_python_swift_and_js():
+    import harness
+
+    iv_swift = _read("app/Sources/InputValidation.swift")
+    sessions_js = _read("app/web/shared/sessions.js")
+    dash_html = _read("app/dashboard.html")
+    term_html = _read("app/terminal.html")
+
+    assert harness.SESSION_ID_RE.pattern == r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"
+    assert "/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/" in sessions_js
+    assert "/^mc-[\\w-]{1,64}$/" in sessions_js
+    assert r"\Amc-[\w-]{1,64}\z" in iv_swift
+    assert "// web:sessions:start" in dash_html and "// web:sessions:end" in dash_html
+    assert "// web:sessions:start" in term_html and "// web:sessions:end" in term_html
+    for h_name in harness.H:
+        assert f"{h_name}:" in sessions_js, f"missing RESUME_ID entry for harness {h_name}"
+
+
+def test_thinking_visual_parity_between_swift_and_stage_html():
+    canvas_swift = _read("app/Sources/ChatCanvas.swift")
+    stage_html = _read("app/stage.html")
+
+    m_enum = re.search(r"enum ThinkingVisual: String, CaseIterable \{\s*case\s+([^\n]+)", canvas_swift)
+    assert m_enum
+    swift_cases = [c.strip() for c in m_enum.group(1).split(",")]
+    assert len(swift_cases) >= 5
+
+    m_ret = re.search(r"return\s*\{([^}]+)\};", stage_html[stage_html.index("const VISUALS ="):])
+    assert m_ret
+    js_keys = [k.strip().split(":")[0].strip() for k in m_ret.group(1).split(",") if k.strip()]
+    assert swift_cases == js_keys
+
+
+def test_osc_resume_allowlist_and_regex_parity():
+    import osc
+
+    term_html = _read("app/terminal.html")
+    assert osc.RESUME_ID_RE.pattern == r"^[A-Za-z0-9_.:-]{1,128}$"
+    assert osc.SAFE_VIM_SESSION_RE.pattern == r"^/[\w./@+-]{1,400}\.vim$"
+    assert "const RESUME_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/" in term_html
+    assert r"SAFE_VIM_RE = /^\/[\w./@+-]{1,400}\.vim$/" in term_html
+    assert "7577" in term_html
+
+
+def test_shared_web_blocks_and_gl_layering_invariants():
+    import web_build
+
+    assert web_build.check(ROOT) == []
+    assert check_safety.check_gl_layering(ROOT) == []
+    assert check_safety.check_swift_eval_js(ROOT) == []
+    assert check_safety.check_stage_web_isolated(ROOT) == []
+
+
+def test_ws_state_activity_cap_used_consistently():
+    import ws_state
+
+    assert isinstance(ws_state.CAPS.get("activity"), int) and ws_state.CAPS["activity"] >= 40
+    dash_src = _read("scripts/dash.py")
+    assert 'ws_state.CAPS["activity"]' in dash_src

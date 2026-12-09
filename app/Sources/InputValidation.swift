@@ -1,0 +1,44 @@
+import AppKit
+import Foundation
+
+/// Centralized, `\A...\z`-anchored validators for untrusted WebView inputs that reach shell/SSH commands or file APIs.
+func isValidWorkspaceName(_ s: String) -> Bool {
+    s.range(of: #"\A[\w.@+/-]{1,200}\z"#, options: .regularExpression) != nil
+}
+
+func isValidPosixPath(_ s: String) -> Bool {
+    s.range(of: #"\A/[\w./@+-]{1,300}\z"#, options: .regularExpression) != nil && !s.contains("..")
+}
+
+func isValidRepoName(_ s: String) -> Bool {
+    s.range(of: #"\A[\w.-]{1,100}\z"#, options: .regularExpression) != nil && !s.hasPrefix(".")
+}
+
+func isValidSessionName(_ s: String) -> Bool {
+    s.range(of: #"\Amc-[\w-]{1,64}\z"#, options: .regularExpression) != nil
+}
+
+func isValidTranscriptCursor(_ s: String) -> Bool {
+    s.range(of: #"\A[\w.-]{1,200}:\d{1,9}\z"#, options: .regularExpression) != nil
+}
+
+func isValidMoveKind(_ s: String) -> Bool {
+    s.range(of: #"\A[a-z_]{1,32}\z"#, options: .regularExpression) != nil
+}
+
+/// Uniformly open an `EditorOpen` target (using `--` before `.zedCLI` arguments and discarding child stdio).
+func launchEditorTarget(_ target: EditorOpen, app: URL) {
+    switch target {
+    case .folder(let dir):
+        NSWorkspace.shared.open([URL(fileURLWithPath: dir)], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    case .zedCLI(let arg):
+        let p = Process()
+        p.executableURL = app.appendingPathComponent("Contents/MacOS/cli")
+        p.arguments = ["--", arg]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+    case .url(let u):
+        NSWorkspace.shared.open(u)
+    }
+}

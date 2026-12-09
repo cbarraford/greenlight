@@ -311,7 +311,8 @@ def _drift_repo(tmp: Path):
     (tmp / "app/Sources/View.swift").write_text('let a = hex("FF9F0A"); Text("x").font(.system(size: 12)).cornerRadius: 8\n'
                                                  'tv.font = .monospacedSystemFont(ofSize: 11, weight: .regular)\n'
                                                  'b.font = .systemFont(ofSize: NSFont.systemFontSize)')
-    (tmp / "app/Sources/Config.swift").write_text('let theme = hex("123456")')
+    (tmp / "app/Sources/ThemeBridge.swift").write_text('let theme = hex("123456")')
+    (tmp / "app/Sources/Config.swift").write_text('let leaked = hex("123456")')
     return tmp
 
 
@@ -319,7 +320,9 @@ def test_drift_counts(tmp_path):
     counts = check_safety.drift_counts(_drift_repo(tmp_path))
     assert counts["app/page.html"] == {"colour": 3, "font_size": 1, "radius": 1, "shadow": 1}
     assert counts["app/Sources/View.swift"] == {"colour": 1, "font_size": 2, "radius": 1}
-    assert "app/Sources/Config.swift" not in counts
+    # DRIFT_SWIFT_EXEMPT narrowed from Config.swift to ThemeBridge.swift in check_safety.py: Config.swift is now audited.
+    assert counts["app/Sources/Config.swift"] == {"colour": 1, "font_size": 0, "radius": 0}
+    assert "app/Sources/ThemeBridge.swift" not in counts
 
 
 def test_drift_ratchet(tmp_path):

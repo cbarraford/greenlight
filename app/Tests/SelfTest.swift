@@ -14,6 +14,18 @@ func runOfflineUnitTests(check: (String, Bool) -> Void) {
     runVoiceOfflineUnitTests(check: check)
     runPaletteOfflineUnitTests(check: check)
     runRescanCleanupUnitTests(check: check)
+    check("InputValidation rejects trailing newline in paths and names",
+          isValidPosixPath("/tmp/ws-1") && !isValidPosixPath("/tmp/ws-1\n") && !isValidPosixPath("/tmp/../etc")
+          && isValidWorkspaceName("ws.1/a") && !isValidWorkspaceName("ws.1\n")
+          && isValidRepoName("my-repo.1") && !isValidRepoName(".hidden") && !isValidRepoName("my-repo\n")
+          && isValidSessionName("mc-abc_1") && !isValidSessionName("mc-abc\n")
+          && isValidTranscriptCursor("ws.1:42") && !isValidTranscriptCursor("ws.1:42\n")
+          && isValidMoveKind("fix_ci") && !isValidMoveKind("fix_ci\n"))
+    check("parseCSSColor parses rgb() and color(srgb ...)",
+          parseCSSColor("rgb(255, 0, 128)") != nil
+          && parseCSSColor("color(srgb 0.2 0.4 0.6)") != nil
+          && parseCSSColor("rgba(0, 0, 0, 0.5)") == nil
+          && parseCSSColor("not-a-color") == nil)
 }
 
 /// `Greenlight --unittest [--filter <substr>]`: fast, deterministic Swift unit test suite for local & CI.

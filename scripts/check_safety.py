@@ -78,14 +78,9 @@ def _extract_swift_call_arg(text, open_paren_idx):
     return text[open_paren_idx:i], i
 
 
-def _has_quoted_swift_interp(call_text):
-    """Detect quoted Swift interpolation (`\"\\(`, `'\\(`, or unescaped `\"\\(` inside multiline `\"\"\"...\"\"\"`)."""
-    if re.search(r'(?:\\"|(?<!\\)\')\\\(', call_text):
-        return True
-    for m in re.finditer(r'"""(.*?)"""', call_text, re.S):
-        if re.search(r'["\']\\\(', m.group(1)):
-            return True
-    return False
+def _has_swift_interp(call_text):
+    """Detect any Swift string interpolation (`\\(`) inside an `evaluateJavaScript(...)` call argument."""
+    return r"\(" in call_text
 
 
 def check_swift_eval_js(root=ROOT):
@@ -101,9 +96,9 @@ def check_swift_eval_js(root=ROOT):
             call_text, end_idx = _extract_swift_call_arg(text, m.end() - 1)
             line_end = text.find("\n", end_idx)
             tail = text[end_idx : len(text) if line_end == -1 else line_end]
-            if _has_quoted_swift_interp(call_text) and "// safety-ok" not in (call_text + tail):
+            if _has_swift_interp(call_text) and "// safety-ok" not in (call_text + tail):
                 lineno = text[: m.start()].count("\n") + 1
-                errs.append(f"{path.relative_to(root)}:{lineno}: raw quoted interpolation in evaluateJavaScript (use callJS)")
+                errs.append(f"{path.relative_to(root)}:{lineno}: raw interpolation in evaluateJavaScript (use callJS/callJSRawJSON)")
     return errs
 
 
@@ -271,7 +266,7 @@ DRIFT_SWIFT = {
     "font_size": r"\.system\(size:|\b(?:system|monospacedSystem|monospacedDigitSystem|boldSystem)Font\(ofSize:\s*\d",
     "radius": r"cornerRadius:\s*[\d.]+",
 }
-DRIFT_SWIFT_EXEMPT = {"Config.swift", "Tokens.swift"}  # where the tokens themselves live
+DRIFT_SWIFT_EXEMPT = {"ThemeBridge.swift", "Tokens.swift"}  # where the tokens and theme bridge live
 TOKEN_BLOCK = re.compile(r'<style id="ds-tokens">.*?</style><!-- /ds-tokens -->', re.S)
 DRIFT_OK_BLOCK = re.compile(r"/\*\s*drift-ok:start\b.*?\*/.*?/\*\s*drift-ok:end\s*\*/", re.S)
 

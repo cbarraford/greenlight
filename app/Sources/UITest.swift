@@ -10,6 +10,7 @@ import WebKit
 final class UITestServer {
     weak var app: App?
     let socketPath: String
+    private let stateLock = NSLock()
     private var listenFD: Int32 = -1
     private var stopped = false
     /// nativeDrag's held press (hold: true): the page, and where the pointer is in its window.
@@ -128,22 +129,28 @@ final class UITestServer {
             close(fd)
             return
         }
-        listenFD = fd
+        stateLock.withLock { listenFD = fd }
         q.async { [weak self] in self?.acceptLoop() }
     }
 
     func stop() {
-        stopped = true
-        if listenFD >= 0 {
-            close(listenFD)
+        let fdToClose: Int32 = stateLock.withLock {
+            stopped = true
+            let fd = listenFD
             listenFD = -1
+            return fd
+        }
+        if fdToClose >= 0 {
+            close(fdToClose)
         }
         unlink(socketPath)
     }
 
     private func acceptLoop() {
-        while !stopped && listenFD >= 0 {
-            let client = accept(listenFD, nil, nil)
+        while true {
+            let fd: Int32 = stateLock.withLock { stopped ? -1 : listenFD }
+            guard fd >= 0 else { break }
+            let client = accept(fd, nil, nil)
             if client < 0 {
                 if errno == EINTR { continue }
                 break
@@ -363,8 +370,28 @@ final class UITestServer {
                 "tmuxSocket": tmuxSocketName,
                 "uitest": uitest,
             ])
-
         case "state":
+            dispatchState(app: app, done: done)
+        case "eval":
+            dispatchEval(req, app: app, done: done)
+        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click; "mods": ["cmd", "alt", "shift", "ctrl"] held)
+            nativeClick(req, app: app, done: done)
+        case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
+            nativeDrag(req, app: app, done: done)  // unless "hold"; no selector: carry on the held press from where it is
+        case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space, Left, Right or one character; "meta": with ⌘) into the target's page
+            nativeKey(req, app: app, done: done)
+        case "action":
+            dispatchAction(req, app: app, done: done)
+        case "setAppearance":
+            applyAppearance(req, app: app, done: done)
+        case "screenshot":
+            dispatchScreenshot(req, app: app, done: done)
+        default:
+            done(["ok": false, "error": "unknown cmd: \(cmd)"])
+        }
+    }
+
+    private func dispatchState(app: App, done: @escaping ([String: Any]) -> Void) {
             collectWebHealth(app: app) { errors, consoleErrors, domNodes in
                 let rssMb = (Double(Diag.rss()) / 1048576.0 * 10.0).rounded() / 10.0
                 let cpuSecs = (Diag.cpu() * 1000.0).rounded() / 1000.0
@@ -427,36 +454,30 @@ final class UITestServer {
                 ])
             }
 
-        case "eval":
-            let target = req["target"] as? String ?? "dashboard"
-            guard let js = req["js"] as? String, let web = webView(for: target, app: app) else {
-                return done(["ok": false, "error": "invalid target or missing js"])
+    }
+
+    private func dispatchEval(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let target = req["target"] as? String ?? "dashboard"
+        guard let js = req["js"] as? String, let web = webView(for: target, app: app) else {
+            return done(["ok": false, "error": "invalid target or missing js"])
+        }
+        // Wrap in JSON.stringify so any JS value (objects, arrays, primitives, undefined) crosses cleanly.
+        let wrapped = "(() => { const __v = (\(js)); return __v === undefined ? null : JSON.stringify(__v); })()"
+        web.evaluateJavaScript(wrapped) { val, err in  // safety-ok: uitest eval RPC
+            if let err {
+                return done(["ok": false, "error": err.localizedDescription])
             }
-            // Wrap in JSON.stringify so any JS value (objects, arrays, primitives, undefined) crosses cleanly.
-            let wrapped = "(() => { const __v = (\(js)); return __v === undefined ? null : JSON.stringify(__v); })()"
-            web.evaluateJavaScript(wrapped) { val, err in
-                if let err {
-                    return done(["ok": false, "error": err.localizedDescription])
-                }
-                if let s = val as? String, let d = s.data(using: .utf8),
-                   let parsed = try? JSONSerialization.jsonObject(with: d, options: .fragmentsAllowed) {
-                    return done(["ok": true, "result": parsed])
-                }
-                done(["ok": true, "result": NSNull()])
+            if let s = val as? String, let d = s.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: d, options: .fragmentsAllowed) {
+                return done(["ok": true, "result": parsed])
             }
+            done(["ok": true, "result": NSNull()])
+        }
+    }
 
-        case "nativeClick":  // a real AppKit mouse click on a selector's centre, delivered in-process: no Accessibility grant ("right": a right click; "count": 2 a double click; "mods": ["cmd", "alt", "shift", "ctrl"] held)
-            nativeClick(req, app: app, done: done)
-
-        case "nativeDrag":  // a real AppKit drag: press on a selector's centre, move dy points down (negative: up) in steps, release
-            nativeDrag(req, app: app, done: done)  // unless "hold"; no selector: carry on the held press from where it is
-
-        case "nativeKey":  // a real AppKit key press (Tab, Escape, Return, Space, Left, Right or one character; "meta": with ⌘) into the target's page
-            nativeKey(req, app: app, done: done)
-
-        case "action":
-            let name = req["name"] as? String ?? ""
-            switch name {
+    private func dispatchAction(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let name = req["name"] as? String ?? ""
+        switch name {
             case "floor":
                 let to = req["to"] as? String ?? "basement"
                 if to == "center" || to == "greenlight" {
@@ -778,42 +799,36 @@ final class UITestServer {
             default:
                 done(["ok": false, "error": "unknown action: \(name)"])
             }
+    }
 
-        case "setAppearance":
-            applyAppearance(req, app: app, done: done)
-
-        case "screenshot":
-            let target = req["window"] as? String ?? "active"
-            guard let path = req["path"] as? String, !path.isEmpty else {
-                return done(["ok": false, "error": "missing path"])
+    private func dispatchScreenshot(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
+        let target = req["window"] as? String ?? "active"
+        guard let path = req["path"] as? String, !path.isEmpty else {
+            return done(["ok": false, "error": "missing path"])
+        }
+        let bar = target.hasPrefix("titlebar:")  // titlebar:<window>: the title bar alone (floor bar, project chip); snap() draws only the content
+        guard let win = window(for: bar ? String(target.dropFirst(9)) : target, app: app) else {
+            return done(["ok": false, "error": "unknown window: \(target)"])
+        }
+        if !win.isVisible { app.presentWindow(win) }
+        win.displayIfNeeded()
+        let shot: (@escaping (NSImage?) -> Void) -> Void = !bar ? { app.snap(win, $0) } : { f in
+            guard let tb = win.standardWindowButton(.closeButton)?.superview, let rep = tb.bitmapImageRepForCachingDisplay(in: tb.bounds) else { return f(nil) }
+            tb.cacheDisplay(in: tb.bounds, to: rep); let i = NSImage(size: tb.bounds.size); i.addRepresentation(rep); f(i)
+        }
+        shot { img in
+            guard let img,
+                  let tiff = img.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                return done(["ok": false, "error": "snapshot failed"])
             }
-            let bar = target.hasPrefix("titlebar:")  // titlebar:<window>: the title bar alone (floor bar, project chip); snap() draws only the content
-            guard let win = window(for: bar ? String(target.dropFirst(9)) : target, app: app) else {
-                return done(["ok": false, "error": "unknown window: \(target)"])
+            do {
+                try png.write(to: URL(fileURLWithPath: path))
+                done(["ok": true, "path": path, "width": Int(img.size.width), "height": Int(img.size.height), "bytes": png.count])
+            } catch {
+                done(["ok": false, "error": error.localizedDescription])
             }
-            if !win.isVisible { app.presentWindow(win) }
-            win.displayIfNeeded()
-            let shot: (@escaping (NSImage?) -> Void) -> Void = !bar ? { app.snap(win, $0) } : { f in
-                guard let tb = win.standardWindowButton(.closeButton)?.superview, let rep = tb.bitmapImageRepForCachingDisplay(in: tb.bounds) else { return f(nil) }
-                tb.cacheDisplay(in: tb.bounds, to: rep); let i = NSImage(size: tb.bounds.size); i.addRepresentation(rep); f(i)
-            }
-            shot { img in
-                guard let img,
-                      let tiff = img.tiffRepresentation,
-                      let rep = NSBitmapImageRep(data: tiff),
-                      let png = rep.representation(using: .png, properties: [:]) else {
-                    return done(["ok": false, "error": "snapshot failed"])
-                }
-                do {
-                    try png.write(to: URL(fileURLWithPath: path))
-                    done(["ok": true, "path": path, "width": Int(img.size.width), "height": Int(img.size.height), "bytes": png.count])
-                } catch {
-                    done(["ok": false, "error": error.localizedDescription])
-                }
-            }
-
-        default:
-            done(["ok": false, "error": "unknown cmd: \(cmd)"])
         }
     }
 

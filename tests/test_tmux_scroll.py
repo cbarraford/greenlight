@@ -167,7 +167,8 @@ def test_pane_cmd_and_launch_skip_outer_login_shells_and_support_ssh_mux():
     cfg = (ROOT / "app/Sources/Config.swift").read_text()
     assert re.search(r'func sshBinary\(.*?"/usr/bin/ssh"\n\}', cfg, re.S), "sshBin is /usr/bin/ssh outside a uitest server session"
     assert "SshMux.slaveArgs" in launch and "SshMux.directArgs" in launch
-    assert "final class SshMux" in src and "NSWorkspace.didWakeNotification" in src and "NWPathMonitor" in src
+    runtime_src = (ROOT / "app/Sources/TerminalRuntime.swift").read_text()
+    assert "final class SshMux" in runtime_src and "NSWorkspace.didWakeNotification" in runtime_src and "NWPathMonitor" in runtime_src
 
 
 # terminal.html's tmuxDrag: a press where the drag began, a drag report per cell, a release where it ended
