@@ -2327,6 +2327,46 @@ test("a drag in Greenlight's tmux is tmux's: press, drag and release reports; th
   assert.equal(await t("t.hasSelection()"), true);
 });
 
+test("#459: a drag that's tmux's draws no cursor over the text it reported, late redraws after the release too, till tmux's cancel; a click keeps it", async page => {
+  const {feed, ins, at, t} = await selPane(page);
+  await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[7;1H$ x\x1b[5;1Halpha bravo charlie delta\x1b[5;14H");
+  // the colours a 1-based cell is drawn in, the blink held on: a block cursor over it is one colour, a character two or more
+  const ink = (col, row) => page.evaluate(([col, row]) => { const r = cur.focus.t.renderer; r.stopCursorBlink();
+    return new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(() => { const d = r.devicePixelRatio, W = Math.round(r.metrics.width * d), H = Math.round(r.metrics.height * d);
+      const px = r.ctx.getImageData((col - 1) * W, (row - 1) * H, W, H).data, c = new Set();
+      for (let k = 0; k < px.length; k += 4) c.add(px[k] << 16 | px[k + 1] << 8 | px[k + 2]);
+      ok(c.size) }))) }, [col, row]);
+  assert.equal(await ink(14, 5), 1, "ghostty-web's block cursor is opaque: the h under it is blank");
+  await page.mouse.click(...at(14, 5));
+  assert.equal(await ink(14, 5), 1, "a click isn't tmux's: the cursor stays");
+  await feed("\x1b[7;3H");  // the shell's cursor, on the prompt's x
+  const drag = async (col, row) => { await page.mouse.move(...at(1, 5)); await page.mouse.down(); await page.mouse.move(...at(col, row), {steps: 4}) };
+  await drag(14, 5);
+  assert.equal(await t("p.dragged"), true, "the drag is tmux's");
+  assert.ok(await ink(3, 7) > 1, "held: no cursor, wherever it is");
+  await feed("\x1b[5;14H");  // tmux's copy cursor at the drag's end
+  assert.ok(await ink(14, 5) > 1, "held: the h at the drag's end is drawn");
+  await page.mouse.up(); await feed("\x1b[7;3H");  // tmux's cancel
+  assert.equal(await ink(3, 7), 1, "after tmux's cancel the cursor is drawn again");
+  // a slow link: the release goes before tmux's redraws of the last moves come back, each moving its copy cursor on
+  const n = (await ins()).length;
+  await drag(14, 5); await page.mouse.up();
+  const cols = (await ins()).slice(n).map(d => +d.match(/^\x1b\[<32;(\d+);5M$/)?.[1]).filter(c => c && c < 14);
+  assert.ok(cols.length >= 2, "the drag reported cells on its way to the h");
+  assert.equal(await ink(3, 7), 1, "released before tmux has redrawn: the shell's cursor, off the drag's text, is drawn");
+  for (const c of cols) { await feed(`\x1b[5;${c}H`); assert.ok(await ink(c, 5) > 1, `a late redraw's copy cursor on col ${c}: hidden`) }
+  await feed("\x1b[5;14H");
+  assert.ok(await ink(14, 5) > 1, "and on the h at the drag's end");
+  await feed("\x1b[7;3H");
+  assert.equal(await ink(3, 7), 1, "tmux's cancel: drawn again");
+  await feed("\x1b[5;14H");
+  assert.equal(await ink(14, 5), 1, "the hold is gone once the cursor has left the drag's cells: an app's cursor there is drawn");
+  await feed("\x1b[7;3H"); await drag(3, 7); await page.mouse.up();
+  assert.ok(await ink(3, 7) > 1, "a drag that ends on the cursor's own cell: hidden there…");
+  await t("p.noCursor.until = 0");
+  assert.equal(await ink(3, 7), 1, "…till the hold's 2 s are up, should tmux's cancel leave it there");
+});
+
 test("tmux's copies: one per release, a late one each; a malformed or empty OSC 52 ahead of one loses nothing", async page => {
   const {feed, ins, at} = await selPane(page);
   await feed("\x1b]6973;greenlight-tmux\x07\x1b[?1000h\x1b[?1002h\x1b[?1006h");
