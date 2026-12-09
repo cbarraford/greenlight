@@ -627,7 +627,7 @@ def main():
         rows = scan()
     except Exception as e:
         print(f"scan failed: {e}", file=sys.stderr)
-        sys.exit(1 if a.cmd == "precheck" else 2)
+        sys.exit(2)
     cands = [r for r in rows if r["verdict"] == "candidate"]
 
     if a.cmd == "precheck":

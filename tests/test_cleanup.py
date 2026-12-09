@@ -461,6 +461,22 @@ def test_scan_log_and_cli_toctou_fail_closed(gl_home, tmp_path, monkeypatch, cap
     assert all(chk is True for _, _, chk in seen_checks)
 
 
+def test_precheck_scan_error_exits_2(gl_home, monkeypatch, capsys):
+    """A broken scan makes precheck fail rather than report no work."""
+    import sys
+
+    import pytest
+
+    monkeypatch.setattr(cleanup, "scan", mock.Mock(side_effect=ConnectionError("connection refused")))
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "precheck"])
+
+    with pytest.raises(SystemExit) as ex:
+        cleanup.main()
+
+    assert ex.value.code == 2
+    assert capsys.readouterr().err == "scan failed: connection refused\n"
+
+
 def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path, monkeypatch, capsys):
     """The app's refresh runs `cleanup.py apply --rescan`: never while a tick holds orchestrate.lock (real flock), and a tick
     can't start mid-delete; the TOCTOU re-checks still run before the removal."""
