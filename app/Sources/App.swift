@@ -3418,7 +3418,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         // the page's drags (terminal.html tmuxDrag): copy-mode selects in tmux's history, so output can't move it, the wheel extends it
         // and the top and bottom rows scroll; the drag's end copies (OSC 52 to the page) and leaves. An app that asked for the mouse
         // gets no clicks or drags, as before; the selection is drawn as ghostty-web draws its own, the screen's colours swapped.
-        // -H: no copy-mode position badge ([0/N]) on a drag; the wheel's copy-mode still shows it, scrolled into the history.
+        // -H: the drag's copy-mode draws no position badge ([0/N]), even once the wheel or an edge row scrolls it into the history;
+        // a wheel up that starts its own copy-mode still shows it.
         "bind -n MouseDown1Pane select-pane -t =", "bind -n MouseDrag1Pane if -F '#{pane_in_mode}' 'send -M' 'copy-mode -MH'",
         "set -g mode-style 'fg=default,bg=default,reverse'",
         // a pane keeps copy-mode across a detach (quit, reload): a reattach leaves it, as the new page doesn't know to
