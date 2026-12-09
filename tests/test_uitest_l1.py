@@ -185,31 +185,59 @@ def own_floors(ui, a, b):
           " floor bar, ⌘⇧T and ⌘⇧G; the main window's floors and its Basement's pick (Auth) never move (issue 450)")
 
 
+MENU = {"T": "Basement (Terminal)", "G": "Up to Greenlight Center"}  # the Window menu's ⌘⇧T and ⌘⇧G
+
+
 def keyboard_floors(ui, a):
-    """⌘⇧T / ⌘⇧G as the keyboard sends them: NSApp.sendEvent to the key window, then the main menu, whose items act on
-    NSApp.keyWindow. In L1 a's floors they switch that window's alone; in the main window's, the main ones. --uitest never
-    makes the app active (no window is ever key), so this does, as a click on a window does on a desktop: run it last before
-    the relaunch, which makes the app an inactive one again."""
-    assert ui.action("floor", to="center")["ok"]
-    wait(lambda: floors_seen(ui)["main"] == (True, True, False) and floors_seen(ui)[a] == (True, False), what=f"the main Center and L1 {a} up")
+    """⌘⇧T / ⌘⇧G in L1 a's floors switch that window's alone (⌘⇧G in its Center keeps it up: the main Center never comes over
+    it); in the main window's, the main ones. First as Window menu clicks with each window as if key (--uitest never makes
+    one key), the palette over L1 a's floors too; then, when macOS lets the app be active, as the keyboard sends them:
+    NSApp.sendEvent to the real key window, then the main menu. Run it last before the relaunch, which makes the app an
+    inactive one again."""
+    def by_menu(win, key):
+        r = ui.action("menuItem", text=MENU[key], window=win)
+        assert r["ok"] and r["enabled"], (win, key, r)
+
+    def by_keys(win, key):
+        r = ui.action("activate", window=win)
+        assert r["ok"] and r["key"], (win, r)
+        assert ui.action("keyEquivalent", key=key)["ok"]
+
+    def walk(send, how):
+        assert ui.action("floor", to="center")["ok"]
+        wait(lambda: floors_seen(ui)["main"] == (True, True, False) and floors_seen(ui)[a] == (True, False), what=f"the main Center and L1 {a} up")
+        was = floors_seen(ui)
+        for win, key, want in ((f"l1:{a}", "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "T", was),
+                               (f"l1:{a}", "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "G", was),
+                               ("dashboard", "T", {**was, "main": (False, False, True)}), ("terminal", "G", was)):  # G, not T: the main Basement's ⌘⇧T hides it
+            send(win, key)
+            settle(ui, want, f"{how} ⌘⇧{key} with {win} key: its own floors, no other window moved")
+        assert ui.action("close", window="dashboard")["ok"]  # so the main Center coming up over L1 a would show
+        closed = wait(lambda: (f := floors_seen(ui))["main"][1:] == (False, False) and f, what="the main Center closed")
+        send(f"l1:{a}", "G")
+        time.sleep(1)  # the main Center's show() or ride would land in that time
+        assert floors_seen(ui) == closed, (f"{how} ⌘⇧G in L1 {a}'s Center brought another floor up", floors_seen(ui), closed)
+        assert ui.action("floor", to="center")["ok"]  # the main Center back, as the steps after expect
+        wait(lambda: floors_seen(ui) == was, what="the main Center back up")
+
+    walk(by_menu, "Window menu:")
+    was = floors_seen(ui)
+    for win, button, key, want in ((f"l1:{a}", "#pal-btn", "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "#jump", "G", was)):
+        open_palette(ui, win, button)  # the palette panel is the key window
+        by_menu("palette", key)
+        settle(ui, want, f"Window › {MENU[key]} with the palette over {win} key: that window's floors")
+        if ui.action("paletteState")["visible"]:
+            assert ui.key("palette", "escape")["ok"]
+        wait(lambda: not ui.action("paletteState")["visible"], what="the palette closed")
+    print(f"ok  Window › Basement (⌘⇧T) and Up to Greenlight Center (⌘⇧G): in L1 {a}'s Center and Basement, and the palette over"
+          " either, its own floors (⌘⇧G in its Center keeps it up); in the main ones the main floors")
     r = ui.action("activate", window=f"l1:{a}")
     assert r["ok"], r
     if not (r["active"] and r["key"]):
-        print(f"skip ⌘⇧T/⌘⇧G by the keyboard: macOS didn't make the app active (a locked screen?): {r}")  # UNPROVEN
+        print(f"skip ⌘⇧T/⌘⇧G from the keyboard: macOS didn't make the app active (a locked screen?): {r}")  # UNPROVEN
         return
-    was = floors_seen(ui)
-    for win, key, down in ((f"l1:{a}", "T", True), (f"l1:{a}:basement", "T", False), (f"l1:{a}", "T", True), (f"l1:{a}:basement", "G", False)):
-        r = ui.action("activate", window=win)
-        assert r["ok"] and r["key"], (win, r)
-        assert ui.action("keyEquivalent", key=key)["ok"]
-        settle(ui, {**was, a: (not down, down)}, f"⌘⇧{key} with {win} key: L1 {a}'s own floors, no other window moved")
-    for win, key, down in (("dashboard", "T", True), ("terminal", "T", False), ("dashboard", "T", True), ("terminal", "G", False)):
-        r = ui.action("activate", window=win)
-        assert r["ok"] and r["key"], (win, r)
-        assert ui.action("keyEquivalent", key=key)["ok"]
-        settle(ui, {**was, "main": (not down, not down, down)}, f"⌘⇧{key} with the main {win} key: the main floors, no L1 moved")
-    print(f"ok  ⌘⇧T / ⌘⇧G from the keyboard (the app active, each window key in turn): L1 {a}'s Center and Basement switch its own"
-          " floors, the main Center and Basement the main ones")
+    walk(by_keys, "keyboard:")
+    print(f"ok  ⌘⇧T / ⌘⇧G from the keyboard (the app active, each window key in turn): L1 {a}'s and the main window's own floors")
 
 
 def queue_to_basement(ui, a):
@@ -280,10 +308,15 @@ def chief_console(ui, target, keys):
     assert r["ok"], r
 
 
-def palette_jump(ui, target, button, scope, text, hit, command=False):
-    """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
+def open_palette(ui, target, button):
+    """⌘J by a real click on `target`'s `button`."""
     assert ui.native_click(target, button)["ok"]
     wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over {target}")
+
+
+def palette_jump(ui, target, button, scope, text, hit, command=False):
+    """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
+    open_palette(ui, target, button)
     for _ in range(5):  # Tab steps all → tab → ws → host → action
         if ui.action("paletteState")["scope"] == scope:
             break
@@ -450,6 +483,11 @@ def chat_pane(ui, a, shots):
     assert not chats()[0]["out"] and chats()[0]["inPane"], ("the main chat popped out too", chats()[0])
     r = ui.screenshot(shots / "l1-chat-out.png", window=f"l1:{a}:chat")
     assert r["ok"], r
+    was = floors_seen(ui)
+    for key, down in (("T", True), ("T", False), ("T", True), ("G", False)):  # ⌘⇧T / ⌘⇧G in its popped-out chat: L1's own floors (issue 450)
+        r = ui.action("menuItem", text=MENU[key], window=f"l1:{a}:chat")
+        assert r["ok"] and r["enabled"], r
+        settle(ui, {**was, a: (not down, down)}, f"⌘⇧{key} in L1 {a}'s chat window: its own floors")
     assert ui.action("openProjects", window=f"l1:{a}:chat", here=False)["ok"]  # ⌘⇧N from its popped-out chat: L1's own dialog
     wait(lambda: ui.eval(f"l1:{a}", "Boolean(document.querySelector('#pp form'))").get("result"), what=f"Open projects in L1 {a} from its chat window")
     assert not ui.eval("dashboard", "Boolean(document.querySelector('#pp form'))").get("result"), "the main window opened the dialog"

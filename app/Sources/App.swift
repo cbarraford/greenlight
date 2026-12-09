@@ -2338,11 +2338,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         default: break
         }
     }
-    @objc func appToggleTerm() { toggleTerm(in: NSApp.keyWindow) }
-    /// ⌘⇧T in window `k`: a second Center or its Basement switches that window's floors (issue 450); anywhere else, the main window's.
+    @objc func appToggleTerm() { toggleTerm(in: keyCenterWindow) }
+    /// ⌘⇧T in window `k`: a second Center, its popped-out chat or its Basement switches that Center's floors (issue 450); anywhere
+    /// else, the main window's.
     func toggleTerm(in k: NSWindow?) {
         if let l = l1(of: k) { return l1Down(l, to: nil) }
         if let l = basementOwner(termWins.first { $0.value === k }?.key) { return l1Up(l) }
+        if let l = centerL1(k) { return l.down ? l1Up(l) : l1Down(l, to: nil) }  // its popped-out chat: its floors as it left them
         toggleTerm()
     }
     let paletteModel = PaletteModel()
@@ -2616,8 +2618,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return liveVoice.on
     }
     @objc func appToggleChat() { toggleChat(in: centerL1(keyCenterWindow), active: NSApp.isActive) }  // the chat of the Center you're in
-    /// The window a menu key acts in: the key one, or the one the palette opened over while the palette has the keys.
-    var keyCenterWindow: NSWindow? { NSApp.keyWindow.flatMap { $0 === palettePanel ? paletteReturnWindow : $0 } }
+    /// The window a menu key acts in: the key one (--uitest's menuItem: the one it names), or the one the palette opened over while
+    /// the palette has the keys.
+    var keyCenterWindow: NSWindow? { (uitestKeyWindow ?? NSApp.keyWindow).flatMap { $0 === palettePanel ? paletteReturnWindow : $0 } }
     /// The second Greenlight Center window `k` is, or whose chat `k` is (popped out); nil for any other window.
     func centerL1(_ k: NSWindow?) -> L1? { k.flatMap { k in l1s.values.first { $0.w === k || $0.chatWin === k } } }
     /// l: an L1's chat; nil: the main one's. active: the app's in front (a click on a page's toggle is in it), else a shown chat stays.
@@ -2845,6 +2848,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         var chatHidden: Bool { didSet { ud.set(chatHidden, forKey: App.L1.hiddenKey(id)) } }
         static func hiddenKey(_ id: Int) -> String { "chatPaneHidden-\(id)" }
         var tid: Int?  // its own Basement's terminal window id (issue 450), once a trip down has made it
+        var down = false  // its Basement is the floor that's up (l1Down / l1Up), for ⌘⇧T in its popped-out chat: in full screen both are on screen
         init(_ id: Int, _ w: NSWindow, _ web: WKWebView, _ c: Core, _ only: [String]?) {
             self.id = id; self.w = w; self.web = web; self.c = c; self.only = only
             chatHidden = ud.bool(forKey: App.L1.hiddenKey(id))
@@ -3027,6 +3031,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.minSize = l.w.minSize  // one size for both floors, as the main window's
         return (w, tid)
     }
+    /// The second Center whose Basement or popped-out chat window `k` is, or `k` itself: its floors are the ones ⌘⇧T / ⌘⇧G switch.
+    func l1Owning(_ k: NSWindow?) -> L1? { basementOwner(termWins.first { $0.value === k }?.key) ?? centerL1(k) }
     /// The second Center whose Basement terminal window `wid` is, if it is one.
     func basementOwner(_ wid: Int?) -> L1? { wid.flatMap { t in l1s.values.first { $0.tid == t } } }
     /// Down from a second Center to its own Basement, which takes its frame while it steps aside: on floor `f` (nil: as it was), on `ws`
@@ -3034,6 +3040,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// on (as followDown: never a new tab). A page still loading gets the floor and the workspace in its ready handler.
     func l1Down(_ l: L1, to f: String? = "basement", ws: (path: String, resume: [String: String])? = nil, follow: Bool = true) {
         let (w, tid) = l1Basement(l, floor: f), web = w.contentView as? WKWebView
+        l.down = true
         if let f { pendingFloor[tid] = f }
         if let ws { pendingTermLaunch[tid] = ws }
         // 2: restored. Before that (its script runs before its ready) the floor stays pending, or ready would open the default over it
@@ -3052,6 +3059,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Up from a second Center's Basement to that Center, which takes its frame and rings the workspace of the tab you were on (followUp).
     func l1Up(_ l: L1) {
+        l.down = false
         guard let t = l.tid, let w = termWins[t], w.isVisible else { return presentWindow(l.w) }  // already up
         followUp(w.contentView as? WKWebView, into: l.web)
         hand(l.w, from: w); stepAside(w)
@@ -4209,7 +4217,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let sh = fsShare, sh.guest === w else { return false }
         hideFloaters()
         if (sh.host === window || sh.host === termWindow) && sh.host.styleMask.contains(.fullScreen) { fsClosing = true; sh.host.toggleFullScreen(nil) }
-        else { leaveShare(); stepAside(w) }
+        else { leaveShare(); stepAside(w); if let l = l1Owning(w) { l.down = w === l.w } }  // a second Center's floor that's left on screen
         return true
     }
     /// A share's window closing for good (an L1, a New window), or the app quitting: the guest back to a normal window.
@@ -4238,9 +4246,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         fluid.callJS("window.mc && mc.queue", [away])
     }
     var lastQueue = Date.distantPast
-    @objc func appGoUp() { goUp(in: NSApp.keyWindow) }
-    /// ⌘⇧G in window `k`: a second Center's Basement goes up to that Center (issue 450); anywhere else, the main window's.
-    func goUp(in k: NSWindow?) { if let l = basementOwner(termWins.first { $0.value === k }?.key) { l1Up(l) } else { goUp() } }
+    @objc func appGoUp() { goUp(in: keyCenterWindow) }
+    /// ⌘⇧G in window `k`: a second Center's Basement or popped-out chat goes up to that Center; in that Center, it stays up (issue
+    /// 450). Anywhere else, the main window's.
+    func goUp(in k: NSWindow?) { if let l = l1Owning(k) { l1Up(l) } else { goUp() } }
     /// Up to Center, the tab you were on ringed there (followUp). `from`: the terminal page asking (default: the main window's).
     func goUp(from web: WKWebView? = nil) {
         if let l = basementOwner(termId(web)) { return l1Up(l) }  // a second Center's Basement: up to that Center (issue 450)
