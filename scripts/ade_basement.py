@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from _gl import state_io, tmux_screen
 import external
 import harness
 import last_agent
@@ -35,7 +36,7 @@ STARTS = HOME / "work-starts.json"  # {pane key: ms}: when each pane's agent tha
 RUN_STARTS = HOME / "run-starts.json"  # {pane key: {start, active, state}}: active run clock across pauses/flickers
 RUN_IDLE_GRACE_MS = 30_000  # brief done flickers (< 30 s) keep the same run elapsed clock
 FRESH_ACTIVITY_MS = 60_000  # ignore stale window_activity older than this when starting a new run
-SEP = "\t"
+SEP = tmux_screen.SEP
 EXTERNAL_BUSY_S = 30  # an outside agent whose terminal printed within this is at work: a spinner redraws every second (Linux
 # keeps the time to 8 s). Short, so an idle session's occasional redraw shows as working no longer than this
 NAME = "native"
@@ -555,10 +556,7 @@ def _sync_starts(before, working):
 
 
 def _save_repos(repos):
-    REPOS.parent.mkdir(parents=True, exist_ok=True)
-    tmp = REPOS.with_name(f".{REPOS.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(repos, indent=1))
-    os.replace(tmp, REPOS)
+    state_io.write_json_atomic(REPOS, repos, indent=1)
 
 
 def remember(repo):

@@ -128,12 +128,12 @@ def check(proj, mr):
 def open_mrs(proj, prefix):
     p = greenlight.pid(proj)
     if prefix:
-        mrs: dict = {}
+        seen_mrs: dict = {}
         for s in greenlight.gl_all(f"projects/{p}/milestones?state=active"):
             if s["title"].startswith(prefix):
                 for m in greenlight.gl_all(f"projects/{p}/milestones/{s['id']}/merge_requests"):
-                    mrs.setdefault(m["iid"], m)
-        mrs = list(mrs.values())
+                    seen_mrs.setdefault(m["iid"], m)
+        mrs = list(seen_mrs.values())
     else:
         mrs = greenlight.gl_all(f"projects/{p}/merge_requests?state=opened")
     pid_num = greenlight.gl(f"projects/{p}")["id"]

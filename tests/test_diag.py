@@ -316,8 +316,8 @@ def test_crash_reports_bundle_and_report_flow(diag_env, monkeypatch):
         r = diag.report("Crash on scan", "It crashed.", execute=True)
     assert r["filed"] is False and r["url"].startswith(f"https://github.com/{diag.REPO}/issues/new?"), r
 
-    # the check fails closed: if audit can't load, nothing is exported
-    monkeypatch.setitem(sys.modules, "audit", None)
+    # the check fails closed: if the privacy patterns module can't load, nothing is exported
+    monkeypatch.setitem(sys.modules, "_gl.redaction", None)
     n = len(list((diag_env / "diag").glob("bundle-*")))
     for fn in (lambda: diag.bundle(0), lambda: diag.report("t", "x")):
         with pytest.raises(ImportError):

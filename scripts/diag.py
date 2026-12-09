@@ -755,9 +755,9 @@ def strings(o):
 
 def gate():
     """The export check: text -> the kind of thing it leaks, or None. Raises when it can't be built, so nothing exports."""
-    import audit  # stdlib-only at import; late so writing events never needs it
+    import _gl.redaction as redaction  # stdlib-only leaf; late so writing events never needs it
     lrx = leak(strict=True)
-    res = [*audit.SECRET_RES, *audit.PERSONAL_RES] + ([(lrx, "a private term")] if lrx else [])
+    res = [*redaction.SECRET_RES, *redaction.PERSONAL_RES] + ([(lrx, "a private term")] if lrx else [])
     return lambda text: next((why for rx, why in res if rx.search(text)), None)
 
 

@@ -410,7 +410,8 @@ def whoami():
         except Exception:  # noqa: BLE001 - not installed or not logged in: try the next
             continue
         _ensure_state_dir()
-        f.write_text(json.dumps({"me": me}))
+        from _gl import state_io  # noqa: PLC0415
+        state_io.write_json_atomic(f, {"me": me})
         return me
     return ""
 
@@ -2295,8 +2296,8 @@ def said(ws, mr):
     "Merge !N: <title>" goals copy in. A title like "hold inbounds on ..." is never an instruction.
     If the title was edited since, the old copy stays in, so it can still ask me (never merge by mistake)."""
     title = (mr.get("title") or "").strip()
-    texts = dict.fromkeys(t for t in ((ws.get("comment", ""),) if ws.get("_goal_backfill") else
-                                      (ws.get("goal", ""), ws.get("comment", ""))) if t)
+    texts = list(dict.fromkeys(t for t in ((ws.get("comment", ""),) if ws.get("_goal_backfill") else
+                                           (ws.get("goal", ""), ws.get("comment", ""))) if t))
     # An edited title can absorb an explicit hold from an older goal. Keep the
     # hold in that ambiguous case; a false hold is safer than an automatic merge.
     if title and not re.search(r"(?:\(|[—–-]\s*)\s*(?:hold|do ?n[o'’]t merge)\b", title, re.I):
@@ -2944,7 +2945,9 @@ def agent_overlay(ws, terminals):
     """Agent-owned work is only actionable if no agent is already on it, and the agent is alive. The terminal says
     which: logged out, out of usage, looping, a draft left in the box, or a stale "waiting" (a background task's
     or a restored session's alert, while the screen shows it working or done)."""
-    nxt, ag, seen = ws["next"], ws["agent"], False  # False: not read yet
+    nxt, ag = ws["next"], ws["agent"]
+    seen: dict | None = None
+    screen_checked = False
     if ag.get("state") == "done" and (q := reply_ask(ag)):  # its turn ended on a question for you: it waits as a prompt would
         reply_asking(ag, q)
         nxt.update(owner="me", action=waiting_action(ag))  # nothing dispatches over it: the next worker wouldn't know what was asked
@@ -2967,7 +2970,7 @@ def agent_overlay(ws, terminals):
                                                "it exits (then take it over in the Basement)")
         return
     if ag["state"] == "waiting":
-        seen = screen(ws, terminals)
+        seen, screen_checked = screen(ws, terminals), True
         if seen and seen["prob"] >= SURE and seen["state"] == "working":  # still at it: nobody acts on the workspace meanwhile
             ag["state"] = "working"
             remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
@@ -2990,7 +2993,8 @@ def agent_overlay(ws, terminals):
             remember_ask(ws.get("id"), prompt_text(ag))  # a proven prompt only: `last` may be its final reply
             return
     if nxt["owner"] == "greenlight" and ag["state"] == "working":
-        seen = screen(ws, terminals) if seen is False else seen
+        if not screen_checked:
+            seen, screen_checked = screen(ws, terminals), True
         if seen and seen["prob"] >= SURE and seen["state"] in ("logged_out", "rate_limited", "unsent_draft", "waiting_for_user", "stuck_looping"):
             ag["state"] = "waiting" if isinstance(seen, dict) and seen.get("state") == "waiting_for_user" else "done"  # a prompt is never done
             asks = f": {prompt_text(ag)[:300]}" if ag.get("asking") else ""
@@ -3010,7 +3014,8 @@ def agent_overlay(ws, terminals):
             nxt["owner"] = "working"  # a mechanical step cannot run while an agent is editing
         return
     if nxt["owner"] == "greenlight" and ag["state"] == "done":  # Orca says done when a turn ends on running background shells
-        seen = screen(ws, terminals) if seen is False else seen
+        if not screen_checked:
+            seen, screen_checked = screen(ws, terminals), True
         if isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "working":  # no merge or mark-ready under it, and its card shows
             ag["state"] = nxt["owner"] = "working"
         elif isinstance(seen, dict) and seen["prob"] >= SURE and seen["state"] == "waiting_for_user":  # nor over its question
@@ -3021,7 +3026,8 @@ def agent_overlay(ws, terminals):
     if nxt["owner"] != "agent":
         return
     if ag["state"] == "working":
-        seen = screen(ws, terminals) if seen is False else seen
+        if not screen_checked:
+            seen, screen_checked = screen(ws, terminals), True
         if (isinstance(seen, dict) and seen["state"] == "finished" and seen.get("idle_prompt")
                 and (seen["prob"] >= SURE or seen.get("idle_complete")) and not ag.get("shells")):
             ag["state"] = "done"
@@ -3030,7 +3036,8 @@ def agent_overlay(ws, terminals):
             if isinstance(seen, dict) and seen.get("prob", 0) >= SURE and seen.get("state") == "working":  # the screen, not Orca's flag, proves it
                 remember_ask(ws.get("id"), None)  # at work again: whatever it asked was answered
             return
-    seen = screen(ws, terminals) if seen is False else seen
+    if not screen_checked:
+        seen, screen_checked = screen(ws, terminals), True
     if not seen or seen["prob"] < SURE:
         return
     h = ag["terminal"]

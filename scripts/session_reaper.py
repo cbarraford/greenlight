@@ -39,6 +39,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade  # noqa: E402
+from _gl import tmux_screen as _tmux_screen
 import ade_basement  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
@@ -78,12 +79,11 @@ TIMING_FOOTER_RE = re.compile(
     re.I,
 )
 OPENCODE_MODE_RE = re.compile(r"^┃\s*(?:Build|Plan)\s*(?:·|\s{2,})\S+", re.I)
-SEP = ade_basement.SEP
+SEP = _tmux_screen.SEP
 _UNSET_LISTENERS: Any = object()
 
 
-def _to_int(s: str) -> int:
-    return int(s) if s.isdigit() else 0
+_to_int = _tmux_screen.to_int
 
 
 def _pos_mins(val: Any, default: float | None) -> float | None:
@@ -111,28 +111,10 @@ def opts(config: dict[str, Any] | None = None) -> dict[str, Any]:
     return out
 
 
-def is_trashed_cwd(cwd: str) -> bool:
-    """True when a pane's working directory was moved into Worktrunk's trash."""
-    return bool(cwd) and "/.git/wt/trash/" in (cwd.rstrip("/") + "/")
-
-
-def deleted_cwd(cwd: str) -> bool:
-    """True when a pane's working directory was unlinked or moved into Worktrunk's trash."""
-    return bool(cwd) and (cwd.endswith(" (deleted)") or is_trashed_cwd(cwd))
-
-
-def _clean_cwd_for_owner(cwd: str) -> str:
-    """Strip a trailing ' (deleted)' suffix so a deleted subdir inside a live worktree still resolves its owner."""
-    return cwd[: -len(" (deleted)")] if cwd.endswith(" (deleted)") else cwd
-
-
-def is_orphan_cwd(cwd: str, owner: str | None = None) -> bool:
-    """True when a pane's cwd is trashed or missing on disk outside any live worktree."""
-    if is_trashed_cwd(cwd):
-        return True
-    if owner and os.path.isdir(owner):
-        return False
-    return deleted_cwd(cwd) or (bool(cwd) and not os.path.isdir(cwd))
+is_trashed_cwd = _tmux_screen.is_trashed_cwd
+deleted_cwd = _tmux_screen.deleted_cwd
+_clean_cwd_for_owner = _tmux_screen.clean_cwd_for_owner
+is_orphan_cwd = _tmux_screen.is_orphan_cwd
 
 
 def list_panes() -> list[dict[str, Any]]:

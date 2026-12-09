@@ -23,13 +23,13 @@ The contract (what core code may ask of a backend; rows are in Orca's worktree/t
 
 Stdlib only; no greenlight import at module level (greenlight imports this; ade_orca imports greenlight lazily).
 """
-import fcntl
 import importlib
 import json
 import os
 from pathlib import Path
 
 import ade_common
+from _gl import state_io
 
 DEFAULT = "native"
 ALIASES = {"basement": "native"}
@@ -79,15 +79,12 @@ def _migrate_config():
     """Persist the native selection without changing any other user settings."""
     f = _home() / "config.json"
     try:
-        with open(f.with_suffix(".lock"), "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with state_io.file_lock(f.with_suffix(".lock")):
             cfg = json.loads(f.read_text())
             if isinstance(cfg, dict) and canonical(cfg.get("ade")) in LEGACY:
                 cfg["ade"] = DEFAULT
                 cfg["ade_set_because"] = "live ADE backends retired; import remains available"
-                tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(cfg, indent=1))
-                os.replace(tmp, f)
+                state_io.write_json_atomic(f, cfg, indent=1)
     except (OSError, ValueError):
         pass
 
@@ -105,14 +102,10 @@ def settle():
     f = home / "config.json"
     why = "Worktrunk workspaces with Greenlight agent sessions"
     try:
-        home.mkdir(parents=True, exist_ok=True)
-        with open(f.with_suffix(".lock"), "w") as lock:  # decide.set_conf's lock: one writer at a time
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with state_io.file_lock(f.with_suffix(".lock")):  # decide.set_conf's lock: one writer at a time
             cfg = json.loads(f.read_text()) if f.exists() else {}
             if isinstance(cfg, dict) and not cfg.get("ade"):  # absent only: a typo stays the user's to fix
-                tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps({**cfg, "ade": n, "ade_set_because": why}, indent=1))
-                os.replace(tmp, f)
+                state_io.write_json_atomic(f, {**cfg, "ade": n, "ade_set_because": why}, indent=1)
     except (OSError, ValueError):
         pass  # can't write it (or not settings we can add to): the same answer next time, from the same facts
     return n

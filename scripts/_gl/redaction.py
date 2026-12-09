@@ -1,0 +1,69 @@
+"""Deterministic secret & PII redaction patterns shared by `audit.py` and `diag.py`.
+
+Stdlib-only leaf module (Tier 0): must not import any sibling `scripts/*.py` module.
+"""
+from __future__ import annotations
+
+import re
+
+# A credential shape in outbound text blocks whatever the model says. Kept tight: a false hit stops an unattended run.
+SECRET_RES = [
+    (re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"), "a private key"),
+    (re.compile(r"(?i)\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/-]{20,}={0,2}\b"), "a bearer credential"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "a JWT credential"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b"), "a GitHub token"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"), "a GitLab token"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "an AWS access key"),
+    (re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}\b"), "an API secret key"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{20,}\b"), "a Slack token"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "a Google API key"),
+    (
+        re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?|https?)://[^\s/@:'\"?]+:[^\s/@'\"?#]+@[^\s/'\"?#]+"),
+        "a credentialed connection URL",
+    ),
+    (
+        re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*['\"][^'\"\s]{12,}['\"]"),
+        "a hard-coded credential",
+    ),
+]
+PRIVATE_KEY_BLOCK_RE = re.compile(r"-----BEGIN (?P<label>(?:[A-Z ]+ )?PRIVATE KEY)-----.*?-----END (?P=label)-----", re.S)
+PRIVATE_KEY_OPEN_RE = re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----.*", re.S)
+
+# Complete values that are published examples. Substrings such as "test" inside an otherwise valid token are NOT safe.
+EXAMPLE_VALUES = {"AKIAIOSFODNN7EXAMPLE", 'password = "test-password-123"'}
+
+EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
+PHONE_RE = re.compile(r"(?<!\w)(?:\+?1[-. ]?)?(?:\([2-9]\d{2}\)|[2-9]\d{2})[-. ]?[2-9]\d{2}[-. ]?\d{4}\b")
+PHONE_GATE_RE = re.compile(
+    r"(?<![\w.])(?<!\d:)(?:\+?1[-. ]?)?(?:\([2-9]\d{2}\)|[2-9]\d{2})[-. ]?[2-9]\d{2}[-. ]?\d{4}\b(?![.:]\d)"
+)
+HOME_RE = re.compile(r"(/(?:home|Users)/|[A-Za-z]:\\+Users\\+)[^/\\\s]+", re.I)
+PERSONAL_RES = ((EMAIL_RE, "an email address"), (PHONE_RE, "a phone number"), (HOME_RE, "a home-directory username"))
+GATE_PERSONAL_RES = ((EMAIL_RE, "an email address"), (PHONE_GATE_RE, "a phone number"), (HOME_RE, "a home-directory username"))
+PUBLIC_EMAIL_DOMAINS = {"example.com", "example.net", "example.org"}
+ROLE_LOCALS = {"noreply", "no-reply", "donotreply", "do-not-reply", "devs"}
+
+
+def public_email(addr: str) -> bool:
+    """True for an address that isn't anyone's personal data: a documentation domain or role/team address."""
+    local, _, domain = addr.rpartition("@")
+    return domain.lower() in PUBLIC_EMAIL_DOMAINS or local.lower() in ROLE_LOCALS
+
+
+def unclosed_private_key(text: str | None) -> bool:
+    return bool(PRIVATE_KEY_OPEN_RE.search(PRIVATE_KEY_BLOCK_RE.sub("", text or "")))
+
+
+def redact_secrets(text: str) -> str:
+    text = PRIVATE_KEY_BLOCK_RE.sub("[private key redacted]", text)
+    text = PRIVATE_KEY_OPEN_RE.sub("[private key redacted]", text)
+    for rx, _ in SECRET_RES:
+        text = rx.sub(lambda m: m[0][:4] + "…" if len(m[0]) > 8 else "…", text)
+    return text
+
+
+def redact_diff_pii(text: str) -> str:
+    """Preserve diff structure for semantic checks without sending personal data in full-diff context."""
+    text = EMAIL_RE.sub(lambda m: m[0] if public_email(m[0]) else "[email redacted]", text)
+    text = PHONE_RE.sub("[phone redacted]", text)
+    return HOME_RE.sub(r"\1[username redacted]", text)

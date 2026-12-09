@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import html
 import json
@@ -36,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gl import apple_common, state_io  # noqa: E402
 import diag  # noqa: E402
 
 DEFAULT_DEVICE = "iPhone 16"
@@ -134,51 +134,28 @@ def _load_json(path: Path, default: Any) -> Any:
 
 
 def _save_json_atomic(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    os.replace(tmp, path)
+    state_io.write_json_atomic(path, data, indent=2, trailing_newline=True)
+
+
+_STORE = apple_common.WorkspaceStore(lambda: ios_root())
 
 
 @contextlib.contextmanager
 def _state_lock():
-    f = ios_root() / "workspaces.lock"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    with f.open("a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with _STORE.lock():
+        yield
 
 
 def load_workspaces() -> dict[str, dict[str, Any]]:
-    raw = _load_json(state_file(), {})
-    return raw if isinstance(raw, dict) else {}
+    return _STORE.load()
 
 
 def save_workspace_record(ws_path: str | Path, updates: dict[str, Any]) -> dict[str, Any]:
-    key = canonical_ws_path(ws_path)
-    with _state_lock():
-        data = load_workspaces()
-        rec = dict(data.get(key) or {})
-        rec.update(updates)
-        rec.setdefault("path", key)
-        rec.setdefault("slug", workspace_slug(key))
-        rec["updated_at"] = int(time.time())
-        data[key] = rec
-        _save_json_atomic(state_file(), data)
-        return rec
+    return _STORE.save_record(ws_path, updates)
 
 
 def drop_workspace_record(ws_path: str | Path) -> dict[str, Any] | None:
-    key = canonical_ws_path(ws_path)
-    with _state_lock():
-        data = load_workspaces()
-        rec = data.pop(key, None)
-        if rec is not None:
-            _save_json_atomic(state_file(), data)
-        return rec
+    return _STORE.drop_record(ws_path)
 
 
 def workspace_env(ws_path: str | Path) -> dict[str, str]:

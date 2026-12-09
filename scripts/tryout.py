@@ -41,6 +41,7 @@ from typing import Any
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gl import ssh_util, state_io  # noqa: E402
 import diag  # noqa: E402
 import lifestage  # noqa: E402
 import verify_grade  # noqa: E402
@@ -188,99 +189,45 @@ def _ssh_dir() -> Path:
 
 
 def _control_path(host: str) -> Path:
-    digest = hashlib.sha1(host.encode()).hexdigest()[:12]
-    return _ssh_dir() / f"tryout-{digest}.sock"
+    return ssh_util.control_path(_ssh_dir(), "tryout", host)
 
 
 def _ssh_base(host: str) -> list[str]:
     h = validate_host(host)
     if h == "local":
         raise ValueError("_ssh_base requires a remote host")
-    return [
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-        "-o", "ControlMaster=auto", "-o", "ControlPersist=120",
-        "-o", f"ControlPath={_control_path(h)}", "--", h,
-    ]
+    return ssh_util.ssh_base(h, control_sock=_control_path(h), context="tryout")
 
 
 def _ssh_run(host: str, remote_cmd: str, timeout: int = 300, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-    argv = [*_ssh_base(host), remote_cmd]
-    try:
-        return subprocess.run(argv, input=input_bytes, capture_output=True, timeout=timeout)
-    except FileNotFoundError:
-        return subprocess.CompletedProcess(argv, 127, b"", b"ssh: command not found")
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, b"", f"ssh timed out after {timeout}s".encode())
+    h = validate_host(host)
+    if h == "local":
+        raise ValueError("_ssh_base requires a remote host")
+    return ssh_util.ssh_run(h, remote_cmd, control_sock=_control_path(h), timeout=timeout, input_bytes=input_bytes, context="tryout")
 
 
 def _remote_shell_path(expr: str) -> str:
-    if expr == "~":
-        return '"$HOME"'
-    if expr.startswith("~/"):
-        return '"$HOME"/' + shlex.quote(expr[2:])
-    return shlex.quote(expr)
+    return ssh_util.remote_shell_path(expr)
 
 
 # ---- Atomic slot locking (queues concurrent jobs on an 8 GB Mac mini) ----
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return state_io.pid_alive(pid)
 
 
 @contextlib.contextmanager
 def acquire_slot(lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: int = DEFAULT_SLOT_WAIT_SECS, label: str = ""):
     """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically."""
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(1, wait_secs)
-    held: Path | None = None
-    while held is None:
-        for slot in range(1, max(1, max_slots) + 1):
-            d = lock_dir / f"slot-{slot}.lock"
-            try:
-                d.mkdir()
-                (d / "meta.json").write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": label[:80]}))
-                held = d
-                break
-            except FileExistsError:
-                _reclaim_if_dead(d)
-        if held is not None:
-            break
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"all {max_slots} tryout slot(s) busy in {lock_dir} after {wait_secs}s")
-        time.sleep(2.0)
     try:
-        yield held
-    finally:
-        shutil.rmtree(held, ignore_errors=True)
+        with state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label) as held:
+            yield held
+    except TimeoutError as e:
+        raise TimeoutError(f"all {max_slots} tryout slot(s) busy in {lock_dir} after {wait_secs}s") from e
 
 
 def _reclaim_if_dead(slot_dir: Path) -> bool:
-    meta = slot_dir / "meta.json"
-    try:
-        info = json.loads(meta.read_text()) if meta.exists() else {}
-        pid = int(info.get("pid") or 0)
-    except (OSError, ValueError):
-        pid = 0
-    if pid and not _pid_alive(pid):
-        shutil.rmtree(slot_dir, ignore_errors=True)
-        return True
-    # Also reclaim orphaned empty lock dir older than 30s (crashed between mkdir and meta write)
-    try:
-        if not meta.exists() and (time.time() - slot_dir.stat().st_mtime) > 30:
-            shutil.rmtree(slot_dir, ignore_errors=True)
-            return True
-    except OSError:
-        pass
-    return False
+    return state_io.reclaim_slot_if_dead(slot_dir)
 
 
 # ---- Local host inspection, GC, and gate execution ----
@@ -973,7 +920,7 @@ def exec_local(
         "telemetry": telemetry,
         "ts": int(time.time()),
     }
-    (out_dir / "bundle.json").write_text(json.dumps(bundle, indent=2))
+    state_io.write_json_atomic(out_dir / "bundle.json", bundle, indent=2)
     return bundle
 
 
@@ -1656,12 +1603,12 @@ def run_tryout(
         comps = _compute_base_comparisons(local_out, gl_home() / "verify" / "tryout" / "base-shots")
         if comps:
             bundle["comparisons"] = comps
-    (local_out / "bundle.json").write_text(json.dumps(bundle, indent=2))
+    state_io.write_json_atomic(local_out / "bundle.json", bundle, indent=2)
 
     grade_rep = None
     if do_grade or record_target:
         grade_rep = verify_grade.grade_bundle(bundle)
-        (local_out / "grade.json").write_text(json.dumps(grade_rep, indent=2))
+        state_io.write_json_atomic(local_out / "grade.json", grade_rep, indent=2)
         bundle["grade_report"] = grade_rep
     if record_target:
         bundle["recorded"] = _record_tryout_result(record_target, sha, tier, chosen_host, bundle, grade_rep, workspace=str(root))

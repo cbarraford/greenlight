@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+decide: Any
 try:
     import decide  # System One (scripts/decide.py)
 except ImportError:  # optional: when unavailable, the grammar decides alone
@@ -133,7 +134,7 @@ def ask(state, questions, deadline=DEADLINE):
         f = _pool.submit(_call)
         try:
             got = f.result(timeout=deadline) or {}
-            provider = next((a.get("provider") for a in got.values() if isinstance(a, dict) and a.get("provider")), "decide")
+            provider = str(next((a.get("provider") for a in got.values() if isinstance(a, dict) and a.get("provider")), "decide"))
         except cf.TimeoutError:
             provider = "timeout"
         except Exception as e:  # decide.py's own failure is never the user's: the grammar answers
@@ -477,7 +478,7 @@ def apply(o):
     requested_undo = o.get("undo")
     undo = (requested_undo if isinstance(requested_undo, str) and re.fullmatch(r"[0-9a-f]{12}", requested_undo)
             else uuid.uuid4().hex[:12]) if any(a["verb"] not in LAUNCH for a in acts) else None
-    record = {"at": time.time(), "text": said, "edits": []}
+    record: dict[str, Any] = {"at": time.time(), "text": said, "edits": []}
     journal_lock = threading.Lock()
     journal = DWIM / "undo" / f"{undo}.json" if undo else None
     if journal:
@@ -749,7 +750,7 @@ def card_diff(text, pucks, one):
         out = subprocess.run(["git", "-C", one["path"], "diff", "--numstat", f"origin/{base}"], capture_output=True, text=True, timeout=0.5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
-    files = []
+    files: list[dict[str, Any]] = []
     for line in out.splitlines():
         a, d, path = (line.split("\t", 2) + ["", ""])[:3]
         files.append({"path": path, "add": int(a) if a.isdigit() else 0, "del": int(d) if d.isdigit() else 0})

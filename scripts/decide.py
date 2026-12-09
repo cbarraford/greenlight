@@ -162,6 +162,7 @@ def norm_q(q):
 
 def local(q, why=None):
     """The uninformative answer: what a caller gets with no model, so its own rules decide."""
+    a: dict
     if q["type"] == "bool":
         a = {"value": False, "prob": 0.5}
     elif q["type"] == "choice":
