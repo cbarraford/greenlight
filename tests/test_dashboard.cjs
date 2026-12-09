@@ -1216,19 +1216,22 @@ test("full send: the row's return button gives it back; the app's answer keeps i
   await page.evaluate(s => { s.pucks[2].full_send = false; mc.update(s) }, fsSnap());  // plan-c out of full send in the snapshot too
   assert.deepEqual(await page.evaluate(() => ui.fsing), {});
 });
+// the app's merged snapshot (mergeSnapshots): greenlight's host's half first, then the Mac's, each with its own checkout of plan-c.
+// other: the host of another repo's plan-c in full send; mac: extra fields for the Mac's twin
+const twins = (srv, mac, other = "", macOver = {}) => {
+  const s = fsSnap(), c = s.pucks.pop(), now = Math.floor(Date.now() / 1000);
+  s.pucks.push({...c, _runHost: "devbox", full_send: srv, full_send_since: now - 600, mr: {iid: 441, ref: "#441", title: "Gamma"}},
+    {...c, _runHost: "local", path: "/mac/w/plan-c", full_send: mac, full_send_since: now - 57600, state: "working", step: "mr_open", ...macOver});
+  if (other) s.pucks.push({...c, _runHost: other, path: "/w/other/plan-c", project: "acme/other", full_send: true});  // another repo's plan-c: its own row
+  s.halves = [{host: "devbox", label: "devbox", ts: 1, scanned: 1}, {host: "local", label: "This Mac", ts: 1, scanned: 1}];
+  return s;
+};
 test("full send: a workspace on both hosts is one row; returning it gives back each host's twin, and it stays off until both agree", async page => {
-  const twins = (srv, mac, other = "") => {  // other: the host of another repo's plan-c in full send  // the app's merged snapshot: greenlight's host's half first, then the Mac's (mergeSnapshots)
-    const s = fsSnap(), c = s.pucks.pop(), now = Math.floor(Date.now() / 1000);
-    s.pucks.push({...c, _runHost: "devbox", full_send: srv, full_send_since: now - 600, mr: {iid: 441, ref: "#441", title: "Gamma"}},
-      {...c, _runHost: "local", path: "/mac/w/plan-c", full_send: mac, full_send_since: now - 57600, state: "working", step: "mr_open"});
-    if (other) s.pucks.push({...c, _runHost: other, path: "/w/other/plan-c", project: "acme/other", full_send: true});  // another repo's plan-c: its own row
-    s.halves = [{host: "devbox", label: "devbox", ts: 1, scanned: 1}, {host: "local", label: "This Mac", ts: 1, scanned: 1}];
-    return s;
-  };
-  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, twins(true, true, "devbox"));
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, twins(true, true));
+  assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 1, "the workspace on both hosts has a row per host");
+  await page.evaluate(s => mc.update(s), twins(true, true, "devbox"));
   assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 2, "another repo's same-named workspace was folded into the twin's row");
   await page.evaluate(s => mc.update(s), twins(true, true));
-  assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 1, "the workspace on both hosts has a row per host");
   assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row isn't greenlight's host's twin");
   assert.match(await page.textContent(".fshead"), /1 driving/);
   assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1", "the segment counts the twin twice");
@@ -1249,8 +1252,144 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   await page.click(".fsrow[data-fs='plan-c'] >> nth=0");
   await page.click("#fs-pret");
   assert.deepEqual((await posts(page, "fullsend")).slice(2), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}], "Return reached another repo's workspace");
+  assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 1, "the hold hid another repo's same-named row too");
   await page.evaluate(s => mc.update(s), twins(false, false, "local"));
   assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
+  assert.deepEqual(page._errs, []);
+});
+test("full send twins: one host's failed Return brings its twin back, another window holds only the twin that answered, a needs-you twin is the row, and Return on another repo's row reaches that repo", async page => {
+  const rows = () => page.locator(".fsrow[data-fs='plan-c']").count();
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, twins(true, true));
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  assert.equal(await rows(), 0);
+  // the Mac's off fails (its answer comes first: it runs here), then the server's lands: the Mac's twin is still Chief's
+  await page.evaluate(() => mc.fullsend({ok: false, name: "plan-c", host: "local", error: "ssh: timeout"}));
+  assert.equal(await rows(), 1, "the twin whose Return failed stayed hidden");
+  await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", host: "devbox", full_send: false, full_send_since: null}));
+  assert.equal(await rows(), 1, "the server's answer hid the Mac's twin again");
+  await page.evaluate(s => mc.update(s), twins(false, true));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "the flag never settles while the failed host's twin stays in full send");
+  assert.equal(await rows(), 1, "the Mac's twin, still in full send, left Full send");
+  // the other order: the server's off lands, then the Mac's fails, then a snapshot from before both: the server's twin stays held
+  await page.evaluate(s => mc.update(s), twins(true, true));
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  await page.evaluate(() => { mc.fullsend({ok: true, name: "plan-c", host: "devbox", full_send: false, full_send_since: null}); mc.fullsend({ok: false, name: "plan-c", host: "local", error: "ssh: timeout"}) });
+  await page.evaluate(s => { s.scanned = 2; mc.update(s) }, twins(true, true));  // stale, but not the last one again (that one isn't redrawn)
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {"plan-c": false}, "the Mac's failure dropped the server twin's hold");
+  assert.equal(await rows(), 1);
+  assert.doesNotMatch(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "a stale snapshot brought back the server's twin, which already went back");
+  await page.evaluate(s => mc.update(s), twins(false, true));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {});
+  // Return, then straight back to Full send from the board before the server answers: the Mac goes on, the server off
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, false));
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  await page.evaluate(() => { fullSend(["plan-c"], true); mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: true, full_send_since: 1}); mc.fullsend({ok: true, name: "plan-c", host: "devbox", full_send: false, full_send_since: null}) });
+  await page.evaluate(s => mc.update(s), twins(false, true));
+  assert.equal(await rows(), 1, "the Mac's twin went on but its row stays hidden: the server's off took its host into its hold");
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {});
+  // the same race, then a snapshot from before both answers: each host's twin is held at its own answer
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, false));
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  await page.evaluate(() => { fullSend(["plan-c"], true); mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: true, full_send_since: 1}); mc.fullsend({ok: true, name: "plan-c", host: "devbox", full_send: false, full_send_since: null}) });
+  await page.evaluate(s => { s.scanned = 2; mc.update(s) }, twins(true, false));
+  assert.equal(await rows(), 1, "a snapshot from before the Mac's on hid its twin");
+  assert.doesNotMatch(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "a snapshot from before the server's off brought its twin back");
+  await page.evaluate(s => mc.update(s), twins(false, true));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {});
+  // Return, then on before the answers; the Return's server off lands after the on's answer: the Mac's off, the server's on, the server's late off, then a snapshot from before them all
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, true));
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  await page.evaluate(() => { fullSend(["plan-c"], true); for (const [host, on] of [["local", false], ["devbox", true], ["devbox", false]]) mc.fullsend({ok: true, name: "plan-c", host, full_send: on, full_send_since: on ? 1 : null}) });
+  await page.evaluate(s => { s.scanned = 2; mc.update(s) }, twins(true, true));
+  assert.equal(await rows(), 0, "the server's answers dropped the Mac's off from the hold, and a stale snapshot brought its twin back");
+  await page.evaluate(s => mc.update(s), twins(false, false));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {});
+  // the same, but the on fails on the server, a host with no hold yet: the Mac's off stands
+  const raceFail = async (answers, why) => {
+    await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, true));
+    await page.click(".fsrow[data-fs='plan-c']");
+    await page.click("#fs-pret");
+    await page.evaluate(as => { fullSend(["plan-c"], true); for (const a of as) mc.fullsend({name: "plan-c", ...a}) }, answers);
+    await page.evaluate(s => { s.scanned = 2; mc.update(s) }, twins(true, true));
+    assert.equal(await rows(), 0, why);
+    await page.evaluate(s => mc.update(s), twins(false, false));
+    assert.deepEqual(await page.evaluate(() => ui.fsing), {});
+  };
+  const off = host => ({ok: true, host, full_send: false, full_send_since: null}), onFailed = host => ({ok: false, op: "on", host, error: "ssh: timeout"});
+  await raceFail([off("local"), onFailed("devbox"), off("devbox")], "the server's failed on dropped the Mac's off from the hold");
+  // and after both offs landed: the server already answered off, so its failed on leaves that hold be
+  await raceFail([off("devbox"), off("local"), onFailed("devbox")], "the server's failed on dropped its own earlier off");
+  // the Mac's off fails, and Return again before the server's off answers: the server's hold stays
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, true));
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  await page.evaluate(() => mc.fullsend({ok: false, op: "off", name: "plan-c", host: "local", error: "ssh: timeout"}));
+  const again = (await posts(page, "fullsend")).length;
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  assert.deepEqual((await posts(page, "fullsend")).slice(again).map(m => m.host), ["local"]);
+  await page.evaluate(a => mc.fullsend({name: "plan-c", ...a}), off("local"));
+  await page.evaluate(s => { s.scanned = 2; mc.update(s) }, twins(true, true));
+  assert.equal(await rows(), 0, "the second Return dropped the server's off, still out, from the hold");
+  await page.evaluate(s => mc.update(s), twins(false, false));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {});
+  // a twin held on (its on answered) but not yet in a snapshot: Return reaches its host too
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); fullSend(["plan-c"], true); mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: true, full_send_since: 1}) }, twins(true, false));
+  await page.evaluate(s => { s.scanned = 2; mc.update(s) }, twins(true, false));
+  const atHeld = (await posts(page, "fullsend")).length;
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  assert.deepEqual((await posts(page, "fullsend")).slice(atHeld).map(m => m.host), ["devbox", "local"], "Return skipped the Mac's twin, held on but not in a snapshot yet");
+  await page.evaluate(s => mc.update(s), twins(false, false));
+  // a host called like an Object key ("constructor"): its twin, not held, reads its own state, and the hold settles
+  const ctor = (srv, mac) => { const s = twins(srv, mac); for (const p of s.pucks) if (p._runHost === "devbox") p._runHost = "constructor"; return s };
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, ctor(false, true));
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: false, full_send_since: null}));
+  await page.evaluate(s => mc.update(s), ctor(false, false));
+  assert.equal(await rows(), 0, "a host called constructor read as in full send");
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "a host called constructor kept the hold from settling");
+  // another window: no Return of its own, only the app's broadcast of the server's answer
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); mc.fullsend({ok: true, name: "plan-c", host: "devbox", full_send: false, full_send_since: null}) }, twins(true, true));
+  assert.equal(await rows(), 1, "the server's answer hid the Mac's twin in a window that never asked");
+  await page.evaluate(s => mc.update(s), twins(false, true));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "the broadcast's flag never settles while the Mac's twin stays in full send");
+  // both answers broadcast, then a snapshot from before them: the row stays gone until both hosts' snapshots agree
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s); for (const host of ["devbox", "local"]) mc.fullsend({ok: true, name: "plan-c", host, full_send: false, full_send_since: null}) }, twins(true, true));
+  await page.evaluate(s => { s.scanned = 2; mc.update(s) }, twins(true, true));  // stale, but not the last one again (that one isn't redrawn)
+  assert.equal(await rows(), 0, "a snapshot from before the Mac's answer brought its twin back");
+  await page.evaluate(s => mc.update(s), twins(false, false));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {});
+  // the Mac's twin asks you, the server's works: the one row is the Mac's, and it counts
+  await page.evaluate(s => mc.update(s), twins(true, true, "", {state: "needs"}));
+  assert.equal(await rows(), 1);
+  assert.equal(await page.locator(".fsrow.asks[data-fs='plan-c']").count(), 1, "the row lost the Mac twin's needs-you");
+  assert.match(await page.getAttribute("#bar .seg button[data-view=fullsend]", "aria-label"), /1 driving, 1 needs you/, "the segment lost the Mac twin's needs-you");
+  // another repo's plan-c, second in the snapshot: its own Return reaches its own host, and the first row stays
+  const before = (await posts(page, "fullsend")).length;
+  await page.evaluate(s => mc.update(s), twins(true, false, "local"));
+  assert.equal(await rows(), 2);
+  await page.locator(".fsrow[data-fs='plan-c']").filter({hasNotText: "#441"}).locator(".fsret").click();  // acme/other's row
+  assert.deepEqual((await posts(page, "fullsend")).slice(before), [{cmd: "fullsend", op: "off", name: "plan-c", host: "local"}], "the second row's Return went to the first row's workspace");
+
+  assert.equal(await rows(), 1, "Return on one repo's row hid the other's");
+  assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row left is the wrong repo's");
+  // the workspace page's toggle returns the page's own workspace, even when the view lists only the other repo's plan-c
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; ui.paths = ["/w/other/plan-c"]; mc.update(s); openPage("plan-c") }, twins(true, false, "local"));
+  const atPage = (await posts(page, "fullsend")).length;
+  await page.click("#wp-fullsend");
+  assert.deepEqual((await posts(page, "fullsend")).slice(atPage), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}], "the page's toggle returned another repo's same-named workspace");
+  await page.evaluate(() => { ui.paths = null; closePage() });
+  // another repo's plan-c on the same host as the row's twin: Return holds only the twin
+  await page.evaluate(s => { ui.fsing = {}; ui.fsTwinOf = {}; mc.update(s) }, twins(true, true, "devbox"));
+  await page.locator(".fsrow[data-fs='plan-c']").filter({hasText: "#441"}).locator(".fsret").click();
+  assert.equal(await rows(), 1, "Return hid another repo's same-named workspace on the same host");
   assert.deepEqual(page._errs, []);
 });
 test("full send: a selected row shows its log, with times, models and how sure Chief was; the filters narrow it", async page => {

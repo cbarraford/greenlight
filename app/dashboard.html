@@ -1590,11 +1590,23 @@ function shown(){  // the workspaces in the picked project (all of them when non
 }
 const MINE = ["needs", "raised", "crashed"];  // the board's "needs attention": the title's count, the list's rows
 const fsNeeds = p => asking(p) || MINE.includes(p.state);  // a full-send workspace that waits on you: its agent asks, or Chief does (a ping lifts it to needs)
-function isFS(p){ return p.name in ui.fsing ? ui.fsing[p.name] : !!p.full_send }  // fsing: handed over (or back) here, not yet in a snapshot
 const fsTwin = p => `${p.project || p.repo || ""}\n${p.name}`;  // the same workspace on both hosts (the server's checkout and the Mac's): one row
-function fsPucks(){  // Chief's workspaces, each once: a twin keeps the first, which a merged snapshot orders greenlight's host first
-  const seen = new Set();
-  return ui.snap ? ui.snap.pucks.filter(p => inView(p) && isFS(p) && !(p.name in ui.acting) && !seen.has(fsTwin(p)) && seen.add(fsTwin(p))) : [];
+function fsHold(p){  // the full send this puck is held at until a snapshot agrees, or undefined. By name, or (fsTwinOf) only the row's twins, each host's own
+  if (!(p.name in ui.fsing)) return undefined;
+  const t = ui.fsTwinOf[p.name];
+  if (!t) return ui.fsing[p.name];
+  if (fsTwin(p) !== t.k) return undefined;
+  return !t.at || !p._runHost ? ui.fsing[p.name] : Object.hasOwn(t.at, p._runHost) ? t.at[p._runHost] : undefined;  // own keys only: a host may be called "constructor"
+}
+function isFS(p){ const v = fsHold(p); return v === undefined ? !!p.full_send : v }  // fsing: handed over (or back) here, not yet in a snapshot
+function fsPucks(){  // Chief's workspaces, each once: a twin keeps the first (a merged snapshot orders greenlight's host first), unless another twin needs you
+  const rows = new Map();
+  for (const p of ui.snap ? ui.snap.pucks : []) {
+    if (!inView(p) || !isFS(p) || p.name in ui.acting) continue;
+    const k = fsTwin(p), q = rows.get(k);
+    if (!q || fsNeeds(p) && !fsNeeds(q)) rows.set(k, p);  // a Map keeps the first twin's place
+  }
+  return [...rows.values()];
 }
 function isParked(p){ return p.name in ui.parking ? ui.parking[p.name] : !!p.hidden }  // parking: sent from the dock, not yet in a snapshot
 function matches(p){
@@ -2356,13 +2368,14 @@ function dur(secs){  // 45s, 4m, 1h 12m
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
-function fullSend(names, on){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees
+function fullSend(names, on, rows = []){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: the pucks clicked (a back's twins)
   for (const n of names) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
-    const row = on ? null : fsPucks().find(p => p.name === n), k = row ? fsTwin(row) : "";
-    const hosts = k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && p.full_send && p._runHost).map(p => p._runHost))] : [];
+    const row = on ? null : rows.find(p => p.name === n), k = row ? fsTwin(row) : "";
+    const hosts = k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];  // isFS: one held on, not yet in a snapshot, too
     ui.fsing[n] = on;
-    if (k) ui.fsTwinOf[n] = k; else delete ui.fsTwinOf[n];
+    const kept = ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold
+    if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, false]))} : null}; else delete ui.fsTwinOf[n];
     if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: "off", name: n, host});
     else post({cmd: "fullsend", op: on ? "on" : "off", name: n});
   }
@@ -2477,7 +2490,7 @@ function fsRow(p, primary){
     h("span", {class: "fsage", title: since ? `In full send for ${since}` : null}, since),
     h("div", {class: "fsact"}, fsGo(p, primary),
       h("button", {type: "button", id: "fsret-" + cssId(p.name), class: "btn ico fsret", "aria-label": `Return ${p.name} to the board`, title: "Return to the board",
-        onclick: e => { e.stopPropagation(); fullSend([p.name], false) }}, icon("undo", 16))));
+        onclick: e => { e.stopPropagation(); fullSend([p.name], false, [p]) }}, icon("undo", 16))));
 }
 function fsTip(name, open){ return `${name} · ${open ? "Hide" : "Show"} the log` }
 function fsLogToggle(e){  // in place, not a re-render: the button keeps the keys, and the log its scroll
@@ -2531,7 +2544,7 @@ function fsPanel(all){  // the selected workspace's log, or Chief's latest moves
   const tile = (k, v) => h("div", {class: "fstile"}, h("span", {class: "v"}, v), h("span", {class: "k"}, k));
   const f = Object.hasOwn(FS_FILTER, ui.fsFilter) ? ui.fsFilter : "all";
   return fsLog(`${p.name} log`, p.name, [h("span", {class: "muted", title: meta}, meta),
-      h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false)}, icon("undo", 14), "Return to the board"),
+      h("button", {type: "button", id: "fs-pret", class: "btn quiet sm", onclick: () => fullSend([p.name], false, [p])}, icon("undo", 14), "Return to the board"),
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; renderMain() }}, icon("close", 16))], [
     ask ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,
     asking(p) && !ui.answering ? h("section", {class: "needs fsans"}, answerBox(p, true)) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
@@ -2818,7 +2831,7 @@ function pageBar(p){
       tog("wp-steward", p.steward, "flag", "Steward", open ? (p.steward ? "Turn off steward mode" : "Watch this MR to merge") : "Steward watches an open MR to merge",
         () => post({cmd: "steward", op: p.steward ? "off" : "on", name: p.name}), !open && !p.steward),
       tog("wp-fullsend", isFS(p), "bolt", isFS(p) ? "In full send" : "Full send", isFS(p) ? "Return to the board: you drive it again" : "Full send: hand it to Chief to drive to merge",
-        () => fullSend([p.name], !isFS(p))),
+        () => fullSend([p.name], !isFS(p), [p])),
       p.auto_parked ? tog("wp-park", true, "pause", "Parked automatically", `${p.action || "It waits"}. It comes back on its own.`, null, true)
         : tog("wp-park", parked, "pause", parked ? "Parked" : "Park", parked ? "Unpark: greenlight works on it again" : "Park: greenlight leaves it alone, and it's hidden", () => park([p.name], !parked)),
       tog("wp-hold", held, "lock", held ? "Held" : "Hold", held ? "Release the hold: greenlight may merge it" : "Hold: greenlight never merges it",
@@ -5546,13 +5559,26 @@ window.mc = {
     if (!r || typeof r !== "object") return;
     const bad = r.ok === false || !!r.error;
     if (typeof r.name !== "string" || !r.name) { if (bad) note("Full send didn't change", String(r.error || "no reason given"), true); return }
-    if (bad) { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name]; note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return }
+    const t = ui.fsTwinOf[r.name];
+    if (bad) {  // one host failed: its twin is as it was (a Return's comes back as the row); the other hosts' holds stand
+      const at = t?.at, h = r.host;
+      const otherOp = !!(at && h && r.op && Object.hasOwn(at, h)) && at[h] !== (r.op === "on");  // that host's hold is the other op's (sent or answered since): it stands
+      if (!otherOp) {
+        if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
+        else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
+      }
+      note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return;
+    }
     const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
     if (p) {
       p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
       if (Array.isArray(r.activity)) p.activity = r.activity;
     }
     ui.fsing[r.name] = !!r.full_send;  // held until a snapshot agrees: one built before the change would put it back
+    if (p && r.host) {  // each host's twin held at its own answer: another window's, an on's (held by name until now), or one that turns around
+      if (!t) ui.fsTwinOf[r.name] = {k: fsTwin(p), at: {[r.host]: !!r.full_send}};
+      else if (t.at && fsTwin(p) === t.k) t.at[r.host] = !!r.full_send;
+    }
     if (!r.full_send && ui.fsSel === r.name) ui.fsSel = null;
     relift(); render();
   },
@@ -5621,9 +5647,9 @@ window.mc = {
       if (p.suggestion && (!sg || sg.sig !== p.sig || !sg.prompt)) { ui.sug[p.name] = {name: p.name, sig: p.sig, ...p.suggestion}; relabelCard(p.name) }
     }
     for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
-    for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. Twins: one in full send settles an on, none an off
-      const ps = snap.pucks.filter(x => x.name === n && (!ui.fsTwinOf[n] || fsTwin(x) === ui.fsTwinOf[n])), any = ps.some(x => x.full_send);
-      if (!ps.length || ui.fsing[n] === any) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
+    for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. By name, one in full send settles an on and none an off; per host, each twin its own
+      const ps = snap.pucks.filter(x => x.name === n && fsHold(x) !== undefined), at = ui.fsTwinOf[n]?.at;
+      if (!ps.length || (at ? ps.every(x => !!x.full_send === fsHold(x)) : ui.fsing[n] === ps.some(x => x.full_send))) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
     }
     if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
       ui.rescan = 0;
