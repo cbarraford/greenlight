@@ -1431,8 +1431,8 @@ final class RulesStore: ObservableObject {
     @Published var intro = ""
     @Published var source = ""
     @Published var builtins = [String: String]()
-    var loadedDoc = [String: Any]()  // the parts this page loaded as their base's (tracks_base), as loaded: a save sends them back, so
-                                     // one you never touched keeps following its base (dash.py lifecycle-set)
+    var loadedDoc = [String: Any]()  // the parts this page loaded as their base's (tracks_base), as loaded, and that base's kind (src):
+                                     // a save sends them back, so one you never touched keeps following its base (dash.py lifecycle-set)
     @Published var instructions = ""
     @Published var chatAllow = [String]()  // the rules Chief's Always allow kept (chat-allow.json, chief_perms)
     @Published var notes = [(name: String, text: String)]()
@@ -1750,7 +1750,10 @@ final class RulesStore: ObservableObject {
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
             builtins = j["builtins"] as? [String: String] ?? [:]
             let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
-            loadedDoc = lifecycleDoc().merging(["options": served]) { $1 }.filter { tracks.contains($0.key) }  // the host's, not a pick in flight
+            var shown = lifecycleDoc()
+            shown["options"] = served  // the host's, not a host pick in flight
+            loadedDoc = shown.filter { tracks.contains($0.key) }
+            loadedDoc["src"] = j["tracks_src"] as? String  // their base's kind: a save drops them only over the same kind
         }
         if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
     }

@@ -888,14 +888,16 @@ SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.
 
 def lifecycle_doc(project):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
-    tracks_base, follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may
-    set `Owner:` / `Phase:`. tracks_base: the parts that are their base's, not yours (all of a lifecycle that isn't your copy;
-    of your copy, each still equal to its stamp). follows_base: those of them taken from its base ({file, source}) instead,
-    because it changed since (saved: your file's own text of each)."""
+    tracks_base, tracks_src, follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``,
+    and may set `Owner:` / `Phase:`. tracks_base: the parts that are their base's, not yours (all of a lifecycle that isn't your
+    copy; of your copy, each still equal to its stamp), and tracks_src that base's kind (repo, bundled, default; "" for a copy
+    without a stamp). follows_base: those of them taken from its base ({file, source}) instead, because it changed since
+    (saved: your file's own text of each)."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
-    doc["tracks_base"] = [] if source == "yours" else list(BASE_PARTS)
-    if source == "yours" and (stamp := _stamp(text)):
+    stamp = _stamp(text) if source == "yours" else {}
+    doc.update(tracks_base=[] if source == "yours" else list(BASE_PARTS), tracks_src=stamp.get("src", "") if source == "yours" else source)
+    if stamp:
         _follow_base(project, doc, stamp)
     return doc
 
@@ -934,7 +936,9 @@ def _scp_url(remote):
     anything else (a local path; a later "://" is one git refuses)."""
     if "://" in remote or not (m := re.match(rf"((?:[^@/:\[]*@)?{_HOST}):(.*)", remote, re.S)):
         return None
-    return f"ssh://{m[1]}{'' if m[2].startswith('/') else '/' if m[2].startswith('~') else '/~/'}{m[2]}"
+    if m[2].startswith("/"):
+        return f"ssh://{m[1]}{m[2]}"
+    return f"ssh://{m[1]}/{'' if m[2].startswith('~') else '~/'}{m[2]}"
 
 
 def _forge_key(remote):
@@ -947,13 +951,14 @@ def _forge_key(remote):
     if not _SCHEME_RE.match(remote) and not (remote := _scp_url(remote) or ""):
         return ""
     m = re.match(rf"([^:]+)://(?:([^@/:\[]+)[^@/\[]*@)?({_HOST})(?::(\d+))?/(.+)", remote.removesuffix("/").removesuffix(".git"), re.S)
-    if not m or "@" in m[3]:  # none, or git's rare [user@host:port]:path form: no key (its checkout is the id)
+    if not m or "@" in m[3]:  # none, or a host with an @ (git's rare [user@host:port]:path, an empty user): no key (its checkout is the id)
         return ""
     host, path = SSH_443_HOSTS.get(h := m[3].lower(), h), m[5]
     if host in FORGE_HOSTS:
         return f"{host}/{path.removeprefix('~/').lstrip('/').lower()}"
-    if m[1].lower() in SSH_SCHEMES and (path == "~" or path.startswith("~/")):
-        host, path = f"{m[2] or ''}@{host}", path[2:]
+    if m[1].lower() in SSH_SCHEMES and path.startswith("~"):  # ~ is the user's home, ~bob bob's (no login has a ~ in it)
+        who, _, path = path.partition("/")
+        host = f"{(m[2] or '') if who == '~' else who}@{host}"
     return f"{host}{f':{m[4]}' if m[4] and m[4] not in DEFAULT_PORTS else ''}/{path}"
 
 

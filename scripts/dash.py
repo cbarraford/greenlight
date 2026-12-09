@@ -3849,16 +3849,23 @@ def settings(op, arg, stdin):
         if op == "lifecycle-set":
             data = json.loads(stdin)
             # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it.
-            # loaded: the parts the page showed as their base's (tracks_base) as it loaded them. One sent back unchanged that is
-            # its base's here too is as unsent, so a base change since the page loaded (or one it couldn't see: git failed,
-            # another host's skill) doesn't freeze it as yours; any other part is written as sent, so a mirrored save still
-            # repairs a host whose copy drifted
+            # loaded: the parts the page showed as their base's (tracks_base) as it loaded them, and that base's kind (src:
+            # tracks_src). One sent back unchanged that is the same kind of base's here too is as unsent, so a base change since
+            # the page loaded (or one it couldn't see: git failed, another host's skill) doesn't freeze it as yours. Any other
+            # part is written as sent: a mirrored save still repairs a host whose copy drifted, and a playbook the page showed
+            # is never swapped for the lifecycle standing in while it awaits re-approval
             loaded = data.pop("loaded", None)
             loaded = loaded if isinstance(loaded, dict) else {}
-            unsent = [k for k in ("checklist", "local_checks") if k not in data]
-            if same := [k for k in greenlight.BASE_PARTS if k in data and k in loaded and data[k] == loaded[k]]:
-                unsent += [k for k in same if k in greenlight.lifecycle_doc(arg)["tracks_base"]]
-            md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent)
+            unsent, kept = [k for k in ("checklist", "local_checks") if k not in data], []
+            if (same := [k for k in greenlight.BASE_PARTS if k in data and k in loaded and data[k] == loaded[k]]) and \
+                    (cur := greenlight.lifecycle_doc(arg))["tracks_src"] == loaded.get("src"):
+                kept = [k for k in same if k in cur["tracks_base"]]
+            try:
+                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + kept)
+            except ValueError:
+                if not kept:
+                    raise
+                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent)  # the base's steps can't be saved: as sent
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(md)
         elif op == "lifecycle-reset":

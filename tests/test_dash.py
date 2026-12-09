@@ -697,14 +697,14 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_l
 # change is saved as you wrote it)
 _app = lambda g: {"stages": [{k: s.get(k, "") for k in ("key", "req", "done", "run", "owner", "phase")} for s in g["stages"]],
                   "options": g["options"], "rules": g["rules"], "checklist": g["checklist"], "intro": g["intro"]}
-_echo = lambda g: {k: v for k, v in _app(g).items() if k in g["tracks_base"]}  # RulesStore.got()'s loadedDoc
+_echo = lambda g: {k: v for k, v in _app(g).items() if k in g["tracks_base"]} | {"src": g["tracks_src"]}  # RulesStore.got()'s loadedDoc
 _sv = lambda order, rules: "# lc\n\nWhy.\n\n" + "\n".join(f"{i}. `{k}` — {k}." for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n"
 _keys = lambda g: [s["key"] for s in g["stages"]]
 with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
     _lb.write_text(_sv(["ci_green", "verified", "reviewed", "merge"], "r1"))
     dash.settings("lifecycle-reset", "lc", "")
     _g = dash.settings("lifecycle-get", "lc", "")  # no copy yet: every part is the base's
-    assert _g["source"] == "bundled" and _g["tracks_base"] == list(dash.greenlight.BASE_PARTS), _g
+    assert (_g["source"], _g["tracks_src"], _g["tracks_base"]) == ("bundled", "bundled", list(dash.greenlight.BASE_PARTS)), _g
     _page, _loaded = _app(_g), _echo(_g)
     _lb.write_text(_sv(["ci_green", "reviewed", "verified", "merge"], "r2"))  # the base moves before your first save
     dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
@@ -734,8 +734,8 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_l
     _g = dash.settings("lifecycle-get", "lc", "")
     assert (_g["rules"], _g["intro"]) == ("r6", "Mine 2.") and "rules" in _g["tracks_base"], _g
     _lb.write_text(_sv(["ci_green", "merge"], "r7"))
-    assert dash.settings("lifecycle-get", "lc", "")["rules"] == "r7"  # repaired: it follows the base again
     _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "r7"  # repaired: it follows the base again
     _page = _app(_g)
     _lb.write_text(_sv(["ci_green", "verified", "merge"], "r8"))
     dash.settings("lifecycle-set", "lc", json.dumps(_page))  # an older app sends nothing back: what it showed is yours, as before
@@ -745,6 +745,30 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_l
         dash.settings("lifecycle-set", "lc", json.dumps(_page | {"loaded": _junk}))
         _g = dash.settings("lifecycle-get", "lc", "")
         assert _g["rules"] == "r7" and "follows_base" not in _g, _g
+    # a first save whose base's steps can't be saved by now (merge before a built-in step): the steps you saw, as sent
+    dash.settings("lifecycle-reset", "lc", "")
+    _g = dash.settings("lifecycle-get", "lc", "")
+    _page, _loaded = _app(_g), _echo(_g)
+    _lb.write_text(_sv(["merge", "ci_green"], "r9"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["source"], _keys(_g), _g["rules"], _g["intro"]) == ("yours", ["ci_green", "verified", "merge"], "r8", "Mine."), _g
+# a first save while the repo playbook the page showed awaits your re-approval (default.md stands in): the playbook's text
+# as the page showed it, never default.md's steps (stamped over default.md, as on main: what differs from it is yours)
+dash.settings("lifecycle-reset", "lc", "")
+_pb = Path(tempfile.mkdtemp()) / "lifecycle.md"
+_pb.write_text(_sv(["ci_green", "deploy", "merge"], "Repo rule."))
+_src = ["repo"]
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo") if _src[0] == "repo" and repo
+                       else (dash.greenlight.ROOT / "lifecycles/default.md", (dash.greenlight.ROOT / "lifecycles/default.md").read_text(), "default")), \
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: "rid" if kind == "repo" else Path(f).name):
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["source"], _g["tracks_src"]) == ("repo", "repo"), _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _src[0] = "default"  # the playbook changed on main: it awaits your approval
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_keys(_g), _g["rules"], _g["intro"]) == (["ci_green", "deploy", "merge"], "Repo rule.", "Mine."), _g
 dash.settings("lifecycle-reset", "lc", "")
 assert dash.settings("lifecycle-reset", "greenlight", "")["source"] == "bundled"
 assert dash.settings("lifecycle-get", "../x", "")["error"]

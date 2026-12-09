@@ -1074,12 +1074,16 @@ assert greenlight._forge_key("git" + _at + "srv:/git/app.git") == greenlight._fo
 assert greenlight._forge_key("HTTPS://git.example.com/Acme/App") == "git.example.com/Acme/App"  # a self-hosted path keeps its case
 # a home-relative path (scp's host:repo, ssh's /~/repo) is keyed by user@host: two users' repos on one server never share one
 assert greenlight._forge_key("alice" + _at + "srv:app") == greenlight._forge_key("ssh://alice" + _at + "srv/~/app.git") == greenlight._forge_key("alice" + _at + "srv:~/app") == "alice@srv/app"
-assert len({greenlight._forge_key(r) for r in ("alice" + _at + "srv:app", "bob" + _at + "srv:app", "srv:app", "srv:/app", "srv:~bob/app")}) == 5
+assert [greenlight._forge_key(r) for r in ("alice" + _at + "srv:app", "bob" + _at + "srv:app", "srv:app", "srv:/app")] == [
+    "alice@srv/app", "bob@srv/app", "@srv/app", "srv/app"]
 assert greenlight._forge_key("git" + _at + "gitlab.example.com:team/app") != greenlight._forge_key("https://gitlab.example.com/team/app")  # only stops a follow
 # ~ is a home only over ssh (git's rule): https's and git://'s ~/ is a literal path, never the scp repo's
 assert {greenlight._forge_key(r) for r in ("https://alice" + _at + "srv/~/app", "https://srv/~/app", "git://srv/~/app")} == {"srv/~/app"}
 assert greenlight._forge_key("srv:/~/app") == greenlight._forge_key("Git+SSH://srv/~/app") == "@srv/app"  # git strips scp's / before ~
 assert greenlight._forge_key("ssh://alice" + _at + "srv:2222/~/app") == "alice@srv:2222/app"
+# ~bob over ssh is bob's home, whoever logs in (no login has a ~): never https's or git://'s ~bob userdir, nor bob's own login
+assert {greenlight._forge_key(r) for r in ("srv:~bob/app", "alice" + _at + "srv:/~bob/app", "ssh://srv/~bob/app")} == {"~bob@srv/app"}
+assert len({greenlight._forge_key(r) for r in ("srv:~bob/app", "https://srv/~bob/app", "bob" + _at + "srv:app")}) == 3
 assert {greenlight._forge_key(r) for r in ("file:///srv/app", "https://srv", "ssh://" + _at + "srv/~/app")} == {""}  # no host or path, or no user
 # an IPv6 literal is one host: no hextet is a port, and a real port stays
 assert greenlight._forge_key("ssh://git" + _at + "[2001:db8::1]/team/app") == "[2001:db8::1]/team/app" == greenlight._forge_key("git" + _at + "[2001:db8::1]:/team/app")
