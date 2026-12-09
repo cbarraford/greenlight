@@ -228,6 +228,7 @@ final class UITestServer {
                 if parts.count == 2, let id = Int(parts[1]) { return app.l1s[id]?.web }
                 if parts.count == 3, let id = Int(parts[1]), let win = app.l1s[id] {
                     if parts[2] == "stage" { return win.c.voice.stageWeb }
+                    if parts[2] == "basement" { return l1Basement(target, app: app)?.contentView as? WKWebView }
                     if parts[2] == "canvas" { return win.c.canvas.web }
                 }
                 return nil
@@ -247,7 +248,7 @@ final class UITestServer {
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
         default:
             if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
-            return l1(target, app: app)?.w ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
+            return l1(target, app: app)?.w ?? l1Basement(target, app: app) ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
         }
     }
 
@@ -255,6 +256,13 @@ final class UITestServer {
     private func l1(_ target: String, app: App) -> App.L1? {
         guard target.hasPrefix("l1:"), let id = Int(target.dropFirst(3)) else { return nil }
         return app.l1s[id]
+    }
+
+    /// "l1:<id>:basement": that window's own Basement (issue 450), once a trip down has made it.
+    private func l1Basement(_ target: String, app: App) -> NSWindow? {
+        let parts = target.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "l1", parts[2] == "basement", let id = Int(parts[1]), let t = app.l1s[id]?.tid else { return nil }
+        return app.termWins[t]
     }
 
     /// "view:<name>": a view the main window gave its own window (its pop-out button).
@@ -304,14 +312,17 @@ final class UITestServer {
         let others: [[String: Any]] = app.l1s.values.sorted { $0.id < $1.id }.map { l in
             ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
              "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web),
+             "basement": l.tid ?? NSNull(), "basementVisible": l.tid.flatMap { app.termWins[$0]?.isVisible } ?? false,
              "chat": chatState(l.c, l.chat, slot: l.slot, hidden: l.chatHidden, shown: l.chatShown, win: l.chatWin)]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
                          "chat": chatState(app.greenlight, app.chat, slot: app.chatSlot, hidden: app.chatHidden, shown: app.chatShown,
                                            win: app.greenlight.chatOut ? app.chatWindow : nil)] as [String: Any],
-                "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens,
-                "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull(), "windowNumber": app.termWins[$0]?.windowNumber ?? -1] as [String: Any] }]
+                "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "savedTerms": ud.array(forKey: "termWindows") ?? [],
+                "projectsLoaded": app.projectsLoaded, "screens": screens,
+                "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull(), "windowNumber": app.termWins[$0]?.windowNumber ?? -1,
+                                                           "l1": app.basementOwner($0)?.id ?? NSNull()] as [String: Any] }]
     }
 
     /// A Center window's chat as it's laid out: in its pane (under the pane's 1px edge) or its own window, hidden or not, and how many
@@ -1040,7 +1051,10 @@ extension UITestServer {
             }
             guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
             win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here
+        } else if what == "toggle" || what == "up" {  // "toggle@W", "up@W": ⌘⇧T and ⌘⇧G with W the key window (--uitest never makes one key)
+            what == "toggle" ? app.toggleTerm(in: win) : app.goUp(in: win)
         } else if what == "keys", let web = webView(for: target, app: app) {
+
             win.makeFirstResponder(web)  // "keys@l1:<id>": that Center's page takes the keys back, as "keys" does for the main one
         } else { return "unknown step: \(step)" }
         return nil
