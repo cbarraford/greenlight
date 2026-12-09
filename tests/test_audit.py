@@ -231,18 +231,33 @@ for shape, hunk in key_shapes.items():
     assert r["ok"] and "+x = 2" in repr(calls), (shape, r)  # the rest of the diff is audited
     assert pem_body not in repr(calls) and "PRIVATE KEY-----" not in repr(calls), shape
     calls.clear()
-# a key the scrubber can't tell apart from code stays refused, never sent half-scrubbed: a marker split across string
-# pieces with the body in the next piece or on its own line, and base64 right after a one-line key
-refused = {
-    "split_one_line": "-KEY = (\"" + pem_open + "\\n\"\n-       \"" + pem_body + "\\n\")\n",
+# a key split across string pieces (the marker never whole on one line) or base64 after a one-line key: its hunk stays
+# suspect, so every base64 body line in it is redacted however it's quoted or spaced out, while code there still audits
+suspect_shapes = {
+    "split_two_lines": "-K = (\"-----BEGIN \"\n-  \"RSA PRIVATE KEY-----\\n\"\n-  \"" + pem_body + "\\n\")\n",
     "split_plus": "-KEY = \"-----BEGIN \" + \"RSA PRIVATE KEY-----\"\n-" + pem_body + "\n",
     "split_same_line": "-KEY = \"-----BEGIN \" + \"PRIVATE KEY-----\\n" + pem_body + "\"\n",
-    "after_one_line": "-k = '" + pem_open + "\\nAAAA\\n" + pem_close + "'\n-" + pem_body + "\n",
+    "split_blank_between": "-K = \"-----BEGIN \" + \"RSA PRIVATE KEY-----\" + \\\n-\n-" + pem_body + "\n",
+    "split_comment_between": "-K = (\"-----BEGIN \" \"RSA PRIVATE KEY-----\\n\"  # key\n-     # body\n-     \"" + pem_body + "\\n\")\n",
+    "split_short_pieces": "-K = \"-----BEGIN \" + \"RSA PRIVATE KEY-----\"\n-\"" + pem_body[:13] + "+\" \"" + pem_body[13:22] + "+\"\n",
+    "after_one_line": "-k = '" + pem_open + "\\nAAAA\\n" + pem_close + "'\n-\n-" + pem_body + "\n",
 }
-for shape, hunk in refused.items():
-    try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +0,0 @@\n" + hunk + tail)
-    except ValueError as e: assert "ambiguous removed private-key block" in str(e), shape
-    else: assert False, f"{shape}: a key body beside a removed marker must be refused"
+for shape, hunk in suspect_shapes.items():
+    d = "diff --git a/k b/k\n@@ -1,4 +0,0 @@\n" + hunk + "-self.close_all_handles()\n" + tail
+    s = audit.scrub_removed_private_keys(d)
+    assert pem_body not in s and pem_body[:13] not in s and "+x = 2" in s and "self.close_all_handles()" in s, (shape, s)
+# a whole marker whose body sits in later string pieces stays refused, never sent half-scrubbed
+try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +0,0 @@\n-KEY = (\"" + pem_open + "\\n\"\n-       \"" + pem_body + "\\n\")\n" + tail)
+except ValueError as e: assert "ambiguous removed private-key block" in str(e)
+else: assert False, "a key body in a string piece after a removed marker must be refused"
+# ... and a body left behind as context or added beside it is refused, never sent
+try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +1,1 @@\n-K = \"-----BEGIN \" + \"RSA PRIVATE KEY-----\"\n \"" + pem_body + "\"\n")
+except ValueError as e: assert "private-key material remains" in str(e)
+else: assert False, "a key body kept beside a removed split marker must be refused"
+# code naming the marker beside long identifiers still audits (no refusal)
+long_names = ("diff --git a/a.py b/a.py\n@@ -1,3 +1,1 @@\n-ok = \"-----BEGIN \" in s and \"PRIVATE KEY-----\" in textContentToScan\n"
+              "-removePrivateKeyBlock(old)\n-open(\"scripts/audit/helpers.py\")\n+pass\n")
+assert "open(\"scripts/audit/helpers.py\")" in audit.scrub_removed_private_keys(long_names)
 added_unclosed = "diff --git a/key.pem b/key.pem\n@@ -0,0 +1 @@\n+" + pem_open + "\n"
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=added_unclosed)
 assert not r["ok"] and "unclosed private-key marker" in r["error"] and not calls
