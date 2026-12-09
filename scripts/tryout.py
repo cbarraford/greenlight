@@ -171,6 +171,7 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
 
 
 def workspace_slug(ws_path: str | Path) -> str:
+    """Tryout's own slug (names its remote and output folders): not apple_common's, on purpose, so those names stay put."""
     p = Path(os.path.realpath(str(ws_path)))
     base = re.sub(r"[^A-Za-z0-9._-]+", "-", p.name).strip("-")[:32] or "ws"
     h = hashlib.sha1(str(p).encode()).hexdigest()[:8]
@@ -212,18 +213,16 @@ def _remote_shell_path(expr: str) -> str:
 
 # ---- Atomic slot locking (queues concurrent jobs on an 8 GB Mac mini) ----
 
-def _pid_alive(pid: int) -> bool:
-    return state_io.pid_alive(pid)
-
-
 @contextlib.contextmanager
 def acquire_slot(lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: int = DEFAULT_SLOT_WAIT_SECS, label: str = ""):
     """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically."""
-    try:
-        with state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label) as held:
-            yield held
+    stack = contextlib.ExitStack()
+    try:  # only the wait is "busy": a TimeoutError from the caller's body passes through as itself
+        held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
     except TimeoutError as e:
         raise TimeoutError(f"all {max_slots} tryout slot(s) busy in {lock_dir} after {wait_secs}s") from e
+    with stack:
+        yield held
 
 
 def _reclaim_if_dead(slot_dir: Path) -> bool:

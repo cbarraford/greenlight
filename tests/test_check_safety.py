@@ -263,6 +263,24 @@ with tempfile.TemporaryDirectory() as td:
     (git_repo / "scripts" / "mod.py").write_text("x = 1\n")  # revert working tree without re-staging
     if shutil.which("ruff"):
         assert check_diff_quality.main(["--path", str(git_repo), "--staged", "--skip-mypy"]) == 1
+    # --staged brings a staged module's package __init__.py along: a package module plus a staged importer of it
+    # must not make mypy see the module twice (scripts/_gl/x.py as `x` and as `_gl.x`)
+    subprocess.run(["git", "-C", str(git_repo), "reset", "-q"], check=True)
+    (git_repo / "scripts" / "pkg").mkdir()
+    (git_repo / "scripts" / "pkg" / "__init__.py").write_text("")
+    (git_repo / "scripts" / "pkg" / "leaf.py").write_text("def f() -> int:\n    return 1\n")
+    (git_repo / "scripts" / "user.py").write_text("from pkg import leaf\n\nN: int = leaf.f()\n")
+    subprocess.run(["git", "-C", str(git_repo), "add", "scripts/pkg", "scripts/user.py"], check=True)
+    subprocess.run(["git", "-C", str(git_repo), "commit", "-qm", "pkg"], check=True)
+    (git_repo / "scripts" / "pkg" / "leaf.py").write_text("def f() -> int:\n    return 2\n")
+    (git_repo / "scripts" / "user.py").write_text("from pkg import leaf\n\nN: int = leaf.f() + 1\n")
+    subprocess.run(["git", "-C", str(git_repo), "add", "scripts/pkg/leaf.py", "scripts/user.py"], check=True)
+    staged_added = {"scripts/pkg/leaf.py": {2: "    return 2"}, "scripts/user.py": {3: "N: int = leaf.f() + 1"}}
+    stage_tmp, stage_root = check_diff_quality._materialize_staged(git_repo, staged_added)
+    with stage_tmp:
+        assert (stage_root / "scripts" / "pkg" / "__init__.py").is_file()
+        if shutil.which("uv") or shutil.which("mypy"):
+            assert check_diff_quality.check_mypy_on_added(stage_root, staged_added) == []
 
 # 11. agent_hook: bypasses, zero auto-approve, zero false positives, relative paths, termination reasons, configs
 assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "rm -rf /"}}}) == {"decision": "ask"}

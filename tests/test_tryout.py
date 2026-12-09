@@ -495,8 +495,12 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     held = locks / "slot-1.lock"
     held.mkdir(parents=True)
     (held / "meta.json").write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": "me"}))
-    with mock.patch("time.sleep"), pytest.raises(TimeoutError), tryout.acquire_slot(locks, max_slots=1, wait_secs=0):
+    with mock.patch("time.sleep"), pytest.raises(TimeoutError, match="busy"), tryout.acquire_slot(locks, max_slots=1, wait_secs=0):
         pass
+    # A TimeoutError from the body is the body's, not "slots busy", and the slot it held is released
+    with pytest.raises(TimeoutError, match="^ssh read timed out$"), tryout.acquire_slot(locks, max_slots=2, wait_secs=0) as body_slot:
+        raise TimeoutError("ssh read timed out")
+    assert not Path(body_slot).exists()
     (held / "meta.json").unlink()
     old_t = time.time() - 60
     os.utime(held, (old_t, old_t))

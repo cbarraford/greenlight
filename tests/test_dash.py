@@ -1206,6 +1206,31 @@ dash._nap(0.3)
 assert time.monotonic() - _t6 >= 0.3
 print("stream poke ok")
 
+# stream rev: bumped only when the board changes, and a restarted stream (the app re-runs `dash.py stream` without
+# reloading the page) never repeats the last stream's rev, or a page whose signature is "rev:..." skips the new board
+
+
+def _revs(frames):
+    out, naps = _io.StringIO(), iter(range(len(frames) - 1))
+    def nap(_every):
+        if next(naps, None) is None:
+            raise StopIteration
+    with mock.patch.object(dash, "_frame", side_effect=[dict(f) for f in frames]), mock.patch.object(dash, "record"), \
+         mock.patch.object(dash, "_nap", side_effect=nap), mock.patch.object(sys, "stdout", out), _cl.suppress(StopIteration):
+        dash._stream(1)
+    return [json.loads(line)["rev"] for line in out.getvalue().splitlines()]
+
+
+_fa = {"ts": 1, "pucks": [{"name": "a", "state": "working"}]}
+_fb = {"ts": 2, "pucks": [{"name": "a", "state": "done"}]}
+_old = _revs([_fa, {**_fa, "ts": 9, "usage": {"x": 1}}])
+assert len(_old) == 2 and _old[0] == _old[1] and isinstance(_old[0], str)  # ts/usage alone don't bump it
+_new = _revs([_fb])
+assert _new[0] != _old[-1]  # first frame of a new stream: a new signature even though both counters are at 1
+_moved = _revs([_fa, _fb])
+assert _moved[0] != _moved[1]
+print("stream rev ok")
+
 # one feed: `dash.py stream 5 --trees`, through main() and the real snapshot/trees code, with only the ADE's `worktree ps` faked:
 # one listing a frame, and Center's puck and the Basement's row agree about the agent
 _wt = {"worktreeId": "w1", "path": "/w/one", "displayName": "one", "branch": "refs/heads/one", "repo": "r", "comment": "do it",

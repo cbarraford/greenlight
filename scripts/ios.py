@@ -93,16 +93,8 @@ def crash_reports_dir() -> Path:
     return Path.home() / "Library" / "Logs" / "DiagnosticReports"
 
 
-def canonical_ws_path(ws_path: str | Path) -> str:
-    """Resolve symlinks (e.g. macOS /tmp -> /private/tmp) consistently even if leaf worktree was removed."""
-    return os.path.normpath(os.path.realpath(os.path.abspath(str(ws_path))))
-
-
-def workspace_slug(ws_path: str | Path) -> str:
-    norm = canonical_ws_path(ws_path)
-    base = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(norm).name).strip("-") or "workspace"
-    digest = hashlib.sha1(norm.encode()).hexdigest()[:8]
-    return f"{base[:36]}-{digest}"
+canonical_ws_path = apple_common.canonical_ws_path
+workspace_slug = apple_common.workspace_slug  # one copy: the store's record slug must match the folder names prune keeps
 
 
 def _run(

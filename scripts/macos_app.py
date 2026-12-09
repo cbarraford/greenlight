@@ -268,10 +268,6 @@ def doctor(ws_path: str | Path = ".") -> dict[str, Any]:
 # ---- Remote Mac delegation helper
 
 
-LOCAL_HOSTS = ssh_util.LOCAL_HOSTS
-_LOOPBACK_RE = ssh_util._LOOPBACK_RE
-
-
 def _names_this_machine(name: str) -> bool:
     return ssh_util.names_this_machine(name, get_hostname=socket.gethostname, get_addrinfo=socket.getaddrinfo)
 

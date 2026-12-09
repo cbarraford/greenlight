@@ -660,17 +660,12 @@ def _match_prefix(path, pairs):
     return None
 
 
-def _trashed_cwd(cwd):
-    """True when a pane's working directory was moved into Worktrunk's trash (a removed worktree)."""
-    return "/.git/wt/trash/" in cwd + "/"
-
-
 def _owner_of(cwd, paths):
     """Return the longest worktree path in paths containing cwd, matching normpath first and realpath for symlinks. Linux
     reports an unlinked cwd as "<path> (deleted)": a removed subfolder still belongs to its worktree (as session_reaper's
     _clean_cwd_for_owner reads it); a trashed one belongs to none, never the main checkout above it."""
     cwd = (cwd or "").removesuffix(" (deleted)")
-    if not cwd or _trashed_cwd(cwd):
+    if not cwd or tmux_screen.is_trashed_cwd(cwd):
         return None
     norm, real = paths if isinstance(paths, tuple) and len(paths) == 2 and isinstance(paths[0], list) else _path_map(paths)
     ncwd = os.path.normpath(cwd)
@@ -1203,7 +1198,7 @@ def _close_panes(targets, path, paths):
     for sess, handles in sorted(targets.items(), key=lambda t: any(t3[0] == me for t3 in t[1])):
         for handle, was, h in sorted(handles, key=lambda t3: t3[0] == me):
             cwd, cmd, pid = now.get(handle, ("", "", None))
-            if not (_owner_of(cwd, pm) == path or _trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
+            if not (_owner_of(cwd, pm) == path or tmux_screen.is_trashed_cwd(cwd)) or not (cmd == was or osc.is_bare_shell(cmd)):
                 continue
             if last_agent.cmd({"cmd": cmd}) in ("node", "bun") and not _runs_harness(pid, h):
                 continue  # not its agent, by a ps read now (one per such pane: a failed one kills nothing)

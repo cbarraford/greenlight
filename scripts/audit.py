@@ -59,12 +59,8 @@ from _gl.redaction import (  # noqa: E402
     GATE_PERSONAL_RES as GATE_PERSONAL_RES,
     HOME_RE as HOME_RE,
     PERSONAL_RES as PERSONAL_RES,
-    PHONE_GATE_RE as PHONE_GATE_RE,
     PHONE_RE as PHONE_RE,
-    PRIVATE_KEY_BLOCK_RE as PRIVATE_KEY_BLOCK_RE,
     PRIVATE_KEY_OPEN_RE as PRIVATE_KEY_OPEN_RE,
-    PUBLIC_EMAIL_DOMAINS as PUBLIC_EMAIL_DOMAINS,
-    ROLE_LOCALS as ROLE_LOCALS,
     SECRET_RES as SECRET_RES,
     public_email as public_email,
     redact_diff_pii as redact_diff_pii,
@@ -1627,7 +1623,7 @@ def _cmd_gate_pr(path, meta_path, execute):
     return 0
 
 
-def _preflight_push_gate(path, row, mr, requested_target, execute):
+def _preflight_push_gate(path, row, mr):
     if not str(row.get("goal") or "").strip():
         raise RuntimeError(f"no principal goal for {path} in the latest scan")
     if unread_row(row):  # without its MR facts the gate would skip the head/target/fork checks
@@ -1711,7 +1707,7 @@ def _cmd_gate_push(path, requested_target, execute, force):
     row = refresh_stale_scan(path, execute)
     mr = row.get("mr") or {}
     try:
-        sha, scoped, refs = _preflight_push_gate(path, row, mr, requested_target, execute)
+        sha, scoped, refs = _preflight_push_gate(path, row, mr)
         destination, tracking_before, target, target_oid = _check_push_execute_refs(
             path, row, mr, scoped, refs, requested_target, execute
         )

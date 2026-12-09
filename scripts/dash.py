@@ -128,19 +128,14 @@ from prompt_store import (
     CTRL_RE as CTRL_RE,
     DEFER as DEFER,
     FULL_SEND_AUTO as FULL_SEND_AUTO,
-    FULL_SEND_CI as FULL_SEND_CI,
     HOLD_RE as HOLD_RE,
     KINDS as KINDS,
-    MODEL_ID_RE as MODEL_ID_RE,
     PROMPTS as PROMPTS,
     PUSH_RULE as PUSH_RULE,
     _agents_file as _agents_file,
     _atomic_write as _atomic_write,
     _attach_auto as _attach_auto,
-    _ci_notes as _ci_notes,
-    _failed_job_line as _failed_job_line,
     _set_prompt_agent as _set_prompt_agent,
-    _signoff_move as _signoff_move,
     _strip_ctrl as _strip_ctrl,
     auto_prompt as auto_prompt,
     autorun as autorun,
@@ -148,7 +143,6 @@ from prompt_store import (
     filled_prompt as filled_prompt,
     full_send_ci as full_send_ci,
     launch_flags as launch_flags,
-    merge_how as merge_how,
     move_launch as move_launch,
     moves as moves,
     own_prompt as own_prompt,
@@ -988,29 +982,9 @@ def mark_external(rows):
 
 
 from agent_sessions import (
-    BIN_RE as BIN_RE,
-    _AGY_SESSION_SQL as _AGY_SESSION_SQL,
     _CODEX_HEAD_CACHE as _CODEX_HEAD_CACHE,
-    _SESSION_KEYS as _SESSION_KEYS,
-    _UUID_TAIL_RE as _UUID_TAIL_RE,
-    _agy_latest_sessions as _agy_latest_sessions,
-    _agy_uri_map as _agy_uri_map,
     _claude_latest_session as _claude_latest_session,
-    _codex_day_dirs as _codex_day_dirs,
-    _codex_latest_sessions as _codex_latest_sessions,
-    _codex_rollout_head as _codex_rollout_head,
-    _discover_sessions as _discover_sessions,
-    _explicit_session_id as _explicit_session_id,
-    _needed_session_paths as _needed_session_paths,
-    _opencode_latest_sessions as _opencode_latest_sessions,
-    _pair_live_agents as _pair_live_agents,
-    _parse_day_dir as _parse_day_dir,
     _parse_ts_ms as _parse_ts_ms,
-    _path_alias_map as _path_alias_map,
-    _path_variants as _path_variants,
-    _pick_session as _pick_session,
-    _prune_codex_cache as _prune_codex_cache,
-    _safe_subdirs as _safe_subdirs,
     _valid_session_id as _valid_session_id,
     add_sessions as add_sessions,
     agent_sessions as agent_sessions,
@@ -3357,6 +3331,7 @@ def _frame_digest(s):
 def _stream(every, with_trees=False):
     signal.signal(signal.SIGUSR1, _poke)
     rev, last_digest = 0, ""
+    boot = f"{os.getpid():x}.{time.time_ns():x}"  # a restarted stream's revs never repeat the last one's: the page keeps its signature across restarts
     while True:
         try:
             s = _frame(with_trees)
@@ -3365,7 +3340,7 @@ def _stream(every, with_trees=False):
                 if digest != last_digest:
                     rev += 1
                     last_digest = digest
-                s["rev"] = rev
+                s["rev"] = f"{boot}:{rev}"
             print(json.dumps(s), flush=True)
         except BrokenPipeError:
             return

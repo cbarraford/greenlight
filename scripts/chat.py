@@ -579,26 +579,13 @@ ANSWER, ASKED = "\n(answer) ", "\n(asked) "  # greenlight's (not imported: its i
 RETRY_PREFIX = "Your previous reply ignored the user's message. Answer it now: "
 # What the status says while the model thinks: one picked per stretch of thinking, held until something else shows.
 from chat_norm import (
-    AGENT_SUBS as AGENT_SUBS,
-    GEMINI_TOOLS as GEMINI_TOOLS,
-    NOUN_VERB as NOUN_VERB,
-    RUNNER_VALUED as RUNNER_VALUED,
-    RUNNERS as RUNNERS,
-    SHELLS as SHELLS,
-    SUBCOMMANDS as SUBCOMMANDS,
-    THINK_STATUS as THINK_STATUS,
     THINKING as THINKING,
-    VALUED as VALUED,
-    WRAPPER_VERBS as WRAPPER_VERBS,
     Norm as Norm,
-    _extract_sub as _extract_sub,
-    _strip_runners as _strip_runners,
     call as call,
     clip as clip,
     cmd_title as cmd_title,
     codex_base as codex_base,
     codex_usage as codex_usage,
-    full_input as full_input,
     short as short,
     step_title as step_title,
 )

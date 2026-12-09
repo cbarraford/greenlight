@@ -5692,7 +5692,7 @@ window.mc = {
     for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
       askState(p);
     }
-    const nextSig = Number.isInteger(snap.rev) && !snap.halves
+    const nextSig = typeof snap.rev === "string" && !snap.halves  // rev = "<stream process>:<n>", bumped when the board changes
       ? `rev:${snap.rev}`
       : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
     const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
