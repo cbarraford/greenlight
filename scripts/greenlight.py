@@ -891,7 +891,7 @@ def lifecycle_doc(project):
     tracks_base, tracks_src, follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``,
     and may set `Owner:` / `Phase:`. tracks_base: the parts that are their base's, not yours (all of a lifecycle that isn't your
     copy; of your copy, each still equal to its stamp), and tracks_src that base's kind (repo, bundled, default; "" for a copy
-    without a stamp); restamps: a save now stamps your copy over another base, so none of them follows. follows_base: those
+    without a stamp); restamps: its stamp's base can't be followed now and a save won't keep the stamp, so none of them follows. follows_base: those
     of them taken from its base ({file, source}) instead, because it changed since (saved: your file's own text of each)."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
@@ -909,7 +909,8 @@ def lifecycle_doc(project):
 # A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
 BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>\n]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
-REFUSABLE = ("stages", "options")  # the only parts lifecycle_md can refuse (_as_saved's stub)
+REFUSE_STUB = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, as it takes them
+REFUSABLE = tuple(REFUSE_STUB)
 TIDY_ROUNDS = 20  # _as_saved: saves before a base must have settled (each nested Run:/Owner: token takes one)
 
 
@@ -998,8 +999,8 @@ def _follow_base(project, doc, stamp):
     them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
     your approval, a bundled file is gone, or this is another repo by the same name), all stays yours; so does a part of the
     base no save could write (_as_saved's refused: a step lifecycle_md refuses), so your copy still saves. doc["tracks_base"]:
-    the parts equal to the stamp; doc["restamps"]: the stamp's base is gone for good, so a save stamps the copy over another
-    (_keeps_stamp won't keep it)."""
+    the parts equal to the stamp; doc["restamps"]: the stamp's base can't be followed as of now and a save won't keep the stamp
+    (_keeps_stamp), so a save stamps the copy over the base standing in."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
     doc["tracks_base"] = same
@@ -1067,7 +1068,7 @@ def _as_saved(project, f, text, kind):
     a part you never changed hashes equal to its stamp. refused: the parts no save could write, at any round (steps
     lifecycle_md refuses; options are checked too, though a parsed file can't hold one it refuses), kept as written."""
     base = _parse_lifecycle(f, text, kind)
-    stub = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, each checked alone
+    stub = REFUSE_STUB  # each checked alone
     cur, refused = base, set()
     for _ in range(TIDY_ROUNDS):  # a round that changes a step drops a token from it: it settles
         refused |= {k for k in stub if not _writes(project, {**stub, k: cur[k]})}

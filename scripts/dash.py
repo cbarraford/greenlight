@@ -3853,7 +3853,8 @@ def settings(op, arg, stdin):
             # tracks_src). One sent back unchanged that is the same kind of base's here too is as unsent, so a base change since
             # the page loaded (or one it couldn't see: git failed, a host with this fix on another skill version) doesn't
             # freeze it as yours. Any other part is written as sent: a mirrored save still repairs a host whose copy drifted,
-            # and a playbook the page showed is never swapped for the lifecycle standing in while it awaits re-approval
+            # a playbook the page showed is never swapped for the lifecycle standing in while it awaits re-approval, and a
+            # save that re-stamps the copy (restamps) never lands your file's older text under the new stamp
             loaded = data.pop("loaded", None)
             loaded = loaded if isinstance(loaded, dict) else {}
             unsent, kept = [k for k in ("checklist", "local_checks") if k not in data], []

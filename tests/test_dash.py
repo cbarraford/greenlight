@@ -822,9 +822,10 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_p
     assert _g["rules"] == "R2" and _g["follows_base"] == ["rules"], _g
     _page, _loaded = _app(_g), _echo(_g)
     _rid[0] = "rid2"
+    assert dash.settings("lifecycle-get", "lc", "")["restamps"]
     dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 2.", "loaded": _loaded}))
     _g = dash.settings("lifecycle-get", "lc", "")
-    assert (_g["rules"], _g["intro"]) == ("R2", "Mine 2."), _g
+    assert (_g["rules"], _g["intro"]) == ("R2", "Mine 2.") and not _g.get("restamps"), _g  # stamped over this repo now
 dash.settings("lifecycle-reset", "lc", "")
 assert dash.settings("lifecycle-reset", "greenlight", "")["source"] == "bundled"
 assert dash.settings("lifecycle-get", "../x", "")["error"]
