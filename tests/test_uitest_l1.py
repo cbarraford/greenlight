@@ -371,6 +371,13 @@ def chat_pane(ui, a, shots):
     print(f"ok  L1 {a}'s chat toggle hides and shows its own chat (main's stays)")
 
 
+# What an earlier run of the same binary left in AppKit's domain (CI's Greenlight-ci, a cached build's Greenlight-<key>): a main window
+# resized narrow and a chat divider dragged to a 229pt pane. A run starting from them gave the main chat a narrower pane than a fresh L1's.
+LEAKED_MAIN = ["-NSWindow Frame main", "40 90 801 760 0 0 1920 1050",
+               "-NSSplitView Subview Frames chatSplit",
+               '("0.000000, 0.000000, 571.000000, 728.000000, NO, NO", "572.000000, 0.000000, 229.000000, 728.000000, NO, NO")']
+
+
 def main():
     if sys.platform != "darwin":
         print("skip test_uitest_l1.py (macOS only)")
@@ -379,8 +386,11 @@ def main():
     binary = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else uitest.build_test_binary()
     shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-l1-"))
     shots.mkdir(parents=True, exist_ok=True)
-    with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True) as ui:
+    with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True, args=LEAKED_MAIN) as ui:
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list")
+        m = l1(ui)["main"]
+        assert m["frame"][2:] != [801, 760] and m["chat"]["paneWidth"] >= 400, ("the main window took an earlier run's frame or divider", m)
+        print(f"ok  the main window ignores the frame and chat divider an earlier run left: {m['frame'][2:]}, a {m['chat']['paneWidth']}pt chat pane")
         assert ui.action("floor", to="center")["ok"]
         both = ["add-metrics", "fix-auth"]
         assert shown(ui, "dashboard") == both
