@@ -1673,11 +1673,13 @@ class UITestSession:
         self._record("ndrag", {"target": target, "selector": selector, "dy": dy, "hold": hold}, res, time.monotonic() - t0)
         return res
 
-    def key(self, target, key, shift=False, cmd=False):
-        """A real key event to the window's web view: one character, or tab/escape/return/space/left/right; cmd adds ⌘."""
+    def key(self, target, key, shift=False, cmd=False, option=False, chars=None, equiv=False):
+        """A real key event to the window's web view: one character, or tab/escape/return/space/left/right; cmd adds ⌘, option ⌥
+        (chars: what ⌥ types, e.g. “ for ⌥[). equiv routes it as AppKit does a key equivalent: the page first, then the main menu."""
         t0 = time.monotonic()
-        res = rpc(self.socket_path, {"cmd": "nativeKey", "target": target, "key": key, "shift": shift, "meta": cmd})
-        self._record("key", {"target": target, "key": key, "shift": shift, "meta": cmd}, res, time.monotonic() - t0)
+        req = {"target": target, "key": key, "shift": shift, "meta": cmd, "option": option, "equiv": equiv, **({"chars": chars} if chars else {})}
+        res = rpc(self.socket_path, {"cmd": "nativeKey", **req})
+        self._record("key", req, res, time.monotonic() - t0)
         return res
 
     def screenshot(self, out_path, window="active"):

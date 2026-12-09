@@ -258,6 +258,12 @@ def test_session_native_click_and_key_record_their_steps():
     assert m_rpc.call_args_list[0].args[1]["right"] is False and m_rpc.call_args_list[2].args[1]["right"] is True
     assert m_rpc.call_args_list[1].args[1]["meta"] is False and m_rpc.call_args_list[3].args[1]["meta"] is True
     assert [t["op"] for t in sess.trace] == ["nclick", "key", "nclick", "key"]
+    assert "chars" not in m_rpc.call_args_list[1].args[1] and m_rpc.call_args_list[1].args[1]["equiv"] is False
+    with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
+        sess.key("terminal", "[", cmd=True, option=True, chars="\u201c", equiv=True)  # ⌥⌘[: what ⌥ types, routed as a key equivalent
+    sent = m_rpc.call_args.args[1]
+    assert (sent["key"], sent["meta"], sent["option"], sent["chars"], sent["equiv"]) == ("[", True, True, "\u201c", True)
+    assert sess.trace[-1]["args"]["option"] is True
     with mock.patch.object(uitest, "rpc", return_value={"ok": True}) as m_rpc:
         sess.native_click("dashboard", ".cell", mods=("cmd", "alt"))  # #419: a ⌘⌥-click, held on the AppKit event
     assert m_rpc.call_args.args[1]["mods"] == ["cmd", "alt"] and sess.trace[-1]["args"]["mods"] == ["cmd", "alt"]
