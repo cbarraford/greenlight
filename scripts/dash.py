@@ -3848,8 +3848,14 @@ def settings(op, arg, stdin):
         f = greenlight.STATE / "lifecycles" / f"{stem}.md"
         if op == "lifecycle-set":
             data = json.loads(stdin)
-            # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it
-            md = greenlight.stamped_lifecycle_md(arg, data, unsent=[k for k in ("checklist", "local_checks") if k not in data])
+            # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it.
+            # loaded: the parts as the app showed them when it loaded the page; one it sends back unchanged is as unsent, so a
+            # base change since then (or one it couldn't see: git failed, another host's skill) doesn't freeze it as yours
+            loaded = data.pop("loaded", None)
+            loaded = loaded if isinstance(loaded, dict) else {}
+            unsent = [k for k in ("checklist", "local_checks") if k not in data]
+            unsent += [k for k in greenlight.BASE_PARTS if k in data and k in loaded and data[k] == loaded[k]]
+            md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent)
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(md)
         elif op == "lifecycle-reset":

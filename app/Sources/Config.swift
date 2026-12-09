@@ -1431,6 +1431,8 @@ final class RulesStore: ObservableObject {
     @Published var intro = ""
     @Published var source = ""
     @Published var builtins = [String: String]()
+    var loadedDoc = [String: Any]()  // the lifecycle as this page loaded it (lifecycleDoc()): a save sends it back, so a part you never
+                                  // touched stays as unsent and keeps following its base (dash.py lifecycle-set)
     @Published var instructions = ""
     @Published var chatAllow = [String]()  // the rules Chief's Always allow kept (chat-allow.json, chief_perms)
     @Published var notes = [(name: String, text: String)]()
@@ -1689,7 +1691,7 @@ final class RulesStore: ObservableObject {
                 ssh("\(pyCmd(on: "local"))/dash.py task host-set \(shellQuote(r))", on: "local", stdin: mode)
             }
             guard self.hostSeqByRepo[r] == seq else { return }
-            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts }
+            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = opts }
             if let src = j["source"] as? String, self.repo == r { self.source = src }
             self.applyHostInfo(j, for: r, clearOnChange: true)
         }
@@ -1746,6 +1748,7 @@ final class RulesStore: ObservableObject {
             rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
             builtins = j["builtins"] as? [String: String] ?? [:]
+            loadedDoc = lifecycleDoc()
         }
         if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
     }
@@ -1762,8 +1765,8 @@ final class RulesStore: ObservableObject {
             status = "Option \(k) can't contain backticks or newlines."; return
         }
         let r = repo
-        let doc: [String: Any] = ["stages": stages.map { ["key": $0.key, "req": $0.req, "done": $0.done, "run": $0.run, "owner": $0.owner, "phase": $0.phase] },
-                                  "options": options, "rules": rules, "checklist": checklist, "intro": intro]
+        var doc = lifecycleDoc()
+        doc["loaded"] = loadedDoc
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: doc)) ?? Data(), as: UTF8.self)
         let seq = nextHostSeq(for: r)
         call("lifecycle-set", r, s) { [weak self] j in
@@ -1774,6 +1777,11 @@ final class RulesStore: ObservableObject {
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
             if self.repo == r { self.status = "Saved." }
         }
+    }
+    /// The page's lifecycle as lifecycle-set takes it.
+    func lifecycleDoc() -> [String: Any] {
+        ["stages": stages.map { ["key": $0.key, "req": $0.req, "done": $0.done, "run": $0.run, "owner": $0.owner, "phase": $0.phase] },
+         "options": options, "rules": rules, "checklist": checklist, "intro": intro]
     }
     func reset() {
         let r = repo

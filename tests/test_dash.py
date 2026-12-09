@@ -692,6 +692,36 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_l
     _lb.write_text(_lcv("make lint3"))
     _g = dash.settings("lifecycle-get", "lc", "")
     assert "lint3" in _g["local_checks"] and _g["options"].get("host") == "mac" and _g["rules"] == "Mine 2.", _g
+# a Settings page loaded before its base changed, saved after: the app sends back what it loaded, so only the parts you
+# changed on that page become yours; the rest keep following (and a part you did change is saved as you wrote it)
+_app = lambda g: {"stages": [{k: s.get(k, "") for k in ("key", "req", "done", "run", "owner", "phase")} for s in g["stages"]],
+                  "options": g["options"], "rules": g["rules"], "checklist": g["checklist"], "intro": g["intro"]}
+_sv = lambda order, rules: "# lc\n\nWhy.\n\n" + "\n".join(f"{i}. `{k}` — {k}." for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n"
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+    _lb.write_text(_sv(["ci_green", "verified", "reviewed", "merge"], "r1"))
+    dash.settings("lifecycle-reset", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps(_app(dash.settings("lifecycle-get", "lc", "")) | {"intro": "Mine."}))
+    _page = _app(dash.settings("lifecycle-get", "lc", ""))  # the page opens on base r1...
+    _lb.write_text(_sv(["ci_green", "reviewed", "verified", "merge"], "r2"))  # ...the base reorders and rewrites its rules...
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"options": {"solo": ""}, "loaded": _page}))  # ...you save one edit
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert [s["key"] for s in _g["stages"]] == ["ci_green", "reviewed", "verified", "merge"] and _g["rules"] == "r2", _g
+    assert (_g["options"], _g["intro"], sorted(_g["follows_base"])) == ({"solo": ""}, "Mine.", ["rules", "stages"]), _g
+    _lb.write_text(_sv(["ci_green", "reviewed", "verified", "milestone", "merge"], "r3"))  # and they keep following
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert [s["key"] for s in _g["stages"]][-2:] == ["milestone", "merge"] and _g["rules"] == "r3", _g
+    _page = _app(_g)
+    _lb.write_text(_sv(["ci_green", "merge"], "r4"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"rules": "Mine.", "loaded": _page}))  # a part you changed is yours
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "Mine." and [s["key"] for s in _g["stages"]] == ["ci_green", "merge"] and _g["follows_base"] == ["stages"], _g
+    _page = _app(_g)
+    _lb.write_text(_sv(["ci_green", "verified", "merge"], "r5"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page))  # an older app sends nothing back: what it showed is yours, as before
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert [s["key"] for s in _g["stages"]] == ["ci_green", "merge"] and "follows_base" not in _g, _g
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"loaded": "junk"}))  # a loaded that isn't an object is ignored
+    assert dash.settings("lifecycle-get", "lc", "")["rules"] == "Mine."
 dash.settings("lifecycle-reset", "lc", "")
 assert dash.settings("lifecycle-reset", "greenlight", "")["source"] == "bundled"
 assert dash.settings("lifecycle-get", "../x", "")["error"]

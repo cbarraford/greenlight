@@ -916,32 +916,49 @@ REPO_FAIL_TTL = 60  # _base_id: a git that never answered is asked again sooner 
 
 
 SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com", "altssh.bitbucket.org": "bitbucket.org"}
-# Ports dropped from a key. Any other port stays in it, so one server's ssh on :2222 and its https get two keys; that only
-# stops a follow, it never merges two projects.
+# The forges themselves: one project namespace on every port and protocol, its paths case-insensitive, never a home directory
+FORGE_HOSTS = {"github.com", "gitlab.com", "bitbucket.org"}
+# Ports dropped from a key. Any other port stays in it (a forge's never does), so one server's ssh on :2222 and its https get
+# two keys; that only stops a follow, it never merges two projects.
 DEFAULT_PORTS = {"22", "80", "443", "9418"}
 _SCHEME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*://")  # git's is_url: a remote that starts so is a URL
+_HOST = r"(?:\[[^\]/]*\]|[^/:\[\]]+)"  # an IPv6 literal in its brackets (its hextets are no port), or a name
+
+
+def _scp_url(remote):
+    """git's rule without a scheme: [user@]host:path when a colon comes before any slash (all after it is the path, an
+    all-digit owner too, never a port), as the ssh:// URL it means: a relative path is under the user's home (/~/); None for
+    anything else (a local path; a later "://" is one git refuses)."""
+    m = re.match(rf"((?:[^@/:\[]*@)?{_HOST}):(.*)", remote, re.S)
+    if "://" in remote or not m:
+        return None
+    return f"ssh://{m[1]}{'' if m[2].startswith('/') else '/' if m[2].startswith('~') else '/~/'}{m[2]}"
 
 
 def _forge_key(remote):
     """A remote's host/path however it's written (adopt.parse_remote), its host lowercased (a path's case can matter); "" when
-    it names no host (a plain local or relative path). A port outside DEFAULT_PORTS stays in it; the forges' SSH-over-443
-    hosts are the forge's own (SSH_443_HOSTS)."""
+    it names no host (a plain local or relative path). Its scheme's case and a `helper::` prefix don't count. A port outside
+    DEFAULT_PORTS stays in it; the forges' SSH-over-443 hosts are the forge's own (SSH_443_HOSTS), and a forge's path is
+    lowercased with no leading slash. A path under the user's home (scp's host:repo, ssh's /~/repo) is keyed by user@host,
+    so two users' repos on one self-hosted server never share a key."""
     import adopt  # noqa: PLC0415 - adopt imports greenlight
-    remote = remote.strip()
-    # git's rule without a scheme: user@host:path when a colon comes before any slash (all after it is the path, an all-digit
-    # owner too, never a port; git's rare user@[host:port]:path form gets a key of its own), anything else a local path; a "://"
-    # later on is one git refuses
-    if not _SCHEME_RE.match(remote):
-        if "://" in remote:
-            return ""
-        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote, count=1)
-        if not scp:
-            return ""
-    m = re.match(_SCHEME_RE.pattern + r"(?:[^@/]+@)?[^/:]+:(\d+)/", remote)
+    remote = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*::", "", remote.strip(), count=1)  # git's <helper>::<address>: the address
+    if m := _SCHEME_RE.match(remote):
+        remote = m[0].lower() + remote[m.end():]
+    elif not (remote := _scp_url(remote) or ""):
+        return ""
+    m = re.match(_SCHEME_RE.pattern + rf"(?:[^@/]+@)?{_HOST}:(\d+)/", remote)
     port = f":{m[1]}" if m and m[1] not in DEFAULT_PORTS else ""
     host, path = adopt.parse_remote(remote)
-    host = (host or "").lower()
-    return f"{SSH_443_HOSTS.get(host, host)}{port}/{path}" if host else ""
+    host = SSH_443_HOSTS.get(h := (host or "").lower(), h)
+    if not host or "@" in host:  # none, or git's rare [user@host:port]:path form: no key (its checkout is the id)
+        return ""
+    home = path == "~" or path.startswith("~/")
+    path = path[2:] if home else path
+    if host in FORGE_HOSTS:
+        return f"{host}/{path.lstrip('/').lower()}"
+    user = re.match(r"[^/]*//([^@/:]*)[^@/]*@", remote) if home else None
+    return f"{user[1] if user else ''}{'@' if home else ''}{host}{port}/{path}"
 
 
 def _base_id(project, kind, f=None):
