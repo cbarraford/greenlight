@@ -733,9 +733,14 @@ def main():
         assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
         wait(lambda: floors_seen(ui)[a] == (False, True), what=f"L1 {a} down")
         a_sessions = ui.eval(f"l1:{a}:basement", "[...panes.values()].filter(p => !p.keep).map(p => p.session)")["result"]
+        assert a_sessions, "L1 a's Basement has no shells"
+        wait(lambda: all(tmux_has(s) for s in a_sessions), timeout=20,  # reattached as it loads
+             what=f"its restored tabs' sessions {a_sessions} to be up again")
         assert ui.action("close", window=f"l1:{a}:basement")["ok"]
         wait(lambda: floors_seen(ui)[a] == (True, False), what=f"L1 {a}'s Basement's close button: up to L1 {a}")
-        assert a_base in terms(ui) and a_sessions and all(tmux_has(s) for s in a_sessions), ("its shells went", a_sessions)
+        time.sleep(2)  # a kill (a bridge message or a tmux process) would land in that time
+        assert a_base in terms(ui), ("the red button closed L1 a's Basement", terms(ui))
+        assert all(tmux_has(s) for s in a_sessions), ("its shells went", [(s, tmux_has(s)) for s in a_sessions])
         assert other(l1(ui), b)["basement"] is None, "a relaunch made L1 b's Basement before a trip down"
         for s in b_sessions:  # its layout's sessions, left running as a real quit leaves them (--uitest's quit ends its tmux server)
             subprocess.run(["tmux", "-L", ui.tmux_socket, "new-session", "-d", "-s", s], check=True, capture_output=True)
