@@ -763,6 +763,7 @@ _partial_jobs = [
 ]
 _pmv = dash.moves({**mine, "mr": {**mine["mr"], "failed_jobs": _partial_jobs}})
 assert _pmv[1]["jobs"] == ["lint", "e2e"], _pmv[1]
+assert dash.lifestage.failed_job_names({"failed_jobs": None}) == [] and dash.lifestage.failed_job_names({"failed_jobs": [{"name": ""}, {"name": "x"}]}) == ["x"]
 assert "- lint (test)\n- e2e: https://ci/1/e2e\n- ? (build): https://ci/1/build\n- ? (deploy)" in _pmv[1]["prompt"] and "None" not in _pmv[1]["prompt"], _pmv[1]["prompt"]
 assert dash.prompt_vals({**mine, "mr": {**mine["mr"], "failed_jobs": [{}]}})["failed_jobs"] is None
 _plife = dash.lifestage.place({**mine, "next": {"owner": "agent", "step": "ci_green", "action": "fix CI"},

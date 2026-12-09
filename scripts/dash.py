@@ -404,7 +404,7 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
             out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []),
-                        "jobs": [n for j in mr.get("failed_jobs") or [] if isinstance(n := j.get("name"), str) and n]})
+                        "jobs": lifestage.failed_job_names(mr)})
             agent, flags = move_launch(r, pick_of(picks.get(kind)))  # agent: the harness the Basement starts; flags: its launch args
             out[-1].update(agent=agent, flags=flags)
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
