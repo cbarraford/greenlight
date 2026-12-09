@@ -1843,6 +1843,255 @@ test("workspace card: the most urgent move on top, the rest under it, Terminal a
   await page.click("#card .also button:text-is('Fix CI')");
   assert.equal((await posts(page, "in")).pop().d, "claude -- $'fix ci'\r");
 });
+test("workspace card: a trees poll redraws its agent's pill, buttons and held moves; a quiet one leaves the DOM, focus and a half-typed goal alone (#363)", async page => {
+  const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "fx", path: "/w/fx", branch: "fx", main: false, agent: "done", state: "needs", puck: "fx",
+    resume: {session: "mc-fx-1", harness: "claude"},
+    mr: {ref: "!60", state: "opened"}, moves: [{kind: "threads", n: 2, prompt: "fix threads", own: false, repo: "greenlight"}, {kind: "ci", prompt: "fix ci", own: false, repo: "greenlight"}], ...x});
+  const poll = x => page.evaluate(t => term.workspaces({trees: [t]}), tree(x));
+  const look = () => page.$eval("#card", c => ({pill: c.querySelector(".hd .pill")?.textContent ?? null,
+    acts: [...c.querySelectorAll(".acts > button")].slice(0, 2).map(b => `${b.className}|${b.disabled}|${b.textContent.trim()}`),
+    move: [c.querySelector(".rv").className, c.querySelector(".rv .go").disabled, c.querySelector(".rv .go small").textContent],
+    also: [...c.querySelectorAll(".also button")].map(b => b.disabled)}));
+  const open = async () => { await page.locator(".ws", {hasText: "fx"}).first().click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
+  const asks = async () => (await posts(page, "tree")).filter(o => o.op === "info").length + (await posts(page, "suggest")).length;
+  await poll({}); await open();
+  const idle = {pill: "Agent done", acts: ["|false|Terminal", "pri|false|Claude"], move: ["rv bl", false, "Claude fixes and drafts replies; you OK the push"], also: [false]};
+  assert.deepEqual(await look(), idle);
+  const a0 = await asks();
+  // the agent starts while the card stays open: pill, agent button and moves all say so; the focused agent button hands focus to the card
+  await page.focus("#card .acts > :nth-child(2)");
+  await poll({agent: "working"});
+  assert.deepEqual(await look(), {pill: "Agent working", acts: ["|false|Terminal", "pri|true|Claude"], move: ["rv busy", true, "Unlocks when the agent stops"], also: [true]});
+  assert.equal(await page.$eval("#card .acts > :nth-child(2)", b => b.title), "Its agent is working");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "focus stays in the card");
+  // a poll that changes nothing: every part is the same node, and focus stays on the button you're on
+  await page.focus("#card .acts > :nth-child(1)");
+  await page.evaluate(() => { window.__k = [".hd", ".acts > :nth-child(1)", ".acts > :nth-child(2)", ".rv", ".rvp", ".also", ".conn"].map(s => document.querySelector("#card " + s)) });
+  assert.equal(await page.evaluate(() => window.__k.every(Boolean)), true, "every tracked node exists");
+  await poll({agent: "working"});
+  assert.deepEqual(await page.evaluate(() => window.__k.map((n, i) => n === document.querySelector("#card " + [".hd", ".acts > :nth-child(1)", ".acts > :nth-child(2)", ".rv", ".rvp", ".also", ".conn"][i]))),
+    [true, true, true, true, true, true, true], "an unchanged poll leaves the card alone");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), "Terminal");
+  // it stops: everything comes back, and focus on a redrawn but enabled control follows it to its replacement
+  await page.focus("#card .rv .mn");
+  await poll({});
+  assert.deepEqual(await look(), idle);
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card .rv .mn")), true, "focus follows the redrawn move's menu");
+  assert.equal(await asks(), a0, "a poll asks no tree info and no suggestion");
+  // a half-typed goal and a shown prompt survive a poll that redraws the move; the new move's menu hides its own preview
+  await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Show the prompt')");
+  await page.click("#card .goal"); await page.keyboard.type("half a goal");
+  await poll({agent: "working"});
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.tagName, document.activeElement.value]), ["TEXTAREA", "half a goal"]);
+  assert.equal(await page.$eval("#card .rvp", d => d.hidden), false, "the prompt stays shown");
+  await page.keyboard.press("Escape");
+  await poll({agent: "working", goal: "Set elsewhere"});
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /Set elsewhere/, "not editing: a goal set elsewhere shows");
+  await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Hide the prompt')");
+  assert.equal(await page.$eval("#card .rvp", d => d.hidden), true, "the redrawn menu drives the preview on screen");
+  // it waits on you with a terminal open: Answer becomes the primary
+  const n0 = await page.evaluate(() => tabs.length);
+  await page.evaluate(() => newTab("/w/fx")); await page.waitForFunction(n => tabs.length > n, n0); await open();
+  await poll({agent: "waiting"});
+  assert.deepEqual((await look()).acts, ["pri|false|Answer", "|true|Claude"]);
+  assert.equal((await look()).pill, "Agent waiting");
+  // it finishes: a real click on the agent button the poll re-enabled starts the default agent in a new tab
+  await poll({agent: "done"});
+  const n = await page.evaluate(() => tabs.length);
+  await page.click("#card .acts > :nth-child(2)");
+  assert.equal(await page.evaluate(() => tabs.length), n + 1, "a new tab");
+  assert.equal(await page.$eval("#card", c => c.hidden), true);
+  // a card opened by hover never takes focus from the terminal on a poll
+  const before = await page.evaluateHandle(() => document.activeElement);  // the new tab's terminal
+  await page.hover("#stage"); await page.locator(".ws", {hasText: "fx"}).first().hover(); await page.waitForSelector("#card:not([hidden])");
+  await poll({agent: "working"});
+  assert.equal(await page.$eval("#card .hd .pill", p => p.textContent), "Agent working");
+  assert.equal(await page.evaluate(b => document.activeElement === b, before), true, "the terminal keeps the keys");
+  // the default agent changes in Settings: its button names the new one, never the one the card opened with
+  await page.evaluate(t => term.workspaces({trees: [t], agents: ["codex"]}), tree({agent: "done"}));
+  assert.equal(await page.$eval("#card .acts > :nth-child(2)", b => b.textContent.trim()), "Codex");
+  assert.ok(await page.$("#card .acts > :nth-child(2) [data-icon=openai]"), "and its mark");
+});
+test("workspace card: after any trees poll the open card matches a fresh reopen: a stuck step, moves that come or go, CI (#363)", async page => {
+  const mv = (kind, n) => ({kind, n, prompt: "fix " + kind, own: false, repo: "greenlight"}), stuck = {stuck: true, reason: "Failed 2× on this step"};
+  const mr = pipeline => ({ref: "!60", state: "opened", target_branch: "main", pipeline});
+  const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "fx", path: "/w/fx", branch: "fx", main: false, agent: "done", state: "needs", puck: "fx", mr: mr("running"), ...x});
+  const poll = x => page.evaluate(t => term.workspaces({trees: [t]}), tree(x));
+  const open = async () => { await page.locator(".ws", {hasText: "fx"}).first().click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
+  const html = () => page.$eval("#card", c => [...c.children].map(n => n.outerHTML).join("\n"));
+  await page.evaluate(() => term.suggest({name: "fx", label: "Next", prompt: "Do the next thing."}));
+  await poll({}); await open();
+  for (const x of [{agent: "working"}, {attempts: stuck}, {agent: "working", attempts: stuck}, {attempts: stuck}, {agent: "working"}, {},
+    {mr: mr("failed"), moves: [mv("ci"), mv("threads", 2)]}, {mr: mr("running"), moves: [mv("threads", 2)]}, {mr: mr("success"), moves: [mv("threads", 3), mv("ci")]},
+    {agent: "working", moves: [mv("threads", 3), mv("ci")]}, {moves: [mv("ci")]}, {}]) {
+    await poll(x); const live = await html();
+    await page.keyboard.press("Escape"); await open();
+    assert.equal(live, await html(), "after a poll to " + JSON.stringify(x));
+  }
+  // focus on the next step when the agent starts goes to the card; on an Also button it follows the redrawn one
+  await page.focus("#card .nx"); await poll({agent: "working"});
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "the disabled next step hands focus to the card");
+  await poll({moves: [mv("ci"), mv("threads", 2)]}); await page.keyboard.press("Escape"); await open();
+  await page.focus("#card .also button"); await poll({moves: [mv("ci"), mv("threads", 3)]});
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Resolve 3", "focus follows the Also button");
+  // a move's menu left open while a poll redraws the move closes and hands focus back to the card, rather than stranding it on body
+  await page.click("#card .rv .mn"); assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  assert.equal(await page.evaluate(() => document.querySelector("#menu").contains(document.activeElement)), true, "menu item has focus");
+  await poll({agent: "working", moves: [mv("ci"), mv("threads", 3)]});
+  assert.equal(await page.$eval("#menu", m => m.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "closing the move menu returns focus to the card");
+  await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Show the prompt')");
+  assert.equal(await page.$eval("#card .rvp", d => d.hidden), false, "the redrawn move's menu shows its preview");
+});
+test("workspace card: poll edge cases — newly needed suggest, fresh move/footer closures, Copy menu, landing moves, clamp, goal race (#363)", async page => {
+  const tree = x => ({ade: "cmux", project: "octo/greenlight", name: "fx", path: "/w/fx", branch: "feat-a", main: false, agent: "done", state: "needs", puck: "fx",
+    mr: {ref: "!60", web_url: "https://gl/mr/60", state: "opened"}, moves: [{kind: "verify", prompt: "v1", agent: "claude", own: false, repo: "greenlight"},
+      {kind: "ci", prompt: "ci-old", agent: "claude", own: false, repo: "greenlight"}], ...x});
+  const poll = x => page.evaluate(t => term.workspaces({trees: [t]}), tree(x));
+  const open = async () => { await page.locator(".ws", {hasText: "fx"}).first().click({button: "right"}); await page.waitForSelector("#card:not([hidden])") };
+  await poll({}); await open();
+  assert.equal((await posts(page, "suggest")).length, 0, "has moves: no suggest yet");
+  // F2a: payload-only poll on .also (identical outerHTML, no reopen) runs the updated prompt and agent
+  await poll({moves: [{kind: "verify", prompt: "v1", agent: "claude", own: false, repo: "greenlight"},
+    {kind: "ci", prompt: "ci-new", agent: "codex", own: false, repo: "greenlight"}]});
+  await page.click("#card .also button:text-is('Fix CI')");
+  assert.match((await posts(page, "in")).pop().d, /^codex .*ci-new/, "Also runs the updated prompt and agent without reopening");
+  // F2c: payload-only poll on .rv (verify agent change, identical outerHTML, no reopen) swaps both .rv and .rvp so menu and click stay live
+  await poll({}); await open();
+  await poll({moves: [{kind: "verify", prompt: "v1", agent: "codex", own: false, repo: "greenlight"},
+    {kind: "ci", prompt: "ci-old", agent: "claude", own: false, repo: "greenlight"}]});
+  await page.click("#card .rv .mn"); await page.click("#menu button:text-is('Show the prompt')");
+  assert.equal(await page.$eval("#card .rvp", d => d.hidden), false, "paired .rvp still driven by .rv menu after _sig-only swap");
+  await page.click("#card .rv .go");
+  assert.match((await posts(page, "in")).pop().d, /^codex .*v1/, "top move runs the updated agent without reopening");
+  // F2b + F3b: .ft reads polled branch & URL without outerHTML churn; Copy menu stays open and focused across an .rv redraw
+  await poll({}); await open();
+  await poll({branch: "feat-b", mr: {ref: "!60", web_url: "https://gl/mr/60-new", state: "opened"}});
+  await page.click("#card .ft button:has-text('Copy')");
+  assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await poll({agent: "working", branch: "feat-b", mr: {ref: "!60", web_url: "https://gl/mr/60-new", state: "opened"}});
+  assert.equal(await page.$eval("#menu", m => m.hidden), false, "Copy menu survives an .rv redraw");
+  assert.equal(await page.evaluate(() => document.querySelector("#menu").contains(document.activeElement)), true, "Copy menu keeps focus");
+  await page.click("#menu button:text-is('Branch name')");
+  assert.equal((await posts(page, "copy")).pop().text, "feat-b", "Copy reads the polled branch");
+  await page.click("#card .ft button:has-text('Open !60')");
+  assert.equal((await posts(page, "url")).pop().url, "https://gl/mr/60-new", "Open MR reads the polled URL");
+  // F3a (removal) + F1: poll removes .rv while its menu is open (focus returns to card) AND transitions to no moves + advice:null -> asks suggest once
+  await open();
+  await page.click("#card .rv .mn"); assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await poll({moves: [], advice: null});
+  assert.equal(await page.$eval("#menu", m => m.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "removing .rv with its menu open returns focus to the card");
+  assert.equal((await posts(page, "suggest")).length, 1, "newly appearing .nx/.rec requests suggest once");
+  await poll({moves: [], advice: null});
+  assert.equal((await posts(page, "suggest")).length, 1, "a repeat poll does not spam suggest");
+  await page.evaluate(() => term.suggest({name: "fx", label: "Ship it", prompt: "Ship now.", advice: "Ready to ship."}));
+  assert.match(await page.$eval("#card .nx", b => b.textContent), /Ship it/);
+  assert.match(await page.$eval("#card .rec", d => d.textContent), /Ready to ship\./);
+  // F4a + F4b: landing moves keyed by kind/step; mg.st, mg.ok (when unreplaced) & mg.no survive a move drop, while a new landing move replaces mg.ok
+  await poll({moves: [{kind: "ready"}]});
+  await page.click("#card .mg .go");
+  assert.match(await page.$eval("#card .mg", d => d.className), /\bst\b/);
+  await poll({moves: []});
+  assert.match(await page.$eval("#card .mg", d => d.className), /\bst\b/, "in-flight spinner survives a poll without the move");
+  await page.evaluate(() => term.tree({op: "ready", path: "/w/fx", ref: "!60"}));
+  assert.match(await page.$eval("#card .mg", d => d.className), /\bok\b/);
+  await poll({moves: []});
+  assert.match(await page.$eval("#card .mg", d => d.className), /\bok\b/, "confirmation stays when poll drops the completed move");
+  await poll({moves: [{kind: "merge", how: "Squash", target: "main"}]});
+  assert.equal(await page.$$eval("#card .mg", a => a.length), 1, "new landing move replaces old ok without stacking");
+  assert.match(await page.$eval("#card .mg .go", b => b.textContent), /Merge !60/, "new Merge replaces completed Ready");
+  await page.click("#card .mg .go");
+  assert.match(await page.$eval("#card .mg", d => d.className), /\barm\b/);
+  await poll({moves: [{kind: "merge", how: "Squash", target: "main"}]});
+  assert.match(await page.$eval("#card .mg", d => d.className), /\barm\b/, "armed Merge survives a poll");
+  await page.click("#card .mg .go");
+  await page.evaluate(() => term.tree({op: "merge", path: "/w/fx", ref: "!60", error: "branch protected"}));
+  assert.match(await page.$eval("#card .mg", d => d.className), /\bno\b/);
+  await poll({moves: []});
+  assert.match(await page.$eval("#card .mg", d => d.textContent), /branch protected/, "refusal stays readable after poll drops the move");
+  // F6a + F6b: live goal on Escape after poll, submit back to original value, partial + stale poll hold, palette visibility, and error revert
+  await page.keyboard.press("Escape"); await poll({goal: "A", moves: []}); await open();
+  await page.click("#card .goal");
+  await poll({goal: "B", moves: []});
+  await page.keyboard.press("Escape");
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /B/, "Escape after a poll shows the polled goal");
+  await page.click("#card .goal"); await page.fill("#card textarea", "A"); await page.keyboard.press("Enter");
+  assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "goal", path: "/w/fx", text: "A"});
+  await page.evaluate(() => term.workspaces({trees: [], hostsPending: true}));  // partial poll omitting /w/fx must not drop goalHold
+  await poll({goal: "B", moves: []});
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /A/, "stale in-flight poll after partial listing does not flip a just-saved goal back");
+  assert.equal(await page.evaluate(() => goalOf("/w/fx", wsInfo("/w/fx"))), "A", "shared goalOf exposes held goal to other views");
+  // two quick saves (B -> A -> A2): a poll reporting intermediate A still holds A2
+  await page.click("#card .goal"); await page.fill("#card textarea", "A2"); await page.keyboard.press("Enter");
+  await poll({goal: "A", moves: []});
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /A2/, "intermediate save landing does not drop the newer goal hold");
+  await poll({goal: "A2", moves: []}); await poll({goal: "C", moves: []});
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /C/, "a new goal from elsewhere updates once confirmed");
+  await page.click("#card .goal"); await page.fill("#card textarea", "D"); await page.keyboard.press("Enter");
+  await page.evaluate(() => term.tree({op: "goal", path: "/w/fx", error: "disk full"}));
+  await page.click("#dlg button");
+  assert.match(await page.$eval("#card .goal", g => g.textContent), /C/, "failed save reverts to the server goal");
+  // R3: focus matches buttons by identity, never shifting to an unrelated neighbour when siblings appear/disappear
+  await poll({goal: "C", mr: {ref: "!60", state: "opened"}, moves: []});  // no web_url: footer has Copy, Close, Delete
+  await page.focus("#card .ft button.del");
+  await poll({goal: "C", mr: {ref: "!60", web_url: "https://gl/mr/60", state: "opened"}, moves: []});  // adds Open !60 at front
+  assert.equal(await page.evaluate(() => document.activeElement.textContent.trim()), "Delete…", "adding Open MR keeps focus on Delete");
+  await poll({goal: "C", moves: [{kind: "threads", n: 2, prompt: "t", own: false, repo: "greenlight"}, {kind: "ci", prompt: "c", own: false, repo: "greenlight"}, {kind: "verify", prompt: "v", own: false, repo: "greenlight"}]});
+  await page.focus("#card .also button:text-is('Fix CI')");
+  await poll({goal: "C", moves: [{kind: "threads", n: 2, prompt: "t", own: false, repo: "greenlight"}, {kind: "verify", prompt: "v", own: false, repo: "greenlight"}]});
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "removing the focused Also move hands focus to the card, not to Verify");
+  // R2-1: a failed avatar in .by is remembered so quiet polls leave .by untouched
+  const badMr = {ref: "!60", state: "opened", by: {name: "bot", avatar: "https://127.0.0.1:1/dead.png"}};
+  await poll({goal: "C", moves: [], mr: badMr});
+  await page.evaluate(() => { const img = document.querySelector("#card .by img"); if (img) img.dispatchEvent(new Event("error")) });
+  assert.equal(await page.$("#card .by img"), null, "dead avatar removed on error");
+  await page.evaluate(() => { window.__by = document.querySelector("#card .by") });
+  await poll({goal: "C", moves: [], mr: badMr});
+  assert.equal(await page.evaluate(() => window.__by === document.querySelector("#card .by") && !document.querySelector("#card .by img")), true, "quiet poll keeps .by node without re-inserting dead avatar");
+  // F5: card growing taller on a poll re-clamps inside the viewport
+  await page.evaluate(() => { const c = document.getElementById("card"); c.style.top = (innerHeight - c.offsetHeight - 6) + "px" });
+  await poll({goal: "C", advice: "Check CI and threads before merging.", steps: ["mr_open", "ci_green", "merge"], step_index: 1, step: "ci_green",
+    mr: {ref: "!60", state: "opened", pipeline: "failed", conflicts: true, threads: 3},
+    moves: [{kind: "threads", n: 3, prompt: "p", own: false, repo: "greenlight"}, {kind: "ci", prompt: "c", own: false, repo: "greenlight"}]});
+  assert.ok(await page.$eval("#card", c => c.getBoundingClientRect().bottom <= innerHeight - 5), "taller card re-clamps on screen");
+  // Rebase integration (#365 + #363): cardSync keeps cardBack for Esc-to-row and rebinds menuBack across .ft/.rv swaps
+  await page.keyboard.press("Escape");
+  const row = page.locator('#tree .ws[data-k="w/w/fx"]');
+  await row.focus(); await page.keyboard.press("Shift+F10");
+  await page.waitForSelector("#card:not([hidden])");
+  await poll({goal: "C", agent: "working", mr: {ref: "!60", state: "opened"}, moves: []});  // no web_url, redraws card
+  await page.click("#card .ft button:has-text('Copy')");
+  assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await poll({goal: "C", agent: "done", mr: {ref: "!60", web_url: "https://gl/mr/60", state: "opened"}, moves: []});  // swaps .ft (adds Open !60 before Copy)
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#menu", m => m.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.k), "copy", "Esc from Copy menu after .ft swap returns to the replacement Copy button");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.$eval("#card", c => c.hidden), true);
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.k), "w/w/fx", "Esc from polled card still returns focus to the sidebar row");
+  // Dialog over the card's move menu while a poll swaps .rv: closing the dialog returns to the replacement ▾ button
+  await row.focus(); await page.keyboard.press("Shift+F10");
+  await page.waitForSelector("#card:not([hidden])");
+  await poll({goal: "C", agent: "done", moves: [{kind: "verify", prompt: "v1", agent: "claude", own: false, repo: "greenlight"}]});
+  await page.click("#card .rv .mn"); assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await page.evaluate(() => { window.__d = ask({title: "Notice", text: "hi", cancel: false}) });
+  await page.waitForSelector("#dlg:not([hidden])");
+  await poll({goal: "C", agent: "working", moves: [{kind: "verify", prompt: "v1", agent: "claude", own: false, repo: "greenlight"}]});
+  assert.equal(await page.$eval("#menu", m => m.hidden), true, "poll swapping .rv closes its move menu under the dialog");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#dlg[hidden]", {state: "attached"});
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#card .rv .mn")), true, "closing dialog over redrawn move menu returns to the replacement ▾");
+  // Dialog over the card's move menu while a poll removes .rv completely: closing the dialog returns to #card, not the terminal
+  await page.click("#card .rv .mn"); assert.equal(await page.$eval("#menu", m => m.hidden), false);
+  await page.evaluate(() => { window.__d = ask({title: "Notice 2", text: "hi", cancel: false}) });
+  await page.waitForSelector("#dlg:not([hidden])");
+  await poll({goal: "C", agent: "working", moves: []});
+  assert.equal(await page.$eval("#menu", m => m.hidden), true, "poll removing .rv closes its move menu under the dialog");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#dlg[hidden]", {state: "attached"});
+  assert.equal(await page.evaluate(() => document.activeElement.id), "card", "closing dialog after .rv removal returns focus to #card");
+});
 test("workspace card: Merge asks once more, then merges; the forge's refusal shows verbatim", async page => {
   const t = ok => ({trees: [{ade: "cmux", project: "octo/greenlight", name: "mg", path: "/w/mg", branch: "mg", main: false, agent: "done", state: "needs", puck: "mg",
     mr: {ref: "!61", state: "opened"}, moves: [{kind: "merge", how: "Squash", target: "main"}, {kind: "review", prompt: "rv", own: false, repo: "greenlight"}]}]});
