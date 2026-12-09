@@ -68,48 +68,48 @@ def test_swift_to_js_bridge_exports_exist():
     assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
 
 
-def _strip_swift_comments(text: str) -> str:
-    """Drop `//` and (nested) `/* */` comments, keeping string literals (a `//` in `"http://…"` stays) and newlines."""
+def _swift_code_only(text: str) -> str:
+    """Swift source with `//` and (nested) `/* */` comments dropped and each string literal reduced to `""`, so a
+    `reload()`, `}` or `//` inside either can't be read as code. A block comment keeps its newlines."""
     out, i, n = [], 0, len(text)
     while i < n:
         end = check_safety._skip_swift_string(text, i)
         if end is not None:
-            out.append(text[i:end])
+            out.append('""')
             i = end
         elif text.startswith("//", i):
             j = text.find("\n", i)
             i = n if j == -1 else j
         elif text.startswith("/*", i):
-            depth, i = 1, i + 2
-            while i < n and depth:
-                if text.startswith("/*", i):
-                    depth, i = depth + 1, i + 2
-                elif text.startswith("*/", i):
-                    depth, i = depth - 1, i + 2
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
                 else:
-                    i += 1
-            out.append(" ")
+                    j += 1
+            out.append(" " + "\n" * text.count("\n", i, j))
+            i = j
         else:
             out.append(text[i])
             i += 1
     return "".join(out)
 
 
-# Recovering a crashed page: reload it, or load its URL/HTML again (the app's pages all come from `loadFileURL`).
-_RECOVERS_PAGE = re.compile(r"\b(?:reload(?:FromOrigin)?|load(?:FileURL|HTMLString)?)\(")
+# Recovering a crashed page: reload it, or load it again (`loadFileURL` for the bundled pages, `load(URLRequest…)` for
+# an http(s) one, `loadHTMLString`). A bare `load(` isn't enough: `cache.load()` doesn't touch the web view.
+_RECOVERS_PAGE = re.compile(r"\b(?:reload(?:FromOrigin)?|loadFileURL|loadHTMLString)\(|\bload\(\s*URLRequest\b")
 
 
 def _terminate_handlers_without_reload(swift: str) -> list[str]:
     """Bodies of `webViewWebContentProcessDidTerminate` implementations that never reload or re-load the page.
-    Comments are stripped from each `func` on (a known code position, so an earlier odd string can't shift it):
-    a `reload()` or `}` in a comment neither passes nor cuts short the body."""
+    The source is reduced to code once, from its start, so a commented-out or quoted `func` isn't an implementation
+    and a `reload()` or `}` in a comment or string neither passes nor cuts short the body."""
+    code = _swift_code_only(swift)
     bad = []
-    for m in re.finditer(r"^[^\n/]*?\bfunc\s+webViewWebContentProcessDidTerminate\b", swift, re.M):
-        rest = _strip_swift_comments(swift[m.start():])
-        head = re.search(r"\bfunc\s+webViewWebContentProcessDidTerminate\b[^{]*\{", rest)
-        if not head:
-            continue
-        body = check_safety._extract_brace_block(rest, head.end() - 1)
+    for m in re.finditer(r"\bfunc\s+`?webViewWebContentProcessDidTerminate\b`?[^{]*\{", code):
+        body = check_safety._extract_brace_block(code, m.end() - 1)
         if not _RECOVERS_PAGE.search(body):
             bad.append(body)
     return bad
@@ -133,8 +133,20 @@ def test_webcontent_terminate_handlers_reload():
     # re-loading the page's file or HTML recovers it too; a `//` inside a string isn't a comment
     assert _terminate_handlers_without_reload(head + "    w.loadFileURL(u, allowingReadAccessTo: d)\n}") == []
     assert _terminate_handlers_without_reload(head + '    w.load(URLRequest(url: URL(string: "http://x/}")!))\n}') == []
-    # a commented-out implementation is not an implementation
+    # a commented-out (line or block) or quoted implementation is not an implementation
     assert _terminate_handlers_without_reload("// " + head + "}") == []
+    assert _terminate_handlers_without_reload("/*\n" + head + "}\n*/") == []
+    assert _terminate_handlers_without_reload('let s = """\n' + head + '}\n"""') == []
+    # a `/` earlier on the line, or a backticked name, doesn't hide a real handler
+    for pre in ("/* x */ ", "let a = 1 / 2; ", 'let u = "http://x"; ', "@objc "):
+        assert len(_terminate_handlers_without_reload(pre + head + "}")) == 1, pre
+    assert len(_terminate_handlers_without_reload(head.replace("webViewWebContentProcessDidTerminate", "`webViewWebContentProcessDidTerminate`") + "}")) == 1
+    # loading something other than the page, or naming reload() in a string, doesn't recover it
+    for fake in ("    cache.load()\n", "    NSImage.load(x)\n", '    NSLog("not calling reload()")\n'):
+        assert len(_terminate_handlers_without_reload(head + fake + "}")) == 1, fake
+    assert _terminate_handlers_without_reload(head + "    w.loadHTMLString(html, baseURL: nil)\n}") == []
+    # a block comment keeps its newlines
+    assert _swift_code_only("a /* x\ny */ b") == "a  \n b"
 
 
 def test_dash_snapshot_contract_shape(tmp_path, monkeypatch):
