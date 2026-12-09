@@ -548,8 +548,8 @@ def verify_outside_idle_agent(ui1: uitest.UITestSession) -> None:
             rec.write_text(json.dumps({**recs, ws: {**seed, "session": "mc-uitest-own"}}))
             poke_stream(ui1)
             ui1.wait_for("dashboard", f"puckOf({name!r}).resume?.session === 'mc-uitest-own'", timeout=20)
-            _basement_click(ui1, name, ws, "Attach to its Claude Code session in the Basement (B1)")
-            ui1.wait_for("terminal", "cur.focus?.session === 'mc-uitest-own'", timeout=10)
+            # first: the Basement's focus is still the plain shell the button opened above, so this wait is Connect's own
+            assert ui1.eval("terminal", "cur.focus?.session")["result"] != "mc-uitest-own"
             sel, pc = _page_connect(ui1, name)
             assert not pc["disabled"] and "running session in the Basement" in pc["title"], pc
             assert ui1.native_click("dashboard", sel)["ok"]
@@ -558,6 +558,8 @@ def verify_outside_idle_agent(ui1: uitest.UITestSession) -> None:
             assert not any("--resume" in t for t in _typed(ui1, ws).values()), "Connect resumed beside our own live session"
             ui1.eval("dashboard", "closePage()")
             print("ok  our own live session: the Agents view's Connect (a real click) attaches to it in the Basement")
+            _basement_click(ui1, name, ws, "Attach to its Claude Code session in the Basement (B1)")
+            ui1.wait_for("terminal", "cur.focus?.session === 'mc-uitest-own'", timeout=10)
             subprocess.run([*tm, "kill-session", "-t", "mc-uitest-own"], capture_output=True)
             rec.write_text(json.dumps({**recs, ws: seed}))
             print("ok  our own live session beside the idle outside claude: the Basement button still attaches")

@@ -1869,27 +1869,36 @@ function copySessionId(text, key, kind = "id"){
   if (!key.startsWith("ao:")) renderMain();
   if (ui.out) outHead();
 }
+ui.connOpened = {};  // connKey → when Connect last resumed that workspace's session
+const connKey = p => `${p._runHost || ""}\u0000${p.path}`;
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // our tmux session's name (App.swift resumeOf)
 // What Connect does (issue 432), as the Basement card's (terminal.html connTarget): our own live session in that worktree attaches in
 // the Basement; an agent still open elsewhere (at work, waiting on you, or outside our tmux in any state: add_resume's busy and
 // `outside`) makes it wait, since resuming its session beside it puts two writers on one session; else it resumes in a new terminal
-function connPlan(p){  // {live: a session to attach} | {busy: why it waits} | {cmd: the resume to type} | null
+function connPlan(p){  // {live: a session to attach} | {busy: why it waits} | {s: sessionInfo, its cmd to type} | null
   const s = sessionInfo(p); if (!s) return null;
   const live = [p.resume && p.resume.session, ...Array.isArray(p.agentSessions) ? p.agentSessions : []].find(SESSION_OK);
   if (live) return {live};
-  const st = p.agent && p.agent.state;
+  if (!s.cmd) return null;  // a harness we can't resume: nothing to wait for either
+  const st = p.agent && p.agent.state, opened = ui.connOpened[connKey(p)];
+  // one Connect resumed it a moment ago: until a snapshot lists that terminal's session (then it attaches), a second click
+  // would resume it twice (terminal.html's p.resumes, the same minute)
+  if (opened && Date.now() - opened < 60e3) return {busy: "Just opened in a new terminal: Connect attaches once it's running"};
   if (p.outside) return {busy: "Its agent is still open outside Greenlight: Connect when it quits"};
   if (st === "working" || st === "waiting") return {busy: `Its agent is ${st === "waiting" ? "waiting on you" : "still working"}: Connect when it stops`};
-  return s.cmd ? {cmd: s.cmd, s} : null;
+  return {s};
 }
 function connectSession(p){
-  const cur = p && puckOf(p.name) || p, c = cur && connPlan(cur);  // from what's known now: the button may predate the last snapshot
-  if (!c || c.busy || typeof cur.path !== "string" || !cur.path) return;
+  // from what's known now (the button may predate the last snapshot): this puck, not a same-named twin on another host or repo
+  const cur = p && ui.snap && arr(ui.snap.pucks).find(x => x.name === p.name && x.path === p.path && (x._runHost || "") === (p._runHost || "")),
+    c = cur && connPlan(cur);
+  if (!c || c.busy || typeof cur.path !== "string" || !cur.path) return (renderMain(), ui.out && outHead());  // gone or busy since: redraw it
   if (!/^\/[\w./@+-]{1,300}$/.test(cur.path) || cur.path.includes(".."))
     return note("Couldn't open terminal", "Greenlight can't open a terminal at this path (spaces or unusual characters).", true);
   if (c.live) return post({cmd: "basement", path: cur.path, resume: {session: c.live}});
   const s = c.s;
   post({cmd: "connectSession", path: cur.path, resume: {harness: s.harness, sessionId: s.id, ...(s.bin ? {bin: s.bin} : {})}});
+  ui.connOpened[connKey(cur)] = Date.now(); renderMain(); if (ui.out) outHead();
 }
 function sessionControls(p, scope){
   const s = sessionInfo(p); if (!s) return null;
@@ -1904,7 +1913,7 @@ function sessionControls(p, scope){
       onclick: e => copySessionId(e && e.shiftKey && s.cmd ? s.cmd : s.id, key, e && e.shiftKey && s.cmd ? "cmd" : "id")},
       icon(copied ? "check" : "copy", 12), h("span", {class: copied ? null : "mono"}, copied ? (ui.copiedSid.kind === "cmd" ? "Copied cmd" : "Copied") : shortSid(s.id))),
     p.path && c ? h("button", {type:"button", class:"aconn", id: `${scope}-conn-${cssId(p.name)}`, disabled: !!c.busy,
-      title: c.busy || (c.live ? `Open its agent's running session in the Basement (B1)` : `Open new terminal in ${p.name} and run: ${c.cmd}`),
+      title: c.busy || (c.live ? `Open its agent's running session in the Basement (B1)` : `Open new terminal in ${p.name} and run: ${c.s.cmd}`),
       "aria-label": c.busy ? `Connect to ${p.name} session: ${c.busy}` : c.live ? `Connect to ${p.name}'s running session in the Basement` : `Connect to ${p.name} session in new terminal`,
       onclick: () => connectSession(p)},
       icon("terminal", 12), "Connect") : null);
@@ -4317,7 +4326,8 @@ function renderMain(){
   main.querySelectorAll(".w-log").forEach((e, i) => { if (inner[i]) e.scrollTop = inner[i] });
   const fsv2 = fsKeep && main.querySelector(".fsv");
   if (fsv2) { const tw = fsv2.querySelector(".fstw"), pb = fsv2.querySelector(".fspb"); if (tw) tw.scrollTop = fsKeep.tw; if (pb && ui.fsPb && fsv2.dataset.k === ui.fsPb[0]) pb.scrollTop = ui.fsPb[1] }  // ponytail: matched by order; key them if a layout ever reorders logs
-  if (fid) keysHere(() => { const fi = document.getElementById(fid); if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} } });  // a Full send row, Retry: never focus() with the keys in the composer
+  // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
+  if (fid) keysHere(() => { let fi = document.getElementById(fid); if (fi?.disabled && fi.classList.contains("aconn")) fi = fi.parentElement.querySelector(".asid"); if (fi) { fi.focus({preventScroll: true}); try { fi.setSelectionRange(...fsel) } catch {} } });
   if (fname && keysAway && navEl(fname)) ringLater = fname;  // the keys are elsewhere: rung once they're back
   else if (ringLater && !navEl(ringLater)) ringLater = "";  // its workspace is gone (or out of view): nothing waits
   else if (fname) ringBack(fname, false);  // the same hex (no card replayed), never scrolled

@@ -4156,6 +4156,13 @@ test("Agents view Connect (#432): an agent still open (outside Greenlight in any
   // A forged session name attaches nothing: the working agent's Connect waits
   assert.ok(await page.locator(".acard[data-name='forged'] button.aconn").isDisabled());
   assert.equal((await posts("connectSession")).length, 0, "no click above resumed a session");
+  // Its page, idle, Connect focused: an outside agent opening there disables it on the next snapshot, and focus lands on Copy beside it
+  await page.evaluate(() => openPage("idle"));
+  await page.focus("#wp-conn-idle");
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: pucks.map(p => p.name === "idle" ? {...p, outside: true} : p)});
+  assert.ok(await page.locator("#wp-conn-idle").isDisabled());
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "wp-sid-idle", "a Connect that now waits hands focus to its Copy");
+  await page.evaluate(s => { window.mc.update(s); closePage() }, {...SNAP, pucks});
   // All output, idle: Connect resumes. An outside agent opening there disables it on the next snapshot (focus moves off it), and
   // once that agent quits Connect resumes again
   await page.evaluate(() => openOut("idle"));
@@ -4168,7 +4175,29 @@ test("Agents view Connect (#432): an agent still open (outside Greenlight in any
   await page.evaluate(s => window.mc.update(s), {...SNAP, pucks});
   await strip.click();
   assert.deepEqual((await posts("connectSession")).pop(), {cmd: "connectSession", path: "/w/idle", resume: {harness: "claude", sessionId: sid}});
+  // a second click (or the next snapshot, before its new terminal's session is listed) never resumes it twice
+  assert.ok(await strip.isDisabled(), "Connect waits for the terminal it just opened");
+  assert.match(await strip.getAttribute("title"), /Just opened in a new terminal/);
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks});
+  assert.ok(await strip.isDisabled());
+  assert.equal((await posts("connectSession")).length, 1);
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: pucks.map(p => p.name === "idle" ? {...p, agentSessions: ["mc-idle"]} : p)});
+  assert.match(await strip.getAttribute("title"), /running session in the Basement/, "once listed, it attaches");
   await page.keyboard.press("Escape");
+  // Same-named twins (one workspace on two hosts, same path): each card's Connect acts on its own puck. The local one is
+  // working with no session of ours (waits); the other host's has our live session (attaches), and its click attaches that one
+  const twA = {...mk("tw", "working"), _runHost: "local"}, twB = {...mk("tw", "working", {resume: {harness: "claude", session: "mc-tw"}}), _runHost: "box"};
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [twA, twB]});
+  const tw = page.locator(".acard[data-name='tw'] button.aconn");
+  assert.equal(await tw.count(), 2);
+  const twEnabled = await tw.evaluateAll(bs => bs.map(b => !b.disabled));
+  assert.equal(twEnabled.filter(Boolean).length, 1, "one twin attaches, the other waits");
+  await tw.nth(twEnabled.indexOf(true)).click();
+  assert.deepEqual((await posts("basement")).pop(), {cmd: "basement", path: "/w/tw", resume: {session: "mc-tw"}}, "the clicked twin's own session");
+  // A harness Greenlight can't resume, its agent still working: Copy only, no Connect that could never come back
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: [mk("odd", "working", {}, {session_harness: "mystery"})]});
+  assert.equal(await page.locator(".acard[data-name='odd'] button.asid").count(), 1);
+  assert.equal(await page.locator(".acard[data-name='odd'] button.aconn").count(), 0);
 });
 
 test("hoverCard handles scanned:0 and host clock skew via hostNow() (BUG-UI-1)", async page => {
