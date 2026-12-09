@@ -129,6 +129,23 @@ test("the sidebar's counts never cut one off, and a failed scan's long reason gi
   assert.deepEqual(page._errs, []);
 });
 
+test("a terminal out of sight stops drawing; shown again, it draws what came meanwhile", async page => {
+  page = await boot(page.context().browser()); await page.evaluate(() => { newTab(); newTab() }); await page.waitForTimeout(300);
+  const r = await page.evaluate(async () => {
+    const wait = ms => new Promise(r => setTimeout(r, ms)), ps = [...panes.values()];
+    const was = ps.find(p => !p.tab.r.hidden), h = ps.find(p => p.tab.r.hidden), c = h.box.querySelector("canvas"), before = c.toDataURL();
+    const hiddenLoops = ps.filter(p => p.tab.r.hidden).map(p => !!p.t.animationFrameId);
+    term.feed(h.id, btoa("from a hidden tab\r\n".repeat(5))); await wait(150);
+    const drawnHidden = c.toDataURL() !== before;
+    show(h.tab); render(); await wait(300);
+    return {hiddenLoops, shownLoop: !!was.t.animationFrameId, drawnHidden, drawnOnShow: c.toDataURL() !== before, back: !!h.t.animationFrameId, leftPaused: !was.t.animationFrameId};
+  });
+  assert.ok(r.hiddenLoops.length && r.hiddenLoops.every(x => !x), "hidden tabs' panes draw no frames");
+  assert.ok(!r.drawnHidden && r.drawnOnShow && r.back, "output to a hidden pane draws once it's shown, and its loop runs again");
+  assert.ok(r.leftPaused, "the tab left behind stops drawing");
+  assert.deepEqual(page._errs, []);
+});
+
 test("⌘W, ⌘Q, ⌘M… reach the app's menu: the terminal doesn't swallow them", async page => {
   page = await boot(page.context().browser()); await page.evaluate(() => newTab()); await page.waitForTimeout(200);
   const eat = await page.evaluate(() => ["w", "q", "m", ","].filter(k => { const e = new KeyboardEvent("keydown", {key: k, code: k === "," ? "Comma" : "Key" + k.toUpperCase(), metaKey: true, bubbles: true, cancelable: true});

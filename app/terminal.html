@@ -1030,6 +1030,12 @@ function ownBlocks(t){
   };
 }
 
+// a pane out of sight stops drawing too, not only a hidden tab's (showOnly): ⌘⇧↵ zoom hides a tab's other panes, and puts them
+// back, with no show(). ghostty-web would draw them every frame anyway, and each keystroke and its echo queued behind it. The
+// observer switches the loop through drawLoop, so a pane back in sight redraws every row, what was written meanwhile too.
+const offscreen = new IntersectionObserver(es => es.forEach(({target: {_p: p}, isIntersecting: on}) => drawLoop(p, on)));
+function idleOffscreen(p, host){ host._p = p; offscreen.observe(host) }
+
 // a pane: one terminal on one pty, with a header that shows once its tab is split
 function newPane(tab, cmd, session = sid()){
   const id = ++seq, box = el("div", "pane"), head = el("div", "ph"), host = el("div", "t");
@@ -1046,7 +1052,7 @@ function newPane(tab, cmd, session = sid()){
   panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
   return {p, mount(){
-    t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
+    t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize(); idleOffscreen(p, host); if (tab.r.hidden) drawLoop(p, false);  // the app's split into a tab not on screen
     t.attachCustomKeyEventHandler(e => { const s = e.metaKey || e.isComposing ? null : ghostKey(t, e); if (s) t.input(s, true); return typeof s === "string" });
     t.attachCustomWheelEventHandler(e => wheel(p, e));
     host.addEventListener("mousemove", e => { clearTimeout(p.lnkT); p.lnkT = setTimeout(() => linkHover(p, e), 40) });  // after ghostty-web's own 16ms-throttled hover
@@ -1373,7 +1379,7 @@ function drag(e, dv, down){
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !treesSeen.has(p.tab.ws)
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
-function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } p.t.dispose && p.t.dispose() }
+function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } offscreen.unobserve(p.box.querySelector(".t")); p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
   const tab = p.tab, parent = p.box.parentElement;
