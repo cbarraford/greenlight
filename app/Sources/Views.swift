@@ -2429,7 +2429,7 @@ struct ChatView: View, Looked {
             Spacer(minLength: DS.Space.s8)
             HStack(spacing: DS.Space.s4) {
                 newChat(showLabel: showResetLabel)
-                if c.session == 0 { VoiceButtons(v: c.voice, c: c) }  // voice and its own window: the main chat's
+                VoiceButtons(v: c.voice, c: c)  // style, voice and its own window: every Center window's chat
             }
         }
     }

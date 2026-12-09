@@ -1194,8 +1194,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             if let self, self.capture == nil, self.greenlight.inboxOpen, e.window === self.window, !(e.window?.firstResponder is NSTextView),
                self.greenlight.inboxKey(e) { return nil }  // the inbox's keys, unless a reply is being typed
-            if let self, self.capture == nil, e.keyCode == kVK_Escape, self.greenlight.voice.on || self.greenlight.voice.starting,  // Esc leaves live chat, or stops it starting (sheets keep theirs)
-               !self.greenlight.settingsOpen, !self.greenlight.inboxOpen { self.greenlight.voice.stopAll(); return nil }
+            if let self, self.capture == nil, e.keyCode == kVK_Escape, case let v = self.liveVoice, v.on || v.starting,  // Esc leaves live chat, or stops it starting (sheets keep theirs)
+               !self.greenlight.settingsOpen, !self.greenlight.inboxOpen { v.stopAll(); return nil }
             guard let self, self.capture == nil, e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
                   e.keyCode == kVK_UpArrow || e.keyCode == kVK_DownArrow,
                   let w = e.window, let f = self.floorGo[ObjectIdentifier(w)] else { return e }
@@ -1395,7 +1395,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// One Chief for every window: it's told which one you were last in (a terminal's tab, the dashboard's open workspace), so
     /// "this one" or "merge it" means that workspace. The chat window itself doesn't count.
     func noteFocus(_ w: NSWindow) {
-        guard w !== chatWindow, let web = w.contentView as? WKWebView ?? webs.first(where: { $0.window === w }) else { return }
+        guard w !== chatWindow, !l1s.values.contains(where: { $0.chatWin === w }), let web = w.contentView as? WKWebView ?? webs.first(where: { $0.window === w }) else { return }
         let id = termWins.first { $0.value === w }?.key
         // a second Greenlight Center window tells only its own Chief; a terminal (every project) tells them all
         let cores = l1s.values.first { $0.w === w }.map { [$0.c] } ?? (id != nil ? [greenlight] + l1s.values.map(\.c) : [greenlight])
@@ -1875,7 +1875,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let q = greenlight.waiting.first(where: { $0.id.uuidString == id }) { b["dismiss"] as? Bool == true ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text) }
             pushedBell = ""; pushedDecisions = ""; tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
         }
-        if cmd == "toggleChat", l == nil { appToggleChat() }
+        if cmd == "toggleChat" { toggleChat(in: l) }  // the window's own chat
         if cmd == "queue" { lastQueue = Date(); greenlight.inboxOpen = false }  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
         // The Decision Queue's Approve & run / Deny of a Chief call (the main chat's; the page arms Bash first)
         if cmd == "approve" || cmd == "deny", let id = b["id"] as? String, UUID(uuidString: id) != nil {
@@ -2213,7 +2213,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func l1Of(_ k: NSWindow?) -> (l: L1?, w: NSWindow)? {
         guard let k else { return nil }
         if k === window || k === chat.window || viewWindows.values.contains(k) { return (nil, k) }  // the main chat, popped out, is its too
-        return l1s.values.first { $0.w === k }.map { ($0, k) }
+        return centerL1(k).map { ($0, $0.w) }  // an L1's popped-out chat: that L1's
     }
     @objc func appNewWindow() { newWindow(in: NSApp.keyWindow) }
     /// ⌘N makes another of the window you're in: in Greenlight Center, another Greenlight Center with its projects; else a terminal window.
@@ -2230,7 +2230,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func frontMain() { show(); if !window.isKeyWindow { presentWindow(window, activate: false) } }  // --uitest: ordered back, as ever
     func openProjects(in k: NSWindow?) {
         if let c = l1Of(k) {
-            if c.l == nil, c.w !== window, !viewWindows.values.contains(c.w) { frontMain() }  // the popped-out chat: its dialog is the main window's, so up it comes
+            if let l = c.l, !l.w.isKeyWindow { presentWindow(l.w, activate: false) }  // from its popped-out chat: up comes its window, as the main one's
+            else if c.l == nil, c.w !== window, !viewWindows.values.contains(c.w) { frontMain() }  // the popped-out chat: its dialog is the main window's, so up it comes
             l1Pick(here: false, in: c.l, on: c.w.contentView as? WKWebView); return
         }
         if let k, termWins.values.contains(k) { (k.contentView as? WKWebView)?.callJS("window.newWindowIfFree"); return }  // not over its dialog, palette or a rename
@@ -2443,7 +2444,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         paletteRun(web, ["openWs", ["ws": path, "app": true]])
     }
     /// The second Greenlight Center window the palette opened over, if it did: a jump down from it comes back up to it.
-    private var paletteL1: NSWindow? { paletteReturnWindow.flatMap { w in l1s.values.first { $0.w === w }?.w } }
+    private var paletteL1: NSWindow? { centerL1(paletteReturnWindow)?.w }  // over its popped-out chat too
     /// The Greenlight Center the palette opened over (the main one or a second), if it did: a way down leaves that one.
     private var paletteCenter: NSWindow? { paletteReturnWindow === window ? window : paletteL1 }
     private func paletteTargetTermWeb() -> WKWebView? {
@@ -2512,8 +2513,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             case "goCenter": goUp(from: paletteTermWeb)  // over an extra Basement window: up from it, not the main one's trip
             case "goBasement":  // over a visible Center: its own floor bar's way down (opens the sidebar if on the Pipe, rides on main, returns to a second)
                 if let c = paletteCenter, c.isVisible, let go = floorGo[ObjectIdentifier(c)]?.1 { go("basement") } else { floorDown("basement"); down(from: nil) }
-            case "toggleChat": appToggleChat()
-            case "toggleLive": appLive()
+            case "toggleChat": toggleChat(in: centerL1(paletteReturnWindow), active: NSApp.isActive)  // the chat of the Center it opened over
+            case "toggleLive": live(in: paletteReturnWindow)
             case "inbox": greenlight.settingsOpen = false; show(); greenlight.inboxOpen = true
             case "newTask": show(); fluid.callJS("window.mc && mc.paletteAction", ["newTask"])
             case "dashOverview": show(); fluid.callJS("window.mc && mc.paletteAction", ["view", "overview"])
@@ -2541,14 +2542,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
     var lastToggle = Date.distantPast
-    @objc func appLive() {  // ⇧⌘L: live chat on (showing the chat first) or off
-        if !greenlight.voice.on && !greenlight.voice.starting { setChat(hidden: false); NSApp.activate(ignoringOtherApps: true) }
-        greenlight.voice.toggle()
+    /// The voice mode that's on, whichever Center window's chat it's in (one at a time: Voice.start); none: the main chat's.
+    var liveVoice: Voice { Voice.live ?? greenlight.voice }
+    @objc func appLive() { live(in: keyCenterWindow) }  // ⇧⌘L: live chat on (showing the chat first) or off
+    /// Voice mode off wherever it's on; else on in the chat of the Center `k` is (a second one's, or the main one's).
+    func live(in k: NSWindow?) {
+        let v = liveVoice
+        if v.on || v.starting { return v.toggle() }
+        let l = centerL1(k)
+        if let l { setChat(l, hidden: false) } else { setChat(hidden: false) }
+        NSApp.activate(ignoringOtherApps: true)
+        (l?.c.voice ?? greenlight.voice).toggle()
     }
     @objc func appMuteMic() {  // ⇧⌘M: voice mode's mic, muted or not. Shows the chat, whose mic knob and status say which
-        guard greenlight.voice.on else { return }
-        if !chatShown { setChat(hidden: false) }
-        greenlight.voice.toggleMic()
+        let v = liveVoice
+        guard v.on else { return }
+        if let l = l1s.values.first(where: { $0.c.voice === v }) { if !l.chatShown { setChat(l, hidden: false) } } else if !chatShown { setChat(hidden: false) }
+        v.toggleMic()
     }
     /// The appearance choices: (stored value, menu and picker title).
     static let appearances = [("auto", "System"), ("light", "Light"), ("dark", "Dark")]
@@ -2565,14 +2575,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         if item.action == #selector(appAppearanceMenu(_:)) { item.state = Self.appearances.indices.contains(item.tag) && Self.appearances[item.tag].0 == appearanceMode ? .on : .off; return true }
         guard item.action == #selector(appMuteMic) else { return true }
-        item.title = micMenuTitle(muted: greenlight.voice.micMuted)
-        return greenlight.voice.on
+        item.title = micMenuTitle(muted: liveVoice.micMuted)
+        return liveVoice.on
     }
-    @objc func appToggleChat() {  // the menu and the page can both catch one ⌘⇧C: count it once
+    @objc func appToggleChat() { toggleChat(in: centerL1(keyCenterWindow), active: NSApp.isActive) }  // the chat of the Center you're in
+    /// The window a menu key acts in: the key one, or the one the palette opened over while the palette has the keys.
+    var keyCenterWindow: NSWindow? { NSApp.keyWindow.flatMap { $0 === palettePanel ? paletteReturnWindow : $0 } }
+    /// The second Greenlight Center window `k` is, or whose chat `k` is (popped out); nil for any other window.
+    func centerL1(_ k: NSWindow?) -> L1? { k.flatMap { k in l1s.values.first { $0.w === k || $0.chatWin === k } } }
+    /// l: an L1's chat; nil: the main one's. active: the app's in front (a click on a page's toggle is in it), else a shown chat stays.
+    func toggleChat(in l: L1?, active: Bool = true) {  // the menu and the page can both catch one ⌘⇧C: count it once
         if Date().timeIntervalSince(lastToggle) < 0.3 { return }
         lastToggle = Date()
-        let hide = chatShown && NSApp.isActive
-        setChat(hidden: hide)
+        let hide = (l?.chatShown ?? chatShown) && active
+        if let l { setChat(l, hidden: hide) } else { setChat(hidden: hide) }
         if !hide { NSApp.activate(ignoringOtherApps: true) }
     }
 
@@ -2582,16 +2598,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let split = Split()
     /// ponytail: NSSplitView leaves its old divider drawn over the web view after a move; draw none, the pane draws its own edge.
     class Split: NSSplitView { override var dividerColor: NSColor { .clear } }
-    let chatEdge = NSBox()  // the chat pane's 1px left edge
-    lazy var chatSlot: NSView = {
-        let v = NSView(), edge = chatEdge
+    lazy var chatSlot: NSView = { let v = App.chatPane(); v.isHidden = chatHidden || greenlight.chatOut; return v }()
+    /// A Greenlight Center window's chat pane (the main one's and each L1's): the chat goes in under its 1px left edge.
+    static func chatPane() -> NSView {
+        let v = NSView(), edge = NSBox()
         edge.boxType = .custom; edge.titlePosition = .noTitle; edge.borderWidth = 0; edge.fillColor = dsDynamic(DS.Palette.borderSubtle); edge.translatesAutoresizingMaskIntoConstraints = false  // §10.1: one hairline, border.subtle, following the appearance
         v.addSubview(edge, positioned: .above, relativeTo: nil)
         NSLayoutConstraint.activate([edge.leadingAnchor.constraint(equalTo: v.leadingAnchor), edge.widthAnchor.constraint(equalToConstant: 1),
                                      edge.topAnchor.constraint(equalTo: v.topAnchor), edge.bottomAnchor.constraint(equalTo: v.bottomAnchor)])
-        v.isHidden = chatHidden || greenlight.chatOut
         return v
-    }()
+    }
+    /// The chat into `home` (its pane, under the edge, or its own window), filling it.
+    static func dock(_ chat: NSView, in home: NSView) {
+        chat.removeFromSuperview()
+        chat.translatesAutoresizingMaskIntoConstraints = false
+        home.addSubview(chat, positioned: .below, relativeTo: nil)  // under the pane's edge
+        NSLayoutConstraint.activate([chat.leadingAnchor.constraint(equalTo: home.leadingAnchor), chat.trailingAnchor.constraint(equalTo: home.trailingAnchor),
+                                     chat.topAnchor.constraint(equalTo: home.topAnchor), chat.bottomAnchor.constraint(equalTo: home.bottomAnchor)])
+    }
     var chatShown: Bool { greenlight.chatOut ? chatWindow.isVisible : window.isVisible && !chatSlot.isHidden }
 
     func setChat(hidden: Bool) {
@@ -2612,13 +2636,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// Puts the chat view where it belongs: the pane, or its window; hidden if `chatHidden`.
     func placeChat() {
         let home = greenlight.chatOut ? chatWindow.contentView! : chatSlot
-        if chat.superview !== home {
-            chat.removeFromSuperview()
-            chat.translatesAutoresizingMaskIntoConstraints = false
-            home.addSubview(chat, positioned: .below, relativeTo: nil)  // under the pane's edge
-            NSLayoutConstraint.activate([chat.leadingAnchor.constraint(equalTo: home.leadingAnchor), chat.trailingAnchor.constraint(equalTo: home.trailingAnchor),
-                                         chat.topAnchor.constraint(equalTo: home.topAnchor), chat.bottomAnchor.constraint(equalTo: home.bottomAnchor)])
-        }
+        if chat.superview !== home { App.dock(chat, in: home) }
         let pane = !greenlight.chatOut && !chatHidden
         window.minSize = centerMinSize; termWins[0]?.minSize = centerMinSize  // one size for every floor: the Basement's can't go below Center's
         if pane { App.widen(window, to: App.paneMinWidth, display: window.isVisible); termWins[0].map { App.widen($0, to: App.paneMinWidth, display: $0.isVisible) } }
@@ -2627,26 +2645,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             split.adjustSubviews(); split.layoutSubtreeIfNeeded()
             if termOrb.isVisible { placeOrb(termOrb) }
         }
-        if pane && chatSlot.frame.width < 320 { split.setPosition(max(480, split.bounds.width - 440), ofDividerAt: 0) }  // a restored collapse comes back a sliver
+        if pane && chatSlot.frame.width < 320 { App.defaultDivider(split) }  // a restored collapse comes back a sliver
         if greenlight.chatOut && !chatHidden { chatWindow.makeKeyAndOrderFront(nil) } else if greenlight.chatOut { chatWindow.orderOut(nil) }
         if !chatHidden { greenlight.missed = 0 }
         tick()  // the dashboard's chat toggle
     }
 
-    lazy var chatWindow: NSWindow = {
+    lazy var chatWindow: NSWindow = makeChatWindow(greenlight.name, frame: "chat")
+    /// A chat's own window (its pop-out knob): the main chat's, or an L1's; closing it docks the chat back.
+    func makeChatWindow(_ title: String, frame name: String) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 680), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
-        w.title = greenlight.name
+        w.title = title
         w.titlebarAppearsTransparent = true
         w.backgroundColor = dsDynamic(DS.Palette.bgSurface)  // the chat pane's own surface
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 340, height: 360)
         w.contentView = NSView()
         w.delegate = self
-        if !w.setFrameUsingName("chat") { w.center() }
-        w.setFrameAutosaveName("chat")
+        if !w.setFrameUsingName(name) { w.center() }
+        w.setFrameAutosaveName(name)
         return w
-    }()
+    }
 
     // the dashboard keeps 480pt, the chat pane 320pt
     func splitView(_ v: NSSplitView, constrainMinCoordinate p: CGFloat, ofSubviewAt i: Int) -> CGFloat { max(p, 480) }
@@ -2781,12 +2801,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // remembered in l1Windows. Its close button ends that conversation, as a terminal New window's kills its shells. The main one is `window`.
 
     final class L1 {
-        let id: Int, w: NSWindow, web: WKWebView, c: Core, chat: NSHostingView<ChatView>, split = Split(), floor = FloorState()
+        let id: Int, w: NSWindow, web: WKWebView, c: Core, chat: NSHostingView<ChatView>, split = Split(), floor = FloorState(), slot = App.chatPane()
         var only: [String]?, picked = [String](), pickOpen = false, pushedRepos = "", pushedChat = ""
+        var chatWin: NSWindow?  // its chat's own window, once popped out
+        /// Its chat pane hidden (the page's chat toggle, ⌘⇧C), as the main window's chatHidden.
+        var chatHidden: Bool { didSet { ud.set(chatHidden, forKey: App.L1.hiddenKey(id)) } }
+        static func hiddenKey(_ id: Int) -> String { "chatPaneHidden-\(id)" }
         init(_ id: Int, _ w: NSWindow, _ web: WKWebView, _ c: Core, _ only: [String]?) {
             self.id = id; self.w = w; self.web = web; self.c = c; self.only = only
+            chatHidden = ud.bool(forKey: App.L1.hiddenKey(id))
             chat = NSHostingView(rootView: ChatView(c: c)); chat.sizingOptions = []
         }
+        var chatShown: Bool { c.chatOut ? chatWin?.isVisible == true : w.isVisible && !slot.isHidden }
     }
     var l1s = [Int: L1]()
     func l1(_ web: WKWebView?) -> L1? { l1s.values.first { $0.web === web } }
@@ -2807,7 +2833,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         c.follow(greenlight)
         c.$hint.receive(on: RunLoop.main).sink { [weak self, weak c] t in if let self, let c { self.hint(t, from: c) } }.store(in: &c.subs)  // its hover hints, by the cursor too
         c.scope = { [weak self, weak l] in l.flatMap { self?.scope($0.only) } }
-        c.popoverShown = { [weak w] in NSApp.isActive && w?.isKeyWindow == true }
+        c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen
+        c.popChat = { [weak self, weak l] out in if let l { self?.popChat(l, out: out) } }
         c.light = { [weak self, weak l] names, open in
             guard let self, let l else { return }
             l.picked = names.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
@@ -2836,9 +2863,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         l1s[id] = l; syncL1()
         let sp = l.split
         sp.isVertical = true; sp.dividerStyle = .thin; sp.delegate = self
-        sp.addArrangedSubview(l.web); sp.addArrangedSubview(l.chat)
+        l.slot.isHidden = l.chatHidden || c.chatOut
+        sp.addArrangedSubview(l.web); sp.addArrangedSubview(l.slot)
         sp.setHoldingPriority(.defaultLow, forSubviewAt: 0); sp.setHoldingPriority(.defaultLow + 1, forSubviewAt: 1)
-        for (v, wd, pr) in [(l.web, 480, NSLayoutConstraint.Priority.defaultHigh + 1), (l.chat, 320, .defaultHigh)] as [(NSView, CGFloat, NSLayoutConstraint.Priority)] {
+        for (v, wd, pr) in [(l.web, 480, NSLayoutConstraint.Priority.defaultHigh + 1), (l.slot, 320, .defaultHigh)] as [(NSView, CGFloat, NSLayoutConstraint.Priority)] {
             let k = v.widthAnchor.constraint(greaterThanOrEqualToConstant: wd); k.priority = pr; k.isActive = true
         }
         w.contentView = sp
@@ -2852,10 +2880,45 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let f = saved { w.setFrame(f, display: false); onScreen(w) }
         App.widen(w, to: w.minSize.width, display: false)
         sp.layoutSubtreeIfNeeded()
-        sp.setPosition(max(480, sp.bounds.width - 440), ofDividerAt: 0)
+        App.defaultDivider(sp)
         if !uitest { sp.autosaveName = l1FrameName(id, "chatSplit") }  // AppKit keeps it where --uitest's ud can't remove it
+        placeChat(l)
         loadFluid(l.web)
         return l
+    }
+    /// An L1's chat, as the main window's (placeChat): in its pane or its own window, and hidden while `hidden`.
+    func placeChat(_ l: L1) {
+        let out = l.c.chatOut, home = out ? l1ChatWindow(l).contentView! : l.slot
+        if l.chat.superview !== home { App.dock(l.chat, in: home) }
+        let pane = !out && !l.chatHidden
+        l.w.minSize = App.centerMinSize(pane: pane)
+        if pane { App.widen(l.w, to: App.paneMinWidth, display: l.w.isVisible) }
+        if l.slot.isHidden == pane {
+            l.slot.isHidden = !pane
+            l.split.adjustSubviews(); l.split.layoutSubtreeIfNeeded()
+        }
+        if pane && l.slot.frame.width < 320 { App.defaultDivider(l.split) }  // a restored collapse comes back a sliver
+        if out && !l.chatHidden { l1ChatWindow(l).makeKeyAndOrderFront(nil) } else if out { l.chatWin?.orderOut(nil) }
+        if !l.chatHidden { l.c.missed = 0 }
+        tick()  // its page's chat toggle
+    }
+    func l1ChatWindow(_ l: L1) -> NSWindow {
+        if let w = l.chatWin { return w }
+        let w = makeChatWindow(l1Title(l.floor.project), frame: l1FrameName(l.id, "chat")); l.chatWin = w
+        return w
+    }
+    func setChat(_ l: L1, hidden: Bool) {
+        if !l.c.prompting { l.c.hint = "" }  // a hovered control going away sends no hover-exit
+        l.chatHidden = hidden
+        placeChat(l)
+    }
+    func popChat(_ l: L1, out: Bool) {
+        if !l.c.prompting { l.c.hint = "" }  // the pop knob moves out from under the cursor
+        l.c.chatOut = out
+        if !out { l.chatWin?.orderOut(nil) }
+        l.chatHidden = false
+        placeChat(l)
+        if !out { l.w.makeKeyAndOrderFront(nil) }  // back on its window's right wall
     }
     /// Where AppKit keeps an L1 window's frame (and its chat divider): the app's standard defaults, which every --uitest run of one binary shares
     /// while their ids all start at 1, so a run's are its own there.
@@ -2900,6 +2963,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         dropShare(l.w); floorGo[ObjectIdentifier(l.w)] = nil; l.c.subs.removeAll(); l1s[l.id] = nil; saveL1s()
         l.w.setFrameAutosaveName(""); NSWindow.removeFrame(usingName: l1FrameName(l.id))
         l.split.autosaveName = nil; ud.removeObject(forKey: "NSSplitView Subview Frames \(l1FrameName(l.id, "chatSplit"))")
+        if let cw = l.chatWin { cw.delegate = nil; cw.orderOut(nil); cw.setFrameAutosaveName(""); l.chatWin = nil }
+        NSWindow.removeFrame(usingName: l1FrameName(l.id, "chat"))
+        [App.L1.hiddenKey(l.id), Core.chatOutKey(l.id)].forEach { ud.removeObject(forKey: $0) }
     }
 
     // MARK: the T orb and its terminal: login shells in tabs in their own window; the close button keeps them
@@ -3925,7 +3991,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     // MARK: One window size for every floor (issue 177): Center, the Basement and the Pipe share a frame and a Space
 
     /// Center's smallest frame: its dashboard, and the chat pane when it's docked. The orb's terminal window has it too.
-    var centerMinSize: NSSize { NSSize(width: (!greenlight.chatOut && !chatHidden) ? App.paneMinWidth : 480, height: 520) }
+    var centerMinSize: NSSize { App.centerMinSize(pane: !greenlight.chatOut && !chatHidden) }
+    /// A Greenlight Center window's least size: room for the chat pane beside the dashboard while it's there.
+    static func centerMinSize(pane: Bool) -> NSSize { NSSize(width: pane ? App.paneMinWidth : 480, height: 520) }
+    /// The chat divider's default: the chat 440 wide, the dashboard at least 480.
+    static func defaultDivider(_ sp: NSSplitView) { sp.setPosition(max(480, sp.bounds.width - 440), ofDividerAt: 0) }
     /// The full-screen window a floor switch left (`host`, kept in its Space underneath) and the floor shown over it (`guest`,
     /// a full-screen auxiliary at its frame), so every floor stays on that one Space. `frame`: the guest's to go back to.
     var fsShare: (host: NSWindow, guest: NSWindow, frame: NSRect, zoom: (AnyObject?, Selector?))?
@@ -4136,7 +4206,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard let v = w.contentView, v.bounds.width > 0, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return done(nil) }
         v.cacheDisplay(in: v.bounds, to: rep)
         let base = NSImage(size: v.bounds.size); base.addRepresentation(rep)
-        let webs = ([fluid] + termWebs + (greenlight.canvas.has ? [greenlight.canvas.web] : [])).filter { $0.window === w && !$0.isHiddenOrHasHiddenAncestor }  // the chat's canvas too (#208)
+        let webs = ([fluid] + termWebs + l1s.values.map(\.web) + ([greenlight] + l1s.values.map(\.c)).filter(\.canvas.has).map(\.canvas.web))  // the chats' canvases too (#208)
+            .filter { $0.window === w && !$0.isHiddenOrHasHiddenAncestor }
         var parts = [(NSImage, NSRect)](), left = webs.count
         func finish() {
             let over = [inboxHost].filter { $0.window === w && !$0.isHiddenOrHasHiddenAncestor }.compactMap { o -> (NSImage, NSRect)? in  // over the web views, as on screen
@@ -4188,6 +4259,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func windowShouldClose(_ w: NSWindow) -> Bool {
         if w === chatWindow { popChat(out: false); return false }
+        if let l = l1s.values.first(where: { $0.chatWin === w }) { popChat(l, out: false); return false }  // an L1's chat, back on its window's wall
         if NSApp.currentEvent?.type != .keyDown, closeShare(w) { return false }  // the didExit that follows hides the host; the guest's gone already
         if let wid = termWins.first(where: { $0.value === w })?.key {  // ⌘W closes the tab; the close button hides the orb's window (shells kept), closes a New window one (shells killed)
             if NSApp.currentEvent?.type == .keyDown { (w.contentView as? WKWebView)?.evaluateJavaScript("term.closeTab()") }
@@ -4199,7 +4271,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if w === window { hideFloaters() }
         return true
     }
-    func applicationDidBecomeActive(_ n: Notification) { if chatShown { greenlight.missed = 0 }; if window.isVisible { greenlight.unread = 0; tick(); raiseOrbs() } }
+    func applicationDidBecomeActive(_ n: Notification) { if chatShown { greenlight.missed = 0 }; for l in l1s.values where l.chatShown { l.c.missed = 0 }; if window.isVisible { greenlight.unread = 0; tick(); raiseOrbs() } }
 
     /// Periodic UI sync and menubar icon update: idle mark when quiet, lit mark + elapsed while working, idle + count for unread pings.
     func tick() {
@@ -4228,9 +4300,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
         if pushedOrb != orb { pushedOrb = orb; fluid.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [orb]) }
         syncDashPaths()
-        for l in l1s.values {  // the other Greenlight Center windows: their own projects, their chat always in its pane
-            if l.pushedChat.isEmpty { l.pushedChat = "true,0"; l.web.callJS("window.mc && mc.chat", [true, 0]) }
-            if case let t = l1Title(l.floor.project), l.w.title != t { l.w.title = t }  // the Window menu tells them apart
+        for l in l1s.values {  // the other Greenlight Center windows: their own projects, their own chat pane
+            if case let chat = "\(!l.chatHidden),\(l.c.missed)", l.pushedChat != chat { l.pushedChat = chat; l.web.callJS("window.mc && mc.chat", [!l.chatHidden, l.c.missed]) }  // its chat toggle
+            if case let t = l1Title(l.floor.project), l.w.title != t { l.w.title = t; l.chatWin?.title = t }  // the Window menu tells them apart
             if l.c.run != nil { l.c.now = Date() }
             l.c.serverConnected = greenlight.serverConnected
             let wantConnected = isLocalHost(l.c.chatHost) ? true : greenlight.serverConnected
@@ -4370,7 +4442,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
-        case .voice: appLive()
+        case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)
+            let v = greenlight.voice
+            if !v.on && !v.starting { setChat(hidden: false); NSApp.activate(ignoringOtherApps: true) }
+            v.toggle()
         case .inbox: greenlight.settingsOpen = false; greenlight.inboxOpen = true; show()
         case .open(let name): greenlight.openPage(name)
         case .quit: NSApp.terminate(nil)

@@ -26,6 +26,7 @@ final class Voice: NSObject, ObservableObject {
     @Published var look = lookNamed(ud.string(forKey: "stageStyle")) {
         didSet {
             ud.set(look.id, forKey: "stageStyle"); chatLookId = look.id; core?.look += 1
+            for v in Voice.all.allObjects where v !== self && v.look.id != look.id { v.look = look }  // one style for every window's chat and stage
             if stageWebLoaded {
                 stageWeb.appearance = stageAppearance
                 if stageNav?.ready == true { stageWeb.evaluateJavaScript(look.vars) }  // safety-ok: hardcoded Theme look.vars
@@ -34,12 +35,15 @@ final class Voice: NSObject, ObservableObject {
             core?.canvas.retheme()  // typed chat's canvas wears the look too (#208)
         }
     }
-    @Published var captions = ud.object(forKey: "captions") as? Bool ?? true { didSet { ud.set(captions, forKey: "captions") } }
+    @Published var captions = ud.object(forKey: "captions") as? Bool ?? true {
+        didSet { ud.set(captions, forKey: "captions"); spread(\.captions) }
+    }
     /// Settings ▸ Thinking motion: the stage's field of needles while Chief works, which lands as the lines of what it shows
     /// (stage.html's fx). On unless turned off; Reduce Motion keeps the stage still either way.
     @Published var thinkingMotion = ud.object(forKey: "thinkingMotion") as? Bool ?? true {
         didSet {
             ud.set(thinkingMotion, forKey: "thinkingMotion")
+            spread(\.thinkingMotion)  // Settings sets the main chat's: every window's stage
             // While the page loads, the queued call still carries the old value: correct it there.
             if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + motionVars }  // safety-ok: a hardcoded on/off
             core?.canvas.retheme()  // the chat canvas too (#208)
@@ -54,6 +58,7 @@ final class Voice: NSObject, ObservableObject {
     @Published var thinkingVisual = ThinkingVisual(rawValue: ud.string(forKey: "thinkingVisual") ?? "") ?? .phyllotaxis {
         didSet {
             ud.set(thinkingVisual.rawValue, forKey: "thinkingVisual")
+            spread(\.thinkingVisual)
             if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + motionVars }  // safety-ok: fixed enum ids
             core?.canvas.retheme()
         }
@@ -282,8 +287,21 @@ final class Voice: NSObject, ObservableObject {
         pendingRestart = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
     }
+    /// Every chat's voice: the main window's and each second Greenlight Center's (Core.voice).
+    static let all = NSHashTable<Voice>.weakObjects()
+    /// The voice mode that's on or starting, whichever window's chat it's in (one at a time: start()).
+    static var live: Voice? { all.allObjects.first { $0.on || $0.starting } }
+    /// A setting each window's Voice keeps its own copy of (stored, read once): this one's value, to every other window's.
+    private static var spreading = false
+    private func spread<T: Equatable>(_ k: ReferenceWritableKeyPath<Voice, T>) {
+        let was = Voice.spreading; Voice.spreading = true; defer { Voice.spreading = was }
+        for v in Voice.all.allObjects where v[keyPath: k] != self[keyPath: k] { v[keyPath: k] = self[keyPath: k] }
+    }
+    /// A chat's dictation (its mic button) is recording: it has the mic, whichever window it's in.
+    static var dictating: Bool { all.allObjects.contains { $0.core.map { $0.recording != nil || $0.startingVoice } ?? false } }
     override init() {
         super.init()
+        Voice.all.add(self)
         resignObs = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.pttUp()  // the app lost the keys mid-hold: its key-up won't come, so let go now
         }
@@ -340,6 +358,10 @@ final class Voice: NSObject, ObservableObject {
     var staleEngine = false  // the next start begins on a new engine: a restart failed, or this one was pinned to Settings' devices
     func start() {
         guard !on, !starting else { return }
+        for v in Voice.all.allObjects where v !== self && (v.on || v.starting) {  // one voice mode in the app: two would both hear you and answer over each other
+            v.stopAll()
+            v.core?.msgs.append(Msg(.note, "Voice mode moved to another Greenlight Center window, so this one stopped listening."))
+        }
         starting = true; startGen += 1
         core?.refused = []  // refusals from before voice mode were shown in the composer: Chief isn't told them now
         start(attempt: 0, gen: startGen)
@@ -348,11 +370,11 @@ final class Voice: NSObject, ObservableObject {
     static let startRetries = [0.3, 0.8, 1.5]
     func start(attempt: Int, gen g: Int) {
         guard g == startGen else { return }  // cancelled
-        guard !on, core?.recording == nil else { starting = false; return }  // dictation has the mic
+        guard !on, !Voice.dictating else { starting = false; return }  // dictation has the mic (any window's)
         let api = LiveAPI.of(Speech.shared.kind), live = api != nil  // GPT-Live and Gemini Live hear you themselves: Speech Recognition isn't needed
         let finishAuth: (Bool, Bool) -> Void = { ok, speechOk in DispatchQueue.main.async {
             guard g == self.startGen else { return }
-            guard !self.on, self.core?.recording == nil else { self.starting = false; return }
+            guard !self.on, !Voice.dictating else { self.starting = false; return }
             guard ok, speechOk else {
                 self.starting = false
                 self.core?.msgs.append(Msg(.note, "Voice mode needs Microphone and Speech Recognition: System Settings → Privacy & Security → Greenlight."))
@@ -1053,7 +1075,11 @@ final class Voice: NSObject, ObservableObject {
     /// `pttKey`'s key code) with no text field focused; letting go sends what it heard. Apple's speech only: GPT-Live takes turns
     /// on its own, and what it transcribes after a mute is dropped, so there it stays open mic.
     @Published var ptt = ud.bool(forKey: "voicePTT") {
-        didSet { guard ptt != oldValue else { return }; ud.set(ptt, forKey: "voicePTT"); holding = false; pttGen += 1; if on && !isLive { setMicMuted(ptt) }; Diag.event("voice", ["ptt": ptt]) }
+        didSet {
+            guard ptt != oldValue else { return }; ud.set(ptt, forKey: "voicePTT"); holding = false; pttGen += 1; if on && !isLive { setMicMuted(ptt) }
+            if !Voice.spreading { Diag.event("voice", ["ptt": ptt]) }  // once per change, not once per window
+            spread(\.ptt)
+        }
     }
     @Published private(set) var holding = false
     var pttOn: Bool { ptt && !isLive }
