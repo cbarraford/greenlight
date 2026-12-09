@@ -334,6 +334,11 @@ def chat_pane(ui, a, shots):
         wait(lambda want=want: (chats()[1]["look"] != look if want == "other" else chats()[1]["look"] == look) and chats()[0]["look"] == chats()[1]["look"],
              what=f"the style knob ({want}), in both windows")
     print(f"ok  L1 {a}'s style knob restyles every chat, the main one's too")
+    caps = chats()[1]["captions"]
+    for want in (not caps, caps):  # the main chat's captions knob: every window's voice follows (each window's Voice keeps its own copy)
+        assert ui.action("voiceCaptions")["ok"]
+        wait(lambda want=want: chats()[0]["captions"] == chats()[1]["captions"] == want, what=f"captions {want} in both windows")
+    print(f"ok  voice settings changed in the main chat reach L1 {a}'s voice")
 
     # the pop-out knob: its own window; closing that window docks it back in L1, never in the main one
     assert ui.action("press", steps=[knob(1)])["ok"]
@@ -341,6 +346,10 @@ def chat_pane(ui, a, shots):
     assert not chats()[0]["out"] and chats()[0]["inPane"], ("the main chat popped out too", chats()[0])
     r = ui.screenshot(shots / "l1-chat-out.png", window=f"l1:{a}:chat")
     assert r["ok"], r
+    assert ui.action("openProjects", window=f"l1:{a}:chat", here=False)["ok"]  # ⌘⇧N from its popped-out chat: L1's own dialog
+    wait(lambda: ui.eval(f"l1:{a}", "Boolean(document.querySelector('#pp form'))").get("result"), what=f"Open projects in L1 {a} from its chat window")
+    assert not ui.eval("dashboard", "Boolean(document.querySelector('#pp form'))").get("result"), "the main window opened the dialog"
+    assert ui.eval(f"l1:{a}", "([...document.querySelectorAll('#pp button')].find(b => b.textContent === 'Cancel').click(), true)")["ok"]
     assert ui.action("close", window=f"l1:{a}:chat")["ok"]
     wait(lambda: not chats()[1]["out"] and chats()[1]["inPane"] and not chats()[1]["paneHidden"] and not chats()[1]["windowVisible"], what="L1's chat docked back")
     main, mine = chats()

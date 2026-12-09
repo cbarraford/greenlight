@@ -303,7 +303,7 @@ final class UITestServer {
         let others: [[String: Any]] = app.l1s.values.sorted { $0.id < $1.id }.map { l in
             ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
              "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web),
-             "chat": chatState(l.c, l.chat, slot: l.slot, hidden: l.hidden, shown: l.chatShown, win: l.chatWin)]
+             "chat": chatState(l.c, l.chat, slot: l.slot, hidden: l.chatHidden, shown: l.chatShown, win: l.chatWin)]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
@@ -323,7 +323,7 @@ final class UITestServer {
         return ["hidden": hidden, "out": c.chatOut, "shown": shown, "inPane": chat.superview === slot, "paneHidden": slot.isHidden,
                 "paneWidth": Int(slot.frame.width), "chatWidth": Int(chat.frame.width), "edgeWidth": edge.map { Int($0.frame.width) } ?? 0,
                 "headerKnobs": knobs.count, "missed": c.missed, "windowVisible": win?.isVisible ?? false,
-                "chatInWindow": win.map { chat.window === $0 } ?? false, "look": c.voice.look.id, "voiceOn": c.voice.on || c.voice.starting]
+                "chatInWindow": win.map { chat.window === $0 } ?? false, "look": c.voice.look.id, "captions": c.voice.captions, "voiceOn": c.voice.on || c.voice.starting]
     }
 
     private func dispatch(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {

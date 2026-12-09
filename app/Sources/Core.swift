@@ -917,7 +917,7 @@ final class Core: ObservableObject {
     /// Mic button / voice shortcut: start recording, or stop and transcribe into the input box (not sent).
     var startingVoice = false
     func toggleVoice() {
-        if voice.on || voice.starting { return }  // voice mode has the mic, or is about to
+        if Voice.all.allObjects.contains(where: { $0.on || $0.starting }) { return }  // voice mode has the mic, or is about to (any window's)
         if recording != nil { stopVoice() } else if !transcribing && !startingVoice { startVoice() }
     }
 
