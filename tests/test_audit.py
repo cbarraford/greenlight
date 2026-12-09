@@ -202,6 +202,22 @@ encrypted_removed = ("diff --git a/key.pem b/key.pem\n@@ -5 +0,0 @@\n-" + pem_op
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=encrypted_removed)
 assert r["ok"] and pem_body not in repr(calls) and "@pytest.mark.skip" in repr(calls), r
 calls.clear()
+# Moving a detector's own code (its pattern, its marker test) out of a file removes lines that name the markers: no key
+# follows them, so the audit reads them as code instead of refusing as an ambiguous key block (PR 478's refactor did this).
+detector_moved = ("diff --git a/scripts/audit.py b/scripts/audit.py\n@@ -1,3 +0,0 @@\n"
+                  "-OPEN_RE = re.compile(r\"" + "-----BEGIN " + "(?:[A-Z ]+ )?PRIVATE KEY-----.*\", re.S)\n"
+                  "-            if \"" + "-----BEGIN " + "\" in old and \"PRIVATE KEY-----\" in old:\n"
+                  "-                removed_key = True\n")
+r = audit.contracts({}, audit.MERGE_CHECKS, diff=detector_moved)
+assert r["ok"] and "removed_key = True" in repr(calls) and "in old and" in repr(calls), r
+calls.clear()
+# A real header still starts a redacted block when it sits inside a string, and with a digit in its label.
+pem_rsa = "-----BEGIN " + "RSA2 PRIVATE KEY-----"
+in_string = ("diff --git a/conf.py b/conf.py\n@@ -3 +0,0 @@\n-KEY = \"\"\"" + pem_rsa + "\n-" + pem_body + "\n-"
+             + "-----END " + "RSA2 PRIVATE KEY-----\"\"\"\n")
+r = audit.contracts({}, audit.MERGE_CHECKS, diff=in_string)
+assert r["ok"] and pem_body not in repr(calls) and pem_rsa not in repr(calls), r
+calls.clear()
 added_unclosed = "diff --git a/key.pem b/key.pem\n@@ -0,0 +1 @@\n+" + pem_open + "\n"
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=added_unclosed)
 assert not r["ok"] and "unclosed private-key marker" in r["error"] and not calls

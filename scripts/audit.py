@@ -101,6 +101,7 @@ SECRET_RES = [
 ]
 PRIVATE_KEY_BLOCK_RE = re.compile(r"-----BEGIN (?P<label>(?:[A-Z ]+ )?PRIVATE KEY)-----.*?-----END (?P=label)-----", re.S)
 PRIVATE_KEY_OPEN_RE = re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----.*", re.S)
+PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")  # a real PEM header line, not code that names one
 
 
 def unclosed_private_key(text):
@@ -126,6 +127,9 @@ def scrub_removed_private_keys(diff):
             removed_key = False
         if line.startswith("-") and not line.startswith("--- "):
             old = line[1:].strip()
+            if not removed_key and not PRIVATE_KEY_HEADER_RE.search(old):
+                out.append(line)  # e.g. a detector's own pattern or marker test, moved or deleted: no key follows it
+                continue
             if "-----BEGIN " in old and "PRIVATE KEY-----" in old:
                 removed_key = True
                 out.append("-[private key redacted]\n")
