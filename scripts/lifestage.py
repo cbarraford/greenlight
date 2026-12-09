@@ -279,7 +279,7 @@ def selftest(cmd, cwd="."):
         tree, sha = None, None
     tail: collections.deque = collections.deque(maxlen=15)
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    for line in p.stdout:
+    for line in (p.stdout or ()):
         sys.stdout.write(line)
         tail.append(line.rstrip()[:200])
     code = p.wait()

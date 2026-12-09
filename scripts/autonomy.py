@@ -36,10 +36,12 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions  # noqa: E402
 
+decide: Any
 try:
     import decide  # system one: decide.choice / decide.score; optional here
 except ImportError:
@@ -401,7 +403,9 @@ def report(s=None):
 
 
 def main():
-    a, flags, pos = sys.argv[1:], {}, []
+    a = sys.argv[1:]
+    flags: dict[str, Any] = {}
+    pos: list[str] = []
     it = iter(a)
     for x in it:
         if x in ("--kind", "--gate", "--key"):
@@ -436,8 +440,9 @@ def main():
                 if kind not in KINDS or kind in GATES or on not in ("on", "off"):
                     sys.exit(f"autonomy.py set --auto: one of {', '.join(k for k in KINDS if k not in GATES)}, then on|off")
                 s["auto"] = sorted(set(s["auto"]) | {kind}) if on == "on" else [k for k in s["auto"] if k != kind]
-            if opt("--gate") is not None:
-                s["gate"] = max(0.0, min(1.0, float(opt("--gate"))))
+            gate_opt = opt("--gate")
+            if gate_opt is not None:
+                s["gate"] = max(0.0, min(1.0, float(gate_opt)))
             save_settings(s)
         print(json.dumps(s))
     elif cmd == "undo":

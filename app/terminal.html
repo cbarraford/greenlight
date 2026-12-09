@@ -774,8 +774,10 @@ const look = JSON.parse(q.get("look") || "{}"), {font, size, mode: mode0, lightB
 // the window bar's Auto/Light/Dark (term.mode): the chrome follows it; the terminal screen keeps its own colors, always
 let mode = mode0;  // the app's lightBg/lightFg are retired: the tokens draw the light chrome
 const own = !colors.background, sys = matchMedia("(prefers-color-scheme: light)"), base = {...colors};  // own: no app/Ghostty background, so the page follows macOS live
+/* drift-ok:start terminal ANSI 16-color palette */
 const LIGHT = {black: "#24292F", red: "#CF222E", green: "#116329", yellow: "#7D4E00", blue: "#0550AE", magenta: "#8250DF", cyan: "#1B7C83", white: "#6E7781",
   brightBlack: "#57606A", brightRed: "#A40E26", brightGreen: "#1A7F37", brightYellow: "#633C01", brightBlue: "#0969DA", brightMagenta: "#A475F9", brightCyan: "#3192AA", brightWhite: "#8C959F"};
+/* drift-ok:end */
 let light, bg, fg;
 function paint(){
   const tl = own && sys.matches;  // the terminal screen goes light only for a page opened without the app's colors
@@ -783,7 +785,7 @@ function paint(){
   light = held ? mode === "light" : sys.matches;  // the chrome: the window's Light/Dark, else the system's
   for (const k in colors) delete colors[k];
   Object.assign(colors, tl ? LIGHT : {}, base);  // your colors win over the light palette
-  bg = colors.background || (tl ? "#FFFFFF" : "#111113"); fg = colors.foreground || (tl ? "#1D1D1F" : "#F5F5F7");
+  bg = colors.background || (tl ? "#FFFFFF" : "#111113"); fg = colors.foreground || (tl ? "#1D1D1F" : "#F5F5F7");  /* drift-ok: terminal canvas fallback */
   root.setProperty("--term-bg", bg); root.setProperty("--term-fg", fg);  // the terminal canvas: Ghostty's colors, never the chrome's
   // the chrome is the design tokens (the stylesheet's :root); <html data-appearance> holds it to Light or Dark over the system
   if (held) document.documentElement.dataset.appearance = mode; else delete document.documentElement.dataset.appearance;
@@ -799,11 +801,13 @@ const skinOk = o => Object.fromEntries(Object.entries(o && typeof o === "object"
 // a look is a pair, {dark, light}: the Basement wears the dark half; the light one is kept for Greenlight Center. A flat look (older files) is the dark half
 const half = (o, k) => o && typeof o === "object" && (o.dark || o.light) ? o[k] : k === "dark" ? o : {};
 // premade looks (the dark half; the status colors stay the app's)
+/* drift-ok:start premade terminal look presets */
 const PRESETS = [["Midnight", "#141a26", "#dfe6f2", "#8b97ab", "#262e3d", "#3b78e7"], ["Nord", "#232833", "#d8dee9", "#8a93a6", "#343a47", "#5e81ac"],
   ["Forest", "#151d18", "#dbe7dc", "#8aa08f", "#26332a", "#3f9a5f"], ["Ember", "#1f1714", "#f0e2d8", "#a8928a", "#33261f", "#e0662a"],
   ["Plum", "#1c1522", "#ebdff2", "#9d8dab", "#2f2538", "#8a5cf0"], ["Rosé", "#201619", "#f2dfe3", "#a98d94", "#352529", "#d9507a"],
   ["Lagoon", "#12201f", "#d6ece9", "#86a8a4", "#213432", "#1f9488"], ["Graphite", "#18181a", "#e8e8ea", "#9a9aa0", "#2a2a2e", "#6b7a99"]]
   .map(([name, strip, fg, dim, hair, accent]) => ({name, colors: {strip, fg, dim, hair, accent, focus: accent}}));
+/* drift-ok:end */
 let skin = {}, skinLight = {}, skinHist = [], preview = null, acctCfg = {};  // preview: a /design option you're looking at, not yet chosen; acctCfg: this window's project's .greenlight.json
 // what the window wears: "local" (local-lights: the look its repo checked in), "default" (the app's colors) or "own" (skin: yours, kept when you switch away);
 // null: not asked yet, so the app's colors, and a repo that checks in a look asks, top right, whether to adopt it
@@ -2166,12 +2170,16 @@ function cycleKeys(box, e, back, sel = "button:not(:disabled), textarea"){
   if (t.matches("input:is([type=text], [type=search], :not([type]))")) t.select();  // as the browser's own Tab does
 }
 // the lifecycle (dash.py progress) as a bar that opens into a checklist, and when it's on you what to do (dash.py advice; null: the suggestion's advice line)
-// ponytail: the step names and owner words are dashboard.html's too (STEP_NAMES, STEP_DONE, OWNER_SAY); keep them in step (tests/test_terminal.cjs checks)
+// lifecycle-shared:start
+// Shared lifecycle labels, owner words, move icons, and step title formatter (Center + Basement).
 const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conflicts", verified:"Verify", review_bot:"Add review bot", milestone:"Set milestone",
   ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
 const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conflicts: "No conflicts", verified: "Verified end to end", review_bot: "Review bot assigned", milestone: "Milestone set",
   ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
 const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
+const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
+const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
+// lifecycle-shared:end
 let stepsOpen = store("stepsOpen") === "1";
 const stepName = k => STEP_DONE[k] || k.replace(/_/g, " ").replace(/^./, m => m.toUpperCase());
 function lifeEls(w){
@@ -2220,7 +2228,6 @@ const MOVE = {
   ci: (m, x) => [x.jobs?.length ? "Fix CI: " + x.jobs.join(", ") : "Fix CI", `${agentLabel(defAgent)} finds the first real error; you OK the push`, "Fix CI"],
   conflicts: m => [`Fix conflicts with ${m.target_branch || "the target"}`, `${agentLabel(defAgent)} rebases, keeps both sides; you OK the push`, "Fix conflicts"],
 };
-const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
 const TONE = {review: "or", verify: "bl", threads: "pu", ci: "rd", conflicts: "rd"};  // a class per kind: the move's glyph (MI) says which, and it's the one primary
 // Merge: green, only when greenlight says it can merge now. The first click arms it for 5s; the second merges, pinned to the head greenlight saw.
 function mergeBtn(ws, m, x){
@@ -2247,7 +2254,6 @@ function readyBtn(ws, m){
   box.append(b); box.dataset.ws = ws; box.dataset.mg = "ready"; return box;
 }
 // Deploy (any step after the merge): runs the step's Run command from the lifecycle on the host, then signs it off. One click.
-const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 function signoffBtn(ws, m, x){
   const box = el("div", "mg"), b = el("button", "go"), t = stepTitle(x.step), ref = (m && m.ref) || wsName(ws); b.type = "button";
   b.innerHTML = I.check + `<span><b>${x.run ? esc(t) + " " + esc(ref) : "Sign off " + esc(x.step.replace(/_/g, " "))}</b><small>${x.run ? "Runs " + esc(x.run.length > 60 ? x.run.slice(0, 59) + "…" : x.run) + ", then signs it off" : "Done: marks the step finished"}</small></span>`;
@@ -2621,9 +2627,12 @@ const visTrees = () => [...trees.filter(inView), ...allP.filter(p => !activeOnly
 // a harness continuing its last session in the folder it starts in (harness.py's names; the app passes no others); r.bin, config.json's
 // harnesses.<name>.bin, replaces the name
 const RESUME = {claude: "claude --continue", codex: "codex resume --last", opencode: "opencode --continue", gemini: "gemini --resume latest", pi: "pi --continue", agy: "agy --continue"};
+// web:sessions:start
 const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
 const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = {claude: id => `claude --resume ${id}`, codex: id => `codex resume ${id}`, opencode: id => `opencode -s ${id}`, gemini: id => `gemini --resume ${id}`, pi: id => `pi --session ${id}`, agy: id => `agy --resume ${id}`};
+const HARNESS_ALIAS = {antigravity: "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"};
+// web:sessions:end
 const BIN_OK = b => typeof b === "string" && DIR_OK(b);
 const resumeCmd = (h, id, bin) => { const c = RESUME_ID[h](id); return BIN_OK(bin) ? c.replace(/^\S+/, bin) : c };  // r.bin replaces the name
 // a tab running that harness, by its title: only codex's ⌬ (tmux's, from what the pane runs now). A Claude tab is already its
@@ -3214,7 +3223,7 @@ function restyle(text){
   const css = getComputedStyle(document.documentElement), now = Object.entries(SKIN).map(([k, d]) => `${k} (${d}): ${css.getPropertyValue("--" + k).trim()}`).join("\n");
   const design = /^\/design\b/i.test(text), ask = text.replace(/^\/design\b\s*/i, "") || "surprise me";
   restyling = true; toast(design ? "Designing a few looks…" : "Restyling…");
-  const rules = "Design like a professional UI designer: one cohesive palette, not a pile of loud colors. Every look is a pair: dark is this window; light is the same palette for a light window (a pale strip near #F5F3EE, dark text), with the same contrast rules. "
+  const rules = "Design like a professional UI designer: one cohesive palette, not a pile of loud colors. Every look is a pair: dark is this window; light is the same palette for a light window (a pale strip near #F5F3EE, dark text), with the same contrast rules. "  /* drift-ok: LLM prompt example */
     + `The strip should sit close to the terminal area's background (${bg}) in lightness so the window reads as one surface; tint it, don't flood it. `
     + "Text (fg) on the strip needs at least 7:1 contrast, dim at least 4.5:1. hair is a quiet line, about 12% of the way from the strip toward fg. "
     + "accent and focus share one hue that suits the palette. The status colors (o r g b p y t) must stay recognizably orange, red, green, blue, purple, yellow and teal, "
@@ -4235,6 +4244,17 @@ window.term = {
   },
   focus: () => { if (!ready || !restored || editing || !$("find").hidden || !$("dlg").hidden || !$("pal").hidden || !$("adopt").hidden || !$("menu").hidden) return; if (!tabs.length) { if (waitTrees.length) focusWait = true; else newTab(acctHome()) } else cur.focus.t.focus() },  // a waiting request opens the first tab; never steal focus from open Find/dialogs/rename
   restore,
+  bootstrap: cfg => {
+    if (!cfg || typeof cfg !== "object") return;
+    if ("asked" in cfg) window.term.asked(cfg.asked);
+    window.term.projects(cfg.projects ?? null);
+    if ("slide" in cfg) window.term.slide(cfg.slide);
+    if ("opens" in cfg) window.term.opens(cfg.opens);
+    if (cfg.workspaces) window.term.workspaces(cfg.workspaces);
+    if (cfg.ws) window.term.ws(cfg.ws.path, cfg.ws.resume);
+    if (cfg.launch) window.term.ws(cfg.launch.path, cfg.launch.resume);
+    restore(cfg.restore ?? null);
+  },
   tree: o => { treeDone(o) },
   turn: o => turnRead(o),
   history: (id, text) => showHistory(id, text),

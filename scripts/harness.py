@@ -22,30 +22,80 @@ A model id picks its harness everywhere greenlight takes one (chat, automations,
   <harness>                     that harness's own default model
 `harness.py models` lists what each installed harness offers, as JSON.
 """
-import contextlib
-import fcntl
 import json
 import os
 import re
-import secrets
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 
-import ade_common
 import bins
 import diag
 import greenlight
+import worktree_trust
 from greenlight import CONFIG
+from harness_limits import (
+    AUTH_ERR_RE as AUTH_ERR_RE,
+    EXTRA_LIMIT_RE as EXTRA_LIMIT_RE,
+    LIMIT_COOLDOWN as LIMIT_COOLDOWN,
+    MAX_COOLDOWN as MAX_COOLDOWN,
+    SPEC_RE as SPEC_RE,
+    USAGE_STALE as USAGE_STALE,
+    _capped_usage_reset as _capped_usage_reset,
+    _limits_lock as _limits_lock,
+    _limits_path as _limits_path,
+    _load_limits as _load_limits,
+    _model_family as _model_family,
+    _save_limits as _save_limits,
+    _window_applies as _window_applies,
+    clear_limit as clear_limit,
+    emit_fallback as emit_fallback,
+    fallback_reason as fallback_reason,
+    is_capped as is_capped,
+    is_limit_error as is_limit_error,
+    is_unavailable_error as is_unavailable_error,
+    limits_status as limits_status,
+    parse_fallback_flags as parse_fallback_flags,
+    parse_fallback_spec as parse_fallback_spec,
+    record_limit as record_limit,
+)
+from worktree_trust import (
+    _FOREIGN_REF_RE as _FOREIGN_REF_RE,
+    _REVIEW_BRANCH_RE as _REVIEW_BRANCH_RE,
+    _REVIEW_GOAL_RE as _REVIEW_GOAL_RE,
+    _SHA_RE as _SHA_RE,
+    _UNTRUSTED_KEY as _UNTRUSTED_KEY,
+    _canonical_path as _canonical_path,
+    _git_admin_dir as _git_admin_dir,
+    _is_foreign_base as _is_foreign_base,
+    _match_ledger_state as _match_ledger_state,
+    _own_worktrees_path as _own_worktrees_path,
+    _prune_worktree_ledger as _prune_worktree_ledger,
+    _same_path as _same_path,
+    _save_worktree_ledger as _save_worktree_ledger,
+    _toml_str as _toml_str,
+    _trust_paths as _trust_paths,
+    _untrusted_branch as _untrusted_branch,
+    _untrusted_verdicts as _untrusted_verdicts,
+    _worktree_identity as _worktree_identity,
+    flag_untrusted_branch as flag_untrusted_branch,
+    is_own_worktree as is_own_worktree,
+    is_untrusted_checkout as is_untrusted_checkout,
+    is_untrusted_create as is_untrusted_create,
+    keep_untrusted_verdict as keep_untrusted_verdict,
+    mark_own_worktree as mark_own_worktree,
+    unflag_missing_branch as unflag_missing_branch,
+    unmark_own_worktree as unmark_own_worktree,
+    worktree_snapshot as worktree_snapshot,
+)
 
+_emit_fallback = emit_fallback
 # safe/bypass: permission args. system: has a system-prompt flag (else it rides in the first message).
 H: dict[str, dict[str, Any]] = {
     "claude": {"safe": ["--permission-mode", "acceptEdits"], "bypass": ["--permission-mode", "bypassPermissions"], "system": True},
@@ -174,481 +224,15 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
     return cmd, text
 
 
-_REVIEW_BRANCH_RE = re.compile(r"^(?:(?:mr|pr)-\d+(?:-.*)?|(?:pull|pr|mr|merge-requests)/\d+(?:/.*)?)$", re.I)
-_REVIEW_GOAL_RE = re.compile(r"^\s*review\s+(?:!|#)\d+\b", re.I)
-_FOREIGN_REF_RE = re.compile(r"^(?:refs/)?(?:pull|merge-requests|greenlight/adopt)/", re.I)
-_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
-_UNTRUSTED_KEY = "greenlightUntrusted"  # branch.<name>.greenlightUntrusted: mark_untrusted_worktree's verdict, kept with the branch
 
 
-def _own_worktrees_path() -> Path:
-    return greenlight.STATE / "own_worktrees.json"
-
-
-def _canonical_path(path: str) -> str:
-    real_p = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
-    f_getpath = getattr(fcntl, "F_GETPATH", None)
-    if f_getpath is not None and os.path.exists(real_p):
-        try:
-            fd = os.open(real_p, os.O_RDONLY)
-            try:
-                raw = fcntl.fcntl(fd, f_getpath, bytes(1024))
-                canon = os.fsdecode(raw.split(b"\x00", 1)[0])
-                if canon:
-                    return canon
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-    return real_p
-
-
-def _same_path(a: str, b: str) -> bool:
-    if a == b:
-        return True
-    if os.path.exists(a) and os.path.exists(b):
-        try:
-            return os.path.samefile(a, b)
-        except OSError:
-            pass
-    return _canonical_path(a) == _canonical_path(b)
-
-
-def _worktree_identity(path: str) -> dict[str, int] | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    if not stat.S_ISDIR(st.st_mode):
-        return None
-    ident = {"dev": st.st_dev, "ino": st.st_ino}
-    try:
-        gst = os.lstat(os.path.join(path, ".git"))
-        ident["git_dev"] = gst.st_dev
-        ident["git_ino"] = gst.st_ino
-    except OSError:
-        pass
-    return ident
-
-
-def _is_int_id(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
-
-
-def _identity_matches(entry: dict[str, Any], ident: dict[str, int] | None) -> bool:
-    if ident is None:
-        return False
-    dev, ino = entry.get("dev"), entry.get("ino")
-    if not (_is_int_id(dev) and _is_int_id(ino)) or (dev, ino) != (ident["dev"], ident["ino"]):
-        return False
-    gdev, gino = entry.get("git_dev"), entry.get("git_ino")
-    if _is_int_id(gdev) and _is_int_id(gino):
-        return (gdev, gino) == (ident.get("git_dev"), ident.get("git_ino"))
-    return True
-
-
-_OWN_MARK_FILE = "greenlight-own"
-
-
-def _git_admin_dir(path: str) -> str | None:
-    """The checkout's own git dir: `.git` itself, or the `.git/worktrees/<name>` a linked worktree's `.git` file names.
-    `git worktree remove` deletes the latter, so a token kept there dies with the worktree it was written for."""
-    dot = os.path.join(path, ".git")
-    if os.path.isdir(dot) and not os.path.islink(dot):
-        return dot
-    try:
-        with open(dot) as f:
-            line = f.readline().strip()
-    except OSError:
-        return None
-    if not line.startswith("gitdir: "):
-        return None
-    return os.path.join(path, line.removeprefix("gitdir: "))  # an absolute gitdir stays as is
-
-
-def _own_token_matches(entry: dict[str, Any], path: str) -> bool:
-    """Linux hands a freed inode number straight back, so a checkout recreated at a removed own worktree's path can
-    match its dev/ino; the random token mark_own_worktree wrote into the original's git admin dir can't come back."""
-    want = entry.get("token")
-    if not isinstance(want, str) or not want or not (admin := _git_admin_dir(path)):
-        return False
-    try:
-        with open(os.path.join(admin, _OWN_MARK_FILE)) as f:
-            return secrets.compare_digest(f.read().strip(), want)
-    except OSError:
-        return False
-
-
-def _write_own_token(path: str) -> str | None:
-    if not (admin := _git_admin_dir(path)):
-        return None
-    token = secrets.token_hex(16)
-    try:
-        fd = os.open(os.path.join(admin, _OWN_MARK_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(token)
-    except OSError:
-        return None
-    return token
-
-
-def _load_worktree_ledger() -> dict[str, dict[str, Any]]:
-    try:
-        with open(_own_worktrees_path()) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict) and v.get("state") in ("own", "untrusted")}
-
-
-def _prune_worktree_ledger(data: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for k, entry in data.items():
-        if os.path.islink(k):
-            continue
-        ident = _worktree_identity(k)
-        if "dev" in entry:
-            if not _identity_matches(entry, ident):
-                continue
-        elif entry.get("state") == "own":
-            continue
-        out[k] = entry
-    return out
-
-
-def _save_worktree_ledger(data: dict[str, dict[str, Any]]) -> None:
-    path = _own_worktrees_path()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(path.parent, 0o700)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(data, fh, indent=1)
-        os.replace(tmp, path)
-    finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-
-
-def _worktree_candidates(cwd: str) -> list[str]:
-    canon_p = _canonical_path(cwd)
-    out = [canon_p]
-    if os.path.isdir(canon_p):
-        top = ade_common.git(canon_p, "rev-parse", "--show-toplevel")
-        if top:
-            canon_top = _canonical_path(top)
-            if canon_top not in out:
-                out.append(canon_top)
-    return out
-
-
-def _ledger_entry_for(data: dict[str, dict[str, Any]], cand: str) -> dict[str, Any] | None:
-    entry = data.get(cand)
-    if entry is not None and not os.path.islink(cand):
-        return entry
-    if os.path.exists(cand):
-        for k, v in data.items():
-            if not os.path.islink(k) and os.path.exists(k):
-                with contextlib.suppress(OSError):
-                    if os.path.samefile(k, cand):
-                        return v
-    return None
-
-
-def _match_ledger_state(cwd: str, want: str) -> bool:
-    if not cwd:
-        return False
-    data = _load_worktree_ledger()
-    if not data:
-        return False
-    for cand in _worktree_candidates(cwd):
-        entry = _ledger_entry_for(data, cand)
-        if entry is None or entry.get("state") != want:
-            continue
-        ident = _worktree_identity(cand)
-        if want == "own":
-            if _identity_matches(entry, ident) and _own_token_matches(entry, cand):
-                return True
-        elif "dev" not in entry or _identity_matches(entry, ident):
-            return True
-    return False
-
-
-def worktree_snapshot(path: str) -> tuple[str, dict[str, int] | None]:
-    """Capture canonical path and directory identity before deleting a worktree."""
-    if not path:
-        return ("", None)
-    canon = _canonical_path(path)
-    return (canon, _worktree_identity(canon))
-
-
-def mark_own_worktree(path: str) -> None:
-    """Record a worktree Greenlight created for the user's own work so agents can auto-trust it per session."""
-    if not path:
-        return
-    canon = _canonical_path(path)
-    ident = _worktree_identity(canon)
-    if ident is None or not (token := _write_own_token(canon)):
-        return
-    store = _own_worktrees_path()
-    with contextlib.suppress(OSError), ade_common.locked(store):
-        data = _prune_worktree_ledger(_load_worktree_ledger())
-        data[canon] = {"state": "own", "ts": int(time.time()), "token": token, **ident}
-        _save_worktree_ledger(data)
-
-
-def mark_untrusted_worktree(path: str) -> None:
-    """Persist an explicit untrusted verdict for a PR/fork/review worktree (never auto-trusted, even with bypass).
-    The verdict goes on the checked-out branch's git config first (shared by every worktree of the repo, so it survives a
-    `git worktree move`, the workspace's removal, and a new worktree based on that branch), then in the ledger. A ledger
-    write that fails raises: never a silent success that leaves an older `own` entry trusting the checkout. So does a
-    branch flag that didn't stick (a held .git/config.lock), after the ledger entry is written: the caller must not leave
-    an unflagged branch a child could be based on and trusted."""
-    if not path:
-        return
-    canon = _canonical_path(path)
-    branch = ade_common.git(canon, "symbolic-ref", "--short", "-q", "HEAD") if os.path.isdir(canon) else ""
-    unflagged = None
-    if branch:
-        try:
-            flag_untrusted_branch(canon, branch)
-        except OSError as e:
-            unflagged = e
-    ident = _worktree_identity(canon)
-    entry: dict[str, Any] = {"state": "untrusted", "ts": int(time.time()), **(ident or {})}
-    store = _own_worktrees_path()
-    with ade_common.locked(store):
-        data = _prune_worktree_ledger(_load_worktree_ledger())
-        data[canon] = entry
-        _save_worktree_ledger(data)
-    if unflagged:
-        raise unflagged
-
-
-def flag_untrusted_branch(repo: str, branch: str) -> None:
-    """Put the untrusted verdict on `branch`'s git config (it needn't exist yet: a create flags its branch first, so
-    one that fails partway can't leave it unflagged). Raises when it didn't stick (a held .git/config.lock)."""
-    key = f"branch.{branch}.{_UNTRUSTED_KEY}"
-    ade_common.git(repo, "config", key, "true")  # returns "" on success and on failure alike: read it back
-    if ade_common.git(repo, "config", "--type=bool", "--get", key) != "true":
-        raise OSError(f"couldn't mark branch {branch} untrusted in its git config (is .git/config.lock held?)")
-
-
-def keep_untrusted_verdict(path: str) -> None:
-    """Before removing a worktree (its branch stays), put an untrusted verdict held only by its goal, scan or ledger
-    on its branch, so a later workspace cut from that branch isn't trusted. Raises when the flag can't stick. The scan
-    matches MRs to workspaces by branch name, so a fork MR row on a workspace Greenlight made as your own, not at that
-    MR's head, may just share its name (a fork's `patch-1`): that passing verdict is never made permanent."""
-    if not (branch := ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")):
-        return
-    own, head = is_own_worktree(path), ade_common.git(path, "rev-parse", "HEAD")
-    if _match_ledger_state(path, "untrusted") or any(
-            not own or not v or not v.get("fork") or v.get("sha") == head for v in _untrusted_verdicts(path)):
-        flag_untrusted_branch(path, branch)
-
-
-def unflag_missing_branch(repo: str, branch: str) -> None:
-    """Undo flag_untrusted_branch when the create it guarded made no branch; a branch that exists keeps its flag."""
-    if not ade_common.git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
-        ade_common.git(repo, "config", "--unset", f"branch.{branch}.{_UNTRUSTED_KEY}")
-
-
-def unmark_own_worktree(path: str, *, snapshot: tuple[str, dict[str, int] | None] | None = None) -> None:
-    """Remove a worktree from the trust ledger (on removal or cleanup)."""
-    if not path:
-        return
-    abs_p = os.path.abspath(os.path.expanduser(path))
-    real_p = os.path.realpath(abs_p)
-    canon = _canonical_path(abs_p)
-    targets = {abs_p, real_p, canon}
-    snap_ident = None
-    if snapshot:
-        if snapshot[0]:
-            targets.add(snapshot[0])
-        snap_ident = snapshot[1]
-    cur_ident = snap_ident or _worktree_identity(canon)
-    store = _own_worktrees_path()
-    with contextlib.suppress(OSError), ade_common.locked(store):
-        raw = _load_worktree_ledger()
-        data = _prune_worktree_ledger(raw)
-        changed = len(data) != len(raw)
-        drop = [
-            k for k, v in data.items()
-            if k in targets
-            or (os.path.exists(canon) and not os.path.islink(k) and _same_path(k, canon))
-            or (cur_ident is not None and _identity_matches(v, cur_ident))
-        ]
-        for k in drop:
-            data.pop(k, None)
-            changed = True
-        if changed:
-            _save_worktree_ledger(data)
-
-
-def is_own_worktree(path: str) -> bool:
-    """True when `path` (or its git worktree root) is recorded as a worktree Greenlight created for the user's own work."""
-    return _match_ledger_state(path, "own")
-
-
-def _checked_out_untrusted(repo_path: str, branch: str) -> bool:
-    """True when `branch` is checked out in a worktree its ledger, goal or scan verdict marks untrusted (no branch flag
-    needed), so a child cut from that branch doesn't get the session trust its checkout is denied."""
-    path = ""
-    for line in ade_common.git(repo_path, "worktree", "list", "--porcelain").splitlines():
-        if line.startswith("worktree "):
-            path = line.removeprefix("worktree ")
-        elif line == f"branch refs/heads/{branch}" and path and (
-                _match_ledger_state(path, "untrusted") or _untrusted_scan_or_goal(path)):
-            return True
-    return False
-
-
-def _marked_untrusted(repo_path: str, branch: str) -> bool:
-    """`branch`'s own verdict: a review-style name, the untrusted flag, or an untrusted checkout of it."""
-    return bool(_REVIEW_BRANCH_RE.match(branch)) or _checked_out_untrusted(repo_path, branch) or ade_common.git(
-        repo_path, "config", "--type=bool", "--get", f"branch.{branch}.{_UNTRUSTED_KEY}") == "true"
-
-
-def _untrusted_branch(repo_path: str, branch: str, _seen: frozenset[str] = frozenset()) -> bool:
-    """True when `branch` is a review branch, flagged, checked out in an untrusted worktree, its git tracking config
-    points outside origin/refs/heads, or it tracks a local branch (`git branch --track`) that is itself untrusted."""
-    if not branch or _marked_untrusted(repo_path, branch):
-        return True
-    remote = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.remote")
-    if remote and remote not in ("origin", "."):
-        return True
-    push_remote = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.pushRemote")
-    if push_remote and push_remote not in ("origin", "."):
-        return True
-    merge_ref = ade_common.git(repo_path, "config", "--get", f"branch.{branch}.merge")
-    if not merge_ref:
-        return False
-    if not merge_ref.startswith("refs/heads/"):
-        return True
-    up, seen = merge_ref.removeprefix("refs/heads/"), _seen | {branch}
-    if remote == "origin":  # origin/<up>: only its local twin's own verdict, never where that copy tracks
-        return up != branch and _marked_untrusted(repo_path, up)
-    return up not in seen and _untrusted_branch(repo_path, up, seen)  # `git branch --track <local>`: that branch's verdict
-
-
-def _is_foreign_base(main: str, base: str | None) -> bool:
-    if not base:
-        return False
-    if base.startswith("-") or _FOREIGN_REF_RE.match(base):
-        return True
-    if main and os.path.isdir(main):
-        full = ade_common.git(main, "rev-parse", "--symbolic-full-name", base)
-        if full:
-            if full == "HEAD":
-                return True
-            if full.startswith("refs/heads/"):
-                return _untrusted_branch(main, full.removeprefix("refs/heads/"))
-            if full.startswith("refs/remotes/origin/"):  # a review name, or its local twin is marked untrusted (same code)
-                return _marked_untrusted(main, full.removeprefix("refs/remotes/origin/"))
-            return True
-        if ade_common.git(main, "rev-parse", "--verify", "-q", f"{base}^{{commit}}"):
-            return True
-    return bool(_SHA_RE.fullmatch(base) or _REVIEW_BRANCH_RE.match(base.removeprefix("origin/")))
-
-
-def _untrusted_git_worktree(path: str) -> bool:
-    """True when the live git checkout at `path` is detached, a review branch, or tracks a non-origin/PR ref."""
-    if not os.path.isdir(path) or not ade_common.git(path, "rev-parse", "--git-dir"):
-        return False
-    branch = ade_common.git(path, "symbolic-ref", "--short", "-q", "HEAD")
-    return _untrusted_branch(path, branch)
-
-
-def _matches_any_path(candidate: str, targets: list[str]) -> bool:
-    exp = os.path.abspath(os.path.expanduser(candidate))
-    return any(_same_path(exp, t) for t in targets)
-
-
-def _untrusted_verdicts(cwd: str) -> list[dict]:
-    """The goal store's and latest scan's reasons this worktree is a review workspace or fork MR: a {} for a review
-    goal, else the scan row's MR."""
-    targets = _worktree_candidates(cwd)
-    out: list[dict] = []
-    goals = ade_common.goals()
-    if isinstance(goals, dict):
-        for k, goal in goals.items():
-            if isinstance(k, str) and isinstance(goal, str) and _REVIEW_GOAL_RE.match(goal) and _matches_any_path(k, targets):
-                out.append({})
-    try:
-        with open(greenlight.STATE / "last.json") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
-        return out
-    rows = raw.get("rows") if isinstance(raw, dict) else None
-    for r in rows if isinstance(rows, list) else []:
-        if not isinstance(r, dict) or not isinstance(r.get("path"), str):
-            continue
-        raw_mr = r.get("mr")
-        mr = raw_mr if isinstance(raw_mr, dict) else {}
-        review_goal = bool(_REVIEW_GOAL_RE.match(str(r.get("goal") or "")))
-        if (mr.get("role") == "review" or mr.get("fork") is True or review_goal) and _matches_any_path(r["path"], targets):
-            out.append({} if review_goal else mr)
-    return out
-
-
-def _untrusted_scan_or_goal(cwd: str) -> bool:
-    """True when Greenlight's goal store or latest scan marks this worktree as a review workspace or fork MR."""
-    return bool(_untrusted_verdicts(cwd))
-
-
-def is_untrusted_create(main: str, path: str, *, name: str = "", base: str | None = None, comment: str = "") -> bool:
-    """True when a newly created worktree looks like a review workspace or fork checkout (never auto-trusted)."""
-    if (name and _REVIEW_BRANCH_RE.match(name)) or (comment and _REVIEW_GOAL_RE.match(comment)):
-        return True
-    if _is_foreign_base(main, base):
-        return True
-    return bool(path and _untrusted_git_worktree(path))
-
-
-def is_untrusted_checkout(cwd: str) -> bool:
-    """True when `cwd` is a checkout of other people's code (review workspace, fork branch, or marked untrusted)."""
-    if not cwd:
-        return False
-    abs_p = os.path.abspath(os.path.expanduser(cwd))
-    return _match_ledger_state(abs_p, "untrusted") or _untrusted_git_worktree(abs_p) or _untrusted_scan_or_goal(abs_p)
-
-
-def _trust_paths(cwd: str) -> list[str]:
-    abs_p = os.path.abspath(os.path.expanduser(cwd))
-    real_p = os.path.realpath(abs_p)
-    canon_p = _canonical_path(abs_p)
-    return list(dict.fromkeys([abs_p, real_p, canon_p]))
-
-
-def _toml_str(s: str) -> str:
-    """Encode a valid TOML basic string (non-BMP Unicode stays literal UTF-8; DEL is \\u007f)."""
-    return json.dumps(s, ensure_ascii=False).replace("\x7f", "\\u007f")
+def mark_untrusted_worktree(path: str | None) -> None:
+    worktree_trust.mark_untrusted_worktree(path, save_fn=_save_worktree_ledger)
 
 
 def trust(name, cwd, *, trusted=None):
-    """Args that trust cwd for this one session only (never saved to the agent's config).
-    Own worktrees created by Greenlight get the override without turning on permission bypass; review workspaces
-    and fork branches never do (even with bypass on). Claude's dialog has no session-only flag (only -p skips it)."""
-    name = canonical(name)
-    if name not in ("agy", "codex", "gemini") or not cwd or trusted is False:
-        return []
-    if trusted is None and not (is_own_worktree(cwd) or conf(name).get("bypass") is True):
-        return []
-    if is_untrusted_checkout(cwd):
-        return []
-    if name == "gemini":
-        return ["--skip-trust"]
-    paths = _trust_paths(cwd)
-    if name == "agy":
-        return ["--settings", json.dumps({"trustedWorkspaces": paths})]
-    # codex: a TOML inline table: paths have dots, so a dotted -c key can't name them
-    entries = ",".join(f'{_toml_str(p)}={{trust_level="trusted"}}' for p in paths)
-    return ["-c", "projects={" + entries + "}"]
-
+    canon = canonical(name)
+    return worktree_trust.trust_args(canon, cwd, bypass=conf(canon).get("bypass") is True, trusted=trusted)
 
 def ask_hook(name):
     """claude's --settings for a Stop hook that sends a plain-text question back to AskUserQuestion (agent_hook.py
@@ -783,9 +367,8 @@ def _agy_models():
     ms = [line.split("\t", 1) for line in out.splitlines() if "\t" in line]
     ms = [[a.strip(), b.strip()] for a, b in ms if a.strip()]
     if ms:
-        STATE.mkdir(parents=True, exist_ok=True)
-        with open(cache, "w") as f:
-            json.dump({"t": time.time(), "models": ms}, f)
+        from _gl import state_io  # noqa: PLC0415
+        state_io.write_json_atomic(cache, {"t": time.time(), "models": ms})
     return ms
 
 
@@ -821,265 +404,6 @@ def answer(h, out):
             return result.get("response", "") if result.get("status") == "SUCCESS" else ""
     return ""
 
-
-LIMIT_COOLDOWN = 300  # default 5m cooldown after a runtime cap hit when no reset timestamp is known
-MAX_COOLDOWN = 3600  # cap local runtime cooldown at 1h; usage.json tracks longer weekly windows live
-USAGE_STALE = 900  # fallback freshness window (15m) when a usage window has no reset timestamp
-EXTRA_LIMIT_RE = re.compile(
-    r"rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|"
-    r"\b429\s+too many requests|\btoo many requests\b|"
-    r"hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|overloaded_error|capacity exhausted",
-    re.I,
-)
-AUTH_ERR_RE = re.compile(
-    r"(?:OAuth access token has been revoked|Please run /login|not logged in|"
-    r"Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
-    r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error)",
-    re.I | re.M,
-)
-SPEC_RE = re.compile(r"[A-Za-z0-9_][\w.:/-]{0,79}(?:@[A-Za-z0-9_][\w.-]{0,39})?\Z")
-_SHARED_WINDOWS = {"5h", "week", "day", "limit"}
-_MODEL_POOLS = {"opus", "sonnet", "fable", "haiku"}
-
-
-def is_limit_error(text: str | None) -> bool:
-    """True when CLI output/stderr indicates a 5-hour, weekly, daily, rate, or quota cap."""
-    if not text:
-        return False
-    return bool(ade_common.LIMIT_RE.search(text) or EXTRA_LIMIT_RE.search(text))
-
-
-def is_unavailable_error(text: str | None) -> bool:
-    """True when CLI output/stderr indicates the provider is logged out or has an expired/invalid credential."""
-    if not text:
-        return False
-    return bool(ade_common.DEAD_RE.search(text) or AUTH_ERR_RE.search(text))
-
-
-def fallback_reason(text: str | None, *, missing: bool = False) -> str | None:
-    """Return a diag token explaining why we should fall back to the next provider, or None."""
-    if missing:
-        return "missing"
-    if is_limit_error(text):
-        return "rate_limit"
-    if is_unavailable_error(text):
-        return "auth"
-    return None
-
-
-def _limits_path() -> Path:
-    return greenlight.STATE / "provider-limits.json"
-
-
-@contextlib.contextmanager
-def _limits_lock():
-    path = _limits_path().with_suffix(".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-
-
-def _load_limits() -> dict[str, dict[str, Any]]:
-    try:
-        with open(_limits_path()) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(data, dict) else {}
-
-
-def _save_limits(data: dict[str, dict[str, Any]]) -> None:
-    path = _limits_path()
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp, path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-
-
-def _model_family(model: str | None) -> str:
-    low = (model or "").lower()
-    for needle, fam in (("claude", "claude"), ("gpt", "gpt"), ("flash-lite", "lite"), ("flash", "flash"), ("pro", "pro")):
-        if needle in low:
-            return fam
-    return "gemini"
-
-
-def _window_applies(name: str, label: str, note: str, model: str | None) -> bool:
-    """Whether a usage.json window label caps (name, model)."""
-    low = label.strip().lower()
-    tokens = set(re.findall(r"[a-z0-9]+", low))
-    if not low or name in ("codex", "opencode"):
-        return True
-    if name in ("claude", "pi"):
-        if tokens & _SHARED_WINDOWS or low not in _MODEL_POOLS:
-            return True
-        return not model or low in model.lower()
-    if name == "agy":
-        fam = _model_family(model)
-        if tokens & _SHARED_WINDOWS:
-            mentioned = {f for f in ("claude", "gpt", "gemini") if f in f"{low} {note.lower()}"}
-            if mentioned and model:
-                return fam in mentioned or (fam not in ("claude", "gpt") and "gemini" in mentioned)
-            return True
-        if not model or low == "models":
-            return True
-        return low == fam or (low == "gemini" and fam not in ("claude", "gpt"))
-    if name == "gemini":
-        if not model or (tokens & _SHARED_WINDOWS) or low == "models":
-            return True
-        fam = _model_family(model)
-        return low == fam or low == "gemini" or low in model.lower()
-    return True
-
-
-def _usage_entry(name: str) -> dict[str, Any] | None:
-    if os.environ.get("GREENLIGHT_USAGE") == "off":
-        return None
-    try:
-        with open(greenlight.STATE / "usage.json") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
-        return None
-    providers = raw.get("p") if isinstance(raw, dict) else None
-    entry = providers.get(name) if isinstance(providers, dict) else None
-    return entry if isinstance(entry, dict) else None
-
-
-def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool, float | None]:
-    """Return (is_capped, reset_epoch_or_None) from cached usage.json (no network I/O)."""
-    entry = _usage_entry(name)
-    if not entry:
-        return False, None
-    windows = entry.get("windows")
-    if not isinstance(windows, list):
-        return False, None
-    note = str(entry.get("note") or "")
-    at = entry.get("at")
-    fresh = isinstance(at, (int, float)) and not isinstance(at, bool) and (now - float(at)) < USAGE_STALE
-    best_reset: float | None = None
-    capped = False
-    for win in windows:
-        if not isinstance(win, dict):
-            continue
-        pct = win.get("pct")
-        if not isinstance(pct, (int, float)) or isinstance(pct, bool) or pct < 99.5:
-            continue
-        if not _window_applies(name, str(win.get("label") or ""), note, model):
-            continue
-        resets = win.get("resets")
-        if isinstance(resets, (int, float)) and not isinstance(resets, bool):
-            if resets > now:
-                capped = True
-                best_reset = resets if best_reset is None else max(best_reset, float(resets))
-        elif fresh:
-            capped = True
-    return capped, best_reset
-
-
-def is_capped(name: str, model: str | None = None, now: float | None = None) -> str | None:
-    """Return 'cooldown' or 'usage_cap' if provider `name` is currently known to be capped, else None."""
-    t = time.time() if now is None else now
-    rec = _load_limits().get(name)
-    if isinstance(rec, dict):
-        until = rec.get("until")
-        if isinstance(until, (int, float)) and not isinstance(until, bool) and until > t:
-            return "cooldown"
-    capped, _ = _capped_usage_reset(name, model, t)
-    return "usage_cap" if capped else None
-
-
-def record_limit(name: str, text: str = "", model: str | None = None, now: float | None = None) -> float:
-    """Record a runtime rate/usage limit cooldown for provider `name` and return its expiry epoch."""
-    t = time.time() if now is None else now
-    _, reset = _capped_usage_reset(name, model, t)
-    until = min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
-    with contextlib.suppress(OSError), _limits_lock():
-        limits = _load_limits()
-        limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit"}
-        _save_limits(limits)
-    return until
-
-
-def clear_limit(name: str) -> None:
-    """Clear any active runtime cooldown for provider `name` after a successful call."""
-    with contextlib.suppress(OSError), _limits_lock():
-        limits = _load_limits()
-        if name in limits:
-            limits.pop(name, None)
-            _save_limits(limits)
-
-
-def limits_status(now: float | None = None) -> dict[str, dict[str, Any]]:
-    """Current cap/cooldown status per harness (for `harness.py limits`)."""
-    t = time.time() if now is None else now
-    stored = _load_limits()
-    out: dict[str, dict[str, Any]] = {}
-    for name in H:
-        reason = is_capped(name, now=t)
-        rec = stored.get(name) if isinstance(stored.get(name), dict) else None
-        raw_until = rec.get("until") if rec else None
-        until = int(raw_until) if isinstance(raw_until, (int, float)) and not isinstance(raw_until, bool) and raw_until > t else None
-        _, usage_reset = _capped_usage_reset(name, None, t)
-        if usage_reset and (until is None or usage_reset > until):
-            until = int(usage_reset)
-        out[name] = {"capped": reason is not None, "reason": reason, "until": until}
-    return out
-
-
-def parse_fallback_spec(spec: Any) -> tuple[str, str | None] | None:
-    """Parse a fallback spec ('model', 'model@effort', {'model': m, 'effort': e}, or (m, e)) -> (model, effort)."""
-    if isinstance(spec, str):
-        s = spec.strip()
-        if not s:
-            return None
-        model, sep, eff = s.partition("@")
-        model = model.strip()
-        return (model, eff.strip() or None) if model else None
-    if isinstance(spec, dict):
-        m = spec.get("model")
-        if not isinstance(m, str) or not m.strip():
-            return None
-        e = spec.get("effort")
-        return m.strip(), (e.strip() or None) if isinstance(e, str) else None
-    if isinstance(spec, (tuple, list)) and len(spec) == 2 and isinstance(spec[0], str) and spec[0].strip():
-        e = spec[1]
-        return spec[0].strip(), (e.strip() or None) if isinstance(e, str) else None
-    return None
-
-
-def parse_fallback_flags(args: Sequence[str], value_flags: Collection[str] = ()) -> list[str] | None:
-    """Extract repeatable `--fallback SPEC` / `--no-fallback` from argv without misreading another option's value.
-    Raises ValueError on an invalid SPEC."""
-    no_fb = False
-    fbs: list[str] = []
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok == "--no-fallback":
-            no_fb = True
-            i += 1
-        elif tok == "--fallback" and i + 1 < len(args):
-            val = args[i + 1]
-            if not SPEC_RE.fullmatch(val):
-                raise ValueError(f"bad --fallback: {val!r}")
-            fbs.append(val)
-            i += 2
-        elif tok in value_flags and i + 1 < len(args):
-            i += 2
-        else:
-            i += 1
-    if no_fb:
-        return []
-    return fbs or None
 
 
 def _parse_config_group(raw: Any) -> list[tuple[str, str | None]]:
@@ -1186,10 +510,6 @@ def order_by_availability(
             ready.append(entry)
     return ready + capped, reasons
 
-
-def _emit_fallback(from_h: str, to_h: str, to_model: str | None, reason: str) -> None:
-    tok_model = (to_model or "default").replace("/", ":")
-    diag.event("model_fallback", harness=from_h, to=to_h, model=tok_model if diag.token(tok_model) else "custom", reason=reason)
 
 
 _TOOLLESS_ISOLATE_CWD = frozenset({"opencode", "gemini", "agy"})

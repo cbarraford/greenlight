@@ -315,40 +315,6 @@ def css_name(path):
     return "--ds-" + re.sub(r"[._]", "-", path)
 
 
-# Old page variables → new tokens, applied only under <html data-tokens="v2">. terminal.html maps its own names onto
-# the tokens in its stylesheet (rollout step 4), so it needs none here.
-ALIASES = {
-    "app/dashboard.html": {
-        "--bg": "bg.canvas", "--bar": "bg.chrome", "--strip": "bg.chrome", "--canvas": "bg.canvas",
-        "--card": "bg.surface", "--card2": "element.rest", "--sheet": "bg.raised", "--hexbody": "bg.surface",
-        "--hair": "border.subtle", "--line": "border.default", "--card-line": "border.subtle", "--hexline": "border.default",
-        "--text": "fg.default", "--text2": "fg.muted", "--text3": "fg.muted", "--fill": "element.rest", "--track": "element.active",
-        "--orange": "status.needs.solid", "--yellow": "status.your_move.solid", "--blue": "status.working.solid",
-        "--red": "status.crashed.solid", "--green": "status.done.solid", "--gray": "status.queued.solid",
-        "--purple": "status.waiting.solid", "--teal": "status.waiting.solid",
-        "--orange-ink": "status.needs.fg", "--yellow-ink": "status.your_move.fg", "--blue-ink": "status.working.fg",
-        "--red-ink": "status.crashed.fg", "--green-ink": "status.done.fg", "--gray-ink": "status.queued.fg",
-        "--purple-ink": "status.waiting.fg", "--teal-ink": "status.waiting.fg",
-        "--orange-tint": "status.needs.bg", "--yellow-tint": "status.your_move.bg", "--blue-tint": "status.working.bg",
-        "--red-tint": "status.crashed.bg", "--green-tint": "status.done.bg", "--gray-tint": "status.queued.bg",
-        "--purple-tint": "status.waiting.bg", "--teal-tint": "status.waiting.bg",
-        "--blue-solid": "accent.solid", "--accent": "accent.solid", "--accent-solid": "accent.solid",
-        "--on-accent": "accent.on_solid",
-        "--font": "type.family.ui", "--mono": "type.family.mono",
-        "--fs-1": "type.caption.size", "--fs-2": "type.label.size", "--fs-3": "type.body.size",
-        "--fs-4": "type.title-sm.size", "--fs-5": "type.title.size", "--fs-6": "type.title-lg.size",
-        "--r-1": "radius.sm", "--r-2": "radius.md", "--r-3": "radius.lg", "--r-4": "radius.lg",
-        "--sp-1": "space.4", "--sp-2": "space.8", "--sp-3": "space.12", "--sp-4": "space.16", "--sp-5": "space.24",
-        "--sp-6": "space.32", "--elev": "elevation.2", "--shadow-sm": "elevation.1", "--ring": "ring",
-    },
-    "app/stage.html": {
-        "--bg": "bg.canvas", "--card": "bg.surface", "--line": "border.subtle", "--text": "fg.default",
-        "--text2": "fg.muted", "--dim": "fg.faint", "--accent": "accent.solid", "--font": "type.family.ui",
-        "--mono": "type.family.mono",
-    },
-}
-
-
 def _decls(pairs):
     return "".join(f"{k}:{v};" for k, v in pairs)
 
@@ -423,17 +389,6 @@ def accent_rules():
             f':root[data-accent="graphite"]{{{graphite}--ds-accent-on-solid:var(--ds-neutral-1);}}']
 
 
-def alias_rule(page):
-    aliases = ALIASES.get(page)
-    if not aliases:
-        return ""
-    def target(path):
-        if path.startswith("type.") and path.endswith(".size"):
-            return f"var(--ds-type-{path[5:-5]}-size)"
-        return f"var({css_name(path)})"
-    return f':root[data-tokens="v2"]{{{_decls((k, target(v)) for k, v in aliases.items())}}}'
-
-
 def css_block(spec, page):
     """The whole `<style id="ds-tokens">` element for one page."""
     base = resolve(spec)
@@ -447,7 +402,7 @@ def css_block(spec, page):
              f"@media (prefers-color-scheme: light){{:root{{{_decls(mode_decls(spec, 'light'))}}}}}",
              f"@media (prefers-contrast: more){{:root{{{hc_decls('dark')}{ring_hc}}}}}",
              f"@media (prefers-contrast: more) and (prefers-color-scheme: light){{:root{{{hc_decls('light')}}}}}",
-             *appearance_rules(spec, hc_decls, ring_hc), *accent_rules(), alias_rule(page)]
+             *appearance_rules(spec, hc_decls, ring_hc), *accent_rules()]
     body = "\n".join(r for r in rules if r)
     return f"{OPEN}/* {NOTE} */\n{body}\n{CLOSE}"
 

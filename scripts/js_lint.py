@@ -654,6 +654,12 @@ def discover_blocks(root: Path, targets: list[Path] | None = None) -> list[Scrip
         html_path = root / "app" / name
         if html_path.is_file():
             blocks.extend(extract_html_scripts(html_path))
+    web_dir = root / "app" / "web"
+    if web_dir.is_dir():
+        blocks.extend(
+            ScriptBlock(js_path, js_path.read_text(encoding="utf-8"), 1, False, False)
+            for js_path in sorted(web_dir.rglob("*.js"))
+        )
     tests_dir = root / "tests"
     if tests_dir.is_dir():
         blocks.extend(

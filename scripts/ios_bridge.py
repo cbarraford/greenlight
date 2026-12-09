@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
-import hashlib
 import io
 import json
 import os
@@ -27,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gl import ssh_util, state_io  # noqa: E402
 import diag  # noqa: E402
 import ios  # noqa: E402
 
@@ -42,10 +41,7 @@ _NO_SYNC_CMDS = frozenset({"doctor", "crashes", "verify-release", "cleanup", "st
 
 
 def validate_host(mac_host: str) -> str:
-    host = (mac_host or "").strip()
-    if not host or host.startswith("-") or not _HOST_RE.fullmatch(host):
-        raise ValueError(f"invalid SSH host for iOS Mac bridge: {mac_host!r}")
-    return host
+    return ssh_util.validate_host(mac_host, context="iOS Mac bridge")
 
 
 def _ssh_dir() -> Path:
@@ -55,36 +51,19 @@ def _ssh_dir() -> Path:
 
 
 def _control_path(mac_host: str) -> Path:
-    digest = hashlib.sha1(mac_host.encode()).hexdigest()[:12]
-    return _ssh_dir() / f"ios-{digest}.sock"
+    return ssh_util.control_path(_ssh_dir(), "ios", mac_host)
 
 
 @contextlib.contextmanager
 def _sync_lock(ws_path: str | Path):
     lock_file = _ssh_dir() / f"sync-{ios.workspace_slug(ws_path)}.lock"
-    with lock_file.open("a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with state_io.file_lock(lock_file):
+        yield
 
 
 def _ssh_base(mac_host: str) -> list[str]:
     host = validate_host(mac_host)
-    sock = _control_path(host)
-    return [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=10",
-        "-o", "ServerAliveInterval=15",
-        "-o", "ServerAliveCountMax=2",
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPersist=120",
-        "-o", f"ControlPath={sock}",
-        "--",
-        host,
-    ]
+    return ssh_util.ssh_base(host, control_sock=_control_path(host), context="iOS Mac bridge")
 
 
 def _ssh_run(
@@ -93,21 +72,18 @@ def _ssh_run(
     timeout: int = 300,
     input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    argv = [*_ssh_base(mac_host), remote_cmd]
-    try:
-        return subprocess.run(argv, input=input_bytes, capture_output=True, timeout=timeout)
-    except FileNotFoundError:
-        return subprocess.CompletedProcess(argv, 127, b"", b"ssh: command not found")
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, b"", f"ssh timed out after {timeout}s".encode())
+    return ssh_util.ssh_run(
+        mac_host,
+        remote_cmd,
+        control_sock=_control_path(validate_host(mac_host)),
+        timeout=timeout,
+        input_bytes=input_bytes,
+        context="iOS Mac bridge",
+    )
 
 
 def _remote_shell_path(path_expr: str) -> str:
-    if path_expr == "~":
-        return '"$HOME"'
-    if path_expr.startswith("~/"):
-        return '"$HOME"/' + shlex.quote(path_expr[2:])
-    return shlex.quote(path_expr)
+    return ssh_util.remote_shell_path(path_expr)
 
 
 def remote_code_dir(ws_path: str | Path = ".", script: str = "ios.py") -> str:

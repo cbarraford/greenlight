@@ -1,0 +1,266 @@
+"""Provider rate-limit cooldowns, usage-cap inspection, and fallback-spec parsing."""
+import contextlib
+import json
+import os
+import re
+import time
+from collections.abc import Collection, Sequence
+from pathlib import Path
+from typing import Any
+
+import ade_common
+import diag
+import greenlight
+from _gl import state_io
+
+LIMIT_COOLDOWN = 300  # default 5m cooldown after a runtime cap hit when no reset timestamp is known
+MAX_COOLDOWN = 3600  # cap local runtime cooldown at 1h; usage.json tracks longer weekly windows live
+USAGE_STALE = 900  # fallback freshness window (15m) when a usage window has no reset timestamp
+EXTRA_LIMIT_RE = re.compile(
+    r"rate.?limit(?:_error|\s+(?:exceeded|reached|hit))|(?:http(?:/[\d.]+)?|status|error|code)[:\s]+429\b|"
+    r"\b429\s+too many requests|\btoo many requests\b|"
+    r"hit your (?:5-?hour|weekly|daily|usage|rate)?\s*limit|overloaded_error|capacity exhausted",
+    re.I,
+)
+AUTH_ERR_RE = re.compile(
+    r"(?:OAuth access token has been revoked|Please run /login|not logged in|"
+    r"Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
+    r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error)",
+    re.I | re.M,
+)
+SPEC_RE = re.compile(r"[A-Za-z0-9_][\w.:/-]{0,79}(?:@[A-Za-z0-9_][\w.-]{0,39})?\Z")
+_SHARED_WINDOWS = {"5h", "week", "day", "limit"}
+_MODEL_POOLS = {"opus", "sonnet", "fable", "haiku"}
+KNOWN_HARNESSES = ("claude", "codex", "opencode", "pi", "gemini", "agy")
+
+
+def is_limit_error(text: str | None) -> bool:
+    """True when CLI output/stderr indicates a 5-hour, weekly, daily, rate, or quota cap."""
+    if not text:
+        return False
+    return bool(ade_common.LIMIT_RE.search(text) or EXTRA_LIMIT_RE.search(text))
+
+
+def is_unavailable_error(text: str | None) -> bool:
+    """True when CLI output/stderr indicates the provider is logged out or has an expired/invalid credential."""
+    if not text:
+        return False
+    return bool(ade_common.DEAD_RE.search(text) or AUTH_ERR_RE.search(text))
+
+
+def fallback_reason(text: str | None, *, missing: bool = False) -> str | None:
+    """Return a diag token explaining why we should fall back to the next provider, or None."""
+    if missing:
+        return "missing"
+    if is_limit_error(text):
+        return "rate_limit"
+    if is_unavailable_error(text):
+        return "auth"
+    return None
+
+
+def _limits_path() -> Path:
+    return greenlight.STATE / "provider-limits.json"
+
+
+def _limits_lock():
+    return state_io.file_lock(_limits_path().with_suffix(".lock"))
+
+
+def _load_limits() -> dict[str, dict[str, Any]]:
+    try:
+        with open(_limits_path()) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def _save_limits(data: dict[str, dict[str, Any]]) -> None:
+    with contextlib.suppress(OSError):
+        state_io.write_json_atomic(_limits_path(), data)
+
+
+def _model_family(model: str | None) -> str:
+    low = (model or "").lower()
+    for needle, fam in (("claude", "claude"), ("gpt", "gpt"), ("flash-lite", "lite"), ("flash", "flash"), ("pro", "pro")):
+        if needle in low:
+            return fam
+    return "gemini"
+
+
+def _window_applies(name: str, label: str, note: str, model: str | None) -> bool:
+    """Whether a usage.json window label caps (name, model)."""
+    low = label.strip().lower()
+    tokens = set(re.findall(r"[a-z0-9]+", low))
+    if not low or name in ("codex", "opencode"):
+        return True
+    if name in ("claude", "pi"):
+        if tokens & _SHARED_WINDOWS or low not in _MODEL_POOLS:
+            return True
+        return not model or low in model.lower()
+    if name == "agy":
+        fam = _model_family(model)
+        if tokens & _SHARED_WINDOWS:
+            mentioned = {f for f in ("claude", "gpt", "gemini") if f in f"{low} {note.lower()}"}
+            if mentioned and model:
+                return fam in mentioned or (fam not in ("claude", "gpt") and "gemini" in mentioned)
+            return True
+        if not model or low == "models":
+            return True
+        return low == fam or (low == "gemini" and fam not in ("claude", "gpt"))
+    if name == "gemini":
+        if not model or (tokens & _SHARED_WINDOWS) or low == "models":
+            return True
+        fam = _model_family(model)
+        return low == fam or low == "gemini" or low in model.lower()
+    return True
+
+
+def _usage_entry(name: str) -> dict[str, Any] | None:
+    if os.environ.get("GREENLIGHT_USAGE") == "off":
+        return None
+    try:
+        with open(greenlight.STATE / "usage.json") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    providers = raw.get("p") if isinstance(raw, dict) else None
+    entry = providers.get(name) if isinstance(providers, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool, float | None]:
+    """Return (is_capped, reset_epoch_or_None) from cached usage.json (no network I/O)."""
+    entry = _usage_entry(name)
+    if not entry:
+        return False, None
+    windows = entry.get("windows")
+    if not isinstance(windows, list):
+        return False, None
+    note = str(entry.get("note") or "")
+    at = entry.get("at")
+    fresh = isinstance(at, int | float) and not isinstance(at, bool) and (now - float(at)) < USAGE_STALE
+    best_reset: float | None = None
+    capped = False
+    for win in windows:
+        if not isinstance(win, dict):
+            continue
+        pct = win.get("pct")
+        if not isinstance(pct, int | float) or isinstance(pct, bool) or pct < 99.5:
+            continue
+        if not _window_applies(name, str(win.get("label") or ""), note, model):
+            continue
+        resets = win.get("resets")
+        if isinstance(resets, int | float) and not isinstance(resets, bool):
+            if resets > now:
+                capped = True
+                best_reset = resets if best_reset is None else max(best_reset, float(resets))
+        elif fresh:
+            capped = True
+    return capped, best_reset
+
+
+def is_capped(name: str, model: str | None = None, now: float | None = None) -> str | None:
+    """Return 'cooldown' or 'usage_cap' if provider `name` is currently known to be capped, else None."""
+    t = time.time() if now is None else now
+    rec = _load_limits().get(name)
+    if isinstance(rec, dict):
+        until = rec.get("until")
+        if isinstance(until, int | float) and not isinstance(until, bool) and until > t:
+            return "cooldown"
+    capped, _ = _capped_usage_reset(name, model, t)
+    return "usage_cap" if capped else None
+
+
+def record_limit(name: str, text: str = "", model: str | None = None, now: float | None = None) -> float:
+    """Record a runtime rate/usage limit cooldown for provider `name` and return its expiry epoch."""
+    t = time.time() if now is None else now
+    _, reset = _capped_usage_reset(name, model, t)
+    until = min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
+    with contextlib.suppress(OSError), _limits_lock():
+        limits = _load_limits()
+        limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit"}
+        _save_limits(limits)
+    return until
+
+
+def clear_limit(name: str) -> None:
+    """Clear any active runtime cooldown for provider `name` after a successful call."""
+    with contextlib.suppress(OSError), _limits_lock():
+        limits = _load_limits()
+        if name in limits:
+            limits.pop(name, None)
+            _save_limits(limits)
+
+
+def limits_status(now: float | None = None) -> dict[str, dict[str, Any]]:
+    """Current cap/cooldown status per harness (for `harness.py limits`)."""
+    t = time.time() if now is None else now
+    stored = _load_limits()
+    out: dict[str, dict[str, Any]] = {}
+    for name in KNOWN_HARNESSES:
+        reason = is_capped(name, now=t)
+        rec = stored.get(name) if isinstance(stored.get(name), dict) else None
+        raw_until = rec.get("until") if rec else None
+        until = int(raw_until) if isinstance(raw_until, int | float) and not isinstance(raw_until, bool) and raw_until > t else None
+        _, usage_reset = _capped_usage_reset(name, None, t)
+        if usage_reset and (until is None or usage_reset > until):
+            until = int(usage_reset)
+        out[name] = {"capped": reason is not None, "reason": reason, "until": until}
+    return out
+
+
+def parse_fallback_spec(spec: Any) -> tuple[str, str | None] | None:
+    """Parse a fallback spec ('model', 'model@effort', {'model': m, 'effort': e}, or (m, e)) -> (model, effort)."""
+    if isinstance(spec, str):
+        s = spec.strip()
+        if not s:
+            return None
+        model, sep, eff = s.partition("@")
+        model = model.strip()
+        return (model, eff.strip() or None) if model else None
+    if isinstance(spec, dict):
+        m = spec.get("model")
+        if not isinstance(m, str) or not m.strip():
+            return None
+        e = spec.get("effort")
+        return m.strip(), (e.strip() or None) if isinstance(e, str) else None
+    if isinstance(spec, tuple | list) and len(spec) == 2 and isinstance(spec[0], str) and spec[0].strip():
+        e = spec[1]
+        return spec[0].strip(), (e.strip() or None) if isinstance(e, str) else None
+    return None
+
+
+def parse_fallback_flags(args: Sequence[str], value_flags: Collection[str] = ()) -> list[str] | None:
+    """Extract repeatable `--fallback SPEC` / `--no-fallback` from argv without misreading another option's value.
+    Raises ValueError on an invalid SPEC."""
+    no_fb = False
+    fbs: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--no-fallback":
+            no_fb = True
+            i += 1
+        elif tok == "--fallback" and i + 1 < len(args):
+            val = args[i + 1]
+            if not SPEC_RE.fullmatch(val):
+                raise ValueError(f"bad --fallback: {val!r}")
+            fbs.append(val)
+            i += 2
+        elif tok in value_flags and i + 1 < len(args):
+            i += 2
+        else:
+            i += 1
+    if no_fb:
+        return []
+    return fbs or None
+
+
+
+
+def emit_fallback(from_h: str, to_h: str, to_model: str | None, reason: str) -> None:
+    """Emit a privacy-safe diag event recording a provider/model fallback."""
+    tok_model = (to_model or "default").replace("/", ":")
+    diag.event("model_fallback", harness=from_h, to=to_h, model=tok_model if diag.token(tok_model) else "custom", reason=reason)

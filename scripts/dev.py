@@ -463,7 +463,7 @@ def run():
         with open(ME, "rb") as me:
             p = subprocess.Popen(on_host(c, cmd), stdin=me, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         restart = False
-        for line in p.stdout:
+        for line in (p.stdout or ()):
             if down:
                 say("connected")
             down = False
@@ -558,7 +558,8 @@ def status():
     print(f"host {c['host']}  repo {c['repo']}  tool {c.get('tool', '')}")
     for label in plists(c):
         on = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True, text=True)
-        print(f"{label}: " + (re.search(r"state = (\w+)", on.stdout) or [0, "not loaded"])[1])
+        m = re.search(r"state = (\w+)", on.stdout)
+        print(f"{label}: " + (m.group(1) if m else "not loaded"))
     if not local(c):
         print("tunnel: " + ("up" if subprocess.run(on_host(c, "true"), capture_output=True, timeout=30).returncode == 0 else "down (see tunnel.log)"))
     for d in sorted((HOME / "ws").iterdir()) if (HOME / "ws").is_dir() else []:

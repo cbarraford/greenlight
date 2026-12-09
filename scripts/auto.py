@@ -250,7 +250,7 @@ def kill_process_tree(root, nonce=None):
     verified_birth = phase and record.get("root_start") and record.get("phase_start") and \
         process_start(root) == record["root_start"] and process_start(phase) == record["phase_start"]
     try:
-        verified_nonce = bool(verified_birth and nonce and record.get("nonce") == nonce and os.getpgid(phase) == phase)
+        verified_nonce = bool(verified_birth and phase is not None and nonce and record.get("nonce") == nonce and os.getpgid(phase) == phase)
     except ProcessLookupError:
         verified_nonce = False
     if phase not in descendants and not verified_nonce:

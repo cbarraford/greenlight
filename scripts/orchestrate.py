@@ -56,6 +56,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
@@ -131,12 +132,13 @@ def decide_choice(state, question, options, context="", model=None):
     """decide.choice (scripts/decide.py, System One) when it's there, else its contract's local low-confidence answer.
     model: ask that model instead of System One's (a full-send workspace's calls)."""
     try:
-        import decide
+        import decide as _decide
+        decide_mod: Any = _decide
     except ImportError:
-        decide = None
-    if decide is not None:
+        decide_mod = None
+    if decide_mod is not None:
         try:
-            return decide.choice(state, question, options, context=context, **({"model": model} if model else {}))
+            return decide_mod.choice(state, question, options, context=context, **({"model": model} if model else {}))
         except Exception as e:  # noqa: BLE001 - a backend error is a non-answer, never a crash
             err = f"decide error: {str(e)[:120]}"
         else:
@@ -353,8 +355,8 @@ def brief(r, card, handoff=""):
     nxt, mr = r["next"], r.get("mr") or {}
     body = None
     if (kind := FIX_KIND.get(nxt["step"])) and mr:
-        import dash  # noqa: PLC0415 - the dashboard's own buttons' prompts, the user's per-repo ones included
-        body = next((_fix_prompt(r, m) for m in dash.moves(r, full_send=fullsend.is_member(r)) if m["kind"] == kind), None)
+        import prompt_store  # noqa: PLC0415 - the dashboard's own buttons' prompts, the user's per-repo ones included
+        body = next((_fix_prompt(r, m) for m in prompt_store._effective_moves(r, full_send=fullsend.is_member(r)) if m["kind"] == kind), None)
         if body is not None and nxt.get("cascade") == "rebase":
             body = f"Stack cascade rebase: {nxt['action']}\nRun that rebase command (do not merge) so the merged parent's commits are dropped cleanly.\n\n{body}"
     if body is None:
@@ -384,8 +386,8 @@ def brief(r, card, handoff=""):
             extra += "".join(f"\nCould not prove: {u}" for u in (v.get("unproven") or [])[:10])
             extra += f"\nVerification evidence: {v['evidence']}" if v.get("evidence") else ""
             if v.get("push"):
-                import dash  # noqa: PLC0415
-                extra += (f"\nPush those commits as they are; change no code.{dash.PUSH_RULE} The gate refuses untracked files: "
+                import prompt_store  # noqa: PLC0415
+                extra += (f"\nPush those commits as they are; change no code.{prompt_store.PUSH_RULE} The gate refuses untracked files: "
                           "move scratch files out of the worktree; if one looks like part of the change, leave it, stop and report it. "
                           "Then stop: a fresh verifier checks the new head. Don't record a verdict yourself.")
             else:
@@ -435,10 +437,10 @@ def _fix_prompt(r, m):
     Your per-repo prompt (~/.greenlight/prompts/<repo>/) is kept as written."""
     if m.get("own") or m["kind"] not in ("ci", "conflicts", "threads") or held(r) or (r.get("mr") or {}).get("role") != "author":
         return m.get("auto") or m["prompt"]
-    import dash  # noqa: PLC0415
-    g = dash.autorun().get(m.get("repo"), {}).get(m["kind"])  # read here: moves() drops it when an MR title in the goal says "hold"
-    g = g if isinstance(g, int) and 0 <= g < len(dash.AUTO[m["kind"]][1]) else 1
-    text = m.get("auto") or dash.auto_prompt(m["kind"], g, m["prompt"])
+    import prompt_store  # noqa: PLC0415
+    g = prompt_store._effective_autorun().get(m.get("repo"), {}).get(m["kind"])  # read here: moves() drops it when an MR title in the goal says "hold"
+    g = g if isinstance(g, int) and 0 <= g < len(prompt_store.AUTO[m["kind"]][1]) else 1
+    text = m.get("auto") or prompt_store.auto_prompt(m["kind"], g, m["prompt"])
     for old, new in NO_PUSH_LINES if g else ():
         text = text.replace(old, new)
     return text
@@ -534,8 +536,8 @@ def local_ahead(r):
 def may_push(r):
     """Whether greenlight may send the builder to push unattended: not when the repo's Auto-run picked "Stop before push"
     for a fix or "Report only" for verification; then the verifier checks the PR head. A hold stops the merge, not this."""
-    import dash  # noqa: PLC0415
-    picked = dash.autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
+    import prompt_store  # noqa: PLC0415
+    picked = prompt_store._effective_autorun().get((r.get("project") or "").rsplit("/", 1)[-1], {})
     return not any(picked.get(k) == 0 for k in ("ci", "conflicts", "threads", "verify"))
 
 
@@ -667,8 +669,8 @@ def prompt_pick(r):
         return None
     if kind == "verify" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         return None  # builder fix after verify fail / local-gate fail: never run the verifier's own pick
-    import dash  # noqa: PLC0415 - as brief(): the dashboard's own buttons' picks
-    return dash.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
+    import prompt_store  # noqa: PLC0415 - as brief(): the dashboard's own buttons' picks
+    return prompt_store.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
 
 
 def _cross_model_verifier(r, card, agents):
@@ -1212,6 +1214,137 @@ def plan_tick(rows, cards, judge=True, peers=None):
         _TICK_RECORDS.pop()
 
 
+def _plan_pending_interrupted(r, card, pending):
+    """Handle an in-flight/interrupted launch record: wait during grace period, else emit interrupted fork."""
+    if time.time() - pending.get("ts", 0) < 120:
+        return {"do": "skip", "why": "launch may still be starting; waiting for the next scan"}
+    why = "a previous launch was interrupted before its result was recorded"
+    s = sig(r)
+    prior_question = card.get("forks", {}).get(s) or {}
+    verdict = {
+        "choice": FORK[-1], "provider": "rule", "confidence": None,
+        "ts": prior_question.get("ts") or int(time.time()), "why": why,
+        **({"ping_key": prior_question["ping_key"]} if prior_question.get("ping_key") else {}),
+    }
+    return {"do": "fork", "sig": s, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
+
+
+def _plan_nonagent(r, card, nxt, records):
+    """Plan a non-agent step: check awaiting-nonagent interrupted forks and mechanical greenlight cmds."""
+    prior_question = card.get("forks", {}).get(sig(r)) or {}
+    if prior_question.get("awaiting_nonagent"):
+        if records is None:
+            records = ws_state.decision_records()
+        answered = next((d for d in records if d.get("key") == prior_question.get("ping_key")
+                         and d.get("answered", 0) and d["answered"] >= prior_question.get("ts", 0)), None)
+        if not answered:
+            return {"do": "skip", "why": "interrupted launch needs the user's answer"}, records
+        if answered.get("choice") != 0:
+            return {"do": "skip", "why": "the user left the interrupted launch parked"}, records
+    if nxt["owner"] != "greenlight" or not (cmd := nxt.get("cmd")):
+        return None, records
+    checked_merge = isinstance(cmd, list) and len(cmd) > 2 and cmd[:3] == [
+        sys.executable, str(Path(greenlight.__file__).resolve().with_name("audit.py")), "checked-merge",
+    ]
+    if not isinstance(cmd, list) or cmd[:1] not in (["glab"], ["gh"]) and not checked_merge:
+        return {"do": "skip", "why": f"next.cmd isn't a glab/gh call: {cmd!r:.80}"}, records
+    if "merge" in cmd and held(r):
+        return {"do": "skip", "why": "the goal says hold: not merging"}, records
+    if "merge" in cmd and (r.get("campaign") or {}).get("hold"):
+        return {"do": "skip", "why": f"campaign {r['campaign'].get('id')}: an upstream member hasn't merged"}, records
+    return {"do": "cmd", "cmd": cmd, "action": nxt["action"]}, records
+
+
+def _plan_agent_fork(r, card, nxt, s, why, judge, records):
+    """Resolve a non-mechanical agent fork via cached verdict, user answer, full-send rejudge, or decide_choice."""
+    cached = card["forks"].get(s)
+    if cached and cached.get("ping_key") and records is None:
+        records = ws_state.decision_records()
+    answered = fork_answer(cached, records or []) if cached else None
+    if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
+        cached = {**cached, "choice": FORK[0], "provider": "user", "done": False, "why": "the user chose dispatch again"}
+    latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
+    if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
+        why = f"greenlight's judged '{cached['choice']}' didn't move it either"
+        cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why,
+                  "ts": int(time.time()), **ci_mark(r)}
+    if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
+        cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}
+        if judge:
+            set_fork(r["card"], s, cached, ws_state.fork_token(card))
+    stale = None
+    if stale_for_full_send(r, cached, answered):
+        stale, why, cached = cached, cached.get("why") or why, None
+    if not judge and not cached:
+        return {"do": "fork", "sig": s, "why": why}, False, records
+    if stale and time.time() - stale.get("rejudge_at", 0) < REJUDGE_EVERY:
+        return {"do": "skip", "why": "the full-send model didn't answer; it's asked again in a few minutes"}, False, records
+    if not cached:
+        cached, skip_act = _judge_new_fork(r, card, nxt, s, why, stale)
+        if skip_act is not None:
+            return skip_act, False, records
+    consumed = cached["choice"] != FORK[-1] and not cached.get("done")
+    return {"do": "fork", "sig": s, "why": why, "verdict": cached, "left": bool(answered and answered.get("choice") != 0)}, consumed, records
+
+
+def _judge_new_fork(r, card, nxt, s, why, stale):
+    """Run decide_choice for an uncached fork, persisting the verdict or returning a skip action."""
+    state = {"workspace": r["name"], "step": nxt["step"], "owner": nxt["owner"], "action": nxt["action"],
+             "agent": r.get("agent"), "card": {k: card[k] for k in ws_state.FIELDS}}
+    ans = decide_choice(
+        state,
+        f"Greenlight's next step for workspace {r['name']} is: {nxt['action']}. "
+        f"It can't be done mechanically because {why}. What should greenlight do?",
+        FORK, context=ws_state.brief(card), model=fullsend.model() if fullsend.is_member(r) else None,
+    )
+    low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
+    cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
+              "provider": ans.get("provider"), "why": why, "ts": int(time.time()), **ci_mark(r)}
+    if stale and (cached := rejudged(stale, cached, ans)) is None:
+        fails = stale.get("rejudge_fails", 0) + 1
+        set_fork(r["card"], s, given_back(stale, fails), ws_state.fork_token(card))
+        return None, {"do": "skip", "why": f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open"}
+    if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
+        return None, {"do": "skip", "why": "card changed while judging; retry from the current situation"}
+    if fullsend.is_member(r):
+        ws_state.record_activity(r["card"], f"Chief chose: {cached['choice']}", kind="decided", step=nxt["step"],
+                                 detail=why[:200], ok=not low, model=fullsend.model(), prob=ans.get("confidence"))
+    return cached, None
+
+
+def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records):
+    """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
+    s, why = sig(r), fork(r, card)
+    if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
+        records = ws_state.decision_records()
+    if ci_superseded(r, f, records or []):
+        if judge and not drop_superseded(r, s, f, card):
+            return {"do": "skip", "why": "the old CI run's question was just answered, or its verdict couldn't be dropped; the next tick looks again"}, False, records
+        card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
+    if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
+        return _plan_pending_interrupted(r, card, pending), False, records
+    if ci_act := ci_intel.gate(r, card):
+        return ci_act, False, records
+    latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
+    if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
+            "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
+        return {"do": "skip", "why": "recent dispatch still settling"}, False, records
+    if r.get("_deferred"):
+        return {"do": "skip", "why": r["_deferred"]}, False, records
+    token_switch = (
+        latest and "out of tokens" in nxt["action"] and nxt.get("agent")
+        and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s}
+        and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1])
+    )
+    if token_switch:
+        return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
+    if not why and card["forks"].get(s):
+        why = "an earlier verdict for this situation is still in effect"
+    if not why:
+        return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
+    return _plan_agent_fork(r, card, nxt, s, why, judge, records)
+
+
 def plan(rows, cards, judge=True):
     """[{ws, do, ...}]: what this tick does, in order. judge=False: forks are reported, not sent to decide.py."""
     acts, n, records = [], 0, _TICK_RECORDS[-1] if _TICK_RECORDS else None
@@ -1220,7 +1353,7 @@ def plan(rows, cards, judge=True):
     for r in rows:
         nxt, card = r["next"], cards.get(r["card"]) or ws_state.load(r["card"])
         act = lambda r=r, **a: acts.append({"ws": r["name"], "id": r["id"]} | a)
-        if r.get("_stale_forge"):  # its repo's listing failed this scan: last good facts only, never acted on
+        if r.get("_stale_forge"):
             act(do="skip", why="forge listing failed this scan; the row is stale, so nothing is merged or dispatched")
             continue
         if r.get("_mr_inconclusive") or r.get("_card_error"):
@@ -1235,132 +1368,16 @@ def plan(rows, cards, judge=True):
             act(do="goal", goal=goal)
         pending = next((d for d in card["dispatches"] if d.get("pending")), None)
         if pending and nxt["owner"] != "agent":
-            if time.time() - pending.get("ts", 0) < 120:
-                act(do="skip", why="launch may still be starting; waiting for the next scan")
-            else:
-                why = "a previous launch was interrupted before its result was recorded"
-                s = sig(r)
-                prior_question = card.get("forks", {}).get(s) or {}
-                act(do="fork", sig=s, why=why, pending_sig=pending["sig"], verdict={"choice": FORK[-1], "provider": "rule", "confidence": None,
-                    "ts": prior_question.get("ts") or int(time.time()), "why": why,
-                    **({"ping_key": prior_question["ping_key"]} if prior_question.get("ping_key") else {})})
+            act(**_plan_pending_interrupted(r, card, pending))
             continue
         if nxt["owner"] != "agent":
-            prior_question = card.get("forks", {}).get(sig(r)) or {}
-            if prior_question.get("awaiting_nonagent"):
-                if records is None:
-                    records = ws_state.decision_records()
-                answered = next((d for d in records if d.get("key") == prior_question.get("ping_key")
-                                 and d.get("answered", 0) and d["answered"] >= prior_question.get("ts", 0)), None)
-                if not answered:
-                    act(do="skip", why="interrupted launch needs the user's answer")
-                    continue
-                if answered.get("choice") != 0:
-                    act(do="skip", why="the user left the interrupted launch parked")
-                    continue
-        if nxt["owner"] == "greenlight" and (cmd := nxt.get("cmd")):
-            checked_merge = isinstance(cmd, list) and len(cmd) > 2 and cmd[:3] == [sys.executable, str(Path(greenlight.__file__).resolve().with_name("audit.py")), "checked-merge"]
-            if not isinstance(cmd, list) or cmd[:1] not in (["glab"], ["gh"]) and not checked_merge:
-                act(do="skip", why=f"next.cmd isn't a glab/gh call: {cmd!r:.80}")
-            elif "merge" in cmd and held(r):
-                act(do="skip", why="the goal says hold: not merging")
-            elif "merge" in cmd and (r.get("campaign") or {}).get("hold"):  # campaigns.py: belt and braces over check("merge")
-                act(do="skip", why=f"campaign {r['campaign'].get('id')}: an upstream member hasn't merged")
-            else:
-                act(do="cmd", cmd=cmd, action=nxt["action"])
-        elif nxt["owner"] == "agent":
-            s, why = sig(r), fork(r, card)
-            if (f := card["forks"].get(s)) and f.get("ci") and f.get("ping_key") and records is None:
-                records = ws_state.decision_records()
-            if ci_superseded(r, f, records or []):  # a new run: its verdict goes, and the question it asked (a dry plan: this tick only)
-                if judge and not drop_superseded(r, s, f, card):
-                    act(do="skip", why="the old CI run's question was just answered, or its verdict couldn't be dropped; the next tick looks again")
-                    continue
-                card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
-            pending = next((d for d in card["dispatches"] if d.get("pending")), None)
-            if pending:
-                if time.time() - pending.get("ts", 0) < 120:
-                    act(do="skip", why="launch may still be starting; waiting for the next scan")
-                    continue
-                why = "a previous launch was interrupted before its result was recorded"
-                prior_question = card.get("forks", {}).get(s) or {}
-                act(do="fork", sig=s, why=why, pending_sig=pending["sig"], verdict={"choice": FORK[-1], "provider": "rule", "confidence": None,
-                    "ts": prior_question.get("ts") or int(time.time()), "why": why,
-                    **({"ping_key": prior_question["ping_key"]} if prior_question.get("ping_key") else {})})
-                continue
-            if ci_act := ci_intel.gate(r, card):
-                act(**ci_act)
-                continue
-            latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
-            if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
-                    "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
-                act(do="skip", why="recent dispatch still settling")
-                continue
-            if r.get("_deferred"):  # plan_tick: a hunk-conflict sibling is landing
-                act(do="skip", why=r["_deferred"])
-                continue
-            if latest and "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s} and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1]):
-                if n >= limit:
-                    act(do="skip", why=limit_why)
-                else:
-                    act(do="dispatch", sig=s)
-                    n += 1
-                continue
-            if not why and card["forks"].get(s):
-                why = "an earlier verdict for this situation is still in effect"
-            if not why:
-                if n >= limit:
-                    act(do="skip", why=limit_why)
-                else:
-                    act(do="dispatch", sig=s)
-                    n += 1
-                continue
-            cached = card["forks"].get(s)
-            if cached and cached.get("ping_key") and records is None:
-                records = ws_state.decision_records()
-            answered = fork_answer(cached, records or []) if cached else None
-            if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
-                cached = {**cached, "choice": FORK[0], "provider": "user", "done": False, "why": "the user chose dispatch again"}
-            latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
-            if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
-                why = f"greenlight's judged '{cached['choice']}' didn't move it either"  # never a silent stall
-                cached = {"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule", "why": why, "ts": int(time.time()),
-                          **ci_mark(r)}
-            if cached and cached.get("rejudged") and not cached.get("done") and answered and answered.get("choice") != 0:
-                cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}  # before it launched
-                if judge:
-                    set_fork(r["card"], s, cached, ws_state.fork_token(card))
-            stale = None
-            if stale_for_full_send(r, cached, answered):  # joined full send since: its model judges it, with the first why
-                stale, why, cached = cached, cached.get("why") or why, None
-            if not judge and not cached:
-                act(do="fork", sig=s, why=why)
-                continue
-            if stale and time.time() - stale.get("rejudge_at", 0) < REJUDGE_EVERY:
-                act(do="skip", why="the full-send model didn't answer; it's asked again in a few minutes")
-                continue
-            if not cached:
-                state = {"workspace": r["name"], "step": nxt["step"], "owner": nxt["owner"], "action": nxt["action"],
-                         "agent": r.get("agent"), "card": {k: card[k] for k in ws_state.FIELDS}}
-                ans = decide_choice(state, f"Greenlight's next step for workspace {r['name']} is: {nxt['action']}. "
-                                           f"It can't be done mechanically because {why}. What should greenlight do?", FORK,
-                                    context=ws_state.brief(card), model=fullsend.model() if fullsend.is_member(r) else None)
-                low = ans.get("confidence", 0) < OPTS["min_confidence"] or ans.get("provider") == "local"
-                cached = {"choice": FORK[-1] if low else ans["choice"], "picked": ans["choice"], "confidence": ans.get("confidence"),
-                          "provider": ans.get("provider"), "why": why, "ts": int(time.time()), **ci_mark(r)}
-                if stale and (cached := rejudged(stale, cached, ans)) is None:  # counted, so a model that's down isn't asked forever
-                    fails = stale.get("rejudge_fails", 0) + 1
-                    set_fork(r["card"], s, given_back(stale, fails), ws_state.fork_token(card))
-                    act(do="skip", why=f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open")
-                    continue
-                if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
-                    act(do="skip", why="card changed while judging; retry from the current situation")
-                    continue
-                if fullsend.is_member(r):  # the Full send log: what Chief decided, how sure, on which model
-                    ws_state.record_activity(r["card"], f"Chief chose: {cached['choice']}", kind="decided", step=nxt["step"],
-                                             detail=why[:200], ok=not low, model=fullsend.model(), prob=ans.get("confidence"))
-            act(do="fork", sig=s, why=why, verdict=cached, left=bool(answered and answered.get("choice") != 0))
-            if cached["choice"] != FORK[-1] and not cached.get("done"):
+            res, records = _plan_nonagent(r, card, nxt, records)
+            if res is not None:
+                act(**res)
+        else:
+            res, consumed, records = _plan_agent(r, card, nxt, n, limit, limit_why, judge, records)
+            act(**res)
+            if consumed:
                 n += 1
     _note_fleet_cap(acts, limit_why, rows, cards)
     return acts
@@ -1478,35 +1495,137 @@ def _campaign_hold_reason(r, peers):
     return f"campaign hold: {h['hold']}" if h else None
 
 
-def guard_merge(r, cmd, snapshot=None, peers=()):
-    """Re-read the goal before any forge action; pin merges to the scanned head commit."""
-    checked_merge = len(cmd) > 2 and cmd[:3] == [sys.executable, str(Path(greenlight.__file__).resolve().with_name("audit.py")), "checked-merge"]
-    merging = checked_merge or cmd[1:3] in MERGE
-    readying = "ready" in cmd or "--ready" in cmd
-    sha = (r.get("mr") or {}).get("sha")
+def _guard_steward_merge(r, sha):
+    if not r.get("card"):
+        return None
+    card = ws_state.load(r["card"])
+    target = (r.get("mr") or {}).get("target_branch") or ""
+    sha_s = str(sha or "")
+    if card.get("steward_drift"):
+        return f"merge paused on unconfirmed {card['steward_drift'].get('kind', 'drift')}"
+    if not card.get("steward"):
+        return None
+    if ws_state.is_stale_confirmed(card, sha_s, target):
+        return "scan is stale after drift confirmation; rescan before merging"
+    if card.get("steward_target") and target and card["steward_target"] != target:
+        _act_drift(r, r["name"], {"kind": "target_changed", "old_value": card["steward_target"],
+                                  "new_value": target, "sha": sha_s, "target": target})
+        return f"target branch changed ({card['steward_target']} → {target}); paused and asked user"
+    if card.get("steward_head") and sha_s != card["steward_head"] and not card.get("steward_expecting_from_sha"):
+        _act_drift(r, r["name"], {"kind": "head_changed", "old_value": card["steward_head"],
+                                  "new_value": sha_s, "sha": sha_s, "target": target})
+        return f"head changed unexpectedly ({card['steward_head'][:8]} → {sha_s[:8]}); paused and asked user"
+    return None
+
+
+def _check_matching_peers(matching, by_id, *, merging, readying, goal_msg, check_holds=False):
+    for peer in matching:
+        fresh = by_id.get(peer["id"])
+        if (fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh)
+                or (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip()):
+            return goal_msg
+        if merge_agent_blocks(fresh, peer):
+            return "an agent started on a linked workspace"
+        if check_holds and merging and held(peer, fresh.get("comment") or ""):
+            return "a linked workspace says hold now"
+        if check_holds and readying and stay_draft(peer, fresh.get("comment") or ""):
+            return "a linked workspace says keep draft"
+    return None
+
+
+def _resolve_peer_repo_project(r, w, repo_id, projects_by_repo, *, fetch_missing, missing_err):
+    if not (repo_id and w.get("repoId") and w["repoId"] != repo_id):
+        return True, projects_by_repo, None
+    if projects_by_repo is None:
+        if not fetch_missing:
+            return False, None, missing_err
+        try:
+            full = greenlight.orca("worktree", "list", "--limit", "10000")["worktrees"]
+            projects_by_repo = {x["repoId"]: greenlight.forge_project(x.get("projectId")) for x in full if x.get("projectId")}
+        except Exception as e:
+            return False, None, f"couldn't identify a newly linked repository: {str(e)[:100]}"
+    project = greenlight.forge_project(w.get("projectId")) or projects_by_repo.get(w["repoId"])
+    if project != (r.get("forge"), r.get("project")):
+        return (False, projects_by_repo, missing_err) if project is None else (False, projects_by_repo, None)
+    return True, projects_by_repo, None
+
+
+def _check_newly_linked_rows(r, rows, known_ids, repo_id, link_field, projects_by_repo, *,
+                             merging, readying, fetch_missing, agent_msg, missing_err):
+    for w in rows:
+        same_link = str(greenlight.linked_number(w.get(link_field)) or "") == str((r.get("mr") or {}).get("iid"))
+        same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == (r.get("mr") or {}).get("source_branch")
+        if w.get("worktreeId") in known_ids or not (same_link or same_branch):
+            continue
+        matched, projects_by_repo, err = _resolve_peer_repo_project(
+            r, w, repo_id, projects_by_repo, fetch_missing=fetch_missing, missing_err=missing_err,
+        )
+        if err:
+            return projects_by_repo, err
+        if not matched:
+            continue
+        if any(a.get("state") in ("working", "waiting") for a in w.get("agents") or []):
+            return projects_by_repo, agent_msg
+        goal = w.get("comment") or ""
+        if merging and held(r, goal):
+            return projects_by_repo, "a newly linked workspace says hold"
+        if readying and stay_draft(r, goal):
+            return projects_by_repo, "a newly linked workspace says keep draft"
+    return projects_by_repo, None
+
+
+def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
+    matching = [r] + [
+        p for p in peers if p["id"] != r["id"]
+        and (p.get("forge"), p.get("project"), (p.get("mr") or {}).get("iid"))
+        == (r.get("forge"), r.get("project"), (r.get("mr") or {}).get("iid"))
+    ]
+    for peer in matching:
+        try:
+            fresh = live_worktree(peer, snapshot)
+        except Exception as e:
+            return None, None, None, f"couldn't re-read merge goal: {str(e)[:100]}"
+        if fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh):
+            return None, None, None, "a linked workspace changed since the scan"
+        if merge_agent_blocks(fresh, peer):
+            return None, None, None, "an agent is still working on a linked workspace"
+        if (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip():
+            return None, None, None, "a linked workspace goal changed since the scan"
+        if merging and (held(peer) or held(peer, fresh.get("comment") or "")):
+            return None, None, None, "a linked workspace says hold now"
+        if readying and (stay_draft(peer) or stay_draft(peer, fresh.get("comment") or "")):
+            return None, None, None, "a linked workspace says keep draft"
+    try:
+        fresh_rows = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
+    except Exception as e:
+        return None, None, None, f"couldn't recheck linked workspaces: {str(e)[:100]}"
+    link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
+    by_id = {w.get("worktreeId"): w for w in fresh_rows}
+    if err := _check_matching_peers(matching, by_id, merging=merging, readying=readying,
+                                    goal_msg="a linked workspace goal changed during final check"):
+        return None, None, None, err
+    projects_by_repo, err = _check_newly_linked_rows(
+        r, fresh_rows, {p["id"] for p in matching}, live.get("repoId"), link_field, None,
+        merging=merging, readying=readying, fetch_missing=True,
+        agent_msg="an agent is still working on a newly linked workspace",
+        missing_err="couldn't identify a newly linked repository",
+    )
+    return matching, link_field, projects_by_repo, err
+
+
+def _guard_merge_prechecks(r, sha, peers, *, merging, readying):
     if merging and not sha:
-        return None, "no scanned head commit to pin the merge to"
+        return "no scanned head commit to pin the merge to"
     if merging and (camp_why := _campaign_hold_reason(r, peers)):
-        return None, camp_why
+        return camp_why
     if merging and "(full send)" in (r.get("next") or {}).get("action", "") and not fullsend.is_member(r):
-        return None, "left full send since the scan: the merge is the user's again"
-    if merging and r.get("card"):
-        card = ws_state.load(r["card"])
-        target = (r.get("mr") or {}).get("target_branch") or ""
-        sha_s = str(sha or "")
-        if card.get("steward_drift"):
-            return None, f"merge paused on unconfirmed {card['steward_drift'].get('kind', 'drift')}"
-        if card.get("steward"):
-            if ws_state.is_stale_confirmed(card, sha_s, target):
-                return None, "scan is stale after drift confirmation; rescan before merging"
-            if card.get("steward_target") and target and card["steward_target"] != target:
-                _act_drift(r, r["name"], {"kind": "target_changed", "old_value": card["steward_target"],
-                                          "new_value": target, "sha": sha_s, "target": target})
-                return None, f"target branch changed ({card['steward_target']} → {target}); paused and asked user"
-            if card.get("steward_head") and sha_s != card["steward_head"] and not card.get("steward_expecting_from_sha"):
-                _act_drift(r, r["name"], {"kind": "head_changed", "old_value": card["steward_head"],
-                                          "new_value": sha_s, "sha": sha_s, "target": target})
-                return None, f"head changed unexpectedly ({card['steward_head'][:8]} → {sha_s[:8]}); paused and asked user"
+        return "left full send since the scan: the merge is the user's again"
+    if merging and (steward_err := _guard_steward_merge(r, sha)):
+        return steward_err
+    return None
+
+
+def _guard_live_and_forge(r, snapshot, *, merging, readying):
     try:
         live = live_worktree(r, snapshot)
     except Exception as e:  # noqa: BLE001
@@ -1519,119 +1638,64 @@ def guard_merge(r, cmd, snapshot=None, peers=()):
         return None, "the goal says hold now"
     if (live.get("comment") or "").strip() != (r.get("comment") or "").strip():
         return None, "the goal changed since the scan"
-    if merging or readying:
-        matching = [r] + [p for p in peers if p["id"] != r["id"] and
-                    (p.get("forge"), p.get("project"), (p.get("mr") or {}).get("iid")) ==
-                    (r.get("forge"), r.get("project"), (r.get("mr") or {}).get("iid"))]
-        for peer in matching:
-            try:
-                fresh = live_worktree(peer, snapshot)
-            except Exception as e:
-                return None, f"couldn't re-read merge goal: {str(e)[:100]}"
-            if fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh):
-                return None, "a linked workspace changed since the scan"
-            if merge_agent_blocks(fresh, peer):
-                return None, "an agent is still working on a linked workspace"
-            if (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip():
-                return None, "a linked workspace goal changed since the scan"
-            if merging and (held(peer) or held(peer, fresh.get("comment") or "")):
-                return None, "a linked workspace says hold now"
-            if readying and (stay_draft(peer) or stay_draft(peer, fresh.get("comment") or "")):
-                return None, "a linked workspace says keep draft"
-        try:
-            fresh_rows = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
-        except Exception as e:
-            return None, f"couldn't recheck linked workspaces: {str(e)[:100]}"
-        known = {p["id"] for p in matching}
-        repo_id = live.get("repoId")
-        link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
-        by_id = {w.get("worktreeId"): w for w in fresh_rows}
-        projects_by_repo = None
-        for peer in matching:
-            latest = by_id.get(peer["id"])
-            if latest is None or branch_changed(peer, latest) or link_changed(peer, latest) or \
-                    (latest.get("comment") or "").strip() != (peer.get("comment") or "").strip():
-                return None, "a linked workspace goal changed during final check"
-            if merge_agent_blocks(latest, peer):
-                return None, "an agent started on a linked workspace"
-        for w in fresh_rows:
-            same_link = str(greenlight.linked_number(w.get(link_field)) or "") == str((r.get("mr") or {}).get("iid"))
-            same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == (r.get("mr") or {}).get("source_branch")
-            if w.get("worktreeId") in known or not (same_link or same_branch):
-                continue
-            if repo_id and w.get("repoId") and w["repoId"] != repo_id:
-                if projects_by_repo is None:
-                    try:
-                        full = greenlight.orca("worktree", "list", "--limit", "10000")["worktrees"]
-                        projects_by_repo = {x["repoId"]: greenlight.forge_project(x.get("projectId")) for x in full if x.get("projectId")}
-                    except Exception as e:
-                        return None, f"couldn't identify a newly linked repository: {str(e)[:100]}"
-                project = greenlight.forge_project(w.get("projectId")) or projects_by_repo.get(w["repoId"])
-                if project != (r.get("forge"), r.get("project")):
-                    if project is None:
-                        return None, "couldn't identify a newly linked repository"
-                    continue
-            if any(a.get("state") in ("working", "waiting") for a in w.get("agents") or []):
-                return None, "an agent is still working on a newly linked workspace"
-            goal = w.get("comment") or ""
-            if merging and held(r, goal):
-                return None, "a newly linked workspace says hold"
-            if readying and stay_draft(r, goal):
-                return None, "a newly linked workspace says keep draft"
+    return live, None
+
+
+def _guard_post_forge_state(r, *, readying):
     if readying and stay_draft(r):
-        return None, "the goal says keep draft"
+        return "the goal says keep draft"
     if (r.get("mr") or {}).get("iid"):
         try:
             current = current_mr_state(r)
         except Exception as e:
-            return None, f"couldn't re-read MR lifecycle: {str(e)[:100]}"
+            return f"couldn't re-read MR lifecycle: {str(e)[:100]}"
         if current != scanned_mr_state(r):
-            return None, "MR head or lifecycle step changed since scan"
+            return "MR head or lifecycle step changed since scan"
     try:
         latest_goal = live_worktree(r)
     except Exception as e:
-        return None, f"couldn't re-read goal before forge action: {str(e)[:100]}"
-    if latest_goal is None or branch_changed(r, latest_goal) or link_changed(r, latest_goal) or \
-            (latest_goal.get("comment") or "").strip() != (r.get("comment") or "").strip():
-        return None, "goal changed since the scan"
+        return f"couldn't re-read goal before forge action: {str(e)[:100]}"
+    if (latest_goal is None or branch_changed(r, latest_goal) or link_changed(r, latest_goal)
+            or (latest_goal.get("comment") or "").strip() != (r.get("comment") or "").strip()):
+        return "goal changed since the scan"
+    return None
+
+
+def guard_merge(r, cmd, snapshot=None, peers=()):
+    """Re-read the goal before any forge action; pin merges to the scanned head commit."""
+    checked_merge = len(cmd) > 2 and cmd[:3] == [sys.executable, str(Path(greenlight.__file__).resolve().with_name("audit.py")), "checked-merge"]
+    merging = checked_merge or cmd[1:3] in MERGE
+    readying = "ready" in cmd or "--ready" in cmd
+    sha = (r.get("mr") or {}).get("sha")
+    if err := _guard_merge_prechecks(r, sha, peers, merging=merging, readying=readying):
+        return None, err
+    live, err = _guard_live_and_forge(r, snapshot, merging=merging, readying=readying)
+    if err:
+        return None, err
+    matching, link_field, projects_by_repo = [], "", None
+    if merging or readying:
+        matching, link_field, projects_by_repo, err = _guard_initial_linked_peers(r, live, snapshot, peers, merging=merging, readying=readying)
+        if err:
+            return None, err
+    if err := _guard_post_forge_state(r, readying=readying):
+        return None, err
     if merging or readying:
         try:
             final_rows = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
         except Exception as e:
             return None, f"couldn't recheck linked workspaces after forge read: {str(e)[:100]}"
         final_by_id = {w.get("worktreeId"): w for w in final_rows}
-        for peer in matching:
-            fresh = final_by_id.get(peer["id"])
-            if fresh is None or branch_changed(peer, fresh) or link_changed(peer, fresh) or \
-                    (fresh.get("comment") or "").strip() != (peer.get("comment") or "").strip():
-                return None, "a linked workspace goal changed during final check"
-            if merge_agent_blocks(fresh, peer):
-                return None, "an agent started on a linked workspace"
-            if merging and held(peer, fresh.get("comment") or ""):
-                return None, "a linked workspace says hold now"
-            if readying and stay_draft(peer, fresh.get("comment") or ""):
-                return None, "a linked workspace says keep draft"
-        for fresh in final_rows:
-            if fresh.get("worktreeId") in final_by_id and fresh.get("worktreeId") in {p["id"] for p in matching}:
-                continue
-            same_link = str(greenlight.linked_number(fresh.get(link_field)) or "") == str((r.get("mr") or {}).get("iid"))
-            same_branch = (fresh.get("branch") or "").removeprefix("refs/heads/") == (r.get("mr") or {}).get("source_branch")
-            if not (same_link or same_branch):
-                continue
-            if repo_id and fresh.get("repoId") and fresh["repoId"] != repo_id:
-                if projects_by_repo is None:
-                    return None, "couldn't identify a newly linked repository after forge read"
-                project = greenlight.forge_project(fresh.get("projectId")) or projects_by_repo.get(fresh["repoId"])
-                if project != (r.get("forge"), r.get("project")):
-                    if project is None:
-                        return None, "couldn't identify a newly linked repository after forge read"
-                    continue
-            if any(a.get("state") in ("working", "waiting") for a in fresh.get("agents") or []):
-                return None, "an agent started on a newly linked workspace"
-            if merging and held(r, fresh.get("comment") or ""):
-                return None, "a newly linked workspace says hold"
-            if readying and stay_draft(r, fresh.get("comment") or ""):
-                return None, "a newly linked workspace says keep draft"
+        if err := _check_matching_peers(matching, final_by_id, merging=merging, readying=readying,
+                                        goal_msg="a linked workspace goal changed during final check", check_holds=True):
+            return None, err
+        _, err = _check_newly_linked_rows(
+            r, final_rows, {p["id"] for p in matching}, live.get("repoId"), link_field, projects_by_repo,
+            merging=merging, readying=readying, fetch_missing=False,
+            agent_msg="an agent started on a newly linked workspace",
+            missing_err="couldn't identify a newly linked repository after forge read",
+        )
+        if err:
+            return None, err
     return cmd + ((["--match-head-commit", sha] if cmd[0] == "gh" else ["--sha", sha]) if merging and not checked_merge else []), None
 
 
@@ -2115,9 +2179,328 @@ def chain_step(r, reason="step"):
         microtick.enqueue(r["path"], reason=reason, blocking=False)
 
 
+def _act_goal(r, name, a, ref, snapshot):
+    try:
+        live = live_worktree(r, snapshot)
+    except Exception as e:
+        return [f"goal backfill failed on {name}: couldn't re-read comment: {str(e)[:100]}"]
+    if live is None or branch_changed(r, live) or link_changed(r, live) or (live.get("comment") or "").strip() != (r.get("comment") or "").strip():
+        return [f"left {name}: goal changed since scan; backfill skipped"]
+    try:
+        old_comment = r.get("comment") or ""
+        store_backfill(r, a["goal"])
+        greenlight.decisions.backfilled_goal(r["id"], (r.get("mr") or {}).get("ref"), a["goal"], r.get("project"), r.get("forge"))
+        r["goal"] = a["goal"]  # a later action sees this generated goal; the user's comment remains untouched
+        r["_goal_backfill"] = True
+        try:
+            ws_state.observe(r, contract(r))  # its first dispatch gets the generated goal without erasing a verdict
+        finally:
+            r.pop("_goal_backfill", None)
+        log({"ws": name, "mr": ref, "did": "backfilled goal", "old_comment": old_comment})
+        greenlight.note(name, f"{ref} goal backfilled in Greenlight → {a['goal']} (orchestrator)")
+        return [f"backfilled {name}: {a['goal'][:80]}"]
+    except Exception as e:  # noqa: BLE001
+        return [f"goal backfill failed on {name}: {str(e)[:150]}"]
+
+
+def _act_cmd(r, name, a, key, ref, snapshot, peers):
+    cmd, why = guard_merge(r, a["cmd"], snapshot, peers)
+    if why:
+        greenlight.note(name, f"{ref} {a['action']} → not run: {why} (orchestrator)")
+        return [f"left {name}: {why}"]
+    ok, out = run_cmd(cmd)
+    if ok and "merge" in a["cmd"] and r.get("path"):
+        import campaigns  # noqa: PLC0415
+        with contextlib.suppress(Exception):
+            campaigns.record_merged_path(r["path"])
+    log({"ws": name, "mr": ref, "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok})
+    ws_state.record_activity(
+        key, f"{'Ran' if ok else 'Failed'} {a['action']}", kind="cmd",
+        step=r["next"].get("step", ""), sha=(r.get("mr") or {}).get("sha") or "",
+        target=(r.get("mr") or {}).get("target_branch") or "",
+        detail="" if ok else out[-160:], ok=ok,
+    )
+    greenlight.note(name, f"{ref} {a['action']} → ran `{' '.join(a['cmd'])}` ({'ok' if ok else 'failed: ' + out[-120:]}) (orchestrator)")
+    return [f"{'ran' if ok else 'FAILED'} {name}: {a['action']}" + ("" if ok else f" ({out[-120:]})")]
+
+
+def _act_fork_ask_user(r, name, a, key, ref, v, expected):
+    url = (r.get("mr") or {}).get("web_url") or ""
+    card = ws_state.load(key)
+    ping_key = v.get("ping_key") or stuck_key(r, a["sig"])
+    if not set_fork(key, a["sig"], v | {"ping_key": ping_key}, expected):
+        return [f"left {name}: card changed before asking; retry from current situation"]
+    nonagent = r["next"]["owner"] != "agent"
+    sent_ping = greenlight.ping(
+        f"{name}: greenlight won't continue on its own: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
+        + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
+        key=ping_key, ws=[r["id"]], kind="agent-stuck",
+    )
+    if sent_ping is None and ping_key not in greenlight.pinged():
+        return [f"left {name}: stuck question was not published; pending launch remains unresolved"]
+    if any(d.get("sig") == (a.get("pending_sig") or a["sig"]) and d.get("pending") for d in card["dispatches"]):
+        mark_interrupted(r, a.get("pending_sig") or a["sig"])
+    greenlight.note(name, f"{ref} stuck: {a['why']} → asked the user (orchestrator)")
+    set_fork(key, a["sig"], v | {"done": True, "ping_key": ping_key, "awaiting_nonagent": nonagent}, expected)
+    return [f"asked about {name}: {a['why']}"]
+
+
+def _dispatch_handoff(r, a, card, v):
+    if v and v["choice"] == FORK[1]:
+        routed_names = list(dict.fromkeys(ag for ag, _ in guardrails.candidates(r)[0]))
+        order = routed_names if len(routed_names) >= 2 else (greenlight.CONFIG.get("agents") or routed_names)
+        prev = (card["dispatches"][0]["agent"] if card["dispatches"] else (r.get("agent") or {}).get("type")) or (order[0] if order else None)
+        first = (order[(order.index(prev) + 1) % len(order)] if prev in order else order[0]) if order else None
+        return first, f"You take over from {prev}, whose attempt didn't move the step. Its card below says what was tried."
+    if v:
+        return None, f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."
+    if "out of tokens" in r["next"]["action"]:
+        prev = (r.get("agent") or {}).get("type") or "the last agent"
+        return None, f"You take over from {prev}, which ran out of tokens mid-task. The card below has its last message as the hypothesis."
+    return None, ""
+
+
+def _check_dispatch_mr_fresh(r, name, current):
+    if (r.get("mr") or {}).get("sha"):
+        if current is None:
+            try:
+                current = current_mr_state(r)
+            except Exception as e:
+                return [f"dispatch failed on {name}: couldn't re-read MR state: {str(e)[:100]}"]
+        if current != scanned_mr_state(r):
+            return [f"left {name}: MR head or lifecycle step changed since scan; dispatch needs a fresh plan"]
+        return None
+    if not (r.get("mr") or {}).get("iid"):
+        try:
+            if branch_has_open_mr(r):
+                return [f"left {name}: a new MR opened since scan; dispatch needs a fresh plan"]
+        except Exception as e:
+            return [f"dispatch failed on {name}: couldn't recheck branch MR: {str(e)[:100]}"]
+    return None
+
+
+def _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers):
+    if err := _check_dispatch_mr_fresh(r, name, current):
+        return None, err
+    if not (r.get("mr") or {}).get("iid"):
+        return [], None
+    supersede_peers: list[str] = []
+    for peer in peers:
+        if peer["id"] == r["id"] or (peer.get("forge"), peer.get("project"), (peer.get("mr") or {}).get("iid")) != (r.get("forge"), r.get("project"), r["mr"]["iid"]):
+            continue
+        try:
+            other = live_worktree(peer)
+        except Exception as e:
+            return None, [f"dispatch failed on {name}: couldn't recheck another workspace: {str(e)[:100]}"]
+        if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []):
+            return None, [f"left {name}: another workspace has an active agent for this MR"]
+        peer_card = ws_state.load(peer["card"])
+        if any(d.get("pending") for d in peer_card["dispatches"]):
+            return None, [f"left {name}: another workspace has a pending launch for this MR"]
+        verdict = peer_card.get("forks", {}).get(a["sig"]) or {}
+        if verdict.get("choice") == FORK[-1] and verdict.get("done"):
+            if v and v.get("provider") == "user" and v.get("choice") != FORK[-1]:
+                supersede_peers.append(peer["card"])
+                continue
+            return None, [f"left {name}: another workspace has a user decision about this MR"]
+    err = _check_dispatch_newly_linked(r, name, live)
+    return (None, err) if err else (supersede_peers, None)
+
+
+def _check_dispatch_newly_linked(r, name, live):
+    try:
+        current_worktrees = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
+    except Exception as e:
+        return [f"dispatch failed on {name}: couldn't recheck linked workspaces: {str(e)[:100]}"]
+    link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
+    projects_by_repo = None
+    for w in current_worktrees:
+        same_link = str(greenlight.linked_number(w.get(link_field)) or "") == str(r["mr"]["iid"])
+        same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == r["mr"].get("source_branch")
+        if w.get("worktreeId") == r["id"] or not (same_link or same_branch):
+            continue
+        matched, projects_by_repo, err = _resolve_peer_repo_project(
+            r, w, live.get("repoId"), projects_by_repo, fetch_missing=True,
+            missing_err=f"left {name}: couldn't identify linked repository",
+        )
+        if err:
+            return [f"dispatch failed on {name}: {err}" if err.startswith("couldn't") else err]
+        if matched and any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
+            return [f"left {name}: a newly linked workspace has an active agent for this MR"]
+    return None
+
+
+def _prepare_verified_turn(r, name, key, ref, v):
+    if r["next"].get("step") != "verified" or ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+        return r, None, [], None
+    if may_push(r) and (ahead := local_ahead(r)):
+        if not ahead[1]:
+            return r, None, [], dirty_ahead(r, name, ahead[0])
+        return as_push_turn(r, ahead[0]), None, [], None
+    if gate := local_gate_failure(r):
+        return as_builder_fix(r, gate), gate, [], None
+    if prebake := prebake_tryout(r):
+        pb = prebake["bundle"]
+        pb_gates = pb.get("gates") if isinstance(pb.get("gates"), list) else []
+        pb_tel = pb.get("telemetry") if isinstance(pb.get("telemetry"), dict) else {}
+        real_failed = [
+            g for g in pb_gates
+            if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124
+        ]
+        if real_failed:
+            r2, tryout_failed = as_tryout_builder_fix(r, pb)
+            return r2, None, tryout_failed, None
+        if not (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
+                or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
+            if prebake.get("pure_docs") and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
+                return r, None, [], fast
+            return {**r, "_tryout_prebake": pb}, None, [], None
+    return r, None, [], None
+
+
+def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers):
+    if gate:
+        dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
+    elif tryout_failed:
+        dispatch_desc = f"fix tryout gate {tryout_failed[0]} (no verifier)"
+    else:
+        dispatch_desc = r["next"]["action"][:80]
+    done = [f"dispatched {agent} to {name}: {dispatch_desc}"]
+    try:
+        if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
+            done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
+            return done
+        if v and v.get("rejudged") and (old := v.get("ping_key")) and old in greenlight.pinged():
+            greenlight.resolve(old, "full send: its model judged it again and acted")
+        _log_precheck_failure(name, key, ref, r, gate, tryout_failed)
+        _clear_superseded_peers(a["sig"], supersede_peers if (r.get("mr") or {}).get("iid") else [])
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"]}, row=r)
+        ws_state.record_activity(
+            key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
+            step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
+            target=(r.get("mr") or {}).get("target_branch") or "",
+            detail=r["next"]["action"][:160], ok=True, agent=agent,
+            model=LAST_LAUNCH.get("model"), effort=LAST_LAUNCH.get("effort"),
+        )
+        greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
+    except Exception as e:
+        done.append(f"dispatch recording failed on {name}: {type(e).__name__}: {str(e)[:100]}")
+    return done
+
+
+def _log_precheck_failure(name, key, ref, r, gate, tryout_failed):
+    sha = (r.get("mr") or {}).get("sha") or ""
+    target = (r.get("mr") or {}).get("target_branch") or ""
+    if gate:
+        log({"ws": name, "mr": ref, "did": "local gate failed before verifier", "ok": False})
+        ws_state.record_activity(
+            key, f"Local gate {gate['failed']['name']} failed; builder fixes before the verifier",
+            kind="local_gate", step="verified", sha=sha, target=target,
+            detail=(gate["failed"].get("tail") or "")[-160:], ok=False,
+        )
+    elif tryout_failed:
+        log({"ws": name, "mr": ref, "did": "tryout prebake failed before verifier", "ok": False})
+        ws_state.record_activity(
+            key, f"Tryout gate {tryout_failed[0]} failed in pre-bake; builder fixes before the verifier",
+            kind="local_gate", step="verified", sha=sha, target=target,
+            detail=", ".join(tryout_failed[:4]), ok=False,
+        )
+
+
+def _clear_superseded_peers(sig, supersede_peers):
+    for peer_key in supersede_peers:
+        with ws_state.lock():
+            current_peer = ws_state.load(peer_key)
+            latest_verdict = current_peer.get("forks", {}).get(sig) or {}
+            if latest_verdict.get("choice") == FORK[-1] and latest_verdict.get("done"):
+                current_peer["forks"].pop(sig, None)
+                ws_state.save(current_peer)
+                if latest_verdict.get("ping_key"):
+                    greenlight.resolve(latest_verdict["ping_key"], "superseded by retry answer on linked workspace")
+
+
+def _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff):
+    try:
+        live = live_worktree(r, snapshot) if v and v.get("choice") == FORK[-1] else live_worktree(r)
+    except Exception as e:
+        return None, None, [f"dispatch failed on {name}: couldn't re-read active agents: {str(e)[:100]}"]
+    if live is None:
+        return None, None, [f"dispatch failed on {name}: workspace gone since scan"]
+    if branch_changed(r, live) or link_changed(r, live):
+        return None, None, [f"left {name}: workspace branch or linked request changed since scan"]
+    if (live.get("comment") or "").strip() != (r.get("comment") or "").strip():
+        return None, None, [f"left {name}: goal changed since scan"]
+    if active_agent_blocks(live, r, rate_limit_handoff):
+        return None, None, [f"left {name}: an agent started or is waiting since scan"]
+    current = None
+    if (r.get("mr") or {}).get("iid"):
+        try:
+            current = current_mr_state(r)
+        except Exception as e:
+            return None, None, [f"left {name}: couldn't re-read MR lifecycle: {str(e)[:100]}"]
+        if current != scanned_mr_state(r):
+            return None, None, [f"left {name}: MR head or lifecycle step changed since scan"]
+    return live, current, None
+
+
+def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
+    v = a.get("verdict")
+    rate_limit_handoff = bool(r["next"].get("agent") and "out of tokens" in r["next"]["action"])
+    if v and v.get("done"):
+        said = "you left it" if v.get("provider") == "user" or a.get("left") else "waiting on your answer"
+        return [f"left {name}: {said} ({a.get('why')})"] if v.get("choice") == FORK[-1] else []
+    live, current, err_out = _preflight_dispatch(r, name, v, snapshot, rate_limit_handoff)
+    if err_out:
+        return err_out
+    if v:
+        expected = ws_state.fork_token(cards[key]) if key in cards else None
+        if not set_fork(key, a["sig"], v, expected,
+                        f"greenlight: judged ({v['provider']}, {v.get('confidence')}) → {v['choice']}: {a['why']}"):
+            return [f"left {name}: card changed while judging; retry from current situation"]
+        if v["choice"] == FORK[-1]:
+            return _act_fork_ask_user(r, name, a, key, ref, v, expected)
+    card = ws_state.load(key)
+    first, handoff = _dispatch_handoff(r, a, card, v)
+    supersede_peers, err_out = _check_dispatch_mr_and_peers(r, name, a, live, v, current, peers)
+    if err_out:
+        return err_out
+    if left_it(v):
+        return [f"left {name}: the user left it"]
+    r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
+    if early:
+        return early
+    return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers)
+
+
+def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers):
+    try:
+        latest = live_worktree(r)
+    except Exception as e:
+        return [f"dispatch failed on {name}: couldn't re-read goal before launch: {str(e)[:100]}"]
+    if (latest is None or branch_changed(r, latest) or link_changed(r, latest)
+            or (latest.get("comment") or "").strip() != (r.get("comment") or "").strip()):
+        return [f"left {name}: workspace goal or link changed before launch"]
+    if active_agent_blocks(latest, r, rate_limit_handoff):
+        return [f"left {name}: an agent started before launch"]
+    if left_it(v):
+        return [f"left {name}: the user left it"]
+    assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))
+    if assignment is False:
+        return [f"left {name}: card assignment changed before launch"]
+    exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
+    agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
+    if agent:
+        return _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, tryout_failed, supersede_peers)
+    if (harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: "))
+            or re.search(r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I)):
+        clear_pending(r, a["sig"], assignment)
+    with contextlib.suppress(SystemExit):
+        ws_state.update(key, if_situation=assignment, failed=f"launch failed: {err[:200]}")
+    return [f"dispatch failed on {name}: {err[:150]}"]
+
+
 def act_one(r, name, a, cards, snapshot=None, peers=()):
-    done, key = [], r["card"]
-    ref = ref_of(r)
+    key, ref = r["card"], ref_of(r)
     if a["do"] == "confirm_drift":
         return _act_confirm_drift(r, name)
     if a["do"] == "drift":
@@ -2129,267 +2512,14 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     if a["do"] == "ci_hold":
         return _act_ci_hold(r, name, a, peers)
     if a["do"] == "goal":
-        try:
-            live = live_worktree(r, snapshot)
-        except Exception as e:
-            return [f"goal backfill failed on {name}: couldn't re-read comment: {str(e)[:100]}"]
-        if live is None or branch_changed(r, live) or link_changed(r, live) or (live.get("comment") or "").strip() != (r.get("comment") or "").strip():
-            return [f"left {name}: goal changed since scan; backfill skipped"]
-        try:
-            old_comment = r.get("comment") or ""
-            store_backfill(r, a["goal"])
-            greenlight.decisions.backfilled_goal(r["id"], (r.get("mr") or {}).get("ref"), a["goal"], r.get("project"), r.get("forge"))
-            r["goal"] = a["goal"]  # a later action sees this generated goal; the user's comment remains untouched
-            r["_goal_backfill"] = True
-            try:
-                ws_state.observe(r, contract(r))  # its first dispatch gets the generated goal without erasing a verdict
-            finally:
-                r.pop("_goal_backfill", None)
-            log({"ws": name, "mr": ref, "did": "backfilled goal", "old_comment": old_comment})
-            greenlight.note(name, f"{ref} goal backfilled in Greenlight → {a['goal']} (orchestrator)")
-            done.append(f"backfilled {name}: {a['goal'][:80]}")
-        except Exception as e:  # noqa: BLE001
-            done.append(f"goal backfill failed on {name}: {str(e)[:150]}")
-    elif a["do"] == "cmd":
-        cmd, why = guard_merge(r, a["cmd"], snapshot, peers)
-        if why:
-            greenlight.note(name, f"{ref} {a['action']} → not run: {why} (orchestrator)")
-            done.append(f"left {name}: {why}")
-            return done
-        ok, out = run_cmd(cmd)
-        if ok and "merge" in a["cmd"] and r.get("path"):
-            import campaigns  # noqa: PLC0415
-            with contextlib.suppress(Exception):
-                campaigns.record_merged_path(r["path"])
-        log({"ws": name, "mr": ref, "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok})
-        ws_state.record_activity(key, f"{'Ran' if ok else 'Failed'} {a['action']}", kind="cmd",
-                                 step=r["next"].get("step", ""), sha=(r.get("mr") or {}).get("sha") or "",
-                                 target=(r.get("mr") or {}).get("target_branch") or "",
-                                 detail="" if ok else out[-160:], ok=ok)
-        greenlight.note(name, f"{ref} {a['action']} → ran `{' '.join(a['cmd'])}` ({'ok' if ok else 'failed: ' + out[-120:]}) (orchestrator)")
-        done.append(f"{'ran' if ok else 'FAILED'} {name}: {a['action']}" + ("" if ok else f" ({out[-120:]})"))
-    elif a["do"] == "dispatch" or a["do"] == "fork" and a.get("verdict"):
-        v = a.get("verdict")
-        rate_limit_handoff = bool(r["next"].get("agent") and "out of tokens" in r["next"]["action"])
-        if v and v.get("done"):  # judged on an earlier tick and acted on then; an open question is said, never skipped silently
-            said = "you left it" if v.get("provider") == "user" or a.get("left") else "waiting on your answer"
-            return [f"left {name}: {said} ({a.get('why')})"] if v.get("choice") == FORK[-1] else done
-        try:
-            live = live_worktree(r, snapshot) if v and v.get("choice") == FORK[-1] else live_worktree(r)
-        except Exception as e:
-            return [f"dispatch failed on {name}: couldn't re-read active agents: {str(e)[:100]}"]
-        if live is None:
-            return [f"dispatch failed on {name}: workspace gone since scan"]
-        if branch_changed(r, live) or link_changed(r, live):
-            return [f"left {name}: workspace branch or linked request changed since scan"]
-        if (live.get("comment") or "").strip() != (r.get("comment") or "").strip():
-            return [f"left {name}: goal changed since scan"]
-        if active_agent_blocks(live, r, rate_limit_handoff):
-            return [f"left {name}: an agent started or is waiting since scan"]
-        current = None
-        if (r.get("mr") or {}).get("iid"):
-            try:
-                current = current_mr_state(r)
-            except Exception as e:
-                return [f"left {name}: couldn't re-read MR lifecycle: {str(e)[:100]}"]
-            if current != scanned_mr_state(r):
-                return [f"left {name}: MR head or lifecycle step changed since scan"]
-        if v:
-            expected = ws_state.fork_token(cards[key]) if key in cards else None
-            if not set_fork(key, a["sig"], v, expected,
-                            f"greenlight: judged ({v['provider']}, {v.get('confidence')}) → {v['choice']}: {a['why']}"):
-                return [f"left {name}: card changed while judging; retry from current situation"]
-            if v["choice"] == FORK[-1]:
-                url = (r.get("mr") or {}).get("web_url") or ""
-                card = ws_state.load(key)
-                ping_key = v.get("ping_key") or stuck_key(r, a["sig"])
-                if not set_fork(key, a["sig"], v | {"ping_key": ping_key}, expected):
-                    return [f"left {name}: card changed before asking; retry from current situation"]
-                nonagent = r["next"]["owner"] != "agent"
-                sent_ping = greenlight.ping(f"{name}: greenlight won't continue on its own: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
-                                            + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
-                                            key=ping_key, ws=[r["id"]], kind="agent-stuck")
-                if sent_ping is None and ping_key not in greenlight.pinged():
-                    return [f"left {name}: stuck question was not published; pending launch remains unresolved"]
-                if any(d.get("sig") == (a.get("pending_sig") or a["sig"]) and d.get("pending") for d in card["dispatches"]):
-                    mark_interrupted(r, a.get("pending_sig") or a["sig"])
-                greenlight.note(name, f"{ref} stuck: {a['why']} → asked the user (orchestrator)")
-                done.append(f"asked about {name}: {a['why']}")
-                set_fork(key, a["sig"], v | {"done": True, "ping_key": ping_key, "awaiting_nonagent": nonagent}, expected)
-                return done
-        card = ws_state.load(key)  # the judge or another agent may have written a decision since phase_cards
-        first = None
-        handoff = ""
-        if v and v["choice"] == FORK[1]:
-            routed_names = list(dict.fromkeys(ag for ag, _ in guardrails.candidates(r)[0]))
-            order = routed_names if len(routed_names) >= 2 else (greenlight.CONFIG.get("agents") or routed_names)
-            prev = (card["dispatches"][0]["agent"] if card["dispatches"] else (r.get("agent") or {}).get("type")) or (order[0] if order else None)
-            first = (order[(order.index(prev) + 1) % len(order)] if prev in order else order[0]) if order else None
-            handoff = f"You take over from {prev}, whose attempt didn't move the step. Its card below says what was tried."
-        elif v:
-            handoff = f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."
-        elif "out of tokens" in r["next"]["action"]:  # agent_overlay saw the last agent hit its limit mid-task
-            prev = (r.get("agent") or {}).get("type") or "the last agent"
-            handoff = f"You take over from {prev}, which ran out of tokens mid-task. The card below has its last message as the hypothesis."
-        if (r.get("mr") or {}).get("sha"):
-            if current is None:
-                try:
-                    current = current_mr_state(r)
-                except Exception as e:
-                    return [f"dispatch failed on {name}: couldn't re-read MR state: {str(e)[:100]}"]
-            if current != scanned_mr_state(r):
-                return [f"left {name}: MR head or lifecycle step changed since scan; dispatch needs a fresh plan"]
-        elif not (r.get("mr") or {}).get("iid"):
-            try:
-                if branch_has_open_mr(r):
-                    return [f"left {name}: a new MR opened since scan; dispatch needs a fresh plan"]
-            except Exception as e:
-                return [f"dispatch failed on {name}: couldn't recheck branch MR: {str(e)[:100]}"]
-        if (r.get("mr") or {}).get("iid"):
-            supersede_peers = []
-            for peer in peers:
-                if peer["id"] == r["id"] or (peer.get("forge"), peer.get("project"), (peer.get("mr") or {}).get("iid")) != \
-                        (r.get("forge"), r.get("project"), r["mr"]["iid"]):
-                    continue
-                try:
-                    other = live_worktree(peer)
-                except Exception as e:
-                    return [f"dispatch failed on {name}: couldn't recheck another workspace: {str(e)[:100]}"]
-                if other is None or any(x.get("state") in ("working", "waiting") for x in other.get("agents") or []):
-                    return [f"left {name}: another workspace has an active agent for this MR"]
-                peer_card = ws_state.load(peer["card"])
-                if any(d.get("pending") for d in peer_card["dispatches"]):
-                    return [f"left {name}: another workspace has a pending launch for this MR"]
-                verdict = peer_card.get("forks", {}).get(a["sig"]) or {}
-                if verdict.get("choice") == FORK[-1] and verdict.get("done"):
-                    if v and v.get("provider") == "user" and v.get("choice") != FORK[-1]:
-                        supersede_peers.append(peer["card"])
-                        continue
-                    return [f"left {name}: another workspace has a user decision about this MR"]
-            try:
-                current_worktrees = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
-            except Exception as e:
-                return [f"dispatch failed on {name}: couldn't recheck linked workspaces: {str(e)[:100]}"]
-            link_field = "linkedPR" if r.get("forge") == "github" else "linkedGitLabMR"
-            projects_by_repo = None
-            for w in current_worktrees:
-                same_link = str(greenlight.linked_number(w.get(link_field)) or "") == str(r["mr"]["iid"])
-                same_branch = (w.get("branch") or "").removeprefix("refs/heads/") == r["mr"].get("source_branch")
-                if w.get("worktreeId") == r["id"] or not (same_link or same_branch):
-                    continue
-                if live.get("repoId") and w.get("repoId") and live["repoId"] != w["repoId"]:
-                    if projects_by_repo is None:
-                        try:
-                            full = greenlight.orca("worktree", "list", "--limit", "10000")["worktrees"]
-                            projects_by_repo = {x["repoId"]: greenlight.forge_project(x.get("projectId")) for x in full if x.get("projectId")}
-                        except Exception as e:
-                            return [f"dispatch failed on {name}: couldn't identify linked repository: {str(e)[:100]}"]
-                    project = greenlight.forge_project(w.get("projectId")) or projects_by_repo.get(w["repoId"])
-                    if project != (r.get("forge"), r.get("project")):
-                        if project is None:
-                            return [f"left {name}: couldn't identify linked repository"]
-                        continue
-                if any(x.get("state") in ("working", "waiting") for x in w.get("agents") or []):
-                    return [f"left {name}: a newly linked workspace has an active agent for this MR"]
-        if left_it(v):  # before a local gate, a tryout or a docs fast-track can act on the re-judge
-            return [f"left {name}: the user left it"]
-        gate = None
-        tryout_failed: list[str] = []
-        if r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix":
-            if may_push(r) and (ahead := local_ahead(r)):  # unpushed commits: the builder pushes them first
-                if not ahead[1]:
-                    return dirty_ahead(r, name, ahead[0])
-                r = as_push_turn(r, ahead[0])
-            elif gate := local_gate_failure(r):  # a fresh verifier costs a whole session: a deterministic failure goes to the builder
-                r = as_builder_fix(r, gate)
-            elif prebake := prebake_tryout(r):
-                pb = prebake["bundle"]
-                pb_gates = pb.get("gates") if isinstance(pb.get("gates"), list) else []
-                pb_tel = pb.get("telemetry") if isinstance(pb.get("telemetry"), dict) else {}
-                # Budget-clipped timeouts (rc=124) never bounce a healthy PR to the builder; fall through to the verifier.
-                real_failed = [g for g in pb_gates
-                               if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124]
-                if real_failed:
-                    r, tryout_failed = as_tryout_builder_fix(r, pb)
-                elif (not pb.get("ok") or pb.get("error") or pb_tel.get("budget_exceeded")
-                      or any(isinstance(g, dict) and not g.get("ok") for g in pb_gates)):
-                    pass
-                elif prebake.get("pure_docs") and not left_it(v) and (fast := _try_docs_fasttrack(r, name, key, ref, pb)):
-                    return fast
-                else:
-                    r = {**r, "_tryout_prebake": pb}
-        try:
-            latest = live_worktree(r)
-        except Exception as e:
-            return [f"dispatch failed on {name}: couldn't re-read goal before launch: {str(e)[:100]}"]
-        if latest is None or branch_changed(r, latest) or link_changed(r, latest) or \
-                (latest.get("comment") or "").strip() != (r.get("comment") or "").strip():
-            return [f"left {name}: workspace goal or link changed before launch"]
-        if active_agent_blocks(latest, r, rate_limit_handoff):
-            return [f"left {name}: an agent started before launch"]
-        if left_it(v):  # again: a tryout pre-bake can take minutes
-            return [f"left {name}: the user left it"]
-        assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))  # durable intent before launch
-        if assignment is False:
-            return [f"left {name}: card assignment changed before launch"]
-        exhausted = {(r.get("agent") or {}).get("type")} if rate_limit_handoff else set()
-        agent, err = dispatch(r, card, first, handoff, assignment, exhausted, peers)
-        if agent:
-            if gate:
-                dispatch_desc = f"fix local gate {gate['failed']['name']} (no verifier)"
-            elif tryout_failed:
-                dispatch_desc = f"fix tryout gate {tryout_failed[0]} (no verifier)"
-            else:
-                dispatch_desc = r["next"]["action"][:80]
-            done.append(f"dispatched {agent} to {name}: {dispatch_desc}")
-            try:
-                if record_dispatch(r, a["sig"], agent, v, expected=assignment) is False:
-                    done.append(f"dispatch recording failed on {name}: accepted launch belongs to an older card assignment")
-                    return done
-                if v and v.get("rejudged") and (old := v.get("ping_key")) and old in greenlight.pinged():
-                    greenlight.resolve(old, "full send: its model judged it again and acted")
-                if gate:
-                    log({"ws": name, "mr": ref, "did": "local gate failed before verifier", "ok": False})
-                    ws_state.record_activity(key, f"Local gate {gate['failed']['name']} failed; builder fixes before the verifier",
-                                             kind="local_gate", step="verified", sha=(r.get("mr") or {}).get("sha") or "",
-                                             target=(r.get("mr") or {}).get("target_branch") or "",
-                                             detail=(gate["failed"].get("tail") or "")[-160:], ok=False)
-                elif tryout_failed:
-                    log({"ws": name, "mr": ref, "did": "tryout prebake failed before verifier", "ok": False})
-                    ws_state.record_activity(key, f"Tryout gate {tryout_failed[0]} failed in pre-bake; builder fixes before the verifier",
-                                             kind="local_gate", step="verified", sha=(r.get("mr") or {}).get("sha") or "",
-                                             target=(r.get("mr") or {}).get("target_branch") or "",
-                                             detail=", ".join(tryout_failed[:4]), ok=False)
-                for peer_key in supersede_peers if (r.get("mr") or {}).get("iid") else []:
-                    with ws_state.lock():
-                        current_peer = ws_state.load(peer_key)
-                        latest_verdict = current_peer.get("forks", {}).get(a["sig"]) or {}
-                        if latest_verdict.get("choice") == FORK[-1] and latest_verdict.get("done"):
-                            current_peer["forks"].pop(a["sig"], None)
-                            ws_state.save(current_peer)
-                            if latest_verdict.get("ping_key"):
-                                greenlight.resolve(latest_verdict["ping_key"], "superseded by retry answer on linked workspace")
-                log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"]}, row=r)
-                ws_state.record_activity(key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
-                                         step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
-                                         target=(r.get("mr") or {}).get("target_branch") or "",
-                                         detail=r["next"]["action"][:160], ok=True, agent=agent,
-                                         model=LAST_LAUNCH.get("model"), effort=LAST_LAUNCH.get("effort"))
-                greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
-            except Exception as e:  # launch already happened; it still consumes this tick's dispatch slot
-                done.append(f"dispatch recording failed on {name}: {type(e).__name__}: {str(e)[:100]}")
-        else:
-            if harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: ")) or re.search(
-                    r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
-                clear_pending(r, a["sig"], assignment)  # a definite rejection can be tried again; an uncertain launch needs judgment
-            try:
-                ws_state.update(key, if_situation=assignment, failed=f"launch failed: {err[:200]}")
-            except SystemExit:
-                pass  # the failure belongs to a superseded card assignment
-            done.append(f"dispatch failed on {name}: {err[:150]}")
-    elif a["do"] in ("skip", "fork"):
-        done.append(f"left {name}: {a.get('why')}")
-    return done
+        return _act_goal(r, name, a, ref, snapshot)
+    if a["do"] == "cmd":
+        return _act_cmd(r, name, a, key, ref, snapshot, peers)
+    if a["do"] == "dispatch" or (a["do"] == "fork" and a.get("verdict")):
+        return _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers)
+    if a["do"] in ("skip", "fork"):
+        return [f"left {name}: {a.get('why')}"]
+    return []
 
 
 def phase_ci(rows, cards, full=True):

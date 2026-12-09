@@ -14,9 +14,8 @@
 @media (prefers-contrast: more){:root[data-appearance="dark"]{--ds-fg-muted:#C6C6C6;--ds-border-subtle:#6C6C6C;--ds-border-default:#7A7A7A;--ds-ring:0 0 0 2px var(--ds-bg-canvas),0 0 0 5px var(--ds-accent-ring);}:root[data-appearance="light"]{--ds-fg-muted:#404040;--ds-border-subtle:#BABABA;--ds-border-default:#8C8C8C;--ds-ring:0 0 0 2px var(--ds-bg-canvas),0 0 0 5px var(--ds-accent-ring);}}
 :root[data-accent="teal"]{--ds-accent-1:var(--ds-teal-1);--ds-accent-2:var(--ds-teal-2);--ds-accent-3:var(--ds-teal-3);--ds-accent-4:var(--ds-teal-4);--ds-accent-5:var(--ds-teal-5);--ds-accent-6:var(--ds-teal-6);--ds-accent-7:var(--ds-teal-7);--ds-accent-8:var(--ds-teal-8);--ds-accent-9:var(--ds-teal-9);--ds-accent-10:var(--ds-teal-10);--ds-accent-11:var(--ds-teal-11);--ds-accent-12:var(--ds-teal-12);}
 :root[data-accent="graphite"]{--ds-accent-1:var(--ds-neutral-1);--ds-accent-2:var(--ds-neutral-2);--ds-accent-3:var(--ds-neutral-3);--ds-accent-4:var(--ds-neutral-4);--ds-accent-5:var(--ds-neutral-5);--ds-accent-6:var(--ds-neutral-6);--ds-accent-7:var(--ds-neutral-7);--ds-accent-8:var(--ds-neutral-8);--ds-accent-9:var(--ds-neutral-12);--ds-accent-10:var(--ds-neutral-11);--ds-accent-11:var(--ds-neutral-12);--ds-accent-12:var(--ds-neutral-12);--ds-accent-on-solid:var(--ds-neutral-1);}
-:root[data-tokens="v2"]{--bg:var(--ds-bg-canvas);--card:var(--ds-bg-surface);--line:var(--ds-border-subtle);--text:var(--ds-fg-default);--text2:var(--ds-fg-muted);--dim:var(--ds-fg-faint);--accent:var(--ds-accent-solid);--font:var(--ds-type-family-ui);--mono:var(--ds-type-family-mono);}
 </style><!-- /ds-tokens -->
-<style>
+<style id="stage-css">
 /* The voice stage (brand/DESIGN.md §10.18). Every value is a --ds-* token from the generated block above; these are the
    stage's names for them. --mc-*: a theme the app sends (Settings › Appearance), which still wins in the Default look. */
 :root{
@@ -294,12 +293,11 @@ function dsIconHTML(name, px = 16, opts = {}){ return dsIcon(name, px, opts).out
 const $ = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const vars = () => { const cs = getComputedStyle(document.documentElement);  // the theme, resolved, for Chief's own page
   return ["--bg", "--text", "--text2", "--dim", "--card", "--line", "--accent", "--ds-type-body-copy"].map(k => k + ":" + cs.getPropertyValue(k).trim()).join(";"); };
-// A row's tone as its status glyph (brand/icons/ui: crashed, working, done), so tone is never colour alone.
-const TONE = {needs: ["M8 1.75 14.25 8 8 14.25 1.75 8z", "M8 5.25v3.25M8 10.75h.01"], bad: ["M14.01 10.49 10.49 14.01 5.51 14.01 1.99 10.49 1.99 5.51 5.51 1.99 10.49 1.99 14.01 5.51z", "M6 6l4 4M10 6l-4 4"],
-  now: ["M8 1.75a6.25 6.25 0 1 1-6.25 6.25"], ok: ["M14.25 8a6.25 6.25 0 1 1-12.5 0a6.25 6.25 0 1 1 12.5 0z", "M5.25 8.25 7.1 10.1l3.65-3.85"]};
+// A row's tone as its status glyph (brand/icons/ui: needs, crashed, working, done), so tone is never colour alone.
+const TONE = {needs: "needs", bad: "crashed", now: "working", ok: "done"};
 const TONE_SAY = {needs: "Needs you", bad: "Failed", now: "Now", ok: "Done"};
-function toneGlyph(t){ const NS = "http://www.w3.org/2000/svg", g = document.createElementNS(NS, "svg"); g.setAttribute("viewBox", "0 0 16 16"); g.setAttribute("class", "tone");
-  g.setAttribute("role", "img"); g.setAttribute("aria-label", TONE_SAY[t]); for (const d of TONE[t]) { const p = document.createElementNS(NS, "path"); p.setAttribute("d", d); g.append(p); } return g; }
+function toneGlyph(t){ const g = dsIcon(TONE[t], 16, {cls: "tone"}); g.removeAttribute("aria-hidden");
+  g.setAttribute("role", "img"); g.setAttribute("aria-label", TONE_SAY[t]); return g; }
 // Closed shadow-DOM ghost layer: fades outgoing content in place (or with a directional micro-slide for card history)
 // without leaving stale nodes in the main DOM.
 const ghost = (() => {
@@ -308,8 +306,8 @@ const ghost = (() => {
   let ready = false, timer = 0;
   function init(){
     if (ready) return; ready = true;
-    const styles = document.querySelectorAll("head > style");
-    if (styles[1]) root.append(styles[1].cloneNode(true));
+    const stageStyle = document.getElementById("stage-css");
+    if (stageStyle) root.append(stageStyle.cloneNode(true));
     const g = document.createElement("style");
     g.textContent = ".gw{position:fixed;inset:0;overflow:hidden;pointer-events:none}"
       + ".gw.out{animation:gOut var(--ds-duration-base) var(--ds-easing-out) forwards}"

@@ -19,8 +19,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
-import functools
 import json
 import os
 import plistlib
@@ -34,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gl import apple_common, ssh_util  # noqa: E402
 import diag  # noqa: E402
 import ios  # noqa: E402
 
@@ -83,45 +82,25 @@ def isolated_bundle_id(base_bundle_id: str, ws_path: str | Path) -> str:
     return f"{base}.gl.{slug}"
 
 
+_STORE = apple_common.WorkspaceStore(lambda: macos_root())
+
+
 @contextlib.contextmanager
 def _state_lock():
-    f = macos_root() / "workspaces.lock"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    with f.open("a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with _STORE.lock():
+        yield
 
 
 def load_workspaces() -> dict[str, dict[str, Any]]:
-    raw = ios._load_json(state_file(), {})
-    return raw if isinstance(raw, dict) else {}
+    return _STORE.load()
 
 
 def save_workspace_record(ws_path: str | Path, updates: dict[str, Any]) -> dict[str, Any]:
-    key = ios.canonical_ws_path(ws_path)
-    with _state_lock():
-        data = load_workspaces()
-        rec = dict(data.get(key) or {})
-        rec.update(updates)
-        rec.setdefault("path", key)
-        rec.setdefault("slug", ios.workspace_slug(key))
-        rec["updated_at"] = int(time.time())
-        data[key] = rec
-        ios._save_json_atomic(state_file(), data)
-        return rec
+    return _STORE.save_record(ws_path, updates)
 
 
 def drop_workspace_record(ws_path: str | Path) -> dict[str, Any] | None:
-    key = ios.canonical_ws_path(ws_path)
-    with _state_lock():
-        data = load_workspaces()
-        rec = data.pop(key, None)
-        if rec is not None:
-            ios._save_json_atomic(state_file(), data)
-        return rec
+    return _STORE.drop_record(ws_path)
 
 
 def load_macos_config(ws_path: str | Path) -> dict[str, Any]:
@@ -289,42 +268,20 @@ def doctor(ws_path: str | Path = ".") -> dict[str, Any]:
 # ---- Remote Mac delegation helper
 
 
-LOCAL_HOSTS = frozenset({"local", "localhost", "127.0.0.1", "::1"})
-_LOOPBACK_RE = re.compile(r"127(?:\.\d{1,3}){3}")
+LOCAL_HOSTS = ssh_util.LOCAL_HOSTS
+_LOOPBACK_RE = ssh_util._LOOPBACK_RE
 
 
 def _names_this_machine(name: str) -> bool:
-    bare = name.strip().lower().split("@")[-1]
-    if not bare or bare in LOCAL_HOSTS or _LOOPBACK_RE.fullmatch(bare):
-        return True
-    me = socket.gethostname().lower()
-    if me and bare.split(".")[0] in (me, me.split(".")[0]):
-        return True
-    with contextlib.suppress(OSError, UnicodeError):
-        return bare in {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None)}
-    return False
+    return ssh_util.names_this_machine(name, get_hostname=socket.gethostname, get_addrinfo=socket.getaddrinfo)
 
 
-@functools.lru_cache(maxsize=32)
 def _ssh_hostname(alias: str) -> str:
-    """The HostName ssh would connect to for `alias` (`ssh -G` only reads config, it never connects)."""
-    if alias.startswith("-"):
-        return ""
-    p = ios._run(["ssh", "-G", alias], timeout=5)
-    for line in (p.stdout or "").splitlines() if p.returncode == 0 else []:
-        k, _, v = line.partition(" ")
-        if k.lower() == "hostname":
-            return v.strip()
-    return ""
+    return ssh_util.ssh_hostname(alias)
 
 
 def is_this_machine(host: str) -> bool:
-    """True when `host` names this machine: `local`, localhost, our own hostname or address, or an SSH alias
-    whose HostName is one of those (the test Mac's `mini` alias seen from the mini itself)."""
-    if _names_this_machine(host or ""):
-        return True
-    resolved = _ssh_hostname((host or "").strip().split("@")[-1])
-    return bool(resolved) and _names_this_machine(resolved)
+    return ssh_util.is_this_machine(host, names_fn=_names_this_machine, resolve_fn=_ssh_hostname)
 
 
 def _desktop_host_setting(ws_path: str | Path) -> str:

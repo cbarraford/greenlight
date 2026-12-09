@@ -1,0 +1,610 @@
+"""Stream-event normalization for headless coding-agent harnesses (extracted from chat.py).
+
+Translates Claude Code, Codex, OpenCode, Gemini CLI, Antigravity (agy), and Pi
+JSON event streams into Greenlight's unified chat event stream.
+"""
+import contextlib
+import glob
+import json
+import os
+import random
+import re
+import sys
+import time
+from typing import Any
+
+CODEX_SESSIONS = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")
+
+THINKING = (
+    "Doodling…", "Scribbling…", "Sketching…", "Tinkering…", "Whittling…", "Knitting…", "Mulling…", "Musing…",
+    "Pondering…", "Ruminating…", "Chewing on it…", "Stewing…", "Marinating…", "Daydreaming…", "Woolgathering…",
+    "Simmering…", "Steeping…", "Brewing…", "Kneading…", "Whisking…", "Stirring the pot…", "Sprouting…",
+    "Blossoming…", "Cloud-watching…", "Stargazing…", "Twiddling…", "Fidgeting…", "Humming…", "Whistling…",
+    "Tapping toes…", "Wiggling…", "Juggling…", "Bamboozling…", "Galumphing…", "Lollygagging…", "Dillydallying…",
+    "Zigzagging…", "Puzzling…", "Jigsawing…", "Untangling…", "Connecting dots…", "Hopscotching…", "Twinkling…",
+    "Shimmering…", "Orbiting…", "Moonwalking…", "Yellow-lighting…", "Mug-warming…", "Blanket-forting…", "Purring…",
+)
+THINK_STATUS = {"Thinking", "Reasoning"}
+
+GEMINI_TOOLS = {
+    "run_shell_command": "Bash", "read_file": "Read", "read_many_files": "Read", "write_file": "Write", "replace": "Edit",
+    "glob": "Glob", "grep_search": "Grep", "web_fetch": "WebFetch", "google_web_search": "WebSearch", "invoke_agent": "Agent",
+}
+
+RUNNERS = {"python", "python3", "node", "uv", "npx", "env", "sudo", "time", "nice", "nohup", "exec", "timeout", "command"}
+SHELLS = {"sh", "bash", "zsh"}
+SUBCOMMANDS = {"gh", "glab", "git", "orca", "tmux", "docker", "kubectl", "npm", "make", "codex", "claude", "agy"}
+NOUN_VERB = {"gh", "glab", "orca"}
+WRAPPER_VERBS = {"run", "compose", "stash", "worktree", "remote"}
+VALUED = {"-C", "-L", "-S", "-R", "-t", "-F", "-n", "--repo", "--namespace", "--prefix"}
+AGENT_SUBS = {
+    "exec", "review", "mcp", "resume", "login", "apply", "doctor", "update", "config",
+    "plugin", "plugins", "models", "agent", "agents", "changelog", "acp",
+}
+RUNNER_VALUED = {
+    "sudo": {"-u", "-g", "-C", "-h", "-p"}, "env": {"-u", "-C", "-S"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "nice": {"-n"},
+    "uv": {"--with", "--python", "--from", "-p", "--project", "--directory"}, "npx": {"-p", "--package"},
+}
+
+
+def _codex_sessions_dir() -> str:
+    chat_mod = sys.modules.get("chat")
+    val = getattr(chat_mod, "CODEX_SESSIONS", None) if chat_mod is not None else None
+    return val if isinstance(val, str) and val else CODEX_SESSIONS
+
+
+def short(s, n=160):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _strip_runners(w):
+    while len(w) > 1 and os.path.basename(w[0]) in RUNNERS:
+        if w[1] in ("-c", "-e", "-"):
+            return w[:1]
+        i, valued = 1, RUNNER_VALUED.get(os.path.basename(w[0]), ())
+        while i < len(w) and (w[i].startswith("-") or w[i] == "run" or re.match(r"^\d+[smh]?$", w[i])):
+            if w[i] == "-m" and i + 1 < len(w):
+                i += 1
+                break
+            i += 2 if w[i] in valued else 1
+        w = w[i:] or w[:1]
+    return w
+
+
+def _extract_sub(prog, w):
+    sub: list[str] = []
+    if not (prog in SUBCOMMANDS or re.search(r"\.(py|sh|js|cjs|mjs)$", prog)):
+        return sub
+    i = 1
+    while i < len(w) and len(sub) < (2 if prog in NOUN_VERB or sub[:1] and sub[0] in WRAPPER_VERBS else 1):
+        if w[i].startswith("-"):
+            if sub and not (prog in NOUN_VERB and w[i] in VALUED):
+                break
+            i += 2 if w[i] in VALUED else 1
+            continue
+        if not re.match(r"^[a-z][a-z0-9_-]*$", w[i]):
+            break
+        sub.append(w[i])
+        i += 1
+    return sub
+
+
+_SKIP_WORDS = frozenset({
+    "cd", "export", "set", "source", ".", "true", ":", "echo", "printf", "sleep", "[", "test",
+    "if", "fi", "done", "for", "while", "until", "case", "esac", "EOF",
+})
+
+
+def cmd_title(cmd, _depth=0):
+    """A shell command as what it ran, not 'Ran a shell command'."""
+    cmd = str(cmd or "")
+    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: "x" * len(m.group()), cmd)
+    cuts = [0] + [x for m in re.finditer(r"&&|\|\||;|\||\n", masked) for x in m.span()] + [len(cmd)]
+    for seg, bare in ((cmd[cuts[i]:cuts[i + 1]], masked[cuts[i]:cuts[i + 1]]) for i in range(0, len(cuts), 2)):
+        w = [x.strip("'\"()") for x in seg.split()]
+        w = [x for x in w if x and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=|^\d?[<>]", x)]
+        while w and w[0] in ("do", "then", "else", "!"):
+            w = w[1:]
+        if not w or w[0] in _SKIP_WORDS or w[:2] in (["command", "-v"], ["command", "-V"]):
+            continue
+        if _depth < 8 and os.path.basename(w[0]) in SHELLS and len(w) > 2 and w[1] in ("-c", "-lc"):
+            return cmd_title(" ".join(w[2:]), _depth + 1)
+        w = _strip_runners(w)
+        prog = os.path.basename(w[0])
+        if prog in ("claude", "codex", "agy"):
+            m = re.search(r"(?:^|[\s/])" + prog + r"\s+(" + "|".join(sorted(AGENT_SUBS)) + r")(?=\s|$)", bare)
+            return "Ran " + prog + (" " + m.group(1) if m else "")
+        return short(" ".join(["Ran", prog] + _extract_sub(prog, w)), 60)
+    return "Ran a shell command"
+
+
+def step_title(name, inp):
+    """A tool call as the one-line step the activity list shows: (title, detail)."""
+    p = inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or ""
+    if name in ("Bash", "bash"):
+        return inp.get("description") or cmd_title(inp.get("command", "")), inp.get("command", "")
+    if name.lower() in ("todowrite", "update_plan"):
+        return "Updated the plan", ""
+    if name == "ToolSearch":
+        return "Looked up tools", inp.get("query", "")
+    if name == "Read":
+        return f"Read {os.path.basename(p)}", p
+    if name in ("Edit", "Write", "NotebookEdit"):
+        return f"Edited {os.path.basename(p)}", p
+    if name == "Skill":
+        return "Loaded skill", inp.get("skill", "")
+    if name in ("Task", "Agent"):
+        return "Started an agent", inp.get("description", "")
+    if name in ("Grep", "Glob"):
+        return "Searched files", inp.get("pattern", "")
+    if name in ("WebFetch", "WebSearch"):
+        return "Searched the web" if name == "WebSearch" else "Fetched a page", inp.get("query") or inp.get("url", "")
+    first = next((v for v in inp.values() if isinstance(v, str)), "")
+    return name.split("__")[-1].replace("_", " "), first
+
+
+def clip(s, n=4000, tail=False):
+    """Verbose activity's text: newlines kept, capped to head or tail."""
+    s = str(s or "").strip("\n")
+    if len(s) <= n:
+        return s
+    return "…" + s[-(n - 1):] if tail else s[: n - 1] + "…"
+
+
+def full_input(name, inp):
+    """A tool call's whole input for verbose activity."""
+    if name in ("Bash", "bash") and isinstance(inp.get("command"), str):
+        return clip(inp["command"])
+    return clip(json.dumps(inp, ensure_ascii=False)) if inp else ""
+
+
+def call(name, inp):
+    """A tool call the way Claude Code prints it: Bash(git status), Read(scripts/chat.py)."""
+    a = (
+        inp.get("command") or inp.get("file_path") or inp.get("path") or inp.get("pattern")
+        or inp.get("query") or inp.get("url") or inp.get("skill") or inp.get("description")
+        or next((v for v in inp.values() if isinstance(v, str)), "")
+    )
+    return f"{name.split('__')[-1]}({short(a, 100)})"
+
+
+def codex_base(thread):
+    """The thread's (input, output) token totals so far, from its rollout's last token_count; None if unread."""
+    try:
+        f = max(glob.glob(os.path.join(_codex_sessions_dir(), "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl")), key=os.path.getmtime)
+        with open(f, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(f) - (1 << 20)))
+            for line in reversed(fh.read().splitlines()):
+                if b'"token_count"' in line:
+                    with contextlib.suppress(ValueError):
+                        t = ((json.loads(line).get("payload") or {}).get("info") or {}).get("total_token_usage") or {}
+                        if isinstance(t.get("input_tokens"), int):
+                            return t["input_tokens"], t.get("output_tokens") or 0
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return None
+
+
+def codex_usage(thread, total=None):
+    """(context, window) from the thread's rollout log, else (None, None)."""
+    if not thread:
+        return None, None
+    try:
+        f = max(glob.glob(os.path.join(_codex_sessions_dir(), "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl")), key=os.path.getmtime)
+        with open(f, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(f) - (1 << 20)))
+            lines = fh.read().splitlines()
+        for line in reversed(lines):
+            if b'"token_count"' not in line:
+                continue
+            try:
+                p = json.loads(line).get("payload") or {}
+            except ValueError:
+                continue
+            info = p.get("info") if p.get("type") == "token_count" else None
+            if info and (info.get("last_token_usage") or {}).get("total_tokens"):
+                if total is not None and (info.get("total_token_usage") or {}).get("input_tokens") != total:
+                    return None, None
+                w = info.get("model_context_window")
+                return info["last_token_usage"]["total_tokens"], w if isinstance(w, int) and w > 0 else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return None, None
+
+
+class Norm:
+    """Each harness's JSON lines -> the app's events."""
+
+    def __init__(self, verbose=False):
+        self.verbose = verbose
+        self.msg_t = None
+        self.chars = 0
+        self.out, self.msg_out = 0, 0
+        self.last_tps = 0.0
+        self.context = 0
+        self.window = None
+        self.tin = self.tout = 0
+        self.cost = None
+        self.base = (0, 0)
+        self.thread = None
+        self.text = ""
+        self.reply = None
+        self.cmds: dict[str, str] = {}
+        self.shells: dict[str, dict[str, Any]] = {}
+        self.running: list[tuple[Any, str]] = []
+        self.musing = None
+        self.mused = None
+        self.plan_t0 = self.plan_last = None
+        self.plan_k = self.plan_base = self.plan_obs = 0
+        self.plan_keys = None
+        self.gem_open = False
+        self.denials: list = []
+        self.error: Any = None
+
+    def more(self, e, **kw):
+        if self.verbose:
+            e.update({k: v for k, v in kw.items() if v})
+        return e
+
+    def plan(self, items):
+        n, k, t, keys = len(items), sum(1 for _, st, _ in items if st == "completed"), time.time(), [x for x, _, _ in items]
+        if self.plan_t0 is None or k < self.plan_k or keys != self.plan_keys:
+            self.plan_t0, self.plan_base, self.plan_last, self.plan_obs, self.plan_keys = t, k, None, 0, keys
+        elif k > self.plan_k:
+            self.plan_last, self.plan_obs = t, self.plan_obs + 1
+        self.plan_k = k
+        on = next((now or x for x, st, now in items if st == "in_progress"), None) or next((x for x, st, _ in items if st != "completed"), "")
+        eta = None
+        if self.plan_obs >= 2 and k < n and self.plan_last is not None and self.plan_t0 is not None:
+            eta = round((self.plan_last - self.plan_t0) / (k - self.plan_base) * (n - k) - (t - self.plan_last))
+            eta = eta if eta > 0 else None
+        return [{"e": "plan", "done": k, "total": n, "title": short(on, 80), "eta": eta}]
+
+    def todos(self, todos):
+        return self.plan([(x.get("content") or "", x.get("status", ""), x.get("activeForm")) for x in todos or []
+                          if isinstance(x, dict) and x.get("status") != "cancelled"])
+
+    def think(self, s):
+        return [{"e": "think", "delta": s}] if self.verbose and s else []
+
+    def phrase(self, evs):
+        for e in evs:
+            if e["e"] == "status" and e["text"] in THINK_STATUS:
+                if self.musing is None:
+                    self.musing = random.choice([p for p in THINKING if p != self.mused])
+                    self.mused = self.musing
+                e["text"], e["thinking"] = self.musing, True
+            elif e["e"] in ("status", "step", "text", "text_reset", "done"):
+                self.musing = None
+        return evs
+
+    def track(self, evs):
+        out = []
+        for e in evs:
+            out.append(e)
+            if e["e"] == "step":
+                self.running.append((e["id"], e["title"]))
+            elif e["e"] == "step_done":
+                self.running = [s for s in self.running if s[0] != e["id"]]
+                out.append({"e": "status", "text": self.running[-1][1] if self.running else "Thinking"})
+            elif e["e"] == "text_reset":
+                out.append({"e": "status", "text": "Writing a reply"})
+            elif e["e"] == "done":
+                self.running = []
+        return out
+
+    @staticmethod
+    def whole(text):
+        return [{"e": "text_reset"}, {"e": "text", "delta": text, "whole": True}]
+
+    def usage(self, u):
+        if not isinstance(u, dict):
+            return 0
+        return (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+
+    def _claude_system(self, d: dict[str, Any]) -> list[dict[str, Any]]:
+        sub = d.get("subtype")
+        if sub == "status" and d.get("status"):
+            return [{"e": "status", "text": str(d["status"]).capitalize()}]
+        if sub == "task_started" and d.get("is_backgrounded") and d.get("task_id"):
+            self.shells[d["task_id"]] = {
+                "id": d["task_id"], "title": d.get("description") or "Background shell",
+                "cmd": self.cmds.get(d.get("tool_use_id") or "", ""), "started": time.time(),
+            }
+            return [{"e": "bg", "shells": list(self.shells.values())}]
+        if sub == "background_tasks_changed":
+            live = {x["task_id"] for x in (d.get("tasks") or []) if isinstance(x, dict) and "task_id" in x}
+            self.shells = {k: v for k, v in self.shells.items() if k in live}
+            return [{"e": "bg", "shells": list(self.shells.values())}]
+        if sub == "compact_boundary":
+            self.context = (d.get("compact_metadata") or {}).get("post_tokens") or 0
+            return [{"e": "usage", "context": self.context}]
+        return []
+
+    def _claude_stream(self, ev: dict[str, Any]) -> list[dict[str, Any]]:
+        et = ev.get("type")
+        out: list[dict[str, Any]] = []
+        if et == "message_start":
+            self.msg_t, self.chars = time.time(), 0
+            self.out, self.msg_out = self.out + self.msg_out, 0
+            self.context = self.usage((ev.get("message") or {}).get("usage")) or self.context
+            out.append({"e": "usage", "context": self.context})
+        elif et == "content_block_start" and (ev.get("content_block") or {}).get("type") == "text":
+            out.append({"e": "text_reset"})
+        elif et == "content_block_delta" and isinstance(ev.get("delta"), dict):
+            dl = ev["delta"]
+            s = dl.get("text") or dl.get("thinking") or dl.get("partial_json") or ""
+            self.chars += len(s)
+            if dl.get("type") == "text_delta":
+                out.append({"e": "text", "delta": s})
+            elif dl.get("type") == "thinking_delta":
+                out.append({"e": "status", "text": "Thinking"})
+                out += self.think(s)
+            if self.msg_t and time.time() - self.last_tps > 0.5:
+                self.last_tps = time.time()
+                out.append({"e": "usage", "tps": round(self.chars / 4 / max(time.time() - self.msg_t, 0.2), 1),
+                            "out": self.out + max(self.msg_out, self.chars // 4)})
+        elif et == "message_delta" and self.msg_t:
+            n = self.msg_out = (ev.get("usage") or {}).get("output_tokens") or 0
+            out.append({"e": "usage", "tps": round(n / max(time.time() - self.msg_t, 0.2), 1), "out": self.out + n})
+        return out
+
+    def _claude_assistant(self, d: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for c in (d.get("message") or {}).get("content") or []:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use":
+                raw_inp = c.get("input")
+                inp: dict = raw_inp if isinstance(raw_inp, dict) else {}
+                cid, cname = c.get("id") or "", c.get("name") or "tool"
+                self.cmds[cid] = inp.get("command") or ""
+                title, detail = step_title(cname, inp)
+                out.append(self.more({"e": "step", "id": cid, "title": short(title, 80), "detail": short(detail), "call": call(cname, inp)},
+                                     input=full_input(cname, inp)))
+                if cname == "TodoWrite" and not d.get("parent_tool_use_id"):
+                    out += self.todos(inp.get("todos"))
+            elif c.get("type") == "text":
+                self.text = c.get("text") or ""
+        return out
+
+    def _claude_result(self, d: dict[str, Any]) -> list[dict[str, Any]]:
+        mu: dict = next(iter((d.get("modelUsage") or {}).values()), {})
+        self.window = (mu.get("contextWindow") if isinstance(mu, dict) else None) or self.window
+        u = d.get("usage") or {}
+        self.tin = self.tin + self.usage(u)
+        self.tout = self.tout + ((u.get("output_tokens") or 0) if isinstance(u, dict) else 0)
+        if isinstance(d.get("total_cost_usd"), int | float) and not isinstance(d.get("total_cost_usd"), bool):
+            self.cost = (self.cost or 0) + d["total_cost_usd"]
+        raw_denials = d.get("permission_denials")
+        self.denials = raw_denials if isinstance(raw_denials, list) else []
+        return [{"e": "done", "ok": not d.get("is_error"), "text": d.get("result") or self.text,
+                 "context": self.context, "window": self.window, "ms": d.get("duration_ms")}]
+
+    def claude(self, d):
+        t = d.get("type")
+        if t == "system":
+            return self._claude_system(d)
+        if t == "stream_event" and isinstance(d.get("event"), dict):
+            return self._claude_stream(d["event"])
+        if t == "assistant":
+            return self._claude_assistant(d)
+        if t == "user" and isinstance((d.get("message") or {}).get("content"), list):
+            out: list[dict[str, Any]] = []
+            for c in d["message"]["content"]:
+                if isinstance(c, dict) and c.get("type") == "tool_result":
+                    res = c.get("content")
+                    if isinstance(res, list):
+                        res = " ".join(x.get("text", "") for x in res if isinstance(x, dict))
+                    out.append(self.more({"e": "step_done", "id": c.get("tool_use_id"), "ok": not c.get("is_error"), "out": short(res or "", 120)}, full=clip(res, tail=True)))
+            return out
+        if t == "result":
+            return self._claude_result(d)
+        return []
+
+    def _codex_item(self, t: str, it: dict[str, Any]) -> list[dict[str, Any]]:
+        itype = it.get("type")
+        if t == "item.started" and itype == "command_execution":
+            if not it.get("command") or it.get("id") is None:
+                return []
+            cmd = str(it["command"]).split(" -lc ", 1)[-1].strip("'")
+            return [self.more({"e": "step", "id": it["id"], "title": cmd_title(cmd), "detail": short(cmd), "call": f"Bash({short(cmd, 100)})"}, input=clip(cmd))]
+        if t == "item.completed" and itype == "command_execution":
+            return [self.more({"e": "step_done", "id": it.get("id"), "ok": it.get("exit_code") == 0, "out": short(it.get("aggregated_output") or "", 120)},
+                              full=clip(it.get("aggregated_output"), tail=True))]
+        if t == "item.completed" and itype == "reasoning":
+            return self.think(it.get("text") or "")
+        if t == "item.completed" and itype == "agent_message":
+            self.text = it.get("text") or ""
+            return self.whole(self.text)
+        if itype == "todo_list" and t in ("item.started", "item.updated", "item.completed"):
+            return self.plan([(x.get("text", ""), "completed" if x.get("completed") else "", None) for x in it.get("items") or [] if isinstance(x, dict)])
+        if itype in ("mcp_tool_call", "web_search") and t in ("item.started", "item.completed"):
+            mcp = itype == "mcp_tool_call"
+            title, detail = ((it.get("tool") or "tool").replace("_", " "), it.get("server") or "") if mcp else ("Searched the web", it.get("query") or "")
+            if t == "item.started":
+                return [{"e": "step", "id": it.get("id"), "title": short(title, 80), "detail": short(detail)}]
+            res = it.get("error") or it.get("result") or ""
+            return [{"e": "step_done", "id": it.get("id"), "ok": it.get("status") != "failed" and not it.get("error"),
+                     "out": short(res if isinstance(res, str) else json.dumps(res), 120)}]
+        if t == "item.completed" and itype == "file_change":
+            names = [os.path.basename(c.get("path", "")) for c in it.get("changes") or [] if isinstance(c, dict)]
+            return [{"e": "step", "id": it.get("id"), "title": short("Edited " + (", ".join(names) or "files"), 80), "detail": ""},
+                    {"e": "step_done", "id": it.get("id"), "ok": it.get("status") != "failed", "out": ""}]
+        if t == "item.started":
+            return [{"e": "status", "text": str(itype or "working").replace("_", " ").capitalize()}]
+        return []
+
+    def codex(self, d):
+        t = d.get("type")
+        raw_it = d.get("item")
+        it: dict = raw_it if isinstance(raw_it, dict) else {}
+        if t == "thread.started":
+            self.thread = d.get("thread_id") or self.thread
+            return []
+        if t in ("item.started", "item.updated", "item.completed"):
+            return self._codex_item(t, it)
+        if t == "error" and str(d.get("message") or "").startswith("Reconnecting"):
+            return [{"e": "status", "text": short(d["message"], 80)}]
+        if t == "turn.completed":
+            u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+            total = u.get("input_tokens")
+            if self.base is not None and total and total >= self.base[0]:
+                self.tin, self.tout = total - self.base[0], (u.get("output_tokens") or 0) - self.base[1]
+            ctx, self.window = codex_usage(self.thread, total)
+            if ctx is None and self.thread:
+                time.sleep(0.1)
+                ctx, self.window = codex_usage(self.thread, total)
+            self.context = ctx or 0
+            return [{"e": "done", "ok": True, "text": self.text, "context": self.context, "window": self.window, "ms": None}]
+        if t in ("turn.failed", "error"):
+            return [{"e": "done", "ok": False, "text": str(d.get("error") or d.get("message")), "context": self.context, "window": self.window, "ms": None}]
+        return []
+
+    def opencode(self, d):
+        t, pt, out = d.get("type"), d.get("part") or {}, []
+        if t == "tool_use":
+            st = pt.get("state") or {}
+            title, detail = step_title(pt.get("tool", "tool").capitalize(), st.get("input") or {})
+            res = str(st.get("output") or st.get("error") or "")
+            out += [self.more({"e": "step", "id": pt.get("id"), "title": short(st.get("title") or title, 80), "detail": short(detail)},
+                              input=full_input(pt.get("tool", ""), st.get("input") or {})),
+                    self.more({"e": "step_done", "id": pt.get("id"), "ok": st.get("status") == "completed", "out": short(res, 120)}, full=clip(res, tail=True))]
+            if pt.get("tool") == "todowrite":
+                out += self.todos((st.get("input") or {}).get("todos"))
+        elif t == "text":
+            self.text = pt.get("text", "")
+            out += self.whole(self.text)
+        elif t == "reasoning":
+            out.append({"e": "status", "text": "Thinking"})
+            out += self.think(pt.get("text", ""))
+        elif t == "step_finish":
+            tk = pt.get("tokens") or {}
+            self.context = tk.get("input", 0) + (tk.get("cache") or {}).get("read", 0) + (tk.get("cache") or {}).get("write", 0) or self.context
+            self.tin, self.tout = self.tin + (tk.get("input", 0) + (tk.get("cache") or {}).get("read", 0) + (tk.get("cache") or {}).get("write", 0)), self.tout + tk.get("output", 0)
+            out.append({"e": "usage", "context": self.context})
+        elif t == "error":
+            e = d.get("error") or {}
+            out.append({"e": "done", "ok": False, "text": str((e.get("data") or {}).get("message") or e.get("name") or e),
+                        "context": self.context, "window": None, "ms": None})
+        return out
+
+    def gemini(self, d):
+        t = d.get("type")
+        out: list[dict[str, Any]] = []
+        if t == "init":
+            self.gem_open = False
+        elif t == "message" and d.get("role") == "assistant":
+            s = d.get("content") or ""
+            if not d.get("delta") or not self.gem_open:
+                self.text, self.gem_open = "", True
+                out.append({"e": "text_reset"})
+            self.text += s
+            out.append({"e": "text", "delta": s})
+        elif t == "tool_use":
+            self.gem_open = False
+            name, inp = d.get("tool_name") or "tool", d.get("parameters") or {}
+            if isinstance(inp.get("include"), list):
+                inp = {**inp, "path": " ".join(map(str, inp["include"]))}
+            name = GEMINI_TOOLS.get(name, name)
+            title, detail = step_title(name, inp)
+            out.append(self.more({"e": "step", "id": d.get("tool_id"), "title": short(title, 80), "detail": short(detail), "call": call(name, inp)},
+                                 input=full_input(name, inp)))
+        elif t == "tool_result":
+            r = str(d.get("output") or (d.get("error") or {}).get("message") or "")
+            out.append(self.more({"e": "step_done", "id": d.get("tool_id"), "ok": d.get("status") == "success", "out": short(r, 120)}, full=clip(r, tail=True)))
+        elif t == "error" and d.get("severity") != "error":
+            out.append({"e": "status", "text": short(d.get("message", ""), 80)})
+        elif t == "error":
+            self.error = d.get("message")
+        elif t == "result":
+            st = d.get("stats") or {}
+            self.tin, self.tout = self.tin + (st.get("input_tokens") or 0), self.tout + (st.get("output_tokens") or 0)
+            ok = d.get("status") == "success"
+            text = self.text if ok else (d.get("error") or {}).get("message") or getattr(self, "error", None) or self.text or "Gemini CLI failed"
+            out.append({"e": "done", "ok": ok, "text": text, "context": self.context, "window": None, "ms": st.get("duration_ms")})
+        return out
+
+    def _agy_tool(self, step: dict[str, Any]) -> list[dict[str, Any]]:
+        self.gem_open = False
+        info = step.get("tool_info") or {}
+        name, args = step.get("tool_name") or info.get("name") or "tool", info.get("parameters") or {}
+        args = {"command": args.get("CommandLine", "")} if name == "run_command" else args
+        title, detail = step_title("Bash" if name == "run_command" else name, args)
+        ident = f"agy-{step.get('step_index')}"
+        if step.get("state") == "ACTIVE":
+            return [self.more({"e": "step", "id": ident, "title": short(title, 80), "detail": short(detail or json.dumps(args)),
+                               "call": call("Bash" if name == "run_command" else name, args)}, input=clip(json.dumps(args)))]
+        if step.get("state") in ("DONE", "ERROR"):
+            result = str(info.get("output") or info.get("error") or "")
+            ok = step.get("state") == "DONE" and not info.get("error") and (name != "run_command" or "exited with code 0" in result.lower())
+            return [self.more({"e": "step_done", "id": ident, "ok": ok, "out": short(result, 120)}, full=clip(result, tail=True))]
+        return []
+
+    def agy(self, d):
+        event = d.get("event")
+        out: list[dict[str, Any]] = []
+        step = d.get("step_update") or {}
+        if event == "init":
+            self.gem_open = False
+        elif event == "step_update" and step.get("step_type") == "agent_response":
+            delta = step.get("text_delta") or ""
+            if delta:
+                if not self.gem_open:
+                    self.text, self.gem_open = "", True
+                    out.append({"e": "text_reset"})
+                self.text += delta
+                out.append({"e": "text", "delta": delta})
+            usage = step.get("usage") or {}
+            if usage:
+                self.context = usage.get("input_tokens", 0) + usage.get("cache_read_tokens", 0) or self.context
+                self.tin, self.tout = self.tin + usage.get("input_tokens", 0) + usage.get("cache_read_tokens", 0), self.tout + usage.get("output_tokens", 0)
+                out.append({"e": "usage", "context": self.context})
+        elif event == "step_update" and step.get("step_type") == "tool":
+            return self._agy_tool(step)
+        elif event == "result":
+            res = d.get("result") or {}
+            denied = res.get("denied_actions") or []
+            ok = res.get("status") == "SUCCESS" and not denied
+            reply = res.get("response") or self.text
+            duration = res.get("duration_seconds")
+            reason = res.get("error") or ("agy was denied permission for " + ", ".join(str(x.get("action") or "a tool") for x in denied) if denied else "")
+            out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",
+                        "context": self.context, "window": None, "ms": round(duration * 1000) if isinstance(duration, int | float) else None})
+        elif event == "error":
+            out.append({"e": "status", "text": short(str(d.get("message") or d.get("error") or "agy error"), 80)})
+        return out
+
+    def pi(self, d):
+        t = d.get("type")
+        out: list[dict[str, Any]] = []
+        m, ev = d.get("message") or {}, d.get("assistantMessageEvent") or {}
+        if t == "message_update" and ev.get("type") == "text_start":
+            out.append({"e": "text_reset"})
+        elif t == "message_update" and ev.get("type") == "text_delta":
+            out.append({"e": "text", "delta": ev.get("delta", "")})
+        elif t == "message_update" and ev.get("type") == "thinking_delta":
+            out.append({"e": "status", "text": "Thinking"})
+            out += self.think(ev.get("delta", ""))
+        elif t == "message_end" and m.get("role") == "assistant":
+            u = m.get("usage") or {}
+            self.context = u.get("input", 0) + u.get("cacheRead", 0) + u.get("cacheWrite", 0) or self.context
+            self.tin, self.tout = self.tin + u.get("input", 0) + u.get("cacheRead", 0) + u.get("cacheWrite", 0), self.tout + u.get("output", 0)
+            self.text = "".join(c.get("text", "") for c in m.get("content", []) if c.get("type") == "text") or self.text
+            if m.get("stopReason") in ("error", "aborted"):
+                self.error = m.get("errorMessage") or m["stopReason"]
+            out.append({"e": "usage", "context": self.context})
+        elif t == "tool_execution_start":
+            title, detail = step_title(d.get("toolName", "tool").capitalize(), d.get("args") or {})
+            out.append(self.more({"e": "step", "id": d.get("toolCallId"), "title": short(title, 80), "detail": short(detail)},
+                                 input=full_input(d.get("toolName", ""), d.get("args") or {})))
+        elif t == "tool_execution_end":
+            r = d.get("result")
+            r = " ".join(c.get("text", "") for c in r.get("content", []) if isinstance(c, dict)) if isinstance(r, dict) else str(r or "")
+            out.append(self.more({"e": "step_done", "id": d.get("toolCallId"), "ok": not d.get("isError"), "out": short(r, 120)}, full=clip(r, tail=True)))
+        elif t == "agent_end":
+            err = getattr(self, "error", None)
+            out.append({"e": "done", "ok": not err, "text": err or self.text, "context": self.context, "window": None, "ms": None})
+        return out
