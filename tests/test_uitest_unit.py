@@ -1107,6 +1107,34 @@ def test_find_session_pids_sees_a_root_past_an_inherited_terminal_width(tmp_path
         p.wait()
 
 
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_reap_spares_a_kept_tmux_server_and_its_shells(tmp_path):
+    """relaunch(keep_tmux=True), as a real quit: the reap after the app quits ends what names the session's root, but not
+    the tmux server (its first session's argv names the root) nor a pane's process under it that names the root too."""
+    root = tmp_path / "gl-uitest-keep-0000"
+    (root / "ws").mkdir(parents=True)
+    sock, sock_file = f"gl-uitest-unit-keep-{os.getpid()}", ""
+    app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(root)], start_new_session=True)
+    try:
+        subprocess.run(["tmux", "-f", "/dev/null", "-L", sock, "new-session", "-d", "-s", "shell", "-c", str(root / "ws"),
+                        sys.executable, "-c", "import time; time.sleep(60)", str(root)], check=True, capture_output=True)  # a pane naming the root
+        server = uitest._tmux_server_pid(sock)
+        sock_file = subprocess.run(["tmux", "-L", sock, "list-sessions", "-F", "#{socket_path}"], capture_output=True, text=True).stdout.split()[0]
+        assert server and server in uitest._find_session_pids(root), "the server names the root: an unspared reap ends it"
+        uitest._reap_session_processes(root, None, frozenset({server}))
+        app.wait(timeout=5)  # the app's leftover went with the reap (TimeoutExpired if not)
+        alive = subprocess.run(["tmux", "-L", sock, "list-panes", "-a", "-F", "#{pane_dead}"], capture_output=True, text=True)
+        assert alive.returncode == 0 and alive.stdout.split() == ["0"], ("the kept server or its shell went", alive)
+        uitest._reap_session_processes(root, None)
+        assert uitest._tmux_server_pid(sock) is None, "unspared, the reap ends the server"
+    finally:
+        app.kill()
+        app.wait()
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+        if sock_file:  # the unspared reap killed the server, which leaves its socket file
+            Path(sock_file).unlink(missing_ok=True)
+
+
 def test_dual_host_seed_writes_decisions_every_reader_can_open(tmp_path):
     """The dual-host fixture's grouped question is a whole decisions record: is_open, a later asked() and dismiss() read it
     without KeyError (a handwritten one lacked answer/closed/via), and it carries that home's workspace."""

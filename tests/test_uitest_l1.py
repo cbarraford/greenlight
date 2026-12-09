@@ -185,6 +185,33 @@ def own_floors(ui, a, b):
           " floor bar, ⌘⇧T and ⌘⇧G; the main window's floors and its Basement's pick (Auth) never move (issue 450)")
 
 
+def keyboard_floors(ui, a):
+    """⌘⇧T / ⌘⇧G as the keyboard sends them: NSApp.sendEvent to the key window, then the main menu, whose items act on
+    NSApp.keyWindow. In L1 a's floors they switch that window's alone; in the main window's, the main ones. --uitest never
+    makes the app active (no window is ever key), so this does, as a click on a window does on a desktop: run it last before
+    the relaunch, which makes the app an inactive one again."""
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: floors_seen(ui)["main"] == (True, True, False) and floors_seen(ui)[a] == (True, False), what=f"the main Center and L1 {a} up")
+    r = ui.action("activate", window=f"l1:{a}")
+    assert r["ok"], r
+    if not (r["active"] and r["key"]):
+        print(f"skip ⌘⇧T/⌘⇧G by the keyboard: macOS didn't make the app active (a locked screen?): {r}")  # UNPROVEN
+        return
+    was = floors_seen(ui)
+    for win, key, down in ((f"l1:{a}", "T", True), (f"l1:{a}:basement", "T", False), (f"l1:{a}", "T", True), (f"l1:{a}:basement", "G", False)):
+        r = ui.action("activate", window=win)
+        assert r["ok"] and r["key"], (win, r)
+        assert ui.action("keyEquivalent", key=key)["ok"]
+        settle(ui, {**was, a: (not down, down)}, f"⌘⇧{key} with {win} key: L1 {a}'s own floors, no other window moved")
+    for win, key, down in (("dashboard", "T", True), ("terminal", "T", False), ("dashboard", "T", True), ("terminal", "G", False)):
+        r = ui.action("activate", window=win)
+        assert r["ok"] and r["key"], (win, r)
+        assert ui.action("keyEquivalent", key=key)["ok"]
+        settle(ui, {**was, "main": (not down, not down, down)}, f"⌘⇧{key} with the main {win} key: the main floors, no L1 moved")
+    print(f"ok  ⌘⇧T / ⌘⇧G from the keyboard (the app active, each window key in turn): L1 {a}'s Center and Basement switch its own"
+          " floors, the main Center and Basement the main ones")
+
+
 def queue_to_basement(ui, a):
     """The Decision Queue's b on a waiting agent, by real clicks and keys: down to its own tmux session (the puck's resume, not
     a new tab) in the Basement of the Center it was pressed in, and up again to that Center: a second Center window (the main
@@ -682,6 +709,7 @@ def main():
         # 5. relaunch: every L1 window back with its projects; one on an unplugged monitor back on a screen
         for wid in extra:
             assert ui.action("close", window=f"l1:{wid}")["ok"]
+        keyboard_floors(ui, a)  # last before the relaunch: it makes the app active
         st = l1(ui)
         assert sorted(o["id"] for o in st["others"]) == sorted([a, b, c]) and sorted(x["id"] for x in st["saved"]) == sorted([a, b, c]), st
         r = ui.action("setFrame", window=f"l1:{a}", x=-30000, y=-30000, width=1000, height=700)
@@ -690,12 +718,21 @@ def main():
         assert ui.action("setFrame", window="dashboard", x=40, y=90, width=801, height=760)["ok"]
         kept = other(l1(ui), b)["frame"]
         a_base, b_base = other(l1(ui), a)["basement"], other(l1(ui), b)["basement"]
+        shells = "[...panes.values()].filter(p => !p.keep).map(p => p.session)"
+        a_sessions = ui.eval(f"l1:{a}:basement", shells)["result"]
         b_sessions = ui.eval(f"l1:{b}:basement", "[...panes.values()].map(p => p.session)")["result"]
-        assert b_base and b_sessions, (b_base, b_sessions)
+        assert b_base and b_sessions and a_sessions, (b_base, a_sessions, b_sessions)
         fix_auth = str(ui.root / "worktrees" / "fix-auth")
         assert a_base and ui.eval(f"l1:{a}:basement", f"tabs.some(t => t.ws === {json.dumps(fix_auth)})")["result"] is True
+        def born(s):  # a session's id and start: the same after a relaunch only if it lived through it, not made again by name
+            p = subprocess.run(["tmux", "-L", ui.tmux_socket, "display-message", "-p", "-t", "=" + s + ":", "#{session_id} #{session_created}"],
+                               capture_output=True, text=True, timeout=5)
+            return p.stdout.strip() if p.returncode == 0 else None
+        wait(lambda: all(born(s) for s in a_sessions + b_sessions), what="both L1 Basements' shells up before the relaunch")
+        was_born = {s: born(s) for s in a_sessions + b_sessions}
         print(f"    before relaunch: a's frame {other(l1(ui), a)['frame']}, screens {st['screens']}")
-        ui.relaunch()
+        ui.relaunch(keep_tmux=True)  # as a real quit, the Basements' shells live on in tmux
+        assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
         st = l1(ui)
         assert st["main"]["chat"]["paneWidth"] >= 400, ("relaunch restored a narrow main frame and squeezed chat", st["main"])
@@ -732,19 +769,16 @@ def main():
             return subprocess.run(["tmux", "-L", ui.tmux_socket, "has-session", "-t", "=" + s], capture_output=True).returncode == 0
         assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
         wait(lambda: floors_seen(ui)[a] == (False, True), what=f"L1 {a} down")
-        a_sessions = ui.eval(f"l1:{a}:basement", "[...panes.values()].filter(p => !p.keep).map(p => p.session)")["result"]
-        assert a_sessions, "L1 a's Basement has no shells"
-        wait(lambda: all(tmux_has(s) for s in a_sessions), timeout=20,  # reattached as it loads
-             what=f"its restored tabs' sessions {a_sessions} to be up again")
+        wait(lambda: sorted(ui.eval(f"l1:{a}:basement", shells).get("result") or []) == sorted(a_sessions),
+             what=f"L1 {a}'s Basement back on its shells {a_sessions}")
+        assert {s: born(s) for s in a_sessions} == {s: was_born[s] for s in a_sessions}, "its tabs made their shells again"
         assert ui.action("close", window=f"l1:{a}:basement")["ok"]
         wait(lambda: floors_seen(ui)[a] == (True, False), what=f"L1 {a}'s Basement's close button: up to L1 {a}")
         time.sleep(2)  # a kill (a bridge message or a tmux process) would land in that time
         assert a_base in terms(ui), ("the red button closed L1 a's Basement", terms(ui))
         assert all(tmux_has(s) for s in a_sessions), ("its shells went", [(s, tmux_has(s)) for s in a_sessions])
         assert other(l1(ui), b)["basement"] is None, "a relaunch made L1 b's Basement before a trip down"
-        for s in b_sessions:  # its layout's sessions, left running as a real quit leaves them (--uitest's quit ends its tmux server)
-            subprocess.run(["tmux", "-L", ui.tmux_socket, "new-session", "-d", "-s", s], check=True, capture_output=True)
-        assert all(tmux_has(s) for s in b_sessions), b_sessions
+        assert {s: born(s) for s in b_sessions} == {s: was_born[s] for s in b_sessions}, "L1 b's layout's shells went before its close"
         for wid in (a, b, c):
             assert ui.action("close", window=f"l1:{wid}")["ok"]
         wait(lambda: not any(tmux_has(s) for s in a_sessions + b_sessions), what="the closed L1s' Basements' shells to end (made or not)")

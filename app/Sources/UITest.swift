@@ -305,6 +305,19 @@ final class UITestServer {
         ["visible": w.isVisible, "x": Int(w.frame.minX), "y": Int(w.frame.minY), "width": Int(w.frame.width), "height": Int(w.frame.height),
          "fullScreen": w.styleMask.contains(.fullScreen), "onActiveSpace": w.isOnActiveSpace, "aux": w.collectionBehavior.contains(.fullScreenAuxiliary)]
     }
+    /// The app active over the others, a regular one: an accessory app is never made active, nor has a full-screen Space.
+    private func activateApp() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    /// A window by its uitest target name: dashboard, terminal, l1:<id>, l1:<id>:basement, terminal:<id>, else other.
+    static func name(_ w: NSWindow, _ app: App) -> String {
+        if w === app.window { return "dashboard" }
+        if w === app.termWindow { return "terminal" }
+        if let l = app.l1s.values.first(where: { $0.w === w }) { return "l1:\(l.id)" }
+        if let t = app.termWins.first(where: { $0.value === w })?.key { return app.basementOwner(t).map { "l1:\($0.id):basement" } ?? "terminal:\(t)" }
+        return "other"
+    }
     /// Every Greenlight Center window as the app holds it: its projects, title-bar chip, title, frame, and what's saved for a relaunch.
     static func l1State(_ app: App) -> [String: Any] {
         func frame(_ w: NSWindow) -> [Int] { [Int(w.frame.minX), Int(w.frame.minY), Int(w.frame.width), Int(w.frame.height)] }
@@ -410,8 +423,7 @@ final class UITestServer {
                         "terminal": UITestServer.winState(app.termWindow),
                         "settings": UITestServer.winState(app.settingsWindow),
                     ],
-                    "fsShare": app.fsShare.map { ["host": $0.host === app.window ? "dashboard" : $0.host === app.termWindow ? "terminal" : "other",
-                                                  "guest": $0.guest === app.window ? "dashboard" : $0.guest === app.termWindow ? "terminal" : "other"] } ?? [:],
+                    "fsShare": app.fsShare.map { ["host": UITestServer.name($0.host, app), "guest": UITestServer.name($0.guest, app)] } ?? [:],
                 ])
             }
 
@@ -725,8 +737,7 @@ final class UITestServer {
                 done(["ok": true])
             case "fullScreen":  // --window dashboard|terminal: its green button (Enter or Exit Full Screen)
                 guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
-                if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }  // an accessory app can't have a full-screen Space
-                NSApp.activate(ignoringOtherApps: true); win.toggleFullScreen(nil)
+                activateApp(); win.toggleFullScreen(nil)  // an accessory app can't have a full-screen Space
                 done(["ok": true])
             case "setFrame":  // --window l1:<id> --x --y --width --height: a frame as a monitor's layout left it
                 guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
@@ -738,6 +749,24 @@ final class UITestServer {
                 guard t.contains(":") || t == "dashboard", let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
+            case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)
+                guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
+                activateApp(); win.makeKeyAndOrderFront(nil)
+                func check(_ n: Int) {  // macOS may take a moment, or refuse (a locked screen): up to 3 s
+                    if NSApp.isActive && NSApp.keyWindow === win || n == 0 { return done(["ok": true, "active": NSApp.isActive, "key": NSApp.keyWindow === win]) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { check(n - 1) }
+                }
+                check(30)
+            case "keyEquivalent":  // --key t: ⌘T, --key T: ⌘⇧T, as the keyboard sends it: NSApp.sendEvent to the key window, then the main menu
+                guard let k = NSApp.keyWindow, let key = req["key"] as? String, let code = ["t": 17, "g": 5][key.lowercased()] else { return done(["ok": false, "error": "no key window or key"]) }
+                let flags: NSEvent.ModifierFlags = key == key.lowercased() ? .command : [.command, .shift]
+                func ev(_ type: NSEvent.EventType) -> NSEvent? {
+                    NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: k.windowNumber,
+                                     context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: UInt16(code))
+                }
+                guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
+                NSApp.sendEvent(down); NSApp.sendEvent(up)
+                done(["ok": true])
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
