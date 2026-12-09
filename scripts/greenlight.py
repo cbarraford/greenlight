@@ -984,11 +984,9 @@ def _follow_base(project, doc, stamp):
     if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
         return  # another base: the playbook awaits your approval, or a bundled file is gone
     base, refused = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
-    for k in same:
-        if k not in refused and stamp[k] != _part_hash(base, k):  # the base moved since the stamp
-            doc.setdefault("saved", {})[k], doc[k] = doc[k], base[k]  # saved: your file's own text of it
-            doc.setdefault("follows_base", []).append(k)
-    if doc.get("follows_base"):
+    if moved := [k for k in same if k not in refused and stamp[k] != _part_hash(base, k)]:  # the base moved since the stamp
+        doc["saved"] = {k: doc[k] for k in moved}  # your file's own text of each
+        doc.update({k: base[k] for k in moved}, follows_base=moved)
         doc["base"] = {"file": base["file"], "source": base["source"]}
 
 
