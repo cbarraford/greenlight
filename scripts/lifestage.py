@@ -381,7 +381,7 @@ def _place(r, nxt, ck):
     if step == "ci_green":
         if owner == "ci":
             return spot("verify", "pipeline-running", "ci", "others", do=f"Waiting for the pipeline on {ref} to finish.", why=why)
-        jobs = ", ".join(j["name"] for j in (mr.get("failed_jobs") or [])[:3])
+        jobs = ", ".join([n for j in (mr.get("failed_jobs") or []) if isinstance(n := j.get("name"), str) and n][:3])
         return spot("verify", "pipeline-green", "author", "agent", "Fix CI",
                     f"The pipeline failed on {ref}{f' ({jobs})' if jobs else ''}. Start an agent to find the first real error and fix it.", why)
     if step == "no_conflicts":

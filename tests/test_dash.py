@@ -1,14 +1,7 @@
 """uv run python test_dash.py: the state table and layout validation (the page trusts both)."""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")  # before greenlight: never the real ~/.greenlight, glab or usage APIs
-from unittest import mock
 import dash
-
-
-# Forge data may omit a failed job's optional URL; rendering its prompt must remain safe.
-with mock.patch.object(dash.greenlight, "lifecycle_doc", return_value={"rules": "", "checklist": ""}):
-    malformed_job_vals = dash.prompt_vals({"project": "acme/widgets", "mr": {"failed_jobs": [{"name": "lint", "stage": "test"}]}})
-assert malformed_job_vals["failed_jobs"] == "- lint (test): None"
 
 
 def row(owner="reviewers", step="approved", agent="done", action=""):
@@ -49,6 +42,7 @@ assert dash.menu(["  - 1. a list in a message", "  2. more", "────", "�
 import json
 import tempfile
 from pathlib import Path
+from unittest import mock
 with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "half typed", "tail": ["❯"]})), \
         mock.patch.object(dash.greenlight, "orca") as o:
     assert "unsent" in dash.answer("ws", "yes")["error"] and not o.called
@@ -759,6 +753,24 @@ mine = {**r, "next": {"owner": "greenlight", "step": "merge", "action": "merge",
 mv = dash.moves(mine)
 assert [m["kind"] for m in mv] == ["conflicts", "ci", "threads"] and mv[2]["n"] == 2, mv
 assert "- unit (test): https://ci/1/j" in mv[1]["prompt"] and "https://ci/1" in mv[1]["prompt"] and '- sam, a.py:3: "why?"\n- sam' in mv[2]["prompt"]
+# partial failed-job records (missing/None url, stage, or name): render cleanly without literal "None", KeyError, or null job names
+_partial_jobs = [
+    {"name": "lint", "stage": "test"},
+    {"name": "e2e", "stage": None, "url": "https://ci/1/e2e"},
+    {"stage": "build", "url": "https://ci/1/build"},
+    {"name": None, "stage": "deploy", "url": None},
+    {},
+]
+_pmv = dash.moves({**mine, "mr": {**mine["mr"], "failed_jobs": _partial_jobs}})
+assert _pmv[1]["jobs"] == ["lint", "e2e"], _pmv[1]
+assert "- lint (test)\n- e2e: https://ci/1/e2e\n- ? (build): https://ci/1/build\n- ? (deploy)" in _pmv[1]["prompt"] and "None" not in _pmv[1]["prompt"], _pmv[1]["prompt"]
+assert dash.prompt_vals({**mine, "mr": {**mine["mr"], "failed_jobs": [{}]}})["failed_jobs"] is None
+_plife = dash.lifestage.place({**mine, "next": {"owner": "agent", "step": "ci_green", "action": "fix CI"},
+                               "mr": {**mine["mr"], "failed_jobs": [{"stage": "build"}, {"name": None}, {"name": "lint"}, {"name": "e2e"}]}})
+assert "(lint, e2e)" in _plife["do"], _plife
+_plife_empty = dash.lifestage.place({**mine, "next": {"owner": "agent", "step": "ci_green", "action": "fix CI"},
+                                     "mr": {**mine["mr"], "failed_jobs": [{"stage": "build"}, {"name": None}]}})
+assert "The pipeline failed on !58." in _plife_empty["do"], _plife_empty
 _clean = {"conflicts": False, "pipeline": "success", "todo_threads": []}
 assert [m["kind"] for m in dash.moves({**mine, "mr": {**mine["mr"], "role": "review"}})] == ["conflicts", "ci", "threads"]  # a review's fixes too
 mv = dash.moves({**mine, "mr": {**mine["mr"], **_clean, "role": "review"}})
