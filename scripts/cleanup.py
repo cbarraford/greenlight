@@ -2,7 +2,7 @@
 """Delete Orca workspaces whose work has landed or been abandoned.
 
     cleanup.py scan [--json]      # list candidates + kept/skipped workspaces, change nothing
-    cleanup.py precheck           # Orca precheck: exit 0 = candidates exist (start the agent), 1 = skip
+    cleanup.py precheck           # Orca precheck: exit 0 = candidates exist (start the agent), 1 = skip, 2 = scan failed
     cleanup.py apply [--json]     # remove every candidate via `orca worktree rm` (the repo's approved
                                   # .greenlight.json teardown runs first: trust.py; a failed one only warns)
     cleanup.py apply --rescan     # the same, from the app's refresh (fired once its `greenlight.py scan` exits 0, not awaited);
@@ -627,7 +627,7 @@ def main():
         rows = scan()
     except Exception as e:
         print(f"scan failed: {e}", file=sys.stderr)
-        sys.exit(1 if a.cmd == "precheck" else 2)
+        sys.exit(2)
     cands = [r for r in rows if r["verdict"] == "candidate"]
 
     if a.cmd == "precheck":
