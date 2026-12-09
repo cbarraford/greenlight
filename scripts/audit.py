@@ -116,23 +116,44 @@ def _lf_lines_keepends(text):
     return re.findall(r"[^\n]*\n|[^\n]+", text or "")
 
 
+# The scrubber's marker: any PEM-ish label (digits, hyphens, lower case, tabs: ED25519, SM2, X-RSA), wider than
+# PRIVATE_KEY_OPEN_RE, since a removed line it misses goes to the model verbatim. Quotes, parens and "+" can't sit in a
+# label, so code that only names the marker's pieces (a regex, a substring test, a split string) never matches.
+_SCRUB_OPEN_RE = re.compile(r"-----BEGIN [A-Za-z0-9 \t_-]*PRIVATE KEY-----")
+_SCRUB_BLOCK_RE = re.compile(r"-----BEGIN (?P<label>[A-Za-z0-9 \t_-]*PRIVATE KEY)-----.*?-----END (?P=label)-----", re.S)
+_KEY_BODY_RE = re.compile(r"[A-Za-z0-9+/]{16,}")  # a base64 run: what a key body left beside a marker-ish line looks like
+
+
+def _marker_pieces(text):
+    return "-----BEGIN " in text and "PRIVATE KEY-----" in text
+
+
 def scrub_removed_private_keys(diff):
     """Mask PEM material on the old side without swallowing later changed lines or files."""
     if not re.search(r"(?m)^(?:diff --git |@@ )", diff or ""):
         return diff or ""
-    out, removed_key = [], False
+    out, removed_key, suspect = [], False, False
     for line in _lf_lines_keepends(diff):
         if line.startswith(("diff --git ", "@@ ")):
-            removed_key = False
+            removed_key = suspect = False
+        # A removed line naming the marker's pieces is code unless it, or the line after it, carries a key body
+        # (a marker split across string pieces); so is a body right after a one-line key. Refused, never sent.
+        if suspect and _KEY_BODY_RE.search(line[1:]):
+            raise ValueError("ambiguous removed private-key block: cannot safely audit")
+        suspect = False
         if line.startswith("-") and not line.startswith("--- "):
             old = line[1:].strip()
-            # Only a real BEGIN marker (indented, quoted or assigned alike) opens a key: code that merely
-            # names the marker's pieces (a regex, a substring test) is not one. A whole block on one line
-            # (escaped newlines) is redacted and opens nothing.
-            if PRIVATE_KEY_OPEN_RE.search(old):
-                removed_key = unclosed_private_key(old)
+            # Only a real BEGIN marker (indented, quoted or assigned alike) opens a key. A whole block on one
+            # line (escaped newlines) is redacted and opens nothing.
+            if _SCRUB_OPEN_RE.search(old):
+                removed_key = bool(_SCRUB_OPEN_RE.search(_SCRUB_BLOCK_RE.sub("", old)))
+                suspect = not removed_key
                 out.append("-[private key redacted]\n")
                 continue
+            if _marker_pieces(old) and not removed_key:
+                if _KEY_BODY_RE.search(old.split("PRIVATE KEY-----", 1)[1]):
+                    raise ValueError("ambiguous removed private-key block: cannot safely audit")
+                suspect = True
             if removed_key:
                 if ("-----END " in old and "PRIVATE KEY-----" in old or
                     re.fullmatch(r"[A-Za-z0-9+/=]{16,}", old) or

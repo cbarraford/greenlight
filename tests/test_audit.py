@@ -220,19 +220,29 @@ key_shapes = {
     "quoted": "@@ -1,3 +0,0 @@\n-  \"" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\",\n",
     "one_line": "@@ -1,2 +0,0 @@\n-{\"private_key\": \"" + pem_open + "\\n" + pem_body + "\\n" + pem_close + "\\n\",\n-  \"id\": 1}\n",
 }
+for label in ("ED25519", "SM2", "X-RSA", "rsa", "RSA\t", " "):  # PEM labels the shared pattern misses: the old check caught them
+    key_shapes["label " + repr(label)] = ("@@ -1,3 +0,0 @@\n------BEGIN " + label + " PRIVATE KEY-----\n-" + pem_body +
+                                          "\n------END " + label + " PRIVATE KEY-----\n")
 for shape, hunk in key_shapes.items():
     d = "diff --git a/k b/k\n" + hunk + tail
     s = audit.scrub_removed_private_keys(d)
     assert pem_body not in s and "PRIVATE KEY-----" not in s and "+x = 2" in s, (shape, s)
-    assert not audit.unclosed_private_key(s), shape
     r = audit.contracts({}, audit.MERGE_CHECKS, diff=d)
+    assert r["ok"] and "+x = 2" in repr(calls), (shape, r)  # the rest of the diff is audited
     assert pem_body not in repr(calls) and "PRIVATE KEY-----" not in repr(calls), shape
     calls.clear()
-# a one-line key split across string pieces with no END on the line stays refused, never sent half-scrubbed
-split_one_line = "diff --git a/k b/k\n@@ -1,2 +0,0 @@\n-KEY = (\"" + pem_open + "\\n\"\n-       \"" + pem_body + "\\n\")\n"
-try: audit.scrub_removed_private_keys(split_one_line)
-except ValueError as e: assert "ambiguous removed private-key block" in str(e)
-else: assert False, "a key body in a string piece after a removed marker must be refused"
+# a key the scrubber can't tell apart from code stays refused, never sent half-scrubbed: a marker split across string
+# pieces with the body in the next piece or on its own line, and base64 right after a one-line key
+refused = {
+    "split_one_line": "-KEY = (\"" + pem_open + "\\n\"\n-       \"" + pem_body + "\\n\")\n",
+    "split_plus": "-KEY = \"-----BEGIN \" + \"RSA PRIVATE KEY-----\"\n-" + pem_body + "\n",
+    "split_same_line": "-KEY = \"-----BEGIN \" + \"PRIVATE KEY-----\\n" + pem_body + "\"\n",
+    "after_one_line": "-k = '" + pem_open + "\\nAAAA\\n" + pem_close + "'\n-" + pem_body + "\n",
+}
+for shape, hunk in refused.items():
+    try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +0,0 @@\n" + hunk + tail)
+    except ValueError as e: assert "ambiguous removed private-key block" in str(e), shape
+    else: assert False, f"{shape}: a key body beside a removed marker must be refused"
 added_unclosed = "diff --git a/key.pem b/key.pem\n@@ -0,0 +1 @@\n+" + pem_open + "\n"
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=added_unclosed)
 assert not r["ok"] and "unclosed private-key marker" in r["error"] and not calls
