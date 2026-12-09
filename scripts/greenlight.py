@@ -891,8 +891,8 @@ def lifecycle_doc(project):
     tracks_base, tracks_src, follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``,
     and may set `Owner:` / `Phase:`. tracks_base: the parts that are their base's, not yours (all of a lifecycle that isn't your
     copy; of your copy, each still equal to its stamp), and tracks_src that base's kind (repo, bundled, default; "" for a copy
-    without a stamp). follows_base: those of them taken from its base ({file, source}) instead, because it changed since
-    (saved: your file's own text of each)."""
+    without a stamp); restamps: a save now stamps your copy over another base, so none of them follows. follows_base: those
+    of them taken from its base ({file, source}) instead, because it changed since (saved: your file's own text of each)."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
     if source != "yours":
@@ -909,6 +909,7 @@ def lifecycle_doc(project):
 # A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
 BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>\n]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
+REFUSABLE = ("stages", "options")  # the only parts lifecycle_md can refuse (_as_saved's stub)
 TIDY_ROUNDS = 20  # _as_saved: saves before a base must have settled (each nested Run:/Owner: token takes one)
 
 
@@ -997,20 +998,21 @@ def _follow_base(project, doc, stamp):
     them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
     your approval, a bundled file is gone, or this is another repo by the same name), all stays yours; so does a part of the
     base no save could write (_as_saved's refused: a step lifecycle_md refuses), so your copy still saves. doc["tracks_base"]:
-    the parts equal to the stamp, unless a save will re-stamp the copy over another base (_keeps_stamp)."""
+    the parts equal to the stamp; doc["restamps"]: the stamp's base is gone for good, so a save stamps the copy over another
+    (_keeps_stamp won't keep it)."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
     doc["tracks_base"] = same
     src = stamp.get("src", "")
     if src == "repo" and (not stamp.get("id") or (bid := _base_id(project, "repo")) != stamp["id"]):
-        if stamp.get("id") and bid:  # another repo by that name: a save re-stamps the copy, so nothing tracks this one
-            doc["tracks_base"] = []
-        return  # its playbook isn't even read (nor pinged about); one that can't be told apart still tracks
+        if stamp.get("id") and bid:  # another repo by that name (or the remote changed)
+            doc["restamps"] = True
+        return  # its playbook isn't even read (nor pinged about)
     found = _kind_base(project, src)
     if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
-        if src != "repo":  # a bundled file is gone: a save re-stamps the copy over what stands in
-            doc["tracks_base"] = []
-        return  # another base: the playbook awaits your approval (it still tracks), or a bundled file is gone
+        if src != "repo":  # a bundled file is gone
+            doc["restamps"] = True
+        return  # another base: the playbook awaits your approval (the stamp is kept), or a bundled file is gone
     base, refused = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
     if moved := [k for k in same if k not in refused and stamp[k] != _part_hash(base, k)]:  # the base moved since the stamp
         doc["saved"] = {k: doc[k] for k in moved}  # your file's own text of each

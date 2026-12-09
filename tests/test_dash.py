@@ -773,10 +773,25 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_d
     assert _g["rules"] == "P1" and _g["follows_base"] == ["rules"], _g  # the page shows the followed P1...
     _page, _loaded = _app(_g), _echo(_g)
     _gone[0] = True  # ...the bundled file is removed...
-    assert dash.settings("lifecycle-get", "lc", "")["tracks_base"] == []  # (a save re-stamps the copy: nothing tracks it)
+    assert dash.settings("lifecycle-get", "lc", "")["restamps"]  # (a save re-stamps the copy: none of it follows)
     dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 2.", "loaded": _loaded}))  # ...you save
     _g = dash.settings("lifecycle-get", "lc", "")
     assert (_g["rules"], _g["intro"]) == ("P1", "Mine 2."), _g
+    # the reverse: the page opened while the bundled file was gone, and it's back by the save: what you left alone follows
+    dash.settings("lifecycle-reset", "lc", "")
+    _gone[0] = False
+    _lb.write_text(_sv(["ci_green", "merge"], "P0"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
+    _gone[0] = True
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["restamps"] and "rules" in _g["tracks_base"], _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _gone[0] = False
+    _lb.write_text(_sv(["ci_green", "merge"], "P1"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 3.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["rules"], _g["intro"], _g["follows_base"]) == ("P1", "Mine 3.", ["rules"]), _g
 # a first save while the repo playbook the page showed awaits your re-approval (default.md stands in): the playbook's text
 # as the page showed it, never default.md's steps (stamped over default.md, as on main: what differs from it is yours)
 dash.settings("lifecycle-reset", "lc", "")
@@ -793,6 +808,23 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_p
     dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
     _g = dash.settings("lifecycle-get", "lc", "")
     assert (_keys(_g), _g["rules"], _g["intro"]) == (["ci_green", "deploy", "merge"], "Repo rule.", "Mine."), _g
+# a copy following its repo playbook, saved after the repo's id changed (another repo by that name, or a new remote): what
+# the page showed is written, not your file's older text under the new repo's stamp
+dash.settings("lifecycle-reset", "lc", "")
+_rid = ["rid1"]
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo")), \
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: _rid[0] if kind == "repo" else Path(f).name):
+    _pb.write_text(_sv(["ci_green", "merge"], "R1"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
+    _pb.write_text(_sv(["ci_green", "merge"], "R2"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "R2" and _g["follows_base"] == ["rules"], _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _rid[0] = "rid2"
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 2.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["rules"], _g["intro"]) == ("R2", "Mine 2."), _g
 dash.settings("lifecycle-reset", "lc", "")
 assert dash.settings("lifecycle-reset", "greenlight", "")["source"] == "bundled"
 assert dash.settings("lifecycle-get", "../x", "")["error"]

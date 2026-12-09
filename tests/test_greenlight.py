@@ -1081,7 +1081,7 @@ assert greenlight._forge_key("git" + _at + "gitlab.example.com:team/app") != gre
 assert {greenlight._forge_key(r) for r in ("https://alice" + _at + "srv/~/app", "https://srv/~/app", "git://srv/~/app")} == {"srv/~/app"}
 assert greenlight._forge_key("srv:/~/app") == greenlight._forge_key("Git+SSH://srv/~/app") == "@srv/app"  # git strips scp's / before ~
 assert greenlight._forge_key("ssh://alice" + _at + "srv:2222/~/app") == "alice@srv:2222/app"
-# ~bob over ssh is bob's home, whoever logs in (no login has a ~): never https's or git://'s ~bob userdir, nor bob's own login
+# ~bob over ssh is bob's home, whoever logs in (no login starts with ~): never https's or git://'s ~bob userdir, nor bob's own login
 assert {greenlight._forge_key(r) for r in ("srv:~bob/app", "alice" + _at + "srv:/~bob/app", "ssh://srv/~bob/app")} == {"~bob@srv/app"}
 assert len({greenlight._forge_key(r) for r in ("srv:~bob/app", "https://srv/~bob/app", "bob" + _at + "srv:app")}) == 3
 assert greenlight._forge_key("ssh://~bob" + _at + "srv/~/app") == greenlight._forge_key("~bob" + _at + "srv:app") == ""  # no such login

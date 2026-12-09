@@ -3857,12 +3857,13 @@ def settings(op, arg, stdin):
             loaded = data.pop("loaded", None)
             loaded = loaded if isinstance(loaded, dict) else {}
             unsent, kept = [k for k in ("checklist", "local_checks") if k not in data], []
-            if loaded and (cur := greenlight.lifecycle_doc(arg))["tracks_src"] == loaded.get("src"):
+            if loaded and (cur := greenlight.lifecycle_doc(arg))["tracks_src"] == loaded.get("src") and not cur.get("restamps"):
                 kept = [k for k in cur["tracks_base"] if k in data and k in loaded and data[k] == loaded[k]]
             try:
                 md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + kept)
             except ValueError:
-                if kept == (rest := [k for k in kept if k not in ("stages", "options")]):  # the only parts a save can refuse
+                rest = [k for k in kept if k not in greenlight.REFUSABLE]
+                if rest == kept:
                     raise
                 md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + rest)  # the base's steps can't be saved: as sent
             f.parent.mkdir(parents=True, exist_ok=True)
