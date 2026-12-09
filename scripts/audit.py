@@ -126,8 +126,11 @@ def scrub_removed_private_keys(diff):
             removed_key = False
         if line.startswith("-") and not line.startswith("--- "):
             old = line[1:].strip()
-            if "-----BEGIN " in old and "PRIVATE KEY-----" in old:
-                removed_key = True
+            # Only a real BEGIN marker (indented, quoted or assigned alike) opens a key: code that merely
+            # names the marker's pieces (a regex, a substring test) is not one. A whole block on one line
+            # (escaped newlines) is redacted and opens nothing.
+            if PRIVATE_KEY_OPEN_RE.search(old):
+                removed_key = unclosed_private_key(old)
                 out.append("-[private key redacted]\n")
                 continue
             if removed_key:

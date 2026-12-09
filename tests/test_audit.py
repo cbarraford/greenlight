@@ -202,6 +202,37 @@ encrypted_removed = ("diff --git a/key.pem b/key.pem\n@@ -5 +0,0 @@\n-" + pem_op
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=encrypted_removed)
 assert r["ok"] and pem_body not in repr(calls) and "@pytest.mark.skip" in repr(calls), r
 calls.clear()
+# code that only names the marker's pieces is not a key: removing it audits normally (PR 478's false refusal)
+mention = ("diff --git a/scripts/audit.py b/scripts/audit.py\n@@ -1,4 +1,1 @@\n"
+           "-            if \"-----BEGIN \" in old and \"PRIVATE KEY-----\" in old:\n"
+           "-    (re.compile(r\"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----\"), \"a private key\"),\n"
+           "-pem_open = \"-----BEGIN \" + \"PRIVATE KEY-----\"\n-                removed_key = True\n+pass\n")
+assert audit.scrub_removed_private_keys(mention) == mention
+r = audit.contracts({}, audit.MERGE_CHECKS, diff=mention)
+assert r["ok"] and "removed_key = True" in repr(calls), r
+calls.clear()
+# real removed keys stay redacted (or refused) however they're written
+pem_rsa_open, pem_rsa_close = "-----BEGIN RSA " + "PRIVATE KEY-----", "-----END RSA " + "PRIVATE KEY-----"
+tail = "diff --git a/b.py b/b.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+key_shapes = {
+    "yaml": "@@ -1,5 +0,0 @@\n-tls:\n-  key: |\n-    " + pem_rsa_open + "\n-    " + pem_body + "\n-    " + pem_rsa_close + "\n",
+    "assigned": "@@ -1,3 +0,0 @@\n-KEY = \"\"\"" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\"\"\"\n",
+    "quoted": "@@ -1,3 +0,0 @@\n-  \"" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\",\n",
+    "one_line": "@@ -1,2 +0,0 @@\n-{\"private_key\": \"" + pem_open + "\\n" + pem_body + "\\n" + pem_close + "\\n\",\n-  \"id\": 1}\n",
+}
+for shape, hunk in key_shapes.items():
+    d = "diff --git a/k b/k\n" + hunk + tail
+    s = audit.scrub_removed_private_keys(d)
+    assert pem_body not in s and "PRIVATE KEY-----" not in s and "+x = 2" in s, (shape, s)
+    assert not audit.unclosed_private_key(s), shape
+    r = audit.contracts({}, audit.MERGE_CHECKS, diff=d)
+    assert pem_body not in repr(calls) and "PRIVATE KEY-----" not in repr(calls), shape
+    calls.clear()
+# a one-line key split across string pieces with no END on the line stays refused, never sent half-scrubbed
+split_one_line = "diff --git a/k b/k\n@@ -1,2 +0,0 @@\n-KEY = (\"" + pem_open + "\\n\"\n-       \"" + pem_body + "\\n\")\n"
+try: audit.scrub_removed_private_keys(split_one_line)
+except ValueError as e: assert "ambiguous removed private-key block" in str(e)
+else: assert False, "a key body in a string piece after a removed marker must be refused"
 added_unclosed = "diff --git a/key.pem b/key.pem\n@@ -0,0 +1 @@\n+" + pem_open + "\n"
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=added_unclosed)
 assert not r["ok"] and "unclosed private-key marker" in r["error"] and not calls
