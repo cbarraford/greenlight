@@ -1230,10 +1230,10 @@ def verify_refresh_keys(ui1: uitest.UITestSession) -> None:
     names, a, b = two_tabbed(ui1)
     be_on(ui1, True, "up")
 
-    def refreshed() -> None:  # #main rebuilt, not just asked to be
-        ui1.eval("dashboard", "document.querySelectorAll('#main .cell').forEach(e => e.__old = 1)")
+    def refreshed() -> None:  # #main rebuilt, not just asked to be (unchanged cells are reused, the field wrap never is)
+        ui1.eval("dashboard", "document.querySelectorAll('#main .fieldwrap').forEach(e => e.__old = 1)")
         rescan(ui1)
-        ui1.wait_for("dashboard", "[...document.querySelectorAll('#main .cell')].some(e => !e.__old)", timeout=10)
+        ui1.wait_for("dashboard", "[...document.querySelectorAll('#main .fieldwrap')].some(e => !e.__old)", timeout=10)
         time.sleep(0.5)
 
     assert ui1.eval("dashboard", f"mc.ringPath({a!r})")["result"] is True
@@ -2003,8 +2003,9 @@ def verify_window_floor_bars(ui1: uitest.UITestSession) -> None:
 
 def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
     """The real App's queued and in-flight guards, each with a second request mid-flight: a trees fetch asked for while one
-    runs runs once after it (treesAgain), a hung one is killed after 60 s, going down refreshes a list over 5 s old, a
-    floor switch asked mid-ride runs when it lands (rideNext), and the floor action clears wantFloor."""
+    runs runs once after it (treesAgain), a hung one is killed after 60 s, going down refreshes a list whose stream went quiet
+    (no frame in 3 intervals) and is over 5 s old, a floor switch asked mid-ride runs when it lands (rideNext), and the floor
+    action clears wantFloor."""
     def trees() -> dict:
         return ui1.state()["trees"]
 
@@ -2045,10 +2046,10 @@ def verify_trees_and_ride_queues(ui1: uitest.UITestSession) -> None:
         time.sleep(1)
         assert trees()["asks"] == n, "going down refetched a fresh list"
         assert ui1.action("floor", to="center")["ok"]
-        assert ui1.action("ageTrees", secs=6)["ok"]
+        assert ui1.action("ageTrees", secs=16)["ok"]  # the stream quiet past its 3 intervals (15 s): a live one's list is current
         assert ui1.action("floor", to="basement")["ok"]
-        settle("going down refetches a list over 5 s old", lambda x: x["asks"] == n + 1)
-        print("ok  trees: going down refetches a list over 5 s old, not a fresher one")
+        settle("going down refetches a list whose stream went quiet", lambda x: x["asks"] == n + 1)
+        print("ok  trees: going down refetches a list whose stream went quiet, not a fresher one")
 
         # one feed (the stream is quiet while held: these frames are the only ones). A frame's basement is the sidebar, and a fetch
         # that started before it lands can't overwrite it, not even by failing
@@ -2158,20 +2159,22 @@ def verify_two_host_feed(ui: uitest.UITestSession) -> None:
     assert ui.action("ageTrees", secs=40, stream=False)["ok"]
     t = ui.state()["trees"]
     assert t["age"] >= 39 and t["freshAge"] < FRESH, f"the last fetch long ago, yet the sidebar isn't fresh from both hosts' frames: {t}"
-    n = t["asks"]
+    n, n_mac = t["asks"], t["macAsks"]
     print("ok  two hosts: fresh frames from both keep the tick's fetch away")
 
     assert ui.action("macStream", on=False)["ok"]
     settle("the Mac's stream is down", lambda x: not x["macStreaming"])
     assert ui.action("ageTrees", secs=40, stream="mac")["ok"]  # its last frame 40 s ago, as an outage that long leaves it
     t = ui.state()["trees"]
-    assert t["freshAge"] >= 39 or t["age"] < 2, f"the Mac's frame 40 s old, yet the sidebar counts as fresh: {t}"  # (or the tick fetched already)
-    t = settle("the Mac's stream down: the tick fetches again", lambda x: x["asks"] > n)
+    assert t["freshAge"] >= 39 or t["macAsks"] > n_mac, f"the Mac's frame 40 s old, yet the sidebar counts as fresh: {t}"  # (or the tick fetched the Mac's already)
+    t = settle("the Mac's stream down: the tick fetches the Mac's trees again", lambda x: x["macAsks"] > n_mac)
     assert t["streamAge"] < FRESH, f"the server's frames stopped too: {t}"
-    t = settle("the fetch freshens the sidebar, both hosts in it", lambda x: not x["inFlight"] and x["freshAge"] < FRESH and x["listOk"]
-               and x["hosts"] == sorted(names))
+    assert t["asks"] == n, f"the Mac's outage refetched the server's trees, whose stream is live: {t}"
+    # the Mac's fetch landed (the server's isn't fetched: inFlight stays false) and left a good list with both hosts in it
+    t = settle("the fetch freshens the sidebar, both hosts in it", lambda x: x["macAsks"] > n_mac and not x["macInFlight"]
+               and not x["inFlight"] and x["freshAge"] < FRESH and x["listOk"] and x["hosts"] == sorted(names))
     assert t["localStreamAge"] > 30 and t["streamAge"] < FRESH, f"the Mac's frames came back during the outage: {t}"
-    print("ok  two hosts: a Mac-stream outage brings the tick's fetch back while the server's frames keep coming")
+    print("ok  two hosts: a Mac-stream outage brings the tick's fetch of the Mac's trees back, the server's stays on its frames")
 
     assert ui.action("macStream", on=True)["ok"]
     settle("the Mac's stream recovers on its own", lambda x: x["macStreaming"] and x["localStreamAge"] < FRESH, 30)

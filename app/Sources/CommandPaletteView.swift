@@ -9,10 +9,10 @@ final class PaletteModel: ObservableObject {
         didSet { handleQueryChange() }
     }
     @Published var scope: PaletteScope = .all {
-        didSet { recompute() }
+        didSet { if !suppressRecompute { recompute() } }
     }
     @Published var actionsMode: Bool = false {
-        didSet { recompute() }
+        didSet { if !suppressRecompute { recompute() } }
     }
     @Published var selectedIndex: Int = 0
     @Published var ranked: [PaletteRankedItem] = []
@@ -20,23 +20,28 @@ final class PaletteModel: ObservableObject {
     @Published var focusTick: Int = 0
 
     var allItems: [PaletteItem] = [] {
-        didSet { recompute() }
+        didSet { if !suppressRecompute { recompute() } }
     }
 
     var onExecute: ((PaletteActionTarget) -> Void)?
     var onClose: (() -> Void)?
 
     private var suppressQuerySideEffect = false
+    private var suppressRecompute = false
+    /// Instrumentation counter for tests to verify `reset()` performs a single recompute pass.
+    private(set) var recomputeCount = 0
 
     func reset(items: [PaletteItem], actionsMode: Bool = false, showPreview: Bool = true) {
+        suppressRecompute = true
+        suppressQuerySideEffect = true
         self.allItems = items
         self.showPreview = showPreview
-        suppressQuerySideEffect = true
         self.query = ""
-        suppressQuerySideEffect = false
         self.scope = .all
         self.actionsMode = actionsMode
         self.selectedIndex = 0
+        suppressQuerySideEffect = false
+        suppressRecompute = false
         recompute()
         self.focusTick &+= 1
     }
@@ -171,9 +176,11 @@ final class PaletteModel: ObservableObject {
     }
 
     func recompute() {
+        recomputeCount += 1
         let raw = query
-        let compact = raw.lowercased().filter { !$0.isWhitespace }
-        let words = raw.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        let lowered = raw.lowercased()
+        let compact = lowered.filter { !$0.isWhitespace }
+        let words = lowered.split(whereSeparator: \.isWhitespace).map(String.init)
 
         let candidates: [PaletteItem]
         if actionsMode {
@@ -197,19 +204,19 @@ final class PaletteModel: ObservableObject {
                 continue
             }
 
-            let titleMatch = paletteFuzzy(compact, item.title)
-            let subMatch = titleMatch == nil ? paletteFuzzy(compact, "\(item.title) \(item.subtitle)") : nil
+            let titleMatch = paletteFuzzy(compact, item.titleLower, preLowered: true)
+            let subMatch = titleMatch == nil ? paletteFuzzy(compact, item.titleAndSubLower, preLowered: true) : nil
             let fuzzyScore: Double? = titleMatch.map { $0.score + 5.0 } ?? subMatch?.score
 
             var fieldScore: Double? = nil
             var via: String? = nil
-            if !words.isEmpty {
-                let joined = item.searchFields.map { $0.value.lowercased() }.joined(separator: " ")
+            if !words.isEmpty && !item.searchBlobLower.isEmpty {
+                let joined = item.searchBlobLower
                 if words.allSatisfy({ joined.contains($0) }),
-                   let firstIdx = item.searchFields.firstIndex(where: { $0.value.lowercased().contains(words[0]) }) {
+                   let firstIdx = item.searchFields.firstIndex(where: { $0.lower.contains(words[0]) }) {
                     let wordScore = words.reduce(0.0) { $0 + Double(4 * $1.count - 3) } - Double(firstIdx) / 100.0
                     let f = item.searchFields[firstIdx]
-                    let lower = f.value.lowercased()
+                    let lower = f.lower
                     let matchOffset = lower.range(of: words[0]).map { lower.distance(from: lower.startIndex, to: $0.lowerBound) } ?? 0
                     fieldScore = wordScore
                     via = "\(f.label): \(paletteSnippet(f.value, matchStart: matchOffset, matchLen: words[0].count))"
@@ -257,18 +264,26 @@ final class PaletteModel: ObservableObject {
     }
 
     private func groupSorted(_ list: [PaletteRankedItem]) -> [PaletteRankedItem] {
+        var buckets = [String: [PaletteRankedItem]]()
+        buckets.reserveCapacity(PaletteBuilder.groupOrder.count + 2)
+        for entry in list {
+            buckets[entry.item.group, default: []].append(entry)
+        }
         var result: [PaletteRankedItem] = []
-        var seen = Set<String>()
+        result.reserveCapacity(list.count)
         for g in PaletteBuilder.groupOrder {
-            var bucket = list.filter { $0.item.group == g }
+            guard var bucket = buckets.removeValue(forKey: g) else { continue }
             if g == "tab" && query.isEmpty {
                 bucket.sort { $0.item.recency > $1.item.recency }
             }
             result.append(contentsOf: bucket)
-            seen.insert(g)
         }
-        let extra = list.filter { !seen.contains($0.item.group) }
-        result.append(contentsOf: extra)
+        if !buckets.isEmpty {
+            let known = Set(PaletteBuilder.groupOrder)
+            for entry in list where !known.contains(entry.item.group) {
+                result.append(entry)
+            }
+        }
         return result
     }
 }
@@ -330,7 +345,7 @@ final class PalettePanel: NSPanel {
 
 struct CommandPaletteView: View {
     @ObservedObject var model: PaletteModel
-    @ObservedObject var core: Core
+    @ObservedObject var look: ChromeLook
     @FocusState private var searchFocused: Bool
 
     private var raisedBg: Color { Color(DS.Palette.bgRaised, dark: isDark) }
@@ -340,7 +355,7 @@ struct CommandPaletteView: View {
     private var hoverBg: Color { Color(DS.Palette.elementHover, dark: isDark) }
 
     var body: some View {
-        let _ = core.look
+        let _ = look.look
         let shape = RoundedRectangle(cornerRadius: DS.Radius.lg)
         VStack(spacing: 0) {
             inputBar
@@ -663,7 +678,7 @@ struct CommandPaletteView: View {
                     .font(ds(DS.TypeRole.label))
                     .foregroundColor(dim)
             } else if model.canRunDWIM {
-                Text("Press ↵ to run with Greenlight or ask \(core.name) (e.g. \"park the red ones\", \"hold #42\").")
+                Text("Press ↵ to run with Greenlight or ask \(look.name) (e.g. \"park the red ones\", \"hold #42\").")
                     .font(ds(DS.TypeRole.label))
                     .foregroundColor(dim)
                     .fixedSize(horizontal: false, vertical: true)

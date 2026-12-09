@@ -714,11 +714,17 @@ func canvasCall(_ st: Staged) -> (f: String, arg: Any)? {
 /// The idle board (#208): in place of "Listening", what needs you and what's being worked on, from the snapshot, with no model
 /// call. Each row an MR (or a workspace without one): its ref, what it is, how long since it moved, and one line of why.
 /// Nil when nothing needs you and nothing is being worked on: then the stage just listens.
+nonisolated(unsafe) private let stageIsoFmt = ISO8601DateFormatter()
+nonisolated(unsafe) private let stageIsoFracFmt: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+
 func idleBoard(_ pucks: [[String: Any]], now: Date = Date()) -> [String: Any]? {
-    let iso = ISO8601DateFormatter(), isoF = ISO8601DateFormatter(); isoF.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     func row(_ p: [String: Any]) -> [String: String] {
         let mr = p["mr"] as? [String: Any] ?? [:], life = p["life"] as? [String: Any] ?? [:]
-        let up = (mr["updated_at"] as? String).flatMap { isoF.date(from: $0) ?? iso.date(from: $0) }
+        let up = (mr["updated_at"] as? String).flatMap { stageIsoFracFmt.date(from: $0) ?? stageIsoFmt.date(from: $0) }
         let why = [life["do"], life["why"], p["why"], p["action"]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? ""
         let s = Int(now.timeIntervalSince(up ?? now)), age = up == nil ? "" : s < 3600 ? "\(max(1, s / 60))m" : s < 86400 ? "\(s / 3600)h" : "\(s / 86400)d"
         return ["ref": mr["ref"] as? String ?? (p["name"] as? String).map { String($0.split(separator: "/").last ?? "") } ?? "",

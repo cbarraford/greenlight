@@ -635,3 +635,17 @@ def test_doctor_flags_a_second_tmux_server_or_one_that_holds_the_socket_without_
         got = []
         diag._doctor_driver(lambda name, good, **kw: got.append({"check": name, "ok": good, **kw}), {})
         assert {"check": "tmux_servers", "ok": ok, "n": st["servers"]} in got, (st, got)
+
+
+def test_stat_key_sees_a_same_size_rewrite_within_one_mtime_tick(tmp_path):
+    f = tmp_path / "config.json"
+    f.write_text('{"cpu_warn_pct": 77.0}')
+    st = f.stat()
+    k1 = diag.stat_key(f, st)
+    f.write_text('{"cpu_warn_pct": 66.0}')  # same size; a coarse clock (Linux) gives it the same mtime
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert f.stat().st_size == st.st_size and f.stat().st_mtime_ns == st.st_mtime_ns
+    assert diag.stat_key(f, f.stat()) != k1
+    old = st.st_mtime_ns - 10_000_000_000  # settled (> 2 s old): the stat alone is the key, no read
+    os.utime(f, ns=(old, old))
+    assert diag.stat_key(f, f.stat())[3] == 0

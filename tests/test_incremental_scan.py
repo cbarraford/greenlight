@@ -576,10 +576,15 @@ for failed, pings in (({_pairs[0]: "not_found", _pairs[1]: "network"}, False), (
         greenlight._sync_forge_outage_pings(_pairs, failed)
     assert pinged.called == pings, (failed, pinged.call_args)
 # the full scan agrees with the ping: a 404 beside a network failure means GitLab answered, so per-row results, no raise
-with mock.patch.object(greenlight, "gl_all", side_effect=[greenlight._cmd_error("x: 404", tool="glab", msg_class="not_found", rc=1),
-                                                          greenlight._cmd_error("x: net", tool="glab", msg_class="network")]), \
+def _raise(e):
+    raise e
+
+
+_lists = {"gadgets": greenlight._cmd_error("x: 404", tool="glab", msg_class="not_found", rc=1),
+          "widgets": greenlight._cmd_error("x: net", tool="glab", msg_class="network")}
+with mock.patch.object(greenlight, "gl_all", side_effect=lambda path, *a, **kw: _raise(next(v for k, v in _lists.items() if k in path))), \
         mock.patch.object(greenlight, "ping"):
-    _failed = greenlight.list_projects(set(_pairs), notify=True)[4]  # sorted: gadgets lists first
+    _failed = greenlight.list_projects(set(_pairs), notify=True)[4]  # keyed by project: the two listings run in parallel
 assert _failed == {("gitlab", "acme/gadgets"): "not_found", ("gitlab", "acme/widgets"): "network"}, _failed
 # one repo failing alone with a "blip" for longer than stale_forge_max_secs stops showing old facts: an error row says so
 _prev = {"mr": {"iid": 1}, "next": {"step": "merge", "owner": "greenlight", "action": "merge"}}

@@ -16,8 +16,8 @@ final class UITestServer {
     /// nativeDrag's held press (hold: true): the page, and where the pointer is in its window.
     private var held: (web: WKWebView, at: NSPoint)?
     /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
-    /// macDown: the Mac's stream is out (macStream).
-    final class Trees { var asks = 0, ends = 0, hold = false, held: Process?, stream: Process?, macDown = false }
+    /// macDown: the Mac's stream is out (macStream); macAsks: the Mac's own `dash.py trees` fetches beside a server's (never held).
+    final class Trees { var asks = 0, ends = 0, hold = false, held: Process?, stream: Process?, macDown = false, macAsks = 0 }
     private let trees = Trees()
     /// treesHold's and macStream's stand-ins for ssh commands. treesHold holds the server's (on a Mac-only run, the Mac's are
     /// the server's): its stream a sleep, each `dash.py trees` counted and, while held, a sleep. macStream fails the Mac's stream.
@@ -25,6 +25,7 @@ final class UITestServer {
         sshOverride = { [trees] remote, h, _, _, onExit in
             let stream = remote.hasSuffix("dash.py stream 5 --trees")
             if isLocalHost(h) && !isLocalHost(host) {  // the Mac's side of a server's run (uitestOnServer)
+                if remote.hasSuffix("dash.py trees") { trees.macAsks += 1 }
                 return trees.macDown && stream ? UITestServer.stub("/usr/bin/false", [], onExit) : nil
             }
             if trees.hold, stream {
@@ -401,6 +402,7 @@ final class UITestServer {
                     "upstairs": app.upstairs,
                     "wantFloor": app.wantFloor ?? "", "pendingFloor": app.pendingFloor.keys.sorted(),  // an L1 Basement's floor its page hasn't had yet
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
+                              "macAsks": self.trees.macAsks, "macInFlight": app.localTreesProc != nil,
                               "age": Date().timeIntervalSince(app.treesAt), "freshAge": Date().timeIntervalSince(app.treesFreshAt),
                               "streamAge": Date().timeIntervalSince(app.streamTreesAt),
                               "localStreamAge": Date().timeIntervalSince(app.localStreamTreesAt),
@@ -609,13 +611,13 @@ final class UITestServer {
             case "treesEnd":  // the held fetch exits (a failure), as a dead link's would
                 trees.held?.terminate()
                 done(["ok": true])
-            case "pushTrees":  // a fetch asked for, as a tree op's refresh asks
+            case "pushTrees":  // a fetch asked for, as the sidebar's ↻ asks (a tree op's refresh pokes a live stream: wantTrees)
                 app.pushTrees()
                 done(["ok": true, "again": app.treesAgain])
             case "ageTrees":  // --secs N: the last fetch started, both streams' last frames landed and the bridges were last asked for
                 // metrics N s ago (the 5 s refresh going down, the 60 s hung-fetch kill, the 30 s metrics ask)
                 let at = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
-                app.treesAt = at; app.metricsAt = at
+                app.treesAt = at; app.localTreesAt = at; app.metricsAt = at
                 if req["stream"] as? String == "mac" { app.localStreamTreesAt = at }  // --stream mac: the Mac's frame only, the server's stays
                 else if req["stream"] as? Bool ?? true { app.streamTreesAt = at; app.localStreamTreesAt = at }  // --stream false: the frames' stay
                 done(["ok": true])
@@ -630,7 +632,10 @@ final class UITestServer {
             case "snapshots":  // --n N: the stream's last snapshot again, N times, through the real handler (dashFrame): the next N
                 // snapshots with nothing changed, landed now, not 5 s apart (Core.carryOn's "nothing happens over two more snapshots")
                 let server = app.serverSnapObj != nil
-                let line = (app.serverSnapObj ?? app.localSnapObj).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+                // as a legacy frame (no kind/seq/rev): a replay must not rewind the live stream's seq, or its next frame reads as a
+                // gap and the app restarts the stream (a 10 s hole a later poke_stream can fall into)
+                let replay = (app.serverSnapObj ?? app.localSnapObj).map { $0.filter { !["kind", "seq", "base_seq", "rev", "basement_rev"].contains($0.key) } }
+                let line = replay.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
                     .map { String(decoding: $0, as: UTF8.self) } ?? ""
                 for _ in 0..<(req["n"] as? Int ?? 1) { app.dashFrame(line, server: server) }
                 done(["ok": !line.isEmpty])

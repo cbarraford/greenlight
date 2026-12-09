@@ -34,8 +34,10 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -266,14 +268,42 @@ def classify(job_name, log):
 # ---- the ledger
 
 
+_CACHE_LOCK = threading.Lock()
+_OPTS_CACHE: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
+_DECISIONS_CACHE: tuple[tuple[str, int, int, int, int] | None, list[dict]] = (None, [])
+
+
+def clear_caches():
+    """Reset stat-keyed config/decisions caches (for tests)."""
+    global _OPTS_CACHE, _DECISIONS_CACHE
+    with _CACHE_LOCK:
+        _OPTS_CACHE = (None, {})
+        _DECISIONS_CACHE = (None, [])
+
+
 def opts():
+    global _OPTS_CACHE
+    cfg_path = STATE / "config.json"
     try:
-        conf = json.loads((STATE / "config.json").read_text()).get("ci_intel") or {}
+        st = cfg_path.stat()
+        key = (str(cfg_path), *diag.stat_key(cfg_path, st))
+    except OSError:
+        o_def: dict = dict(DEFAULTS)
+        o_def["retry_cap"] = max(1, min(2, int(o_def["retry_cap"])))
+        o_def["min_branches"] = max(2, int(o_def["min_branches"]))
+        return o_def
+    with _CACHE_LOCK:
+        if _OPTS_CACHE[0] == key:
+            return dict(_OPTS_CACHE[1])
+    try:
+        conf = json.loads(cfg_path.read_text()).get("ci_intel") or {}
     except (OSError, ValueError, AttributeError):
         conf = {}
-    o = DEFAULTS | {k: v for k, v in conf.items() if k in DEFAULTS and isinstance(v, (int, float))}
+    o: dict = DEFAULTS | {k: v for k, v in conf.items() if k in DEFAULTS and isinstance(v, int | float)}
     o["retry_cap"] = max(1, min(2, int(o["retry_cap"])))  # never unbounded, never zero (0 turns retries off: use max_fetch 0)
     o["min_branches"] = max(2, int(o["min_branches"]))
+    with _CACHE_LOCK:
+        _OPTS_CACHE = (key, dict(o))
     return o
 
 
@@ -423,10 +453,10 @@ def _log_file(project, jid):
     return LOGS / (hashlib.sha1(f"{project}|{jid}".encode()).hexdigest()[:16] + ".log")
 
 
-def _cache_log(project, jid, text):
+def _cache_log(project, jid, text, *, prune_old=True):
     LOGS.mkdir(parents=True, exist_ok=True, mode=0o700)
     f = _log_file(project, jid)
-    tmp = f.with_suffix(f".{os.getpid()}.tmp")
+    tmp = f.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(text)
@@ -435,29 +465,38 @@ def _cache_log(project, jid, text):
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    logs = sorted(LOGS.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in logs[MAX_LOGS:]:
-        old.unlink(missing_ok=True)
+    if prune_old:
+        _prune_log_cache()
+
+
+def _prune_log_cache():
+    with contextlib.suppress(OSError):
+        logs = sorted(LOGS.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in logs[MAX_LOGS:]:
+            old.unlink(missing_ok=True)
 
 
 class Budget:
     """Log fetches left this tick. A rate-limited (or auth) failure spends the rest: never an API burst."""
 
     def __init__(self, n):
+        self._lock = threading.Lock()
         self.left, self.used, self.stopped = int(n), 0, False
 
     def take(self):
-        if self.stopped or self.left <= 0:
-            return False
-        self.left -= 1
-        self.used += 1
-        return True
+        with self._lock:
+            if self.stopped or self.left <= 0:
+                return False
+            self.left -= 1
+            self.used += 1
+            return True
 
     def stop(self):
-        self.stopped, self.left = True, 0
+        with self._lock:
+            self.stopped, self.left = True, 0
 
 
-def fetch_log(forge, project, job, budget, run=None):
+def fetch_log(forge, project, job, budget, run=None, *, prune_old=True):
     """The job's log tail: cached by (project, job id), else fetched within the budget. None: not now."""
     _, jid = job_ref(job)
     cmd = fetch_cmd(forge, project, job)
@@ -481,20 +520,23 @@ def fetch_log(forge, project, job, budget, run=None):
                 budget.stop()
             return None
         d.update(outcome="fetched")
-    _cache_log(project, jid, text)
+    _cache_log(project, jid, text, prune_old=prune_old)
     return text
 
 
 # ---- the tick phase
 
 
-def _job_info(led, forge, project, job, budget, run, now):
+def _job_info(led, forge, project, job, budget, run, now, prefetched=None):
     """The cached or fresh classification of one failed job, or None when it can't be had this tick."""
     _, jid = job_ref(job)
     key = f"{project}|{jid}" if jid else None
     if key and (hit := led["jobs"].get(key)) and (s := led["sigs"].get(hit["sig"])):
         return {"sig": hit["sig"], **{k: s.get(k) for k in ("kind", "infra", "tests", "paths", "line", "job")}}
-    log = fetch_log(forge, project, job, budget, run)
+    if prefetched is not None and key in prefetched:
+        log = prefetched[key]
+    else:
+        log = fetch_log(forge, project, job, budget, run)
     if log is None:
         return None
     info = classify(job.get("name"), log)
@@ -520,14 +562,14 @@ def _base_branches(rows):
     return out
 
 
-def _observe_row(led, r, budget, o, run, now, base_names=()):
+def _observe_row(led, r, budget, o, run, now, base_names=(), prefetched=None):
     """Classify a red row's failed jobs into r["_ci"]."""
     mr, project, forge = r.get("mr") or {}, r.get("project") or "", r.get("forge") or "gitlab"
     sha, jobs = mr.get("sha") or "", []
     src = mr.get("source_branch") or r.get("branch")
     base = bool(src) and (src == r.get("_base_branch") or src in base_names)
     for job in (mr.get("failed_jobs") or [])[:JOBS_PER_ROW]:
-        info = _job_info(led, forge, project, job, budget, run, now)
+        info = _job_info(led, forge, project, job, budget, run, now, prefetched=prefetched)
         entry = {"name": job.get("name"), "stage": job.get("stage") or "", "url": job.get("url"), "id": job.get("id")}
         if info:
             record_failure(led, project, src, sha, info, base=base, now=now)
@@ -545,29 +587,77 @@ def _observe_row(led, r, budget, o, run, now, base_names=()):
     r["_ci"] = {"jobs": jobs, "sha": sha, "deferred_since": since}
 
 
+def _collect_uncached_jobs(rows, led_snap, limit):
+    """Collect up to `limit` unique uncached (key, forge, project, job) entries from red ci_green rows."""
+    to_fetch: list[tuple[str, str, str, dict]] = []
+    seen_keys: set[str] = set()
+    for r in rows:
+        mr, nxt = r.get("mr") or {}, r.get("next") or {}
+        if r.get("_stale_forge") or not (nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and mr.get("pipeline") == "failed"):
+            continue
+        project, forge = r.get("project") or "", r.get("forge") or "gitlab"
+        for job in (mr.get("failed_jobs") or [])[:JOBS_PER_ROW]:
+            _, jid = job_ref(job)
+            key = f"{project}|{jid}" if jid else None
+            if not key or key in seen_keys or not fetch_cmd(forge, project, job):
+                continue
+            seen_keys.add(key)
+            if ((hit := led_snap["jobs"].get(key)) and led_snap["sigs"].get(hit["sig"])) or _log_file(project, jid).exists():
+                continue
+            to_fetch.append((key, forge, project, job))
+            if len(to_fetch) >= limit:
+                return to_fetch
+    return to_fetch
+
+
+def _prefetch_logs(rows, led_snap, budget, run):
+    """Fetch uncached failed-job logs outside `locked()`: probe first job serially (honors rate-limit stop),
+    then fetch remaining within budget concurrently. Returns {f'{project}|{jid}': text_or_None}."""
+    to_fetch = _collect_uncached_jobs(rows, led_snap, budget.left)
+    if not to_fetch:
+        return {}
+    prefetched: dict[str, str | None] = {}
+    # Probe the first uncached job serially so a 429/auth error halts immediately with 1 call.
+    k0, f0, p0, j0 = to_fetch[0]
+    prefetched[k0] = fetch_log(f0, p0, j0, budget, run, prune_old=False)
+    rest = to_fetch[1:]
+    if rest and not budget.stopped and budget.left > 0:
+        if len(rest) == 1:
+            k1, f1, p1, j1 = rest[0]
+            prefetched[k1] = fetch_log(f1, p1, j1, budget, run, prune_old=False)
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(rest))) as ex:
+                results = list(ex.map(lambda t: (t[0], fetch_log(t[1], t[2], t[3], budget, run, prune_old=False)), rest))
+            prefetched.update(results)
+    _prune_log_cache()
+    return prefetched
+
+
 def phase(rows, cards=None, run=None, now=None):
     """orchestrate.py's `ci` phase: ledger updates and r["_ci"] on red ci_green rows. -> summary dict."""
     o, now = opts(), now or time.time()
     budget, flakes, red = Budget(o["max_fetch"]), 0, 0
     bases = _base_branches(rows)
-    with diag.span("ci_intel") as d, locked() as led:
-        for r in rows:
-            mr = r.get("mr") or {}
-            if mr.get("pipeline") == "success" and mr.get("sha") and r.get("project"):
-                flakes += len(record_pass(led, r["project"], mr["sha"], now))
-        for r in rows:
-            mr, nxt = r.get("mr") or {}, r.get("next") or {}
-            if r.get("_stale_forge"):  # its repo's listing failed this scan: no log fetches, no outage pings on it
-                continue
-            if nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and mr.get("pipeline") == "failed":
-                red += 1
-                _observe_row(led, r, budget, o, run, now, bases.get(r.get("project") or "", ()))
-        for r in rows:
-            for j in (r.get("_ci") or {}).get("jobs") or []:
-                if "sig" in j:
-                    j["outage"] = outage(led, r.get("project") or "", j["sig"], o, now)
-        groups = outage_groups(rows, o, now)
-        d.update(n=red, fetched=budget.used, flakes=flakes, outages=len(groups))
+    with diag.span("ci_intel") as d:
+        prefetched = _prefetch_logs(rows, load(), budget, run)
+        with locked() as led:
+            for r in rows:
+                mr = r.get("mr") or {}
+                if mr.get("pipeline") == "success" and mr.get("sha") and r.get("project"):
+                    flakes += len(record_pass(led, r["project"], mr["sha"], now))
+            for r in rows:
+                mr, nxt = r.get("mr") or {}, r.get("next") or {}
+                if r.get("_stale_forge"):  # its repo's listing failed this scan: no log fetches, no outage pings on it
+                    continue
+                if nxt.get("step") == "ci_green" and nxt.get("owner") == "agent" and mr.get("pipeline") == "failed":
+                    red += 1
+                    _observe_row(led, r, budget, o, run, now, bases.get(r.get("project") or "", ()), prefetched=prefetched)
+            for r in rows:
+                for j in (r.get("_ci") or {}).get("jobs") or []:
+                    if "sig" in j:
+                        j["outage"] = outage(led, r.get("project") or "", j["sig"], o, now)
+            groups = outage_groups(rows, o, now)
+            d.update(n=red, fetched=budget.used, flakes=flakes, outages=len(groups))
     for r in rows:
         _sync_card(r, cards)
     return {"red": red, "fetched": budget.used, "verified": flakes, "outages": sorted(groups), "rate_limited": budget.stopped}
@@ -708,19 +798,38 @@ def gate(r, card, o=None, now=None):
             "jobs": [{k: j.get(k) for k in ("name", "id", "url", "stage", "sig")} for j in jobs]}
 
 
-def overridden(key, now=None):
-    """The user answered the outage ping with "Dispatch agents anyway" (in the last day)."""
+def _load_decisions_cached():
+    global _DECISIONS_CACHE
     f = STATE / "decisions.jsonl"
-    cut = (now or time.time()) - 86400
+    try:
+        st = f.stat()
+    except OSError:
+        return []
+    key = (str(f), *diag.stat_key(f, st))
+    with _CACHE_LOCK:
+        if _DECISIONS_CACHE[0] == key:
+            return _DECISIONS_CACHE[1]
     try:
         lines = f.read_text().splitlines()
     except OSError:
-        return False
-    for line in reversed(lines):
+        return []
+    parsed: list[dict] = []
+    for line in lines:
         with contextlib.suppress(ValueError):
             d = json.loads(line)
-            if d.get("key") == key and (d.get("answered") or 0) >= cut:
-                return d.get("choice") == 1
+            if isinstance(d, dict):
+                parsed.append(d)
+    with _CACHE_LOCK:
+        _DECISIONS_CACHE = (key, parsed)
+    return parsed
+
+
+def overridden(key, now=None):
+    """The user answered the outage ping with "Dispatch agents anyway" (in the last day)."""
+    cut = (now or time.time()) - 86400
+    for d in reversed(_load_decisions_cached()):
+        if d.get("key") == key and (d.get("answered") or 0) >= cut:
+            return d.get("choice") == 1
     return False
 
 

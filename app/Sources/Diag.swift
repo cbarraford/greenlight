@@ -10,6 +10,50 @@ enum Diag {
     static let run = String(format: "%08x", UInt32.random(in: 0...UInt32.max))
     static let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
     static let q = DispatchQueue(label: "greenlight.diag")
+    /// Cached file handle state accessed strictly on serial `Diag.q`.
+    private final class WriterState {
+        var fd: Int32 = -1
+        var ino: UInt64 = 0
+        var size: Int = 0
+        var dirReady = false
+        func closeFD() {
+            if fd >= 0 { close(fd); fd = -1; ino = 0; size = 0 }
+        }
+        func ensureOpen(_ url: URL) -> Int32 {
+            let path = url.path
+            var st = stat()
+            if fd >= 0 {
+                if stat(path, &st) == 0 && st.st_ino == ino {
+                    return fd
+                }
+                closeFD()
+            }
+            if !dirReady {
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                dirReady = true
+            }
+            let opened = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+            guard opened >= 0 else { return -1 }
+            var fst = stat()
+            if fstat(opened, &fst) == 0 {
+                ino = fst.st_ino
+                size = Int(fst.st_size)
+            }
+            fd = opened
+            return opened
+        }
+        func rotateIfNeeded(_ url: URL) {
+            guard size > 5 << 20 else { return }
+            closeFD()
+            let fm = FileManager.default, path = url.path
+            for i in stride(from: 2, through: 1, by: -1) {
+                try? fm.removeItem(atPath: "\(path).\(i + 1)")
+                try? fm.moveItem(atPath: "\(path).\(i)", toPath: "\(path).\(i + 1)")
+            }
+            try? fm.moveItem(atPath: path, toPath: "\(path).1")
+        }
+    }
+    private static let writer = WriterState()
     static func event(_ kind: String, _ f: [String: Any] = [:]) {
         var e: [String: Any] = ["ts": (Date().timeIntervalSince1970 * 1000).rounded() / 1000, "v": v, "comp": "app", "run": run,
                                 "pid": Int(getpid()), "kind": kind]
@@ -25,16 +69,11 @@ enum Diag {
             guard JSONSerialization.isValidJSONObject(rec),
                   var d = try? JSONSerialization.data(withJSONObject: rec) else { return }
             d.append(10)
-            let fm = FileManager.default, path = url.path
-            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let n = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int, n > 5 << 20 {  // ponytail: size rotation, like diag.py
-                for i in stride(from: 2, through: 1, by: -1) { try? fm.removeItem(atPath: "\(path).\(i + 1)"); try? fm.moveItem(atPath: "\(path).\(i)", toPath: "\(path).\(i + 1)") }
-                try? fm.moveItem(atPath: path, toPath: "\(path).1")
-            }
-            let fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+            writer.rotateIfNeeded(url)
+            let fd = writer.ensureOpen(url)
             guard fd >= 0 else { return }
-            _ = d.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
-            close(fd)
+            let n = d.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            if n > 0 { writer.size += n }
         }
     }
     /// stderr's class (diag.py's names where they match), never its text.

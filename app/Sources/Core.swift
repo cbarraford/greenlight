@@ -52,7 +52,16 @@ final class Core: ObservableObject {
     /// This chat's context meter in UserDefaults: the main chat keeps the old keys, a second window's chat has its own.
     var meterKeys: (context: String, window: String) { session == 0 ? ("context", "window") : ("context-\(session)", "window-\(session)") }
     /// The host this Chief runs on: the default server (`host`), or `"local"` for a project that needs the Mac.
-    @Published var chatHost: String = host
+    @Published var chatHost: String = host { didSet { questionCache = nil } }
+    let chromeLook = ChromeLook()
+    private(set) var questionsRev = 0
+    private(set) var approvalsRev = 0
+    private var shownCache: [Msg]?
+    private var questionCache: [UUID: Question]?
+    private let persistQ = DispatchQueue(label: "greenlight.persist", qos: .utility)
+    private var transcriptSaveWork: DispatchWorkItem?
+    private var questionsSaveWork: DispatchWorkItem?
+    private var sentSaveWork: DispatchWorkItem?
     func chief(on h: String) -> String { chatCmdFor(session: session, on: h) }
     var chief: String { chief(on: chatHost) }
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
@@ -78,13 +87,79 @@ final class Core: ObservableObject {
     @Published var attached: [Attached] = []
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
-        didSet { saveTranscript() }
+        didSet {
+            shownCache = nil
+            questionCache = nil
+            saveTranscript()
+        }
     }
     /// The conversation without the transcript's greeting note: the chat's empty state says it (the chat and voice mode's transcript).
-    var shown: [Msg] { msgs.filter { !($0.role == .note && $0.text.hasPrefix("Ask me anything")) } }
-    private func saveTranscript() {  // ponytail: rewrites the whole file per message; capped at 300 so that stays cheap
-        try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(msgs.suffix(300).map(\.saved)).write(to: transcriptFile, options: .atomic)
+    var shown: [Msg] {
+        if let c = shownCache { return c }
+        let s = msgs.filter { !($0.role == .note && $0.text.hasPrefix("Ask me anything")) }
+        shownCache = s
+        return s
+    }
+    private func saveTranscript() {  // coalesced off-main write (sync under --unittest so tests read immediately)
+        let snapshot = msgs.suffix(300).map(\.saved)
+        let url = transcriptFile
+        if unittest {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            return
+        }
+        transcriptSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.transcriptSaveWork = nil
+            let latest = self.msgs.suffix(300).map(\.saved)
+            self.persistQ.async {
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? JSONEncoder().encode(latest).write(to: url, options: .atomic)
+            }
+        }
+        transcriptSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+    private func saveQuestions() {
+        let keep = (questions.filter { $0.answer == nil } + questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+        let url = questionsURL
+        if unittest {
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try? JSONEncoder().encode(keep).write(to: url, options: .atomic)
+            return
+        }
+        questionsSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.questionsSaveWork = nil
+            let latest = (self.questions.filter { $0.answer == nil } + self.questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+            self.persistQ.async {
+                try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+                try? JSONEncoder().encode(latest).write(to: url, options: .atomic)
+            }
+        }
+        questionsSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+    func flushPersistence() {
+        if let w = transcriptSaveWork {
+            w.cancel(); transcriptSaveWork = nil
+            let latest = msgs.suffix(300).map(\.saved)
+            try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? JSONEncoder().encode(latest).write(to: transcriptFile, options: .atomic)
+        }
+        if let w = questionsSaveWork {
+            w.cancel(); questionsSaveWork = nil
+            let latest = (questions.filter { $0.answer == nil } + questions.filter { $0.answer != nil }.suffix(20)).sorted { $0.ts < $1.ts }
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            try? JSONEncoder().encode(latest).write(to: questionsURL, options: .atomic)
+        }
+        if let w = sentSaveWork {
+            w.cancel(); sentSaveWork = nil
+            ud.set(try? JSONEncoder().encode(sent), forKey: "sent")
+        }
+        persistQ.sync {}
     }
     static let approvalTTL: TimeInterval = 3600  // matches chat.py APPROVAL_TTL
     /// A reply's choices still open in this chat, asked since you last did anything here: the chat is already asking you,
@@ -102,13 +177,13 @@ final class Core: ObservableObject {
                 o.decided = "expired_ttl"; changed = true
             }
         }
-        if changed { saveTranscript() }
+        if changed { approvalsRev &+= 1; saveTranscript() }
         return changed
     }
     private func expireApprovals(as reason: String = "expired", save: Bool = true, only: (Msg) -> Bool = { _ in true }) {
         var changed = false
         for o in msgs where o.decided == nil && !o.approvals.isEmpty && only(o) { o.decided = reason; changed = true }
-        if changed && save { saveTranscript() }
+        if changed { approvalsRev &+= 1; if save { saveTranscript() } }
     }
     @Published var run: Run?
     @Published var queue: [Queued] = []
@@ -197,7 +272,22 @@ final class Core: ObservableObject {
     @Published var input = "" { didSet { if !recalling { hp = -1 } } }  // typing over a recalled prompt makes it the draft
     // ponytail: newest first in UserDefaults, 500 kept; this Mac only
     @Published var sent = (try? JSONDecoder().decode([Sent].self, from: ud.data(forKey: "sent") ?? Data())) ?? [] {
-        didSet { ud.set(try? JSONEncoder().encode(sent), forKey: "sent") }
+        didSet {
+            if unittest { ud.set(try? JSONEncoder().encode(sent), forKey: "sent"); return }
+            sentSaveWork?.cancel()
+            let w = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.sentSaveWork = nil
+                let snapshot = self.sent
+                self.persistQ.async {
+                    if let d = try? JSONEncoder().encode(snapshot) {
+                        DispatchQueue.main.async { ud.set(d, forKey: "sent") }
+                    }
+                }
+            }
+            sentSaveWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+        }
     }
     @Published var hp = -1  // ↑ position in `sent`; -1 = the draft
     @Published var hq: String?  // the ⌃R query; nil = closed
@@ -399,7 +489,7 @@ final class Core: ObservableObject {
     func syncConnected() { connected = isLocalHost(chatHost) || serverConnected }
     @Published var unread = 0
     @Published var now = Date()
-    @Published var name = ud.string(forKey: "name") ?? "Greenlight" { didSet { ud.set(name, forKey: "name") } }
+    @Published var name = ud.string(forKey: "name") ?? "Greenlight" { didSet { ud.set(name, forKey: "name"); chromeLook.name = name } }
     @Published var editingName = false
     @Published var hint = ""  // hover text for the footer buttons; native tooltips are slow
     @Published var voiceTest = ""  // Settings' Test of the speaking voice: what happened
@@ -408,10 +498,10 @@ final class Core: ObservableObject {
     /// The menu's voice-shortcut prompt is up (Settings' Change… shows its own recorder): hover hints leave it alone until a key comes.
     var prompting: Bool { keying && hint == Core.keyPrompt }
     @Published var questions: [Question] = [] {  // init reads questionsURL
-        didSet {  // all waiting ones plus the last 20 answered
-            let keep = questions.filter { $0.answer == nil } + questions.filter { $0.answer != nil }.suffix(20)
-            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(keep.sorted { $0.ts < $1.ts }).write(to: questionsURL, options: .atomic)
+        didSet {
+            questionsRev &+= 1
+            questionCache = nil
+            saveQuestions()
         }
     }
     @Published var inboxOpen = false { didSet { if !inboxOpen { inboxConfirm = false } } }
@@ -475,7 +565,7 @@ final class Core: ObservableObject {
         v.onMode = { [weak self] in self?.vimMode = $0 }
         return v
     }()
-    @Published var look = 0  // bumped on any theme/font change so every view re-renders
+    @Published var look = 0 { didSet { chromeLook.look = look } }  // bumped on any theme/font change so every view re-renders
 
     func restyle(_ change: () -> Void) {
         change()
@@ -894,6 +984,7 @@ final class Core: ObservableObject {
         let keep = always ? live.flatMap { $0.always ?? [] } : []
         active()
         m.decided = keep.isEmpty ? "approved" : "always"
+        approvalsRev &+= 1
         let list = live.map { "`\($0.what)`" }.joined(separator: ", ")
         let shown = (keep.isEmpty ? "Approved: " : "Always allowed: ") + live.map(\.what).joined(separator: ", ")
         msgs.append(Msg(.you, shown))
@@ -913,6 +1004,7 @@ final class Core: ObservableObject {
         guard run == nil, clearingCount(on: h) == 0, m.decided == nil, !m.approvals.isEmpty else { return }
         active()
         m.decided = "denied"
+        approvalsRev &+= 1
         saveTranscript()
         if sameHost(h, chatHost) {
             keepDone(doneSince + ["Denied: " + m.approvals.map(\.what).joined(separator: ", ")])
@@ -926,12 +1018,29 @@ final class Core: ObservableObject {
     }
 
     /// The inbox question a chat reply asked: the same text, else (the question saved in other words) the newest reply offering the same choices.
+    /// Indexed per `msgs`/`questions` revision so `ChatView` renders in O(1) per message instead of O(M×Q).
     func question(for m: Msg) -> Question? {
         guard !m.options.isEmpty else { return nil }
-        let mh = m.host ?? chatHost
-        if let q = questions.last(where: { !$0.ping && $0.text == m.text && sameHost($0.host ?? chatHost, mh) }) { return q }
-        guard msgs.last(where: { !$0.options.isEmpty && sameHost($0.host ?? chatHost, mh) }) === m else { return nil }
-        return questions.last { !$0.ping && $0.options == m.options && sameHost($0.host ?? chatHost, mh) }
+        if let cache = questionCache { return cache[m.id] }
+        var map = [UUID: Question]()
+        let chatQs = questions.filter { !$0.ping }
+        if !chatQs.isEmpty {
+            var lastByHost = [String: Msg]()
+            for msg in msgs where !msg.options.isEmpty {
+                lastByHost[hostNorm(msg.host ?? chatHost)] = msg
+            }
+            for msg in msgs where !msg.options.isEmpty {
+                let mh = hostNorm(msg.host ?? chatHost)
+                if let q = chatQs.last(where: { $0.text == msg.text && hostNorm($0.host ?? chatHost) == mh }) {
+                    map[msg.id] = q
+                } else if lastByHost[mh] === msg,
+                          let q = chatQs.last(where: { $0.options == msg.options && hostNorm($0.host ?? chatHost) == mh }) {
+                    map[msg.id] = q
+                }
+            }
+        }
+        questionCache = map
+        return map[m.id]
     }
 
     /// Mic button / voice shortcut: start recording, or stop and transcribe into the input box (not sent).
@@ -1293,7 +1402,7 @@ final class Core: ObservableObject {
         tps = 0; outTok = 0
         log(.chief, name, .status, r.watch ? "watch: \(r.question)" : r.checkIn ? "check-in: \(r.question)" : "asked: \(r.question)")
         if !r.watch && !r.checkIn { voice.began(r) }
-        proc = ssh(remote, on: r.runHost, stdin: stdin, onLine: { [weak self] l in self?.event(l, r) }, onExit: { [weak self] code in
+        proc = ssh(remote, on: r.runHost, stdin: stdin, mux: false, onLine: { [weak self] l in self?.event(l, r) }, onExit: { [weak self] code in
             guard let self, self.run === r, !r.gotDone else { return }
             self.lost(r, code)
         })
@@ -1319,7 +1428,7 @@ final class Core: ObservableObject {
     /// and `send` streamed the same lines), so a refollow neither logs nor speaks anything twice.
     private func followTurn(_ r: Run, _ id: String) {
         r.seen = 0
-        proc = ssh("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, onLine: { [weak self] l in
+        proc = ssh("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, mux: false, onLine: { [weak self] l in
             guard Core.turnLine(l) != nil else { return }  // counted as event() counts them
             r.seen += 1
             guard r.seen > r.applied else { return }
@@ -1500,7 +1609,7 @@ final class Core: ObservableObject {
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
             if !m.approvals.contains(where: \.runnable) { m.decided = "blocked" }  // nothing to approve: it doesn't hold the queue
-            else if canApprove(m) { m.approvalsAt = Date() } else { m.decided = "expired_harness" }
+            else if canApprove(m) { m.approvalsAt = Date(); approvalsRev &+= 1 } else { m.decided = "expired_harness" }
         }
         expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })  // chat.py keeps the last turn's only per host
         m.failed = !ok
@@ -1568,7 +1677,7 @@ final class Core: ObservableObject {
     func tailOutbox(on h: String = host) {
         let n = seen(h), from = n < 0 ? "$(wc -l < \"$f\" | tr -d ' ')" : "\(n)", main = sameHost(h, host)
         let p = ssh("f=\(shellPath(hostPaths(for: h).home))/outbox.jsonl; touch \"$f\"; n=\(from); echo \"#start $n\"; tail -n +$((n+1)) -F \"$f\" 2>/dev/null",
-            on: h,
+            on: h, mux: false,
             onLine: { [weak self] l in self?.ping(l, from: h) },
             onExit: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 if main { self?.serverConnected = false; self?.syncConnected() }

@@ -196,6 +196,8 @@ def _git(path, *a, env=None):
 
 def worktree_tree(path):
     """The git tree of the worktree as it is on disk: HEAD plus every change, untracked files too (not ignored ones)."""
+    if not _git(path, "status", "--porcelain", "--untracked-files=normal"):
+        return _git(path, "rev-parse", "HEAD^{tree}")
     with tempfile.TemporaryDirectory() as d:
         env = os.environ | {"GIT_INDEX_FILE": os.path.join(d, "index")}
         _git(path, "read-tree", "HEAD", env=env)

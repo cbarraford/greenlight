@@ -460,11 +460,11 @@ def test_basement_run_clock_concurrent_flicker_launch_and_hygiene(tmp_path):
 
         # 3. Slow worktrees() loop (>5s) preserves a concurrent launch() written after now_ms was snapshotted
         now[0] = 1_700_000_040.0
-        # fake_git_info runs once for repos discovery (line 469) and once inside the worktree loop (line 511)
+        # fake_ext runs after now_ms is snapshotted (worktrees() now reuses git_info across repo discovery and rows)
         def slow_launch():
             now[0] = 1_700_000_047.0  # +7s (> 5s tolerance past poll's initial now_ms)
             ade_basement._note_run_start("mc-new:%9", 1_700_000_047_000)
-        mid_loop.extend([lambda: None, slow_launch])
+        mid_poll.append(slow_launch)
         ade_basement.worktrees()
         disk = json.loads(run_file.read_text())
         assert disk["mc-new:%9"] == {"start": 1_700_000_047_000, "active": 1_700_000_047_000, "state": "working"}
@@ -479,7 +479,7 @@ def test_basement_run_clock_concurrent_flicker_launch_and_hygiene(tmp_path):
         def concurrent_restart():
             now[0] = 1_700_000_052.0
             ade_basement._note_run_start(key, 1_700_000_052_000)
-        mid_loop.extend([lambda: None, concurrent_restart])
+        mid_poll.append(concurrent_restart)
         ade_basement.worktrees()
         assert json.loads(run_file.read_text())[key] == {
             "start": 1_700_000_052_000, "active": 1_700_000_052_000, "state": "working",

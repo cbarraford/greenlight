@@ -1,0 +1,595 @@
+"""Regression, concurrency, and cache-invalidation tests for orch-perf optimizations."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import time
+import types
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = os.environ | {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    ).stdout.strip()
+
+
+def _init_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "-b", "main")
+    (path / "a.txt").write_text("hello\n")
+    _git(path, "add", "a.txt")
+    _git(path, "commit", "-q", "-m", "init")
+    return path
+
+
+def test_ade_basement_show_terminals_repos_avoid_full_fleet_scan(gl_home, tmp_path, monkeypatch):
+    import ade
+    import ade_basement
+
+    repo = _init_repo(tmp_path / "repo")
+    wt = tmp_path / "wt-feat"
+    _git(repo, "worktree", "add", "-q", "-b", "feat/x", str(wt))
+
+    monkeypatch.setattr(ade, "get", lambda n=None: ade_basement)
+    monkeypatch.setattr(ade_basement, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ade_basement, "panes", lambda: [
+        {"handle": "%1", "session": "mc-11111111", "cwd": str(wt), "at": int(time.time()),
+         "cmd": "agy", "pid": 100, "title": "devbox"},
+    ])
+    monkeypatch.setattr(ade_basement, "_pane_agent_status", lambda p, owner=None, recs=None, now_ms=None: (
+        "agy", "done", False, False, False,
+    ))
+    monkeypatch.setattr(ade_basement.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(ade_basement, "worktrees", lambda: (_ for _ in ()).throw(AssertionError("worktrees() must not be called")))
+
+    res = ade.call("worktree", "show", "--worktree", f"id:{wt}")
+    shown = res["worktree"]
+    assert shown is not None
+    assert os.path.realpath(shown["path"]) == os.path.realpath(str(wt))
+    assert shown["branch"] == "refs/heads/feat/x"
+    assert len(shown["agents"]) == 1 and shown["agents"][0]["agentType"] == "agy"
+
+    # Missing / non-git path returns None without throwing
+    not_git = tmp_path / "plain-dir"
+    not_git.mkdir()
+    assert ade_basement.show(str(not_git)) is None
+    assert ade_basement.show(str(tmp_path / "does-not-exist")) is None
+
+    # terminals(paths=...) and repos() do NOT call worktrees()
+    terms = ade_basement.terminals(paths=[str(wt)])
+    assert len(terms) == 1
+    assert os.path.realpath(terms[0]["worktreeId"]) == os.path.realpath(str(wt))
+    repos = ade_basement.repos()
+    assert any(os.path.realpath(r["path"]) == os.path.realpath(str(repo)) for r in repos["repos"])
+
+    # cleanup.busy_terminals() through the native backend sees the same terminal, without a fleet worktrees() scan
+    import cleanup
+    monkeypatch.setattr(ade, "is_native", lambda: True)
+    busy, shells = cleanup.busy_terminals()
+    assert any(os.path.realpath(x) == os.path.realpath(str(wt)) for x in busy)
+    assert shells == set()
+
+    # Verify ade_common.git_info is not called twice for the same path in worktrees()
+    monkeypatch.undo()
+    monkeypatch.setattr(ade_basement, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ade_basement, "panes", lambda: [
+        {"handle": "%1", "session": "mc-11111111", "cwd": str(wt), "at": int(time.time()),
+         "cmd": "zsh", "pid": 100, "title": "zsh"},
+    ])
+    monkeypatch.setattr(ade_basement.external, "by_worktree_safe", lambda paths: {})
+    seen_git_info: list[str] = []
+    real_git_info = ade_basement.git_info
+
+    def _track_git_info(p):
+        seen_git_info.append(os.path.realpath(p))
+        return real_git_info(p)
+
+    monkeypatch.setattr(ade_basement, "git_info", _track_git_info)
+    wts = ade_basement.worktrees()
+    assert len(wts) == 2
+    assert seen_git_info.count(os.path.realpath(str(wt))) == 1
+
+
+def test_decisions_cache_invalidation_isolation_and_thread_safety(gl_home, monkeypatch):
+    import decisions
+
+    monkeypatch.setattr(decisions, "STATE", gl_home)
+    decisions.clear_cache()
+    assert decisions.load() == []
+
+    p = gl_home / "decisions.jsonl"
+    p.write_text(json.dumps({"key": "k1", "choice": 0, "ts": 100}) + "\n")
+    first = decisions.load()
+    assert len(first) == 1 and first[0]["key"] == "k1"
+    # Mutating returned dicts must not poison cache
+    first[0]["key"] = "mutated"
+    assert decisions.load()[0]["key"] == "k1"
+
+    # File update invalidates cache automatically
+    p.write_text(
+        json.dumps({"key": "k1", "choice": 0, "ts": 100}) + "\n"
+        + json.dumps({"key": "k2", "choice": 1, "ts": 200}) + "\n"
+    )
+    second = decisions.load()
+    assert [r["key"] for r in second] == ["k1", "k2"]
+
+    # Concurrent reads stay thread-safe
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(lambda _: decisions.load(), range(18)))
+    assert all(len(r) == 2 for r in results)
+
+
+def test_greenlight_caches_parallel_list_projects_gitlab_mr_details_and_batch_git(gl_home, tmp_path, monkeypatch):
+    import greenlight
+
+    greenlight.clear_caches()
+    # 1) stat-keyed verifications() & signoffs() invalidation
+    vf = gl_home / "verify.json"
+    vf.write_text(json.dumps({"p#1": {"verdict": "pass"}}))
+    assert greenlight.verifications()["p#1"]["verdict"] == "pass"
+    vf.write_text(json.dumps({"p#1": {"verdict": "fail"}, "p#2": {"verdict": "pass"}}))
+    assert greenlight.verifications()["p#1"]["verdict"] == "fail"
+
+    sf = gl_home / "signoffs.json"
+    sf.write_text(json.dumps({"s1": {"ok": True}}))
+    assert greenlight.signoffs()["s1"]["ok"] is True
+    sf.write_text(json.dumps({"s1": {"ok": False}, "s2": {"ok": True}}))
+    assert greenlight.signoffs()["s1"]["ok"] is False
+
+    # 2) scan_clock_id memoized
+    c1 = greenlight.scan_clock_id()
+    c2 = greenlight.scan_clock_id()
+    assert c1 == c2 and isinstance(c1, str) and len(c1) > 0
+
+    # 3) parallel list_projects deterministic order
+    def _fake_gl_all(url):
+        proj = url.split("projects/")[1].split("/")[0]
+        return [{"iid": 1, "source_branch": proj}]
+
+    monkeypatch.setattr(greenlight, "gl_all", _fake_gl_all)
+    pairs = [("gitlab", "org/b"), ("gitlab", "org/a"), ("gitlab", "org/c")]
+    open_by_branch, _closes, _milestones, by_iid, errs = greenlight.list_projects(pairs)
+    assert errs == {}
+    assert ("org/a", 1) in by_iid and ("org/b", 1) in by_iid and ("org/c", 1) in by_iid
+    assert open_by_branch[("org/a", "org%2Fa")] == 1
+
+    # 4) GitLab mr_details deduplicates pipelines/{id}/jobs (4 calls, not 5, on failed pipeline)
+    api_calls: list[str] = []
+
+    def _fake_gl(url):
+        api_calls.append(url)
+        if url.endswith("/merge_requests/5"):
+            return {"iid": 5, "state": "opened", "sha": "abc", "head_pipeline": {"id": 77, "status": "failed"}}
+        if url.endswith("/approvals"):
+            return {"approved_by": [], "approvals_left": 1}
+        return {}
+
+    def _fake_gl_all_det(url):
+        api_calls.append(url)
+        if "/pipelines/77/jobs" in url:
+            return [{"id": 10, "name": "lint", "stage": "test", "status": "failed", "web_url": "u", "allow_failure": False}]
+        return []
+
+    monkeypatch.setattr(greenlight, "gl", _fake_gl)
+    monkeypatch.setattr(greenlight, "gl_all", _fake_gl_all_det)
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda _p: {"stages": [{"done": "check=lint"}]})
+    det = greenlight.mr_details("org/app", 5)
+    assert len(det["_failed_jobs"]) == 1 and det["_failed_jobs"][0]["id"] == 10
+    assert len(det["_checks"]) == 1 and det["_checks"][0]["name"] == "lint"
+    assert not any("scope[]=failed" in u for u in api_calls)
+
+    # 5) Batched repo branch info matches unbatched lookup_branch / upstream_gone
+    origin = _init_repo(tmp_path / "origin")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    _git(clone, "checkout", "-q", "-b", "feat/batched")
+    _git(clone, "push", "-q", "-u", "origin", "feat/batched")
+    _git(clone, "checkout", "-q", "-b", "feat/gone")
+    _git(clone, "push", "-q", "-u", "origin", "feat/gone")
+    _git(clone, "push", "-q", "origin", "--delete", "feat/gone")
+    _git(clone, "fetch", "-q", "--prune", "origin")
+
+    r_batched = {"repo_id": "r1", "path": str(clone), "branch": "feat/batched", "_base_branch": "main"}
+    r_gone = {"repo_id": "r1", "path": str(clone), "branch": "feat/gone", "_base_branch": "main"}
+    batch = greenlight._batch_repo_branch_info([r_batched, r_gone])
+    greenlight._SCAN_BRANCH_INFO.by_repo = batch
+    try:
+        assert greenlight.lookup_branch(r_batched) == ("feat/batched", True)
+        assert greenlight.upstream_gone(r_batched) is False
+        assert greenlight.upstream_gone(r_gone) is True
+    finally:
+        greenlight._SCAN_BRANCH_INFO.by_repo = None
+
+
+def test_orchestrate_live_worktree_uses_targeted_show_fast_path(gl_home, monkeypatch):
+    import orchestrate
+
+    calls: list[tuple[str, ...]] = []
+
+    def _fake_orca(*args):
+        calls.append(args)
+        if args[:2] == ("worktree", "show"):
+            return {"worktree": {"id": "w1", "path": "/w/a", "agents": [{"state": "done", "agentType": "claude"}]}}
+        raise AssertionError(f"unexpected full-fleet call: {args}")
+
+    monkeypatch.setattr(orchestrate.greenlight, "orca", _fake_orca)
+    wt = orchestrate.live_worktree({"id": "w1", "path": "/w/a"})
+    assert wt is not None and wt["agents"][0]["agentType"] == "claude"
+    assert calls == [("worktree", "show", "--worktree", "id:w1")]
+
+    # Fallback to worktree ps when show omits agents or raises
+    calls.clear()
+
+    def _fallback_orca(*args):
+        calls.append(args)
+        if args[:2] == ("worktree", "show"):
+            return {"worktree": {"id": "w1", "path": "/w/a"}}  # no agents key -> fall back
+        if args[:2] == ("worktree", "ps"):
+            return {"worktrees": [{"worktreeId": "w1", "id": "w1", "path": "/w/a", "agents": [{"state": "working"}]}]}
+        return {}
+
+    monkeypatch.setattr(orchestrate.greenlight, "orca", _fallback_orca)
+    wt2 = orchestrate.live_worktree({"id": "w1", "path": "/w/a"})
+    assert wt2 is not None and wt2["agents"][0]["state"] == "working"
+    assert calls[0][:2] == ("worktree", "show") and calls[1][:2] == ("worktree", "ps")
+
+
+def test_cleanup_skips_main_only_repos_and_caches_turn_ms_and_gh_me(gl_home, tmp_path, monkeypatch):
+    import cleanup
+
+    cleanup.clear_caches()
+    # 1) _turn_ms stat-keyed cache invalidation
+    tr = tmp_path / "sess.jsonl"
+    tr.write_text(json.dumps({"timestamp": "2026-12-01T00:00:10Z"}) + "\n")
+    t1 = cleanup._turn_ms(tr)
+    assert cleanup._turn_ms(tr) == t1
+    tr.write_text(
+        json.dumps({"timestamp": "2026-12-01T00:00:10Z"}) + "\n"
+        + json.dumps({"timestamp": "2026-12-01T00:01:10Z"}) + "\n"
+    )
+    t2 = cleanup._turn_ms(tr)
+    assert t2 == t1 + 60_000
+
+    # 2) scan() skips Repo() for repos with only main worktree & skips repo list when all roots present
+    repo_calls: list[str] = []
+    orca_cmds: list[tuple[str, ...]] = []
+    wt1 = tmp_path / "wt1"
+    wt1.mkdir()
+
+    def _fake_orca(*args):
+        orca_cmds.append(args[:2])
+        if args[:2] == ("worktree", "list"):
+            return {"worktrees": [
+                {"id": "m1", "repoId": "r1", "path": str(tmp_path / "r1"), "isMainWorktree": True, "branch": "main"},
+                {"id": "m2", "repoId": "r2", "path": str(tmp_path / "r2"), "isMainWorktree": True, "branch": "main"},
+                {"id": "w1", "repoId": "r1", "path": str(wt1), "isMainWorktree": False, "branch": "feat"},
+            ]}
+        if args[:2] == ("terminal", "list"):
+            return {"terminals": []}
+        raise AssertionError(f"unexpected orca call: {args}")
+
+    real_repo_cls = cleanup.Repo
+    monkeypatch.setattr(cleanup, "orca", _fake_orca)
+    monkeypatch.setattr(cleanup, "Repo", lambda path: repo_calls.append(path) or mock.MagicMock(path=path, error=None))
+    monkeypatch.setattr(cleanup, "git", lambda *_a, **_kw: "deadbeef")
+    monkeypatch.setattr(cleanup, "evaluate", lambda w, _r, _b: ("keep", "main") if w.get("isMainWorktree") else ("keep", "open"))
+
+    rows = cleanup.scan()
+    assert len(rows) == 3
+    assert repo_calls == [str(tmp_path / "r1")]  # r2 had no non-main worktrees -> skipped!
+    assert ("repo", "list") not in orca_cmds
+
+    # 3) Thread-safe Repo._gh_me lookup issues `gh api user` only once across threads
+    gh_user_calls = 0
+    gh_lock = threading.Lock()
+
+    def _fake_run(cmd, **_kw):
+        nonlocal gh_user_calls
+        if cmd[:3] == ["gh", "api", "user"]:
+            with gh_lock:
+                gh_user_calls += 1
+            time.sleep(0.02)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": "me"}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([
+            {"number": 1, "state": "OPEN", "headRefOid": "abc", "headRefName": "b",
+             "author": {"login": "me"}, "latestReviews": [], "mergedAt": None, "baseRefName": "main"},
+        ]), "")
+
+    monkeypatch.setattr(cleanup, "run", _fake_run)
+    r = real_repo_cls.__new__(real_repo_cls)
+    r.host, r.project = "github.com", "o/r"
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(lambda _: r.mrs("b"), range(4)))
+    assert gh_user_calls == 1
+
+
+def test_session_reaper_skips_lsof_when_idle_and_proc_index_parity(gl_home, tmp_path, monkeypatch):
+    import ade_basement
+    import session_reaper as sr
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    log_dir = gl_home / "pane-logs"
+    log_dir.mkdir(parents=True)
+    now_ms = 1_800_000_000_000.0
+    now_s = int(now_ms / 1000)
+
+    # Fresh active pane -> fails age check -> listening_pids() MUST NOT be called!
+    (log_dir / "mc-11111111.jsonl").write_text(json.dumps({"ts": int(now_ms - 60_000), "d": "working\n"}) + "\n")
+    pane = {
+        "handle": "%1", "session": "mc-11111111", "cwd": str(ws), "title": "devbox",
+        "at": now_s - 5, "cmd": "agy", "pid": 100, "attached": 0, "windows": 1, "panes": 1, "dead": 0, "created": now_s - 120,
+    }
+    procs = {
+        100: {"ppid": 1, "sid": 100, "tty": "ttys001", "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
+        101: {"ppid": 100, "sid": 100, "tty": "ttys001", "state": "Sl+", "comm": "agy", "argv": ["agy"]},
+    }
+    lsof_calls = 0
+
+    def _fail_lsof():
+        nonlocal lsof_calls
+        lsof_calls += 1
+        return set()
+
+    monkeypatch.setattr(sr, "list_panes", lambda: [pane])
+    monkeypatch.setattr(sr, "_workspace_paths", lambda _ps: [str(ws)])
+    monkeypatch.setattr(sr, "read_procs", lambda: procs)
+    monkeypatch.setattr(sr, "listening_pids", _fail_lsof)
+    monkeypatch.setattr(sr, "_last_turn_ms", lambda _p: now_ms - 60_000)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: ">")
+
+    rows = sr.scan(now_ms=now_ms, log_dir=log_dir)
+    assert len(rows) == 1 and rows[0]["verdict"] == "keep"
+    assert lsof_calls == 0
+
+    # _LazyListeners calls listening_pids() at most once concurrently
+    lazy = sr._LazyListeners()
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        vals = list(ex.map(lambda _: lazy.get(), range(8)))
+    assert lsof_calls == 1 and all(v == set() for v in vals)
+
+    # _ProcIndex parity with unindexed helpers (including reparented peer & zombie)
+    rich_procs = {
+        100: {"ppid": 1, "sid": 100, "tty": "ttys009", "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
+        101: {"ppid": 100, "sid": 100, "tty": "ttys009", "state": "Sl+", "comm": "agy", "argv": ["agy"]},
+        102: {"ppid": 101, "sid": 100, "tty": "ttys009", "state": "Z", "comm": "sh", "argv": ["sh"]},
+        999: {"ppid": 1, "sid": 100, "tty": "ttys009", "state": "S", "comm": "node", "argv": ["node", "srv.js"]},
+        200: {"ppid": 1, "sid": 200, "tty": "ttys010", "state": "Ss", "comm": "zsh", "argv": ["zsh"]},
+    }
+    idx = sr._ProcIndex(rich_procs)
+    assert sr._infer_agent_kind(100, rich_procs) == sr._infer_agent_kind(100, rich_procs, proc_idx=idx) == "agy"
+    assert sr._is_bare_shell_only(200, rich_procs) == sr._is_bare_shell_only(200, rich_procs, proc_idx=idx) is True
+    assert sr._is_bare_shell_only(100, rich_procs) == sr._is_bare_shell_only(100, rich_procs, proc_idx=idx) is False
+    assert sr.has_background_tasks(100, "agy", procs=rich_procs, listeners=set()) == sr.has_background_tasks(
+        100, "agy", procs=rich_procs, listeners=set(), proc_idx=idx
+    )
+
+
+def test_ci_intel_prefetch_outside_lock_and_cache_invalidation(gl_home, monkeypatch):
+    import fcntl
+    import ci_intel
+
+    monkeypatch.setattr(ci_intel, "STATE", gl_home)
+    monkeypatch.setattr(ci_intel, "LEDGER", gl_home / "ci_intel.json")
+    monkeypatch.setattr(ci_intel, "LOGS", gl_home / "ci_intel" / "logs")
+    ci_intel.clear_caches()
+
+    # Verify lock is NOT held during network fetch callbacks!
+    lock_free_during_fetch: list[bool] = []
+    threads_seen: set[int] = set()
+
+    def _run(cmd, timeout=60, tries=2):
+        threads_seen.add(threading.get_ident())
+        lock_file = gl_home / ".ci_intel.lock"
+        if lock_file.exists():
+            with open(lock_file, "w") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_free_during_fetch.append(True)
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    lock_free_during_fetch.append(False)
+        else:
+            lock_free_during_fetch.append(True)
+        time.sleep(0.02)
+        return "ERROR: OOMKilled\n"
+
+    rows = [
+        {"id": f"w{i}", "name": f"w{i}", "branch": f"b{i}", "project": "o/r", "forge": "gitlab",
+         "next": {"step": "ci_green", "owner": "agent"},
+         "mr": {"sha": f"{i:012d}", "pipeline": "failed",
+                "failed_jobs": [{"id": 100 + i, "name": "test", "stage": "test", "url": f"u{i}"}]}}
+        for i in range(4)
+    ]
+    res = ci_intel.phase(rows, run=_run)
+    assert res["fetched"] == 4
+    assert lock_free_during_fetch and all(lock_free_during_fetch)
+
+    # overridden() invalidates cache when decisions.jsonl changes
+    df = gl_home / "decisions.jsonl"
+    assert ci_intel.overridden("@ci-outage:abc", now=1000) is False
+    df.write_text(json.dumps({"key": "@ci-outage:abc", "answered": 950, "choice": 1}) + "\n")
+    assert ci_intel.overridden("@ci-outage:abc", now=1000) is True
+
+
+def test_host_metrics_conflict_radar_lifestage_local_gates_harness_dwim(gl_home, tmp_path, monkeypatch):
+    import conflict_radar
+    import dwim
+    import harness
+    import harness_limits
+    import host_metrics
+    import lifestage
+    import local_gates
+
+    # 1) host_metrics thread-safe cache & threshold invalidation
+    host_metrics.clear_cache()
+    cfg = gl_home / "config.json"
+    cfg.write_text(json.dumps({"host_metrics": {"cpu_warn_pct": 77.0}}))
+    assert host_metrics.load_thresholds()["cpu_warn_pct"] == 77.0
+    cfg.write_text(json.dumps({"host_metrics": {"cpu_warn_pct": 66.0}}))
+    assert host_metrics.load_thresholds()["cpu_warn_pct"] == 66.0
+    monkeypatch.setattr(host_metrics, "_collect_cpu", lambda s, n, t: {"pct": 10.0, "load1": 0.5, "cores": 4, "level": "ok"})
+    monkeypatch.setattr(host_metrics, "_collect_mem_swap", lambda s, t: ({"used_gb": 4.0, "total_gb": 16.0, "pct": 25.0, "level": "ok"}, None))
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        samples = list(ex.map(lambda _: host_metrics.collect(), range(8)))
+    assert all(s["level"] == "ok" for s in samples)
+
+    # 2) conflict_radar caches base_ref per (repo_key, target)
+    repo = _init_repo(tmp_path / "cr-repo")
+    wt1 = tmp_path / "cr-wt1"
+    wt2 = tmp_path / "cr-wt2"
+    _git(repo, "worktree", "add", "-q", "-b", "f1", str(wt1))
+    _git(repo, "worktree", "add", "-q", "-b", "f2", str(wt2))
+    (wt1 / "a.txt").write_text("from f1\n")
+    (wt2 / "a.txt").write_text("from f2\n")
+    base_calls = 0
+
+    def _counting_base_ref(p, mr):
+        nonlocal base_calls
+        base_calls += 1
+        return "main"
+
+    monkeypatch.setattr(conflict_radar.ws_state, "base_ref", _counting_base_ref)
+    cr_rows = [
+        {"id": "1", "name": "f1", "repo_id": "r1", "branch": "f1", "path": str(wt1), "next": {"owner": "agent", "step": "ci_green"}, "mr": {"iid": 1, "target_branch": "main"}},
+        {"id": "2", "name": "f2", "repo_id": "r1", "branch": "f2", "path": str(wt2), "next": {"owner": "agent", "step": "ci_green"}, "mr": {"iid": 2, "target_branch": "main"}},
+    ]
+    found = conflict_radar.radar(cr_rows)
+    assert "1" in found and "2" in found
+    assert base_calls == 1  # cached across sibling worktrees!
+
+    # 3) lifestage.worktree_tree & local_gates.tracked_tree clean fast path vs dirty fallback
+    clean_repo = _init_repo(tmp_path / "clean-repo")
+    head_tree = _git(clean_repo, "rev-parse", "HEAD^{tree}")
+    assert lifestage.worktree_tree(clean_repo) == head_tree
+    assert local_gates.tracked_tree(clean_repo) == head_tree
+    (clean_repo / "a.txt").write_text("dirty\n")
+    assert lifestage.worktree_tree(clean_repo) != head_tree
+    assert local_gates.tracked_tree(clean_repo) != head_tree
+
+    # 4) harness_limits & harness stat-keyed cache invalidation
+    harness.clear_caches()
+    harness_limits.record_limit("claude", now=1000.0)
+    assert harness_limits.is_capped("claude", now=1050.0) == "cooldown"
+    harness_limits.clear_limit("claude")
+    assert harness_limits.is_capped("claude", now=1050.0) is None
+    codex_dir = tmp_path / "codex-home"
+    codex_dir.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+    (codex_dir / "models_cache.json").write_text(json.dumps({"models": [{"slug": "m1"}]}))
+    assert [m["slug"] for m in harness._codex_cache()] == ["m1"]
+    (codex_dir / "models_cache.json").write_text(json.dumps({"models": [{"slug": "m1"}, {"slug": "m2"}]}))
+    assert [m["slug"] for m in harness._codex_cache()] == ["m1", "m2"]
+
+    # 5) dwim lazy pool + single snapshot() across multi-action apply()
+    snap_calls = 0
+    goals = {"id1": "First", "id2": "Second"}
+
+    def _snap():
+        nonlocal snap_calls
+        snap_calls += 1
+        return {"pucks": [
+            {"name": "w1", "path": "/p1", "mr": {"ref": "#1"}},
+            {"name": "w2", "path": "/p2", "mr": {"ref": "#2"}},
+        ]}
+
+    fake_dash = types.SimpleNamespace(
+        live_agents=lambda: {
+            "id1": ({"worktreeId": "id1", "displayName": "w1", "path": "/p1", "comment": goals["id1"]}, {}),
+            "id2": ({"worktreeId": "id2", "displayName": "w2", "path": "/p2", "comment": goals["id2"]}, {}),
+        },
+        snapshot=_snap,
+        run=mock.Mock(return_value={"ok": True}),
+    )
+    import sys
+    import greenlight
+
+    monkeypatch.setitem(sys.modules, "dash", fake_dash)
+    monkeypatch.setattr(dwim, "STATE", gl_home)
+    monkeypatch.setattr(dwim, "DWIM", gl_home / "dwim")
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **_kw: {})
+    out = dwim.apply({
+        "text": "hold w1 and w2",
+        "actions": [
+            {"verb": "hold", "ws": "w1", "path": "/p1", "ref": "#1"},
+            {"verb": "hold", "ws": "w2", "path": "/p2", "ref": "#2"},
+        ],
+    })
+    assert out["ok"] and len(out["done"]) == 2
+    assert snap_calls == 1
+
+
+def test_review_regressions_nested_worktree_trust_prompts_and_batch_mock(gl_home, tmp_path, monkeypatch):
+    import ade
+    import ade_basement
+    import cleanup
+    import greenlight
+    import orchestrate
+    import trust
+
+    # 1) Nested worktree inside parent checkout: parent's terminals/busy check MUST NOT hijack nested pane
+    parent = _init_repo(tmp_path / "parent-repo")
+    nested = parent / "nested-wt"
+    _git(parent, "worktree", "add", "-q", "-b", "feat/nested", str(nested))
+    now_s = int(time.time())
+    monkeypatch.setattr(ade, "is_native", lambda: True)
+    monkeypatch.setattr(ade_basement, "saved", lambda: [str(parent)])
+    monkeypatch.setattr(ade_basement, "panes", lambda: [
+        {"handle": "%9", "session": "mc-99999999", "cwd": str(nested), "at": now_s, "cmd": "zsh", "pid": 900, "title": "zsh"},
+    ])
+    assert ade_basement.terminals(worktree=str(parent)) == []
+    assert len(ade_basement.terminals(worktree=str(nested))) == 1
+    assert orchestrate._terminals_for({"path": str(parent)}) == []
+    busy, shells = cleanup.busy_terminals()  # cleanup's busy check: the nested pane is the nested worktree's, never its parent's
+    assert {os.path.realpath(x) for x in busy} == {os.path.realpath(str(nested))}
+    assert {os.path.realpath(x) for x in shells} == {os.path.realpath(str(nested))}
+
+    # 2) Playbook prompt edit invalidates lifecycle_doc() cache & untrusted repo is NEVER cached
+    pb_repo = _init_repo(tmp_path / "pb-repo")
+    gl_dir = pb_repo / ".greenlight"
+    pdir = gl_dir / "prompts"
+    pdir.mkdir(parents=True)
+    (gl_dir / "lifecycle.md").write_text("# pb\n\n1. `ci_green` — CI.\n2. `merge` — Merge.\n\n## Rules\n\nRepo rule.\n")
+    (pdir / "review.md").write_text("Original prompt.\n")
+    proj = "acme/pb-repo"
+    greenlight.clear_caches()
+    greenlight.UNTRUSTED.clear()
+    greenlight.REPO_MAIN[proj] = (time.time(), str(pb_repo))
+    trust.allow(str(pb_repo))
+    try:
+        doc1 = greenlight.lifecycle_doc(proj)
+        assert doc1["source"] == "repo" and doc1["rules"] == "Repo rule."
+        # Modify a prompt file (lifecycle.md untouched!) -> trust fails & cache MUST invalidate
+        (pdir / "review.md").write_text("Tampered prompt!\n")
+        doc2 = greenlight.lifecycle_doc(proj)
+        assert doc2["source"] != "repo" and len(greenlight.UNTRUSTED) == 1
+        # Calling again while untrusted must NOT cache the fallback doc
+        doc3 = greenlight.lifecycle_doc(proj)
+        assert doc3["source"] != "repo"
+        greenlight.UNTRUSTED.clear()
+        doc4 = greenlight.lifecycle_doc(proj)
+        assert doc4["source"] != "repo" and len(greenlight.UNTRUSTED) == 1
+    finally:
+        greenlight.UNTRUSTED.clear()
+        greenlight.REPO_MAIN.pop(proj, None)
+        greenlight.clear_caches()
+
+    # 3) _batch_repo_branch_info reads a real repo's branches in one batch (feat/nested has no upstream, so it isn't gone)
+    info = greenlight._batch_repo_branch_info([{"repo_id": "r1", "path": str(parent)}])
+    upstreams, gone = info["r1"]
+    assert upstreams == {} and gone.get("feat/nested") is False

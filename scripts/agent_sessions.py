@@ -9,9 +9,11 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 
+import diag
 import external
 import greenlight
 import harness
@@ -70,9 +72,35 @@ def agent_sessions(panes, paths):
     return {w: sorted(v) for w, v in out.items()}
 
 
+_CACHE_LOCK = threading.Lock()
 _CODEX_HEAD_CACHE: dict[tuple[str, int, int], tuple[str, str, str]] = {}
+_AGY_DB_CACHE: dict[str, tuple[tuple, list[tuple[str, list[str], float]]]] = {}
+_OPENCODE_DB_CACHE: dict[str, tuple[tuple, list[tuple[str, str, float]]]] = {}
 _UUID_TAIL_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 _SESSION_KEYS = ("sessionId", "session_id", "conversationId", "conversation_id")
+
+
+def clear_caches() -> None:
+    """Clear in-process stat-keyed session discovery caches."""
+    with _CACHE_LOCK:
+        _CODEX_HEAD_CACHE.clear()
+        _AGY_DB_CACHE.clear()
+        _OPENCODE_DB_CACHE.clear()
+
+
+def _db_stamp(db_path: Path) -> tuple | None:
+    try:
+        target = db_path.resolve()
+        st = target.stat()
+    except OSError:
+        return None
+    wal = Path(f"{target}-wal")
+    try:
+        wst = wal.stat()
+        wkey: tuple[int, ...] = diag.stat_key(wal, wst)
+    except OSError:
+        wkey = (0, 0, 0, 0)
+    return (*diag.stat_key(target, st), *wkey)
 
 
 def _valid_session_id(val: object) -> str | None:
@@ -127,8 +155,9 @@ def _codex_rollout_head(path: Path, ino: int, size: int) -> tuple[str, str, str]
     if size <= 0:
         return "", "", ""
     key = (str(path), ino, size)
-    if key in _CODEX_HEAD_CACHE:
-        return _CODEX_HEAD_CACHE[key]
+    with _CACHE_LOCK:
+        if key in _CODEX_HEAD_CACHE:
+            return _CODEX_HEAD_CACHE[key]
     cwd, real_cwd, sid = "", "", ""
     try:
         with path.open(errors="replace") as fh:
@@ -137,7 +166,8 @@ def _codex_rollout_head(path: Path, ino: int, size: int) -> tuple[str, str, str]
         if isinstance(payload, dict):
             src = payload.get("source")
             if isinstance(src, dict) and "subagent" in src:
-                _CODEX_HEAD_CACHE[key] = ("", "", "")
+                with _CACHE_LOCK:
+                    _CODEX_HEAD_CACHE[key] = ("", "", "")
                 return "", "", ""
             raw_cwd = str(payload.get("cwd") or "")
             cwd = (raw_cwd.rstrip("/") or "/") if raw_cwd else ""
@@ -146,10 +176,11 @@ def _codex_rollout_head(path: Path, ino: int, size: int) -> tuple[str, str, str]
         pass
     if cwd and not sid and (m := _UUID_TAIL_RE.search(path.stem)):
         sid = m.group(1)
-    if cwd and sid:
+    if cwd:
         real_cwd = external.real(cwd).rstrip("/") or "/"
-    res = (cwd, real_cwd, sid) if cwd and sid else ("", "", "")
-    _CODEX_HEAD_CACHE[key] = res
+    res = (cwd, real_cwd, sid) if cwd else ("", "", "")
+    with _CACHE_LOCK:
+        _CODEX_HEAD_CACHE[key] = res
     return res
 
 
@@ -162,7 +193,10 @@ def _safe_subdirs(p: Path) -> list[Path]:
 
 def _codex_day_dirs(root: Path, cutoff: float) -> list[Path]:
     out: list[Path] = []
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return out
+    except OSError:
         return out
     for y in _safe_subdirs(root):
         for m in _safe_subdirs(y):
@@ -185,11 +219,12 @@ def _parse_day_dir(y: str, m: str, d: str) -> float | None:
 
 
 def _prune_codex_cache(seen_keys: set[tuple[str, int, int]]) -> None:
-    if len(_CODEX_HEAD_CACHE) <= max(len(seen_keys) * 2, 4096):
-        return
-    for k in list(_CODEX_HEAD_CACHE):
-        if k not in seen_keys:
-            _CODEX_HEAD_CACHE.pop(k, None)
+    with _CACHE_LOCK:
+        if len(_CODEX_HEAD_CACHE) <= max(len(seen_keys) * 2, 4096):
+            return
+        for k in list(_CODEX_HEAD_CACHE):
+            if k not in seen_keys:
+                _CODEX_HEAD_CACHE.pop(k, None)
 
 
 def _codex_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
@@ -240,14 +275,17 @@ def _agy_uri_map(paths: set[str]) -> dict[str, str]:
     return uri_map
 
 
-def _agy_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
+def _load_agy_rows(db_path: Path) -> list[tuple[str, list[str], float]]:
     from urllib.parse import unquote
 
-    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
-    db_path = root / "conversation_summaries.db"
-    if not db_path.is_file():
-        return {}
-    uri_map = _agy_uri_map(paths)
+    stamp = _db_stamp(db_path)
+    if stamp is None:
+        return []
+    pk = str(db_path)
+    with _CACHE_LOCK:
+        hit = _AGY_DB_CACHE.get(pk)
+        if hit and hit[0] == stamp:
+            return hit[1]
     try:
         db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
         try:
@@ -256,8 +294,8 @@ def _agy_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[floa
         finally:
             db.close()
     except (OSError, sqlite3.Error, ValueError):
-        return {}
-    best: dict[str, tuple[float, str]] = {}
+        return []
+    parsed: list[tuple[str, list[str], float]] = []
     for row in rows:
         sid = _valid_session_id(row[0])
         if not sid:
@@ -268,11 +306,31 @@ def _agy_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[floa
             uris = []
         if not isinstance(uris, list):
             continue
-        matched = {uri_map[key] for u in uris if isinstance(u, str) for key in (u.rstrip("/") or "/", unquote(u).rstrip("/") or "/") if key in uri_map}
+        keys = [k for u in uris if isinstance(u, str) for k in (u.rstrip("/") or "/", unquote(u).rstrip("/") or "/")]
+        ts_ms = _parse_ts_ms(row[2]) if len(row) > 2 else None
+        parsed.append((sid, keys, (ts_ms / 1000.0) if ts_ms else 0.0))
+    with _CACHE_LOCK:
+        if len(_AGY_DB_CACHE) >= 32:
+            _AGY_DB_CACHE.clear()
+        _AGY_DB_CACHE[pk] = (stamp, parsed)
+    return parsed
+
+
+def _agy_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
+    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
+    db_path = root / "conversation_summaries.db"
+    try:
+        if not db_path.is_file():
+            return {}
+    except OSError:
+        return {}
+    uri_map = _agy_uri_map(paths)
+    parsed = _load_agy_rows(db_path)
+    best: dict[str, tuple[float, str]] = {}
+    for sid, keys, mt in parsed:
+        matched = {uri_map[k] for k in keys if k in uri_map}
         if not matched:
             continue
-        ts_ms = _parse_ts_ms(row[2]) if len(row) > 2 else None
-        mt = (ts_ms / 1000.0) if ts_ms else 0.0
         if mt <= 0 or mt > cutoff:
             tr = root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
             with contextlib.suppress(OSError):
@@ -286,14 +344,15 @@ def _agy_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[floa
     return best
 
 
-def _opencode_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
-    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
-    root = Path(os.environ.get("OPENCODE_DATA_HOME") or Path(xdg) / "opencode")
-    db_path = root / "opencode.db"
-    if not db_path.is_file():
-        return {}
-    want = _path_alias_map(paths)
-    has_symlink = any((p.rstrip("/") or "/") != (external.real(p).rstrip("/") or "/") for p in paths)
+def _load_opencode_rows(db_path: Path) -> list[tuple[str, str, float]]:
+    stamp = _db_stamp(db_path)
+    if stamp is None:
+        return []
+    pk = str(db_path)
+    with _CACHE_LOCK:
+        hit = _OPENCODE_DB_CACHE.get(pk)
+        if hit and hit[0] == stamp:
+            return hit[1]
     try:
         db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
         try:
@@ -305,21 +364,37 @@ def _opencode_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple
         finally:
             db.close()
     except (OSError, sqlite3.Error, ValueError):
-        return {}
-    best: dict[str, tuple[float, str]] = {}
+        return []
+    parsed: list[tuple[str, str, float]] = []
     for sid_raw, directory, updated in rows:
         dnorm = (str(directory or "").rstrip("/") or "/") if directory else ""
-        if not dnorm:
-            continue
-        orig = want.get(dnorm) or (has_symlink and want.get(external.real(dnorm).rstrip("/") or "/"))
-        if not orig or orig in best:
-            continue
-        sid = _valid_session_id(sid_raw)
+        sid = _valid_session_id(sid_raw) if dnorm else None
         if not sid:
             continue
         ts_ms = _parse_ts_ms(updated)
-        mt = (ts_ms / 1000.0) if ts_ms else 0.0
-        if mt <= cutoff:
+        parsed.append((sid, dnorm, (ts_ms / 1000.0) if ts_ms else 0.0))
+    with _CACHE_LOCK:
+        if len(_OPENCODE_DB_CACHE) >= 32:
+            _OPENCODE_DB_CACHE.clear()
+        _OPENCODE_DB_CACHE[pk] = (stamp, parsed)
+    return parsed
+
+
+def _opencode_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    root = Path(os.environ.get("OPENCODE_DATA_HOME") or Path(xdg) / "opencode")
+    db_path = root / "opencode.db"
+    try:
+        if not db_path.is_file():
+            return {}
+    except OSError:
+        return {}
+    want = _path_alias_map(paths)
+    has_symlink = any((p.rstrip("/") or "/") != (external.real(p).rstrip("/") or "/") for p in paths)
+    best: dict[str, tuple[float, str]] = {}
+    for sid, dnorm, mt in _load_opencode_rows(db_path):
+        orig = want.get(dnorm) or (has_symlink and want.get(external.real(dnorm).rstrip("/") or "/"))
+        if not orig or orig in best or mt <= cutoff:
             continue
         best[orig] = (mt, sid)
     return best

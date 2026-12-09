@@ -235,6 +235,14 @@ def branch_has_open_mr(r):
     return False
 
 
+def _terminals_for(r):
+    """Fetch terminals for workspace r, avoiding fleet-wide repo discovery on the native backend."""
+    if greenlight.ade.is_native() and r.get("path"):
+        import ade_basement
+        return ade_basement.terminals(worktree=r["path"])
+    return greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+
+
 def active_agent_blocks(live, r, rate_limit_handoff=False):
     active = [a for a in live.get("agents") or [] if a.get("state") in ("working", "waiting")]
     scanned = r.get("agent") or {}
@@ -243,7 +251,7 @@ def active_agent_blocks(live, r, rate_limit_handoff=False):
     if not active:
         return False
     try:
-        terminals = greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+        terminals = _terminals_for(r)
     except Exception:
         return True
     for a in active:
@@ -278,7 +286,7 @@ def merge_agent_blocks(live, r):
     if not pane or any(a.get("paneKey") != pane for a in active):
         return True
     try:
-        terminals = greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
+        terminals = _terminals_for(r)
         seen = greenlight.screen(r, {r["id"]: terminals})
     except Exception:
         return True
@@ -1459,8 +1467,23 @@ MERGE = (["pr", "merge"], ["mr", "merge"])
 
 def live_worktree(r, snapshot=None):
     """Use one tick-wide agent snapshot and a targeted fresh metadata read for every action."""
-    ps = snapshot if snapshot is not None else greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
-    row = ps.get(r["id"]) if isinstance(ps, dict) else next((w for w in ps if w.get("worktreeId") == r["id"]), None)
+    if snapshot is None:
+        try:
+            shown = greenlight.orca("worktree", "show", "--worktree", f"id:{r['id']}")
+            if "worktree" in shown and not shown["worktree"]:
+                return None
+            detail = shown.get("worktree") or {}
+            if "agents" in detail:
+                return {**detail, "worktreeId": r["id"], "agents": detail["agents"]}
+        except Exception:
+            detail = None
+        ps = greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]
+        row = next((w for w in ps if w.get("worktreeId") == r["id"]), None)
+        if row is None:
+            return None
+        detail = detail or {}
+        return {**row, **detail, "worktreeId": r["id"], "agents": detail.get("agents", row.get("agents", []))}
+    row = snapshot.get(r["id"]) if isinstance(snapshot, dict) else next((w for w in snapshot if w.get("worktreeId") == r["id"]), None)
     if row is None:
         return None
     try:

@@ -53,17 +53,65 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def _fast_cli_turn(argv: list[str]) -> bool:
+    """Fast-path `dash.py turn <mc-session>` before importing greenlight and 15+ heavy modules."""
+    if len(argv) != 2 or argv[0] != "turn" or not re.fullmatch(r"mc-[\w-]{1,64}", argv[1]):
+        return False
+    import ade_basement  # noqa: PLC0415
+    import ade_common  # noqa: PLC0415
+    import diag  # noqa: PLC0415
+
+    diag.install("dash")
+    session = argv[1]
+    try:
+        try:
+            raw = ade_basement.tmux("capture-pane", "-p", "-e", "-t", f"={session}:")
+        except RuntimeError as e:
+            if not ade_basement.is_target_gone(e):
+                raise
+            raw = ""
+        if not raw:
+            with diag.span("turn") as sp:
+                sp["provider"], sp["state"] = "local", "gone"
+            out = {"session": session, "state": "gone", "prob": 1.0}
+        else:
+            lines = raw.splitlines()
+            agent_label = "Claude Code"
+            with contextlib.suppress(Exception):
+                meta = ade_basement.tmux("display-message", "-p", "-t", f"={session}:", "#{pane_title}\t#{pane_current_command}").strip()
+                title, _, cmd = meta.partition("\t")
+                kind = ade_basement.agent_type(title, cmd)
+                agent_label = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity",
+                               "gemini": "Gemini CLI", "opencode": "opencode", "pi": "pi"}.get(kind or "", "Claude Code")
+            with diag.span("turn") as sp:
+                r = ade_common.agent_state(lines, agent_label)
+                sp["provider"], sp["state"] = r["provider"], r["state"]
+            out = {"session": session, "state": r["state"], "prob": r["prob"]}
+        print(json.dumps(out, separators=(",", ":")))
+    except Exception as e:  # noqa: BLE001
+        diag.event("dash_error", op="turn", sub=None, **diag.failure(e))
+        print(json.dumps({"session": session, "error": str(e)[:200]}, separators=(",", ":")))
+    return True
+
+
+if __name__ == "__main__" and _fast_cli_turn(sys.argv[1:]):
+    sys.exit(0)
+
 import ade  # noqa: E402
 import ade_common  # noqa: E402
 import bins  # noqa: E402
@@ -87,6 +135,91 @@ DASH = greenlight.STATE / "dash"
 NAME_RE = re.compile(r"^[\w.@+/-]{1,200}$")
 SESSION_RE = re.compile(r"^mc-[\w-]{1,64}$")  # a Basement pane's tmux session (the page names them mc-…)
 HIST_RE = re.compile(r"^- (\d{4}-\d\d-\d\d \d\d:\d\d) (.*)")
+
+_CACHE_LOCK = threading.Lock()
+_FRAME_TLS = threading.local()
+_LAST_JSON_CACHE: dict[str, tuple[tuple[int, ...], dict]] = {}
+_JSON_FILE_CACHE: dict[str, tuple[tuple[int, ...], str]] = {}
+_THUMB_CACHE: dict[str, tuple[tuple[int, ...], dict[str, str]]] = {}
+_CACHE_MAX = 256
+
+
+def clear_caches():
+    """Clear in-process stat-keyed caches (used by tests and explicit resets)."""
+    with _CACHE_LOCK:
+        _LAST_JSON_CACHE.clear()
+        _JSON_FILE_CACHE.clear()
+        _THUMB_CACHE.clear()
+
+
+def _stat_key(p: Path) -> tuple[int, ...] | None:
+    try:
+        return diag.stat_key(p, p.stat())
+    except OSError:
+        return None
+
+
+def _clone_last_json(data: dict) -> dict:
+    """Fast shallow clone of last.json and its mutable row/agent/next dicts (avoids slow copy.deepcopy)."""
+    if not isinstance(data, dict):
+        return data
+    raw_rows = data.get("rows")
+    if not isinstance(raw_rows, list):
+        return dict(data)
+    rows = [
+        {
+            **r,
+            **({"agent": dict(r["agent"])} if isinstance(r.get("agent"), dict) else {}),
+            **({"next": dict(r["next"])} if isinstance(r.get("next"), dict) else {}),
+        }
+        if isinstance(r, dict) else r
+        for r in raw_rows
+    ]
+    return {**data, "rows": rows}
+
+
+def _load_last_json(*, copy_data: bool = True) -> dict:
+    """Stat-cached reader for `$GREENLIGHT_HOME/last.json` (keyed by path, ino, mtime_ns, size)."""
+    p = greenlight.STATE / "last.json"
+    st = p.stat()  # raises FileNotFoundError when absent, matching callers
+    skey = diag.stat_key(p, st)
+    pk = str(p)
+    with _CACHE_LOCK:
+        hit = _LAST_JSON_CACHE.get(pk)
+        if hit and hit[0] == skey:
+            return _clone_last_json(hit[1]) if copy_data else hit[1]
+    data = json.loads(p.read_text())
+    if isinstance(data, dict):
+        with _CACHE_LOCK:
+            if len(_LAST_JSON_CACHE) >= 8:
+                _LAST_JSON_CACHE.clear()
+            _LAST_JSON_CACHE[pk] = (skey, data)
+    return _clone_last_json(data) if copy_data else data
+
+
+def _read_cached_json_file(p: Path, *, max_bytes: int | None = None, no_symlink: bool = False) -> dict | None:
+    if no_symlink and p.is_symlink():
+        return None
+    skey = _stat_key(p)
+    if skey is None or (max_bytes is not None and skey[2] > max_bytes):
+        return None
+    pk = str(p)
+    with _CACHE_LOCK:
+        hit = _JSON_FILE_CACHE.get(pk)
+        if hit and hit[0] == skey:
+            return json.loads(hit[1])
+    try:
+        text = p.read_text()
+        raw = json.loads(text)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    with _CACHE_LOCK:
+        if len(_JSON_FILE_CACHE) >= _CACHE_MAX:
+            _JSON_FILE_CACHE.clear()
+        _JSON_FILE_CACHE[pk] = (skey, text)
+    return raw
 
 # Puck states, most urgent first. Size in the overview follows this order.
 STATES = ["needs", "crashed", "raised", "working", "queued", "quiet", "done"]
@@ -523,6 +656,17 @@ def hold_reply(row_agent, reply, ag):
         row_agent.update(state="waiting", asking=reply)
 
 
+def held_row(r, reply, ag):
+    """r as snapshot() counts it once the scan's reply ask holds (hold_reply: the agent waits on its question). trees()
+    keeps its row's agent as the sidebar shows it, but counts the attempts and the advice on this one: a waiting agent's
+    newest dispatch is in progress, not failed (stage_attempts), so the Basement card's suggest_key is Center's."""
+    if not reply:
+        return r
+    agent = dict(r["agent"])
+    hold_reply(agent, reply, ag)
+    return r if agent == r["agent"] else {**r, "agent": agent}
+
+
 def state_of(r, blk=None):
     """(state, why) from greenlight's next step plus the live agent and what I'm blocking."""
     nxt, ag = r["next"], r["agent"]
@@ -697,19 +841,35 @@ def auto_parked(r, card):
     return bool(nxt.get("auto") or nxt.get("owner") == "dependency")
 
 
+def _current_shared() -> dict | None:
+    return getattr(_FRAME_TLS, "shared", None)
+
+
+@contextlib.contextmanager
+def _shared_frame_ctx(shared: dict):
+    prev = getattr(_FRAME_TLS, "shared", None)
+    _FRAME_TLS.shared = shared
+    try:
+        yield shared
+    finally:
+        _FRAME_TLS.shared = prev
+
+
 def snapshot(full=False, live=None):  # full: the agent's whole last message (pages); the 5s stream keeps the tail. live: live_agents()
     try:
-        snap = json.loads((greenlight.STATE / "last.json").read_text())
+        snap = _load_last_json(copy_data=True)
     except FileNotFoundError:
         if err := scan_error(0):
             hm = host_metrics_now()
             return {"ts": int(time.time()), "scanned": 0, "scan_started": None, "pucks": [], "trees": [], "usage": usage_now(),
                     **({"hostMetrics": hm} if hm else {}), "scan_error": err}
         raise
+    _shared = _current_shared()
     live = live_agents() if live is None else live
     now = time.time() * 1000
     rows = ws_state.keyed(live_rows(snap["rows"], live), migrate=False)
     pucks, blk = [], blocking.cached()
+    local_cache = _shared["local_work"] if isinstance(_shared, dict) and "local_work" in _shared else {}
     ms = placement.machines()
     home = placement.expected(ms)  # where the agents belong: a workspace elsewhere is flagged `away` (#160)
     main_paths: dict[str, str] = {}
@@ -753,9 +913,9 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
                                                 "source_branch", "target_branch", "labels", "milestone", "approved_by",
                                                 "pipeline_url", "threads_total", "sha", "verify", "updated_at")}
         if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):
-            thumbs = _verify_thumbs(r.get("path") or "", mr_out["verify"])
+            thumbs, thumbs_hash = _verify_thumbs_with_hash(r.get("path") or "", mr_out["verify"])
             if thumbs:
-                mr_out["verify"] = {**mr_out["verify"], "thumbs": thumbs}
+                mr_out["verify"] = {**mr_out["verify"], "thumbs": thumbs, "thumbs_hash": thumbs_hash}
         page = cached_page(r["name"])
         by_hand = parked_by_hand(w, r)
         auto = not by_hand and auto_parked(r, card)
@@ -786,7 +946,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
             "life": lifestage.now(r.get("life") or lifestage.place(r), r["agent"]["state"], "logged out" in r["next"].get("action", ""), block_of(r, blk),
                                           r["agent"].get("asking")),
         })
-        att = ws_state.stage_attempts(card, r, check_local=True)
+        att = ws_state.stage_attempts(card, r, check_local=True, local_cache=local_cache)
         if att:
             pucks[-1]["attempts"] = att
         pucks[-1]["moves"] = moves(r, blk, card=card, attempts=att)  # the hex card's smart button, the same as the Basement card's
@@ -794,9 +954,7 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
         pucks[-1]["built"] = page.get("sig") == pucks[-1]["sig"] and page.get("v") == PAGE_V  # its page layout is current; else the app queues a build
         # the hover card's button, written ahead (the app runs `suggest` for a puck whose state moved); None until then
         pucks[-1]["advice"] = advice(r, attempts=att)  # None: the suggestion's advice line stands in
-        sg = cached_suggest(r["name"])
-        pucks[-1]["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""} \
-            if fresh_suggest(sg, pucks[-1]) and sg.get("prompt") else None
+        pucks[-1].update(suggestion_fields(r["name"], r, att, pucks[-1]["advice"], blk, pucks[-1]["sig"]))
     # an agent outside Greenlight has no Basement session: it never replaces the one the button reattaches to (no
     # identity), but any one open in the worktree, idle at its prompt too, keeps it busy (resume_agent's `external`, #364)
     add_resume(pucks, [(r["path"], resume_agent(live[r["id"]][1], live[r["id"]][0])) for r in rows])
@@ -811,8 +969,13 @@ def snapshot(full=False, live=None):  # full: the agent's whole last message (pa
                     for w, ag in live.values() if w["path"] not in have and not w.get("isArchived")),
                    key=lambda x: (not x["main"], x["project"], x["name"]))
     hm = host_metrics_now()
+    ug = usage_now(since=snap.get("started") or snap.get("ts") or 0)
+    if isinstance(_shared, dict):
+        _shared["host_metrics"] = hm
+        _shared["usage"] = ug
+        _shared["blk"] = blk
     return {"ts": int(time.time()), "scanned": snap["ts"], "scan_started": snap.get("started"), "pucks": pucks, "trees": trees,
-            "usage": usage_now(since=snap.get("started") or snap.get("ts") or 0),
+            "usage": ug,
             **({"hostMetrics": hm} if hm else {}),
             "full_send": _full_send_conf(),
             **({"scan_error": err} if (err := scan_error(snap["ts"], snap.get("started"))) else {})}
@@ -859,7 +1022,7 @@ def scan_facts():
     """The Basement footer's scan facts, as the snapshot gives Greenlight Center: now (for the clock skew), when greenlight
     last scanned, and why its newest scan died when that's newer."""
     try:
-        last = json.loads((greenlight.STATE / "last.json").read_text())
+        last = _load_last_json(copy_data=False)
         scanned, started = int(last.get("ts") or 0), last.get("started")
     except (OSError, ValueError, AttributeError, TypeError):
         scanned, started = 0, None
@@ -894,17 +1057,28 @@ def _ade_worktrees(name, failed=None):
         return []
 
 
+def _git_upstream_sha(ws_path: str) -> str | None:
+    """Resolve `@{u}` commit SHA live so `git push`/`fetch` updates are never stale."""
+    try:
+        h = subprocess.run(["git", "-C", ws_path, "rev-parse", "@{u}"], capture_output=True, text=True, timeout=10)
+        return h.stdout.strip() if h.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def trees(failed=None, listings=None):
     """Every installed ADE's worktrees merged, first ADE wins a shared path. An ADE whose CLI is missing or
     app isn't running raises, and is skipped (its name appended to `failed`: the listing is incomplete).
     listings: {ade: its `worktree ps` rows} already in hand (the stream's, shared with Center's snapshot)."""
     out, seen = [], set()
+    _shared = _current_shared()
+    local_cache = _shared["local_work"] if isinstance(_shared, dict) and "local_work" in _shared else {}
     try:  # greenlight's last scan: the MR, CI, threads and "needs you" for the workspaces it tracks (no API calls here)
-        raw_rows = json.loads((greenlight.STATE / "last.json").read_text()).get("rows")
+        raw_rows = _load_last_json(copy_data=True).get("rows")
         valid_rows = [r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]]
         keyed_rows = ws_state.keyed(valid_rows, migrate=False) if all("id" in r and "name" in r for r in valid_rows) else valid_rows
         scan = {r["path"]: r for r in keyed_rows}
-        blk = blocking.cached()
+        blk = _shared["blk"] if isinstance(_shared, dict) and "blk" in _shared else blocking.cached()
     except (OSError, ValueError, KeyError, AttributeError):
         scan, blk = {}, None
     for name in ades():
@@ -931,17 +1105,21 @@ def trees(failed=None, listings=None):
             if not w.get("isMainWorktree") and not greenlight.on_base(w, bases) and (r := scan.get(w["path"])):
                 _normalize_row(r)
                 out[-1]["puck"] = r.get("name") or out[-1]["name"]  # greenlight's name for it: `suggest` and the dashboard know it by this
+                reply = r["agent"].get("asking") if (r["agent"].get("asking") or {}).get("kind") == "reply" else None  # the scan's reply ask
                 r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": out[-1]["agent"]}, w)}  # the live agent, not the scan's
                 out[-1]["agent"] = r["agent"]["state"]  # a question held over its background shells: the sidebar asks too
                 live_asking(r["agent"], ag)
+                rk = held_row(r, reply, ag)
                 card = ws_state.load(r["card"]) if r.get("card") else ws_state.blank(r.get("name") or out[-1]["name"])
-                att = ws_state.stage_attempts(card, r, check_local=True)
+                att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=local_cache)
                 if att:
                     out[-1]["attempts"] = att
                 out[-1].update({k: True for k in ("steward", "steward_drift") if card.get(k)})  # as Center's puck: watching to merge, or paused
                 out[-1]["state"], out[-1]["why"] = state_of(r, blk)
                 _, out[-1]["steps"], out[-1]["step_index"] = progress(r)  # the card's lifecycle checklist
-                out[-1]["step"], out[-1]["owner"], out[-1]["advice"] = r["next"]["step"], r["next"]["owner"], advice(r, attempts=att)  # and what to do, when it's on you
+                out[-1]["step"], out[-1]["owner"], out[-1]["advice"] = r["next"]["step"], r["next"]["owner"], advice(rk, attempts=att)  # and what to do, when it's on you
+                # the card's next step as cached, under Center's key: the last one shows greyed out while a new one is written
+                out[-1].update({k: v for k, v in suggestion_fields(out[-1]["puck"], rk, att, out[-1]["advice"], blk).items() if k != "suggestion"})
                 if r.get("life"):
                     life = r["life"]
                     out[-1]["life"] = (lifestage.now(life, r["agent"]["state"], "logged out" in r["next"].get("action", ""), block_of(r, blk),
@@ -950,11 +1128,7 @@ def trees(failed=None, listings=None):
                 if mv := moves(r, blk, card=card, attempts=att):
                     out[-1]["moves"] = mv
                     if any("auto" in m for m in mv):  # auto-run: has greenlight's scan caught up with what's pushed? (the tab's "needs you")
-                        try:
-                            h = subprocess.run(["git", "-C", w["path"], "rev-parse", "@{u}"], capture_output=True, text=True, timeout=10)
-                            out[-1]["pushed"] = h.stdout.strip() if h.returncode == 0 else None
-                        except (OSError, subprocess.TimeoutExpired):
-                            out[-1]["pushed"] = None
+                        out[-1]["pushed"] = _git_upstream_sha(w["path"])
                 if mr := r.get("mr"):
                     if mr.get("state") in ("merged", "closed"):  # done: Center shows it, no longer parked
                         out[-1].pop("parked", None)
@@ -986,6 +1160,8 @@ def mark_external(rows):
 from agent_sessions import (
     _CODEX_HEAD_CACHE as _CODEX_HEAD_CACHE,
     _claude_latest_session as _claude_latest_session,
+    _codex_day_dirs as _codex_day_dirs,
+    _codex_rollout_head as _codex_rollout_head,
     _parse_ts_ms as _parse_ts_ms,
     _valid_session_id as _valid_session_id,
     add_sessions as add_sessions,
@@ -1007,11 +1183,17 @@ def add_resume(pucks, agents):
     """Each puck's `resume`, what its page's Basement button opens (last_agent.py): the last agent's own tmux session while it
     still runs there, else its harness to continue there. Records what's running now first: the ADE's agents and the app's
     Claude panes. Returns whether tmux answered (False: no session is listed, but one may well run)."""
-    try:
-        ab = importlib.import_module("ade_basement")
-        tm, is_agent, ok = ab.panes(cmd=True), lambda t: ab.state(t) is not None, True
-    except Exception:  # no tmux, or no server yet: nothing to attach to
-        tm, is_agent, ok = [], lambda t: False, False
+    _shared = _current_shared()
+    if isinstance(_shared, dict) and "tm_panes" in _shared:
+        tm, is_agent, ok = _shared["tm_panes"]
+    else:
+        try:
+            ab = importlib.import_module("ade_basement")
+            tm, is_agent, ok = ab.panes(cmd=True), lambda t: ab.state(t) is not None, True
+        except Exception:  # no tmux, or no server yet: nothing to attach to
+            tm, is_agent, ok = [], lambda t: False, False
+        if isinstance(_shared, dict):
+            _shared["tm_panes"] = (tm, is_agent, ok)
     with contextlib.suppress(OSError):  # a read-only or full GREENLIGHT_HOME: the button falls back to what it knew
         last_agent.observe(agents, tm, is_agent)
     recs, now = last_agent.load(), dict(agents)  # now: the live agent (a puck's own may be the last scan's)
@@ -1094,28 +1276,37 @@ def turn(session):
     return {"state": r["state"], "prob": r["prob"]}
 
 
+def _tree_info_shortstat(git_fn):
+    base = git_fn("merge-base", "HEAD", "origin/HEAD").stdout.strip() or "HEAD"
+    return git_fn("diff", "--shortstat", base).stdout
+
+
 def tree_info(path):
     """The git facts the sidebar's menu shows and Delete checks: uncommitted files, commits no remote has, last commit."""
     git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=20)
     st = git("status", "--porcelain", "--untracked-files=normal")
     if st.returncode:  # the page's Delete then forces past every risk: it must list the agent here, from this answer
         return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": outside_agent(path)}
-    last = git("log", "-1", "--format=%ct").stdout.strip()
-    try:
-        lp = ports(path)
-    except (OSError, subprocess.SubprocessError, ValueError):  # no tmux server or no lsof: no ports, not an error
-        lp = []
+    def _safe_ports():
+        try:
+            return ports(path)
+        except (OSError, subprocess.SubprocessError, ValueError):  # no tmux server or no lsof: no ports, not an error
+            return []
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
+        f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
+        f_sh = pool.submit(_tree_info_shortstat, git)
+        f_ports = pool.submit(_safe_ports)
+        f_out = pool.submit(outside_agent, path)
+        f_cmd = pool.submit(lambda: (repo_cfg(main_of(path)) or {}).get("teardown"))
+        last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
     lines = st.stdout.splitlines()
-    ahead = git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines()
-    cmd = (repo_cfg(main_of(path)) or {}).get("teardown")
-    base = git("merge-base", "HEAD", "origin/HEAD").stdout.strip() or "HEAD"
-    # the card's Diff counts, branch plus uncommitted; ponytail: untracked files aren't counted (the Diff dialog has them)
-    sh = git("diff", "--shortstat", base).stdout
     n = lambda w: int(m[1]) if (m := re.search(rf"(\d+) {w}", sh)) else 0
     # ports/dirty/unpushed as before; the rest is what Delete lists (first 20 files, 10 commits) and the port rows' process names
     return {"dirty": len(lines), "unpushed": len(ahead), "commit": int(last) * 1000 if last.isdigit() else None, "ports": [p for p, _ in lp],
             "procs": {str(p): c for p, c in lp}, "untracked": sum(l[:2] == "??" for l in lines), "files": [[l[:2].strip(), l[3:]] for l in lines[:20]],
-            "commits": ahead[:10], "teardown": cmd if isinstance(cmd, str) else "", "outside": outside_agent(path),
+            "commits": ahead[:10], "teardown": cmd if isinstance(cmd, str) else "", "outside": out_ag,
             "added": n("insertion"), "removed": n("deletion")}
 
 
@@ -1198,9 +1389,27 @@ def _safe_mtime(path):
         return 0.0
 
 
-def _verify_thumbs(ws_path, verify_rec=None, limit=4):
-    """Load up to `limit` base64 image thumbnails strictly under $GREENLIGHT_HOME/verify for Center/Basement preview."""
-    import base64
+def _encode_thumb_cached(rp: Path, mime: str) -> tuple[dict[str, str], tuple[str, int, int, int, int]] | None:
+    st = rp.stat()
+    if st.st_size > 512 * 1024:
+        return None
+    skey = diag.stat_key(rp, st)
+    pk = str(rp)
+    with _CACHE_LOCK:
+        hit = _THUMB_CACHE.get(pk)
+        if hit and hit[0] == skey:
+            return hit[1], (rp.stem, *skey)
+    b64 = base64.b64encode(rp.read_bytes()).decode("ascii")
+    item = {"label": rp.stem, "data_uri": f"data:{mime};base64,{b64}"}
+    with _CACHE_LOCK:
+        if len(_THUMB_CACHE) >= 128:
+            _THUMB_CACHE.clear()
+        _THUMB_CACHE[pk] = (skey, item)
+    return item, (rp.stem, *skey)
+
+
+def _verify_thumbs_with_hash(ws_path, verify_rec=None, limit=4) -> tuple[list[dict[str, str]], str]:
+    """Load up to `limit` base64 image thumbnails strictly under $GREENLIGHT_HOME/verify plus a content/stat hash."""
     import ios
 
     verify_root = (greenlight.STATE / "verify").resolve()
@@ -1216,6 +1425,7 @@ def _verify_thumbs(ws_path, verify_rec=None, limit=4):
                     candidates.extend(sorted(d.glob("*.png"), key=_safe_mtime, reverse=True))
     mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
     out: list[dict[str, str]] = []
+    sigs: list[tuple[str, int, int, int, int]] = []
     seen: set[Path] = set()
     for p in candidates:
         if len(out) >= limit:
@@ -1225,14 +1435,23 @@ def _verify_thumbs(ws_path, verify_rec=None, limit=4):
             if not rp.is_relative_to(verify_root) or rp in seen or not rp.is_file():
                 continue
             mime = mime_map.get(rp.suffix.lower())
-            if not mime or rp.stat().st_size > 512 * 1024:
+            if not mime:
+                continue
+            enc = _encode_thumb_cached(rp, mime)
+            if not enc:
                 continue
             seen.add(rp)
-            b64 = base64.b64encode(rp.read_bytes()).decode("ascii")
-            out.append({"label": rp.stem, "data_uri": f"data:{mime};base64,{b64}"})
+            out.append(enc[0])
+            sigs.append(enc[1])
         except OSError:
             continue
-    return out
+    th = hashlib.sha1(json.dumps(sigs).encode()).hexdigest()[:12] if sigs else ""
+    return out, th
+
+
+def _verify_thumbs(ws_path, verify_rec=None, limit=4):
+    """Load up to `limit` base64 image thumbnails strictly under $GREENLIGHT_HOME/verify for Center/Basement preview."""
+    return _verify_thumbs_with_hash(ws_path, verify_rec=verify_rec, limit=limit)[0]
 
 
 def _preview_error(out: dict) -> str:
@@ -1310,15 +1529,7 @@ def repo_cfg(path):
     """The checkout's .greenlight.json; None when it's missing, a symlink, over 8 KB or not a JSON object."""
     if not path:
         return None
-    try:
-        f = Path(path) / CFG
-        if f.is_symlink():
-            return None
-        if f.stat().st_size <= 8192 and isinstance(o := json.loads(f.read_text()), dict):
-            return o
-    except (OSError, ValueError):
-        pass
-    return None
+    return _read_cached_json_file(Path(path) / CFG, max_bytes=8192, no_symlink=True)
 
 
 def tree_cfg(path, text):
@@ -1444,6 +1655,49 @@ def tree_new(path, o):
 DIFF_CAP = 300_000  # chars of patch: the answer is one JSON line back over ssh
 
 
+def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, str]:
+    """Compute numstat (add, del) and optional unified diff for one untracked file in pure Python (zero git forks)."""
+    fp = root / rel
+    try:
+        st = fp.stat()
+        size = st.st_size
+    except OSError:
+        return "0", "0", ""
+    if size == 0:
+        return "0", "0", ""
+    if size > DIFF_CAP:
+        try:
+            with fp.open("rb") as fh:
+                head = fh.read(8192)
+                if b"\x00" in head:
+                    return "-", "-", f"diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n" if want_patch else ""
+                lines = head.count(b"\n")
+                last = head[-1:]
+                while chunk := fh.read(65536):
+                    lines += chunk.count(b"\n")
+                    last = chunk[-1:]
+            if last != b"\n":
+                lines += 1
+        except OSError:
+            return "0", "0", ""
+        return str(lines), "0", f"diff --git a/{rel} b/{rel}\nnew file\n(file exceeds diff size limit)\n" if want_patch else ""
+    try:
+        raw = fp.read_bytes()
+    except OSError:
+        return "0", "0", ""
+    if b"\x00" in raw[:8192]:
+        return "-", "-", f"diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n" if want_patch else ""
+    text = raw.decode("utf-8", errors="replace")
+    lines_list = text.splitlines()
+    nlines = len(lines_list)
+    if not want_patch:
+        return str(nlines), "0", ""
+    body = "".join(f"+{ln}\n" for ln in lines_list)
+    no_nl = "\\ No newline at end of file\n" if raw and not raw.endswith(b"\n") else ""
+    hdr = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{nlines} @@\n"
+    return str(nlines), "0", hdr + body + no_nl
+
+
 def tree_diff(path, mode):
     """The Diff dialog: uncommitted changes (mode head), or everything the branch changes from where it left the default branch."""
     git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
@@ -1458,24 +1712,28 @@ def tree_diff(path, mode):
     num = git("diff", "--numstat", base)
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
-    patch = git("diff", "--no-color", "--no-ext-diff", base).stdout
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_patch = pool.submit(lambda: git("diff", "--no-color", "--no-ext-diff", base).stdout)
+        f_ns = pool.submit(lambda: git("diff", "--name-status", base).stdout)
+        f_ls = pool.submit(lambda: git("ls-files", "-z", "--others", "--exclude-standard").stdout)
+        f_head = pool.submit(lambda: git("rev-parse", "HEAD").stdout.strip()[:40])
+        patch_parts = [f_patch.result()]
+        ns_out, ls_out, head = f_ns.result(), f_ls.result(), f_head.result()
+    patch_len = len(patch_parts[0])
     files = [[f, a, d] for a, d, f in (l.split("\t", 2) for l in num.stdout.splitlines())]  # path, +, − ("-" = binary)
-    kind = {x[-1]: x[0][0] for x in (l.split("\t") for l in git("diff", "--name-status", base).stdout.splitlines()) if len(x) > 1}  # M A D R…
-    # an agent's new files are untracked, which `git diff` never shows; ponytail: first 100, one git call each
-    for f in [x for x in git("ls-files", "-z", "--others", "--exclude-standard").stdout.split("\0") if x][:100]:
-        a, d = (git("diff", "--no-index", "--numstat", "--", "/dev/null", f).stdout or "0\t0\t").split("\t")[:2]  # an empty file prints nothing
-        files.append([f, a, d]); kind[f] = "U"
-        if len(patch) <= DIFF_CAP:  # past the cap only the counts: a big un-ignored file isn't read whole
-            try:
-                too_big = (Path(path) / f).stat().st_size > DIFF_CAP
-            except OSError:
-                too_big = False
-            if too_big:
-                patch += f"diff --git a/{f} b/{f}\nnew file\n(file exceeds diff size limit)\n"
-            else:
-                patch += git("diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", f).stdout
+    kind = {x[-1]: x[0][0] for x in (l.split("\t") for l in ns_out.splitlines()) if len(x) > 1}  # M A D R…
+    root = Path(path)
+    # an agent's new files are untracked, which `git diff` never shows; computed in pure Python (zero per-file git forks)
+    for f in [x for x in ls_out.split("\0") if x][:100]:
+        a, d, chunk = _untracked_diff(root, f, patch_len <= DIFF_CAP)
+        files.append([f, a, d])
+        kind[f] = "U"
+        if chunk:
+            patch_parts.append(chunk)
+            patch_len += len(chunk)
+    patch = "".join(patch_parts)
     renamed = lambda f: re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", f).split(" => ")[-1].replace("//", "/")  # numstat's dir/{old => new}  # noqa: E731
-    head = git("rev-parse", "HEAD").stdout.strip()[:40]  # the Diff's viewed files are kept per workspace and HEAD
     return {"mode": mode, "base": label, "head": head, "files": files, "status": [kind.get(f) or kind.get(renamed(f), "M") for f, _, _ in files], "patch": patch[:DIFF_CAP], "cut": len(patch) > DIFF_CAP}
 
 
@@ -1600,11 +1858,8 @@ def record(pucks):
     """Append a history line per puck whose (state, step, owner) moved since the last tick."""
     DASH.mkdir(parents=True, exist_ok=True)
     f = DASH / "state.json"
-    try:
-        loaded = json.loads(f.read_text()) if f.exists() else {}
-        prev = loaded if isinstance(loaded, dict) else {}
-    except (OSError, ValueError):
-        prev = {}
+    loaded = _read_cached_json_file(f)
+    prev = loaded if isinstance(loaded, dict) else {}
     cur = {}
     for p in pucks:
         sig = [p["state"], p["step"], p["owner"]]
@@ -1613,7 +1868,8 @@ def record(pucks):
         if isinstance(prev_sig, list) and len(prev_sig) == 3 and prev_sig != sig:
             with open(DASH / f"{safe(p['name'])}.jsonl", "a") as h:
                 h.write(json.dumps({"ts": int(time.time()), "from": prev_sig, "to": sig, "action": p["action"][:200]}) + "\n")
-    _write_json(f, cur)
+    if loaded is None or prev != cur:
+        _write_json(f, cur)
 
 
 def history(name):
@@ -1719,28 +1975,59 @@ def design(f, model=None, effort="low", fallbacks=None):
     return validate(json.loads(m[0]))
 
 
-def ask(prompt, model, effort, fallbacks=None, slot=None):
+def ask(prompt, model, effort, fallbacks=None, slot=None, timing=None):
     """One headless answer from the harness `model` names (harness.route: claude-*, gpt-*, gemini-*, <harness>:<model>);
     an id that names none, or no model, runs on config llm_harness.
     Runs toolless/sandboxed in an empty tempdir so untrusted PR/commit/agent text cannot execute tools.
-    A failed run answers "", so an error a CLI prints on stdout never becomes a suggestion sent to an agent as its task."""
+    A failed run answers "", so an error a CLI prints on stdout never becomes a suggestion sent to an agent as its task.
+    timing: a dict harness.ask fills with the run's stages (numbers only)."""
     return harness.ask(prompt, model=model, effort=effort, default=greenlight.CONFIG["llm_harness"],
-                       fallbacks=fallbacks, slot=slot)
+                       fallbacks=fallbacks, slot=slot, **({"timing": timing} if timing is not None else {}))
 
 
 def suggest(name, model=None, effort="low", fallbacks=None):
-    """The console drawer's ghost prompt: greenlight's next step, written as a task for an agent in that workspace."""
-    p = next((p for p in snapshot()["pucks"] if p["name"] == name), None)
-    if not p:
-        return {"name": name, "error": f"no workspace {name}"}
-    cache, s = DASH / "suggest" / f"{safe(name)}.json", p["sig"]
-    cached = cached_suggest(name)
-    if fresh_suggest(cached, p):
-        return cached
+    """The console drawer's ghost prompt: greenlight's next step, written as a task for an agent in that workspace.
+    Cached under the puck's suggest_key (what the step is written from), so a state the agent's comings and goings flip
+    reuses it. A `suggest` span times the stages: the snapshot, the facts, the model run (harness.ask's timing)."""
+    with diag.span("suggest", ws_h=diag.h(name)) as sp:
+        t = time.monotonic()
+        p = next((p for p in snapshot(full=True)["pucks"] if p["name"] == name), None)  # full: the agent's whole last message
+        sp["snap_secs"] = time.monotonic() - t
+        if not p:
+            sp["op"] = "gone"
+            return {"name": name, "error": f"no workspace {name}"}
+        cache, s, key = DASH / "suggest" / f"{safe(name)}.json", p["sig"], p.get("suggest_key") or p["sig"]
+        cached = cached_suggest(name)
+        if fresh_suggest(cached, p):
+            sp["op"] = "hit"
+            if "key" not in cached and p.get("suggest_key"):  # an entry from before suggest_key: keyed from now on
+                with contextlib.suppress(OSError):
+                    _write_json(cache, cached | {"key": key})
+            return cached | {"sig": s, "key": key}  # the state's sig: the pages match it to the puck in hand
+        t = time.monotonic()
+        prompt = suggest_prompt(p, suggest_facts(p))
+        sp["facts_secs"], sp["prompt_chars"] = time.monotonic() - t, len(prompt)
+        timing: dict = {}
+        t = time.monotonic()
+        label, text = split_label(ask(prompt, model, effort, fallbacks=fallbacks, slot="suggest", timing=timing))
+        sp.update(timing, ask_secs=time.monotonic() - t)
+        if not text:  # the model run failed: an error makes the card's button a retry instead of "Please wait…" for this state
+            sp["op"] = "failed"
+            return {"name": name, "sig": s, "key": key,
+                    "error": f"{model or greenlight.CONFIG['llm_harness']} gave no answer (a usage limit, or a model this host can't run)"}
+        sp["op"] = "asked"
+        tip, text = split_advice(text)
+        out = {"name": name, "sig": s, "key": key, "prompt": text[:1000], "label": label, "advice": tip[:300]}
+        _write_json(cache, out | {"ok": True})  # ask() succeeded: a one-line reply (no label) is real too
+        return out
+
+
+def suggest_prompt(p, f):
+    """suggest's instructions for this puck, then its facts (suggest_facts)."""
     want = p.get("advice") is None  # no rule covers this step: the reply carries the advice line too
     retry_hint = ("Prior attempt(s) on this stage failed (see puck.attempts and failed_approaches); do not repeat the same approach — "
                   "diagnose the blocker or suggest a different concrete step. ") if p.get("attempts") else ""
-    prompt = (
+    return (
         f"You are {greenlight.CONFIG['name']}, a developer's agent manager. Write the ONE prompt the developer should send to a fresh coding agent "
         "working in this workspace so it does the next thing toward the workspace goal. Ground it on greenlight's next step "
         "(puck.step, puck.owner, puck.action) and on the move the lifecycle calls for: puck.life says where the change is and who holds it, "
@@ -1753,28 +2040,125 @@ def suggest(name, model=None, effort="low", fallbacks=None):
         "Reply with a 1 to 4 word button label for the step on the first line (imperative, e.g. Fix failing lint job), " +
         ("then a line starting `Advice:` with one sentence telling the developer what to do next themselves (don't restate "
          "puck.action, they see it), " if want else "") +
-        "then the prompt on the next line: 1 to 3 imperative sentences, no quotes, no preamble.\n\nFacts:\n" + json.dumps(facts(name))[:30000])
-    label, text = split_label(ask(prompt, model, effort, fallbacks=fallbacks, slot="suggest"))
-    if not text:  # the model run failed: an error makes the card's button a retry instead of "Please wait…" for this state
-        return {"name": name, "sig": s, "error": f"{model or greenlight.CONFIG['llm_harness']} gave no answer (a usage limit, or a model this host can't run)"}
-    tip, text = split_advice(text)
-    out = {"name": name, "sig": s, "prompt": text[:1000], "label": label, "advice": tip[:300]}
-    _write_json(cache, out | {"ok": True})  # ask() succeeded: a one-line reply (no label) is real too
+        "then the prompt on the next line: 1 to 3 imperative sentences, no quotes, no preamble.\n\nFacts:\n" + json.dumps(f)[:SUGGEST_FACTS_MAX])
+
+
+# What suggest's prompt reads, by the paths it names (puck.step, puck.life.do, puck.attempts, ...). facts() is the
+# workspace page's: whole overlaps, activity, moves, verify screenshots and the last suggestion, which cut at 30 000 chars
+# left the failing jobs, the commits and the failed approaches out of most prompts.
+SUGGEST_PUCK = ("name", "goal", "state", "why", "step", "owner", "action", "advice", "blocking", "steps", "step_index", "attempts", "branch")
+SUGGEST_LIFE = ("stage_name", "sub_name", "holder", "pile", "by", "why", "do")
+SUGGEST_MR = ("iid", "ref", "title", "draft", "state", "pipeline", "conflicts", "threads", "threads_total", "approvals",
+              "approvals_required", "mergeable", "source_branch", "target_branch", "labels", "milestone", "approved_by")
+SUGGEST_VERIFY = ("verdict", "phase", "round", "max_rounds", "stale", "summary", "defects", "unproven")
+SUGGEST_FACTS_MAX = 12000
+
+
+def _clip(v, n=300):
+    """A fact cut to size: strings to n chars, lists to their first 6 (each clipped), dicts by value."""
+    if isinstance(v, str):
+        return v[:n]
+    if isinstance(v, list):
+        return [_clip(x, n) for x in v[:6]]
+    if isinstance(v, dict):
+        return {k: _clip(x, n) for k, x in v.items()}
+    return v
+
+
+def suggest_puck(p):
+    """The puck as suggest's prompt sees it: its step and move, MR and agent, no page furniture."""
+    out = {k: _clip(p[k]) for k in SUGGEST_PUCK if p.get(k) not in (None, "", [], {})}
+    if isinstance(p.get("life"), dict):
+        out["life"] = {k: _clip(p["life"][k], 600) for k in SUGGEST_LIFE if p["life"].get(k)}
+    if isinstance(p.get("step_meta"), dict) and p.get("step") in p["step_meta"]:
+        out["step_meta"] = _clip(p["step_meta"][p["step"]])
+    ag = p.get("agent") or {}
+    out["agent"] = {"type": ag.get("type"), "state": ag.get("state"), "last": (ag.get("last") or "")[-6000:]}  # its newest 6000 chars: often the reason the step is stuck
+    if mr := p.get("mr"):
+        out["mr"] = {k: _clip(mr[k]) for k in SUGGEST_MR if mr.get(k) not in (None, "", [])}
     return out
 
 
+def suggest_extras(hist, git, failed, mr_live, verify):
+    """facts()'s other parts cut to what suggest reads: recent history, the last commits and most-changed files, the failed
+    approaches, the MR's failing or unfinished jobs, and the verifier's verdict with its first defects."""
+    f: dict = {"history": [_clip(e, 200) for e in (hist or [])[:8]]}
+    if git:
+        f["git"] = {"commits": [{"sha": c.get("sha"), "subject": _clip(c.get("subject"), 120)} for c in (git.get("commits") or [])[:5]],
+                    "files": (git.get("files") or [])[:6]}
+    if failed:
+        f["failed_approaches"] = _clip(failed[:5])
+    if isinstance(mr_live, dict):
+        jobs = [j for j in mr_live.get("jobs") or [] if isinstance(j, dict) and j.get("status") != "success"]
+        f["mr_live"] = {**{k: mr_live[k] for k in ("pipeline", "unresolved", "conflicts", "approved_by", "error") if k in mr_live},
+                        "jobs": jobs[:12], "jobs_passed": sum(1 for j in mr_live.get("jobs") or [] if isinstance(j, dict) and j.get("status") == "success")}
+    if isinstance(verify, dict):
+        f["verify"] = {k: _clip(verify[k]) for k in SUGGEST_VERIFY if k in verify}
+    return f
+
+
+def suggest_facts(p):
+    """facts() for suggest, built on the puck already in hand (no second snapshot) and cut to what its prompt reads."""
+    name, mr = p["name"], p.get("mr") or {}
+    failed = None
+    with contextlib.suppress(OSError, ValueError, SystemExit):
+        failed = ws_state.load(ws_state.current_key(name)).get("failed_approaches")
+    mr_live = mr_facts(p["project"], mr["iid"], mr.get("forge") or "gitlab") if mr.get("iid") and mr.get("state") == "opened" else None
+    verify = greenlight.verify_status(p["project"], mr["iid"], mr.get("sha")) if mr.get("iid") else None
+    return {"puck": suggest_puck(p), **suggest_extras(history(name), git_facts(p["path"]), failed, mr_live, verify)}
+
+
 def cached_suggest(name):
-    try:
-        return json.loads((DASH / "suggest" / f"{safe(name)}.json").read_text())
-    except (OSError, ValueError):
-        return {}
+    return _read_cached_json_file(DASH / "suggest" / f"{safe(name)}.json") or {}
 
 
 def fresh_suggest(sg, p):
-    """The cached suggestion is complete for this state. An entry from before ask() rejected failed runs (no "ok")
-    with an empty label may be a cached model error ("There's an issue with the selected model ..."): ask again."""
-    return (sg.get("sig") == p["sig"] and "label" in sg and (bool(sg["label"]) or sg.get("ok") is True)
+    """The cached suggestion is complete for this state: written under the puck's suggest_key (an entry from before
+    there was one: under its sig). An entry from before ask() rejected failed runs (no "ok") with an empty label may be a
+    cached model error ("There's an issue with the selected model ..."): ask again."""
+    key = p.get("suggest_key")
+    same = sg.get("key") == key if key and "key" in sg else sg.get("sig") is not None and sg.get("sig") == p.get("sig")
+    return (same and "label" in sg and (bool(sg["label"]) or sg.get("ok") is True)
             and (p.get("advice") is not None or "advice" in sg))
+
+
+def suggest_key(r, att=None, adv=None, blk=None):
+    """What a next step is written from: the step, who holds it and the lifecycle's move (the scan's, before the agent's
+    state is laid over it), the MR's state, CI, conflicts, threads and verdict, the attempts on this stage, and the goal.
+    Not the agent's state or the puck's colour: those flip as agents come and go while the step stays put (sig has them,
+    for the page). CI counts as failed or not, with the failed jobs' names once it has failed (the prompt names the job),
+    and threads by which are open (threads_fingerprint; the prompt names the thread), not by count: a pipeline's
+    pending -> running -> success after every push moves the step's owner when it matters, not the prompt, while a new
+    pipeline failing on other jobs, or reviewers opening other threads, writes the step again.
+    r: the scan row; att: its stage attempts; adv: advice(r)."""
+    nx, mr, life, att = r.get("next") or {}, r.get("mr") or {}, r.get("life") or {}, att or {}
+    v, life = mr.get("verify") or {}, {**life, **(life.get("_was") or {})}
+    failed = mr.get("pipeline") == "failed"
+    jobs = sorted(str(j.get("name")) for j in mr.get("failed_jobs") or [] if isinstance(j, dict)) if failed else None
+    return hashlib.sha1(json.dumps([
+        nx.get("step"), nx.get("owner"), "logged out" in (nx.get("action") or ""), life.get("at"), life.get("by"),
+        (lifestage.block_of(r, blk) or {}).get("reason"), (r.get("goal") or "").strip(),
+        mr.get("iid"), mr.get("state"), mr.get("draft"), failed, jobs, bool(mr.get("conflicts")), bool(mr.get("threads")),
+        mr.get("threads_fingerprint") if mr.get("threads") else None,
+        v.get("verdict"), v.get("stale"), v.get("round"), att.get("count", 0), bool(att.get("stuck")), adv is None,
+    ], default=str).encode()).hexdigest()[:12]
+
+
+def suggestion_fields(name, r, att, adv, blk, s=None):
+    """A card's next step as cached: `suggestion` while it's for this state (suggest_key; s: the puck's sig, for an entry
+    from before the key), else the last one written as `suggestion_stale`, which the cards show greyed out and never send
+    while the app writes the new one. A dispatch moves the cache aside (_clear_suggest_cache): that one stands in too."""
+    key = suggest_key(r, att, adv, blk)
+    sg = cached_suggest(name)
+    out: dict = {"suggest_key": key, "suggestion": None}
+    if isinstance(sg.get("prompt"), str) and sg["prompt"] and fresh_suggest(sg, {"sig": s, "suggest_key": key, "advice": adv}):
+        out["suggestion"] = {"label": sg["label"], "prompt": sg["prompt"], "advice": sg.get("advice") or ""}
+        return out
+    for old in (sg, _read_cached_json_file(DASH / "suggest" / "prev" / f"{safe(name)}.json") or {}):
+        if isinstance(old.get("prompt"), str) and old["prompt"] and (old.get("label") or old.get("ok") is True):  # never an old cached model error
+            out["suggestion_stale"] = {"label": old.get("label") or "", "prompt": old["prompt"]}
+            break
+    return out
 
 
 def split_advice(text):
@@ -1826,9 +2210,15 @@ def _scanned_row_for(*, worktree_id=None, path=None):
 
 
 def _clear_suggest_cache(name):
+    """A dispatch or a reset puts the cached next step out of date: it moves to suggest/prev/, where the cards still show
+    it greyed out (suggestion_stale) until the next one is written."""
     if name:
+        f = DASH / "suggest" / f"{safe(name)}.json"
         with contextlib.suppress(OSError):
-            (DASH / "suggest" / f"{safe(name)}.json").unlink(missing_ok=True)
+            (DASH / "suggest" / "prev").mkdir(parents=True, exist_ok=True)
+            os.replace(f, DASH / "suggest" / "prev" / f.name)
+        with contextlib.suppress(OSError):
+            f.unlink(missing_ok=True)
 
 
 def _saved_prompt(row, name, kind, extra, unattended=False):
@@ -2374,10 +2764,7 @@ def sig(p):
 
 
 def cached_page(name):
-    try:
-        return json.loads((DASH / "pages" / f"{safe(name)}.json").read_text())
-    except (OSError, ValueError):
-        return {}
+    return _read_cached_json_file(DASH / "pages" / f"{safe(name)}.json") or {}
 
 
 def page(name, fresh=False, **designer):
@@ -2590,16 +2977,25 @@ def transcript_files(path):
             fs.append((f.stat().st_mtime, f, "claude"))
     cutoff = time.time() - 30 * 86400
     codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-    for f in codex_root.glob("*/*/*/rollout-*.jsonl"):  # ponytail: reads each recent rollout's first line; index by cwd if this gets slow
+    want_path = path.rstrip("/") or "/"
+    for day_dir in _codex_day_dirs(codex_root, cutoff):
         try:
-            mt = f.stat().st_mtime
-            if mt > cutoff:
-                with f.open(errors="replace") as fh:
-                    first = fh.readline()
-                if (json.loads(first).get("payload") or {}).get("cwd") == path:
-                    fs.append((mt, f, "codex"))
-        except (OSError, ValueError, KeyError, AttributeError, TypeError):
-            pass
+            ents = list(os.scandir(day_dir))
+        except OSError:
+            continue
+        for ent in ents:
+            if not (ent.name.startswith("rollout-") and ent.name.endswith(".jsonl") and ent.is_file()):
+                continue
+            try:
+                st = ent.stat()
+            except OSError:
+                continue
+            if st.st_mtime <= cutoff or st.st_size <= 0:
+                continue
+            ep = Path(ent.path)
+            cwd, _, _ = _codex_rollout_head(ep, st.st_ino, st.st_size)
+            if cwd == want_path:
+                fs.append((st.st_mtime, ep, "codex"))
     fs.extend(_agy_transcript_files(path, cutoff))
     return [(f, kind) for _, f, kind in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
 
@@ -3281,10 +3677,26 @@ def trees_payload(listings=None, listed_at=None):
     listedAt: when its worktrees were listed, on this host's clock (listed_at: the stream's, taken before its listing), so the app
     never takes an older listing over a newer one that landed first."""
     at = time.time() if listed_at is None else listed_at
+    _shared = _current_shared()
     failed: list[str] = []
     ts = trees(failed, listings)
     tmux_ok = add_resume(ts, [(w["path"], {"state": w["agent"]}) for w in ts])
-    bp, rh, ug, hm, sf, pe = basement_panes(), repo_hosts(ts), usage_now(), host_metrics_now(), scan_facts(), pane_events()
+    has_ug = isinstance(_shared, dict) and "usage" in _shared
+    has_hm = isinstance(_shared, dict) and "host_metrics" in _shared
+    if isinstance(_shared, dict) and has_ug and has_hm:
+        ug, hm = _shared["usage"], _shared["host_metrics"]
+        bp, rh, sf, pe = basement_panes(), repo_hosts(ts), scan_facts(), pane_events()
+    else:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_bp = pool.submit(basement_panes)
+            f_rh = pool.submit(repo_hosts, ts)
+            f_ug = None if has_ug else pool.submit(usage_now)
+            f_hm = None if has_hm else pool.submit(host_metrics_now)
+            sf, pe = scan_facts(), pane_events()
+            bp, rh = f_bp.result(), f_rh.result()
+            ug = _shared["usage"] if has_ug and isinstance(_shared, dict) else (f_ug.result() if f_ug else [])
+            hm = _shared["host_metrics"] if has_hm and isinstance(_shared, dict) else (f_hm.result() if f_hm else None)
     # listOk: the listing is complete (tmux and every ADE answered): a worktree or session it lacks may still be there
     return {"trees": ts, "listOk": tmux_ok and not failed, "listedAt": at, "panes": bp, "repoHosts": rh,
             "agents": greenlight.CONFIG.get("agents") or ["claude", "codex"], "usage": ug,
@@ -3298,16 +3710,19 @@ def _frame(with_trees):
         return snapshot()
     at = time.time()
     live = live_agents()
-    s = snapshot(live=live)
-    try:
-        native = ADES is None and ade.is_native()
-        s["basement"] = trees_payload({"native": [w for w, _ in live.values()]}, at) if native else trees_payload()
-    except Exception as e:  # Center's frame still goes out; the app falls back to `dash.py trees` for the sidebar
-        oops(["stream"], e)
+    with _shared_frame_ctx({"local_work": {}}):
+        s = snapshot(live=live)
+        try:
+            native = ADES is None and ade.is_native()
+            s["basement"] = trees_payload({"native": [w for w, _ in live.values()]}, at) if native else trees_payload()
+        except Exception as e:  # Center's frame still goes out; the app falls back to `dash.py trees` for the sidebar
+            oops(["stream"], e)
     return s
 
 
 _poked = False  # a SIGUSR1 since the last nap: the stream's next frame now (the --uitest suite's, after it changes what a frame reads)
+_WAKE_R: int | None = None
+_POKE_FD: int | None = None  # the stream's stdin, moved off fd 0: a line from the app (after an action) ends the nap as SIGUSR1 does
 
 
 def _poke(*_):
@@ -3315,49 +3730,220 @@ def _poke(*_):
     _poked = True
 
 
+def _take_stdin():
+    """The stream's stdin as a private fd for the app's pokes, and fd 0 /dev/null: our children (tmux, git, an ADE's CLI) never
+    read the app's pipe or wait on it. None when there's no stdin to take."""
+    try:
+        fd = os.dup(0)
+    except OSError:
+        return None
+    try:
+        null = os.open(os.devnull, os.O_RDONLY)
+    except OSError:
+        os.close(fd)
+        return None
+    os.dup2(null, 0)
+    os.close(null)
+    return fd
+
+
+def _give_stdin(fd):
+    """Undo _take_stdin: fd 0 is the stream's stdin again (a test's process, or a stream run by hand)."""
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.dup2(fd, 0)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _woken(ready):
+    """Read what woke the nap: the signal pipe (SIGUSR1 set _poked itself) or the app's poke on stdin. True for a poke; the
+    stdin's EOF (an app that closes it, as every caller did before pokes) ends the watch, so the nap never spins on it."""
+    global _POKE_FD
+    poked = False
+    for fd in ready:
+        try:
+            data = os.read(fd, 256)
+        except OSError:
+            data = b""
+        if fd == _POKE_FD:
+            if data:
+                poked = True
+            else:
+                _POKE_FD = None
+    return poked
+
+
 def _nap(every):
-    """time.sleep(every), cut short by a poke: one during the frame before it ends it at once, so that next frame is fresh."""
+    """Sleep `every` seconds with 0 idle wakeups via wakeup pipe, cut short immediately on SIGUSR1 or a line on the stream's stdin."""
     global _poked
     end = time.monotonic() + every
-    while not _poked and time.monotonic() < end:
-        time.sleep(0.1)
+    while not _poked:
+        rem = end - time.monotonic()
+        if rem <= 0:
+            break
+        fds = [fd for fd in (_WAKE_R, _POKE_FD) if fd is not None]
+        wait = rem if _WAKE_R is not None else min(0.1, rem)  # no wakeup pipe (not the main thread): poll, still cut short on SIGUSR1
+        if not fds:
+            time.sleep(wait)
+            continue
+        try:
+            ready, _, _ = select.select(fds, [], [], wait)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            time.sleep(min(0.1, rem))
+            continue
+        if _woken(ready):
+            break
     _poked = False
 
 
 def _frame_digest(s):
-    """Stable digest of board state (excluding per-tick timestamps/usage/basement) for stream `rev`."""
-    core = {k: v for k, v in s.items() if k not in ("ts", "usage", "basement", "rev")}
+    """Stable digest of board state (excluding per-tick timestamps/usage/metrics/basement) for stream `rev`."""
+    core = {k: v for k, v in s.items() if k not in ("ts", "usage", "hostMetrics", "basement", "basement_error", "rev", "seq", "kind", "basement_rev", "base_seq")}
     return hashlib.sha1(json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _basement_digest(b):
+    """Stable digest of Basement sidebar state (excluding volatile timestamps/metrics/one-shot events)."""
+    if not isinstance(b, dict):
+        return ""
+    core = {k: v for k, v in b.items() if k not in ("ts", "listedAt", "usage", "hostMetrics", "pane_events")}
+    return hashlib.sha1(json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _strip_unchanged_thumbs(pucks: list[dict], sent_thumbs: dict[str, str]) -> list[dict]:
+    """Return shallow-copied pucks with `mr.verify.thumbs` omitted when `thumbs_hash` matches last sent."""
+    out: list[dict] = []
+    cur_hashes: dict[str, str] = {}
+    for p in pucks:
+        mr = p.get("mr")
+        v = mr.get("verify") if isinstance(mr, dict) else None
+        th = v.get("thumbs_hash") if isinstance(v, dict) else None
+        name = p.get("name") or ""
+        if isinstance(mr, dict) and th and isinstance(v, dict) and "thumbs" in v:
+            cur_hashes[name] = th
+            if sent_thumbs.get(name) == th:
+                v2 = {k: val for k, val in v.items() if k != "thumbs"}
+                out.append({**p, "mr": {**mr, "verify": v2}})
+                continue
+        out.append(p)
+    sent_thumbs.clear()
+    sent_thumbs.update(cur_hashes)
+    return out
+
+
+_DELTA_META_KEYS = frozenset({"ts", "usage", "hostMetrics", "basement", "basement_error", "rev", "seq", "kind", "basement_rev", "base_seq", "pane_events"})
+
+
+def _encode_delta_frame(s: dict, st: dict, *, with_trees: bool = False) -> dict:
+    """Apply GREENLIGHT_STREAM_DELTA=1 heartbeat/delta framing with seq/rev/thumbs_hash tracking."""
+    digest = _frame_digest(s)
+    b_digest = _basement_digest(s.get("basement")) if "basement" in s else ""
+    center_changed = digest != st["last_digest"]
+    basement_changed = ("basement" in s) and (b_digest != st["last_basement_digest"])
+    if center_changed:
+        st["rev"] += 1
+        st["last_digest"] = digest
+    if basement_changed:
+        st["basement_rev"] += 1
+        st["last_basement_digest"] = b_digest
+    st["seq"] += 1
+    rev = f"{st['boot']}:{st['rev']}" if st.get("boot") else st["rev"]  # the stream's string rev (see _stream)
+    meta = {"seq": st["seq"], "rev": rev, "basement_rev": st["basement_rev"]}
+    b_err = {"basement_error": True} if (with_trees and "basement" not in s) else {}
+    cur_center_keys = {k for k in s if k not in _DELTA_META_KEYS}
+    if not st["sent_full"]:
+        st["sent_full"] = True
+        st["sent_keys"] = cur_center_keys
+        st["had_host_metrics"] = "hostMetrics" in s
+        st["sent_thumbs"] = {
+            p["name"]: p["mr"]["verify"]["thumbs_hash"]
+            for p in s.get("pucks") or []
+            if isinstance(p.get("mr"), dict) and isinstance(p["mr"].get("verify"), dict) and p["mr"]["verify"].get("thumbs_hash")
+        }
+        return {"kind": "full", **meta, **s}
+    pane_evs = (s.get("basement") or {}).get("pane_events") or []
+    hm_field = {"hostMetrics": s["hostMetrics"]} if "hostMetrics" in s else ({"hostMetrics": None} if st.get("had_host_metrics") else {})
+    st["had_host_metrics"] = "hostMetrics" in s
+    if not center_changed and not basement_changed:
+        return {"kind": "heartbeat", **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err, "pane_events": pane_evs}
+    out: dict = {"kind": "delta", "base_seq": st["seq"] - 1, **meta, "ts": s["ts"], "usage": s.get("usage", []), **hm_field, **b_err}
+    if center_changed:
+        for k in st.get("sent_keys", set()) - cur_center_keys:
+            out[k] = None
+        for k in cur_center_keys:
+            out[k] = _strip_unchanged_thumbs(s[k], st["sent_thumbs"]) if k == "pucks" else s[k]
+        st["sent_keys"] = cur_center_keys
+    if basement_changed:
+        out["basement"] = s["basement"]
+    elif pane_evs:
+        out["pane_events"] = pane_evs
+    return out
+
+
 def _stream(every, with_trees=False):
+    global _WAKE_R, _POKE_FD
     signal.signal(signal.SIGUSR1, _poke)
-    rev, last_digest = 0, ""
-    boot = f"{os.getpid():x}.{time.time_ns():x}"  # a restarted stream's revs never repeat the last one's: the page keeps its signature across restarts
-    while True:
-        try:
-            s = _frame(with_trees)
-            if isinstance(s, dict) and "ts" in s:
-                digest = _frame_digest(s)
-                if digest != last_digest:
-                    rev += 1
-                    last_digest = digest
-                s["rev"] = f"{boot}:{rev}"
-            print(json.dumps(s), flush=True)
-        except BrokenPipeError:
-            return
-        except Exception as e:
-            oops(["stream"], e)
+    poke_fd = _POKE_FD = _take_stdin()
+    delta_mode = os.environ.get("GREENLIGHT_STREAM_DELTA") == "1"
+    st: dict = {
+        "seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "",
+        "sent_full": False, "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False,
+        # a restarted stream's revs never repeat the last one's: the page keeps its signature across restarts
+        "boot": f"{os.getpid():x}.{time.time_ns():x}",
+    }
+    wake_r = wake_w = None
+    prev_wake = -1
+    with contextlib.suppress(OSError, ValueError):  # ValueError: set_wakeup_fd off the main thread
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        prev_wake = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+        _WAKE_R = wake_r
+    try:
+        while True:
             try:
-                print(json.dumps({"error": str(e)[:300]}), flush=True)
+                s = _frame(with_trees)
+                wire = s
+                if isinstance(s, dict) and "ts" in s:
+                    if delta_mode:
+                        wire = _encode_delta_frame(s, st, with_trees=with_trees)
+                    else:
+                        digest = _frame_digest(s)
+                        if digest != st["last_digest"]:
+                            st["rev"] += 1
+                            st["last_digest"] = digest
+                        s["rev"] = f"{st['boot']}:{st['rev']}"
+                        wire = s
+                print(json.dumps(wire, separators=(",", ":")), flush=True)
             except BrokenPipeError:
                 return
-        else:
-            try:
-                record(s["pucks"])
             except Exception as e:
+                st["sent_full"] = False
+                st["sent_thumbs"].clear()
                 oops(["stream"], e)
-        _nap(every)
+                try:
+                    print(json.dumps({"error": str(e)[:300]}, separators=(",", ":")), flush=True)
+                except BrokenPipeError:
+                    return
+            else:
+                try:
+                    record(s["pucks"])
+                except Exception as e:
+                    oops(["stream"], e)
+            _nap(every)
+    finally:
+        _WAKE_R = _POKE_FD = None
+        _give_stdin(poke_fd)
+        if prev_wake >= 0 or wake_w is not None:
+            with contextlib.suppress(OSError, ValueError):
+                signal.set_wakeup_fd(prev_wake)
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 def _model_opts(a):
@@ -3506,7 +4092,7 @@ def _cli_misc(a):
 def main():
     a = sys.argv[1:]
     if a[:1] == ["snapshot"]:
-        print(json.dumps(snapshot()))
+        print(json.dumps(snapshot(), separators=(",", ":")))
     elif a[:1] == ["stream"]:
         try:
             every = max(1.0, float(a[1])) if len(a) > 1 else 10.0
@@ -3514,7 +4100,7 @@ def main():
             every = 10.0
         _stream(every, with_trees="--trees" in a)
     elif a[:1] == ["trees"]:
-        print(json.dumps(trees_payload()))
+        print(json.dumps(trees_payload(), separators=(",", ":")))
     elif a[:1] == ["board"] and a[1:] in (["--all", "--json"], ["--json", "--all"]):
         print(json.dumps(board_json()))
     elif a[:1] == ["board"] and a[1:] in ([], ["--all"]):

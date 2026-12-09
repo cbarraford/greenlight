@@ -33,6 +33,7 @@ import errno
 import fcntl
 import json
 import os
+import queue
 import re
 import secrets
 import selectors
@@ -44,6 +45,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 from typing import Any
 
@@ -64,6 +66,8 @@ MAX_IN_BUF = 4 * 1024 * 1024
 MAX_WRITE_BUF = 1 * 1024 * 1024
 OUT_HIGH_WATER = 2 * 1024 * 1024
 OUT_LOW_WATER = 512 * 1024
+OUT_COALESCE_CAP = 65536
+OUT_FLUSH_THRESHOLD = 32768
 FAST_PATH_DIRS = (
     "~/.local/bin",
     "/opt/homebrew/bin",
@@ -249,6 +253,7 @@ class StandbyPool:
         self.last_size: tuple[int, int] = (80, 24)
         self._retired: list[tuple[subprocess.Popen[bytes], str]] = []
         self._retired_at: dict[subprocess.Popen[bytes], float] = {}
+        self._pending_kills: list[tuple[subprocess.Popen[bytes], str, float]] = []
         self._swept = False
 
     def set_opts(self, tmux_opts: list[str], hooks: list[str]) -> None:
@@ -320,6 +325,48 @@ class StandbyPool:
         if session and self.tmux_bin:
             self._run_quick(["kill-session", "-t", f"={session}"], timeout=2.0)
 
+    def kill_session_async(self, session: str) -> None:
+        """Spawn non-blocking `tmux kill-session` so the keystroke loop never stalls."""
+        if not session or not self.tmux_bin:
+            return
+        try:
+            proc = subprocess.Popen(
+                [self.tmux_bin, "-L", self.socket, "kill-session", "-t", f"={session}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self.env,
+                close_fds=True,
+            )
+            self._pending_kills.append((proc, session, time.monotonic()))
+        except (OSError, ValueError):
+            self.kill_session(session)
+
+    def wait_pending_kills(self, session: str | None = None, timeout: float = 2.0) -> None:
+        """Wait for in-flight async kill-session procs (all, or matching `session`), falling back to sync kill."""
+        if not self._pending_kills:
+            return
+        deadline = time.monotonic() + timeout
+        still: list[tuple[subprocess.Popen[bytes], str, float]] = []
+        for proc, target, started in self._pending_kills:
+            if session is not None and target != session:
+                still.append((proc, target, started))
+                continue
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.3)
+                if target:
+                    self.kill_session(target)
+        self._pending_kills = still
+
+    def has_pending_work(self) -> bool:
+        return self.warm_proc is not None or bool(self._retired) or bool(self._pending_kills)
+
     def _reap_proc(self) -> None:
         if self.warm_proc is None:
             return
@@ -351,9 +398,21 @@ class StandbyPool:
 
     def tick(self) -> None:
         self._reap_proc()
+        now = time.monotonic()
+        if self._pending_kills:
+            still_k: list[tuple[subprocess.Popen[bytes], str, float]] = []
+            for proc, target, started in self._pending_kills:
+                rc = proc.poll()
+                if rc is None and now - started > WARM_DEADLINE:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        rc = proc.wait(timeout=0.3)
+                if rc is None:
+                    still_k.append((proc, target, started))
+            self._pending_kills = still_k
         if not self._retired:
             return
-        now = time.monotonic()
         still: list[tuple[subprocess.Popen[bytes], str]] = []
         for proc, name in self._retired:
             if self._poll_retired(proc, now) is None:
@@ -513,6 +572,48 @@ class StandbyPool:
                 self.kill_session(name)
         self._retired.clear()
         self._retired_at.clear()
+        self.wait_pending_kills(timeout=2.0)
+
+
+def _sweep_stale_sessions(tmux_bin: str | None, socket: str, env: dict[str, str]) -> None:
+    """Thread-safe standalone sweep of dead-bridge `gl-warm-*` sessions using immutable snapshots."""
+    if not tmux_bin:
+        return
+    try:
+        r = subprocess.run(
+            [tmux_bin, "-L", socket, "list-sessions", "-F", "#{session_name}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            text=True,
+            timeout=2.0,
+        )
+        names = r.stdout.splitlines() if r.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        return
+    me = os.getpid()
+    for name in names:
+        m = WARM_PID_RE.fullmatch(name)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        if pid <= 0 or pid == me:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [tmux_bin, "-L", socket, "kill-session", "-t", f"={name}"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    timeout=2.0,
+                )
+        except OSError:
+            pass
 
 
 def _in_dir(cwd: str, cmd: str) -> str:
@@ -563,6 +664,14 @@ class TermBridge:
         self._paused_read = False
         self._reaping: list[tuple[PaneProc, float]] = []
         self._stop = False
+        self._out_failed = False
+        self._bg_wake_lock = threading.Lock()
+        self._bg_wake_r: int | None = None
+        self._bg_wake_w: int | None = None
+        self._bg_jobs: queue.SimpleQueue[tuple[str, Any] | None] = queue.SimpleQueue()
+        self._bg_results: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
+        self._bg_thread: threading.Thread | None = None
+        self._defer_flush = False
 
     def _update_pane_events(self, pane: PaneProc) -> None:
         if pane.master_fd < 0 or self.panes.get(pane.pane_id) is not pane:
@@ -599,19 +708,33 @@ class TermBridge:
                 self.sel.unregister(self.out_fd)
             self._out_registered = False
 
-    def _flush_out(self) -> None:
-        while self._out_buf and not self._stop:
+    def _flush_out(self, *, allow_stopped: bool = False) -> None:
+        if self._out_buf and (allow_stopped or not self._stop) and not getattr(self, "_out_failed", False):
+            written = 0
+            mv = memoryview(self._out_buf)
             try:
-                n = os.write(self.out_fd, self._out_buf)
-                if n <= 0:
-                    self._stop = True
-                    break
-                del self._out_buf[:n]
-            except BlockingIOError:
-                break
-            except OSError:
-                self._stop = True
-                break
+                total = len(mv)
+                while written < total and (allow_stopped or not self._stop):
+                    try:
+                        n = os.write(self.out_fd, mv[written:])
+                        if n <= 0:
+                            self._out_failed = True
+                            self._stop = True
+                            break
+                        written += n
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        self._out_failed = True
+                        self._stop = True
+                        break
+            finally:
+                mv.release()
+            if written:
+                if written >= len(self._out_buf):
+                    self._out_buf.clear()
+                else:
+                    del self._out_buf[:written]
         if len(self._out_buf) >= OUT_HIGH_WATER:
             self._set_read_pause(True)
         elif len(self._out_buf) <= OUT_LOW_WATER:
@@ -623,7 +746,8 @@ class TermBridge:
             return
         payload = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
         self._out_buf.extend(payload)
-        self._flush_out()
+        if not getattr(self, "_defer_flush", False) or len(self._out_buf) >= OUT_FLUSH_THRESHOLD:
+            self._flush_out()
 
     def _emit_out(self, pane_id: str, data: bytes, mark: bool = False) -> None:
         if data:
@@ -760,6 +884,7 @@ class TermBridge:
         session = valid_session(msg.get("session"))
         if not pane_id or not session:
             return
+        self.pool.wait_pending_kills(session=session, timeout=2.0)
         self._drop_pane(pane_id, emit_exit=False)
         cwd = resolve_cwd(msg.get("cwd"))
         cols, rows = clamp_size(msg.get("cols"), msg.get("rows"))
@@ -797,18 +922,32 @@ class TermBridge:
     def _flush_pane_write(self, pane: PaneProc) -> None:
         if pane.master_fd < 0 or self.panes.get(pane.pane_id) is not pane:
             return
-        while pane.write_buf:
+        if pane.write_buf:
+            written = 0
+            mv = memoryview(pane.write_buf)
             try:
-                n = os.write(pane.master_fd, pane.write_buf)
-                if n > 0:
-                    del pane.write_buf[:n]
+                total = len(mv)
+                while written < total:
+                    try:
+                        n = os.write(pane.master_fd, mv[written:])
+                        if n > 0:
+                            written += n
+                        else:
+                            break
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        mv.release()
+                        self._drop_pane(pane.pane_id, emit_exit=True)
+                        return
+            finally:
+                with contextlib.suppress(ValueError):
+                    mv.release()
+            if written:
+                if written >= len(pane.write_buf):
+                    pane.write_buf.clear()
                 else:
-                    break
-            except BlockingIOError:
-                break
-            except OSError:
-                self._drop_pane(pane.pane_id, emit_exit=True)
-                return
+                    del pane.write_buf[:written]
         self._update_pane_events(pane)
 
     def _handle_size(self, msg: dict[str, Any]) -> None:
@@ -824,12 +963,18 @@ class TermBridge:
             self._drop_pane(pane_id, emit_exit=False)
         session = valid_session(msg.get("session"))
         if msg.get("kill") and session:
-            self.pool.kill_session(session)
+            if getattr(self, "_bg_thread", None) is not None:
+                self.pool.kill_session_async(session)
+            else:
+                self.pool.kill_session(session)
 
     def _handle_kill(self, msg: dict[str, Any]) -> None:
         session = valid_session(msg.get("session"))
         if session:
-            self.pool.kill_session(session)
+            if getattr(self, "_bg_thread", None) is not None:
+                self.pool.kill_session_async(session)
+            else:
+                self.pool.kill_session(session)
 
     def _handle_config(self, msg: dict[str, Any]) -> None:
         raw_opts = msg.get("tmux_opts")
@@ -861,8 +1006,12 @@ class TermBridge:
         elif op == "config":
             self._handle_config(msg)
         elif op == "metrics":
-            self.send({"e": "metrics", "metrics": host_metrics.collect()})
+            if getattr(self, "_bg_thread", None) is not None:
+                self._bg_jobs.put(("metrics", None))
+            else:
+                self.send({"e": "metrics", "metrics": host_metrics.collect()})
         elif op == "ping":
+            self.pool.wait_pending_kills(timeout=2.0)
             self.send({"e": "pong"})
 
     def _read_stdin(self) -> None:
@@ -877,15 +1026,17 @@ class TermBridge:
             self._stop = True
             return
         self._in_buf.extend(chunk)
+        pos = 0
+        buf_len = len(self._in_buf)
         while not self._stop:
-            nl = self._in_buf.find(b"\n")
+            nl = self._in_buf.find(b"\n", pos)
             if nl < 0:
-                if len(self._in_buf) > MAX_IN_BUF:
-                    self._in_buf.clear()
+                if buf_len - pos > MAX_IN_BUF:
+                    pos = buf_len
                     self._in_drop_until_nl = True
                 break
-            raw_line = bytes(self._in_buf[:nl])
-            del self._in_buf[: nl + 1]
+            raw_line = bytes(self._in_buf[pos:nl])
+            pos = nl + 1
             if self._in_drop_until_nl:
                 self._in_drop_until_nl = False
                 continue
@@ -901,23 +1052,79 @@ class TermBridge:
                     self._handle_message(obj)
                 except Exception as exc:
                     diag.event("bridge_err", **diag.failure(exc))
+        if pos:
+            if pos >= len(self._in_buf):
+                self._in_buf.clear()
+            else:
+                del self._in_buf[:pos]
 
     def _read_pane(self, pane: PaneProc) -> None:
         if pane.master_fd < 0 or self.panes.get(pane.pane_id) is not pane:
             return
-        try:
-            chunk = os.read(pane.master_fd, 65536)
-        except BlockingIOError:
-            return
-        except OSError as exc:
-            if exc.errno in (errno.EINTR, errno.EAGAIN):
+        chunks: list[bytes] = []
+        total = 0
+        eof = False
+        while total < OUT_COALESCE_CAP:
+            try:
+                chunk = os.read(pane.master_fd, min(65536, OUT_COALESCE_CAP - total))
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.EINTR, errno.EAGAIN):
+                    break
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if chunks:
+            self._emit_out(pane.pane_id, chunks[0] if len(chunks) == 1 else b"".join(chunks))
+        if eof:
+            self._drop_pane(pane.pane_id, emit_exit=True)
+
+    def _bg_worker(self) -> None:
+        while True:
+            job = self._bg_jobs.get()
+            if job is None:
                 return
-            self._drop_pane(pane.pane_id, emit_exit=True)
-            return
-        if not chunk:
-            self._drop_pane(pane.pane_id, emit_exit=True)
-            return
-        self._emit_out(pane.pane_id, chunk)
+            kind, arg = job
+            try:
+                if kind == "metrics":
+                    self._bg_results.put({"e": "metrics", "metrics": host_metrics.collect()})
+                    with self._bg_wake_lock:
+                        if self._bg_wake_w is not None:
+                            with contextlib.suppress(OSError):
+                                os.write(self._bg_wake_w, b"1")
+                elif kind == "sweep":
+                    tmux_bin, sock, env_copy = arg
+                    _sweep_stale_sessions(tmux_bin, sock, env_copy)
+            except Exception as exc:  # noqa: BLE001 - background worker must never crash bridge
+                diag.event("bridge_err", **diag.failure(exc))
+
+    def _start_bg(self) -> None:
+        try:
+            r_fd, w_fd = os.pipe()
+            _set_nonblock(r_fd)
+            _set_nonblock(w_fd)
+            self._bg_wake_r, self._bg_wake_w = r_fd, w_fd
+            self.sel.register(r_fd, selectors.EVENT_READ, "bg_wake")
+            self._bg_thread = threading.Thread(target=self._bg_worker, name="term-bridge-bg", daemon=True)
+            self._bg_thread.start()
+        except OSError:
+            self._bg_thread = None
+
+    def _drain_bg(self) -> None:
+        if self._bg_wake_r is not None:
+            with contextlib.suppress(OSError):
+                os.read(self._bg_wake_r, 256)
+        while not self._stop:
+            try:
+                msg = self._bg_results.get_nowait()
+            except queue.Empty:
+                break
+            self.send(msg)
 
     def _drain_wake(self) -> None:
         if self.wake_fd is None:
@@ -933,6 +1140,8 @@ class TermBridge:
             self._flush_out()
         elif data == "wake":
             self._drain_wake()
+        elif data == "bg_wake":
+            self._drain_bg()
         elif isinstance(data, PaneProc):
             if self.panes.get(data.pane_id) is not data:
                 return
@@ -941,6 +1150,23 @@ class TermBridge:
             if (mask & selectors.EVENT_WRITE) and self.panes.get(data.pane_id) is data:
                 self._flush_pane_write(data)
 
+    def _select_timeout(self) -> float | None:
+        if self._reaping:
+            return 0.1
+        if self.pool.has_pending_work():
+            return 0.5
+        return None
+
+    def _event_priority(self, item: tuple[selectors.SelectorKey, int]) -> int:
+        data = item[0].data
+        if data == "stdout":
+            return 0
+        if data in ("wake", "bg_wake"):
+            return 1
+        if data == "stdin":
+            return 2
+        return 3
+
     def run(self) -> int:
         _set_nonblock(self.in_fd)
         _set_nonblock(self.out_fd)
@@ -948,22 +1174,52 @@ class TermBridge:
         if self.wake_fd is not None:
             _set_nonblock(self.wake_fd)
             self.sel.register(self.wake_fd, selectors.EVENT_READ, "wake")
-        self.pool.sweep_stale()
-        self.send({"e": "ready", "v": 1, "tmux": bool(self.tmux_bin)})
         try:
+            self._start_bg()
+            self.send({"e": "ready", "v": 1, "tmux": bool(self.tmux_bin)})
+            if self._bg_thread is not None:
+                self._bg_jobs.put(("sweep", (self.tmux_bin, self.socket, dict(self.env))))
+            else:
+                self.pool.sweep_stale()
             while not self._stop:
-                ready = self.sel.select(timeout=0.5)
-                for key, mask in ready:
-                    self._dispatch_event(key, mask)
-                    if self._stop:
-                        break
+                ready = self.sel.select(timeout=self._select_timeout())
+                if len(ready) > 1:
+                    ready.sort(key=self._event_priority)
+                self._defer_flush = True
+                try:
+                    for key, mask in ready:
+                        self._dispatch_event(key, mask)
+                        if self._stop:
+                            break
+                finally:
+                    self._defer_flush = False
+                if self._out_buf and not self._out_failed:
+                    self._flush_out(allow_stopped=True)
                 self.pool.tick()
                 self._reap_exiting()
         finally:
+            if self._out_buf and not self._out_failed:
+                self._flush_out(allow_stopped=True)
             self.shutdown()
         return 0
 
     def shutdown(self) -> None:
+        if self._bg_thread is not None:
+            self._bg_jobs.put(None)
+            self._bg_thread.join(timeout=1.0)
+            self._bg_thread = None
+        if self._bg_wake_r is not None:
+            with contextlib.suppress(KeyError, ValueError):
+                self.sel.unregister(self._bg_wake_r)
+        with self._bg_wake_lock:
+            wake_w = self._bg_wake_w
+            self._bg_wake_w = None
+        wake_r = self._bg_wake_r
+        self._bg_wake_r = None
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
         for pane_id in list(self.panes):
             pane = self.panes.pop(pane_id, None)
             if not pane:

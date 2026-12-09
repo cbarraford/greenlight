@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import bins
@@ -142,13 +143,19 @@ def _ps(fields):
     return p.stdout.splitlines()
 
 
+
+
 def _proc_mac():
     """ps has no NUL-split argv: the program is `comm` (its whole path, spaces and all: ~/Library/Application Support/…),
     the arguments are what follows it in `args`."""
-    args = {int(p[0]): p[1] if len(p) > 1 else "" for line in _ps("pid=,args=") if (p := line.strip().split(None, 1)) and p[0].isdigit()}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_args = ex.submit(_ps, "pid=,args=")
+        f_stat = ex.submit(_ps, "pid=,ppid=,etime=,uid=,tty=,comm=")
+        args_lines, stat_lines = f_args.result(), f_stat.result()
+    args = {int(p[0]): p[1] if len(p) > 1 else "" for line in args_lines if (p := line.strip().split(None, 1)) and p[0].isdigit()}
     out, now = {}, int(time.time())
     me = str(os.getuid())
-    for line in _ps("pid=,ppid=,etime=,uid=,tty=,comm="):
+    for line in stat_lines:
         parts = line.split(None, 5)
         if len(parts) >= 5 and parts[0].isdigit() and parts[1].isdigit():
             pid, comm, up = int(parts[0]), parts[5] if len(parts) > 5 else "", etime_secs(parts[2])
@@ -222,9 +229,15 @@ def scan(procs=None, roots=None, cwd_of=None):
     agent another agent started counts on its own only in another folder (a claude's own children aren't another
     agent; a codex it runs in another worktree is). procs/roots/cwd_of: injected by tests."""
     mac = platform.system() == "Darwin"
-    if procs is None:
-        procs = _proc_mac() if mac else _proc_linux()
-    roots = _tmux_roots() if roots is None else roots
+    if procs is None and roots is None:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_procs = ex.submit(_proc_mac if mac else _proc_linux)
+            f_roots = ex.submit(_tmux_roots)
+            procs, roots = f_procs.result(), f_roots.result()
+    else:
+        if procs is None:
+            procs = _proc_mac() if mac else _proc_linux()
+        roots = _tmux_roots() if roots is None else roots
     roots = roots if isinstance(roots, dict) else dict.fromkeys(roots)  # tests: a set, no folders
 
     def root_of(pid):

@@ -81,7 +81,9 @@ struct SidebarMaterial: NSViewRepresentable {
 
 struct SettingsWindowView: View {
     @ObservedObject var c: Core
-    var body: some View { SettingsView(c: c) }
+    var body: some View {
+        if c.settingsOpen { SettingsView(c: c) }
+    }
 }
 
 /// Settings (§10.20): the system sidebar (its own material: search, then this Mac's panes and Greenlight's on its host) beside
@@ -98,7 +100,7 @@ struct SettingsActions {
     var askKey: (String, String, String) -> Void = { delegate.askKey($0, $1, $2) }
     var recordShortcut: () -> Void = { delegate.recordShortcut() }
     var setTypesafeKey: () -> Void = { delegate.setTypesafeKey() }
-    var pushTrees: () -> Void = { delegate.pushTrees() }
+    var refreshTrees: () -> Void = { delegate.wantTrees(.action) }
     var rescan: () -> Void = { delegate.rescan() }
 }
 

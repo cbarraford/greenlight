@@ -93,6 +93,7 @@ body.noside:not(.sliding) #side,body.noside:not(.sliding) #sdv{display:none}  /*
 /* the status pill (§10.5): tint, glyph, label; neutral states are element.rest */
 .badge{display:flex;align-items:center;gap:4px;flex-shrink:0;height:20px;padding:0 6px;box-sizing:border-box;border-radius:var(--r-full);background:var(--tn-bg,var(--fill));color:var(--tn,var(--dim));font:500 var(--fs-cap)/14px var(--font);white-space:nowrap}
 @keyframes spin{to{transform:rotate(360deg)}} .spin,svg[data-icon="working"]{animation:spin .9s linear infinite}
+body.gl-hidden *,body.paused *{animation-play-state:paused !important}
 .tm{position:relative;display:flex;align-items:center;gap:8px;height:28px;padding:0 4px 0 28px;box-sizing:border-box;border-radius:var(--r-sm);color:var(--dim)}
 .tm.on{color:var(--fg)} .tm.ns{margin-top:4px} /* a new set of tabs */
 /* the row's state: the status glyph in its colour (§10.12); no glyph is a quiet ring */
@@ -532,7 +533,7 @@ const GLDiff = (() => {
   function parse(o){
     const files = [], by = new Map(), list = Array.isArray(o.files) ? o.files : [];
     list.forEach(([raw, a, d], i) => {
-      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: ""};
+      const path = renamed(raw), f = {path, label: raw, add: a, del: d, status: (o.status || [])[i] || "M", hunks: [], note: "", text: "", _parts: []};
       files.push(f); by.set(path, f); by.set(raw, f);
     });
     let f = null, hk = null, on = 0, nn = 0;
@@ -540,15 +541,20 @@ const GLDiff = (() => {
       if (l.startsWith("diff --git ")) {
         const dm = l.match(/^diff --git (?:"a\/.*?"|a\/.*) (?:"b\/(.*)"|b\/(.*))$/);
         const path = dm ? (dm[1] ?? dm[2]) : l.replace(/^diff --git a\/.* b\//, "");
-        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: ""}; files.push(f); by.set(path, f) }
+        f = by.get(path); if (!f) { f = {path, label: path, add: "", del: "", status: "M", hunks: [], note: "", text: "", _parts: []}; files.push(f); by.set(path, f) }
         hk = null; continue;
       }
       if (!f || !l || l[0] === "\\" || SKIP.test(l)) continue;
       const m = l.match(HUNK);
-      if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f.text += l + "\n"; continue }
+      if (m) { on = +m[1]; nn = +m[2]; hk = {head: l, lines: []}; f.hunks.push(hk); f._parts.push(l); continue }
       if (!hk || !" +-".includes(l[0])) { f.note = (f.note ? f.note + " " : "") + l; continue }  // "(file exceeds diff size limit)"
       hk.lines.push({k: l[0], t: l.slice(1), o: l[0] === "+" ? null : on++, n: l[0] === "-" ? null : nn++});
-      f.text += l + "\n";
+      f._parts.push(l);
+    }
+    for (const x of files) {
+      x.text = x._parts.length ? x._parts.join("\n") + "\n" : "";
+      x.hash = hash(x.text + x.note);
+      delete x._parts;
     }
     return files;
   }
@@ -589,29 +595,29 @@ const GLDiff = (() => {
     const root = el("div", "gldiff" + (opts.page ? " page" : "")), bar = el("div", "dtb"), body = el("div", "dfb"), nav = el("nav"), view = el("section", "dfv");
     nav.setAttribute("aria-label", "Changed files"); view.setAttribute("aria-label", "Changes"); body.append(nav, view); root.append(bar, body);
     view.addEventListener("scroll", () => { st.top = view.scrollTop }); nav.addEventListener("scroll", () => { st.nav = nav.scrollTop });
-    const isViewed = f => viewed[f.path] === hash(f.text + f.note);
-    const nn = new Map(), heads = new Map();
+    const isViewed = f => viewed[f.path] === f.hash;
+    const nn = new Map(), heads = new Map(), fileRecs = new Map();
     const add = files.reduce((n, f) => n + num(f.add), 0), del = files.reduce((n, f) => n + num(f.del), 0);
 
     // the toolbar: Unified | Split, the viewed badge, and whether viewed files fold away
     const seg = el("div", "seg"); seg.setAttribute("role", "radiogroup"); seg.setAttribute("aria-label", "Layout");
-    const lay = [["Unified", "unified"], ["Split", "split"]].map(([t, m]) => { const b = btn("", t, () => { layout = m; set(PREF.layout, m); draw() }); b.setAttribute("role", "radio"); b.dataset.layout = m; seg.append(b); return b });
-    const badge = el("span", "dvw"), fold = btn("lite dfold", "Collapse viewed", () => { collapse = !collapse; set(PREF.collapse, collapse ? "1" : "0"); st.open.clear(); draw() });
+    const lay = [["Unified", "unified"], ["Split", "split"]].map(([t, m]) => { const b = btn("", t, () => { if (layout === m) return; layout = m; set(PREF.layout, m); draw() }); b.setAttribute("role", "radio"); b.dataset.layout = m; seg.append(b); return b });
+    const badge = el("span", "dvw"), fold = btn("lite dfold", "Collapse viewed", () => { collapse = !collapse; set(PREF.collapse, collapse ? "1" : "0"); st.open.clear(); syncFoldAll() });
     badge.setAttribute("role", "status"); bar.append(seg, el("span", "gap"), badge, fold);
 
     const sum = el("div", "dsum"); sum.append(`${files.length} file${files.length === 1 ? "" : "s"} · `, el("span", "pl", `+${add}`), " ", el("span", "mi", `−${del}`)); nav.append(sum);
     const rows = new Map();  // `${f}|${side}|${line}` → its row, where a note goes
     const count = () => {
-      const k = notes.filter(n => String(n.text || "").trim()).length, v = files.filter(isViewed).length;
-      nn.forEach((x, p) => { const m = notes.filter(n => n.f === p).length; x.textContent = m || ""; x.hidden = !m });
+      let k = 0, v = 0; const perFile = new Map();
+      for (const n of notes) {
+        if (String(n.text || "").trim()) k++;
+        perFile.set(n.f, (perFile.get(n.f) || 0) + 1);
+      }
+      for (const f of files) if (isViewed(f)) v++;
+      nn.forEach((x, p) => { const m = perFile.get(p) || 0; x.textContent = m || ""; x.hidden = !m });
       badge.textContent = `${v} / ${files.length} viewed`; badge.classList.toggle("all", !!files.length && v === files.length);
       opts.onChange?.(k);
       return k;
-    };
-    const toggleViewed = (f, on) => {
-      if (on) viewed[f.path] = hash(f.text + f.note); else delete viewed[f.path];
-      st.open.delete(f.path); viewedSave(vkey, viewed); draw();
-      if (on && collapse) heads.get(f.path)?.scrollIntoView?.({block: "nearest"});
     };
     const noteBox = (r, n) => {
       const box = el("div", "dn"), col = el("div"), lb = el("span", "lb"), ta = el("textarea"), id = "dn-" + (n.id ||= ++uid);
@@ -630,6 +636,7 @@ const GLDiff = (() => {
     // a click on a line opens (or focuses) its note; shift-click another line of the same file and side: one note on the range
     const pick = (e, f, side, at) => {
       const r = rowOf(f, side, at);
+      if (!r) return;
       if (e.shiftKey && last && last.f === f && last.side === side && last.at !== at) {
         const lo = Math.min(last.at, at), hi = Math.max(last.at, at), n = {f, at: lo, end: hi, side, text: ""};
         const was = notes.find(x => x.f === f && x.side === side && x.at === last.at && x.end == null && !String(x.text || "").trim());  // the click that started the range: its empty note becomes the range's
@@ -641,6 +648,15 @@ const GLDiff = (() => {
       if (open) { const ta = root.querySelector(`.dn[data-note="${open.id}"] textarea`); if (ta) return ta.focus() }
       const n = {f, at, side, text: ""}; notes.push(n); noteBox(r, n).focus(); count();
     };
+    view.addEventListener("click", e => {
+      const r = e.target.closest?.(".dl[data-at]"); if (!r) return;
+      const sec = r.closest(".dff"); if (!sec) return;
+      pick(e, sec.dataset.path, r.dataset.s, +r.dataset.at);
+    });
+    view.addEventListener("mouseover", e => {
+      const r = e.target.closest?.(".dl[data-at]");
+      if (r && !r.title) r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
+    });
     const mark = n => {
       const hi = n.end ?? n.at;
       if (hi - n.at <= 2000) { for (let i = n.at; i <= hi; i++) rowOf(n.f, n.side, i)?.classList.add("sel"); return }
@@ -651,57 +667,165 @@ const GLDiff = (() => {
       const r = el("div", "dl" + (x ? x.k === "+" ? " ad" : x.k === "-" ? " rm" : "" : " nil"));
       if (!x) return r;
       const s = x.k === "-" ? "old" : "new", at = s === "old" ? x.o : x.n, numAt = (side || s) === "old" ? x.o : x.n;  // context lines anchor to "new" on both sides of Split so notes survive layout switches
-      r.append(el("i", "", String(numAt ?? "")), (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
-      r.title = `Leave ${who()} a note on this line · Shift-click another for a range`;
-      r.onclick = e => pick(e, f.path, s, at);
+      const gi = document.createElement("i"); gi.textContent = String(numAt ?? "");
+      r.append(gi, (x.k === " " ? " " : x.k === "-" ? "−" : "+") + x.t);
+      r.dataset.s = s; r.dataset.at = String(at);
       if (side !== "old" || x.k === "-") rows.set(`${f.path}|${s}|${at}`, r);
       return r;
     };
+    const attachFileNotes = f => {
+      for (const n of notes) if (n.f === f.path) {
+        const r = rowOf(n.f, n.side || "new", n.end ?? n.at);
+        if (r) { if (n.end != null) mark(n); noteBox(r, n) }
+      }
+    };
+    const clearFileRows = f => {
+      const pre = `${f.path}|`;
+      for (const k of [...rows.keys()]) if (k.startsWith(pre)) rows.delete(k);
+    };
+    const fillFileBody = rec => {
+      if (rec.bodyBuilt) return 0;
+      rec.bodyBuilt = true;
+      const {f, sec} = rec, frag = document.createDocumentFragment();
+      let rendered = 0;
+      for (const hk of f.hunks) {
+        frag.append(el("div", "dl hk", hk.head));
+        if (layout === "split") {
+          for (const [a, b] of pairs(hk.lines)) { const r = el("div", "dl2"); r.append(line(f, a, "old"), line(f, b, "new")); frag.append(r); rendered++ }
+        } else {
+          for (const x of hk.lines) { frag.append(line(f, x)); rendered++ }
+        }
+      }
+      if (f.note) frag.append(el("div", "dcut", f.note));
+      else if (!f.hunks.length) frag.append(el("div", "dcut", f.add === "-" ? "Binary file: not shown." : o.cut ? "Past the cut: open it in your editor." : "No line changes."));
+      sec.append(frag);
+      attachFileNotes(f);
+      return rendered;
+    };
+    const clearFileBody = rec => {
+      if (!rec.bodyBuilt) return;
+      rec.bodyBuilt = false;
+      clearFileRows(rec.f);
+      while (rec.sec.lastChild && rec.sec.lastChild !== rec.hd) rec.sec.lastChild.remove();
+    };
+    const syncFileChrome = rec => {
+      const {f, sec, chev, cb, lbl, navBtn} = rec, v = isViewed(f), shut = v && collapse && !st.open.has(f.path);
+      sec.classList.toggle("vw", v);
+      chev.replaceChildren(ico(shut ? "chevron-right" : "chevron-down", 14));
+      chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`);
+      chev.setAttribute("aria-expanded", String(!shut));
+      chev.disabled = !v;
+      cb.checked = v;
+      lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
+      navBtn.classList.toggle("vw", v);
+      navBtn.title = `${STATUS[f.status] || f.status}${v ? " · viewed" : ""}`;
+      const ck = v ? ico("check", 12) : el("span", "ck");
+      rec.navCk.replaceWith(ck); rec.navCk = ck;
+      if (shut) clearFileBody(rec); else fillFileBody(rec);
+    };
+    const toggleViewed = (f, on) => {
+      if (on) viewed[f.path] = f.hash; else delete viewed[f.path];
+      st.open.delete(f.path); viewedSave(vkey, viewed);
+      const rec = fileRecs.get(f.path);
+      if (rec) syncFileChrome(rec);
+      count();
+      if (on && collapse) heads.get(f.path)?.scrollIntoView?.({block: "nearest"});
+    };
+    const syncFoldAll = () => {
+      fold.setAttribute("aria-pressed", String(collapse));
+      for (const rec of fileRecs.values()) if (isViewed(rec.f)) syncFileChrome(rec);
+    };
+    let drawGen = 0, chunkRaf = 0;
+    const cancelChunk = () => { drawGen++; if (chunkRaf) { cancelAnimationFrame(chunkRaf); chunkRaf = 0 } };
     function draw(){
-      rows.clear(); nn.clear(); heads.clear(); view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
+      cancelChunk();
+      const gen = drawGen;
+      rows.clear(); nn.clear(); heads.clear(); fileRecs.clear();
+      view.replaceChildren(); nav.querySelectorAll("button").forEach(b => b.remove());
       lay.forEach(b => b.setAttribute("aria-checked", String(b.dataset.layout === layout)));
       fold.setAttribute("aria-pressed", String(collapse)); root.classList.toggle("split", layout === "split");
+      const vFrag = document.createDocumentFragment(), nFrag = document.createDocumentFragment(), pending = [], orderedRecs = [];
+      const notedFiles = new Set(notes.map(n => n.f));
+      let syncLines = 0;
+      const SYNC_BUDGET = 260;
       for (const f of files) {
         const v = isViewed(f), shut = v && collapse && !st.open.has(f.path), sec = el("div", "dff" + (v ? " vw" : "")), hd = el("div", "dfh");
-        const chev = btn("dch", "", () => { if (shut) st.open.add(f.path); else if (v) st.open.delete(f.path); else return; draw() }, shut ? "chevron-right" : "chevron-down");
+        sec.dataset.path = f.path;
+        const chev = btn("dch", "", () => {
+          const isV = isViewed(f), isShut = isV && collapse && !st.open.has(f.path);
+          if (isShut) st.open.add(f.path); else if (isV) st.open.delete(f.path); else return;
+          syncFileChrome(rec);
+        }, shut ? "chevron-right" : "chevron-down");
         chev.setAttribute("aria-label", shut ? `Show ${f.path}` : `${f.path}`); chev.setAttribute("aria-expanded", String(!shut)); chev.disabled = !v;
         const k = f.status, stv = el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k); stv.title = STATUS[k] || k;
         const cb = el("input"); cb.type = "checkbox"; cb.checked = v; cb.onchange = () => toggleViewed(f, cb.checked);
         const lbl = el("label", "dvc"); lbl.append(cb, "Viewed"); lbl.title = v ? "Viewed at this commit" : "Mark viewed: it folds away";
         hd.append(chev, stv, el("span", "fp", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""), lbl);
         sec.append(hd); heads.set(f.path, hd);
-        if (!shut) {
-          for (const hk of f.hunks) {
-            const hr = el("div", "dl hk", hk.head); sec.append(hr);
-            if (layout === "split") for (const [a, b] of pairs(hk.lines)) { const r = el("div", "dl2"); r.append(line(f, a, "old"), line(f, b, "new")); sec.append(r) }
-            else for (const x of hk.lines) sec.append(line(f, x));
-          }
-          if (f.note) sec.append(el("div", "dcut", f.note));
-          else if (!f.hunks.length) sec.append(el("div", "dcut", f.add === "-" ? "Binary file: not shown." : o.cut ? "Past the cut: open it in your editor." : "No line changes."));
-        }
-        view.append(sec);
         const b = el("button", v ? "vw" : ""); b.type = "button"; b.title = `${STATUS[k] || k}${v ? " · viewed" : ""}`;
         b.append(el("span", `st ${/^[A-Z]$/.test(k) ? k : "M"}`, k), el("span", "", f.label || f.path), el("span", "pl", num(f.add) ? "+" + f.add : ""), el("span", "mi", num(f.del) ? "−" + f.del : ""));
-        const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c); b.append(c, v ? ico("check", 12) : el("span", "ck"));
-        b.onclick = () => { hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true}) }; nav.append(b);
+        const c = el("span", "nn"); c.hidden = true; nn.set(f.path, c);
+        const ck = v ? ico("check", 12) : el("span", "ck");
+        b.append(c, ck);
+        const fi = orderedRecs.length, rec = {f, sec, hd, chev, cb, lbl, navBtn: b, navCk: ck, bodyBuilt: false};
+        orderedRecs.push(rec);
+        fileRecs.set(f.path, rec);
+        b.onclick = () => {
+          for (let j = 0; j <= fi; j++) {
+            const r = orderedRecs[j], rv = isViewed(r.f), rShut = rv && collapse && !st.open.has(r.f.path);
+            if (!rShut && !r.bodyBuilt) fillFileBody(r);
+          }
+          hd.scrollIntoView({block: "start"}); hd.querySelector("button")?.focus({preventScroll: true});
+        };
+        if (!shut) {
+          if (syncLines < SYNC_BUDGET || notedFiles.has(f.path)) syncLines += fillFileBody(rec);
+          else pending.push(rec);
+        }
+        vFrag.append(sec); nFrag.append(b);
       }
       if (o.cut) {
         const c = el("div", "dcut big"); c.append(el("span", "", "The rest is cut (over 300 KB): open it in your editor."));
         if (opts.onEditor) c.append(btn("btn sm", `Open in ${opts.editor || "editor"}`, opts.onEditor, "external"));
-        view.append(c);
+        vFrag.append(c);
       }
-      if (!files.length) view.append(el("div", "dcut", o.mode === "head" ? "Nothing uncommitted." : `No changes from ${o.base || "its base"}.`));
-      for (const n of notes) { const r = rowOf(n.f, n.side || "new", n.end ?? n.at); if (r) { if (n.end != null) mark(n); noteBox(r, n) } }  // notes written before a switch or a reopen
+      if (!files.length) vFrag.append(el("div", "dcut", o.mode === "head" ? "Nothing uncommitted." : `No changes from ${o.base || "its base"}.`));
+      view.append(vFrag); nav.append(nFrag);
       count();
+      if (pending.length) {
+        let idx = 0;
+        const pump = () => {
+          chunkRaf = 0;
+          if (gen !== drawGen) return;
+          let budget = 350;
+          const viewTop = view.scrollTop > 0 ? view.getBoundingClientRect().top : 0;
+          while (idx < pending.length && budget > 0) {
+            const rec = pending[idx++];
+            const v = isViewed(rec.f), shut = v && collapse && !st.open.has(rec.f.path);
+            if (!shut && !rec.bodyBuilt) {
+              const keepScroll = view.scrollTop > 0 && rec.sec.getBoundingClientRect().top < viewTop;
+              const h0 = keepScroll ? view.scrollHeight : 0;
+              budget -= Math.max(1, fillFileBody(rec));
+              if (keepScroll) view.scrollTop += view.scrollHeight - h0;
+            }
+          }
+          if (idx < pending.length) chunkRaf = requestAnimationFrame(pump);
+        };
+        chunkRaf = requestAnimationFrame(pump);
+      }
     }
     for (const n of notes) n.side ||= "new";
     draw();
     return {
       el: root, notes, count, files,
       payload: () => payload(notes, o),
-      clear(){ notes.length = 0; draw() },
+      clear(){
+        notes.length = 0;
+        root.querySelectorAll(".dn").forEach(e => e.remove());
+        root.querySelectorAll(".dl.sel").forEach(e => e.classList.remove("sel"));
+        count();
+      },
       reattach(){ view.scrollTop = st.top; nav.scrollTop = st.nav },  // a page re-render moves the node: its scroll comes back
-      set layout(m){ layout = m === "split" ? "split" : "unified"; set(PREF.layout, layout); draw() },
+      set layout(m){ const next = m === "split" ? "split" : "unified"; if (layout === next) return; layout = next; set(PREF.layout, layout); draw() },
     };
   }
   /* tokens only (brand/DESIGN.md §10.16: code on bg.sunken, diff.add / diff.remove, hunk heads label fg.muted) */
@@ -733,7 +857,7 @@ const GLDiff = (() => {
 .gldiff .dch{display:inline-flex;border:0;background:none;color:var(--ds-fg-muted);padding:var(--ds-space-2);border-radius:var(--ds-radius-xs);cursor:pointer} .gldiff .dch:disabled{cursor:default;opacity:.4}
 .gldiff .dvc{display:inline-flex;align-items:center;gap:var(--ds-space-4);cursor:pointer;color:var(--ds-fg-muted);font:var(--ds-type-label-sm)} .gldiff .dvc input{margin:0}
 .gldiff .dl{white-space:pre;padding-right:var(--ds-space-12);min-height:18px} .gldiff .dl i{display:inline-block;width:44px;padding-right:var(--ds-space-8);text-align:right;color:var(--ds-fg-faint);font-style:normal;user-select:none}
-.gldiff .dl[title]{cursor:pointer} .gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
+.gldiff .dl[data-at],.gldiff .dl[title]{cursor:pointer} .gldiff .dl[data-at]:hover,.gldiff .dl[title]:hover,.gldiff .dl.sel{box-shadow:inset 2px 0 0 var(--ds-accent-ring)} .gldiff .dl.sel{background:var(--ds-element-hover)}
 .gldiff .dl.ad{background:var(--ds-diff-add-bg);color:var(--ds-diff-add-fg)} .gldiff .dl.rm{background:var(--ds-diff-remove-bg);color:var(--ds-diff-remove-fg)}
 .gldiff .dl.hk{color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-4) var(--ds-space-12)}
 .gldiff .dl2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)} .gldiff .dl2 .dl{overflow:hidden;text-overflow:ellipsis} .gldiff .dl2 .dl+.dl{box-shadow:inset 1px 0 0 var(--ds-border-subtle)}
@@ -792,7 +916,7 @@ function paint(){
   // a look (Colors, Local Lights) sets the skin keys over the tokens; whatever it doesn't set goes back to them
   const wear = preview || worn();
   for (const k in SKIN) if (k in wear) root.setProperty("--" + k, wear[k]); else root.removeProperty("--" + k);  // CSS only: the terminals draw from the JS theme
-  requestAnimationFrame(() => post({cmd: "band", color: getComputedStyle($("bar")).backgroundColor}));  // the app paints the title band to match
+  requestAnimationFrame(() => { footFitW = -1; post({cmd: "band", color: getComputedStyle($("bar")).backgroundColor}) });  // the app paints the title band to match
 }
 // a window's look: your prompt → CSS variables over the chrome (sidebar, strip, menus), never the terminals; undo walks back
 const SKIN = {strip: "sidebar and tab strip background", fg: "chrome text", dim: "secondary text", hair: "lines, borders and hover", accent: "buttons and selection",
@@ -832,7 +956,8 @@ sys.addEventListener("change", () => { paint(); if (own) panes.forEach(p => { tr
 window.onerror = (msg, src, line, col, e) => post({cmd: "error", text: `${msg} @${line}`, name: e?.name || "Error", line, col});  // the diag trail keeps name/line/col only
 addEventListener("unhandledrejection", ev => post({cmd: "error", text: `unhandled rejection: ${ev.reason}`, name: ev.reason?.name || "Rejection", line: 0, col: 0}));
 const $ = id => document.getElementById(id), el = (tag, cls, html) => Object.assign(document.createElement(tag), {className: cls || "", innerHTML: html || ""});
-const ico = (name, w = 14, cls = "") => dsIconHTML(name, w, {cls});  // an icon from brand/icons (the generated ds-icons block)
+const ICO_CACHE = new Map();
+const ico = (name, w = 14, cls = "") => { const k = `${name}|${w}|${cls}`; let v = ICO_CACHE.get(k); if (v === undefined) ICO_CACHE.set(k, v = dsIconHTML(name, w, {cls})); return v };  // an icon from brand/icons (the generated ds-icons block)
 $("jump").prepend(dsIcon("search", 16)); $("pq").before(Object.assign(dsIcon("search", 16), {id: "pico"}));  // the jump field and the palette's search icons
 const I = {
   claude: w => ico("claude", w, "ic-claude"), codex: w => ico("openai", w), agy: w => ico("agy", w, "ic-agy"),
@@ -848,9 +973,9 @@ const I = {
   spark: w => ico("spark", w),
 };
 const iconBtn = (cls, icon, label, fn, aria = label) => { const b = el("button", cls, icon); b.type = "button"; b.title = label; b.setAttribute("aria-label", aria); b.onclick = e => { e.stopPropagation(); fn() }; return b };
-const tabs = [], panes = new Map(), paneOf = tab => [...panes.values()].filter(p => p.tab === tab);
-let cur = null, seq = 0, tabSeq = 0, ready = false, editing = null, editSide = false, restored = false;  // editSide: renaming in the sidebar row, not the tab
-let trees = [], curWs = "", shut = new Set(), sideW = 280;  // trees: every ADE's worktrees (dash.py trees); shut: collapsed sections and projects ("§done" means opened)
+const tabs = [], panes = new Map(), paneOf = tab => tab?._panes ? [...tab._panes] : [];
+let cur = null, seq = 0, tabSeq = 0, ready = false, editing = null, editSide = false, restored = false, booting = false, bootDirty = false;  // editSide: renaming in the sidebar row, not the tab
+let trees = [], treesByPath = new Map(), curWs = "", shut = new Set(), sideW = 280, lastWsRev = null;  // trees: every ADE's worktrees (dash.py trees); shut: collapsed sections and projects ("§done" means opened)
 const wsTabs = ws => tabs.filter(t => t.ws === ws);
 const setTabs = t => tabs.filter(x => x.set === t?.set);  // the tab strip: a set of tabs; a workspace can have several (the sidebar's + starts one)
 let setSeq = Date.now();  // ponytail: ms-seeded counter, unique enough across restarts
@@ -861,7 +986,7 @@ let px = +(store("termSize") || size || 15);
 let FONT = font;  // the code font (Ghostty's, else Settings'): term.font changes it in every open terminal
 const fontStack = () => `"${FONT || "SF Mono"}", "Symbols Nerd Font", "Hack Nerd Font", "MesloLGS Nerd Font", "MesloLGS NF", Menlo, monospace`;
 function zoom(n){
-  px = Math.max(8, Math.min(32, n)); store("termSize", px);
+  px = Math.max(8, Math.min(32, n)); store("termSize", px); footFitW = -1;
   panes.forEach(p => { p.t.options.fontSize = px; p.fit.fit() });
 }
 
@@ -916,7 +1041,7 @@ function newPane(tab, cmd, session = sid()){
   const fit = new GhosttyWeb.FitAddon();
   t.loadAddon(fit);
   const p = {id, session, t, fit, box, head, tab, title: "", bell: false, dec: new TextDecoder()};
-  panes.set(id, p); box._p = p;
+  panes.set(id, p); (tab._panes ||= []).push(p); box._p = p;
   box.addEventListener("mousedown", () => { if (p.tab.focus !== p) focusPane(p) });
   return {p, mount(){
     t.open(host); ownBlocks(t); edgeScroll(t); dragCursor(p); fit.fit(); fit.observeResize();
@@ -1026,8 +1151,9 @@ function dragCursor(p){
 }
 // tmux's copy at a drag's end: an OSC 52 per release, taken only just after the page's own, as allow-passthrough lets an app send one
 function clip52(p, s){
+  if (p.c52 == null && !p.c52t && s.indexOf("\x1b") < 0) return;
   for (;;) {
-    if (p.c52 == null) { const w = (p.c52t || "") + s, i = w.indexOf("\x1b]52;"); p.c52t = w.slice(-5); if (i < 0) return; p.c52 = ""; s = w.slice(i) }
+    if (p.c52 == null) { const w = (p.c52t || "") + s, i = w.indexOf("\x1b]52;"); p.c52t = w.indexOf("\x1b", Math.max(0, w.length - 5)) >= 0 ? w.slice(-5) : ""; if (i < 0) return; p.c52 = ""; s = w.slice(i) }
     p.c52 += s; p.c52t = "";
     // any BEL or ESC ends it, a malformed one too (an app's, through passthrough): from there on another can follow
     const m = p.c52.match(/^\x1b\]52;(?:[^;\x07\x1b]*;([^\x07\x1b]*)|[^\x07\x1b]*)[\x07\x1b]/);
@@ -1200,7 +1326,7 @@ function newTab(ws = curWs || acct()?.dir || "", cmd, fresh, session){  // sessi
   mount(); show(tab, true);
 }
 function mkTab(ws, o = {}){
-  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job, listed: !!o.listed};
+  const r = el("div", "root"), tab = {key: ++tabSeq, r, ws, set: o.set ?? ++setSeq, focus: null, _panes: [], name: o.name || "", manual: !!o.manual, sig: o.sig || "", naming: false, used: 0, auto: o.auto, job: o.job, listed: !!o.listed};
   tabs.push(tab); $("stage").append(r); return tab;
 }
 const divider = down => { const dv = el("div", "dv"); dv.setAttribute("role", "separator"); dv.setAttribute("aria-orientation", down ? "horizontal" : "vertical"); dv.onmousedown = e => drag(e, dv, down); return dv };
@@ -1245,7 +1371,7 @@ function drag(e, dv, down){
 // was deleted (a failed fetch marks its host's trees stale: listOk), its session goes
 const keeps = (p, end) => !end && !!p.keep && (!treesIn || !listOk || hostsPending || !treesSeen.has(p.tab.ws)
   || trees.some(w => w.resume?.session === p.session || w.agentSessions?.includes(p.session)));
-function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); p.t.dispose && p.t.dispose() }
+function kill(p, end){ if (cm.on && cm.p === p) exitCopyMode(); clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); pinged.delete(p.id); post({cmd: "close", id: p.id, session: p.session, ws: p.tab.ws, ...keeps(p, end) ? {keep: true} : {}}); panes.delete(p.id); if (p.tab._panes) { const pi = p.tab._panes.indexOf(p); if (pi >= 0) p.tab._panes.splice(pi, 1) } p.t.dispose && p.t.dispose() }
 function closePane(p){
   kill(p);
   const tab = p.tab, parent = p.box.parentElement;
@@ -1501,50 +1627,72 @@ function runPaneResume(p){
   // paste without auto-Enter so the user reviews the exact command before submitting
   focusPane(p); p.t.scrollToBottom(); p.t.paste(cmd);
 }
-function sniff(p, s){
+function sniff(p, s, deferRender = false){
   if (p.oscBuf) { s = p.oscBuf + s; p.oscBuf = "" }
-  const tail = s.match(/(?:\x1b\][^\x07\x1b]*\x1b?|\x1b)$/);  // carry an OSC sequence split across PTY read chunks
-  if (tail && tail[0].length <= 16384) { p.oscBuf = tail[0]; s = s.slice(0, -tail[0].length) }
-  if (s.includes(TMUX_MARK)) { p.tmux = true; p.reconnN = 0 }  // paneCmd: tmux runs here, connection succeeded
-  if (s.includes(RUN_MARK)) p.run = undefined;  // paneCmd has its command: a reconnect only reattaches
-  if (s.includes(FRESH_MARK) && p.restoredResume && !p.resumeOffered) {
-    p.resumeOffered = true;
-    const cmd = resumeCommandFor(p.restoredResume);
-    if (cmd) toast(`${wsName(p.tab.ws)} session restarted`, {sub: `Paste resume: ${cmd}`, act: ["Paste resume", () => runPaneResume(p)]});
+  const hasEsc = s.indexOf("\x1b") >= 0, hasBel = s.indexOf("\x07") >= 0;
+  if (!hasEsc && !hasBel && !p.osc8Uri) {
+    if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);
+    else if (!hasStatus(p)) { p.st = ""; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
+    return false;
+  }
+  if (hasEsc) {
+    const lastEsc = s.lastIndexOf("\x1b");
+    let cutAt = -1;
+    if (lastEsc === s.length - 1) {
+      const prevEsc = lastEsc > 0 ? s.lastIndexOf("\x1b", lastEsc - 1) : -1;
+      if (prevEsc >= 0 && s.length - prevEsc <= 16384 && /^\x1b\][^\x07\x1b]*\x1b$/.test(s.slice(prevEsc))) cutAt = prevEsc;
+      else cutAt = lastEsc;
+    } else if (lastEsc >= 0 && s.length - lastEsc <= 16384 && /^\x1b\][^\x07\x1b]*$/.test(s.slice(lastEsc))) {
+      cutAt = lastEsc;
+    }
+    if (cutAt >= 0) { p.oscBuf = s.slice(cutAt); s = s.slice(0, cutAt) }
+  }
+  const hasOsc = hasEsc && s.indexOf("\x1b]") >= 0;
+  if (hasOsc) {
+    if (s.includes(TMUX_MARK)) { p.tmux = true; p.reconnN = 0 }  // paneCmd: tmux runs here, connection succeeded
+    if (s.includes(RUN_MARK)) p.run = undefined;  // paneCmd has its command: a reconnect only reattaches
+    if (s.includes(FRESH_MARK) && p.restoredResume && !p.resumeOffered) {
+      p.resumeOffered = true;
+      const cmd = resumeCommandFor(p.restoredResume);
+      if (cmd) toast(`${wsName(p.tab.ws)} session restarted`, {sub: `Paste resume: ${cmd}`, act: ["Paste resume", () => runPaneResume(p)]});
+    }
   }
   const wasTitle = paneTitle(p), wasAgent = agentOf(p), wasBell = p.bell, wasWhy = p.why, wasCwd = p.cwd;
   const wasOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
-  if (/\x1b\[(?:2|3)J|\x1b\[\?1049l/.test(s)) p.osc8Rows?.clear();
-  if (p.osc8Uri || s.includes("\x1b]8;")) trackOsc8(p, s);
-  for (const [, , v] of s.matchAll(/\x1b\]([02]);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) if (v !== p.title) {
-    p.title = v;
-    const tAg = isClaude(p) ? "claude" : isCodex(p) ? "codex" : isAgy(p) ? "agy" : "";
-    if (tAg && p.osc7501?.app && p.osc7501.app !== tAg) { p.osc7501 = null; p.osc7501Key = "" }
-  }
-  for (const [, v] of s.matchAll(/\x1b\]7;file:\/\/[^/]*([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { let d = v; try { d = decodeURIComponent(v) } catch {} if (d !== p.cwd) p.cwd = d }  // OSC 7: the shell's working directory
-  for (const [, v] of s.matchAll(/\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const st = parseOsc7501(v); if (st) applyOsc7501(p, st) }
-  for (const [, v] of s.matchAll(/\x1b\]7577;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const r = parseOsc7577(v); if (r) { p.resume = r; save() } }
-  for (const m of s.matchAll(/\x1b\](?:133|633);([ABCD])(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/g)) {
-    if (m[1] === "A") {
-      p.prompts ||= [];
-      const afterLines = (s.slice(m.index).match(/\n/g) || []).length;
-      const baseRow = p.t.getScrollbackLength() + (p.t.buffer.active.cursorY || 0);
-      const row = Math.max(0, baseRow - afterLines);
-      if (p.prompts[p.prompts.length - 1] !== row) { p.prompts.push(row); if (p.prompts.length > 500) p.prompts.shift() }
-      p.promptAt = null;
-      if (p.osc7501) { p.osc7501 = null; p.osc7501Key = "" }
-      if (p.resume) p.resume = null;
+  if (hasEsc && /\x1b\[(?:2|3)J|\x1b\[\?1049l/.test(s)) p.osc8Rows?.clear();
+  if (p.osc8Uri || (hasOsc && s.includes("\x1b]8;"))) trackOsc8(p, s);
+  if (hasOsc) {
+    for (const [, , v] of s.matchAll(/\x1b\]([02]);([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) if (v !== p.title) {
+      p.title = v;
+      const tAg = isClaude(p) ? "claude" : isCodex(p) ? "codex" : isAgy(p) ? "agy" : "";
+      if (tAg && p.osc7501?.app && p.osc7501.app !== tAg) { p.osc7501 = null; p.osc7501Key = "" }
+    }
+    for (const [, v] of s.matchAll(/\x1b\]7;file:\/\/[^/]*([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { let d = v; try { d = decodeURIComponent(v) } catch {} if (d !== p.cwd) p.cwd = d }  // OSC 7: the shell's working directory
+    for (const [, v] of s.matchAll(/\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const st = parseOsc7501(v); if (st) applyOsc7501(p, st) }
+    for (const [, v] of s.matchAll(/\x1b\]7577;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) { const r = parseOsc7577(v); if (r) { p.resume = r; save() } }
+    for (const m of s.matchAll(/\x1b\](?:133|633);([ABCD])(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/g)) {
+      if (m[1] === "A") {
+        p.prompts ||= [];
+        const afterLines = (s.slice(m.index).match(/\n/g) || []).length;
+        const baseRow = p.t.getScrollbackLength() + (p.t.buffer.active.cursorY || 0);
+        const row = Math.max(0, baseRow - afterLines);
+        if (p.prompts[p.prompts.length - 1] !== row) { p.prompts.push(row); if (p.prompts.length > 500) p.prompts.shift() }
+        p.promptAt = null;
+        if (p.osc7501) { p.osc7501 = null; p.osc7501Key = "" }
+        if (p.resume) p.resume = null;
+      }
     }
   }
-  if (s.replace(OSC, "").includes("\x07") && !(p === cur?.focus && document.hasFocus())) { p.bell = true; if (hasStatus(p)) ping(p, "needs you", paneTitle(p)) }
+  if (hasBel && (hasOsc ? s.replace(OSC, "") : s).includes("\x07") && !(p === cur?.focus && document.hasFocus())) { p.bell = true; if (hasStatus(p)) ping(p, "needs you", paneTitle(p)) }
   if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);  // at most twice a second, and once after the last chunk
   else if (!hasStatus(p)) { p.st = ""; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
   // ponytail: OSC 9/777 only arrive when tmux passes them through (allow-passthrough); the bell and the title always do
-  for (const [, v] of s.matchAll(/\x1b\](?:9;(?!4;)|777;notify;)([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) ping(p, "says", v.replace(/;/, ": "));
+  if (hasOsc) for (const [, v] of s.matchAll(/\x1b\](?:9;(?!4;)|777;notify;)([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) ping(p, "says", v.replace(/;/, ": "));
   // Spinner-only OSC title frames ("⠋ Foo" → "⠙ Foo") keep the same visible title and agent; skip render() so hover/clicks stay steady.
   const nowOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
   const changed = paneTitle(p) !== wasTitle || agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy || p.cwd !== wasCwd || nowOsc !== wasOsc;
-  if (changed && !editing) render();
+  if (changed && !editing && !deferRender) render();
+  return changed;
 }
 // Claude works while its spinner line ("✶ Skedaddling… (3s · …)") sits above its ❯ input box (never its footer below); Codex and agy show a timer or interrupt hint
 const BUSY_CLAUDE = /^[^\w\s❯>] ?\S[^(]*…(?: \(\d+[smh]\b|$)/;
@@ -1905,6 +2053,8 @@ function buildTab(x, i, prev){
   return b;
 }
 function render(opts = {}){
+  if (booting) { bootDirty = true; return }
+  bootDirty = false;
   if (editing && document.activeElement?.matches("#tabs input, #tree input")) return;  // a refresh mid-rename would wipe what you typed; the commit renders
   const curPanes = cur ? paneOf(cur) : [];
   curPanes.forEach(p => {
@@ -2140,17 +2290,18 @@ function wsMenu(e, ws, w, into){
     if (stuck) {
       const go = btn("go", ico("terminal", 20) + `<span><b>Inspect workspace</b><small>${esc(`${stepName(w.step || "step")} · ${att.reason}`)}</small></span>`, act(() => openWs(ws)));
       go.title = `Inspect workspace (${att.reason})`;
-      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = sugg.get(pk); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
+      const mn = btn("mn", I.chev(11), () => { const r = mn.getBoundingClientRect(), s = suggFor(pk, w.suggest_key); showMenu({clientX: r.left, clientY: r.bottom + 4, from: mn}, [
         ...(s?.prompt ? [["Retry next step anyway", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) })]] : []),
         ["Reset attempts", "", act(resetAttempts)]], null, "rv") });
       mn.setAttribute("aria-label", "Inspect workspace options");
       const box = el("div", "rv or stuck"); box.append(go, mn); box._sig = "sugg:" + pk; top.push(box);
     } else {
-      const nx = btn("nx", "", act(() => { recordAttempt("suggest"); newTab(ws, defCmd(ws, sugg.get(pk).prompt)) }));
-      nx.dataset.pk = pk; if (busy) nx.dataset.busy = busy;
+      const nx = btn("nx", "", act(() => { const s = suggFor(pk, w.suggest_key); if (!s?.prompt) return; recordAttempt("suggest"); newTab(ws, defCmd(ws, s.prompt)) }));
+      nx.dataset.pk = pk; nx.dataset.key = w.suggest_key || ""; if (busy) nx.dataset.busy = busy;
       top.push(nx);
     }
-    askSugg(pk, !into);
+    if (w.suggestion_stale?.prompt) suggOld.set(pk, w.suggestion_stale);
+    askSugg(pk, !into, w.suggest_key);
   }
   c.append(...top, acts, ...life.filter(x => !rec.includes(x)), st, ...mt.innerHTML ? [mt] : [], pr, ft); if (into) return c;
   drawNext(); drawRec();
@@ -2185,8 +2336,8 @@ const stepName = k => STEP_DONE[k] || k.replace(/_/g, " ").replace(/^./, m => m.
 function lifeEls(w){
   const out = [];
   if (w.advice === null || w.advice) {  // "" or absent: not on you; null: no rule, the model writes it
-    const r = el("div", "rec"); r.dataset.pk = w.puck || w.name; r.dataset.say = w.advice || ""; r.setAttribute("role", "note"); out.push(r);
-    if (w.advice === null) askSugg(r.dataset.pk, false);
+    const r = el("div", "rec"); r.dataset.pk = w.puck || w.name; r.dataset.key = w.suggest_key || ""; r.dataset.say = w.advice || ""; r.setAttribute("role", "note"); out.push(r);
+    if (w.advice === null) askSugg(r.dataset.pk, false, w.suggest_key);
   }
   const st = w.steps || [], n = st.length; if (!n) return out;  // a goal-only tree has no lifecycle
   const i = w.state === "done" ? n : w.step_index ?? 0, after = st.indexOf("merge"), here = w.state === "done" ? "Done"  // the step it's on, in Center's words (STEP_NAMES, "Fix CI"); the checklist says what each one is once done
@@ -2207,18 +2358,22 @@ function lifeEls(w){
 }
 function drawRec(r = $("card").querySelector(".rec")){  // the advice, or the suggestion's line once it lands; nothing if the model had none
   if (!r) return;
-  const s = sugg.get(r.dataset.pk), say = r.dataset.say || s?.advice;
+  const s = suggFor(r.dataset.pk, r.dataset.key), say = r.dataset.say || s?.advice;
   r.hidden = !say && !!s; r.classList.toggle("wait", !say);
   r.innerHTML = `<span class="lb">Recommended</span>${esc(say || "Working one out…")}`;
 }
-const sugg = new Map(), suggAsked = new Map(), goalHold = new Map();  // greenlight's name → dash.py suggest's {label, prompt} (or {error}), stamped when it came
+const sugg = new Map(), suggAsked = new Map(), goalHold = new Map();  // greenlight's name → dash.py suggest's {label, prompt} (or {error}), stamped when it came; suggAsked: → {at, key: the row's suggest_key asked for, done: answered}
+const suggOld = new Map();  // greenlight's name → the row's suggestion_stale: the last step written, shown greyed until a current one lands
+// the answer for the row's state: one written under another suggest_key is out of date (an answer or a row without a key: a host's older dash.py)
+const suggFor = (pk, key) => { const s = sugg.get(pk); return s && (!key || !s.key || s.key === key) ? s : undefined };
 const goalOf = (ws, w) => { const h = goalHold.get(ws); if (h) { if (Date.now() - h.at <= 15e3) return h.v; goalHold.delete(ws) } return (wsInfo(ws) || w)?.goal || "" };
-function askSugg(pk, refresh){  // refresh: card open re-asks after 60 s; cardSync asks once when pk has never been suggested
+function askSugg(pk, refresh, key){  // refresh: card open re-asks after 60 s; cardSync asks once when pk has never been suggested (or not for this state)
   if (!/^[\w.@+/-]{1,200}$/.test(pk)) return;
-  const now = Date.now(), had = sugg.get(pk);
+  const now = Date.now(), had = suggFor(pk, key), a = suggAsked.get(pk);
   if (refresh ? now - (had?.at || 0) < 60e3 : had) return;
-  if (now - (suggAsked.get(pk) || 0) < 60e3) return;
-  suggAsked.set(pk, now); post({cmd: "suggest", name: pk});
+  // one ask per row key: in flight for 60 s, or answered under another key (asking again for this one gets the same answer)
+  if (a && a.key === key && (now - a.at < 60e3 || (a.done && !had))) return;
+  suggAsked.set(pk, {at: now, key}); post({cmd: "suggest", name: pk});
 }
 // a move's [button, its subline, its "Also" label]
 const MOVE = {
@@ -2282,10 +2437,13 @@ function mergeDone(o){
 }
 function drawNext(nx = $("card").querySelector(".nx")){
   if (!nx) return;
-  const s = sugg.get(nx.dataset.pk), busy = nx.dataset.busy;
+  const s = suggFor(nx.dataset.pk, nx.dataset.key), busy = nx.dataset.busy;
+  // none for this state yet: the last one written, greyed and unclickable (a click starts an agent on it at once) until the new one lands
+  const old = !s && (sugg.get(nx.dataset.pk)?.prompt ? sugg.get(nx.dataset.pk) : suggOld.get(nx.dataset.pk));
   nx.hidden = !!s && !s.prompt;  // no goal to work toward, or the model had nothing
-  nx.disabled = !s || !!busy; nx.title = busy || s?.prompt || "";
-  nx.innerHTML = I.spark(16) + `<span><b>${esc(s?.label || (s ? "Next step" : "Suggesting a next step…"))}</b><small>${esc(s?.prompt || "Reading the workspace")}</small></span>`;
+  nx.disabled = !s || !!busy; nx.title = busy || (old ? `Out of date, updating: ${old.prompt}` : s?.prompt || ""); nx.classList.toggle("old", !!old);
+  nx.innerHTML = I.spark(16) + (old ? `<span><b>${esc(old.label || "Next step")}</b><small>Updating for where the workspace is now…</small></span>`
+    : `<span><b>${esc(s?.label || (s ? "Next step" : "Suggesting a next step…"))}</b><small>${esc(s?.prompt || "Reading the workspace")}</small></span>`);
 }
 const facts = new Map();  // path → dash.py tree info, so the next open starts from the last answer
 const dfn = o => o && (o.added || o.removed) ? `+${o.added | 0} −${o.removed | 0}` : "";  // the card's Diff button: branch plus uncommitted, in lines
@@ -2469,12 +2627,20 @@ function hostCard(e, hostName){
   c.style.top = Math.max(6, Math.min(r.top - 4, innerHeight - c.offsetHeight - 6)) + "px";
 }
 function applyHostMetrics(raw, redraw = true){
-  if (!raw || typeof raw !== "object") return;
-  if ("level" in raw || "cpu" in raw || "mem" in raw || "disk" in raw) hostMetrics[HOST] = raw;
-  else for (const [k, v] of Object.entries(raw)) if (k && v && typeof v === "object") hostMetrics[k] = v;
-  syncHeadHost();
-  if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
-  if (redraw) render();
+  if (!raw || typeof raw !== "object") return false;
+  let changed = false;
+  const setOne = (k, v) => {
+    const next = JSON.stringify(v), prev = hostMetrics[k] ? JSON.stringify(hostMetrics[k]) : "";
+    if (next !== prev) { hostMetrics[k] = v; changed = true }
+  };
+  if ("level" in raw || "cpu" in raw || "mem" in raw || "disk" in raw) setOne(HOST, raw);
+  else for (const [k, v] of Object.entries(raw)) if (k && v && typeof v === "object") setOne(k, v);
+  if (changed) {
+    syncHeadHost();
+    if (cardHost && !$("card").hidden) hostCardContent($("card"), cardHost);
+    if (redraw) render();
+  }
+  return changed;
 }
 // hover: resting on a workspace or host row opens its card (sooner when one is already up). A card that hover opened stays while the pointer is on
 // the sidebar (its rows, its gaps, the resize edge) or the card and its menu, and closes once it's over the terminal side (issue 178).
@@ -2575,7 +2741,7 @@ function renderPreview(o){
 }
 
 // the sidebar: Local, then each project's workspaces (from every installed ADE), each with its open terminals under it
-const wsInfo = ws => trees.find(w => w.path === ws);
+const wsInfo = ws => treesByPath.get(ws);
 const HOST = q.get("host") || "local";  // GREENLIGHT_HOST: shells (and the home group) live there, over ssh
 // the Hosts rows: "" is GREENLIGHT_HOST's home (where workspaces live), "@name" another host's home (~/.ssh/config, from the app)
 const hostOf = ws => ws?.[0] === "@" ? ws.slice(1) : HOST;
@@ -2684,8 +2850,17 @@ function openWs(ws, r, app, waited){  // app: the app asked (Chief's console, a 
 function openWaiting(){ clearTimeout(waitT); waitT = 0; const w = waitTrees.splice(0); w.forEach(([ws, r]) => openWs(ws, r, true, true)); if (w.length) firstShell()
   if (focusWait && !tabs.length) newTab(acctHome()); focusWait = false }  // a focus that waited on them, and they opened nothing
 // status glyphs: brand/icons names (DESIGN.md §9.4)
-const g16 = (name, cls = "", label = "", w = 12) => { const e = dsIcon(name, w, {cls});
-  if (label){ e.removeAttribute("aria-hidden"); e.setAttribute("role", "img"); e.setAttribute("aria-label", label) } return e.outerHTML };
+const G16_CACHE = new Map();
+const g16 = (name, cls = "", label = "", w = 12) => {
+  const k = `${name}|${cls}|${label}|${w}`;
+  let out = G16_CACHE.get(k);
+  if (out === undefined) {
+    const e = dsIcon(name, w, {cls});
+    if (label){ e.removeAttribute("aria-hidden"); e.setAttribute("role", "img"); e.setAttribute("aria-label", label) }
+    G16_CACHE.set(k, out = e.outerHTML);
+  }
+  return out;
+};
 const G = {branch: "branch", mr: "mr", ok: "done", bad: "crashed", run: "working", thread: "threads", rebase: "rebase", needs: "needs", move: "your-move", conflict: "conflict"};
 // an agent's state → its status glyph: a row's dot is the glyph in the state's colour (DESIGN.md §2.4, colour and shape together)
 const AGENT_G = {working: ["working", "Agent working"], waiting: ["needs", "Agent waiting on you"], needs: ["needs", "Needs you"], done: ["done", "Agent done"], crashed: ["crashed", "Agent crashed"], error: ["crashed", "Agent error"]};
@@ -2749,7 +2924,10 @@ const sideOrder = () => sideGroups().flatMap(([k, , m]) => isShut("§" + k) ? []
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 function renderSide(){
   const ades = new Set(trees.map(w => w.ade)).size > 1, rows = [];
-  const tmRows = ws => { const ts = wsTabs(ws), first = new Map();
+  const byWs = new Map();
+  for (const x of tabs) { let a = byWs.get(x.ws); if (!a) byWs.set(x.ws, a = []); a.push(x) }
+  const wsTabsFast = ws => byWs.get(ws) || [];
+  const tmRows = ws => { const ts = wsTabsFast(ws).slice(), first = new Map();
     ts.forEach((x, i) => first.has(x.set) || first.set(x.set, i)); ts.sort((a, b) => first.get(a.set) - first.get(b.set));  // a set's tabs together
     const host = !ws || ws[0] === "@", out = [];
     ts.forEach((x, i) => {
@@ -2783,7 +2961,7 @@ function renderSide(){
     if (!bd && w?.state === "quiet" && w.why) { const y = el("span", "wy"); y.textContent = w.why.replace(/^waiting on /, ""); l1.append(y) }
     if (bd) { l1.insertAdjacentHTML("beforeend", pillHTML(bd)); l1.lastChild.title = w.why || bd[0] }
     if (ades && w?.ade) { const g = el("span", "tag"); g.textContent = {orca: "Orca", cmux: "cmux", herdr: "herdr", t3: "T3", basement: "Basement", native: "Basement"}[w.ade] || w.ade; l1.append(g) }
-    if (wsTabs(ws).some(x => x !== cur && paneOf(x).some(p => p.bell))) l1.insertAdjacentHTML("beforeend", I.bell(12));
+    if (wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell))) l1.insertAdjacentHTML("beforeend", I.bell(12));
     l1.append(iconBtn("ib", I.plus(13), "New set of tabs here", () => newTab(ws, undefined, true)));
     r.append(l1);
     if (w?.branch || w?.mr) r.append(el("span", "l2", `<span class="br">${w.branch ? g16(G.branch) + `<span>${esc(w.branch)}</span>` : ""}</span><span class="chips">${w.mr ? chips(w.mr, w) : ""}</span>`));
@@ -2804,7 +2982,7 @@ function renderSide(){
   if (!isShut("§host")) {
     const idle = el("div", "hchips"); idle.dataset.k = "hchips"; idle.dataset.box = "1";
     for (const h of homes()) {
-      const n = wsTabs(h).length, hn = hostOf(h), lvl = hostLevel(h), tone = hostTone(lvl);
+      const n = wsTabsFast(h).length, hn = hostOf(h), lvl = hostLevel(h), tone = hostTone(lvl);
       if (!n) { const c = el("button", "hchip" + (h === curWs ? " on" : "") + (tone ? " " + tone : "")); c.type = "button"; c.dataset.host = hn; c.setAttribute("aria-label", `New shell on ${wsName(h)}`);
         c.dataset.k = "h" + h; const dot = el("span", "dot"); if (lvl !== "ok") dot.innerHTML = hostIcon(lvl, 12);
         c.append(dot); c.append(wsName(h)); c.onclick = () => openWs(h); c.oncontextmenu = e => { e.preventDefault(); wsMenu(e, h) }; idle.append(c); continue }
@@ -2816,7 +2994,7 @@ function renderSide(){
         l1.lastChild.before(el("span", `badge ${tone}`, hostIcon(lvl, 12) + esc(hostBadgeLabel(hostMetricsFor(hn), lvl))));
       } else { dot.classList.add("live") }
       l1.lastChild.before(iconBtn("ca", "Close all", `Close ${n} terminal${n > 1 ? "s" : ""} on ${wsName(h)}`, () => wsTabs(h).forEach(closeTab)));
-      const lost = wsTabs(h).flatMap(paneOf).filter(p => p.dead);  // ssh lost it (exit 255): say so on the host's row, with Retry
+      const lost = wsTabsFast(h).flatMap(paneOf).filter(p => p.dead);  // ssh lost it (exit 255): say so on the host's row, with Retry
       if (lost.length) { const c = el("div", "lost", g16(G.bad) + `<span>Can't reach ${esc(wsName(h))}</span>`), b = Object.assign(el("button", "", "Retry"), {type: "button"});
         b.onclick = e => { e.stopPropagation(); wsTabs(h).flatMap(paneOf).filter(p => p.dead).forEach(p => reconnect(p, true)); render() }; c.append(b); rows[at].append(c) }
       const card = el("div", "hc"); card.dataset.k = "hc:" + h; card.dataset.box = "1"; card.append(...rows.splice(at)); rows.push(card);
@@ -3015,8 +3193,11 @@ addEventListener("keydown", e => {
   (umFind(at) || document.querySelector(".um"))?.focus();
 }, true);
 // usage-meters:end
-function basementFit(){  // past the width: short words (and the meters' reset times), then only the counts that need you (and bare meters), then the scan age
-  const f = $("bfoot");
+let footFitSig = "", footFitW = -1;
+function basementFit(force = false){  // past the width: short words (and the meters' reset times), then only the counts that need you (and bare meters), then the scan age
+  const f = $("bfoot"), cw = f.clientWidth, sig = f._footSig || "";
+  if (!force && cw === footFitW && sig === footFitSig) return;
+  footFitW = cw; footFitSig = sig;
   f.classList.remove("tight", "tighter", "tightest");
   for (const c of ["tight", "tighter", "tightest"]) if (f.scrollWidth > f.clientWidth) f.classList.add(c);
 }
@@ -3256,16 +3437,18 @@ $("sdv").onmousedown = e => {
 };
 
 // the layout, saved through the app so restarts (and reboots) bring it back: each pane by its tmux session
+const normSavedTitle = t => t.replace(/^[⠀-⣿]/, "⠋");
 const ser = n => n.classList.contains("pane")
-  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: n._p.title} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
+  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: normSavedTitle(n._p.title)} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
-const snap = () => JSON.stringify({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, lights, skin, skinLight, skinHist, acct: acctCfg,
+const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, lights, skin, skinLight, skinHist, acct: acctCfg,
   tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined, tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
+const snap = () => JSON.stringify(snapObj());
 function save(){
   if (!restored) return;  // never overwrite the saved layout with the empty page that's about to restore it
   clearTimeout(saveT);
-  saveT = setTimeout(() => { if (!restored) return; const st = snap(); if (st !== lastSaved) { lastSaved = st; post({cmd: "save", state: JSON.parse(st)}) } }, 500);
+  saveT = setTimeout(() => { if (!restored) return; const obj = snapObj(), st = JSON.stringify(obj); if (st !== lastSaved) { lastSaved = st; post({cmd: "save", state: obj}) } }, 500);
 }
 // rebuild a saved tab: panes mount while their tab is showing, so each fits a real size
 function build(tab, n, mounts){
@@ -3287,10 +3470,13 @@ function build(tab, n, mounts){
 }
 let firstWait = false, pendingWs = null, pendingFollow = null, onScreen = false;
 // the window shows only once its restored layout has drawn (issue 196): the app keeps it at alpha 0 until "painted" (2 s at most)
-function drawn(){ const go = () => { if (!onScreen) { onScreen = true; post({cmd: "painted"}) } }; setTimeout(() => requestAnimationFrame(go), 100); setTimeout(go, 250) }  // after refit's 80 ms fit, then its frame; 250 ms if frames are held back
+function drawn(hasSplits = false){ const go = () => { if (!onScreen) { onScreen = true; post({cmd: "painted"}) } };
+  if (hasSplits) setTimeout(() => requestAnimationFrame(go), 90); else requestAnimationFrame(() => requestAnimationFrame(go));
+  setTimeout(go, 250) }  // after refit's 80 ms fit when split, else double-rAF; 250 ms fallback if frames are held back
 const firstShell = () => { if (waitTrees.length) return; if (firstWait && !tabs.length) newTab(acctHome()); firstWait = false };  // a waiting request opens the first tab
 function restore(st){
-  drawn();  // after this task: the frame with the restored tabs
+  const hasSplits = (st?.tabs || []).some(t => t?.tree && !t.tree.s);
+  drawn(hasSplits);  // after this task: the frame with the restored tabs
   try {
     if (st?.side && st.side !== 240) { sideW = st.side;  // ponytail: 240 was the old default; drop this once saved layouts have moved on
       $("side").style.width = sideW + "px" }
@@ -3322,7 +3508,8 @@ function restore(st){
   // a name that matches nothing (Chief's [console: …]) falls through to the usual first tab
   if (pendingWs) { const [w, r] = pendingWs; pendingWs = null; lastSaved = snap(); openWs(w, r, true); if (waitTrees.length && !tabs.length) { firstWait = true; return } if (cur) { if (lastPanes) { syncPanes(lastPanes); render() } return } }
   if (!tabs.length) { firstWait = true; return treesIn || ONLY?.length !== 1 || Object.keys(acctCfg).length || acct()?.dir ? firstShell() : setTimeout(firstShell, 5000) }  // a new project window waits (a bit) for its host
-  const saved = tabs[st.cur] || tabs[0]; show(!follow || saved.ws === follow ? saved : latestTab(t => t.ws === follow) || saved); tabs.forEach(refit);
+  const saved = tabs[st.cur] || tabs[0]; show(!follow || saved.ws === follow ? saved : latestTab(t => t.ws === follow) || saved);
+  tabs.filter(x => paneOf(x).length > 1).forEach(refit);
   lastSaved = snap();  // what was just restored is what's saved
   if (lastPanes) { syncPanes(lastPanes); render() }
   if (pendingPaneEvents.length) { const evs = pendingPaneEvents; pendingPaneEvents = []; applyPaneEvents(evs) }
@@ -3903,6 +4090,16 @@ function findScan(){
   fnd.hits = []; fnd.i = -1; fnd.t = t; fnd.n = q.length;
   $("fres").hidden = true;
   for (let y = b.length - 1; q && y >= 0; ) {
+    const line = b.getLine(y), nextWrapped = y + 1 < b.length && b.getLine(y + 1)?.isWrapped;
+    if (line && !line.isWrapped && !nextWrapped) {
+      const txt = line.translateToString(true), h = lc ? txt.toLowerCase() : txt;
+      if (h.includes(q)) {
+        const xs = [];
+        for (let x = h.indexOf(q); x >= 0; x = h.indexOf(q, x + 1)) xs.push(x);
+        for (let k = xs.length - 1; k >= 0; k--) fnd.hits.push({y, x: xs[k], ey: y, ex: xs[k] + q.length - 1});
+      }
+      y--; continue;
+    }
     const ln = logicalLine(t, y), h = lc ? ln.text.toLowerCase() : ln.text, xs = [];
     for (let x = h.indexOf(q); x >= 0; x = h.indexOf(q, x + 1)) xs.push(x);
     const toPos = off => {
@@ -4181,7 +4378,26 @@ function foot(list = UM.list){
   if (f._footSig !== fSig) { f._footSig = fSig; f.replaceChildren(...kids); umRestoreFocus(f, fid) }
   basementFit(); umPlace();
 }
-setInterval(() => { if (!document.hidden && !document.body.classList.contains("noside")) foot() }, 5000); addEventListener("resize", () => { if (!document.body.classList.contains("noside")) foot() });  // the ages and the meters' reset countdowns
+let footResizeRaf = 0;
+setInterval(() => { if (!document.hidden && !document.body.classList.contains("paused") && !document.body.classList.contains("noside")) foot() }, 5000);
+addEventListener("resize", () => {
+  if (document.body.classList.contains("noside") || footResizeRaf) return;
+  footResizeRaf = requestAnimationFrame(() => { footResizeRaf = 0; if (!document.body.classList.contains("noside")) foot() });
+});  // the ages and the meters' reset countdowns
+document.addEventListener("visibilitychange", () => { document.body.classList.toggle("gl-hidden", document.hidden) });
+function b64Bytes(b64){
+  const raw = atob(b64), len = raw.length, b = new Uint8Array(len);
+  for (let i = 0; i < len; i++) b[i] = raw.charCodeAt(i);
+  return b;
+}
+function feedOne(p, b, deferRender){
+  p.t.write(b); p.out = Date.now();
+  const s = p.dec.decode(b, {stream: true});
+  clip52(p, s);
+  const changed = sniff(p, s, deferRender);
+  if (!p.tab.manual) settle(p.tab);
+  return changed;
+}
 window.term = {
   focusInfo: () => ({...cur?.ws ? {name: wsName(cur.ws), path: cur.ws, mr: wsInfo(cur.ws)?.mr?.ref || ""} : {}, paths: activeOnly() ? trees.filter(inView).map(w => w.path) : null,
     repos: activeOnly() ? [...new Set(trees.filter(inView).map(w => w.project).filter(Boolean))] : null}),  // for Chief: the tab you're on, the window's workspaces and their repos (one made since the trees came is in them). Not `focus`: that's below, the keyboard's
@@ -4193,7 +4409,7 @@ window.term = {
   localName: v => { LOCALNAME = v || "Local"; render() },
   opens: (v, cut) => { if ((v === "basement") === document.body.classList.contains("noside")) toggleSide(cut === true || !onScreen) },  // Settings → Terminal → App opens to; a cut before the window shows (cut: the app has it out of sight)
   ws: (path, r) => { if (typeof path !== "string") return; if (restored) openWs(path, r, true); else pendingWs = [path, r] },  // Greenlight's Basement button: its last agent (resumeWs), else that worktree's latest tab, or a new shell in it
-  font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; panes.forEach(p => { p.t.options.fontFamily = fontStack(); p.fit.fit() }) },  // Settings › Code font, live
+  font: f => { if (typeof f !== "string" || !/^[\w .+-]{1,60}$/.test(f) || f === FONT) return; FONT = f; footFitW = -1; panes.forEach(p => { p.t.options.fontFamily = fontStack(); p.fit.fit() }) },  // Settings › Code font, live
   asked: names => { ASKED = new Set(Array.isArray(names) ? names.filter(n => typeof n === "string") : []); render() },  // greenlight's questions' workspaces (the app's bell)
   accent: a => { if (typeof a === "string" && /^[a-z]{1,20}$/.test(a)) document.documentElement.dataset.accent = a },  // Settings › Accent, live (the tokens' data-accent sets)
   showPane: (id, ws, session) => { const p = panes.get(id); if (!p || (ws && p.tab.ws !== ws) || (session && p.session !== session)) return false; focusPane(p); return true },  // a ping's banner, clicked; gone (or a reloaded page's new pane by that id): false, the app follows its workspace
@@ -4204,8 +4420,32 @@ window.term = {
     const t = latestTab(t => t.ws === path); if (!t) return false;
     if (reveal(path)) save();
     show(t); render(); return true },
-  suggest: o => { suggAsked.delete(o.name); sugg.set(o.name, {...o, at: Date.now()}); drawNext(); drawRec() },
-  feed: (id, b64) => { const p = panes.get(id); if (!p) return; const b = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)); p.t.write(b); p.out = Date.now(); const s = p.dec.decode(b, {stream: true}); clip52(p, s); sniff(p, s); if (!p.tab.manual) settle(p.tab) },
+  suggest: o => { const a = suggAsked.get(o.name); if (a) a.done = true; sugg.set(o.name, {...o, at: Date.now()}); drawNext(); drawRec() },
+  feed: (id, b64) => { const p = panes.get(id); if (!p) return; feedOne(p, b64Bytes(b64), false) },
+  feedBatch: chunks => {
+    if (!Array.isArray(chunks) || !chunks.length) return;
+    const grouped = new Map();
+    for (const item of chunks) {
+      if (!Array.isArray(item) || item.length < 2) continue;
+      const p = panes.get(item[0]); if (!p) continue;
+      const b = b64Bytes(item[1]);
+      let list = grouped.get(p);
+      if (!list) grouped.set(p, list = []);
+      list.push(b);
+    }
+    let dirty = false;
+    for (const [p, list] of grouped) {
+      let buf;
+      if (list.length === 1) buf = list[0];
+      else {
+        let total = 0; for (const b of list) total += b.length;
+        buf = new Uint8Array(total);
+        let off = 0; for (const b of list) { buf.set(b, off); off += b.length }
+      }
+      if (feedOne(p, buf, true)) dirty = true;
+    }
+    if (dirty && !editing) render();
+  },
   exited: (id, code) => {
     const p = panes.get(id); if (!p) return;
     // ssh couldn't connect, or lost it (sleep, wifi): the session lives on remotely, so the pane (and the saved layout) stays
@@ -4246,15 +4486,19 @@ window.term = {
   restore,
   bootstrap: cfg => {
     if (!cfg || typeof cfg !== "object") return;
-    const step = (name, fn) => { try { fn(); } catch (e) { console.error("term.bootstrap " + name + ":", e); } };
-    if ("asked" in cfg) step("asked", () => window.term.asked(cfg.asked));
-    step("projects", () => window.term.projects(cfg.projects ?? null));
-    if ("slide" in cfg) step("slide", () => window.term.slide(cfg.slide));
-    if ("opens" in cfg) step("opens", () => window.term.opens(cfg.opens));
-    if (cfg.workspaces) step("workspaces", () => window.term.workspaces(cfg.workspaces));
-    if (cfg.ws) step("ws", () => window.term.ws(cfg.ws.path, cfg.ws.resume));
-    if (cfg.launch) step("launch", () => window.term.ws(cfg.launch.path, cfg.launch.resume));
+    booting = true; bootDirty = false;
+    try {
+      const step = (name, fn) => { try { fn(); } catch (e) { console.error("term.bootstrap " + name + ":", e); } };
+      if ("asked" in cfg) step("asked", () => window.term.asked(cfg.asked));
+      step("projects", () => window.term.projects(cfg.projects ?? null));
+      if ("slide" in cfg) step("slide", () => window.term.slide(cfg.slide));
+      if ("opens" in cfg) step("opens", () => window.term.opens(cfg.opens));
+      if (cfg.workspaces) step("workspaces", () => window.term.workspaces(cfg.workspaces));
+      if (cfg.ws) step("ws", () => window.term.ws(cfg.ws.path, cfg.ws.resume));
+      if (cfg.launch) step("launch", () => window.term.ws(cfg.launch.path, cfg.launch.resume));
+    } finally { booting = false }
     restore(cfg.restore ?? null);
+    if (bootDirty) render();
   },
   tree: o => { treeDone(o) },
   turn: o => turnRead(o),
@@ -4272,8 +4516,25 @@ window.term = {
   closeAll: () => { restored = false; pendingFollow = null; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
     tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; hist.back.length = hist.fwd.length = 0; lastScrollTab = lastScrollWs = null; return out },
-  workspaces: o => { basementFoot(o?.usage); if (o?.hostMetrics) applyHostMetrics(o.hostMetrics, false); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
-    Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {}); const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
+  workspaces: o => {
+    basementFoot(o?.usage); const hmChanged = o?.hostMetrics ? applyHostMetrics(o.hostMetrics, false) : false;
+    const rev = Number.isInteger(o?.rev) ? o.rev : null;
+    const sameRev = rev !== null && rev === lastWsRev && treesIn && !o?.hostsPending && !hostsPending && !made.size && !o?.pane_events?.length && !o?.panes && (o?.listOk !== false) === listOk;
+    Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {});
+    if (sameRev) {
+      refreshing(false);
+      let holdDropped = false;
+      for (const [p, h] of goalHold) { const w = wsInfo(p); if (!w) { if (Date.now() - h.at > 15e3 || (listOk && !hostsPending)) { goalHold.delete(p); holdDropped = true } continue } const g = w.goal || ""; if (g === h.v || !h.from.has(g) || Date.now() - h.at > 15e3) { goalHold.delete(p); holdDropped = true } }
+      if (hmChanged || holdDropped) { render(); cardSync(cardWs) }
+      else if (!document.body.classList.contains("noside")) foot();
+      autoRun();
+      return;
+    }
+    lastWsRev = rev;
+    trees = o?.trees || [];
+    treesByPath = new Map(); for (const w of trees) treesByPath.set(w.path, w);
+    if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
+    const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
     for (const ws of made.keys()) if (wsInfo(ws)) { made.delete(ws); reveal(ws); save() }  // its real row: maybe another section than the bare one
     syncPanes(o?.panes);

@@ -78,6 +78,8 @@ def enqueue_event(event: dict[str, Any], home: Path | str | None = None) -> None
 def drain_events(home: Path | str | None = None, *, now: float | None = None) -> list[dict[str, Any]]:
     """Atomically read and clear pending Basement UI pane events under flock (O_NOFOLLOW, bounded)."""
     path = _events_file(home)
+    if not path.exists():
+        return []
     with _lock_events(home):
         if not path.is_file() or path.is_symlink():
             return []
@@ -129,7 +131,8 @@ def list_panes(workspace: str = "", home: Path | str | None = None) -> list[dict
     cur_sess = os.environ.get("GREENLIGHT_SESSION", "")
     osc_states = osc.load_all_states(_home(home))
     ws_norm = _real_path(workspace) if workspace else ""
-    out: list[dict[str, Any]] = []
+    filtered: list[tuple[dict[str, str], str, str | None, dict[str, Any] | None, str | None, bool]] = []
+    need_screen: list[str] = []
     for p in ade_basement.panes(cmd=True):
         cwd = p["cwd"]
         cwd_real = _real_path(cwd) if ws_norm else cwd
@@ -141,13 +144,25 @@ def list_panes(workspace: str = "", home: Path | str | None = None) -> list[dict
         st_raw = rec.get("status") if isinstance(rec.get("status"), dict) and not osc.is_bare_shell(cmd_name) else None
         if st_raw and detected and st_raw.get("app") and st_raw["app"] != detected:
             st_raw = None
-        agent = detected or (st_raw or {}).get("app") or ""
         osc_mapped = osc.status_to_agent_state(st_raw) if st_raw else None
+        needs_tail = bool(not osc_mapped and detected and (detected != "claude" or not ("⠀" <= p["title"][:1] <= "⣿")))
+        if needs_tail:
+            need_screen.append(p["handle"])
+        filtered.append((p, cmd_name, detected, st_raw, osc_mapped, needs_tail))
+    screens: dict[str, list[str] | None] = {}
+    if len(need_screen) > 1:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+        with ThreadPoolExecutor(max_workers=min(6, len(need_screen))) as pool:
+            screens = dict(zip(need_screen, pool.map(ade_basement.screen, need_screen)))
+    elif need_screen:
+        screens[need_screen[0]] = ade_basement.screen(need_screen[0])
+    out: list[dict[str, Any]] = []
+    for p, cmd_name, detected, st_raw, osc_mapped, needs_tail in filtered:
+        agent = detected or (st_raw or {}).get("app") or ""
         if osc_mapped:
             state: str | None = osc_mapped
         elif detected:
-            needs_tail = detected != "claude" or not ("⠀" <= p["title"][:1] <= "⣿")
-            tail = ade_basement.screen(p["handle"]) if needs_tail else None
+            tail = screens.get(p["handle"]) if needs_tail else None
             if needs_tail and tail is None:
                 continue
             state = ade_basement.state(p["title"], tail, cmd_name)
@@ -156,7 +171,7 @@ def list_panes(workspace: str = "", home: Path | str | None = None) -> list[dict
         out.append({
             "session": p["session"],
             "pane_id": p["handle"],
-            "cwd": cwd,
+            "cwd": p["cwd"],
             "title": p["title"],
             "cmd": cmd_name,
             "agent": agent,
@@ -269,15 +284,21 @@ def _wait_for_rc(done_file: Path, handle: str, *, timeout: float) -> dict[str, A
     deadline = time.monotonic() + max(0.5, timeout)
     exit_code: int | None = None
     exited_early = False
+    last_alive_check = 0.0
     while time.monotonic() < deadline:
         rc = _read_rc_nofollow(done_file)
         if rc is not None:
             exit_code = rc
             break
-        if not _pane_alive(handle):
-            exited_early = True
-            break
+        now = time.monotonic()
+        if last_alive_check == 0.0 or now - last_alive_check >= 0.75:
+            last_alive_check = now
+            if not _pane_alive(handle):
+                exited_early = True
+                break
         time.sleep(0.15)
+    if exit_code is None and not exited_early and not _pane_alive(handle):
+        exited_early = True
     output = ""
     if not exited_early:
         with contextlib.suppress(RuntimeError):

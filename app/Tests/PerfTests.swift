@@ -1,0 +1,546 @@
+import AppKit
+import Foundation
+import WebKit
+
+// MARK: performance, caching, delta-stream, batching & cancellation unit tests
+
+/// Deterministic offline unit tests for Phase 2 Swift performance improvements:
+/// - `DashStreamState` (`GREENLIGHT_STREAM_DELTA=1`: full, heartbeat, partial delta, thumbs hydration/eviction, resync fallback)
+/// - `TermFeedBatcher` (0ms idle echo, burst coalescing, max-byte flush, per-pane & per-webview clear)
+/// - `SshMux.rpcArgs` (ControlMaster RPC argument shape)
+/// - `sshHosts(configPath:)` mtime/ino/size cache hit & invalidation
+/// - `PaletteModel.reset()` single-recompute guarantee + ASCII/Unicode fuzzy parity + single-pass group sorting
+/// - `WSReader` cursor-based decoding & compaction + `wsFrame` masking round-trip
+/// - `Core` cached `question(for:)` parity, revision counters (`questionsRev`/`approvalsRev`), and `ChromeLook` sync
+/// - `App` cancelable RPC monotonic per-key token ordering & superseding cancellation
+/// - `md(_:)` and `GreenlightMark.image(_:size:)` caching parity
+func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
+    // 1. DashStreamState: full snapshot -> heartbeat -> partial delta with omitted thumbs -> seq gap & missing hash resync -> cache eviction
+    do {
+        var st = DashStreamState()
+        let thumbsPayload: [[String: Any]] = [["name": "dark.png", "data": "data:image/png;base64,AAAA"]]
+        let fullFrame: [String: Any] = [
+            "kind": "full",
+            "seq": 1,
+            "rev": "r1",
+            "basement_rev": "b1",
+            "ts": 100.0,
+            "pucks": [[
+                "name": "ws-a",
+                "state": "needs",
+                "mr": ["ref": "!1", "verify": ["thumbs_hash": "h1", "thumbs": thumbsPayload]],
+            ]],
+            "basement": ["trees": [["path": "/w/a", "branch": "main"]], "ts": 100.0],
+        ]
+        var fullOk = false
+        if case let .update(snap, basement, snapChanged, basementChanged, basementFresh, _) = st.apply(fullFrame) {
+            fullOk = snapChanged && basementChanged && basementFresh && snap != nil && basement != nil && st.lastSeq == 1
+        }
+        check("perf: DashStreamState applies initial full frame and tracks seq/rev", fullOk)
+
+        // Heartbeat: seq == prev + 1, does not emit full update, propagates usage/hostMetrics/pane_events
+        let hbFrame: [String: Any] = [
+            "kind": "heartbeat",
+            "seq": 2,
+            "rev": 1,
+            "basement_rev": 1,
+            "ts": 105.0,
+            "usage": [["agent": "claude", "pct": 42]],
+            "hostMetrics": ["level": "ok", "cpu": ["pct": 12.0]],
+            "pane_events": [["op": "split", "id": "p1"]],
+        ]
+        var hbOk = false
+        if case let .heartbeat(usage, hm, pe, basementFresh) = st.apply(hbFrame) {
+            hbOk = st.lastSeq == 2 && st.lastRev == "1" && st.lastBasementRev == "1"
+                && basementFresh && usage?.count == 1 && hm != nil && pe?.count == 1
+                && (st.lastSnap?["ts"] as? Double) == 105.0
+                && (st.lastBasement?["ts"] as? Double) == 105.0
+        }
+        check("perf: DashStreamState heartbeat skips full rebuild while updating usage/hostMetrics/pane_events and int revs", hbOk)
+
+        // Delta: omits `thumbs` (carries `thumbs_hash: "h1"`) and omits `basement`; hydrates thumbs and forwards top-level pane_events
+        let deltaFrame: [String: Any] = [
+            "kind": "delta",
+            "seq": 3,
+            "base_seq": 2,
+            "rev": 2,
+            "basement_rev": 1,
+            "ts": 110.0,
+            "scan_error": NSNull(),
+            "pane_events": [["op": "split", "id": "p2"]],
+            "pucks": [[
+                "name": "ws-a",
+                "state": "working",
+                "mr": ["ref": "!1", "verify": ["thumbs_hash": "h1"]],
+            ]],
+        ]
+        var deltaOk = false
+        if case let .update(snap, basement, snapChanged, basementChanged, basementFresh, pe) = st.apply(deltaFrame) {
+            let pucks = snap?["pucks"] as? [[String: Any]]
+            let mr = pucks?.first?["mr"] as? [String: Any]
+            let verify = mr?["verify"] as? [String: Any]
+            let hydrated = verify?["thumbs"] as? [[String: Any]]
+            deltaOk = snapChanged && !basementChanged && basementFresh && basement == nil && st.lastSeq == 3
+                && st.lastRev == "2" && pe?.count == 1
+                && pucks?.first?["state"] as? String == "working"
+                && hydrated?.first?["name"] as? String == "dark.png"
+        }
+        check("perf: DashStreamState delta merges changed half, hydrates omitted thumbs, and preserves top-level pane_events", deltaOk)
+
+        // Sequence gap on heartbeat or delta must trigger resyncNeeded
+        let gapHb: [String: Any] = ["kind": "heartbeat", "seq": 9, "rev": "r2"]
+        let gapDelta: [String: Any] = ["kind": "delta", "seq": 5, "base_seq": 4, "pucks": []]
+        var gapOk = false
+        if case .resyncNeeded = st.apply(gapHb), case .resyncNeeded = st.apply(gapDelta) { gapOk = true }
+        check("perf: DashStreamState requests resync on heartbeat or delta sequence gap", gapOk)
+
+        // Unknown thumbs_hash in delta must trigger resyncNeeded
+        let missingHashDelta: [String: Any] = [
+            "kind": "delta",
+            "seq": 4,
+            "base_seq": 3,
+            "pucks": [[
+                "name": "ws-a",
+                "mr": ["verify": ["thumbs_hash": "never-seen"]],
+            ]],
+        ]
+        var missingHashOk = false
+        if case .resyncNeeded = st.apply(missingHashDelta) { missingHashOk = true }
+        check("perf: DashStreamState requests resync on unknown thumbs_hash", missingHashOk)
+
+        // Legacy full frame (no `kind` / no `seq`) stays 100% backward compatible
+        var legacy = DashStreamState()
+        let legacyFrame: [String: Any] = [
+            "ts": 200.0,
+            "pucks": [["name": "old-ws"]],
+            "basement": ["trees": []],
+        ]
+        var legacyOk = false
+        if case let .update(snap, basement, snapChanged, basementChanged, basementFresh, _) = legacy.apply(legacyFrame) {
+            legacyOk = snapChanged && basementChanged && basementFresh && snap != nil && basement != nil
+        }
+        check("perf: DashStreamState remains backward-compatible with legacy full frames without kind/seq", legacyOk)
+
+        // Error frame, full frame without basement, and heartbeat/delta with basement_error:true must NOT mark basement fresh
+        var errNoBasementOk = false
+        if case let .error(_, errBasement) = st.apply(["error": "trees_payload failed"]) {
+            errNoBasementOk = (errBasement == nil)
+        }
+        var errWithBasementOk = false
+        if case let .error(_, errBasement) = st.apply(["error": "partial", "basement": ["trees": [], "ts": 120.0]]) {
+            errWithBasementOk = (errBasement != nil)
+        }
+        var fullNoBasementOk = false
+        if case let .update(_, basement, snapChanged, basementChanged, basementFresh, _) = legacy.apply(["ts": 205.0, "pucks": [["name": "old-ws"]]]) {
+            fullNoBasementOk = snapChanged && !basementChanged && !basementFresh && basement == nil
+        }
+        var hbBasementErrOk = false
+        if case let .heartbeat(_, _, _, basementFresh) = st.apply(["kind": "heartbeat", "seq": 4, "rev": 2, "basement_rev": 1, "basement_error": true]) {
+            hbBasementErrOk = !basementFresh
+        }
+        var deltaBasementErrOk = false
+        if case let .update(_, _, snapChanged, basementChanged, basementFresh, _) = st.apply([
+            "kind": "delta", "seq": 5, "base_seq": 4, "rev": 3, "basement_rev": 1, "basement_error": true, "pucks": [["name": "ws-a"]],
+        ]) {
+            deltaBasementErrOk = snapChanged && !basementChanged && !basementFresh
+        }
+        check("perf: DashStreamState error/full frames without basement and basement_error frames never claim basementFresh",
+              errNoBasementOk && errWithBasementOk && fullNoBasementOk && hbBasementErrOk && deltaBasementErrOk)
+
+        // App.dashFrame end-to-end: error/full frames without basement and basement_error frames leave streamTreesAt stale,
+        // while delta top-level pane_events are delivered to paneReplay.
+        let streamApp = App()
+        let firstLine = #"{"kind":"full","seq":1,"rev":1,"basement_rev":1,"ts":100,"pucks":[{"name":"ws-a"}],"basement":{"trees":[{"path":"/w/a"}],"ts":100,"pane_events":[{"op":"split","ts":9999999999999}]}}"#
+        streamApp.dashFrame(firstLine, server: true)
+        let staleDate = Date(timeIntervalSinceNow: -120)
+        streamApp.streamTreesAt = staleDate
+        // Drain held pane_events from initial frame
+        _ = streamApp.paneReplay.takeHeld(for: 0, open: Set([0]))
+        // Send an error frame with NO basement, a heartbeat with basement_error:true, and a delta with basement_error:true
+        streamApp.dashFrame(#"{"error":"scan failed"}"#, server: true)
+        let afterErrAt = streamApp.streamTreesAt
+        streamApp.dashFrame(#"{"kind":"heartbeat","seq":2,"rev":1,"basement_rev":1,"basement_error":true,"ts":105}"#, server: true)
+        let afterHbErrAt = streamApp.streamTreesAt
+        streamApp.dashFrame(#"{"kind":"delta","seq":3,"base_seq":2,"rev":2,"basement_rev":1,"basement_error":true,"ts":110,"pucks":[{"name":"ws-a"}]}"#, server: true)
+        let afterDeltaErrAt = streamApp.streamTreesAt
+        // None of those may have re-held old pane_events for a new window
+        let replayedEvents = streamApp.paneReplay.takeHeld(for: 1, open: Set([0, 1]))
+        // Now a normal delta with top-level pane_events (basement unchanged) MUST deliver the event and refresh streamTreesAt
+        streamApp.dashFrame(#"{"kind":"delta","seq":4,"base_seq":3,"rev":3,"basement_rev":1,"ts":115,"pucks":[{"name":"ws-a"}],"pane_events":[{"op":"split","id":"p-delta","ts":9999999999999}]}"#, server: true)
+        let deltaEvents = streamApp.paneReplay.takeHeld(for: 2, open: Set([0, 1, 2]))
+        let deltaDelivered = deltaEvents.count == 1 && (deltaEvents.first?["id"] as? String) == "p-delta"
+            && streamApp.streamTreesAt > staleDate
+        check("perf: App.dashFrame honors basement_error/missing basement without replaying events and delivers delta pane_events",
+              afterErrAt == staleDate && afterHbErrAt == staleDate && afterDeltaErrAt == staleDate && replayedEvents.isEmpty && deltaDelivered)
+
+        // Bounded thumbsCache eviction past DashStreamState.thumbsCacheLimit (200)
+        var evictSt = DashStreamState()
+        let count = DashStreamState.thumbsCacheLimit + 5
+        let manyPucks: [[String: Any]] = (0..<count).map { i in
+            ["name": "ws-\(i)", "mr": ["verify": ["thumbs_hash": "hash-\(i)", "thumbs": [["i": i]]]]]
+        }
+        _ = evictSt.apply(["kind": "full", "seq": 1, "pucks": manyPucks])
+        // Oldest hash ("hash-0") was evicted -> resyncNeeded; newest ("hash-\(count-1)") still hydrates
+        let newestDelta: [String: Any] = [
+            "kind": "delta", "seq": 2, "base_seq": 1,
+            "pucks": [["name": "ws-last", "mr": ["verify": ["thumbs_hash": "hash-\(count - 1)"]]]],
+        ]
+        let oldestDelta: [String: Any] = [
+            "kind": "delta", "seq": 3, "base_seq": 2,
+            "pucks": [["name": "ws-0", "mr": ["verify": ["thumbs_hash": "hash-0"]]]],
+        ]
+        var evictOk = false
+        if case .update = evictSt.apply(newestDelta), case .resyncNeeded = evictSt.apply(oldestDelta) {
+            evictOk = true
+        }
+        check("perf: DashStreamState thumbsCache stays bounded at \(DashStreamState.thumbsCacheLimit) entries and evicts oldest", evictOk)
+
+        // LRU: a hash still on the board (hydrated every frame) outlives any number of newer hashes
+        var lruSt = DashStreamState()
+        _ = lruSt.apply(["kind": "full", "seq": 1, "pucks": [["name": "keep", "mr": ["verify": ["thumbs_hash": "keep", "thumbs": [["k": 1]]]]]]])
+        var lruOk = true
+        for i in 0...DashStreamState.thumbsCacheLimit + 5 {
+            let frame: [String: Any] = ["kind": "delta", "seq": i + 2, "base_seq": i + 1, "pucks": [
+                ["name": "keep", "mr": ["verify": ["thumbs_hash": "keep"]]],
+                ["name": "new-\(i)", "mr": ["verify": ["thumbs_hash": "new-\(i)", "thumbs": [["i": i]]]]],
+            ]]
+            if case .update = lruSt.apply(frame) { continue }
+            lruOk = false
+            break
+        }
+        check("perf: DashStreamState thumbsCache keeps a hash the board still shows (LRU, no forced resync)", lruOk)
+    }
+
+    // 2. TermFeedBatcher: immediate idle echo, burst coalescing, max-byte flush, per-pane clear
+    do {
+        let web = WKWebView(frame: .zero)
+        let batcher = TermFeedBatcher()
+        var clock: TimeInterval = 10.0
+        var batches = [[(Int, String)]]()
+        batcher.now = { clock }
+        batcher.dispatch = { _, chunks in batches.append(chunks) }
+
+        // Idle >= 8ms + small chunk -> immediate dispatch (0ms latency)
+        batcher.enqueue(web: web, tid: 1, b64: "YWJj")
+        let immediateOk = batches.count == 1 && batches[0].count == 1 && batches[0][0].0 == 1 && batches[0][0].1 == "YWJj"
+
+        // Rapid burst within 2ms -> buffered, not immediately dispatched, coalesced on flush
+        clock += 0.002
+        batcher.enqueue(web: web, tid: 1, b64: "MQ==")
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        batcher.enqueue(web: web, tid: 1, b64: "Mw==")
+        let bufferedBeforeFlush = batches.count == 1
+        // Clear pane 2 before flush -> pane 2 dropped, pane 1 preserved in order
+        batcher.clear(web: web, tid: 2)
+        batcher.flush(web: web)
+        let coalescedOk = bufferedBeforeFlush && batches.count == 2
+            && batches[1].count == 2 && batches[1][0].0 == 1 && batches[1][0].1 == "MQ=="
+            && batches[1][1].0 == 1 && batches[1][1].1 == "Mw=="
+
+        // Exceeding maxBatchB64Bytes triggers immediate flush without waiting for timer
+        clock += 0.001
+        let big = String(repeating: "A", count: TermFeedBatcher.maxBatchB64Bytes)
+        batcher.enqueue(web: web, tid: 3, b64: big)
+        let maxByteFlushOk = batches.count == 3 && batches[2].count == 1 && batches[2][0].0 == 3
+
+        batcher.clear(web: web)
+        check("perf: TermFeedBatcher flushes idle echoes immediately, coalesces bursts, honors per-pane clear, and flushes at byte cap",
+              immediateOk && coalescedOk && maxByteFlushOk)
+    }
+
+    // 3. SshMux.rpcArgs shape for ControlMaster RPC reuse
+    do {
+        let args = SshMux.rpcArgs(host: "devbox", sockPath: "/tmp/gl-mux.sock", devArgs: ["-p", "2222"], remoteCmd: "echo hi")
+        let hasNoTty = args.contains("-T")
+        let hasSock = args.contains("-S") && args.contains("/tmp/gl-mux.sock")
+        let hasNoMaster = args.contains("ControlMaster=no") && args.contains("ControlPersist=no")
+        let hasBatch = args.contains("BatchMode=yes")
+        let endsWithHostCmd = args.suffix(3) == ["--", "devbox", "echo hi"]
+        check("perf: SshMux.rpcArgs builds non-TTY ControlMaster-reusing ssh argv",
+              hasNoTty && hasSock && hasNoMaster && hasBatch && endsWithHostCmd)
+    }
+
+    // 4. sshHosts(configPath:) stat-keyed cache hit & automatic invalidation on file update
+    do {
+        invalidateSshHostsCache()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gl-sshcache-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir); invalidateSshHostsCache() }
+        let cfg = dir.appendingPathComponent("config")
+        try? "Host alpha beta\nHost *.wild\n".write(to: cfg, atomically: true, encoding: .utf8)
+        let first = sshHosts(configPath: cfg.path)
+        let second = sshHosts(configPath: cfg.path)
+        // Rewrite with different size & new inode (atomic write) -> must invalidate cache
+        try? "Host alpha beta gamma\n".write(to: cfg, atomically: true, encoding: .utf8)
+        let third = sshHosts(configPath: cfg.path)
+        check("perf: sshHosts caches by file stat key and invalidates immediately on config change",
+              first == ["alpha", "beta"] && second == ["alpha", "beta"] && third == ["alpha", "beta", "gamma"])
+    }
+
+    // 5. PaletteModel.reset() single-recompute + ASCII/Unicode fuzzy parity + single-pass group sorting
+    do {
+        let a = PaletteItem(id: "a", kind: .host, group: "host", title: "devbox", subtitle: "", icon: "host",
+                            statusLabel: nil, statusTone: nil, shortcut: "", sideNote: "",
+                            searchFields: [PaletteField(label: "title", value: "devbox")], facts: [],
+                            previewKind: "", previewTitle: "", previewText: "", previewIsCode: false,
+                            target: .openHost(hostKey: "devbox", newSet: false, split: false), wsPath: "devbox",
+                            mrURL: nil, mrRef: nil, ciPrompt: nil, centerName: nil, recency: 10)
+        let b = PaletteItem(id: "b", kind: .tab, group: "tab", title: "Café Login", subtitle: "auth", icon: "terminal",
+                            statusLabel: nil, statusTone: nil, shortcut: "", sideNote: "",
+                            searchFields: [PaletteField(label: "title", value: "Café Login")], facts: [],
+                            previewKind: "", previewTitle: "", previewText: "", previewIsCode: false,
+                            target: .showTab(key: "1", split: false), wsPath: "/w/cafe",
+                            mrURL: nil, mrRef: nil, ciPrompt: nil, centerName: nil, recency: 50)
+        let c = PaletteItem(id: "c", kind: .tab, group: "tab", title: "Zeta", subtitle: "", icon: "terminal",
+                            statusLabel: nil, statusTone: nil, shortcut: "", sideNote: "",
+                            searchFields: [PaletteField(label: "title", value: "Zeta")], facts: [],
+                            previewKind: "", previewTitle: "", previewText: "", previewIsCode: false,
+                            target: .showTab(key: "2", split: false), wsPath: "/w/zeta",
+                            mrURL: nil, mrRef: nil, ciPrompt: nil, centerName: nil, recency: 100)
+        let model = PaletteModel()
+        let before = model.recomputeCount
+        model.reset(items: [a, b, c], actionsMode: false, showPreview: true)
+        let singleRecompute = (model.recomputeCount - before) == 1
+        // "tab" precedes "host" per PaletteBuilder.groupOrder, and within "tab" higher recency (c=100) precedes b=50
+        let ids = model.ranked.map(\.item.id)
+        let orderOk = ids == ["c", "b", "a"]
+        // ASCII preLowered fast path matches default path exactly, and Unicode fallback matches "café"
+        let f1 = paletteFuzzy("login", "fix-login")
+        let f2 = paletteFuzzy("login", "fix-login", preLowered: true)
+        let uni = paletteFuzzy("café", "Café Login")
+        let fuzzyOk = f1 == f2 && f1 != nil && uni != nil && uni!.hits == [0, 1, 2, 3]
+        check("perf: PaletteModel.reset recomputes once, preserves group+recency order, and keeps ASCII/Unicode fuzzy parity",
+              singleRecompute && orderOk && fuzzyOk)
+    }
+
+    // 6. WSReader cursor decoding + compaction + wsFrame masking round-trip across varied payload lengths
+    do {
+        var reader = WSReader()
+        let lengths = [0, 1, 3, 4, 7, 125, 126, 513]
+        var stream = Data()
+        for len in lengths {
+            let payload = Data((0..<len).map { UInt8(($0 * 31 + 7) & 0xFF) })
+            stream.append(wsFrame(0x2, payload, mask: [0x12, 0x34, 0x56, 0x78], fin: true))
+        }
+        // Feed in odd 13-byte slices to stress partial headers, masked frames, and cursor compaction
+        var decoded = [Data]()
+        var idx = 0
+        while idx < stream.count {
+            let end = min(stream.count, idx + 13)
+            for msg in reader.feed(Data(stream[idx..<end])) {
+                if case let .binary(d) = msg { decoded.append(d) }
+            }
+            idx = end
+        }
+        let roundTripOk = decoded.count == lengths.count && zip(lengths, decoded).allSatisfy { len, d in
+            d == Data((0..<len).map { UInt8(($0 * 31 + 7) & 0xFF) })
+        }
+        check("perf: WSReader cursor decoding and wsFrame 4-byte XOR masking round-trip all payload sizes", roundTripOk && !reader.broken)
+    }
+
+    // 7. Core cached question(for:) lookup parity, revision counters, and ChromeLook synchronization
+    do {
+        let core = Core(session: -9901)
+        let rev0 = core.questionsRev
+        let q = Question(text: "Ship it?", options: ["Yes", "No"], ping: false, host: core.chatHost)
+        let m = Msg(.greenlight, "Ship it?")
+        m.options = ["Yes", "No"]
+        core.questions = [q]
+        core.msgs = [m]
+        let foundByCache = core.question(for: m)?.id == q.id
+        let revBumped = core.questionsRev > rev0
+        let look0 = core.chromeLook.look
+        core.look += 1
+        let chromeSynced = core.chromeLook.look == look0 + 1
+        try? FileManager.default.removeItem(at: core.transcriptFile)
+        try? FileManager.default.removeItem(at: core.questionsURL)
+        check("perf: Core caches question(for:) lookups, increments questionsRev, and syncs ChromeLook",
+              foundByCache && revBumped && chromeSynced)
+    }
+
+    // 8. App cancelable RPC per-key monotonic token ordering (including transcript new vs older & per-path tree keys)
+    do {
+        let app = App()
+        let tPage1 = app.beginCancelableRPC("1:page")
+        let tStats1 = app.beginCancelableRPC("1:stats")
+        // Starting an unrelated key ("1:stats") must NOT invalidate "1:page"
+        let unrelatedSafe = app.isCurrentRPC("1:page", token: tPage1) && app.isCurrentRPC("1:stats", token: tStats1)
+        // Superseding the same key invalidates the earlier token
+        let tPage2 = app.beginCancelableRPC("1:page")
+        let superseded = !app.isCurrentRPC("1:page", token: tPage1) && app.isCurrentRPC("1:page", token: tPage2)
+        // Calling finishCancelableRPC before isCurrentRPC still reports current token as valid
+        app.finishCancelableRPC("1:page", token: tPage2)
+        let afterFinish = app.isCurrentRPC("1:page", token: tPage2)
+        // Transcript newest-page poll and older-page cursor load use separate keys and never cancel each other
+        let tNew = app.beginCancelableRPC("1:transcript:new")
+        let tOlder = app.beginCancelableRPC("1:transcript:older:ws-a:ws-a:10")
+        let transcriptSeparate = app.isCurrentRPC("1:transcript:new", token: tNew)
+            && app.isCurrentRPC("1:transcript:older:ws-a:ws-a:10", token: tOlder)
+        // Per-path tree keys: hovering/loading path B never cancels Delete/Diff for path A
+        let tInfoA = app.beginCancelableRPC("term-tree:0:info:/w/a")
+        let tInfoB = app.beginCancelableRPC("term-tree:0:info:/w/b")
+        let tDiffA = app.beginCancelableRPC("1:tree:diff:/w/a")
+        let tDiffB = app.beginCancelableRPC("1:tree:diff:/w/b")
+        let perPathSeparate = app.isCurrentRPC("term-tree:0:info:/w/a", token: tInfoA)
+            && app.isCurrentRPC("term-tree:0:info:/w/b", token: tInfoB)
+            && app.isCurrentRPC("1:tree:diff:/w/a", token: tDiffA)
+            && app.isCurrentRPC("1:tree:diff:/w/b", token: tDiffB)
+        check("perf: cancelable RPC tokens stay isolated per key/path/cursor, invalidate superseded calls, and survive finish-before-check",
+              unrelatedSafe && superseded && afterFinish && transcriptSeparate && perPathSeparate)
+    }
+
+    // 9. App.tick() re-pushes bell & decisions when pushedBell/pushedDecisions are cleared on consecutive ticks
+    do {
+        let app = App()
+        app.tick()
+        let firstBell = app.pushedBell
+        let firstDecisions = app.pushedDecisions
+        // Simulate DashboardBridge `ready` / `answerPing` resetting pushedBell & pushedDecisions with unchanged questionsRev
+        app.pushedBell = ""
+        app.pushedDecisions = ""
+        app.tick()
+        let repushed = !firstBell.isEmpty && app.pushedBell == firstBell
+            && !firstDecisions.isEmpty && app.pushedDecisions == firstDecisions
+        // Repeat a second consecutive reset to ensure sig never latches
+        app.pushedBell = ""
+        app.pushedDecisions = ""
+        app.tick()
+        let repushedAgain = app.pushedBell == firstBell && app.pushedDecisions == firstDecisions
+        app.timer?.invalidate()
+        check("perf: App.tick always re-pushes mc.bell and mc.decisions after pushedBell/pushedDecisions reset",
+              repushed && repushedAgain)
+    }
+
+    // 10. md(_:) and GreenlightMark.image caching parity + encodeJSONLiteral
+    do {
+        let s = "See **bold** and https://example.com/a/b"
+        let a1 = md(s), a2 = md(s)
+        let img1 = GreenlightMark.image(.idle, size: 18)
+        let img2 = GreenlightMark.image(.idle, size: 18)
+        let lit = encodeJSONLiteral(["ok": true, "n": 42])
+        let deltaCmd = "\(pyCmd(on: "devbox", env: "GREENLIGHT_STREAM_DELTA=1"))/dash.py stream 5 --trees"
+        let cmdOrderOk = deltaCmd.hasPrefix("GREENLIGHT_HOME=")
+            && deltaCmd.contains("GREENLIGHT_TMUX_SOCKET=")
+            && deltaCmd.contains("GREENLIGHT_STREAM_DELTA=1 python3 ")
+            && deltaCmd.hasSuffix("dash.py stream 5 --trees")
+        check("perf: md(_:) and GreenlightMark.image cache results cleanly, encodeJSONLiteral works, and pyCmd places extra env after GREENLIGHT_HOME/TMUX_SOCKET",
+              a1 == a2 && img1 === img2 && lit != nil && lit!.text.contains("\"ok\":true") && cmdOrderOk)
+    }
+
+    // 11. The sidebar's trees: no fetch while a host's stream is live (a heartbeat's frame counts), a poke after an action, and the
+    // fetch kept for a first load, a stream that's down or stale, and a poke no frame answered
+    do {
+        let now = Date(), ago = { (s: TimeInterval) in now.addingTimeInterval(-s) }
+        let live = TreesHost(up: true, frameAt: ago(3), fetchAt: .distantPast)
+        let liveOk = treesCall(.action, live, now: now) == .poke && treesCall(.visit, live, now: now) == .skip("live")
+            && treesCall(.tick(every: 30), live, now: now) == .skip("live")
+            && treesCall(.tick(every: 30), TreesHost(up: true, frameAt: ago(TreesPolicy.staleAfter - 0.5), fetchAt: .distantPast), now: now) == .skip("live")
+        let stale = TreesHost(up: true, frameAt: ago(TreesPolicy.staleAfter + 1), fetchAt: ago(40))
+        let down = TreesHost(up: false, frameAt: ago(2), fetchAt: ago(40))  // a frame 2 s ago, but the stream has ended: no more come
+        let fallbackOk = treesCall(.action, stale, now: now) == .fetch("stale") && treesCall(.action, down, now: now) == .fetch("down")
+            && treesCall(.tick(every: 30), stale, now: now) == .skip("fresh")  // the tick's fallback counts from the last frame or fetch
+            && treesCall(.tick(every: 30), TreesHost(up: true, frameAt: ago(31), fetchAt: ago(40)), now: now) == .fetch("stale")
+            && treesCall(.tick(every: 30), TreesHost(up: false, frameAt: .distantPast, fetchAt: ago(10)), now: now) == .skip("fresh")  // as before the stream: every 30 s
+            && treesCall(.tick(every: .infinity), stale, now: now) == .skip("fresh")  // a dev copy with no window up: never
+            && treesCall(.visit, stale, now: now) == .fetch("stale")
+            && treesCall(.visit, TreesHost(up: false, frameAt: .distantPast, fetchAt: ago(2)), now: now) == .skip("fresh")
+        let first = TreesHost(up: true, frameAt: .distantPast, fetchAt: ago(5), listed: false)
+        let firstOk = treesCall(.tick(every: 30), first, now: now) == .skip("waiting")
+            && treesCall(.tick(every: .infinity), TreesHost(up: true, frameAt: .distantPast, fetchAt: ago(11), listed: false), now: now) == .fetch("first")
+            && treesCall(.visit, first, now: now) == .fetch("first") && treesCall(.action, first, now: now) == .fetch("first")
+        // a host that never listed (an offline server) beside the other's list on show: the tick keeps to `every`, not firstRetry
+        let unlisted = { (fetch: TimeInterval) in TreesHost(up: false, frameAt: .distantPast, fetchAt: ago(fetch), listed: false, shown: true) }
+        let shownOk = treesCall(.tick(every: 30), unlisted(11), now: now) == .skip("fresh")
+            && treesCall(.tick(every: 30), unlisted(31), now: now) == .fetch("down")
+            && treesCall(.tick(every: .infinity), unlisted(3600), now: now) == .skip("fresh")  // no Basement page loaded: never
+            && treesCall(.visit, unlisted(1), now: now) == .fetch("first") && treesCall(.action, unlisted(1), now: now) == .fetch("first")
+        let unanswered = TreesHost(up: true, frameAt: ago(8), fetchAt: .distantPast, pokedAt: ago(TreesPolicy.pokeWait + 1))
+        let pokeOk = treesCall(.tick(every: .infinity), unanswered, now: now) == .fetch("unanswered")
+            && treesCall(.tick(every: 30), TreesHost(up: true, frameAt: ago(8), fetchAt: .distantPast, pokedAt: ago(2)), now: now) == .skip("live")  // not yet
+            && treesCall(.tick(every: 30), TreesHost(up: true, frameAt: ago(1), fetchAt: .distantPast, pokedAt: ago(9)), now: now) == .skip("live")  // answered
+            && treesCall(.tick(every: 30), TreesHost(up: true, frameAt: ago(12), fetchAt: ago(1), pokedAt: ago(9)), now: now) == .skip("live")  // fetched once
+        let sideOk = treesSide(of: "local", macSide: true) == .mac && treesSide(of: "", macSide: true) == .mac
+            && treesSide(of: "devbox", macSide: true) == .server && treesSide(of: "local", macSide: false) == .server
+        let old = ago(60), new = ago(1)
+        let freshOk = treesFresh(fetch: old, server: new, local: old, needsLocal: true, localFetch: new) == new  // the Mac's own fetch
+            && treesFresh(fetch: old, server: new, local: old, needsLocal: true, localFetch: old) == old
+            && treesFresh(fetch: new, server: old, local: old, needsLocal: true, localFetch: old) == old  // a server-only fetch: the Mac's still stale
+        check("perf: treesCall fetches only for a first load, a stream down, stale or unanswered; a live stream is poked or left alone",
+              liveOk && fallbackOk && firstOk && shownOk && pokeOk && sideOk && freshOk)
+
+        // App: a heartbeat keeps the server's trees current; an action pokes the live stream (a line on its stdin, no fetch), and
+        // fetches when there's no stream to poke; a poke no frame answers is fetched on the tick, once
+        let saved = sshOverride
+        defer { sshOverride = saved }
+        var remotes = [String]()
+        sshOverride = { remote, _, _, _, _ in remotes.append(remote); return Process() }  // never exits: the fetch stays in flight
+        let app = App()
+        app.dashFrame(#"{"kind":"full","seq":1,"rev":1,"basement_rev":1,"ts":100,"pucks":[],"basement":{"trees":[{"path":"/w/a"}],"ts":100}}"#, server: true)
+        app.streamTreesAt = ago(60)
+        app.dashFrame(#"{"kind":"heartbeat","seq":2,"rev":1,"basement_rev":1,"ts":105}"#, server: true)
+        let heartbeatFresh = now.timeIntervalSince(app.streamTreesAt) < 5
+        let cat = Process(), inPipe = Pipe(), outPipe = Pipe()
+        cat.executableURL = URL(fileURLWithPath: "/bin/cat"); cat.standardInput = inPipe; cat.standardOutput = outPipe
+        try? cat.run()
+        app.dashProc = cat
+        app.wantTrees(.action)
+        let poked = outPipe.fileHandleForReading.readData(ofLength: 1) == Data([10])
+        let pokedNoFetch = poked && remotes.isEmpty && app.treesProc == nil && now.timeIntervalSince(app.serverPokedAt) < 5
+        app.wantTrees(.visit); app.wantTrees(.tick(every: 30))
+        let liveNoFetch = remotes.isEmpty
+        app.serverPokedAt = ago(TreesPolicy.pokeWait + 1); app.streamTreesAt = ago(TreesPolicy.pokeWait + 2)
+        app.wantTrees(.tick(every: .infinity))
+        let unansweredFetch = remotes.count == 1 && remotes.last?.hasSuffix("dash.py trees") == true
+        // one in flight: the next ask is queued once (a fetch to come), then the same queued fetch (none new: the field's "busy")
+        let queuedOnce = app.pushTrees(server: true, local: false).server && app.treesAgain && !app.pushTrees(server: true, local: false).server
+            && remotes.count == 1
+        app.treesAgain = false
+        app.treesProc = nil
+        app.wantTrees(.tick(every: .infinity))
+        let fetchedOnce = remotes.count == 1
+        cat.terminate(); cat.waitUntilExit()
+        app.streamTreesAt = Date()
+        app.wantTrees(.action)  // the stream ended: nothing to poke, a fetch
+        let deadFetch = remotes.count == 2 && app.treesProc != nil
+        app.treesProc = nil
+        // a server that never listed (offline): the tick's 10 s retry only while the sidebar is empty, not beside a list on show
+        app.serverTreesObj = nil; app.treesAt = ago(11); app.lastTreesObj = ["trees": []]
+        app.wantTrees(.tick(every: .infinity), only: .server)
+        let shownNoRetry = remotes.count == 2 && app.treesProc == nil
+        app.lastTreesObj = nil
+        app.wantTrees(.tick(every: .infinity), only: .server)
+        let emptyRetry = remotes.count == 3 && app.treesProc != nil
+        app.treesProc = nil
+        app.timer?.invalidate()
+        check("perf: App.wantTrees pokes a live stream after an action (no fetch), fetches an unanswered poke once and a dead stream",
+              heartbeatFresh && pokedNoFetch && liveNoFetch && unansweredFetch && queuedOnce && fetchedOnce && deadFetch
+              && shownNoRetry && emptyRetry)
+    }
+
+    // 9. backgroundSuggest: written under suggest_key (else sig), only for a step a card would show
+    do {
+        let base: [String: Any] = ["name": "ws-a", "sig": "s1", "suggest_key": "k1", "suggestion": NSNull(), "state": "raised",
+                                   "agent": ["state": "done"], "advice": "", "moves": [Any]()]
+        let with = { (k: String, v: Any) -> [String: Any] in var p = base; p[k] = v; return p }
+        var old = base; old.removeValue(forKey: "suggest_key")
+        let pick = backgroundSuggest(base)
+        check("perf: backgroundSuggest keys a puck on suggest_key, an older host's on sig",
+              pick?.name == "ws-a" && pick?.key == "k1" && backgroundSuggest(old)?.key == "s1")
+        check("perf: backgroundSuggest skips a current suggestion, a done puck, a working or asking agent and a bad name",
+              backgroundSuggest(with("suggestion", ["label": "x", "prompt": "y"])) == nil && backgroundSuggest(with("state", "done")) == nil
+                && backgroundSuggest(with("agent", ["state": "working"])) == nil && backgroundSuggest(with("agent", ["state": "waiting"])) == nil
+                && backgroundSuggest(with("name", "a b; rm")) == nil)
+        var moved = with("moves", [["kind": "ci"]]); let movedPick = backgroundSuggest(moved)
+        moved["advice"] = NSNull()
+        check("perf: backgroundSuggest skips a puck whose move takes the button's place, unless the model writes its advice line",
+              movedPick == nil && backgroundSuggest(moved)?.key == "k1")
+    }
+    // 10. suggestDue: a key not tried yet, or the same key again only after the retry wait (a failed run)
+    do {
+        let t0 = Date(timeIntervalSince1970: 1_000_000), tried = SuggestTry(key: "k1", at: t0)
+        check("perf: suggestDue asks for a new key at once and retries the same key only after suggestRetrySecs",
+              suggestDue(nil, key: "k1", now: t0) && suggestDue(tried, key: "k2", now: t0.addingTimeInterval(1))
+                && !suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs - 1))
+                && suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs)))
+    }
+}

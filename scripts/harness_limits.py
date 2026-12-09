@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Collection, Sequence
 from pathlib import Path
@@ -67,18 +68,50 @@ def _limits_lock():
     return state_io.file_lock(_limits_path().with_suffix(".lock"))
 
 
-def _load_limits() -> dict[str, dict[str, Any]]:
+_CACHE_LOCK = threading.Lock()
+_LIMITS_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, dict[str, Any]]] = (None, {})
+_USAGE_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, Any] | None] = (None, None)
+
+
+def clear_caches() -> None:
+    """Reset stat-keyed limits/usage caches (for tests)."""
+    global _LIMITS_CACHE, _USAGE_CACHE
+    with _CACHE_LOCK:
+        _LIMITS_CACHE = (None, {})
+        _USAGE_CACHE = (None, None)
+
+
+def _load_limits(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
+    global _LIMITS_CACHE
+    path = _limits_path()
+    key: tuple[str, int, int, int, int] | None = None
+    if use_cache:
+        try:
+            st = path.stat()
+            key = (str(path), *diag.stat_key(path, st))
+        except OSError:
+            return {}
+        with _CACHE_LOCK:
+            if _LIMITS_CACHE[0] == key:
+                return {k: dict(v) for k, v in _LIMITS_CACHE[1].items()}
     try:
-        with open(_limits_path()) as f:
+        with open(path) as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
-    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(data, dict) else {}
+    parsed = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(data, dict) else {}
+    if use_cache and key is not None:
+        with _CACHE_LOCK:
+            _LIMITS_CACHE = (key, {k: dict(v) for k, v in parsed.items()})
+    return parsed
 
 
 def _save_limits(data: dict[str, dict[str, Any]]) -> None:
+    global _LIMITS_CACHE
     with contextlib.suppress(OSError):
         state_io.write_json_atomic(_limits_path(), data)
+    with _CACHE_LOCK:
+        _LIMITS_CACHE = (None, {})
 
 
 def _model_family(model: str | None) -> str:
@@ -118,16 +151,31 @@ def _window_applies(name: str, label: str, note: str, model: str | None) -> bool
 
 
 def _usage_entry(name: str) -> dict[str, Any] | None:
+    global _USAGE_CACHE
     if os.environ.get("GREENLIGHT_USAGE") == "off":
         return None
+    path = greenlight.STATE / "usage.json"
     try:
-        with open(greenlight.STATE / "usage.json") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
+        st = path.stat()
+        key = (str(path), *diag.stat_key(path, st))
+    except OSError:
         return None
+    raw: Any = None
+    hit = False
+    with _CACHE_LOCK:
+        if _USAGE_CACHE[0] == key:
+            raw, hit = _USAGE_CACHE[1], True
+    if not hit:
+        try:
+            with open(path) as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            raw = None
+        with _CACHE_LOCK:
+            _USAGE_CACHE = (key, raw if isinstance(raw, dict) else None)
     providers = raw.get("p") if isinstance(raw, dict) else None
     entry = providers.get(name) if isinstance(providers, dict) else None
-    return entry if isinstance(entry, dict) else None
+    return dict(entry) if isinstance(entry, dict) else None
 
 
 def _capped_usage_reset(name: str, model: str | None, now: float) -> tuple[bool, float | None]:
@@ -179,7 +227,7 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
     _, reset = _capped_usage_reset(name, model, t)
     until = min(reset, t + MAX_COOLDOWN) if reset and reset > t else t + LIMIT_COOLDOWN
     with contextlib.suppress(OSError), _limits_lock():
-        limits = _load_limits()
+        limits = _load_limits(use_cache=False)
         limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit"}
         _save_limits(limits)
     return until
@@ -188,7 +236,7 @@ def record_limit(name: str, text: str = "", model: str | None = None, now: float
 def clear_limit(name: str) -> None:
     """Clear any active runtime cooldown for provider `name` after a successful call."""
     with contextlib.suppress(OSError), _limits_lock():
-        limits = _load_limits()
+        limits = _load_limits(use_cache=False)
         if name in limits:
             limits.pop(name, None)
             _save_limits(limits)

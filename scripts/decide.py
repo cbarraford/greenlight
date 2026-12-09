@@ -44,9 +44,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 import diag
@@ -208,15 +205,29 @@ def finish(q, raw, provider):
 
 # ---- providers ----
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, f"redirect blocked ({msg})", headers, fp)
+_NO_REDIRECT_OPENER = None
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+def _get_no_redirect_opener():
+    global _NO_REDIRECT_OPENER
+    if _NO_REDIRECT_OPENER is None:
+        import urllib.error
+        import urllib.request
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                raise urllib.error.HTTPError(req.full_url, code, f"redirect blocked ({msg})", headers, fp)
+
+        with _lock:
+            if _NO_REDIRECT_OPENER is None:
+                _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+    return _NO_REDIRECT_OPENER
 
 
 def post(url, body, headers, timeout):
+    import urllib.error
+    import urllib.parse
+    import urllib.request
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"unsupported URL scheme: {url!r}")
@@ -225,7 +236,7 @@ def post(url, body, headers, timeout):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",  # noqa: S310
                                  headers={"content-type": "application/json", "user-agent": "greenlight-decide/1", **headers})
     try:
-        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as r:  # noqa: S310
+        with _get_no_redirect_opener().open(req, timeout=timeout) as r:  # noqa: S310
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         detail = e.read()[:300].decode(errors="replace")

@@ -145,36 +145,65 @@ func liveReplyRef(_ h: [String: String]) -> String? {
 enum WSMessage: Equatable { case text(Data), binary(Data), ping(Data), pong, close(Int, String) }
 /// One frame. A client masks its frames (RFC 6455 5.3); pass no mask for a server's.
 func wsFrame(_ op: UInt8, _ payload: Data, mask: [UInt8]? = (0..<4).map { _ in UInt8.random(in: 0...255) }, fin: Bool = true) -> Data {
-    var f = Data([(fin ? 0x80 : 0) | op]), n = payload.count, m: UInt8 = mask == nil ? 0 : 0x80
+    let n = payload.count, m: UInt8 = mask == nil ? 0 : 0x80
+    var f = Data()
+    f.reserveCapacity(n + 14)
+    f.append((fin ? 0x80 : 0) | op)
     if n < 126 { f.append(m | UInt8(n)) }
     else if n <= 0xFFFF { f.append(m | 126); f.append(contentsOf: [UInt8(n >> 8), UInt8(n & 0xFF)]) }
     else { f.append(m | 127); f.append(contentsOf: (0..<8).reversed().map { UInt8((n >> ($0 * 8)) & 0xFF) }) }
-    guard let k = mask else { return f + payload }
+    guard let k = mask else { f.append(payload); return f }
     f.append(contentsOf: k)
-    n = 0
-    f.append(contentsOf: payload.map { b in defer { n += 1 }; return b ^ k[n & 3] })
+    var masked = payload
+    let k0 = k[0], k1 = k[1], k2 = k[2], k3 = k[3]
+    masked.withUnsafeMutableBytes { raw in
+        guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        var i = 0
+        let lim = raw.count - (raw.count & 3)
+        while i < lim {
+            ptr[i] ^= k0; ptr[i + 1] ^= k1; ptr[i + 2] ^= k2; ptr[i + 3] ^= k3
+            i += 4
+        }
+        while i < raw.count { ptr[i] ^= k[i & 3]; i += 1 }
+    }
+    f.append(masked)
     return f
 }
 /// Frames, however the bytes arrive: whole messages out (fragments joined), with pings and closes.
+/// Uses a cursor offset with amortized compaction instead of O(N) `removeFirst` per frame.
 struct WSReader {
-    private var buf = [UInt8](), frag = Data(), fragOp: UInt8 = 0
+    private var buf = [UInt8](), offset = 0, frag = Data(), fragOp: UInt8 = 0
     static let limit = 16 << 20
     var broken = false  // a frame over the limit: the socket is closed
     mutating func feed(_ d: Data) -> [WSMessage] {
-        buf += d
+        buf.append(contentsOf: d)
         var out = [WSMessage]()
-        while !broken, buf.count >= 2 {
-            let fin = buf[0] & 0x80 != 0, op = buf[0] & 0x0F, masked = buf[1] & 0x80 != 0
-            var n = Int(buf[1] & 0x7F), at = 2
-            if n == 126 { guard buf.count >= 4 else { break }; n = Int(buf[2]) << 8 | Int(buf[3]); at = 4 }
-            else if n == 127 { guard buf.count >= 10 else { break }; n = buf[2..<10].reduce(0) { $0 << 8 | Int($1) }; at = 10 }
+        while !broken, buf.count - offset >= 2 {
+            let b0 = buf[offset], b1 = buf[offset + 1]
+            let fin = b0 & 0x80 != 0, op = b0 & 0x0F, masked = b1 & 0x80 != 0
+            var n = Int(b1 & 0x7F), at = offset + 2
+            if n == 126 { guard buf.count - offset >= 4 else { break }; n = Int(buf[offset + 2]) << 8 | Int(buf[offset + 3]); at = offset + 4 }
+            else if n == 127 { guard buf.count - offset >= 10 else { break }; n = buf[(offset + 2)..<(offset + 10)].reduce(0) { $0 << 8 | Int($1) }; at = offset + 10 }
             if n > WSReader.limit || n < 0 { broken = true; break }
             let k = masked ? at : -1
             if masked { at += 4 }
             guard buf.count >= at + n else { break }
-            var p = Data(buf[at..<at + n])
-            if k >= 0 { let key = Array(buf[k..<k + 4]); p = Data(p.enumerated().map { $1 ^ key[$0 & 3] }) }
-            buf.removeFirst(at + n)
+            var p = Data(buf[at..<(at + n)])
+            if k >= 0 {
+                let k0 = buf[k], k1 = buf[k + 1], k2 = buf[k + 2], k3 = buf[k + 3]
+                p.withUnsafeMutableBytes { raw in
+                    guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    for i in 0..<raw.count {
+                        switch i & 3 {
+                        case 0: ptr[i] ^= k0
+                        case 1: ptr[i] ^= k1
+                        case 2: ptr[i] ^= k2
+                        default: ptr[i] ^= k3
+                        }
+                    }
+                }
+            }
+            offset = at + n
             switch op {
             case 0x8: let c = p.count >= 2 ? Int(p[p.startIndex]) << 8 | Int(p[p.startIndex + 1]) : 1005
                 out.append(.close(c, String(decoding: p.dropFirst(2), as: UTF8.self)))
@@ -187,6 +216,13 @@ struct WSReader {
                 if fin { out.append(fragOp == 0x2 ? .binary(frag) : .text(frag)); frag = Data() }
             default: break
             }
+        }
+        if offset == buf.count {
+            buf.removeAll(keepingCapacity: buf.count <= 65536)
+            offset = 0
+        } else if offset >= 4096 && offset * 2 >= buf.count {
+            buf.removeFirst(offset)
+            offset = 0
         }
         return out
     }

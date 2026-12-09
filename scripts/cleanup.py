@@ -44,6 +44,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -64,6 +65,19 @@ LOG = greenlight.STATE / "log.jsonl"
 NOW_MS = time.time() * 1000
 MR_REF = re.compile(r"^(?:Review|Merge) [!#](\d+)\b")  # greenlight's workspace comments: "Review !1768: ..." / "Merge #12: ..."
 MR_BRANCH = re.compile(r"^mr-(\d+)$")  # review checkouts of someone else's MR: `mr-1768`
+
+_CACHE_LOCK = threading.Lock()
+_GH_ME_LOCK = threading.Lock()
+_TURN_MS_CACHE: dict[tuple[str, int, int, int, int], float] = {}
+_LAST_ROWS_CACHE: tuple[tuple[str, int, int, int, int] | None, list] = (None, [])
+
+
+def clear_caches():
+    """Reset stat-keyed file caches (used by tests and callers needing fresh reads)."""
+    global _LAST_ROWS_CACHE
+    with _CACHE_LOCK:
+        _TURN_MS_CACHE.clear()
+        _LAST_ROWS_CACHE = (None, [])
 
 
 def run(cmd, cwd=None, timeout=60, check=True):
@@ -163,9 +177,10 @@ class Repo:
                                   "--json", fields]).stdout)
         me = None
         if any(p["state"] == "OPEN" for p in ps):
-            if getattr(self, "_gh_me", None) is None:
-                self._gh_me = json.loads(run(["gh", "api", "user"]).stdout)["login"]
-            me = self._gh_me
+            with _GH_ME_LOCK:
+                if getattr(self, "_gh_me", None) is None:
+                    self._gh_me = json.loads(run(["gh", "api", "user"]).stdout)["login"]
+                me = self._gh_me
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
@@ -217,12 +232,23 @@ def _turn_ms(f):
     """The newest entry `timestamp` in the tail of transcript f, else its mtime. Not the mtime first: Claude Code appends
     untimed metadata (last-prompt, mode, session-owner, ...) when a session is only reopened or re-attached, so the file
     moves with no turn, and a merged workspace looked busy for good."""
+    st = os.stat(f)
+    key = (str(f), *diag.stat_key(f, st))
+    with _CACHE_LOCK:
+        cached = _TURN_MS_CACHE.get(key)
+    if cached is not None:
+        return cached
     with open(f, "rb") as fh:
         size = fh.seek(0, os.SEEK_END)
         fh.seek(max(0, size - (1 << 18)))  # ponytail: last 256 KB; one bigger untimed line falls back to the mtime
         tail = fh.read().decode(errors="replace")
     stamps = [t for t in map(_entry_stamp, tail.split("\n")) if t]  # \n only: JSON leaves U+2028 unescaped; a cut first line won't parse
-    return max(stamps) if stamps else f.stat().st_mtime * 1000
+    val = max(stamps) if stamps else st.st_mtime * 1000
+    with _CACHE_LOCK:
+        if len(_TURN_MS_CACHE) >= 2048:
+            _TURN_MS_CACHE.clear()
+        _TURN_MS_CACHE[key] = val
+    return val
 
 
 def last_turn_ms(path):
@@ -308,6 +334,26 @@ def in_use(wt, busy, merged_ms=None):
     return any(a.get("state") != "done" for a in ags)
 
 
+def _last_rows_cached():
+    global _LAST_ROWS_CACHE
+    path = greenlight.STATE / "last.json"
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    key = (str(path), *diag.stat_key(path, st))
+    with _CACHE_LOCK:
+        if _LAST_ROWS_CACHE[0] == key:
+            return list(_LAST_ROWS_CACHE[1])
+    try:
+        rows = json.loads(path.read_text())["rows"]
+    except (OSError, ValueError, KeyError):
+        return []
+    with _CACHE_LOCK:
+        _LAST_ROWS_CACHE = (key, rows)
+    return list(rows)
+
+
 def post_merge_left(path, project):
     """The lifecycle's steps after `merge` greenlight hasn't seen done for this workspace, or None. Unsure -> keep."""
     try:
@@ -316,10 +362,7 @@ def post_merge_left(path, project):
         return "post-merge steps (lifecycle unreadable)"
     if not post:
         return None
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
-    except (OSError, ValueError, KeyError):
-        rows = []
+    rows = _last_rows_cached()
     nxt: dict = next((r["next"] for r in rows if os.path.normpath(r["path"]) == os.path.normpath(path)), {})
     if nxt.get("owner") == "done":
         return None
@@ -355,7 +398,7 @@ def evaluate(wt, repo, busy):
     remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
     pushed_as_self = bool(branch) and remote_name == branch
     lookup = remote_name if remote_name and remote_name != repo.default else branch
-    tip = git(path, "rev-parse", "HEAD")
+    tip = wt.get("_tip") or git(path, "rev-parse", "HEAD")
 
     try:
         mrs = repo.mrs(lookup or None, mr_numbers(wt, branch, repo))
@@ -471,24 +514,32 @@ def scan():
     busy, shells = busy_terminals()
     # Group by repo; worktree list gives the repo id, the main checkout gives its path.
     roots = {w["repoId"]: w["path"] for w in wts if w.get("isMainWorktree")}
-    for r in orca("repo", "list")["repos"]:
-        roots.setdefault(r["id"], r["path"])
-    with ThreadPoolExecutor(8) as ex:
-        repos = dict(zip(roots, ex.map(Repo, roots.values())))
+    needed_rids = {w["repoId"] for w in wts if not w.get("isMainWorktree") and w.get("repoId")}
+    if any(rid not in roots for rid in needed_rids):
+        for r in orca("repo", "list")["repos"]:
+            roots.setdefault(r["id"], r["path"])
+    active_roots = {rid: roots[rid] for rid in needed_rids if rid in roots}
+    if active_roots:
+        with ThreadPoolExecutor(min(8, len(active_roots))) as ex:
+            repos = dict(zip(active_roots, ex.map(Repo, active_roots.values())))
+    else:
+        repos = {}
 
     def one(w):
         repo = repos.get(w["repoId"])
         tip = git(w["path"], "rev-parse", "HEAD", check=False) if os.path.isdir(w["path"]) else ""
-        ew = w | {"shell_busy": bool(shells & set(w.get("ids") or [w["id"]]))}  # evaluate() sets merged_at on this copy
+        ew = w | {"shell_busy": bool(shells & set(w.get("ids") or [w["id"]])), "_tip": tip}  # evaluate() sets merged_at on this copy
         try:
-            verdict, reason = evaluate(ew, repo, busy) if repo else ("skip", "unknown repo")
+            verdict, reason = evaluate(ew, repo, busy) if (repo or w.get("isMainWorktree")) else ("skip", "unknown repo")
         except Exception as e:
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
                 "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
                 "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at")}
 
-    with ThreadPoolExecutor(8) as ex:
+    if not wts:
+        return []
+    with ThreadPoolExecutor(min(8, len(wts))) as ex:
         return list(ex.map(one, wts))
 
 

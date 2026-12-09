@@ -110,6 +110,12 @@ enum PaletteStatusTone: String, Sendable {
 struct PaletteField: Equatable, Sendable {
     let label: String
     let value: String
+    let lower: String
+    init(label: String, value: String) {
+        self.label = label
+        self.value = value
+        self.lower = value.lowercased()
+    }
 }
 
 struct PaletteFact: Equatable, Sendable {
@@ -171,6 +177,47 @@ struct PaletteItem: Identifiable, Equatable, Sendable {
     let ciPrompt: String?
     let centerName: String?
     let recency: Double
+    /// Pre-lowercased search fields built once at item creation so per-keystroke ranking allocates zero lowercased copies.
+    let titleLower: String
+    let titleAndSubLower: String
+    let searchBlobLower: String
+
+    init(
+        id: String,
+        kind: PaletteKind,
+        group: String,
+        title: String,
+        subtitle: String,
+        icon: String,
+        statusLabel: String?,
+        statusTone: PaletteStatusTone?,
+        shortcut: String,
+        sideNote: String,
+        searchFields: [PaletteField],
+        facts: [PaletteFact],
+        previewKind: String,
+        previewTitle: String,
+        previewText: String,
+        previewIsCode: Bool,
+        target: PaletteActionTarget,
+        wsPath: String?,
+        mrURL: String?,
+        mrRef: String?,
+        ciPrompt: String?,
+        centerName: String?,
+        recency: Double
+    ) {
+        self.id = id; self.kind = kind; self.group = group; self.title = title; self.subtitle = subtitle
+        self.icon = icon; self.statusLabel = statusLabel; self.statusTone = statusTone; self.shortcut = shortcut
+        self.sideNote = sideNote; self.searchFields = searchFields; self.facts = facts; self.previewKind = previewKind
+        self.previewTitle = previewTitle; self.previewText = previewText; self.previewIsCode = previewIsCode
+        self.target = target; self.wsPath = wsPath; self.mrURL = mrURL; self.mrRef = mrRef
+        self.ciPrompt = ciPrompt; self.centerName = centerName; self.recency = recency
+        let tl = title.lowercased()
+        self.titleLower = tl
+        self.titleAndSubLower = subtitle.isEmpty ? tl : (tl + " " + subtitle.lowercased())
+        self.searchBlobLower = searchFields.map(\.lower).joined(separator: " ")
+    }
 
     /// Quick moves shown on the Top Hit card and bound to ↵ / ⌘↵ / ⌥↵ / ⌘F / ⌘O.
     func moves() -> [PaletteMove] {
@@ -242,10 +289,38 @@ struct PaletteFuzzyMatch: Equatable, Sendable {
 }
 
 /// Subsequence fuzzy matcher matching terminal.html's scoring: contiguous runs (+3) and word starts (+2) win, shorter strings break ties.
-func paletteFuzzy(_ query: String, _ target: String) -> PaletteFuzzyMatch? {
-    let q = Array(query.lowercased())
+/// Fast ASCII UTF-8 byte path avoids Character-array allocations on the 99% ASCII case; falls back to Character arrays for Unicode.
+func paletteFuzzy(_ query: String, _ target: String, preLowered: Bool = false) -> PaletteFuzzyMatch? {
+    if query.isEmpty { return PaletteFuzzyMatch(score: 0, hits: []) }
+    if query.utf8.allSatisfy({ $0 < 0x80 }) && target.utf8.allSatisfy({ $0 < 0x80 }) {
+        let qBytes = Array(query.utf8)
+        let tBytes = Array(target.utf8)
+        let qCount = qBytes.count
+        guard tBytes.count >= qCount else { return nil }
+        var hits: [Int] = []
+        hits.reserveCapacity(qCount)
+        var score = 0.0
+        var j = 0
+        var prev = -2
+        var qCh = preLowered ? qBytes[0] : asciiLower(qBytes[0])
+        for i in 0..<tBytes.count {
+            let c = preLowered ? tBytes[i] : asciiLower(tBytes[i])
+            if c == qCh {
+                let boundary = i == 0 || isASCIIPaletteBoundary(tBytes[i - 1])
+                score += 1.0 + (i == prev + 1 ? 3.0 : 0.0) + (boundary ? 2.0 : 0.0)
+                hits.append(i)
+                prev = i
+                j += 1
+                if j == qCount { break }
+                qCh = preLowered ? qBytes[j] : asciiLower(qBytes[j])
+            }
+        }
+        guard j == qCount else { return nil }
+        return PaletteFuzzyMatch(score: score - Double(tBytes.count) / 100.0, hits: hits)
+    }
+    let q = Array((preLowered ? query : query.lowercased()))
     if q.isEmpty { return PaletteFuzzyMatch(score: 0, hits: []) }
-    let chars = Array(target.lowercased())
+    let chars = Array((preLowered ? target : target.lowercased()))
     var hits: [Int] = []
     hits.reserveCapacity(q.count)
     var score = 0.0
@@ -262,6 +337,11 @@ func paletteFuzzy(_ query: String, _ target: String) -> PaletteFuzzyMatch? {
     }
     guard j == q.count else { return nil }
     return PaletteFuzzyMatch(score: score - Double(chars.count) / 100.0, hits: hits)
+}
+
+@inline(__always) private func asciiLower(_ b: UInt8) -> UInt8 { (b >= 65 && b <= 90) ? (b &+ 32) : b }
+@inline(__always) private func isASCIIPaletteBoundary(_ b: UInt8) -> Bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 47 || b == 95 || b == 46 || b == 45 || b == 58
 }
 
 private func isPaletteBoundary(_ ch: Character) -> Bool {

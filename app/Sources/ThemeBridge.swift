@@ -123,16 +123,34 @@ var sub: Color { Color(DS.Palette.fgMuted, dark: isDark) }
 var faint: Color { Color(DS.Palette.fgFaint, dark: isDark) }
 var bubble: Color { Color(DS.Palette.elementRest, dark: isDark) }
 
+/// Lightweight appearance + assistant-name observable so window titlebars (`Floors`, `ProjectChip`) and
+/// `CommandPaletteView` only re-render on theme/font/name changes instead of every `Core` keystroke, hover, or 1Hz tick.
+final class ChromeLook: ObservableObject {
+    @Published var look: Int = 0
+    @Published var name: String = ud.string(forKey: "name") ?? "Greenlight"
+}
+
 /// Greenlight's mark (brand/icon/mark*.svg, bundled by build.sh) as template images: lit (blades and light), the blades
 /// alone (idle), or the light alone (to colour it separately, as the orb does). Never coloured in the menu bar.
 enum GreenlightMark {
     enum Part: String { case lit = "GreenlightMark", idle = "GreenlightMarkIdle", light = "GreenlightMarkLight" }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache = [String: NSImage]()
     static func image(_ part: Part, size: CGFloat = 16) -> NSImage {
+        let key = "\(part.rawValue)@\(size)"
+        lock.lock()
+        if let hit = cache[key] { lock.unlock(); return hit }
+        lock.unlock()
         let img = Bundle.main.url(forResource: part.rawValue, withExtension: "svg").flatMap { NSImage(contentsOf: $0) }
             ?? DSIcon.image("hex", size: size)  // a build without the marks (swiftc alone): the board's cell stands in
         img.isTemplate = true
         img.size = NSSize(width: size, height: size)
         img.accessibilityDescription = "Greenlight"
+        lock.lock()
+        if let existing = cache[key] { lock.unlock(); return existing }
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = img
+        lock.unlock()
         return img
     }
 }

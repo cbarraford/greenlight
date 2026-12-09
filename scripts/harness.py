@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Collection, Sequence
 from pathlib import Path
@@ -289,14 +290,40 @@ def revive(name, cwd, sid=None, launched=True):
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
+_CODEX_CACHE_LOCK = threading.Lock()
+_CODEX_CACHE_STATE: tuple[tuple[str, int, int, int, int] | None, list[dict[str, Any]]] = (None, [])
+
+
+def clear_caches() -> None:
+    """Reset stat-keyed model/limit caches (for tests)."""
+    global _CODEX_CACHE_STATE
+    with _CODEX_CACHE_LOCK:
+        _CODEX_CACHE_STATE = (None, [])
+    import harness_limits  # noqa: PLC0415
+    harness_limits.clear_caches()
+
+
 def _codex_cache():
+    global _CODEX_CACHE_STATE
+    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
     try:
-        with open(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json") as f:
+        st = path.stat()
+        key = (str(path), *diag.stat_key(path, st))
+    except OSError:
+        return []
+    with _CODEX_CACHE_LOCK:
+        if _CODEX_CACHE_STATE[0] == key:
+            return [dict(m) for m in _CODEX_CACHE_STATE[1]]
+    try:
+        with open(path) as f:
             d = json.load(f)
     except (OSError, ValueError):
         return []
     ms = d.get("models") if isinstance(d, dict) else d
-    return [m for m in ms or [] if isinstance(m, dict) and isinstance(m.get("slug"), str)]
+    parsed = [m for m in ms or [] if isinstance(m, dict) and isinstance(m.get("slug"), str)]
+    with _CODEX_CACHE_LOCK:
+        _CODEX_CACHE_STATE = (key, [dict(m) for m in parsed])
+    return parsed
 
 
 def codex_effort(model, effort):
@@ -367,8 +394,14 @@ def models():
     return out
 
 
-def answer(h, out):
-    """A toolless run's stdout → its reply text ("" when it failed). agy prints stream-json; the others the reply."""
+def answer(h, out, timed=False):
+    """A toolless run's stdout → its reply text ("" when it failed). agy prints stream-json; the others the reply,
+    except a timed claude run (timed_argv): its one JSON result."""
+    if h == "claude" and timed:
+        d = _claude_result(out)
+        if d is None:  # JSON that isn't a usable result is no answer: never a blob sent to an agent as its task
+            return "" if out.lstrip().startswith(("{", "[")) or '"type":' in out else out
+        return "" if d.get("is_error") or not isinstance(d.get("result"), str) else d["result"]
     if h != "agy":
         return out
     for line in reversed(out.splitlines()):
@@ -492,10 +525,67 @@ def order_by_availability(
 _TOOLLESS_ISOLATE_CWD = frozenset({"opencode", "gemini", "agy"})
 
 
-def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=()):
+def _claude_result(out):
+    """`claude -p --output-format json`'s result object (the whole stdout, else its last line that is one), or None."""
+    for chunk in (out or "", *reversed((out or "").splitlines())):
+        try:
+            d = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("type") == "result":
+            return d
+    return None
+
+
+def failure_text(h, p, timed=False):
+    """A failed run's text for fallback_reason and record_limit. A timed claude run prints one JSON line: its `result`
+    stands on its own line there (the limit patterns are anchored to a line's start), and the JSON itself is left out
+    (its usage keys are no limit)."""
+    d = _claude_result(p.stdout) if h == "claude" and timed else None
+    if d is not None and isinstance(d.get("result"), str):
+        return f"{p.stderr}\n{d['result']}"
+    return f"{p.stderr}\n{p.stdout}"
+
+
+def timed_argv(h, cmd):
+    """A toolless run's argv that reports its own stages: claude's JSON result carries the CLI's turn time and the
+    model API's within it (its text output prints nothing before the end, so a first byte would time nothing)."""
+    return [cmd[0], "-p", "--output-format", "json", *cmd[2:]] if h == "claude" and cmd[1:2] == ["-p"] else cmd
+
+
+def record_timing(timing, h, out, wall):
+    """Fill `timing` (numbers, plus the harness's name) for the run that just ended: tries so far, its wall time and,
+    for claude, process start and exit (startup_secs: wall minus the CLI's own turn), the model API's time and tokens."""
+    timing.update(tries=timing.get("tries", 0) + 1, harness=h, wall_secs=round(wall, 3))
+    d = _claude_result(out) if h == "claude" else None
+    turn, api = (d or {}).get("duration_ms"), (d or {}).get("duration_api_ms")
+    if isinstance(turn, int | float) and isinstance(api, int | float):
+        timing.update(startup_secs=round(max(0.0, wall - turn / 1000), 3), model_secs=round(api / 1000, 3),
+                      turn_secs=round(turn / 1000, 3))
+    u = (d or {}).get("usage")
+    if isinstance(u, dict):
+        timing["in_tokens"] = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+                                  if isinstance(u.get(k) or 0, int))
+        if isinstance(u.get("output_tokens"), int):
+            timing["out_tokens"] = u["output_tokens"]
+
+
+def _run_toolless(h, cmd, text, timeout, cwd, timing):
+    """One toolless run. A timed one (timing: a dict) asks claude for its JSON result and records the run's stages."""
+    t0 = time.monotonic()
+    p = subprocess.run(cmd if timing is None else timed_argv(h, cmd), input=text, capture_output=True, text=True,
+                       timeout=timeout, cwd=cwd)
+    if timing is not None:
+        record_timing(timing, h, p.stdout, time.monotonic() - t0)
+    return p
+
+
+def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
+        timing=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
-    providers on usage/rate limits, auth errors, or missing binaries. "" when it fails."""
+    providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
+    timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     if not chain:
         return ""
@@ -522,18 +612,18 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             # Harnesses without a native tool-disable flag always run in an isolated empty tempdir.
             run_cwd = empty if h in _TOOLLESS_ISOLATE_CWD else (cwd or empty)
             try:
-                p = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=timeout, cwd=run_cwd)
+                p = _run_toolless(h, cmd, text, timeout, run_cwd, timing)
             except FileNotFoundError:
                 if has_next:
                     _emit_fallback(h, ordered[idx + 1][0], ordered[idx + 1][1], "missing")
                     continue
                 raise
             if p.returncode == 0:
-                ans = answer(h, p.stdout)
+                ans = answer(h, p.stdout, timed=timing is not None)
                 if ans:
                     clear_limit(h)
                     return ans
-            combined = f"{p.stderr}\n{p.stdout}"
+            combined = failure_text(h, p, timed=timing is not None)
             why = fallback_reason(combined)
             if why == "rate_limit":
                 record_limit(h, combined, model=m)

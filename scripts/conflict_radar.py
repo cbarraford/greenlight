@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -157,19 +158,33 @@ def parse_hunks(diff_text):
     return out
 
 
-def changes(row):
+def changes(row, *, base_cache=None, base_lock=None):
     """{path: [(start, end, context)]} for one workspace (commits + uncommitted + untracked), or None when git can't say."""
     p = row.get("path") or ""
-    base = ws_state.base_ref(p, row.get("mr") or {})
+    mr = row.get("mr") or {}
+    if base_cache is not None and base_lock is not None:
+        bkey = (repo_key(row), mr.get("target_branch") or "")
+        with base_lock:
+            base = base_cache.get(bkey, _MISSING)
+        if base is _MISSING:
+            base = ws_state.base_ref(p, mr)
+            with base_lock:
+                base_cache.setdefault(bkey, base)
+    else:
+        base = ws_state.base_ref(p, mr)
     if not base:
         return None
     mb = (ws_state.git(p, "merge-base", base, "HEAD") or "").strip()
     if not mb:
         return None
     # Plumbing diff-index, not `git diff`: the porcelain refreshes stat-dirty entries and rewrites the index.
-    diff = ws_state.git(p, "-c", "core.quotepath=false", "diff-index", "-p", "--unified=0", "--no-color", "--no-ext-diff",
-                        "--no-renames", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", mb)
-    untracked = ws_state.git(p, "ls-files", "--others", "--exclude-standard", "-z")
+    diff_args = ("-c", "core.quotepath=false", "diff-index", "-p", "--unified=0", "--no-color", "--no-ext-diff",
+                 "--no-renames", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", mb)
+    ls_args = ("ls-files", "--others", "--exclude-standard", "-z")
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_diff = ex.submit(ws_state.git, p, *diff_args)
+        f_ls = ex.submit(ws_state.git, p, *ls_args)
+        diff, untracked = f_diff.result(), f_ls.result()
     if diff is None or untracked is None:
         return None
     hunks = parse_hunks(diff)
@@ -177,6 +192,9 @@ def changes(row):
         if f:
             hunks.setdefault(f, []).append((0, 0, ""))
     return hunks
+
+
+_MISSING = object()
 
 
 def near(a, b, buffer=BUFFER):
@@ -225,8 +243,17 @@ def radar(rows, config=None):
         if r.get("id") and active(r) and (rk := repo_key(r)):
             groups.setdefault(rk, []).append(r)
     todo = [r for g in groups.values() if len({work_key(r) for r in g}) > 1 for r in g]
-    with ThreadPoolExecutor(8) as ex:
-        diffs = dict(zip([r["id"] for r in todo], ex.map(changes, todo), strict=True))
+    if todo:
+        base_cache: dict = {}
+        base_lock = threading.Lock()
+        with ThreadPoolExecutor(min(8, len(todo))) as ex:
+            diffs = dict(zip(
+                [r["id"] for r in todo],
+                ex.map(lambda r: changes(r, base_cache=base_cache, base_lock=base_lock), todo),
+                strict=True,
+            ))
+    else:
+        diffs = {}
     out: dict[str, list[dict]] = {}
     for g in groups.values():
         g = [r for r in g if diffs.get(r["id"])]

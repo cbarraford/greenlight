@@ -1365,6 +1365,57 @@ test("workspace card: the recommendation when it's on you, and the lifecycle bar
   assert.equal(await page.$("#card .rec"), null); assert.equal(await page.$("#card .sbar"), null);
 });
 
+test("workspace card next step: one written for an earlier state shows greyed under Updating…, never starts an agent, and the current one replaces it", async page => {
+  const row = n => page.locator(".ws", {hasText: n}).first();
+  const tree = k => page.evaluate(k => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "b", main: false,
+    agent: "done", goal: "x", puck: "sidebar", state: "raised", steps: ["mr_open", "ci_green", "merge"], step_index: 1, step: "ci_green", owner: "agent", advice: "", ...k}]}), k);
+  const nx = () => page.$eval("#card .nx", b => ({text: b.textContent, disabled: b.disabled, old: b.classList.contains("old"), title: b.title}));
+  await tree({suggest_key: "k1", suggestion_stale: {label: "Fix lint job", prompt: "Fix the failing lint job on !51 and push."}});
+  await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])");
+  let b = await nx();
+  assert.match(b.text, /^Fix lint job.*Updating/, "the last step stays up instead of Suggesting a next step…");
+  assert.ok(b.disabled && b.old && /^Out of date, updating: Fix the failing lint job/.test(b.title), JSON.stringify(b));
+  assert.deepEqual((await posts(page, "suggest")).pop(), {cmd: "suggest", name: "sidebar"}, "asked for the current one");
+  const ins = (await posts(page, "in")).length;
+  await page.evaluate(() => document.querySelector("#card .nx").click());
+  assert.equal((await posts(page, "in")).length, ins, "a step written for an earlier state started an agent");
+  await page.evaluate(() => term.suggest({name: "sidebar", key: "k1", label: "Rebase", prompt: "Rebase onto main and push."}));
+  b = await nx();
+  assert.ok(/^Rebase.*Rebase onto main/.test(b.text) && !b.disabled && !b.old, JSON.stringify(b));
+  await page.click("#card .nx");
+  assert.match((await posts(page, "in")).pop().d, /^claude -- \$'Rebase onto main and push\.'/);
+  // the workspace moves on (a new suggest_key): the answer in hand is for the old state, so it's greyed and asked for again
+  await tree({suggest_key: "k2"});
+  const asked = (await posts(page, "suggest")).length;
+  await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])");
+  b = await nx();
+  assert.ok(/^Rebase.*Updating/.test(b.text) && b.disabled && b.old, JSON.stringify(b));
+  assert.equal((await posts(page, "suggest")).length, asked + 1, "asked for the new state's step");
+  // a host's older dash.py answers without a key: taken as current, as before
+  await page.evaluate(() => term.suggest({name: "sidebar", label: "Fix CI", prompt: "Fix the CI job."}));
+  b = await nx();
+  assert.ok(/^Fix CI/.test(b.text) && !b.disabled && !b.old, JSON.stringify(b));
+});
+
+test("workspace card next step: an answer under another suggest_key is asked for once per row key, not on every tree push", async page => {
+  const row = n => page.locator(".ws", {hasText: n}).first();
+  const tree = k => page.evaluate(k => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "b", main: false,
+    agent: "done", goal: "x", puck: "sidebar", state: "raised", steps: ["mr_open", "ci_green", "merge"], step_index: 1, step: "ci_green", owner: "agent", advice: null, ...k}]}), k);
+  await tree({suggest_key: "k1"});
+  await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])");
+  assert.equal((await posts(page, "suggest")).length, 1, "asked for the row's step");
+  // dash.py answers under the snapshot puck's key, which this row's doesn't match: greyed, and asking again gets the same
+  await page.evaluate(() => term.suggest({name: "sidebar", key: "kX", label: "Fix lint", prompt: "Fix the lint job."}));
+  for (let i = 0; i < 4; i++) await tree({suggest_key: "k1", goal: "x" + i});  // tree pushes while the card is open (cardSync)
+  await page.keyboard.press("Escape");
+  await row("sidebar").click({button: "right"}); await page.waitForSelector("#card:not([hidden])");  // and opening it again
+  assert.equal((await posts(page, "suggest")).length, 1, "a mismatched answer re-asked on a tree push or an open");
+  // the row's key moves on: asked once for the new one
+  await tree({suggest_key: "k2"});
+  await tree({suggest_key: "k2", goal: "y"});
+  assert.equal((await posts(page, "suggest")).length, 2, "asked once for the new key");
+});
+
 test("workspace card from the keyboard: ⇧F10 on a row puts focus in it, Tab cycles its actions and wraps, Esc goes back to the row (issue 365)", async page => {
   await page.evaluate(() => term.workspaces({trees: [{ade: "cmux", project: "octo/greenlight", name: "sidebar", path: "/w/sidebar", branch: "b", main: false,
     agent: "done", goal: "x", steps: ["mr_open", "merge"], step_index: 0, step: "mr_open", owner: "agent"}]}));

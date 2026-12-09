@@ -27,8 +27,12 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag  # noqa: E402
 
 STATE = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
 FIELDS = ("workspace", "worktree_id", "repo", "forge", "branch", "role", "step", "owner", "mr", "goal", "sha", "target_branch")
@@ -41,8 +45,18 @@ def file():
     return STATE / "decisions.jsonl"
 
 
-def load():
-    f = file()
+_LOAD_LOCK = threading.Lock()
+_LOAD_CACHE: tuple[tuple[str, int, int, int, int] | None, list[dict]] = (None, [])
+
+
+def clear_cache():
+    """Reset the in-process stat-keyed decisions.jsonl cache."""
+    global _LOAD_CACHE
+    with _LOAD_LOCK:
+        _LOAD_CACHE = (None, [])
+
+
+def _load_uncached(f):
     if not f.exists():
         return []
     records = []
@@ -53,6 +67,23 @@ def load():
     return records
 
 
+def load():
+    global _LOAD_CACHE
+    f = file()
+    try:
+        st = f.stat()
+    except OSError:
+        return []
+    key = (str(f), *diag.stat_key(f, st))
+    with _LOAD_LOCK:
+        if _LOAD_CACHE[0] == key:
+            return [dict(r) for r in _LOAD_CACHE[1]]
+    records = _load_uncached(f)
+    with _LOAD_LOCK:
+        _LOAD_CACHE = (key, records)
+    return [dict(r) for r in records]
+
+
 @contextlib.contextmanager
 def book():
     """Every record, under a lock. What the caller leaves in the list is written back."""
@@ -61,7 +92,7 @@ def book():
         os.chmod(STATE, 0o700)
     with open(STATE / "decisions.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # a scan's ping and a chat answer can land together
-        recs = load()
+        recs = _load_uncached(file())
         yield recs
         tmp = file().with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -70,6 +101,7 @@ def book():
         with contextlib.suppress(OSError):
             os.chmod(tmp, 0o600)
         os.replace(tmp, file())
+        clear_cache()
 
 
 def split_options(text):

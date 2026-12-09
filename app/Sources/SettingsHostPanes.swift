@@ -305,7 +305,7 @@ extension SettingsView {
             commitProjects { l in for j in l.indices { l[j]["repos"] = pstrings(l[j], "repos").filter { !drop.contains($0) } } }
             if rs.repo.isEmpty, let next = allRepos.first { rs.pick(next) }
             if !note.isEmpty { rs.projNote = note }
-            actions.pushTrees()
+            actions.refreshTrees()
             actions.rescan()
         }
     }

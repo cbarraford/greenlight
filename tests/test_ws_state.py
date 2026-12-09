@@ -14,11 +14,12 @@ def test_local_work_strips_git_outputs_and_handles_errors(tmp_path):
     assert ws_state.local_work("") == {}
 
     # BUG-CORE-1: outputs with trailing newlines/whitespace must still parse cleanly
+    # (one `git status --porcelain=v2 --branch` gives HEAD, the upstream's ahead count and the dirty entries)
+    st = "status", "--porcelain=v2", "--branch"
+
     def fake_git(_path, *args):
-        if args == ("status", "--porcelain"):
-            return " M a.py\n?? b.py\n"
-        if args == ("rev-parse", "HEAD"):
-            return "sha-head\n"
+        if args == st:
+            return "# branch.oid sha-head\n# branch.head main\n1 .M N... 100644 100644 100644 h1 h2 a.py\n? b.py\n"
         if args == ("rev-list", "--count", "sha-mr..HEAD"):
             return "  3 \n"
         return ""
@@ -28,46 +29,33 @@ def test_local_work_strips_git_outputs_and_handles_errors(tmp_path):
 
     # Same HEAD as mr_sha (with trailing newline) -> clean, not ahead
     def fake_git_clean(_path, *args):
-        if args == ("status", "--porcelain"):
-            return ""
-        if args == ("rev-parse", "HEAD"):
-            return "sha-mr\n"
-        return ""
+        return "# branch.oid sha-mr\n# branch.head main\n" if args == st else ""
 
     with mock.patch.object(ws_state, "git", side_effect=fake_git_clean):
         assert ws_state.local_work(str(tmp_path), mr_sha="sha-mr") == {}
 
-    # mr_sha missing locally -> falls back to @{u}..HEAD (and defaults to 1 if no upstream)
+    # mr_sha missing locally -> falls back to the upstream's ahead count (and defaults to 1 if no upstream)
     def fake_git_fallback(_path, *args):
-        if args == ("status", "--porcelain"):
-            return ""
-        if args == ("rev-parse", "HEAD"):
-            return "sha-local\n"
+        if args == st:
+            return "# branch.oid sha-local\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -0\n"
         if args == ("rev-list", "--count", "sha-mr..HEAD"):
             return None
-        if args == ("rev-list", "--count", "@{u}..HEAD"):
-            return "2\n"
         return ""
 
     with mock.patch.object(ws_state, "git", side_effect=fake_git_fallback):
         assert ws_state.local_work(str(tmp_path), mr_sha="sha-mr") == {"dirty": 0, "ahead": 2}
 
     def fake_git_no_upstream(_path, *args):
-        if args == ("status", "--porcelain"):
-            return ""
-        if args == ("rev-parse", "HEAD"):
-            return "sha-local\n"
-        return None
+        return "# branch.oid sha-local\n# branch.head main\n" if args == st else None
 
     with mock.patch.object(ws_state, "git", side_effect=fake_git_no_upstream):
         assert ws_state.local_work(str(tmp_path), mr_sha="sha-mr") == {"dirty": 0, "ahead": 1}
 
-    # No mr_sha -> uses @{u}..HEAD; timeout/None returns {}
-    with mock.patch.object(ws_state, "git", side_effect=lambda _p, *a: " 4\n" if "@{u}..HEAD" in a else ""):
+    # No mr_sha -> the upstream's ahead count; timeout/None returns {}
+    with mock.patch.object(ws_state, "git", side_effect=lambda _p, *a: "# branch.oid x\n# branch.ab +4 -0 \n" if a == st else ""):
         assert ws_state.local_work(str(tmp_path)) == {"dirty": 0, "ahead": 4}
     with mock.patch.object(ws_state, "git", return_value=None):
         assert ws_state.local_work(str(tmp_path)) == {}
-
 
 def test_resolve_card_key_and_current_key(gl_home):
     rows = [
