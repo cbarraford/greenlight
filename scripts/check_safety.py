@@ -87,20 +87,8 @@ def _skip_swift_interp(text, i):
 
 def _extract_swift_call_arg(text, open_paren_idx):
     """Return the argument slice inside `(...)` starting at `open_paren_idx`, respecting Swift string literals."""
-    i = open_paren_idx + 1
-    n = len(text)
-    depth = 1
-    while i < n and depth > 0:
-        end_str = _skip_swift_string(text, i)
-        if end_str is not None:
-            i = end_str
-            continue
-        if text[i] == "(":
-            depth += 1
-        elif text[i] == ")":
-            depth -= 1
-        i += 1
-    return text[open_paren_idx:i], i
+    end = _skip_swift_interp(text, open_paren_idx + 1)
+    return text[open_paren_idx:end], end
 
 
 def _has_swift_interp(call_text):

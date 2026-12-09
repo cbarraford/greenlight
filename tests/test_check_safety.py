@@ -70,7 +70,8 @@ with tempfile.TemporaryDirectory() as td:
     assert check_safety.check_swift_eval_js(root) == []
 
     # 2b. The Swift string lexer steps over interpolations whole: a quote, paren or `#"` inside `\(...)` belongs to
-    # the code there, not to the outer string, so the literal ends at its own closing quote
+    # the code there, not to the outer string, so the literal ends at its own closing quote (and an escaped backslash
+    # before `(`, as in the last case, starts no interpolation)
     for lit in ('"[\\(String(repeating: "#", count: f))]"', '"\\(a ?? "/*")"', '"\\(f(")"))"', '#"x \\#(g("\\"#")) y"#',
                 '"""\n\\(x ? "\\"\\"\\"" : "")\n"""', '"a\\\\(b"'):
         assert check_safety._skip_swift_string(lit + " rest", 0) == len(lit), lit

@@ -68,13 +68,16 @@ def test_swift_to_js_bridge_exports_exist():
     assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
 
 
-def _swift_code_only(text: str) -> str:
+def _swift_code_only(text: str, literals: list[str] | None = None) -> str:
     """Swift source with `//` and (nested) `/* */` comments dropped and each string literal (interpolations included)
-    reduced to `""`, so a `reload()`, `}` or `//` inside either can't be read as code. The line count is kept."""
+    reduced to `""`, so a `reload()`, `}` or `//` inside either can't be read as code. The line count is kept.
+    Each literal it reduced is appended to `literals` when given."""
     out, i, n = [], 0, len(text)
     while i < n:
         end = check_safety._skip_swift_string(text, i)
         if end is not None:
+            if literals is not None:
+                literals.append(text[i:end])
             out.append('""' + "\n" * text.count("\n", i, end))
             i = end
         elif text.startswith("//", i):
@@ -158,7 +161,12 @@ def test_webcontent_terminate_handlers_reload():
     assert len(_terminate_handlers_without_reload(quoted_open)) == 1
     assert _terminate_handlers_without_reload(head + '    NSLog("\\(x ? "}" : "")")\n    w.reload()\n}') == []
     assert len(_terminate_handlers_without_reload(head + '    NSLog("\\(x ? "reload()" : "")")\n}')) == 1
-    # the real sources lex cleanly to their end: a reload-less handler after all of them is still found
+    # the real sources lex in step: no one-line literal runs across a newline (the quote-in-interpolation bug read
+    # VoiceViews.swift as one literal from line 546 to 643, then fell back in step), and a reload-less handler after
+    # all of them is still found
+    literals: list[str] = []
+    _swift_code_only(_swift_source(), literals)
+    assert [s[:80] for s in literals if "\n" in s and not s.lstrip("#").startswith('"""')] == []
     assert len(_terminate_handlers_without_reload(_swift_source() + "\n" + head + "}")) == 1
 
 
