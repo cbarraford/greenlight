@@ -208,10 +208,10 @@ mention = ("diff --git a/scripts/audit.py b/scripts/audit.py\n@@ -1,6 +1,2 @@\n-
            "-            if \"-----BEGIN \" in old and \"PRIVATE KEY-----\" in old:\n"
            "-    (re.compile(r\"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----\"), \"a private key\"),\n"
            "-pem_open = \"-----BEGIN \" + \"PRIVATE KEY-----\"\n-                removed_key = True\n return x\n+pass\n"
-           "@@ -20 +16 @@\n-old_name = 1\n+new_name = 1\n")
+           "@@ -20 +16 @@\n-old_name = 1\n+new_name = 1\ndiff --git a/b.py b/b.py\n@@ -1 +1 @@\n-old_b = 1\n+new_b = 1\n")
 s = audit.scrub_removed_private_keys(mention)
-assert s.count("[private key redacted]") == 4 and "-def scrub(old):" in s and "return x" not in s, s
-assert "+pass" in s and "-old_name = 1" in s and "+new_name = 1" in s, s
+assert s.count("[private key redacted]") == 5 and "-def scrub(old):" in s and "return x" not in s, s
+assert "+pass" in s and "-old_name = 1" not in s and "+new_name = 1" in s and "-old_b = 1" in s, s
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=mention)
 assert r["ok"] and "+pass" in repr(calls) and "removed_key = True" not in repr(calls), r
 calls.clear()
@@ -225,7 +225,7 @@ key_shapes = {
     "quoted": "@@ -1,3 +0,0 @@\n-  \"" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\",\n",
     "one_line": "@@ -1,2 +0,0 @@\n-{\"private_key\": \"" + pem_open + "\\n" + pem_body + "\\n" + pem_close + "\\n\",\n-  \"id\": 1}\n",
 }
-for label in ("ED25519", "SM2", "X9.62", "X-RSA", "rsa", "RSA\t", " "):  # PEM labels the shared pattern misses: the old check caught them
+for label in ("ED25519", "SM2", "X9.62", "X-RSA", "rsa", "RSA\t", " "):  # labels the shared pattern misses: masked as marker pieces
     key_shapes["label " + repr(label)] = ("@@ -1,3 +0,0 @@\n------BEGIN " + label + " PRIVATE KEY-----\n-" + pem_body +
                                           "\n------END " + label + " PRIVATE KEY-----\n")
 for shape, hunk in key_shapes.items():
@@ -253,6 +253,13 @@ split_shapes = {
     "body_before_end": opener + '-  "' + pem_body + '\\n-----END " + "PRIVATE KEY-----"\n',
     "after_one_line": "-k = '" + pem_open + "\\nAAAA\\n" + pem_close + "'\n-\n-" + pem_body + "\n",
     "cut_mid_dashes": "-K = \"-----\" + \"BEGIN RSA PRIVATE\" + \" KEY-----\"\n-  \"" + pem_body + "\"\n",
+    "piece_begin_only": "-K = [\"-----BEGIN\"]\n-  \"" + pem_body + "\"\n",
+    "piece_begin_label": "-K = \"BEGIN RSA PRIVATE\"\n-  \"" + pem_body + "\"\n",
+    "piece_private_key": "-K = \"PRIVATE KEY\"\n-  \"" + pem_body + "\"\n",
+    "piece_key_dashes": "-K = \"KEY-----\"\n-  \"" + pem_body + "\"\n",
+    "odd_label_marker": "------BEGIN X-RSA PRIVATE KEY-----\n-" + pem_body + "\n------END X-RSA PRIVATE KEY-----\n",
+    "sql_comment_lines": "-K = '-----BEGIN ' || 'PRIVATE KEY-----'\n--- " + pem_body + "\n",
+    "opener_only_as_context": " K = \"-----BEGIN \" + \"PRIVATE KEY-----\"\n-  \"" + pem_body + "\"\n",
     "half_kept_as_context": " K = (\"-----BEGIN \"\n-  \"RSA PRIVATE KEY-----\"\n-" + pem_body + "\n",
     "body_kept_as_context": opener + " \"" + pem_body + "\"  # body\n",
 }
@@ -261,15 +268,33 @@ for shape, hunk in split_shapes.items():
     s = audit.scrub_removed_private_keys(d)
     assert not any(p in s for p in pieces + [pem_body[:16], "0x82", "\\x82"]), (shape, s)
     assert "+kept = 1" in s and "-x = 1" in s and "+x = 2" in s, (shape, s)  # the new side and the next file stay
+# a strict block opened inside a masked file still refuses a body left as context
+try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,3 +1,1 @@\n" + opener + "-" + pem_open + "\n " + pem_body + "\n")
+except ValueError as e: assert "private-key material remains" in str(e)
+else: assert False, "a key body kept beside a removed whole marker must be refused"
 # a whole marker whose body sits in later string pieces stays refused, never sent half-scrubbed
 try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +0,0 @@\n-KEY = (\"" + pem_open + "\\n\"\n-       \"" + pem_body + "\\n\")\n" + tail)
 except ValueError as e: assert "ambiguous removed private-key block" in str(e)
 else: assert False, "a key body in a string piece after a removed marker must be refused"
-# masking ends with its hunk, and an END line closes a key block: code after either audits as is
+# masking runs to the end of the file (a split key's body can sit in a later hunk) and ends with it; an END line
+# closes a strict key block: code after it audits as is
 after = "-assert sha == \"QUJDREVGR0hJSktMTU5PUFFSU1RV\"\n"
-for first in (opener, "-" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\n"):
-    s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,4 +0,0 @@\n" + first + "@@ -9,1 +9,0 @@\n" + after)
-    assert after in s and pem_body not in s, s
+s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +1,1 @@\n" + opener + " ctx = 1\n@@ -9,1 +9,0 @@\n" + after +
+                                     "diff --git a/j b/j\n@@ -1 +0,0 @@\n" + after)
+assert s.count(after) == 1 and s.index(after) > s.index("diff --git a/j"), s
+s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,4 +0,0 @@\n-" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\n" + "@@ -9,1 +9,0 @@\n" + after)
+assert after in s and pem_body not in s, s
+# a key kept in the new file (its whole markers as context) stays visible to the later checks: an unclosed one is
+# refused, a closed one is redacted with its rotated body, never sent because a marker piece masked its markers
+rotated = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123"
+unclosed_ctx = "diff --git a/k b/k\n@@ -1,2 +1,2 @@\n " + pem_open + "\n-" + pem_body + "\n+" + rotated + "\n"
+r = audit.contracts({}, audit.MERGE_CHECKS, diff=unclosed_ctx)
+assert not r["ok"] and "unclosed private-key marker" in r["error"] and rotated not in repr(calls), r
+calls.clear()
+closed_ctx = "diff --git a/k b/k\n@@ -1,4 +1,4 @@\n " + pem_open + "\n-" + pem_body + "\n+" + rotated + "\n " + pem_close + "\n"
+audit.score_outbound({}, [{"body": "A concrete review point", "path": "k", "line": 2, "side": "LEFT"}], diff=closed_ctx)
+assert calls and rotated not in repr(calls) and pem_body not in repr(calls), calls
+calls.clear()
 s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,4 +0,0 @@\n-" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\n-x = 1\n")
 assert "-x = 1\n" in s and pem_body not in s, s
 # the lines before a marker piece in its hunk are untouched

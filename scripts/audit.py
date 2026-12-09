@@ -116,12 +116,7 @@ def _lf_lines_keepends(text):
     return re.findall(r"[^\n]*\n|[^\n]+", text or "")
 
 
-# The scrubber's marker: any PEM-ish label (digits, dots, hyphens, lower case, tabs: ED25519, X9.62, X-RSA), wider than
-# PRIVATE_KEY_OPEN_RE, since a removed line it misses goes to the model verbatim. Quotes, parens and "+" can't sit in a
-# label, so code that only names the marker's pieces (a regex, a substring test, a split string) never matches.
-_PEM_LABEL = r"[A-Za-z0-9 .\t_-]*PRIVATE KEY"
-_SCRUB_OPEN_RE = re.compile(rf"-----BEGIN {_PEM_LABEL}-----")
-_SCRUB_BLOCK_RE = re.compile(rf"-----BEGIN (?P<label>{_PEM_LABEL})-----.*?-----END (?P=label)-----", re.S)
+PRIVATE_KEY_END_RE = re.compile(r"-----END (?:[A-Z ]+ )?PRIVATE KEY-----")
 _REDACTED_LINE = "-[private key redacted]\n"
 _MASKED_CONTEXT = " [masked: beside a private-key marker]\n"
 
@@ -143,21 +138,26 @@ def _require_key_line(old):
 def scrub_removed_private_keys(diff):
     """Mask PEM material on the old side without swallowing later changed lines or files.
 
-    A whole BEGIN marker (indented, quoted or assigned alike) opens a key block whose lines must be key lines; a whole
+    A whole BEGIN marker (indented, quoted or assigned alike; an odd label like X-RSA is a marker piece, below) opens a
+    key block whose lines must be key lines; a whole
     block on one line is redacted and opens nothing. A line that only names a piece of the marker is usually code (a
     detector's own pattern), but it could also start a key split across string pieces in any encoding, which no
-    pattern can tell apart from code. So from that line (or a one-line key) to the end of its hunk the old side is
-    masked: removed and context lines, never refused. Added lines stay, so the new code is still audited."""
+    pattern can tell apart from code. So from that line (or a one-line key) to the end of its file the old side is
+    masked: removed and context lines, never refused. Added lines stay, so the new code is still audited, and so do
+    context lines holding a whole BEGIN or END marker, so the unclosed-marker check and redact_secrets still see a
+    key kept in the new file."""
     if not re.search(r"(?m)^(?:diff --git |@@ )", diff or ""):
         return diff or ""
-    out, removed_key, masked = [], False, False
+    out, removed_key, masked, header = [], False, False, False
     for line in _lf_lines_keepends(diff):
         if line.startswith(("diff --git ", "@@ ")):
-            removed_key = masked = False
-        if line.startswith("-") and not line.startswith("--- "):
+            removed_key = False
+            masked = masked and not line.startswith("diff --git ")
+            header = line.startswith("diff --git ")  # "--- a/x" is a header only here: in a hunk it's a removed "-- " line
+        if line.startswith("-") and not (header and line.startswith("--- ")):
             old = line[1:].strip()
-            if _SCRUB_OPEN_RE.search(old):
-                removed_key = bool(_SCRUB_OPEN_RE.search(_SCRUB_BLOCK_RE.sub("", old)))
+            if PRIVATE_KEY_OPEN_RE.search(old):
+                removed_key = unclosed_private_key(old)
                 masked = masked or not removed_key
                 out.append(_REDACTED_LINE)
                 continue
@@ -172,8 +172,9 @@ def scrub_removed_private_keys(diff):
                 continue
         elif line.startswith(" ") and not removed_key and (masked or _marker_piece(line)):
             masked = True
-            out.append(_MASKED_CONTEXT)
-            continue
+            if not (PRIVATE_KEY_OPEN_RE.search(line) or PRIVATE_KEY_END_RE.search(line)):
+                out.append(_MASKED_CONTEXT)
+                continue
         elif removed_key and not line.startswith("\\"):
             # Removing only the marker leaves the key body in the new file. Context/addition inside that old PEM
             # span is ambiguous and must never be sent to a remote model as bare base64.
