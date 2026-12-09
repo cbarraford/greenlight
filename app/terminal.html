@@ -1250,7 +1250,7 @@ function dropGone(){
 function closeTab(tab = cur, o){ if (tab) { paneOf(tab).forEach(p => kill(p, o?.end === true)); dropTab(tab) } }
 function dropTab(tab){
   clearTimeout(tab.quiet); clearTimeout(tab.retry);
-  const i = tabs.indexOf(tab); tabs.splice(i, 1); tab.r.remove();
+  const i = tabs.indexOf(tab); tabs.splice(i, 1); tab.r.remove(); histDrop(tab);
   if (!tabs.length) { cur = null; render(); return post({cmd: "hide"}) }  // the last tab: the window goes; T brings a new shell
   // the closed tab's workspace keeps the focus while it has tabs; else the tab you used last
   const last = a => a.sort((a, b) => b.used - a.used)[0];
@@ -1264,9 +1264,25 @@ function focusPane(p){
   render(); p.t.focus();
 }
 let lastFocusWs = null, focusWsT = 0;
+// ⌘⌥[ / ⌘⌥] (issue 294): back and forward through the terminals you've shown, across workspaces. Every show() that changes the tab is a visit (clicks,
+// ⌘1–9, ⌃Tab, the palette, a workspace switch); Back, Forward and an auto-run's unfocused tab aren't. Per window, in memory; a closed tab drops out (histDrop)
+const hist = {back: [], fwd: [], nav: false}, HIST_MAX = 50;
+const histPush = (a, t) => a[a.length - 1] !== t && a.push(t);
+const histNext = d => [...(d < 0 ? hist.back : hist.fwd)].reverse().find(t => t !== cur);  // where Back (-1) or Forward (1) goes; none: nothing to do
+function histGo(d){
+  const [from, to] = d < 0 ? [hist.back, hist.fwd] : [hist.fwd, hist.back], t = histNext(d);
+  if (!t) return false;
+  from.length = from.lastIndexOf(t);  // past it: the one you're on (closing it can leave it there)
+  if (cur && tabs.includes(cur)) histPush(to, cur);
+  hist.nav = true;
+  try { show(t) } finally { hist.nav = false }
+  return true;
+}
+function histDrop(tab){ for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab)) }  // a closed tab leaves both lists
 function show(tab, fitted = false){
   if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode() }
   const prevWs = curWs;
+  if (tab !== cur && cur && !hist.nav && tabs.includes(cur)) { histPush(hist.back, cur); hist.back.splice(0, hist.back.length - HIST_MAX); hist.fwd.length = 0 }  // a visit: you can come back to where you were; the redo list goes, as in a browser
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
   tabs.forEach(x => x.r.hidden = x !== tab);
@@ -3399,7 +3415,8 @@ function paletteSnapshot(){
     {id: "newTab", group: "Basement", title: "New tab", icon: "plus", shortcut: "⌘T", desc: `A shell in ${wsName(curWs)}, in the set of tabs you're in.`},
     {id: "newSet", group: "Basement", title: "New set of tabs in this workspace", icon: "plus", shortcut: "", desc: "A fresh tab strip in the same workspace; the set you're in stays as it is."},
     {id: "toggleSide", group: "Basement", title: sideHidden ? "Show the sidebar (the Basement)" : "Hide the sidebar (the Pipe)", icon: "sidebar", shortcut: "⌘B", desc: "Slides the sidebar in or out."},
-    {id: "renameLocal", group: "Basement", title: "Rename this Mac…", icon: "edit", shortcut: "", desc: `How ${LOCALNAME} shows in Hosts. Empty: its hostname.`}
+    {id: "renameLocal", group: "Basement", title: "Rename this Mac…", icon: "edit", shortcut: "", desc: `How ${LOCALNAME} shows in Hosts. Empty: its hostname.`},
+    ...histActs().map(({d, ...a}) => a)
   );
   return {
     curWs: curWs || "",
@@ -3444,6 +3461,8 @@ function runPaletteAction(id, arg){
     case "newSet": newTab(curWs, undefined, true); return true;
     case "toggleSide": toggleSide(); return true;
     case "renameLocal": renameLocal(); return true;
+    case "histBack": return histGo(-1);
+    case "histForward": return histGo(1);
     case "savedCmd": {
       const idx = typeof arg === "string" && arg.startsWith("cmd:") ? Number(arg.slice(4)) : Number(arg);
       const c = curWs ? cmdsOf(curWs)[idx] : null;
@@ -3471,6 +3490,11 @@ function palAll(){
     ...ws.filter(x => x.group === "ws"),
     ...homes().map(h => ({kind: "host", group: "host", main: wsName(h), sub: hostOf(h) === "local" ? "this Mac" : "", icon: I.host(16), ws: h, go: () => openWs(h)}))];
 }
+const histFree = () => $("dlg").hidden && $("pal").hidden && !editing && !document.activeElement?.closest?.("#card textarea");  // not over a dialog, the palette, a rename or a goal you're typing
+// Back and Forward, in both palettes, while each has somewhere to go
+const histActs = () => [[-1, "histBack", "Back", "chevron-left", "⌥⌘["], [1, "histForward", "Forward", "chevron-right", "⌥⌘]"]].map(([d, id, title, icon, shortcut]) => {
+  const t = histNext(d), n = t && shown(tabName(t)), w = t && wsName(t.ws);  // a tab named after its workspace says it once
+  return t && {d, id, group: "Go to", title, icon, shortcut, desc: `${title} to ${n}${t.ws !== curWs && w !== n ? ` in ${w}` : ""}, the terminal you were on.`} }).filter(Boolean);
 function palActs(){
   const up = ico("arrow-up", 16), gear = ico("settings", 16), side = document.body.classList.contains("noside");
   return [
@@ -3496,6 +3520,7 @@ function palActs(){
     ["Basement", "New set of tabs in this workspace", I.plus(16), "", "A fresh tab strip in the same workspace; the set you're in stays as it is.", () => newTab(curWs, undefined, true)],
     ["Basement", side ? "Show the sidebar (the Basement)" : "Hide the sidebar (the Pipe)", I.sidebar(16), "⌘B", "Slides the sidebar in or out.", () => toggleSide()],
     ["Basement", "Rename this Mac…", I.edit(16), "", `How ${LOCALNAME} shows in Hosts. Empty: its hostname.`, renameLocal],
+    ...histActs().map(a => ["Go to", a.title, ico(a.icon, 16), a.shortcut, a.desc, () => histGo(a.d)]),
     ["Go to", "Greenlight Center", up, "", "Rides up to the dashboard and the chat.", () => post({cmd: "up"})],
     ["Go to", "Settings", gear, "⌘,", "Opens Settings over the floor you're on.", () => post({cmd: "settings"})],
   ].filter(Boolean).map(([where, main, icon, key, desc, go, more]) => ({kind: "act", group: "act", where, main, sub: "", icon, key, desc, go, ...more}));
@@ -3610,7 +3635,7 @@ $("pal").onmousedown = e => { if (e.target === $("pal")) { e.preventDefault(); p
 // ⌘T tab, ⌘D / ⌘⇧D split, ⌘W pane then tab (the app's Close menu item, as term.closeTab), ⌥⌘W tab, ⌘1–8 / ⌘9 last, ⌘⇧[ / ⌘⇧] or ⌃⇥ / ⌃⇧⇥ tab,
 // ⌘[ / ⌘] or ⌘⌥← / → pane, ⌘⇧↵ zoom a pane, ⌘⌃arrows resize, ⌘⌃= equalize, ⌘= / ⌘- / ⌘0 size, ⌘K clear, ⌘A select all, ⌘C copy,
 // ⌘F / ⌘E find (⌘G / ⌘⇧G next / previous while it's open), ⌘Home / End / PgUp / PgDn scroll, ⌘← / → / ⌫ line start / end / kill,
-// ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
+// ⌘⌥[ / ⌘⌥] back / forward through the terminals you've shown, ⌘⇧P actions, ⌘B sidebar; tabs and ⌘1–9 count within the workspace
 addEventListener("keydown", e => {
   const ime = e.isComposing || e.keyCode === 229, mod = e.metaKey || e.ctrlKey || e.altKey || ime, dlg = !$("dlg").hidden;  // a dialog up: it has the keys, never the card or menu under it
   // a dialog up holds Tab (it had no trap of its own): Tab cycles its controls; from behind it (a ⇧Tab or a click slipped out) Tab and Esc go back to
@@ -3666,7 +3691,8 @@ addEventListener("keydown", e => {
   else if (k === "0") zoom(+(size || 15));
   else if (/^[1-9]$/.test(k)) show(ws[k === "9" ? ws.length - 1 : Math.min(+k, ws.length) - 1]);
   else if (e.shiftKey && "[{]}".includes(k)) show(ws[(i + ("]}".includes(k) ? 1 : -1) + ws.length) % ws.length]);
-  else if (!e.shiftKey && "[]".includes(k)) focusPane(mine[(j + (k === "]" ? 1 : -1) + mine.length) % mine.length]);
+  else if (e.altKey && !e.shiftKey && !e.ctrlKey && (e.code === "BracketLeft" || e.code === "BracketRight")) histGo(e.code === "BracketLeft" ? -1 : 1);  // the code: ⌥ makes the key “ or ‘ on a Mac
+  else if (!e.shiftKey && !e.altKey && "[]".includes(k)) focusPane(mine[(j + (k === "]" ? 1 : -1) + mine.length) % mine.length]);
   // the rest go to the app's menus: ghostty-web would preventDefault them (⌘W, ⌘Q, ⌘M, ⌘H, ⌘,) or type junk for them (⌘Home → ESC[1;9H)
   else { if (k !== "v") e.stopImmediatePropagation(); return }
   e.preventDefault(); e.stopPropagation();
@@ -4179,6 +4205,8 @@ window.term = {
     if (dead.length) render();
   },
   closeTab: () => cur && (paneOf(cur).length > 1 ? closePane(cur.focus) : closeTab()),  // ⌘W: the focused pane first
+  back: () => histFree() && histGo(-1),  // the app's Window › Back / Forward: a click, or a key the page didn't take itself (another layout's [)
+  forward: () => histFree() && histGo(1),
   named: (key, name) => {
     const x = tabs.find(x => x.key === key);
     if (autoKeys.delete(key)) { naming--; setTimeout(pump, 0) }  // an auto run is done, even for a tab since closed
@@ -4204,7 +4232,7 @@ window.term = {
   // the window is closing for good: every pane's tmux session, for the app to end; nothing is saved after
   closeAll: () => { restored = false; pendingFollow = null; clearTimeout(saveT); clearTimeout(waitT); waitT = 0; waitTrees.length = 0; focusWait = false; clearTimeout(focusWsT); focusWsT = 0; lastFocusWs = null; const out = [...panes.values()].map(p => ({session: p.session, ws: p.tab.ws, ...keeps(p) ? {keep: true} : {}}));
     panes.forEach(p => { clearTimeout(p.scanT); clearTimeout(p.endT); clearTimeout(p.askT); clearTimeout(p.lnkT); clearTimeout(p.reconnT); clearTimeout(p.aliveT); p.t.dispose?.() }); panes.clear(); pinged.clear(); lastPanes = null; pendingPaneEvents = [];
-    tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; lastScrollTab = lastScrollWs = null; return out },
+    tabs.forEach(t => { clearTimeout(t.quiet); clearTimeout(t.retry); t.r.remove() }); tabs.length = 0; cur = null; hist.back.length = hist.fwd.length = 0; lastScrollTab = lastScrollWs = null; return out },
   workspaces: o => { basementFoot(o?.usage); if (o?.hostMetrics) applyHostMetrics(o.hostMetrics, false); trees = o?.trees || []; if (Array.isArray(o?.agents) && o.agents[0]) defAgent = normAgent(o.agents[0]); treesIn = true; listOk = o?.listOk !== false; hostsPending = o?.hostsPending === true; trees.forEach(w => treesSeen.add(w.path)); refreshing(false); dropGone();
     Object.assign(scanFoot, {at: Date.now(), scanned: +o?.scanned || 0, err: o?.scan_error || null}, +o?.ts ? {skew: Date.now() / 1000 - o.ts} : {}); const was = JSON.stringify(acctCfg); merge(); if (!hostsPending) openWaiting(); firstShell();  // a host's first trees still out: the 5 s fallback
     if (JSON.stringify(acctCfg) !== was) { paint(); save() }
@@ -4247,10 +4275,13 @@ function autoRun(){
     autoDone = [...autoDone, key(x)].slice(-300); save();
     if (x.kind === "merge") { autoMerge.add(w.path); post({cmd: "tree", op: "auto-merge", path: w.path}); continue }
     post({cmd: "tree", op: "attempt", path: w.path, text: JSON.stringify({kind: x.kind, agent: x.agent || defAgent, source: "autorun"})});
-    const was = cur; newTab(w.path, moveCmd(x, x.auto));
-    const nm = Object.hasOwn(AUTO_NAME, x.kind) ? AUTO_NAME[x.kind](x) : x.kind;
-    Object.assign(cur, {name: `${nm} · ${w.mr?.ref || wsName(w.path)}`, manual: true, auto: {kind: x.kind, sha: x.sha}});
-    if (was) show(was); else render();
+    hist.nav = true;  // a tab that doesn't take focus is no visit: Back and Forward stay as you left them
+    try {
+      const was = cur; newTab(w.path, moveCmd(x, x.auto));
+      const nm = Object.hasOwn(AUTO_NAME, x.kind) ? AUTO_NAME[x.kind](x) : x.kind;
+      Object.assign(cur, {name: `${nm} · ${w.mr?.ref || wsName(w.path)}`, manual: true, auto: {kind: x.kind, sha: x.sha}});
+      if (was) show(was); else render();
+    } finally { hist.nav = false }
   }
 }
 // ready → the app answers with term.restore(saved layout or null)

@@ -244,6 +244,7 @@ final class UITestServer {
         case "settings": return app.settingsWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
         case "orb": return app.termOrb  // the floating orb's own panel
+        case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
         default:
             if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
             return l1(target, app: app)?.w ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
@@ -443,6 +444,21 @@ final class UITestServer {
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
+            case "menuItem":  // --text T [--window W]: a click on the main menu's item T, as if W were key, after AppKit validates it
+                if let t = req["window"] as? String {
+                    guard let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                    app.uitestKeyWindow = w
+                }
+                defer { app.uitestKeyWindow = nil }
+                let title = req["text"] as? String ?? ""
+                guard let m = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.indexOfItem(withTitle: title) >= 0 }) else {
+                    return done(["ok": false, "error": "no menu item"])
+                }
+                let i = m.indexOfItem(withTitle: title)
+                m.update()
+                guard m.items[i].isEnabled else { return done(["ok": true, "enabled": false]) }
+                m.performActionForItem(at: i)
+                done(["ok": true, "enabled": true])
             case "floorBar":  // --window W --to greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
                 guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
                 else { return done(["ok": false, "error": "no floor bar"]) }
@@ -860,7 +876,7 @@ final class UITestServer {
     }
 
     private static let nativeKeys: [String: (UInt16, String)] = ["tab": (48, "\t"), "escape": (53, "\u{1b}"), "return": (36, "\r"), "space": (49, " "),
-                                                                         "left": (123, "\u{F702}"), "right": (124, "\u{F703}")]
+                                                                         "left": (123, "\u{F702}"), "right": (124, "\u{F703}"), "[": (33, "["), "]": (30, "]")]
 
     private func nativeKey(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
         let target = req["target"] as? String ?? "dashboard", key = req["key"] as? String ?? ""
@@ -881,15 +897,21 @@ final class UITestServer {
         }
         var flags: NSEvent.ModifierFlags = (req["shift"] as? Bool ?? false) ? .shift : []
         if req["meta"] as? Bool ?? false { flags.insert(.command) }
+        if req["option"] as? Bool ?? false { flags.insert(.option) }
+        let typed = req["chars"] as? String ?? chars  // what the modifiers make of it (⌥[ is “ on a Mac); the key itself stays `chars`
         func ev(_ type: NSEvent.EventType) -> NSEvent? {
             NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-                             windowNumber: win.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                             windowNumber: win.windowNumber, context: nil, characters: typed, charactersIgnoringModifiers: chars,
                              isARepeat: false, keyCode: code)
         }
         guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
         if win.firstResponder !== web { win.makeFirstResponder(web) }
-        web.keyDown(with: down); web.keyUp(with: up)
-        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command)])
+        // "equiv": as AppKit routes a ⌘ key, the window's views (the page) first, then the main menu, else a plain keyDown
+        if req["equiv"] as? Bool ?? false {
+            if !win.performKeyEquivalent(with: down), NSApp.mainMenu?.performKeyEquivalent(with: down) != true { web.keyDown(with: down) }
+        } else { web.keyDown(with: down) }
+        web.keyUp(with: up)
+        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command), "option": flags.contains(.option)])
     }
 
     private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {

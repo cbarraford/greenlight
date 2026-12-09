@@ -2205,6 +2205,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                             ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"),
                                             ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
                                             ("Decision Queue", "appQueue", "U"), ("Reload Dashboard", "appReload", "r")], target: self)
+        // the Basement's Back / Forward (issue 294): ⌥⌘[ / ⌥⌘], which the page answers itself; a click here asks the key terminal window
+        let win = NSApp.windowsMenu, at = (win?.items.firstIndex { $0.action == #selector(appPaletteActions) } ?? -1) + 1
+        for (i, (t, a, k)) in [("Back", #selector(appTermBack), "["), ("Forward", #selector(appTermForward), "]")].enumerated() {
+            let it = NSMenuItem(title: t, action: a, keyEquivalent: k)
+            it.keyEquivalentModifierMask = [.command, .option]; it.target = self
+            win?.insertItem(it, at: at + i)
+        }
         _ = menu("Help", [("Report a Bug…", "appReportBug", "")], target: self)
         NSApp.mainMenu = bar
     }
@@ -2350,6 +2357,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// ⌘J from any floor: unified cross-floor Command Palette (DESIGN.md §10.15).
     @objc func appJumpTerm() { togglePalette(actionsMode: false) }
+    /// Window › Back / Forward through the terminals shown in the key Basement window. The page answers ⌥⌘[ / ⌥⌘] itself (by the
+    /// physical [ and ] keys) while it has the keys; one of those that comes here from it is one it turned down (a dialog, a goal
+    /// being typed), so it stays down. A click, Return in the menu, another layout's [, or the keys while a title-bar control has
+    /// them run it, and the page still checks it's free.
+    @objc func appTermBack() { termHistory("term.back") }
+    @objc func appTermForward() { termHistory("term.forward") }
+    func termHistory(_ fn: String) {
+        guard let web = keyTermWindow?.contentView as? WKWebView else { return }
+        if let e = NSApp.currentEvent, e.type == .keyDown, [kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket].contains(Int(e.keyCode)),
+           web.window?.firstResponder === web { return }
+        web.callJS(fn)
+    }
+    /// --uitest: the window a menu click is in (the app is never active there, so it has no key window)
+    weak var uitestKeyWindow: NSWindow?
+    /// The Basement window the menus act on: the key window, if it's a terminal window
+    var keyTermWindow: NSWindow? { (uitestKeyWindow ?? NSApp.keyWindow).flatMap { termWins.values.contains($0) ? $0 : nil } }
     /// ⌘⇧P from any floor: Command Palette directly in `>` Actions mode.
     @objc func appPaletteActions() { togglePalette(actionsMode: true) }
 
@@ -2573,6 +2596,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             item.title = w?.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
             return w.map { $0.styleMask.contains(.resizable) && !$0.collectionBehavior.contains(.fullScreenAuxiliary) || $0.styleMask.contains(.fullScreen) } ?? false
         }
+        if item.action == #selector(appTermBack) || item.action == #selector(appTermForward) { return keyTermWindow != nil }
         if item.action == #selector(appAppearanceMenu(_:)) { item.state = Self.appearances.indices.contains(item.tag) && Self.appearances[item.tag].0 == appearanceMode ? .on : .off; return true }
         guard item.action == #selector(appMuteMic) else { return true }
         item.title = micMenuTitle(muted: liveVoice.micMuted)

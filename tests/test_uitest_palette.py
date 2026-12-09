@@ -218,6 +218,59 @@ def selection_like_drag(ui, ghostty_home):
         cfg.unlink()
 
 
+def history(ui):
+    """⌥⌘[ / ⌥⌘] (issue 294) through AppKit's key-equivalent path (the page, then the main menu): one press is one step back
+    across workspaces, never two; then the native palette's Back, shot with its entries up (UITEST_SHOT_DIR)."""
+    at = lambda: ui.eval("terminal", "cur.key")["result"]  # noqa: E731
+    go = lambda k, ch: ui.key("terminal", k, cmd=True, option=True, chars=ch, equiv=True)  # noqa: E731
+
+    x = at()
+    palette(ui, "terminal", "add-metrics", "ws:")
+    ui.wait_for("terminal", "curWs.endsWith('/add-metrics')")
+    y = at()
+    assert ui.key("terminal", "t", cmd=True)["ok"]  # ⌘T: a second tab there, another visit
+    ui.wait_for("terminal", f"cur.key !== {y}")
+    z = at()
+    assert len({x, y, z}) == 3, (x, y, z)
+    assert go("[", "\u201c")["ok"]
+    ui.wait_for("terminal", f"cur.key === {y}")
+    time.sleep(0.3)
+    assert at() == y, "one ⌥⌘[ went back more than one step (the page and the menu both took it)"
+    assert go("]", "\u2018")["ok"]
+    ui.wait_for("terminal", f"cur.key === {z}")
+    assert go("[", "\u201c")["ok"] and go("[", "\u201c")["ok"]
+    ui.wait_for("terminal", f"cur.key === {x} && !curWs.endsWith('/add-metrics')")
+    print("ok  ⌥⌘[ / ⌥⌘] through the key-equivalent path: one step per press, across workspaces")
+
+    res = ui.action("menuItem", text="Forward", window="terminal")  # Window › Forward, clicked: y, then Back to x again
+    assert res["ok"] and res["enabled"], res
+    ui.wait_for("terminal", f"cur.key === {y}")
+    res = ui.action("menuItem", text="Back", window="terminal")
+    assert res["ok"] and res["enabled"], res
+    ui.wait_for("terminal", f"cur.key === {x}")
+    res = ui.action("menuItem", text="Back", window="dashboard")
+    assert res["ok"] and not res["enabled"], ("Back is off over Greenlight Center", res)
+    print("ok  Window › Back / Forward, clicked, go there in the key Basement window; off over Center")
+
+    shots = Path(os.environ.get("UITEST_SHOT_DIR") or tempfile.mkdtemp(prefix="gl-uitest-history-"))
+    shots.mkdir(parents=True, exist_ok=True)
+
+    def shoot():
+        for mode in ("light", "dark"):
+            assert ui.action("setAppearance", mode=mode)["ok"]
+            time.sleep(0.4)
+            out = shots / f"palette-history-{mode}.png"
+            res = ui.screenshot(out, window="palette")
+            assert res["ok"] and out.read_bytes().startswith(b"\x89PNG"), res
+
+    palette(ui, "terminal", ">Forward", "termAct:histForward", before_return=shoot)
+    ui.wait_for("terminal", f"cur.key === {y}")
+    palette(ui, "terminal", ">Back", "termAct:histBack")
+    ui.wait_for("terminal", f"cur.key === {x}")
+    assert ui.action("setAppearance", mode="system")["ok"]
+    print(f"ok  the native palette's Forward and Back (with ⌥⌘] / ⌥⌘[) go there; shots: {shots}")
+
+
 def side(ui, name):
     """The Basement sidebar's row for a workspace, as drawn: its section, pill and chips' titles, and the scan's state."""
     js = f"""(() => {{ const n = {json.dumps(name)}, w = trees.find(t => t.name === n), k = sideGroups().find(g => [...g[2].values()].flat().includes(w))?.[0];
@@ -357,6 +410,8 @@ def main():
         assert ui.key("terminal", "q")["ok"]
         assert ui.eval("terminal", "$('fq').value")["result"] == "q"
         print("ok  native palette Find handoff keeps keyboard focus after deferred pane focus")
+        assert ui.key("terminal", "escape")["ok"]
+        history(ui)
 
         assert ui.action("newWindow", window="terminal")["ok"]
         wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
