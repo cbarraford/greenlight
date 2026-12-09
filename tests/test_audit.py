@@ -425,7 +425,7 @@ with mock.patch.object(audit, "MAXC", 2000):
 # at the real MAXC, an 11-part diff (one past the old cap of 10) audits instead of erroring; past MAXPARTS still raises
 file_blk = lambda i: f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@ -1 +1 @@\n" + "+y = 1\n" * 6000
 eleven = "".join(file_blk(i) for i in range(11))
-assert audit.MAXPARTS >= 30 and len(audit.parts(eleven)) == 11 and "".join(audit.parts(eleven)) == eleven
+assert audit.MAXPARTS >= 60 and len(audit.parts(eleven)) == 11 and "".join(audit.parts(eleven)) == eleven
 too_big = "".join(file_blk(i) for i in range(audit.MAXPARTS + 1))
 try:
     audit.parts(too_big)
@@ -443,6 +443,12 @@ with mock.patch.object(fake, "batch", side_effect=sized_batch):
     r = audit.contracts({}, ("diff_matches_goal", "tests_not_weakened"), diff=thirty)
 assert len(r["checks"]) == 2 * audit.MAXPARTS and len(sizes) > 1 and max(sizes) <= audit.BATCH_CHARS, (len(r["checks"]), sizes)
 assert sorted(asked) == sorted(r["checks"])  # every question went to a batch call exactly once (none left to the slow per-call path)
+# at the cap, a broken last part still blocks: every part is asked, none dropped past the old cap of 30
+ans[f"part {audit.MAXPARTS} of {audit.MAXPARTS}"] = {"value": False, "prob": 0.05, "provider": "jev"}
+fake.bool = lambda s, q, *, context="": _bool(s, q + context, context=context)
+r = audit.contracts({}, ("diff_matches_goal",), diff=thirty)
+assert not r["ok"] and [f["check"] for f in r["failed"]] == [f"diff_matches_goal@{audit.MAXPARTS}"], r["failed"]
+ans.clear(); fake.bool = _bool
 assert [list(g) for g in audit.batches({"a": {"context": "x" * 5}, "b": {"context": "x" * 5}, "c": {"context": "x" * 20}}, 10)] == \
     [["a", "b"], ["c"]]  # in order, a full group closes, and a question bigger than the budget goes alone
 # every SafeToPublish part is its own call: several big parts in one call answered "not safe" together while each passed alone
@@ -1350,7 +1356,7 @@ with mock.patch.object(audit, "git", return_value="") as fg:
 
 # ---- the diag reason token for a refused gate: a fixed vocabulary, never the message
 assert audit.block_reason("AUDIT ERROR RuntimeError: scanned MR head or local target ref is stale; rescan and fetch before the push audit: don't push") == "stale_scan"
-assert audit.block_reason("AUDIT ERROR ValueError: diff too large to audit (1 chars, over 30 parts of 45000): don't push") == "too_large"
+assert audit.block_reason("AUDIT ERROR ValueError: diff too large to audit (1 chars, over 60 parts of 45000): don't push") == "too_large"
 assert audit.block_reason("AUDIT ERROR something new and secret-ish: don't push") == "other"
 assert audit.block_reason("BLOCKED SafeToPublish (no_secrets_or_pii, p=1.00, scan): Is this text free") == "SafeToPublish.scan"
 assert audit.block_reason("BLOCKED NoScopeCreep (diff_matches_goal#2, p=0.97, haiku): Does every") == "NoScopeCreep"

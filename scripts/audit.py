@@ -198,7 +198,7 @@ def scrub_removed_private_keys(diff):
 EXAMPLE_VALUES = {'AKIAIOSFODNN7EXAMPLE', 'password = "test-password-123"'}
 LOW = ("local", "fallback", "heuristic", "none", "unavailable")  # providers whose answers are guesses: never block or post on their own
 MAXC = 45000  # context chars per question; a longer diff is asked in parts (every part must pass), up to MAXPARTS
-MAXPARTS = 30  # large multi-file PRs still audit every part; beyond this, an error (blocks), not a partial pass
+MAXPARTS = 60  # large multi-file PRs still audit every part (~1.7 M chars was 39); beyond this, an error (blocks), not a partial pass
 DEF = {"threshold": 0.8, "post": 0.75, "draft": 0.45, "require_model": True,
        "push_timeout": 900}  # seconds for the gated git push: the repo's pre-push hook (lint + test-py) runs ~130 s
 CACHE_VERSION = 6  # 3: merge passes scan each commit's added content; 4: identity emails are no longer scanned;
