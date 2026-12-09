@@ -633,10 +633,15 @@ def board(only=None, with_ids=False):
     return (result, allowed) if with_ids else result
 
 
-def _board_rows():
+def _board_rows(unscanned_ok=False):
     """The latest scan's rows joined with a live `worktree ps` (a workspace created since the scan is there at once),
-    the blocking cache, and the last full scan's unix timestamp (or None)."""
-    snap = json.loads((greenlight.STATE / "last.json").read_text())
+    the blocking cache, and the last full scan's unix timestamp (or None). `unscanned_ok`: no scan yet is the live ones alone."""
+    try:
+        snap = json.loads((greenlight.STATE / "last.json").read_text())
+    except FileNotFoundError:
+        if not unscanned_ok:
+            raise
+        snap = {"rows": []}
     rows, blk = snap["rows"], blocking.cached()
     raw_ts = snap.get("ts")
     scanned = int(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) and raw_ts > 0 else None
@@ -661,8 +666,8 @@ def _board_rows():
 
 def board_json():
     """`dash.py board --all --json`: this host's unfinished workspaces as rows, for another host's peers.py (#292).
-    No peers' rows: each host lists only its own."""
-    rows, blk, _ = _board_rows()
+    No peers' rows: each host lists only its own. A host that never scanned still answers (its live workspaces)."""
+    rows, blk, _ = _board_rows(unscanned_ok=True)
     out, done = [], 0
     for r in rows:
         st, why = state_of(r, blk)
