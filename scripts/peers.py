@@ -28,6 +28,8 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 LIST_TIMEOUT = 30
 RUN_TIMEOUT = 600
 REMOTE_SCRIPTS = '"$HOME/.claude/skills/greenlight/scripts"'  # the skill checkout on every host (AGENTS.md); $HOME: the peer's
+# ssh runs a non-login shell: on a Mac peer that's /usr/bin/python3 (3.9, can't parse the scripts) and no Homebrew tools
+REMOTE_PATH_EXPORT = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; '  # as tryout.py's
 HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # an ssh alias: never an option (-o…), a user@ or a path
 # What `run` may start on a peer: script -> allowed leading arguments (an empty tuple allows any). Workspace actions
 # only: Chief creates workspaces where it runs (greenlight.ELSEWHERE), so `ade worktree create` isn't here.
@@ -93,8 +95,8 @@ def _write_cache(c):
 
 
 def remote(script, args):
-    """The shell line ssh hands the peer: every argument quoted, only the scripts dir's $HOME expanded there."""
-    return " ".join(["python3", f"{REMOTE_SCRIPTS}/{script}", *map(shlex.quote, args)])
+    """The shell line ssh hands the peer: every argument quoted, only the scripts dir's $HOME (and PATH's) expanded there."""
+    return REMOTE_PATH_EXPORT + " ".join(["python3", f"{REMOTE_SCRIPTS}/{script}", *map(shlex.quote, args)])
 
 
 def _rows(data):

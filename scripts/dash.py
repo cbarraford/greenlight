@@ -661,7 +661,9 @@ def _board_rows():
 
 def board_json():
     """`dash.py board --all --json`: this host's unfinished workspaces as rows, for another host's peers.py (#292).
-    No peers' rows: each host lists only its own."""
+    No peers' rows: each host lists only its own; none before its first scan."""
+    if not (greenlight.STATE / "last.json").exists():
+        return {"host": greenlight.here(), "rows": [], "done": 0}
     rows, blk, _ = _board_rows()
     out, done = [], 0
     for r in rows:
