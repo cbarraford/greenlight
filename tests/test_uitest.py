@@ -1487,9 +1487,18 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         assert ui.native_click("dashboard", "button.open.ans")["ok"]  # a real click on Answer
         ui.wait_for("dashboard", "Boolean(ui.answering && document.getElementById('anext') && !ui.ask[ui.answering]?.loading)", timeout=15)
         for _ in range(20):  # Tab, as the user reaches it
-            if ui.eval("dashboard", "document.activeElement?.id")["result"] == "anext":
+            cur = ui.eval("dashboard", "(() => { window.__prev = document.activeElement; return window.__prev?.id })()")
+            assert cur.get("ok"), cur
+            if cur["result"] == "anext":
                 break
             assert ui.key("dashboard", "tab")["ok"]
+            try:  # native keys reach WebKit asynchronously; a sheet rebuild refocuses a new node by the same id, not a Tab
+                ui.wait_for("dashboard", "document.activeElement !== window.__prev && (!window.__prev?.id || document.activeElement?.id !== window.__prev.id)", timeout=2)
+            except TimeoutError as e:
+                if not str(e).startswith("wait_for("):
+                    raise
+                seen = ui.eval("dashboard", "(document.activeElement?.id || document.activeElement?.className || document.activeElement?.tagName || '')")
+                raise AssertionError(f"Tab stalled on {seen.get('result', seen)!r} before reaching Next agent") from e
         assert ui.eval("dashboard", "document.activeElement?.id")["result"] == "anext", "Tab never reached Next agent"
         sess = f"uitest-ask-{ui.eval('dashboard', 'ui.answering')['result']}"
         builds = "(() => { window.__sheets = 0; new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.classList?.contains('sheetbg')) window.__sheets++ }).observe(document.body, {childList: true}); return true })()"
@@ -1507,9 +1516,14 @@ def verify_sheet_keeps_control(ui: uitest.UITestSession) -> None:
         wait_state(ui, lambda st: st["keys"] == "page", "the page has the keys")
         try:  # the page refocuses it on its window focus event, which WebKit sends after the native handover
             ui.wait_for("dashboard", "document.activeElement?.id === 'anext'", timeout=5)
-        except TimeoutError:
-            got = ui.eval("dashboard", "document.activeElement?.id")["result"]
-            raise AssertionError(f"after {ui.eval('dashboard', 'window.__sheets')['result']} rebuilds the keys came back to {got!r}, not Next agent") from None
+        except TimeoutError as e:
+            if not str(e).startswith("wait_for("):
+                raise
+            got = ui.eval("dashboard", "document.activeElement?.id")
+            sheets = ui.eval("dashboard", "window.__sheets")
+            got_v = got["result"] if got.get("ok") else got
+            sheets_v = sheets["result"] if sheets.get("ok") else sheets
+            raise AssertionError(f"after {sheets_v} rebuilds the keys came back to {got_v!r}, not Next agent") from e
         print("ok  an answer sheet's Next agent keeps its place through rebuilds while the composer has the keys, and gets them back")
     finally:
         ui.eval("dashboard", "(() => { ui.answering = null; render(); return true })()")
