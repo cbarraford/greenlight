@@ -1304,6 +1304,10 @@ def add_resume(pucks, agents):
         ag = now.get(p["path"]) or {}  # busy: at work, waiting on you, or open outside our tmux (resume_agent's external)
         p["resume"] = last_agent.resume(rec, tm, busy=ag.get("state") in ("working", "waiting") or bool(ag.get("external")),
                                         created=created(p["path"]), binary=rec and harness_bin(rec["harness"]))
+        if ag.get("external"):  # the Agents view's Connect waits for it too: never `--resume` its session beside it (#432)
+            p["outside"] = True
+        else:
+            p.pop("outside", None)
     return ok
 
 
