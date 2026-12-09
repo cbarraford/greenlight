@@ -2354,6 +2354,66 @@ test("a drag that ends on a link selects; it doesn't open the link. A plain clic
   assert.equal((await posts(page, "url")).pop()?.url, url, "a click opens it");
 });
 
+// #457: a drag in Greenlight's tmux is tmux's copy-mode, drawn reverse (App.tmuxOpts' mode-style); ghostty-web's own selection
+// (⇧-drag, double-click, a pane without tmux) must look the same: the screen's colours swapped, light or dark, not a fixed light grey
+test("a selection looks like tmux's drag: ghostty-web's own is the screen's colours swapped, light and dark; a Ghostty selection colour still wins", async page => {
+  const b = page.context().browser();
+  // a row tmux drew reversed (its selection: SGR 7) over a row ghostty-web selects with a real ⇧-drag; their cells' pixels side by side
+  const look = async (scheme, query) => {
+    const p = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: scheme});
+    await p.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}} });
+    const errs = []; p.on("pageerror", e => errs.push(e.message));
+    await p.goto(PAGE + query); await p.waitForFunction(() => window.__posts.some(m => m.cmd === "ready"));
+    await p.evaluate(() => term.restore(null)); await p.evaluate(() => newTab()); await p.waitForTimeout(300);
+    const id = await p.evaluate(() => [...panes.keys()].pop());
+    await p.evaluate(([i, d]) => term.feed(i, d), [id, Buffer.from("\x1b[7malpha bravo\x1b[0m\r\nalpha bravo\r\n").toString("base64")]);
+    await p.waitForTimeout(100);
+    const g = await p.evaluate(i => { const t = panes.get(i).t, r = t.renderer.getCanvas().getBoundingClientRect(), m = t.renderer.getMetrics();
+      return {x: r.x, y: r.y, w: m.width, h: m.height} }, id);
+    const cell = (c, r) => [g.x + (c - 0.5) * g.w, g.y + (r - 0.5) * g.h];
+    const pick = () => p.evaluate(([i, n]) => {  // the bar's colour (the most common pixel) and the cells' pixels, row 1 and row 2
+      const t = panes.get(i).t, cv = t.renderer.getCanvas(), k = cv.width / cv.getBoundingClientRect().width, m = t.renderer.getMetrics();
+      const ctx = cv.getContext("2d"), w = Math.floor(n * m.width * k), h = Math.floor(m.height * k);
+      return [0, 1].map(r => { const d = ctx.getImageData(0, Math.round(r * m.height * k), w, h).data, seen = {};
+        for (let j = 0; j < d.length; j += 4) { const c = `${d[j]},${d[j + 1]},${d[j + 2]}`; seen[c] = (seen[c] || 0) + 1 }
+        return {bar: Object.entries(seen).sort((a, z) => z[1] - a[1])[0][0], px: Array.from(d)} });
+    }, [id, 11]);
+    const sel = async () => {
+      await p.keyboard.down("Shift"); await p.mouse.move(...cell(1, 2)); await p.mouse.down(); await p.mouse.move(...cell(11, 2), {steps: 4}); await p.mouse.up(); await p.keyboard.up("Shift");
+      await p.waitForTimeout(150);
+      assert.equal(await p.evaluate(i => panes.get(i).t.getSelection(), id), "alpha bravo", "the ⇧-drag selected the row");
+    };
+    return {p, errs, pick, sel, theme: () => p.evaluate(() => theme())};
+  };
+  const same = async (scheme, query, why) => {
+    const {p, errs, pick, sel} = await look(scheme, query);
+    await sel(); const [tmux, own] = await pick();
+    assert.equal(own.bar, tmux.bar, `${why}: the selection's bar is tmux's reverse bar`);
+    const off = tmux.px.reduce((n, v, j) => n + Math.abs(v - own.px[j]), 0) / tmux.px.length;
+    assert.ok(off < 2, `${why}: the selected text reads as tmux's (mean pixel difference ${off.toFixed(2)})`);
+    assert.deepEqual(errs, []); return p;
+  };
+  const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)).join(",");
+  (await same("light", "", "light, no app colours (the issue's repro)")).close();
+  (await same("dark", "", "dark, no app colours")).close();
+  (await same("light", "?look=" + encodeURIComponent(JSON.stringify({background: "#FFFFFF", foreground: "#1F2328", mode: "light"})), "a light Ghostty theme")).close();
+  (await same("dark", "?look=" + encodeURIComponent(JSON.stringify({background: "#111113", foreground: "#F5F5F7", mode: "dark"})), "the app's dark theme")).close();
+  {  // a page the app gave no colours follows macOS live: its chrome goes light, but the screen keeps the colours it was made with, so does its selection
+    const {p, errs, pick, sel} = await look("dark", "");
+    await p.emulateMedia({colorScheme: "light"}); await p.waitForTimeout(150);
+    assert.equal(await p.evaluate(() => bg), "#FFFFFF", "the page went light");
+    await sel(); const [tmux, own] = await pick();
+    assert.equal(own.bar, tmux.bar, `after the switch: still tmux's reverse bar (${own.bar} vs ${tmux.bar})`); assert.equal(own.bar, rgb("#F5F5F7"), "the dark screen's foreground");
+    assert.deepEqual(errs, []); await p.close();
+  }
+  {  // your Ghostty theme's selection-background/-foreground are yours: they win over the swap
+    const {p, errs, pick, sel, theme} = await look("dark", "?look=" + encodeURIComponent(JSON.stringify({background: "#111113", foreground: "#F5F5F7",
+      selectionBackground: "#3355AA", selectionForeground: "#FFEE00", mode: "dark"})));
+    assert.deepEqual([(await theme()).selectionBackground, (await theme()).selectionForeground], ["#3355AA", "#FFEE00"]);
+    await sel(); assert.equal((await pick())[1].bar, rgb("#3355AA"));
+    assert.deepEqual(errs, []); await p.close();
+  }
+});
 test("a selection in a pane without tmux: the wheel mid-drag extends it, output streaming in leaves it on its text, the edge zone scrolls only when moved to", async page => {
   const {feed, at, t, g} = await selPane(page);
   await feed(Array.from({length: 200}, (_, i) => `line ${i}\r\n`).join(""));
