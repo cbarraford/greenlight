@@ -59,6 +59,28 @@ def _skip_swift_string(text, i):
         if text.startswith(esc + '"', i) or text.startswith(esc + "\\", i):
             i += len(esc) + 1
             continue
+        if text.startswith(esc + "(", i):
+            i = _skip_swift_interp(text, i + len(esc) + 1)
+            continue
+        i += 1
+    return n
+
+
+def _skip_swift_interp(text, i):
+    """`i` is just past an interpolation's `(`: return the index after its matching `)`. The code inside can hold
+    string literals of its own (`"\\(a ?? "-")"`), whose quotes and parens mustn't end the outer string."""
+    n, depth = len(text), 1
+    while i < n:
+        end = _skip_swift_string(text, i)
+        if end is not None:
+            i = end
+            continue
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
         i += 1
     return n
 

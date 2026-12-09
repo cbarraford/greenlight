@@ -69,6 +69,15 @@ with tempfile.TemporaryDirectory() as td:
     )
     assert check_safety.check_swift_eval_js(root) == []
 
+    # 2b. The Swift string lexer steps over interpolations whole: a quote, paren or `#"` inside `\(...)` belongs to
+    # the code there, not to the outer string, so the literal ends at its own closing quote
+    for lit in ('"[\\(String(repeating: "#", count: f))]"', '"\\(a ?? "/*")"', '"\\(f(")"))"', '#"x \\#(g("\\"#")) y"#',
+                '"""\n\\(x ? "\\"\\"\\"" : "")\n"""', '"a\\\\(b"'):
+        assert check_safety._skip_swift_string(lit + " rest", 0) == len(lit), lit
+    # an unterminated interpolation runs to the end of the text, never past it
+    assert check_safety._skip_swift_string('"\\(f(', 0) == 5
+    assert check_safety._extract_brace_block('{ s = "\\(x ? "}" : "")"; reload() } tail', 0).endswith("reload() }")
+
     # 3. Catches stray UserDefaults.standard outside Config.swift / App.swift cleanup
     (root / "app" / "Sources" / "Views.swift").write_text('let x = UserDefaults.standard.bool(forKey: "a")\n')
     ud_errs = check_safety.check_swift_user_defaults(root)

@@ -69,13 +69,13 @@ def test_swift_to_js_bridge_exports_exist():
 
 
 def _swift_code_only(text: str) -> str:
-    """Swift source with `//` and (nested) `/* */` comments dropped and each string literal reduced to `""`, so a
-    `reload()`, `}` or `//` inside either can't be read as code. A block comment keeps its newlines."""
+    """Swift source with `//` and (nested) `/* */` comments dropped and each string literal (interpolations included)
+    reduced to `""`, so a `reload()`, `}` or `//` inside either can't be read as code. The line count is kept."""
     out, i, n = [], 0, len(text)
     while i < n:
         end = check_safety._skip_swift_string(text, i)
         if end is not None:
-            out.append('""')
+            out.append('""' + "\n" * text.count("\n", i, end))
             i = end
         elif text.startswith("//", i):
             j = text.find("\n", i)
@@ -98,7 +98,8 @@ def _swift_code_only(text: str) -> str:
 
 
 # Recovering a crashed page: reload it, or load it again (`loadFileURL` for the bundled pages, `load(URLRequest…)` for
-# an http(s) one, `loadHTMLString`). A bare `load(` isn't enough: `cache.load()` doesn't touch the web view.
+# an http(s) one, `loadHTMLString`). A bare `load(` isn't enough: `cache.load()` doesn't touch the web view. It's a
+# text heuristic that leans toward failing: a request held in a variable has to be loaded as `load(URLRequest…)`.
 _RECOVERS_PAGE = re.compile(r"\b(?:reload(?:FromOrigin)?|loadFileURL|loadHTMLString)\(|\bload\(\s*URLRequest\b")
 
 
@@ -137,16 +138,28 @@ def test_webcontent_terminate_handlers_reload():
     assert _terminate_handlers_without_reload("// " + head + "}") == []
     assert _terminate_handlers_without_reload("/*\n" + head + "}\n*/") == []
     assert _terminate_handlers_without_reload('let s = """\n' + head + '}\n"""') == []
-    # a `/` earlier on the line, or a backticked name, doesn't hide a real handler
+    # a `/` earlier on the line, an attribute, or a backticked name doesn't hide a real handler
     for pre in ("/* x */ ", "let a = 1 / 2; ", 'let u = "http://x"; ', "@objc "):
         assert len(_terminate_handlers_without_reload(pre + head + "}")) == 1, pre
-    assert len(_terminate_handlers_without_reload(head.replace("webViewWebContentProcessDidTerminate", "`webViewWebContentProcessDidTerminate`") + "}")) == 1
+    ticked = head.replace("webViewWebContentProcessDidTerminate", "`webViewWebContentProcessDidTerminate`")
+    assert len(_terminate_handlers_without_reload(ticked + "}")) == 1
     # loading something other than the page, or naming reload() in a string, doesn't recover it
     for fake in ("    cache.load()\n", "    NSImage.load(x)\n", '    NSLog("not calling reload()")\n'):
         assert len(_terminate_handlers_without_reload(head + fake + "}")) == 1, fake
     assert _terminate_handlers_without_reload(head + "    w.loadHTMLString(html, baseURL: nil)\n}") == []
-    # a block comment keeps its newlines
+    # a block comment or a multi-line string keeps its newlines
     assert _swift_code_only("a /* x\ny */ b") == "a  \n b"
+    assert _swift_code_only('a """\nx\n""" b') == 'a ""\n\n b'
+    # a string inside an interpolation (a `#` that looks like a raw-string opener, a `/*`, a quoted brace) doesn't
+    # knock the lexer out of step: a later handler is still seen, and a body still ends at its own `}`
+    for pre in ('let s = "[\\(String(repeating: "#", count: f))]"\n', 'let s = "\\(a ?? "/*")"\n'):
+        assert len(_terminate_handlers_without_reload(pre + head + '}\nlet z = "q"#\n')) == 1, pre
+    quoted_open = head + '    NSLog("\\(x ? "{" : "")")\n}\nfunc other() { w.reload() }'
+    assert len(_terminate_handlers_without_reload(quoted_open)) == 1
+    assert _terminate_handlers_without_reload(head + '    NSLog("\\(x ? "}" : "")")\n    w.reload()\n}') == []
+    assert len(_terminate_handlers_without_reload(head + '    NSLog("\\(x ? "reload()" : "")")\n}')) == 1
+    # the real sources lex cleanly to their end: a reload-less handler after all of them is still found
+    assert len(_terminate_handlers_without_reload(_swift_source() + "\n" + head + "}")) == 1
 
 
 def test_dash_snapshot_contract_shape(tmp_path, monkeypatch):
