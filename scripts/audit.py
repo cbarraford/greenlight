@@ -127,14 +127,30 @@ _REDACTED_LINE = "-[private key redacted]\n"
 
 
 def _key_runs(text):
-    """Base64 runs in a line, either as they stand or once string syntax (quotes, +, parens, commas, \\n escapes) is
-    stripped from the whole line: a key body however it's quoted, listed or split into short pieces."""
-    return _B64_RUN_RE.findall(text.replace("\\n", " ")) + _B64_RUN_RE.findall(re.sub(r"\\n|[\s\"'+,;()\\]", "", text))
+    """Base64 runs of 16+ in a line, \\n escapes read as breaks."""
+    return _B64_RUN_RE.findall(text.replace("\\n", " "))
+
+
+_QUOTED_B64_RE = re.compile(r"""["'`]([A-Za-z0-9+/=]{4,})(?:\\n)?["'`]""")  # a quoted piece of a split key: "MIIEvQIB"
+
+
+def _strip_marker(text):
+    return re.sub(r"-----(?:BEGIN|END) |PRIVATE KEY-----", "", text)
+
+
+def _suspect_key(text):
+    """In a suspect hunk: a base64 run, or a quoted all-base64 piece however short (keys split into pieces joined by
+    +, ., || or nothing), once the marker's own pieces are taken out of the line."""
+    text = _strip_marker(text)
+    return bool(_key_runs(text) or _QUOTED_B64_RE.search(text))
 
 
 def _likely_key(text):
-    """Stricter, for lines that would be refused: a run with a digit, + or /, which long camelCase names lack."""
-    return any(re.search(r"[0-9+/]", run) for run in _key_runs(text))
+    """Stricter, for lines that would be refused: a 20+ run, or a quoted piece of 8+, mixing upper case, lower case and
+    digits, as a key body does and paths, prose and camelCase names don't."""
+    text = _strip_marker(text)
+    pieces = [r for r in _key_runs(text) if len(r) >= 20] + [q for q in _QUOTED_B64_RE.findall(text) if len(q) >= 8]
+    return any(re.search(r"[A-Z]", r) and re.search(r"[a-z]", r) and re.search(r"[0-9]", r) for r in pieces)
 
 
 def _marker_piece(text):
@@ -154,7 +170,8 @@ def scrub_removed_private_keys(diff):
     A whole BEGIN marker (indented, quoted or assigned alike) opens a key block whose lines must be key lines; a whole
     block on one line is redacted and opens nothing. A removed line that only names a piece of the marker is code, but
     it (like a one-line key) leaves the rest of its hunk suspect, since a key split across string pieces could follow:
-    every removed line there holding a base64 run is redacted, and a likely body left as context or added is refused."""
+    every removed line there holding a base64 run or a quoted base64 piece is redacted, and a likely body left as
+    context or added is refused."""
     if not re.search(r"(?m)^(?:diff --git |@@ )", diff or ""):
         return diff or ""
     out, removed_key, suspect = [], False, False
@@ -173,12 +190,8 @@ def scrub_removed_private_keys(diff):
                 removed_key = "-----END " not in old
                 out.append(_REDACTED_LINE)
                 continue
-            if _marker_piece(old):
-                suspect = True
-                if _key_runs(old.partition("PRIVATE KEY-----")[2]):  # a body after a split marker on the same line
-                    out.append(_REDACTED_LINE)
-                    continue
-            elif suspect and _key_runs(old):
+            suspect = suspect or _marker_piece(old)
+            if suspect and _suspect_key(old):
                 out.append(_REDACTED_LINE)
                 continue
         elif (removed_key or suspect and line[:1] in " +" and _likely_key(line[1:])) and not line.startswith("\\"):

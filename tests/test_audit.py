@@ -263,6 +263,33 @@ for wrap in (' "{}"  # body', '+  "body": "{}",'):  # left in the new file besid
     try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +1,1 @@\n" + opener + wrap.format(pem_body) + "\n")
     except ValueError as e: assert "private-key material remains" in str(e), wrap
     else: assert False, f"{wrap}: a key body kept beside a removed split marker must be refused"
+# ... or split into short quoted pieces joined by ., ||, or one per line, or with the body before a split END marker
+pieces = ["MIIEvQIB", "ADANBgkq", "hkiG9w0B", "AQEFAASC"]
+for body in (" . ".join(f'"{p}"' for p in pieces) + ";", " || ".join(f"'{p}'" for p in pieces),
+             "\n-".join(f'  "{p}"' for p in pieces), '  "' + pem_body + '\\n-----END " + "PRIVATE KEY-----"'):
+    s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,5 +0,0 @@\n" + opener + "-" + body + "\n" + tail)
+    assert not any(p in s for p in pieces + [pem_body[:16]]), (body, s)
+# either half of the marker alone makes the hunk suspect (the other half kept as context), and a 16-run holding a
+# "+" is caught as written even though stripping the + leaves 15
+s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,3 +1,1 @@\n K = (\"-----BEGIN \"\n-  \"RSA PRIVATE KEY-----\"\n"
+                                     "-ABCDEFGHIJKLMN+P\n" + tail)
+assert "ABCDEFGHIJKLMN" not in s and "+x = 2" in s, s
+# suspicion ends with its hunk, and an END line closes a key block: base64-looking code after either audits as is
+after = "-assert sha == \"QUJDREVGR0hJSktMTU5PUFFSU1RV\"\n"
+for first in (opener, "-" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\n"):
+    s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,4 +0,0 @@\n" + first + "@@ -9,1 +9,0 @@\n" + after)
+    assert after in s and pem_body not in s, s
+s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,4 +0,0 @@\n-" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\n-x = 1\n")
+assert "-x = 1\n" in s and pem_body not in s, s
+# a marker split mid-label (no whole half on the line) still makes the hunk suspect and its body is redacted
+for line in ('-K = "-----BEGIN " + "RSA PRIV" + "ATE KEY-----\\n' + pem_body + '"\n',
+             '-K = "-----BEGIN RSA PRIVATE " + "KEY-----\\n" + "' + pem_body + '"\n'):
+    assert pem_body[:16] not in audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1 +0,0 @@\n" + line), line
+# context beside a removed marker piece that only looks long (sums, paths, URLs, prose with a slash) is never refused
+for ctx in (" count2 = value1 + value2", ' u = "https://github.com/o/r/pull/478"', ' p = "diag/events.jsonl"',
+            " # Context/addition inside that old PEM span"):
+    s = audit.scrub_removed_private_keys("diff --git a/a b/a\n@@ -1,2 +1,1 @@\n-ok = \"-----BEGIN \" in s\n" + ctx + "\n")
+    assert ctx in s, ctx
 # in a suspect hunk ordinary code still audits: short names pass, a long name is at worst masked, never refused
 long_names = ("diff --git a/a.py b/a.py\n@@ -1,4 +1,2 @@\n-ok = \"-----BEGIN \" in s and \"PRIVATE KEY-----\" in text\n"
               "-removePrivateKeyBlock(old)\n-self.close(handle)\n removeAllPrivateKeyBlocks(old)\n+pass\n")
