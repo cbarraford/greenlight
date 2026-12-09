@@ -4442,7 +4442,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
-        case .voice: live(in: nil)  // the glance's switch is the main chat's
+        case .voice:  // the glance's switch is the main chat's voice (a start there stops another window's: Voice.start)
+            let v = greenlight.voice
+            if !v.on && !v.starting { setChat(hidden: false); NSApp.activate(ignoringOtherApps: true) }
+            v.toggle()
         case .inbox: greenlight.settingsOpen = false; greenlight.inboxOpen = true; show()
         case .open(let name): greenlight.openPage(name)
         case .quit: NSApp.terminate(nil)
