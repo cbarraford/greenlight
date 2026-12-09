@@ -155,6 +155,11 @@ def _extract_brace_block(text, open_brace_idx):
     return text[open_brace_idx:i]
 
 
+# Both WebKit APIs that attach a page→app message handler (`add(_:name:)` and the reply-capable
+# `addScriptMessageHandler(_:contentWorld:name:)`); `addUserScript` stays allowed.
+HANDLER_ADD_RE = r"userContentController\s*\.\s*add(?:ScriptMessageHandler)?\s*\("
+
+
 def check_stage_web_isolated(root=ROOT):
     errs = []
     root = Path(root)
@@ -167,9 +172,9 @@ def check_stage_web_isolated(root=ROOT):
         for label, pat in patterns:
             for m in pat.finditer(text):
                 block = _extract_brace_block(text, m.end() - 1)
-                if "userContentController.add(" in block:
+                if re.search(HANDLER_ADD_RE, block):
                     errs.append(f"{path.relative_to(root)}: {label} must not attach any WKScriptMessageHandler")
-        if re.search(r"\bstageWeb\b[^\n]*userContentController\.add\(", text):
+        if re.search(r"\bstageWeb\b[^\n]*" + HANDLER_ADD_RE, text):
             errs.append(f"{path.relative_to(root)}: stageWeb must not attach any WKScriptMessageHandler")
     return errs
 

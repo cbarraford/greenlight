@@ -66,8 +66,26 @@ def test_swift_to_js_bridge_exports_exist():
     assert {"logextras", "logshared", "asked", "answered"} <= _swift_bridge_calls(swift, "mc")
     assert {"bootstrap", "isRestored", "ws", "showPane"} <= _swift_bridge_calls(swift, "term")
     assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
-    # App must not implement webViewWebContentProcessDidTerminate without reload, or WebKit stops auto-reloading crashed pages
-    assert not re.search(r"\bfunc\s+webViewWebContentProcessDidTerminate\b", swift)
+
+
+def _terminate_handlers_without_reload(swift: str) -> list[str]:
+    """Bodies of `webViewWebContentProcessDidTerminate` implementations that never call `reload(`."""
+    bad = []
+    for m in re.finditer(r"\bfunc\s+webViewWebContentProcessDidTerminate\b[^{]*\{", swift):
+        body = check_safety._extract_brace_block(swift, m.end() - 1)
+        if not re.search(r"\breload(?:FromOrigin)?\(", body):
+            bad.append(body)
+    return bad
+
+
+def test_webcontent_terminate_handlers_reload():
+    """Implementing webViewWebContentProcessDidTerminate turns off WebKit's auto-reload of a crashed page, so any
+    implementation must reload it itself (or the dashboard/terminal stays blank until relaunch)."""
+    assert _terminate_handlers_without_reload(_swift_source()) == []
+    no_reload = "func webViewWebContentProcessDidTerminate(_ w: WKWebView) { (w as? CenterWeb)?.resetLeaving() }"
+    reloads = "func webViewWebContentProcessDidTerminate(_ w: WKWebView) {\n    (w as? CenterWeb)?.resetLeaving()\n    w.reload()\n}"
+    assert len(_terminate_handlers_without_reload(no_reload)) == 1
+    assert _terminate_handlers_without_reload(reloads) == []
 
 
 def test_dash_snapshot_contract_shape(tmp_path, monkeypatch):

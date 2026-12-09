@@ -24,7 +24,7 @@ extension App {
                 termTheme(web)
                 var boot: [String: Any] = [
                     "asked": askedWorkspaces.sorted(),
-                    "slide": greenlight.sidebarSlide.isFinite ? greenlight.sidebarSlide : 0.25,
+                    "slide": greenlight.sidebarSlide,
                     "opens": pendingFloor.removeValue(forKey: wid) ?? (wid != 0 || !opensBasement ? "pipe" : "basement"),  // New windows: the Pipe; an L1's Basement: as l1Down asked
                 ]
                 // the floor and the trees before the layout (issue 196): the sidebar is out before the first frame, and a one-project window

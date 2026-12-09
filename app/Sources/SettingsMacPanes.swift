@@ -376,7 +376,7 @@ extension SettingsView {
 
     /// A duration: a slider for the usual 0–2s, a field for up to 5s. 0 is off, and each row's hint says so.
     func seconds(_ label: String, _ v: Binding<Double>) -> some View {
-        let b = Binding(get: { v.wrappedValue }, set: { v.wrappedValue = min(max($0, 0), 5) })
+        let b = Binding(get: { v.wrappedValue }, set: { if let s = clampedSeconds($0) { v.wrappedValue = s } })
         return HStack(spacing: DS.Space.s8) {
             Slider(value: Binding(get: { min(b.wrappedValue, 2) }, set: { b.wrappedValue = ($0 * 20).rounded() / 20 }), in: 0...2)
                 .frame(width: 130).accessibilityLabel(label)  // no `step:`, which draws 41 tick marks

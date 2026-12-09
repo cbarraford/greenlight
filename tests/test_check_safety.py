@@ -101,7 +101,18 @@ with tempfile.TemporaryDirectory() as td:
     )
     stage_errs = check_safety.check_stage_web_isolated(root)
     assert len(stage_errs) == 1 and "StageWebViewFactory" in stage_errs[0], stage_errs
+    # The reply-capable addScriptMessageHandler is a message handler too, in a block or on one stageWeb line
+    (root / "app" / "Sources" / "ChatCanvas.swift").write_text(
+        'enum StageWebViewFactory {\n    static func make() {\n'
+        '        cfg.userContentController.addScriptMessageHandler(h, contentWorld: .page, name: "x")\n    }\n}\n'
+    )
+    stage_errs = check_safety.check_stage_web_isolated(root)
+    assert len(stage_errs) == 1 and "StageWebViewFactory" in stage_errs[0], stage_errs
     (root / "app" / "Sources" / "ChatCanvas.swift").unlink()
+    (root / "app" / "Sources" / "VoiceEngine.swift").write_text(
+        'stageWeb.configuration.userContentController.addScriptMessageHandler(h, contentWorld: .page, name: "x")\n'
+    )
+    assert len(check_safety.check_stage_web_isolated(root)) == 1
 
     # 5. Catches unapproved shell=True in scripts/ AND app/kokoro.py
     (root / "scripts" / "bad.py").write_text('subprocess.run("ls", shell=True)\n')

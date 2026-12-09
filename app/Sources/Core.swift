@@ -12,6 +12,13 @@ import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
+/// A Settings duration (Ride animation, Sidebar slide) clamped to 0–5 s; nil for NaN or ±∞, which the number field parses
+/// from "NaN" / "∞" and `min`/`max` don't catch (NaN slips through them), so the setter keeps the old value.
+func clampedSeconds(_ v: Double) -> Double? { v.isFinite ? min(max(v, 0), 5) : nil }
+
+/// A stored duration, or nil when it's missing or non-finite (a NaN saved before `clampedSeconds` rejected it).
+func storedSeconds(_ key: String) -> Double? { (ud.object(forKey: key) as? Double).flatMap(clampedSeconds) }
+
 final class Core: ObservableObject {
     /// 0: the main chat. n > 0: a second Greenlight Center window's own Chief (chat.py's CHAT_DIR chat-<n>, its own transcript and questions).
     let session: Int
@@ -428,7 +435,7 @@ final class Core: ObservableObject {
     @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
     @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
     /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
-    @Published var rideTime = ud.object(forKey: "rideTime") as? Double ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) { didSet { ud.set(rideTime, forKey: "rideTime") } }
+    @Published var rideTime = storedSeconds("rideTime") ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) { didSet { ud.set(rideTime, forKey: "rideTime") } }
     @Published var localName = ud.string(forKey: "localName") ?? "" { didSet { ud.set(localName, forKey: "localName") } }  // empty: this Mac's hostname
     var localShown: String { localName.trimmingCharacters(in: .whitespaces).isEmpty ? localDefault : localName.trimmingCharacters(in: .whitespaces) }
     // Settings › Hosts: where greenlight runs. The globals host/greenlightHome/greenlightCode read these at launch, so a change asks for a relaunch.
@@ -452,7 +459,7 @@ final class Core: ObservableObject {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
         try? p.run(); NSApp.terminate(nil)
     }
-    @Published var sidebarSlide = ud.object(forKey: "sidebarSlide") as? Double ?? 0.25 { didSet { ud.set(sidebarSlide, forKey: "sidebarSlide") } }  // seconds; 0: no slide
+    @Published var sidebarSlide = storedSeconds("sidebarSlide") ?? 0.25 { didSet { ud.set(sidebarSlide, forKey: "sidebarSlide") } }  // seconds; 0: no slide
     // (The orb's up-face choice, Matte or Traffic light, is retired with those faces: §8.4.)
     @Published var dockIcon = { () -> String in  // Default or Debug (the same icon, its light grey); a stored Orb/MergeLight/ThreeFloors falls back
         let v = ud.string(forKey: "dockIcon") ?? ""
