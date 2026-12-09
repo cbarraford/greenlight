@@ -13,7 +13,7 @@ import UserNotifications
 import WebKit
 
 /// A Settings duration (Ride animation, Sidebar slide) clamped to 0–5 s; nil for NaN or ±∞, which the number field parses
-/// from "NaN" / "∞" and `min`/`max` don't catch (NaN slips through them), so the setter keeps the old value.
+/// from "NaN" / "∞". NaN slips through `min`/`max`, and ∞ is rejected too rather than snapped to 5, so the setter keeps the old value.
 func clampedSeconds(_ v: Double) -> Double? { v.isFinite ? min(max(v, 0), 5) : nil }
 
 /// A stored duration, or nil when it's missing or non-finite (a NaN saved before `clampedSeconds` rejected it).

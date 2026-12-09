@@ -68,12 +68,49 @@ def test_swift_to_js_bridge_exports_exist():
     assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
 
 
+def _strip_swift_comments(text: str) -> str:
+    """Drop `//` and (nested) `/* */` comments, keeping string literals (a `//` in `"http://…"` stays) and newlines."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        end = check_safety._skip_swift_string(text, i)
+        if end is not None:
+            out.append(text[i:end])
+            i = end
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+        elif text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+# Recovering a crashed page: reload it, or load its URL/HTML again (the app's pages all come from `loadFileURL`).
+_RECOVERS_PAGE = re.compile(r"\b(?:reload(?:FromOrigin)?|load(?:FileURL|HTMLString)?)\(")
+
+
 def _terminate_handlers_without_reload(swift: str) -> list[str]:
-    """Bodies of `webViewWebContentProcessDidTerminate` implementations that never call `reload(`."""
+    """Bodies of `webViewWebContentProcessDidTerminate` implementations that never reload or re-load the page.
+    Comments are stripped from each `func` on (a known code position, so an earlier odd string can't shift it):
+    a `reload()` or `}` in a comment neither passes nor cuts short the body."""
     bad = []
-    for m in re.finditer(r"\bfunc\s+webViewWebContentProcessDidTerminate\b[^{]*\{", swift):
-        body = check_safety._extract_brace_block(swift, m.end() - 1)
-        if not re.search(r"\breload(?:FromOrigin)?\(", body):
+    for m in re.finditer(r"^[^\n/]*?\bfunc\s+webViewWebContentProcessDidTerminate\b", swift, re.M):
+        rest = _strip_swift_comments(swift[m.start():])
+        head = re.search(r"\bfunc\s+webViewWebContentProcessDidTerminate\b[^{]*\{", rest)
+        if not head:
+            continue
+        body = check_safety._extract_brace_block(rest, head.end() - 1)
+        if not _RECOVERS_PAGE.search(body):
             bad.append(body)
     return bad
 
@@ -86,6 +123,18 @@ def test_webcontent_terminate_handlers_reload():
     reloads = "func webViewWebContentProcessDidTerminate(_ w: WKWebView) {\n    (w as? CenterWeb)?.resetLeaving()\n    w.reload()\n}"
     assert len(_terminate_handlers_without_reload(no_reload)) == 1
     assert _terminate_handlers_without_reload(reloads) == []
+    head = "func webViewWebContentProcessDidTerminate(_ w: WKWebView) {\n"
+    # a reload only in a comment (line, block or nested block) doesn't count
+    for fake in ("    // TODO w.reload()\n", "    /* w.reload() */\n", "    /* a /* w.reload() */ b */\n"):
+        assert len(_terminate_handlers_without_reload(head + fake + "}\nfunc other() { w.reload() }")) == 1, fake
+    # a `}` or a stray quote in a comment doesn't cut the body short or run it into later code
+    assert _terminate_handlers_without_reload(head + '    // close } here, say "hi\n    w.reload()\n}') == []
+    assert len(_terminate_handlers_without_reload(head + '    // say "hi\n}\nfunc other() { w.reload() }')) == 1
+    # re-loading the page's file or HTML recovers it too; a `//` inside a string isn't a comment
+    assert _terminate_handlers_without_reload(head + "    w.loadFileURL(u, allowingReadAccessTo: d)\n}") == []
+    assert _terminate_handlers_without_reload(head + '    w.load(URLRequest(url: URL(string: "http://x/}")!))\n}') == []
+    # a commented-out implementation is not an implementation
+    assert _terminate_handlers_without_reload("// " + head + "}") == []
 
 
 def test_dash_snapshot_contract_shape(tmp_path, monkeypatch):

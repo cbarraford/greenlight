@@ -155,8 +155,9 @@ def _extract_brace_block(text, open_brace_idx):
     return text[open_brace_idx:i]
 
 
-# Both WebKit APIs that attach a page→app message handler (`add(_:name:)` and the reply-capable
-# `addScriptMessageHandler(_:contentWorld:name:)`); `addUserScript` stays allowed.
+# Text match for the WebKit calls that attach a page→app message handler (`add(_:name:)`,
+# `add(_:contentWorld:name:)`, `addScriptMessageHandler(_:contentWorld:name:)`) written directly on
+# `userContentController`; `addUserScript` stays allowed. Not caught: an aliased controller or a helper the factory calls.
 HANDLER_ADD_RE = r"userContentController\s*\.\s*add(?:ScriptMessageHandler)?\s*\("
 
 
