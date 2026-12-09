@@ -1405,7 +1405,7 @@ const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conf
   ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
 const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
-  fsing: {}, fsSel: null, fsFilter: "all", fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
+  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
   goaling: null,  // a goal edit on its way (g)
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
 const CONN = {tries: 0, last: 0, failed: false, t: 0};  // no snapshot yet: after 15s say so, and offer Retry
@@ -1591,7 +1591,11 @@ function shown(){  // the workspaces in the picked project (all of them when non
 const MINE = ["needs", "raised", "crashed"];  // the board's "needs attention": the title's count, the list's rows
 const fsNeeds = p => asking(p) || MINE.includes(p.state);  // a full-send workspace that waits on you: its agent asks, or Chief does (a ping lifts it to needs)
 function isFS(p){ return p.name in ui.fsing ? ui.fsing[p.name] : !!p.full_send }  // fsing: handed over (or back) here, not yet in a snapshot
-const fsPucks = () => ui.snap ? ui.snap.pucks.filter(p => inView(p) && isFS(p) && !(p.name in ui.acting)) : [];
+const fsTwin = p => `${p.project || p.repo || ""}\n${p.name}`;  // the same workspace on both hosts (the server's checkout and the Mac's): one row
+function fsPucks(){  // Chief's workspaces, each once: a twin keeps the first, which a merged snapshot orders greenlight's host first
+  const seen = new Set();
+  return ui.snap ? ui.snap.pucks.filter(p => inView(p) && isFS(p) && !(p.name in ui.acting) && !seen.has(fsTwin(p)) && seen.add(fsTwin(p))) : [];
+}
 function isParked(p){ return p.name in ui.parking ? ui.parking[p.name] : !!p.hidden }  // parking: sent from the dock, not yet in a snapshot
 function matches(p){
   const q = ui.q.trim().toLowerCase();
@@ -2353,7 +2357,15 @@ const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
 function fullSend(names, on){  // hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees
-  for (const n of names) { ui.fsing[n] = on; post({cmd: "fullsend", op: on ? "on" : "off", name: n}) }
+  for (const n of names) {
+    // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
+    const row = on ? null : fsPucks().find(p => p.name === n), k = row ? fsTwin(row) : "";
+    const hosts = k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && p.full_send && p._runHost).map(p => p._runHost))] : [];
+    ui.fsing[n] = on;
+    if (k) ui.fsTwinOf[n] = k; else delete ui.fsTwinOf[n];
+    if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: "off", name: n, host});
+    else post({cmd: "fullsend", op: on ? "on" : "off", name: n});
+  }
   if (!on && names.includes(ui.fsSel)) ui.fsSel = null;
   hideCard(); render();
 }
@@ -5534,8 +5546,8 @@ window.mc = {
     if (!r || typeof r !== "object") return;
     const bad = r.ok === false || !!r.error;
     if (typeof r.name !== "string" || !r.name) { if (bad) note("Full send didn't change", String(r.error || "no reason given"), true); return }
-    if (bad) { delete ui.fsing[r.name]; note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return }
-    const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name);
+    if (bad) { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name]; note("Full send didn't change", `${r.name}: ${String(r.error || "no reason given")}`, true); return }
+    const p = ui.raw && arr(ui.raw.pucks).find(x => x.name === r.name && (!r.host || !x._runHost || x._runHost === r.host));  // the twin it went to
     if (p) {
       p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
       if (Array.isArray(r.activity)) p.activity = r.activity;
@@ -5609,7 +5621,10 @@ window.mc = {
       if (p.suggestion && (!sg || sg.sig !== p.sig || !sg.prompt)) { ui.sug[p.name] = {name: p.name, sig: p.sig, ...p.suggestion}; relabelCard(p.name) }
     }
     for (const p of snap.pucks) if (ui.parking[p.name] === !!p.hidden) delete ui.parking[p.name];  // the snapshot caught up
-    for (const n in ui.fsing) { const p = snap.pucks.find(x => x.name === n); if (!p || ui.fsing[n] === !!p.full_send) delete ui.fsing[n] }  // full send too; a workspace gone takes its flag
+    for (const n in ui.fsing) {  // full send too; a workspace gone takes its flag. Twins: one in full send settles an on, none an off
+      const ps = snap.pucks.filter(x => x.name === n && (!ui.fsTwinOf[n] || fsTwin(x) === ui.fsTwinOf[n])), any = ps.some(x => x.full_send);
+      if (!ps.length || ui.fsing[n] === any) { delete ui.fsing[n]; delete ui.fsTwinOf[n] }
+    }
     if (ui.rescan && halves(snap).every(x => (x.host || "") in ui.rescan && (x.scanned || -1) !== ui.rescan[x.host || ""])) {  // every host's new scan landed (one not seen at the click waits for rescanned's grace)
       ui.rescan = 0;
       for (const [n, on] of Object.entries(ui.rescanPark || {})) if (ui.parking[n] === on) delete ui.parking[n];  // sent before it and no snapshot shows it: lost

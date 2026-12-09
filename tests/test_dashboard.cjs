@@ -1216,6 +1216,43 @@ test("full send: the row's return button gives it back; the app's answer keeps i
   await page.evaluate(s => { s.pucks[2].full_send = false; mc.update(s) }, fsSnap());  // plan-c out of full send in the snapshot too
   assert.deepEqual(await page.evaluate(() => ui.fsing), {});
 });
+test("full send: a workspace on both hosts is one row; returning it gives back each host's twin, and it stays off until both agree", async page => {
+  const twins = (srv, mac, other = "") => {  // other: the host of another repo's plan-c in full send  // the app's merged snapshot: greenlight's host's half first, then the Mac's (mergeSnapshots)
+    const s = fsSnap(), c = s.pucks.pop(), now = Math.floor(Date.now() / 1000);
+    s.pucks.push({...c, _runHost: "devbox", full_send: srv, full_send_since: now - 600, mr: {iid: 441, ref: "#441", title: "Gamma"}},
+      {...c, _runHost: "local", path: "/mac/w/plan-c", full_send: mac, full_send_since: now - 57600, state: "working", step: "mr_open"});
+    if (other) s.pucks.push({...c, _runHost: other, path: "/w/other/plan-c", project: "acme/other", full_send: true});  // another repo's plan-c: its own row
+    s.halves = [{host: "devbox", label: "devbox", ts: 1, scanned: 1}, {host: "local", label: "This Mac", ts: 1, scanned: 1}];
+    return s;
+  };
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, twins(true, true, "devbox"));
+  assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 2, "another repo's same-named workspace was folded into the twin's row");
+  await page.evaluate(s => mc.update(s), twins(true, true));
+  assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 1, "the workspace on both hosts has a row per host");
+  assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row isn't greenlight's host's twin");
+  assert.match(await page.textContent(".fshead"), /1 driving/);
+  assert.equal(await page.textContent("#bar .seg button[data-view=fullsend] .fsn"), "1", "the segment counts the twin twice");
+  await page.click(".fsrow[data-fs='plan-c']");
+  await page.click("#fs-pret");
+  assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local"}]);
+  assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 0, "a twin's row came back after Return");
+  await page.evaluate(() => mc.fullsend({ok: true, name: "plan-c", host: "local", full_send: false, full_send_since: null}));
+  assert.deepEqual(await page.evaluate(() => arr(ui.raw.pucks).filter(p => p.name === "plan-c").map(p => [p._runHost, p.path, !!p.full_send])),
+    [["devbox", "/w/plan-c", true], ["local", "/mac/w/plan-c", false]], "the Mac's answer landed on another twin");
+  await page.evaluate(s => mc.update(s), twins(false, true));  // the server's twin left; the Mac's hasn't yet: still held off
+  assert.equal(await page.locator(".fsrow[data-fs='plan-c']").count(), 0, "the Mac's twin brought the row back before its snapshot agreed");
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {"plan-c": false});
+  await page.evaluate(s => mc.update(s), twins(false, false));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "the flag outlived both twins agreeing");
+  // another repo's plan-c in full send on the Mac isn't the row's twin: Return never reaches it, and it doesn't hold the flag
+  await page.evaluate(s => mc.update(s), twins(true, false, "local"));
+  await page.click(".fsrow[data-fs='plan-c'] >> nth=0");
+  await page.click("#fs-pret");
+  assert.deepEqual((await posts(page, "fullsend")).slice(2), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}], "Return reached another repo's workspace");
+  await page.evaluate(s => mc.update(s), twins(false, false, "local"));
+  assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "another repo's same-named workspace held the flag");
+  assert.deepEqual(page._errs, []);
+});
 test("full send: a selected row shows its log, with times, models and how sure Chief was; the filters narrow it", async page => {
   const now = Math.floor(Date.now() / 1000);
   const s = fsSnap();
