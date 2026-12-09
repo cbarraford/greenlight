@@ -240,6 +240,25 @@ def keyboard_floors(ui, a):
     print(f"ok  ⌘⇧T / ⌘⇧G from the keyboard (the app active, each window key in turn): L1 {a}'s and the main window's own floors")
 
 
+def palette_center_fresh_l1(ui):
+    """The palette's Go to Greenlight Center over a second Center that has never been down (no Basement yet), the main Center
+    closed: it stays up, and the main Center stays closed (issue 450)."""
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: floors_seen(ui)["main"] == (True, True, False), what="the main Center up")
+    f = ui.action("newL1", only=["pmetrics"])["id"]
+    ui.wait_for(f"l1:{f}", "Boolean(document.querySelector('#pal-btn'))", timeout=15)  # its page drew its palette button
+    assert ui.action("close", window="dashboard")["ok"]
+    was = wait(lambda: (s := floors_seen(ui))["main"][1:] == (False, False) and s[f] == (True, False) and s, what="the main Center closed, the new L1 up")
+    palette_jump(ui, f"l1:{f}", "#pal-btn", "action", "Greenlight Center", "appAct:goCenter")
+    time.sleep(1)  # the main Center's show() would land in that time
+    assert floors_seen(ui) == was, ("the palette's Go to Greenlight Center over a fresh L1 moved another floor", floors_seen(ui), was)
+    assert other(l1(ui), f)["basement"] is None, "Go to Greenlight Center made its Basement"
+    assert ui.action("close", window=f"l1:{f}")["ok"]
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: floors_seen(ui)["main"] == (True, True, False), what="the main Center back up")
+    print("ok  the palette's Go to Greenlight Center over a second Center never down keeps it up; the main Center stays closed")
+
+
 def queue_to_basement(ui, a):
     """The Decision Queue's b on a waiting agent, by real clicks and keys: down to its own tmux session (the puck's resume, not
     a new tab) in the Basement of the Center it was pressed in, and up again to that Center: a second Center window (the main
@@ -317,6 +336,11 @@ def open_palette(ui, target, button):
 def palette_jump(ui, target, button, scope, text, hit, command=False):
     """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
     open_palette(ui, target, button)
+    palette_pick(ui, scope, text, hit, command)
+
+
+def palette_pick(ui, scope, text, hit, command=False):
+    """In the open palette: Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
     for _ in range(5):  # Tab steps all → tab → ws → host → action
         if ui.action("paletteState")["scope"] == scope:
             break
@@ -446,6 +470,34 @@ def l1_ways_down(ui, a, ws, on_a):
           " back up to it; the main Chief's [console:] on its trip goes to the main Basement, leaving L1 a's be")
 
 
+def palette_tabs_over(ui, win):
+    """⌘J (the Window menu's Command Palette…) over `win`: the Basement tab items it lists."""
+    r = ui.action("menuItem", text="Command Palette…", window=win)
+    assert r["ok"] and r["enabled"], r
+    wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over {win}")
+    return wait(lambda: sorted(i for i in ui.action("paletteState")["items"] if i.startswith("tab:")) or None, what=f"tab items over {win}")
+
+
+def palette_over_chat(ui, a, was):
+    """The palette over L1 a's popped-out chat is L1 a's (issue 450): its own Basement's tabs, and Go to Basement / Go to
+    Greenlight Center switch its floors, never the main window's. `was`: the floors with L1 a up."""
+    mine = palette_tabs_over(ui, f"l1:{a}")
+    assert ui.action("paletteState")["termWindow"] == f"l1:{a}:basement", ui.action("paletteState")
+    assert ui.key("palette", "escape")["ok"]
+    wait(lambda: not ui.action("paletteState")["visible"], what="the palette closed")
+    assert palette_tabs_over(ui, f"l1:{a}:chat") == mine, "the palette over L1's chat lists another Basement's tabs"
+    assert ui.action("paletteState")["termWindow"] == f"l1:{a}:basement", ("the palette over L1's chat is bound to another Basement", ui.action("paletteState"))
+    palette_pick(ui, "action", "Basement (Terminal)", "appAct:goBasement")  # over its chat: down to its own Basement
+    settle(ui, {**was, a: (False, True)}, f"the palette's Go to Basement over L1 {a}'s chat: its own Basement")
+    palette_tabs_over(ui, f"l1:{a}:chat")
+    palette_pick(ui, "action", "Basement (Terminal)", "appAct:goBasement")  # L1 down: it stays down, the main Basement stays hidden
+    time.sleep(1)  # the main Basement's ride would land in that time
+    assert floors_seen(ui) == {**was, a: (False, True)}, ("Go to Basement over L1's chat, L1 down, moved another floor", floors_seen(ui))
+    palette_tabs_over(ui, f"l1:{a}:chat")
+    palette_pick(ui, "action", "Greenlight Center", "appAct:goCenter")
+    settle(ui, was, f"the palette's Go to Greenlight Center over L1 {a}'s chat: up to L1 {a}")
+
+
 def chat_pane(ui, a, shots):
     """Issue 455: L1 a's chat pane is the main window's: its left edge, the chat filling the pane (nothing past its right
     wall), the header's style, voice and pop-out knobs, and a chat toggle and pop-out that work, by real clicks."""
@@ -488,6 +540,8 @@ def chat_pane(ui, a, shots):
         r = ui.action("menuItem", text=MENU[key], window=f"l1:{a}:chat")
         assert r["ok"] and r["enabled"], r
         settle(ui, {**was, a: (not down, down)}, f"⌘⇧{key} in L1 {a}'s chat window: its own floors")
+    palette_over_chat(ui, a, was)
+    print(f"ok  ⌘⇧T / ⌘⇧G and the palette over L1 {a}'s popped-out chat: its own Basement's tabs, its own floors")
     assert ui.action("openProjects", window=f"l1:{a}:chat", here=False)["ok"]  # ⌘⇧N from its popped-out chat: L1's own dialog
     wait(lambda: ui.eval(f"l1:{a}", "Boolean(document.querySelector('#pp form'))").get("result"), what=f"Open projects in L1 {a} from its chat window")
     assert not ui.eval("dashboard", "Boolean(document.querySelector('#pp form'))").get("result"), "the main window opened the dialog"
@@ -747,6 +801,7 @@ def main():
         # 5. relaunch: every L1 window back with its projects; one on an unplugged monitor back on a screen
         for wid in extra:
             assert ui.action("close", window=f"l1:{wid}")["ok"]
+        palette_center_fresh_l1(ui)
         keyboard_floors(ui, a)  # last before the relaunch: it makes the app active
         st = l1(ui)
         assert sorted(o["id"] for o in st["others"]) == sorted([a, b, c]) and sorted(x["id"] for x in st["saved"]) == sorted([a, b, c]), st

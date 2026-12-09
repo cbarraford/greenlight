@@ -2395,14 +2395,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             return
         }
-        openPalette(actionsMode: actionsMode, from: NSApp.keyWindow)
+        openPalette(actionsMode: actionsMode, from: uitestKeyWindow ?? NSApp.keyWindow)
     }
 
     func openPalette(actionsMode: Bool, from hostWin: NSWindow?) {
         let anchorWin = (hostWin === palettePanel ? paletteReturnWindow : hostWin) ?? NSApp.keyWindow
         paletteReturnWindow = anchorWin
         let activeTermId = anchorWin.flatMap { w in termWins.first { $0.value === w }?.key }
-        let anchorL1 = l1(of: anchorWin)  // a second Center: its own Basement's tabs (none before its first trip down), as its actions run there
+        let anchorL1 = centerL1(anchorWin)  // a second Center or its popped-out chat: its own Basement's tabs (none before its first trip down), as its actions run there
         let termWeb: WKWebView? = (activeTermId ?? anchorL1?.tid).flatMap { termWins[$0]?.contentView as? WKWebView }
             ?? (anchorL1 == nil && termLoaded ? termWins[0]?.contentView as? WKWebView : nil)
         paletteTermWeb = termWeb
@@ -2546,10 +2546,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             paletteRun(paletteTargetTermWeb(), arg.map { [id, $0] } ?? [id])
         case let .appAction(id):
             switch id {
-            case "goCenter": goUp(from: paletteTermWeb)  // over an extra Basement window: up from it, not the main one's trip
+            case "goCenter":  // up to the second Center it opened over (one that's up stays); else up from that Basement
+                if let l = l1Owning(paletteReturnWindow) { l1Up(l) } else { goUp(from: paletteTermWeb) }
             case "goBasement":  // over a visible Center: its own floor bar's way down (opens the sidebar if on the Pipe, rides on main, a second's to its own)
                 if let c = paletteCenter, c.isVisible, let go = floorGo[ObjectIdentifier(c)]?.1 { go("basement") }
-                else if let l = basementOwner(termId(paletteTermWeb)) { l1Down(l, follow: false) }  // over a second Center's Basement: its sidebar
+                else if let l = l1Owning(paletteReturnWindow) ?? basementOwner(termId(paletteTermWeb)) { l1Down(l, follow: false) }  // its Basement's sidebar, or down from its chat
                 else { floorDown("basement"); down(from: nil) }
             case "toggleChat": toggleChat(in: centerL1(paletteReturnWindow), active: NSApp.isActive)  // the chat of the Center it opened over
             case "toggleLive": live(in: paletteReturnWindow)

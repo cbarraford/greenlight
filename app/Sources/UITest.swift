@@ -661,7 +661,9 @@ final class UITestServer {
             case "paletteState":
                 done(["ok": true, "visible": app.palettePanel?.isVisible == true, "query": app.paletteModel.query,
                       "scope": app.paletteModel.scope.rawValue, "items": app.paletteModel.allItems.map { $0.id },
-                      "selected": app.paletteModel.selectedItem?.item.id ?? "", "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
+                      "selected": app.paletteModel.selectedItem?.item.id ?? "",
+                      "termWindow": app.paletteTermWeb?.window.map { UITestServer.name($0, app) } ?? NSNull(),  // the Basement its tab items are
+                      "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
             case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
                 done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
             case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
