@@ -1,0 +1,409 @@
+import Combine
+import Foundation
+
+// MARK: Settings: repo lifecycles, instructions, memory
+
+/// One lifecycle stage as dash.py's lifecycle-get gives it: a built-in check, or the user's own (done: "signoff" | "label=x" | "check=x").
+struct Stage: Identifiable, Equatable { let id = UUID(); var key: String, req: String, done: String, run = "", owner = "", phase = "" }
+
+/// Injected bridge to the app's live repo-host routing table (avoids hard-coupling RulesStore to the App singleton).
+struct RepoHostSync {
+    var current: () -> [String: RepoHostInfo] = { delegate.repoHosts }
+    var merge: ([String: RepoHostInfo]) -> Void = { delegate.mergeRepoHosts($0) }
+    var update: (String, RepoHostInfo, Bool) -> Void = { delegate.updateRepoHost($0, $1, clearOnChange: $2) }
+    var remove: (String, String?) -> Void = { delegate.removeRepoHost($0, forgePath: $1) }
+}
+
+/// Settings → Repositories / Memory and the chat's instructions: each read and saved with `dash.py task <op> <arg>` where greenlight runs.
+final class RulesStore: ObservableObject {
+    var hostSync: RepoHostSync
+    init(hostSync: RepoHostSync = RepoHostSync()) { self.hostSync = hostSync }
+    @Published var repos = [String]()
+    @Published var repo = ""
+    @Published var stages = [Stage]()
+    @Published var openStages = Set<String>()  // built-in stages whose long requirement is open in Settings
+    @Published var options = [String: String]()
+    @Published var rules = ""
+    @Published var checklist = ""  // the lifecycle's ## Checklist: diff-triggered reliability checks every agent brief carries
+    @Published var intro = ""
+    @Published var source = ""
+    @Published var builtins = [String: String]()
+    var loadedDoc = [String: Any]()  // the parts this page loaded as their base's (tracks_base), as loaded, and that base's kind (src):
+                                     // a save sends them back, so one you never touched keeps following its base (dash.py lifecycle-set)
+    @Published var instructions = ""
+    @Published var chatAllow = [String]()  // the rules Chief's Always allow kept (chat-allow.json, chief_perms)
+    @Published var notes = [(name: String, text: String)]()
+    @Published var note = ""
+    @Published var noteText = ""
+    @Published var projs = [[String: Any]]()  // the Basement's projects (projects.json): Settings › Projects edits them
+    @Published var projNote = ""
+    @Published var review = ""  // your own prompt for repo's kind (review, verify, threads, ci, conflicts); reviewOwn false = the default
+    @Published var reviewDefault = ""
+    @Published var reviewOwn = false
+    @Published var reviewVars = [String]()
+    @Published var promptModel = ""  // the agent and model this kind's button runs on ("" = the default agent); dash.py's prompts/<repo>/agents.json
+    @Published var promptEffort = ""
+    @Published var kind = "review"
+    static let kinds = [("review", "Review"), ("verify", "Verify"), ("threads", "Resolve threads"), ("ci", "Fix CI"), ("conflicts", "Fix conflicts")]
+    @Published var autoKinds = [(kind: String, when: String, gates: [String])]()  // Auto-run: dash.py's AUTO, and this repo's {kind: gate}
+    @Published var autoOn = [String: Int]()
+    @Published var repoHostMode = "server"  // Settings → Repositories: server (default) | mac | auto
+    @Published var repoHostTarget = "server"
+    @Published var repoNeedsMac = false
+    @Published var repoNeedsMacReason = ""
+    @Published var repoHosts = [String: RepoHostInfo]()
+    @Published var status = ""
+    @Published var busy = false
+    @Published var repoPaths = [String: String]()  // repo → its path in orca, under its name in Repositories
+    @Published var repoCheckouts = [String: String]()  // repo → its registered main checkout path on host
+    var localRepoCheckouts = [String: String]()  // repo → its registered main checkout path on this Mac (when host is remote)
+    @Published var adeBackend = "native"
+    // Settings' own UI state: the sidebar's search, the open project and repo tab, the add forms' drafts
+    @Published var q = ""
+    @Published var proj = ""
+    @Published var rtab = "stages"
+    @Published var adding = false
+    @Published var draftRepo = ""
+    @Published var draftProj = ""
+    @Published var draftDir = ""
+    // Settings → Import (#195): which ADEs are on the host, the ones picked, folders to scan, and the last preview
+    @Published var importFound = [String: Bool]()
+    @Published var importOn = Set<String>()
+    var importTouched = false  // the user picked sources: a later detect keeps their picks (minus any gone)
+    @Published var importPaths = ""
+    @Published var importPlan: [String: Any]?
+    @Published var importDone = ""
+    static let importSources = [("orca", "Orca"), ("t3", "T3 Code"), ("cmux", "cmux"), ("herdr", "herdr")]
+    var loaded = false
+    private var pending = 0
+    private var hostSeqByRepo = [String: Int]()
+
+    private func nextHostSeq(for r: String) -> Int {
+        let s = (hostSeqByRepo[r] ?? 0) + 1
+        hostSeqByRepo[r] = s
+        return s
+    }
+
+    /// Settings → Import: the ADEs dash.py finds on the host, each picked by default.
+    func importDetect() {
+        status = ""
+        call("import-detect", "-") { j in
+            self.importFound = (j["sources"] as? [String: Bool]) ?? [:]
+            let found = Set(Self.importSources.map(\.0).filter { self.importFound[$0] == true })
+            let on = self.importTouched ? self.importOn.intersection(found) : found
+            if on != self.importOn { self.importOn = on; self.importPlan = nil }  // Import imports only what was previewed
+        }
+    }
+    /// Preview (apply false: changes nothing) or import what's picked; the answer is the plan either way.
+    /// The request for what the pane has picked: the sources on, and the folders typed.
+    var importBody: String {
+        let paths = importPaths.split(whereSeparator: { $0 == "," || $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let from = Self.importSources.map(\.0).filter(importOn.contains) + (paths.isEmpty ? [] : ["folder"])
+        return (try? JSONSerialization.data(withJSONObject: ["from": from, "paths": paths], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
+    func importRun(apply: Bool) {
+        let body = importBody
+        importDone = ""; status = ""
+        call(apply ? "import-apply" : "import-preview", "-", body) { j in
+            // a preview answered after the picks changed is for something else: Import must only follow its own preview
+            if !apply && body != self.importBody { return }
+            self.importPlan = j
+            let n = (j["repos"] as? [Any])?.count ?? 0, g = (j["goals"] as? [String: Any])?.count ?? 0
+            if apply {  // the preview goes; a source that failed during the import itself still says so
+                let srcs = (j["sources"] as? [String: Any]) ?? [:]
+                let failed = srcs.compactMap { k, v in k != "folder" && (v as? [String: Any])?["error"] != nil ? k : nil }.sorted()
+                let folder = (srcs["folder"] as? [String: Any])?["error"] as? String
+                self.importDone = "Imported \(n) repo\(n == 1 ? "" : "s") and \(g) goal\(g == 1 ? "" : "s")."
+                    + (failed.isEmpty ? "" : " Couldn't read \(failed.joined(separator: ", ")): run it again once \(failed.count == 1 ? "it's" : "they're") up.")
+                    + (folder.map { " Skipped \($0.contains("; ") ? "folders" : "a folder"): \($0)." } ?? "")
+                self.importPlan = nil
+            }
+        }
+    }
+
+    func call(_ op: String, _ arg: String, _ stdin: String = "", onError: (() -> Void)? = nil, _ done: @escaping ([String: Any]) -> Void) {
+        pending += 1; busy = true
+        var out = ""
+        ssh("\(py)/dash.py task \(shellQuote(op)) \(shellQuote(arg))", stdin: stdin, onLine: { out += $0 }, onExit: { [weak self] code in
+            guard let self else { return }
+            self.pending = max(0, self.pending - 1); self.busy = self.pending > 0
+            let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any] ?? ["error": noAnswer(host, code)]
+            if let e = j["error"] as? String { self.status = e; onError?() } else { done(j) }
+        })
+    }
+    private func addRepos(_ payload: [String: Any], local: Bool = false) {
+        let list = (payload["repos"] as? [[String: Any]]) ?? []
+        var names = [String]()
+        for item in list {
+            let path = item["path"] as? String ?? ""
+            let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? path.split(separator: "/").last.map(String.init)
+            guard let n = name, !n.isEmpty else { continue }
+            if !path.isEmpty && repoPaths[n] == nil { repoPaths[n] = path }
+            if let checkout = item["checkout"] as? String, !checkout.isEmpty {
+                if local { if localRepoCheckouts[n] == nil { localRepoCheckouts[n] = checkout } }
+                else if repoCheckouts[n] == nil { repoCheckouts[n] = checkout }
+            }
+            names.append(n)
+        }
+        for checkout in (payload["registered"] as? [String]) ?? [] where !checkout.isEmpty {
+            guard let n = checkout.split(separator: "/").last.map(String.init), !n.isEmpty else { continue }
+            if local { if localRepoCheckouts[n] == nil { localRepoCheckouts[n] = checkout } }
+            else if repoCheckouts[n] == nil { repoCheckouts[n] = checkout }
+            names.append(n)
+        }
+        if !local, let ade = payload["ade"] as? String, !ade.isEmpty { adeBackend = ade }
+        repos = Array(Set(repos + names + (repo.isEmpty ? [] : [repo]))).sorted()
+        if repo.isEmpty, let r = repos.first { pick(r) }
+    }
+    private func removePayload(forgePath: String?, checkout: String?) -> String {
+        var obj = [String: String]()
+        if let fp = forgePath, !fp.isEmpty { obj["path"] = fp }
+        if let co = checkout, !co.isEmpty { obj["checkout"] = co }
+        guard !obj.isEmpty, let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
+              let s = String(data: d, encoding: .utf8) else { return "{}" }
+        return s
+    }
+    func removeRepo(_ r: String, done: @escaping (String) -> Void) {
+        guard !r.isEmpty else { return }
+        let forge = repoPaths[r]
+        let primaryBody = removePayload(forgePath: forge, checkout: repoCheckouts[r])
+        let localBody = removePayload(forgePath: forge, checkout: localRepoCheckouts[r])
+        status = ""; projNote = ""
+        call("repo-remove", r, primaryBody, onError: { [weak self] in
+            guard let self else { return }
+            self.projNote = self.status
+        }) { [weak self] j in
+            guard let self else { return }
+            if !isLocalHost(host) && !uitest && !selftest {
+                ssh("\(pyCmd(on: "local"))/dash.py task repo-remove \(shellQuote(r))", on: "local", stdin: localBody)
+            }
+            let aliases = Set([r] + self.repoPaths.filter { $0.value == r }.map(\.key))
+            self.repos.removeAll { aliases.contains($0) }
+            for k in aliases {
+                self.repoPaths.removeValue(forKey: k)
+                self.repoCheckouts.removeValue(forKey: k)
+                self.localRepoCheckouts.removeValue(forKey: k)
+                self.repoHosts.removeValue(forKey: k)
+            }
+            if let fp = forge { self.repoHosts.removeValue(forKey: fp) }
+            self.hostSync.remove(r, forge)
+            if aliases.contains(self.repo) {
+                self.repo = ""; self.stages = []; self.options = [:]; self.rules = ""; self.checklist = ""
+                self.intro = ""; self.source = ""; self.autoOn = [:]; self.review = ""; self.reviewOwn = false; self.promptModel = ""; self.promptEffort = ""
+            }
+            let note = j["note"] as? String ?? ""
+            self.status = note.isEmpty ? "Removed \(r)." : note
+            done(note)
+        }
+    }
+    func load() {
+        if loaded { return }
+        loaded = true
+        repoHosts = hostSync.current()
+        call("repos", "-") { self.addRepos($0) }
+        call("repo-hosts", "-") { j in
+            let parsed = parseRepoHosts(j["hosts"])
+            if !parsed.isEmpty {
+                self.repoHosts = mergeRepoHostMaps(self.repoHosts, parsed)
+                self.hostSync.merge(parsed)
+            }
+        }
+        if !isLocalHost(host) && !uitest && !selftest {
+            var rOut = "", hOut = ""
+            ssh("\(pyCmd(on: "local"))/dash.py task repos -", on: "local", onLine: { rOut += $0 }, onExit: { [weak self] code in
+                guard code == 0, let j = (try? JSONSerialization.jsonObject(with: Data(rOut.utf8))) as? [String: Any] else { return }
+                self?.addRepos(j, local: true)
+            })
+            ssh("\(pyCmd(on: "local"))/dash.py task repo-hosts -", on: "local", onLine: { hOut += $0 }, onExit: { [weak self] code in
+                guard code == 0, let self, let j = (try? JSONSerialization.jsonObject(with: Data(hOut.utf8))) as? [String: Any] else { return }
+                let parsed = parseRepoHosts(j["hosts"])
+                guard !parsed.isEmpty else { return }
+                // Keep server mode if already known; inherit local Mac-only repos and local needs_mac detection
+                var combined = self.repoHosts
+                for (k, v) in parsed {
+                    if let ex = combined[k] {
+                        let needs = ex.needsMac || v.needsMac
+                        let reason = !ex.reason.isEmpty ? ex.reason : v.reason
+                        let target = (ex.mode == "mac" || (ex.mode == "auto" && needs)) ? "mac" : "server"
+                        combined[k] = RepoHostInfo(mode: ex.mode, target: target, needsMac: needs, reason: reason)
+                    } else {
+                        combined[k] = v
+                    }
+                }
+                self.repoHosts = combined
+                self.hostSync.merge(combined)
+            })
+        }
+        call("instructions-get", "-") { self.instructions = $0["text"] as? String ?? "" }
+        call("chat-allow-list", "-") { self.chatAllow = $0["rules"] as? [String] ?? [] }
+        call("memory-list", "-") { self.gotNotes($0) }
+    }
+    func pick(_ r: String) {
+        repo = r; status = ""; if !repos.contains(r) { repos = (repos + [r]).sorted() }
+        let seq = nextHostSeq(for: r)
+        if let cached = lookupRepoHost(r, in: repoHosts) ?? lookupRepoHost(r, in: hostSync.current()) {
+            repoHostMode = cached.mode; repoHostTarget = cached.target
+            repoNeedsMac = cached.needsMac; repoNeedsMacReason = cached.reason
+        } else {
+            repoHostMode = "server"; repoHostTarget = "server"; repoNeedsMac = false; repoNeedsMacReason = ""
+        }
+        call("lifecycle-get", r) { [weak self] j in
+            guard let self, self.repo == r else { return }
+            self.got(j, for: r, clearOnChange: false, applyHost: self.hostSeqByRepo[r] == seq)
+        }
+        getPrompt()
+        call("autorun-get", r) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
+    }
+    func applyHostInfo(_ raw: [String: Any]?, for r: String, clearOnChange: Bool) {
+        let localKnown = lookupRepoHost(r, in: hostSync.current())
+        let optHost = (repo == r ? options["host"] : nil) ?? (raw?["options"] as? [String: String])?["host"]
+        let m = (raw?["mode"] as? String ?? optHost ?? "server").lowercased()
+        let mode = ["server", "mac", "auto"].contains(m) ? m : "server"
+        let needs = (raw?["needs_mac"] as? Bool ?? false) || (localKnown?.needsMac ?? false)
+        let reason = !(raw?["reason"] as? String ?? "").isEmpty ? (raw?["reason"] as? String ?? "") : (localKnown?.reason ?? "")
+        let target = (mode == "mac" || (mode == "auto" && needs)) ? "mac" : "server"
+        let info = RepoHostInfo(mode: mode, target: target, needsMac: needs, reason: reason)
+        repoHosts = setRepoHostInMap(repoHosts, repo: r, info: info)
+        if repo == r {
+            repoHostMode = info.mode; repoHostTarget = info.target
+            repoNeedsMac = info.needsMac; repoNeedsMacReason = info.reason
+        }
+        hostSync.update(r, info, clearOnChange)
+    }
+    func setHost(_ mode: String) {
+        guard ["server", "mac", "auto"].contains(mode), !repo.isEmpty else { return }
+        let r = repo, prevMode = repoHostMode, prevTarget = repoHostTarget, prevOpt = options["host"]
+        let seq = nextHostSeq(for: r)
+        repoHostMode = mode
+        let needs = repoNeedsMac || (lookupRepoHost(r, in: hostSync.current())?.needsMac ?? false)
+        repoHostTarget = (mode == "mac" || (mode == "auto" && needs)) ? "mac" : "server"
+        if mode == "server" { options["host"] = nil } else { options["host"] = mode }
+        call("host-set", r, mode, onError: { [weak self] in
+            guard let self, self.repo == r, self.hostSeqByRepo[r] == seq else { return }
+            self.repoHostMode = prevMode; self.repoHostTarget = prevTarget; self.options["host"] = prevOpt
+        }) { [weak self] j in
+            guard let self else { return }
+            if !isLocalHost(host) && !uitest && !selftest {
+                ssh("\(pyCmd(on: "local"))/dash.py task host-set \(shellQuote(r))", on: "local", stdin: mode)
+            }
+            guard self.hostSeqByRepo[r] == seq else { return }
+            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = nil }  // yours now
+            if let src = j["source"] as? String, self.repo == r { self.source = src }
+            self.applyHostInfo(j, for: r, clearOnChange: true)
+        }
+    }
+    func gotAuto(_ j: [String: Any]) {
+        autoKinds = (j["kinds"] as? [[String: Any]] ?? []).map { (kind: $0["kind"] as? String ?? "", when: $0["when"] as? String ?? "", gates: $0["gates"] as? [String] ?? []) }
+        autoOn = j["on"] as? [String: Int] ?? [:]
+    }
+    func setAuto(_ k: String, _ gate: Int?) {  // saved at once; nil = off
+        let r = repo
+        autoOn[k] = gate
+        if gate != nil { ud.set(true, forKey: "autorun") }  // the app keeps the Basement's page loaded and its workspaces fresh from now on
+        let s = String(decoding: (try? JSONSerialization.data(withJSONObject: autoOn)) ?? Data(), as: UTF8.self)
+        call("autorun-set", r, s) { [weak self] j in if self?.repo == r { self?.gotAuto(j) } }
+    }
+    func getPrompt() {
+        let r = repo
+        call("prompt-get", "\(r)/\(kind)") { [weak self] j in if self?.repo == r { self?.gotReview(j) } }
+    }
+    func gotReview(_ j: [String: Any]) {
+        guard j["kind"] as? String == kind else { return }  // an answer for the tab you just left
+        review = j["text"] as? String ?? ""; reviewDefault = j["default"] as? String ?? ""; reviewOwn = j["own"] as? Bool ?? false
+        reviewVars = (j["vars"] as? [String] ?? []).map { "{\($0)}" } + ["{default}"]
+        promptModel = j["model"] as? String ?? ""; promptEffort = j["effort"] as? String ?? ""
+    }
+    func saveReview() {  // empty or Default: back to the default (dash.py deletes yours)
+        let r = repo, k = kind, text = review, model = promptModel
+        let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
+        let savePrompt: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.call("prompt-set", "\(r)/\(k)", own ? text : "") { [weak self] j in
+                guard let self, self.repo == r else { return }
+                self.gotReview(j)
+                if self.kind == k { self.status = own ? "Saved the prompt." : "Using the default prompt." }
+            }
+        }
+        call("prompt-agent-set", "\(r)/\(k)", pick, onError: { [weak self] in
+            guard let self else { return }
+            if model.isEmpty { savePrompt(); return }  // Default on an older host (no op): the prompt still saves
+            if self.repo == r && self.kind == k { self.status = "Couldn't save the agent: \(self.status)." }
+        }) { _ in savePrompt() }
+    }
+    func got(_ j: [String: Any], for targetRepo: String? = nil, clearOnChange: Bool = false, applyHost: Bool = true) {
+        let r = targetRepo ?? repo
+        let keptHostOpt = options["host"]
+        if repo == r {
+            stages = ((j["stages"] as? [[String: String]]) ?? []).map {
+                Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "")
+            }
+            let served = j["options"] as? [String: String] ?? [:]
+            var newOpts = served
+            if !applyHost { newOpts["host"] = keptHostOpt }
+            options = newOpts
+            rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
+            intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
+            builtins = j["builtins"] as? [String: String] ?? [:]
+            let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
+            var shown = lifecycleDoc()
+            shown["options"] = served  // the host's, not a host pick in flight
+            loadedDoc = shown.filter { tracks.contains($0.key) }
+            loadedDoc["src"] = j["tracks_src"] as? String  // their base's kind: a save treats them as unsent only while it's the same kind
+        }
+        if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
+    }
+    func save() {
+        for s in stages where builtins[s.key] == nil {
+            if s.done.hasPrefix("label="), s.done.dropFirst(6).trimmingCharacters(in: .whitespaces).isEmpty {
+                status = "Enter a label name for stage \(s.key)."; return
+            }
+            if s.done.hasPrefix("check="), s.done.dropFirst(6).trimmingCharacters(in: .whitespaces).isEmpty {
+                status = "Enter a CI check name for stage \(s.key)."; return
+            }
+        }
+        for (k, v) in options where v.contains("`") || v.contains("\n") || v.contains("\r") {
+            status = "Option \(k) can't contain backticks or newlines."; return
+        }
+        let r = repo
+        var doc = lifecycleDoc()
+        doc["loaded"] = loadedDoc
+        let s = String(decoding: (try? JSONSerialization.data(withJSONObject: doc)) ?? Data(), as: UTF8.self)
+        let seq = nextHostSeq(for: r)
+        call("lifecycle-set", r, s) { [weak self] j in
+            guard let self else { return }
+            if !isLocalHost(host) && !uitest && !selftest {
+                ssh("\(pyCmd(on: "local"))/dash.py task lifecycle-set \(shellQuote(r))", on: "local", stdin: s)
+            }
+            self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
+            if self.repo == r { self.status = "Saved." }
+        }
+    }
+    /// The page's lifecycle as lifecycle-set takes it.
+    func lifecycleDoc() -> [String: Any] {
+        ["stages": stages.map { ["key": $0.key, "req": $0.req, "done": $0.done, "run": $0.run, "owner": $0.owner, "phase": $0.phase] },
+         "options": options, "rules": rules, "checklist": checklist, "intro": intro]
+    }
+    func reset() {
+        let r = repo
+        let seq = nextHostSeq(for: r)
+        call("lifecycle-reset", r) { [weak self] j in
+            guard let self else { return }
+            if !isLocalHost(host) && !uitest && !selftest {
+                ssh("\(pyCmd(on: "local"))/dash.py task lifecycle-reset \(shellQuote(r))", on: "local")
+            }
+            self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
+            if self.repo == r { self.status = "Back to the \(self.source) lifecycle." }
+        }
+    }
+    func removeChatAllow(_ rule: String) { call("chat-allow-rm", rule) { self.chatAllow = $0["rules"] as? [String] ?? [] } }
+    func saveInstructions() { call("instructions-set", "-", instructions) { self.instructions = $0["text"] as? String ?? ""; self.status = "Saved." } }
+    func gotNotes(_ j: [String: Any]) {
+        notes = ((j["notes"] as? [[String: String]]) ?? []).map { (name: $0["name"] ?? "", text: $0["text"] ?? "") }
+        if !notes.contains(where: { $0.name == note }) { note = ""; noteText = "" }
+    }
+    func saveNote() { call("memory-set", note, noteText) { self.gotNotes($0); self.status = "Saved \(self.note)." } }
+    func deleteNote() { let n = note; call("memory-delete", n) { self.gotNotes($0); self.status = "Deleted \(n)." } }
+}
+

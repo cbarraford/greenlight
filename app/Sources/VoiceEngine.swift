@@ -30,7 +30,7 @@ final class Voice: NSObject, ObservableObject {
             if stageWebLoaded {
                 stageWeb.appearance = stageAppearance
                 if stageNav?.ready == true { stageWeb.evaluateJavaScript(look.vars) }  // safety-ok: hardcoded Theme look.vars
-                else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + look.vars }
+                else { stageNav?.appendStyle(look.vars) }
             }
             core?.canvas.retheme()  // typed chat's canvas wears the look too (#208)
         }
@@ -45,11 +45,11 @@ final class Voice: NSObject, ObservableObject {
             ud.set(thinkingMotion, forKey: "thinkingMotion")
             spread(\.thinkingMotion)  // Settings sets the main chat's: every window's stage
             // While the page loads, the queued call still carries the old value: correct it there.
-            if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + motionVars }  // safety-ok: a hardcoded on/off
+            if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else { stageNav?.appendStyle(motionVars) }  // safety-ok: a hardcoded on/off
             core?.canvas.retheme()  // the chat canvas too (#208)
         }
     }
-    var stageQueued: String? { stageNav?.queued }  // the call waiting for the stage page to load (VoiceTests)
+    var stageQueued: String? { stageNav?.queuedSummary }  // the call waiting for the stage page to load (VoiceTests)
     /// The stage's side of thinkingMotion: data-motion on its root, which it reads as each wait begins (and mid-thought).
     /// Its visual first (one of ThinkingVisual's fixed ids), so a call still ends on the motion setting.
     var motionVars: String { "document.documentElement.dataset.visual = '\(thinkingVisual.rawValue)'; " + (thinkingMotion ? "document.documentElement.dataset.motion = 'on';" : "document.documentElement.dataset.motion = 'off';") }
@@ -59,7 +59,7 @@ final class Voice: NSObject, ObservableObject {
         didSet {
             ud.set(thinkingVisual.rawValue, forKey: "thinkingVisual")
             spread(\.thinkingVisual)
-            if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + motionVars }  // safety-ok: fixed enum ids
+            if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else { stageNav?.appendStyle(motionVars) }  // safety-ok: fixed enum ids
             core?.canvas.retheme()
         }
     }
@@ -140,15 +140,49 @@ final class Voice: NSObject, ObservableObject {
     }()
 
     final class StageNav: NSObject, WKNavigationDelegate, WKUIDelegate {  // the chat's canvas (#208) uses it too
+        enum QueuedOp {
+            case call(theme: String, fn: String, args: [Any])
+            case style(String)
+        }
         let stageURL: URL?
-        var ready = false, queued: String?, flushedQueue = false
+        var ready = false, queued = [QueuedOp](), flushedQueue = false
         init(_ u: URL?) { stageURL = u }
+        func appendStyle(_ js: String) {
+            if !queued.isEmpty { queued.append(.style(js)) }
+        }
+        var queuedSummary: String? {
+            guard !queued.isEmpty else { return nil }
+            return queued.map { op in
+                switch op {
+                case .call(let theme, let fn, let args):
+                    let a = (try? JSONSerialization.data(withJSONObject: args)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+                    return "\(theme); \(fn)(...\(a))"
+                case .style(let s):
+                    return s
+                }
+            }.joined(separator: ";\n")
+        }
         var loaded: (() -> Void)?  // a fresh page (the first, or one WebKit reloaded) has none of what was sent to the last
         func webView(_ w: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { ready = false }
         func webView(_ w: WKWebView, didFinish navigation: WKNavigation!) {
             ready = true
-            flushedQueue = queued != nil
-            if let q = queued { queued = nil; w.evaluateJavaScript(q) }  // safety-ok: queued only by Voice.js() with JSONSerialization args
+            flushedQueue = !queued.isEmpty
+            if !queued.isEmpty {
+                let items = queued; queued = []
+                var lastTheme = ""
+                for item in items {
+                    switch item {
+                    case .call(let theme, let fn, let args):
+                        if theme != lastTheme {
+                            w.evaluateJavaScript(theme)  // safety-ok: app-generated theme CSS variable statements only
+                            lastTheme = theme
+                        }
+                        w.callJS(fn, args)
+                    case .style(let css):
+                        w.evaluateJavaScript(css)  // safety-ok: app-generated look/motion variable statement only
+                    }
+                }
+            }
             loaded?()
             flushedQueue = false
         }
@@ -173,28 +207,23 @@ final class Voice: NSObject, ObservableObject {
     var loadedStageWeb: WKWebView? { stageWebLoaded ? stageWeb : nil }
     lazy var stageWeb: WKWebView = {  // no message handlers: nothing on the stage can reach the app
         stageWebLoaded = true
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
-        UITestServer.installErrorCollector(cfg)
         let u = page("stage")
         let nav = StageNav(u); stageNav = nav
         nav.option = { [weak self] i in self?.pickOption(i) }
         nav.ws = { [weak self] a, i in guard let self, self.on else { return }; self.core?.stageAct(a, self.targets.name(i)) }
         nav.loaded = { [weak self] in guard let self else { return }; if self.stageNav?.flushedQueue != true { self.targets = StageTargets() }; self.targetsSent = nil; self.refsSent = nil; if let c = self.core { self.refs(c.pucks) }; if self.on { self.pushVoiceFX(force: true) } }  // the chips and reactive state again (#208)
-        let v = WKWebView(frame: .zero, configuration: cfg)
-        v.navigationDelegate = nav; v.uiDelegate = nav
-        v.setValue(false, forKey: "drawsBackground")
-        v.appearance = stageAppearance  // Phosphor's dark, else the window's
-        if let u { v.loadFileURL(u, allowingReadAccessTo: u) }
-        return v
+        return StageWebViewFactory.make(url: u, nav: nav, appearance: stageAppearance)
     }()
     func js(_ f: String, _ args: [Any]) {
-        guard JSONSerialization.isValidJSONObject(args),
-              let d = try? JSONSerialization.data(withJSONObject: args), let a = String(data: d, encoding: .utf8) else { return }
-        let code = "(s => { \(delegate.themeVars()) \(look.vars) \(motionVars) })(document.documentElement.style); \(f)(...\(a))"
+        guard JSONSerialization.isValidJSONObject(args) else { return }
+        let theme = stageThemeScript(themeVars: delegate.themeVars(), look: look, motionVars: motionVars)
         _ = stageWeb
-        if stageNav?.ready == true { stageWeb.evaluateJavaScript(code) }  // safety-ok: JSONSerialization args + hardcoded look.vars
-        else { stageNav?.queued = (stageNav?.queued).map { $0 + ";\n" + code } ?? code }  // every call waits for the page, in order: the MR chips' map too (#208)
+        if stageNav?.ready == true {
+            stageWeb.evaluateJavaScript(theme)  // safety-ok: app-generated theme CSS variable statements only
+            stageWeb.callJS(f, args)
+        } else {
+            stageNav?.queued.append(.call(theme: theme, fn: f, args: args))  // every call waits for the page, in order: the MR chips' map too (#208)
+        }
     }
     /// A draw on the stage, and its `stage` event (#208): which draw, who asked for it (chief, dwim, app), the card's kind
     /// and when in the turn it landed. `mark` is the turn as it was asked for, for a draw that lands later. Tokens and numbers only.
@@ -1172,825 +1201,6 @@ let voiceClaim = Notification.Name("dev.greenlight.voice.claim")
 /// that starts two apps leaves exactly one on.
 func voiceYields(mine: (at: Double, pid: Int), theirs: (at: Double, pid: Int)) -> Bool { theirs.pid != mine.pid && (theirs.at, theirs.pid) > (mine.at, mine.pid) }
 
-/// Output format for `mainMixerNode -> outputNode` under voice processing: matches `inputRate` while preserving the output
-/// channel count/layout, so AUVoiceProcessor doesn't fail with -10875 on mixed-rate devices (e.g. 48 kHz mic + 44.1 kHz headphones).
-func matchedVoiceOutputFormat(inputRate: Double, outputFormat: AVAudioFormat) -> AVAudioFormat? {
-    guard inputRate > 0, outputFormat.channelCount > 0 else { return nil }
-    if outputFormat.channelCount <= 2 {
-        return AVAudioFormat(standardFormatWithSampleRate: inputRate, channels: outputFormat.channelCount)
-    }
-    if let layout = outputFormat.channelLayout {
-        return AVAudioFormat(standardFormatWithSampleRate: inputRate, channelLayout: layout)
-    }
-    return AVAudioFormat(standardFormatWithSampleRate: inputRate, channels: 2)
-}
-
-/// A voice better than AVSpeechSynthesizer: Kokoro on this Mac (app/kokoro.py under uv) or ElevenLabs Flash.
-/// pcm() blocks, on q; nil means Apple's voice says that line (not ready yet, no key, a failure).
-final class Speech {
-    static let shared = Speech()
-    static let kinds = [("apple", "Apple"), ("kokoro", "Kokoro (on this Mac)"), ("eleven", "ElevenLabs Flash"), ("live", "OpenAI GPT-Live 1.1"), ("gemini", "Google Gemini 4 Live")]
-    init() { Speech.switchToLive(ud) }
-    static let kokoroVoices = ["af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "am_michael", "am_fenrir", "am_puck", "bf_emma", "bm_george", "bm_fable"]
-    let q = DispatchQueue(label: "speech"), fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: true)!
-    var kind: String { ud.string(forKey: "speech") ?? "apple" }
-    var kokoroVoice: String { ud.string(forKey: "kokoroVoice") ?? "af_heart" }
-    var elevenVoice: String { ud.string(forKey: "elevenVoice").flatMap { $0.isEmpty ? nil : $0 } ?? "EXAVITQu4vr4xnSDxMaL" }  // "Sarah", a premade voice
-    var proc: Process?, kin: FileHandle?, kout: FileHandle?
-    var ready = false  // Kokoro has loaded (the first start installs ~1 GB through uv)
-    var status = ""  // why the last line wasn't in the chosen voice, "" when it was; set on q
-    /// A failure that won't fix itself (no key, the key refused, no such voice, no credits): later lines skip ElevenLabs,
-    /// instead of each waiting on the same error, until warm() (voice mode starting, a new key, voice or engine).
-    var stuck: String?
-
-    func pcm(_ text: String) -> AVAudioPCMBuffer? { data(text).flatMap(buffer) }
-    func data(_ text: String) -> Data? {
-        switch kind {
-        case "kokoro": if ready { return kokoro(text) }; if status.isEmpty { status = "Kokoro is still loading" }; return nil
-        case "eleven": return eleven(text)
-        case "live", "gemini": status = "\(LiveAPI.of(kind)!.name) starts with voice mode: turn voice mode off and on"; return nil  // picked mid-conversation
-        default: return nil
-        }
-    }
-    func buffer(_ d: Data) -> AVAudioPCMBuffer? {
-        guard d.count > 1, let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(d.count / 2)) else { return nil }
-        b.frameLength = b.frameCapacity
-        d.withUnsafeBytes { _ = memcpy(b.int16ChannelData![0], $0.baseAddress!, Int(b.frameLength) * 2) }
-        return b
-    }
-
-    func eleven(_ text: String) -> Data? {
-        if let stuck { status = stuck; return nil }
-        let fail = { (why: String, hard: Bool) -> Data? in
-            NSLog("ElevenLabs: %@", why)
-            self.status = why; if hard { self.stuck = why }
-            return nil
-        }
-        guard let key = keychain("elevenlabs"), !key.isEmpty else {
-            return fail("No ElevenLabs key, or the Keychain didn't let Greenlight read it: Set key… again", true)
-        }
-        let id = elevenVoice.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-        guard var u = URLComponents(string: "https://api.elevenlabs.io/v1/text-to-speech/\(id)") else { return fail("ElevenLabs voice ID “\(elevenVoice)” isn't valid", true) }
-        u.queryItems = [URLQueryItem(name: "output_format", value: "pcm_24000")]
-        var r = URLRequest(url: u.url!, timeoutInterval: 10)
-        r.httpMethod = "POST"
-        r.setValue(key, forHTTPHeaderField: "xi-api-key")
-        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "model_id": "eleven_flash_v2_5"])
-        var got: Data?, code = 0, body: Data?, err: Error?
-        let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: r) { d, resp, e in
-            code = (resp as? HTTPURLResponse)?.statusCode ?? 0; body = d; err = e
-            if code == 200, let d, d.count > 1 { got = d }
-            sem.signal()
-        }.resume()
-        sem.wait()
-        if got != nil { status = ""; return got }
-        let (why, hard) = Speech.elevenWhy(code, body, err, voice: elevenVoice)
-        return fail(why, hard)
-    }
-    /// ElevenLabs' failure in words, and whether it is hard (retrying the next line would only fail again).
-    static func elevenWhy(_ code: Int, _ body: Data?, _ err: Error?, voice: String) -> (String, Bool) {
-        if let e = err as? URLError {
-            return (e.code == .timedOut ? "ElevenLabs didn't answer in time" : "Can't reach ElevenLabs (\(e.localizedDescription)); a firewall like Little Snitch may be blocking api.elevenlabs.io", false)
-        }
-        let j = body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let detail = j?["detail"] as? [String: Any]
-        let said = ((detail?["message"] as? String) ?? (j?["detail"] as? String) ?? body.flatMap { String(data: $0, encoding: .utf8) } ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)
-        let tail = said.isEmpty ? "" : ": \(said)"
-        switch code {
-        case 401: return ("ElevenLabs refused the key (401\(tail))", true)
-        case 402: return ("ElevenLabs needs a paid plan or more credits (402\(tail))", true)
-        case 404: return ("ElevenLabs has no voice “\(voice)” (404\(tail))", true)
-        case 429: return ("ElevenLabs is busy or over its rate limit (429\(tail))", false)
-        case 200: return ("ElevenLabs sent no audio", false)
-        case 0: return ("ElevenLabs didn't answer", false)
-        default: return ("ElevenLabs failed (\(code)\(tail))", code >= 400 && code < 500)
-        }
-    }
-
-    /// Settings' Test: one line in the chosen voice, played now (voice mode needn't be on). done(nil) when it played, else why.
-    var tester: AVAudioPlayer?
-    func test(_ line: String, _ done: @escaping (String?) -> Void) {
-        q.async {
-            self.stuck = nil; self.status = ""
-            let d = self.data(line), errStatus = self.status
-            DispatchQueue.main.async {
-                guard let d else { return done(errStatus.isEmpty ? "No audio" : errStatus) }
-                self.tester = try? AVAudioPlayer(data: wav(d, rate: 24000))
-                if AudioPick.output.connected != nil { self.tester?.currentDevice = AudioPick.output.uid }  // Settings' speakers, while connected
-                done(self.tester?.play() == true ? nil : "Got audio but couldn't play it")
-            }
-        }
-    }
-
-    private func readExact(_ fh: FileHandle, count: Int) throws -> Data {
-        var out = Data()
-        out.reserveCapacity(count)
-        while out.count < count {
-            guard let chunk = try fh.read(upToCount: count - out.count), !chunk.isEmpty else {
-                throw CocoaError(.fileReadUnknown)
-            }
-            out.append(chunk)
-        }
-        return out
-    }
-
-    private func kokoroRead(_ text: String, kin: FileHandle, kout: FileHandle, voice: String) throws -> Data? {
-        guard let line = try? JSONSerialization.data(withJSONObject: ["text": text, "voice": voice]) else { return nil }
-        try kin.write(contentsOf: line + Data("\n".utf8))
-        let n = try readExact(kout, count: 4)
-        let len = n.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
-        guard len <= 32 << 20 else { throw CocoaError(.fileReadUnknown) }
-        return len == 0 ? nil : try readExact(kout, count: len)
-    }
-
-    func kokoro(_ text: String) -> Data? {
-        guard let kin, let kout else { return nil }
-        let p = proc
-        do {
-            return try kokoroRead(text, kin: kin, kout: kout, voice: kokoroVoice)
-        } catch {  // it died: restart it once it had been working (a failed start stays failed, no respawn loop)
-            let was = ready
-            if proc === p { ready = false; status = was ? "Kokoro stopped, restarting" : "Kokoro didn't start"; proc?.terminate(); proc = nil; self.kin = nil; self.kout = nil }
-            if was { warm() }
-            return nil
-        }
-    }
-
-    /// Start Kokoro if it's the voice (at launch, on picking it, and as voice mode starts); a warm-up line loads the model before the first real one.
-    /// It also clears a stuck ElevenLabs failure: you may have fixed it (a new key, voice ID or plan).
-    func warm() {
-        q.async {
-            if self.stuck != nil { self.stuck = nil; self.status = "" }
-            let k = self.kind
-            if let a = LiveAPI.of(k) { _ = a.key(); return }
-            if k == "eleven" { _ = keychain("elevenlabs"); return }  // any Keychain prompt at launch, not with the first line
-            guard k == "kokoro", self.proc == nil else { return }
-            let uv = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv", NSHomeDirectory() + "/.local/bin/uv"].first { FileManager.default.isExecutableFile(atPath: $0) }
-            guard let uv, let script = Bundle.main.path(forResource: "kokoro", ofType: "py") else { self.status = "Kokoro needs uv (brew install uv)"; return }
-            let p = Process(), i = Pipe(), o = Pipe()
-            p.executableURL = URL(fileURLWithPath: uv)
-            p.arguments = ["run", "-q", script]
-            p.standardInput = i; p.standardOutput = o
-            let log = NSHomeDirectory() + "/Library/Logs/Greenlight-kokoro.log"
-            FileManager.default.createFile(atPath: log, contents: nil)
-            p.standardError = FileHandle(forWritingAtPath: log)
-            self.status = "Kokoro is loading (the first time downloads about 1 GB)"
-            do { try p.run() } catch { self.status = "Kokoro: \(error.localizedDescription)"; return }
-            let wIn = i.fileHandleForWriting, wOut = o.fileHandleForReading, v = self.kokoroVoice
-            self.proc = p; self.kin = wIn; self.kout = wOut
-            DispatchQueue.global().async {
-                let ok = (try? self.kokoroRead("Ready.", kin: wIn, kout: wOut, voice: v)) != nil
-                self.q.async {
-                    guard self.proc === p else { return }
-                    self.ready = ok
-                    self.status = ok ? "" : "Kokoro didn't start"
-                    if !ok { self.proc?.terminate(); self.proc = nil; self.kin = nil; self.kout = nil }
-                }
-            }
-        }
-    }
-    func stop() {
-        q.async { self.proc?.terminate(); self.proc = nil; self.kin = nil; self.kout = nil; self.ready = false }
-    }
-
-    /// Once, ElevenLabs users move to GPT-Live (what they asked for); picking ElevenLabs again afterwards sticks.
-    static func switchToLive(_ d: UserDefaults) {
-        guard !d.bool(forKey: "liveSwitched") else { return }
-        if d.string(forKey: "speech") == "eleven" { d.set("live", forKey: "speech") }
-        d.set(true, forKey: "liveSwitched")
-    }
-}
-
-// MARK: GPT-Live: OpenAI's full-duplex voice model holds voice mode's conversation; Chief does the work
-//
-// gpt-live-1.1 (wss://api.openai.com/v1/live/sessions) isn't a text-to-speech service: it speaks only in a conversation, after it hears
-// you. So in this mode it gets the mic (voice-processed, so its own voice is cancelled out), takes the turns, and hands each request
-// off (a delegation); Greenlight sends your words to Chief and gives Chief's sentences back under that hand-off to be read exactly.
-// Measured 2026-11-20: text with no hand-off is refused ("Missing required parameter: 'delegation_id'"), lines appended while it
-// speaks queue in order, and its audio is a continuous 24 kHz stream with silence between turns (no "done speaking" event).
-
-/// What a GPT-Live server event means to voice mode (Gemini Live's: geminiEvents).
-enum LiveEvent: Equatable {
-    case started, heard(String), said(String), audio(Data), delegated(String), closed(String), failed(String, String), other
-    /// Gemini Live's own: a hand-off with what it heard asked, its speech cut off, its turn over, a handle to resume with, a warning that the connection ends soon
-    case asked(String, String), interrupted, turnDone, resumable(String), goAway
-    case cancelled(String)  // Google closed a hand-off itself
-}
-func liveEvent(_ d: Data) -> LiveEvent {
-    guard let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let t = j["type"] as? String else { return .other }
-    switch t {
-    case "session.started": return .started
-    case "session.input_transcript.delta": return .heard(j["delta"] as? String ?? "")
-    case "session.output_transcript.delta": return .said(j["delta"] as? String ?? "")
-    case "session.output_audio.delta": return (j["delta"] as? String).flatMap { Data(base64Encoded: $0) }.map { .audio($0) } ?? .other
-    case "session.delegation.created": return ((j["delegation"] as? [String: Any])?["id"] as? String).map { .delegated($0) } ?? .other
-    case "session.closed": return .closed(j["reason"] as? String ?? "")
-    case "error": let e = j["error"] as? [String: Any]; return .failed(e?["code"] as? String ?? "", e?["message"] as? String ?? "")
-    default: return .other
-    }
-}
-let liveRule = "You are the voice of Chief, an assistant whose answers come from a backend that can see the user's work. "
-    + "Delegate every request the user makes to the backend, including small talk, goodbyes, and asking you to stop or to reset: "
-    + "never answer from your own knowledge. While you wait, at most a few words of acknowledgement. "
-    + "When given text in <say> tags, read it aloud exactly, word for word, with nothing added, then stop. Stop speaking when the user interrupts."
-func liveStart(voice: String, instructions: String = liveRule) -> [String: Any] {
-    ["type": "session.start", "session": ["model": LiveAPI.openAI.model, "instructions": instructions,
-                                          "audio": ["format": ["type": "audio/pcm", "rate": 24000], "output": ["voice": voice]]]]
-}
-/// Chief's lines, to be read exactly under the hand-off they answer (the prompting guide's read-aloud wording, plus: "(exit 2)" was
-/// read as "open parenthesis exit two close parenthesis" without the last sentence).
-func liveRead(_ delegation: String, _ text: String) -> [String: Any] {
-    ["type": "session.instructions.append", "delegation_id": delegation, "content": sayExactly(text)]
-}
-/// The read-aloud wording around Chief's lines. No say tag of their own, even one a strip would make (</s</say>ay>), so the block ends only where it should.
-func sayExactly(_ text: String) -> String {
-    var t = text
-    while let r = t.range(of: #"<\s*/?\s*say\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) { t.replaceSubrange(r, with: "") }
-    return "Say the following aloud exactly as written, word for word, without an introduction or explanation. "
-        + "Punctuation and symbols are for phrasing; never read them out: <say>\(t)</say>"
-}
-/// Two appends before it starts on either can lose one (measured), so the next waits until it is saying this one:
-/// the first two plain words of what was sent (numbers are spoken as words, so they don't count), heard in its transcript.
-func liveCue(_ text: String) -> String? {
-    let w = text.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
-    return w.isEmpty ? nil : w.prefix(2).joined(separator: " ")
-}
-func cueHeard(_ cue: String, _ said: String) -> Bool {
-    said.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }.joined(separator: " ").contains(cue)
-}
-/// Its transcript, as a caption: without the sound notes it adds ("[mouth noise]").
-func liveCaption(_ s: String) -> String { s.replacingOccurrences(of: #"\s*\[[^\]]*\]"#, with: "", options: .regularExpression) }
-/// 16-bit PCM loud enough to be speech, not the silence GPT-Live streams between turns.
-func audible(_ pcm: Data) -> Bool {
-    let n = pcm.count / 2
-    guard n > 0 else { return false }
-    let sum = pcm.withUnsafeBytes { p in (0..<n).reduce(0.0) { let v = Double(Int16(littleEndian: p.loadUnaligned(fromByteOffset: $1 * 2, as: Int16.self))); return $0 + v * v } }
-    return (sum / Double(n)).squareRoot() > 150
-}
-
-// The socket is our own RFC 6455 client on an NWConnection, not URLSessionWebSocketTask. Measured 2026-11-20: api.openai.com
-// upgrades over HTTP/1.1 only. Carried over HTTP/2 as an extended CONNECT (RFC 8441), the same request gets Cloudflare's
-// "400 Bad Request" page (its SETTINGS lack ENABLE_CONNECT_PROTOCOL). URLSession picks the protocol itself and hides a refused
-// upgrade's body. Here TLS offers only http/1.1, and a refusal's status, message and request id are read off the reply.
-
-let liveALPN = ["http/1.1"]
-/// The upgrade request: plain HTTP/1.1, the key in `header` (GPT-Live's: a bearer token).
-func wsHandshake(host: String, path: String, key: String, nonce: String, header: String = "Authorization: Bearer ") -> Data {
-    let clean = { (s: String) in s.replacingOccurrences(of: #"[\r\n\0]"#, with: "", options: .regularExpression) }
-    return Data(("GET \(clean(path)) HTTP/1.1\r\nHost: \(clean(host))\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(clean(nonce))\r\n"
-        + "Sec-WebSocket-Version: 13\r\n\(clean(header))\(clean(key))\r\nUser-Agent: Greenlight\r\n\r\n").utf8)
-}
-/// What a server must answer to `nonce` in Sec-WebSocket-Accept.
-func wsAccept(_ nonce: String) -> String { Data(Insecure.SHA1.hash(data: Data((nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString() }
-/// A reply's head once it has all come in (nil before): status, headers by lowercase name, and the bytes after it.
-func wsReply(_ d: Data) -> (status: Int, headers: [String: String], rest: Data)? {
-    guard let r = d.range(of: Data("\r\n\r\n".utf8)) else { return nil }
-    let head = String(decoding: d[..<r.lowerBound], as: UTF8.self)  // never nil: a stray byte can't hide the status
-    var lines = head.components(separatedBy: "\r\n"), h = [String: String]()
-    let st = lines.removeFirst().split(separator: " ")
-    for l in lines { if let c = l.firstIndex(of: ":") { h[l[..<c].lowercased()] = l[l.index(after: c)...].trimmingCharacters(in: .whitespaces) } }
-    return (st.count > 1 ? Int(st[1]) ?? 0 : 0, h, Data(d[r.upperBound...]))
-}
-/// Whether a refusal's body has all come in: by its length, the last chunk, or (neither) when the server closes.
-func wsBodyDone(_ h: [String: String], _ body: Data) -> Bool {
-    if let n = h["content-length"].flatMap(Int.init) { return body.count >= n }
-    return h["transfer-encoding"]?.lowercased() == "chunked" && unchunk(body).done
-}
-/// A chunked body's data, and whether its last (zero) chunk has come.
-func unchunk(_ body: Data) -> (data: Data, done: Bool) {
-    var out = Data(), at = body.startIndex
-    while let eol = body[at...].range(of: Data("\r\n".utf8)),
-          let n = Int(String(decoding: body[at..<eol.lowerBound], as: UTF8.self).split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "", radix: 16) {
-        if n == 0 { return (out, true) }
-        guard n > 0, n <= 64 << 10, body.distance(from: eol.upperBound, to: body.endIndex) - 2 >= n else { break }
-        let end = body.index(eol.upperBound, offsetBy: n)
-        out += body[eol.upperBound..<end]
-        at = body.index(end, offsetBy: 2)
-    }
-    return (out, false)
-}
-/// A reply's body as sent: a chunked one without its chunk sizes (an error's JSON can span chunks).
-func httpBody(_ h: [String: String], _ body: Data) -> Data { h["transfer-encoding"]?.lowercased() == "chunked" ? unchunk(body).data : body }
-/// A refused upgrade's reason: OpenAI's error message (from the body, else its base64 `x-error-json` header), an HTML page's
-/// title ("400 Bad Request" from Cloudflare), or the body's text. Never empty: a reply with none of these is named by its server
-/// and type, so whatever answered can still be told apart (OpenAI, Cloudflare, or something in between).
-func liveRefusal(_ body: Data, _ h: [String: String] = [:]) -> String {
-    func message(_ t: String) -> String? {
-        guard let a = t.firstIndex(of: "{"), let b = t.lastIndex(of: "}"), a < b,
-              let j = try? JSONSerialization.jsonObject(with: Data(t[a...b].utf8)) as? [String: Any] else { return nil }
-        let e = j["error"] as? [String: Any], m = (e?["message"] as? String ?? j["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let m, !m.isEmpty { return m }
-        let code = [e?["code"], e?["type"]].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespaces).nilIfEmpty }.first
-        return code.map { "error \($0)" }  // OpenAI's code when its message is blank
-    }
-    let t = String(decoding: body, as: UTF8.self)
-    if let m = message(t) { return m }
-    if let x = h["x-error-json"].flatMap({ Data(base64Encoded: $0) }), let m = message(String(decoding: x, as: UTF8.self)) { return m }
-    let title = t.range(of: #"(?i)(?<=<title)(\s[^>]*)?>[^<]*"#, options: .regularExpression).map { t[$0].drop { $0 != ">" }.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines) }
-    if let title, !title.isEmpty { return title }
-    let plain = title != nil ? "" : t.trimmingCharacters(in: .whitespacesAndNewlines)  // a page with a blank title: no markup
-    if !plain.isEmpty { return String(plain.prefix(120)) }
-    let from = [h["server"], h["content-type"]].compactMap { $0 }.joined(separator: ", ")
-    return "an empty reply" + (from.isEmpty ? "" : " from \(from)")
-}
-/// What identifies a reply in a support request or a server log: OpenAI's request id, else Cloudflare's ray.
-func liveReplyRef(_ h: [String: String]) -> String? {
-    if let r = h["x-request-id"], !r.isEmpty { return "request \(r)" }
-    if let r = h["cf-ray"], !r.isEmpty, r != "-" { return "cf-ray \(r)" }
-    return nil
-}
-enum WSMessage: Equatable { case text(Data), binary(Data), ping(Data), pong, close(Int, String) }
-/// One frame. A client masks its frames (RFC 6455 5.3); pass no mask for a server's.
-func wsFrame(_ op: UInt8, _ payload: Data, mask: [UInt8]? = (0..<4).map { _ in UInt8.random(in: 0...255) }, fin: Bool = true) -> Data {
-    var f = Data([(fin ? 0x80 : 0) | op]), n = payload.count, m: UInt8 = mask == nil ? 0 : 0x80
-    if n < 126 { f.append(m | UInt8(n)) }
-    else if n <= 0xFFFF { f.append(m | 126); f.append(contentsOf: [UInt8(n >> 8), UInt8(n & 0xFF)]) }
-    else { f.append(m | 127); f.append(contentsOf: (0..<8).reversed().map { UInt8((n >> ($0 * 8)) & 0xFF) }) }
-    guard let k = mask else { return f + payload }
-    f.append(contentsOf: k)
-    n = 0
-    f.append(contentsOf: payload.map { b in defer { n += 1 }; return b ^ k[n & 3] })
-    return f
-}
-/// Frames, however the bytes arrive: whole messages out (fragments joined), with pings and closes.
-struct WSReader {
-    private var buf = [UInt8](), frag = Data(), fragOp: UInt8 = 0
-    static let limit = 16 << 20
-    var broken = false  // a frame over the limit: the socket is closed
-    mutating func feed(_ d: Data) -> [WSMessage] {
-        buf += d
-        var out = [WSMessage]()
-        while !broken, buf.count >= 2 {
-            let fin = buf[0] & 0x80 != 0, op = buf[0] & 0x0F, masked = buf[1] & 0x80 != 0
-            var n = Int(buf[1] & 0x7F), at = 2
-            if n == 126 { guard buf.count >= 4 else { break }; n = Int(buf[2]) << 8 | Int(buf[3]); at = 4 }
-            else if n == 127 { guard buf.count >= 10 else { break }; n = buf[2..<10].reduce(0) { $0 << 8 | Int($1) }; at = 10 }
-            if n > WSReader.limit || n < 0 { broken = true; break }
-            let k = masked ? at : -1
-            if masked { at += 4 }
-            guard buf.count >= at + n else { break }
-            var p = Data(buf[at..<at + n])
-            if k >= 0 { let key = Array(buf[k..<k + 4]); p = Data(p.enumerated().map { $1 ^ key[$0 & 3] }) }
-            buf.removeFirst(at + n)
-            switch op {
-            case 0x8: let c = p.count >= 2 ? Int(p[p.startIndex]) << 8 | Int(p[p.startIndex + 1]) : 1005
-                out.append(.close(c, String(decoding: p.dropFirst(2), as: UTF8.self)))
-            case 0x9: out.append(.ping(p))
-            case 0xA: out.append(.pong)
-            case 0x0, 0x1, 0x2:
-                if op != 0 { frag = Data(); fragOp = op }
-                frag += p
-                if frag.count > WSReader.limit { broken = true; break }
-                if fin { out.append(fragOp == 0x2 ? .binary(frag) : .text(frag)); frag = Data() }
-            default: break
-            }
-        }
-        return out
-    }
-}
-
-private let liveLog = Logger(subsystem: "dev.greenlight.app", category: "live")
-
-/// One GPT-Live or Gemini Live session over a WebSocket. Events come to `on` on the main queue; `send` and `mic` are safe from any thread.
-final class LiveVoice {
-    /// Which voice it talks to: set before open() (and before the engine's mic tap reads `fmt`).
-    var api = LiveAPI.openAI { didSet { fmt = LiveVoice.pcm(api.micRate) } }
-    private(set) var fmt = LiveVoice.pcm(24000)  // what the mic goes as; both voices speak 24 kHz (Speech.fmt)
-    static func pcm(_ rate: Double) -> AVAudioFormat { AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true)! }
-    let q = DispatchQueue(label: "live")
-    /// One socket's state, touched only on q. Callbacks from a socket that isn't `sock` any more are ignored.
-    private final class Sock {
-        let c: NWConnection, nonce: String, key: String, gen: Int, api: LiveAPI
-        var waited: NWError?, up = false, started = false, dead = false, head = Data(), reply: (status: Int, headers: [String: String])?, body = Data(), reader = WSReader(), queued = [Data]()
-        var open: Bool { up && (started || !api.waitsForStart) }  // past the hello: anything may go
-        init(_ c: NWConnection, _ key: String, _ gen: Int, _ api: LiveAPI) { self.c = c; self.key = key; self.gen = gen; self.api = api; nonce = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString() }
-    }
-    private let genLock = NSLock()
-    private var liveGen = 0
-    private func isCurrent(_ g: Int) -> Bool { genLock.lock(); defer { genLock.unlock() }; return liveGen == g }
-    private var sock: Sock?
-    var pending = Data(), on: ((LiveEvent) -> Void)?
-    /// Where the socket goes: the API's host over TLS; the selftest's fake server is plain TCP on this Mac.
-    var endpoint: (host: String, port: UInt16, tls: Bool)?
-    /// The last open's, to resume it (Gemini Live: Google documents connections of about 10 minutes) with the newest handle.
-    private var last: (key: String, voice: String, preview: Bool)?, handle: String?
-    var resumable: Bool { q.sync { handle != nil } && last != nil }
-
-    func open(_ key: String, voice: String? = nil, preview: Bool = false, _ on: @escaping (LiveEvent) -> Void) {
-        q.sync { handle = nil }
-        start(key, voice ?? api.voice, preview, nil, on)
-    }
-    /// The same session on a new connection, from where the last handle left it (its .started doesn't restart voice mode).
-    func resume() {
-        guard let l = last, let on, let h = q.sync(execute: { handle }) else { return }
-        start(l.key, l.voice, l.preview, h, on)
-    }
-    private func start(_ key: String, _ voice: String, _ preview: Bool, _ h: String?, _ on: @escaping (LiveEvent) -> Void) {
-        close()
-        last = (key, voice, preview)
-        let tls = NWProtocolTLS.Options()
-        for p in liveALPN { sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, p) }
-        let e = endpoint ?? (api.host, 443, true)
-        genLock.lock(); liveGen += 1; let g = liveGen; genLock.unlock()
-        let s = Sock(NWConnection(host: .init(e.host), port: .init(rawValue: e.port)!, using: e.tls ? NWParameters(tls: tls) : .tcp), key, g, api)
-        q.async { self.sock = s; self.pending = Data() }
-        self.on = on
-        s.c.stateUpdateHandler = { [weak self, weak s] st in if let s { self?.state(s, st) } }  // weak: the connection keeps its handler
-        s.c.start(queue: q)
-        send(api.hello(voice, preview, h))  // goes out once the upgrade is through
-        q.asyncAfter(deadline: .now() + 10) { [weak self] in if let self, !s.open { self.end(s, s.waited.map { LiveVoice.why(0, "", $0, api: s.api) } ?? "didn't answer in time") } }
-    }
-    private func state(_ s: Sock, _ st: NWConnection.State) {
-        switch st {
-        case .ready:
-            s.waited = nil  // it got through: a later timeout is the server's
-            s.c.send(content: wsHandshake(host: s.api.host, path: s.api.path, key: s.key, nonce: s.nonce, header: s.api.keyHeader), completion: .contentProcessed { _ in })
-            read(s)
-        case .waiting(let e): s.waited = e  // Network retries from here (a path that's down, a refused connection); the deadline says why
-        case .failed(let e): end(s, LiveVoice.why(0, "", e, api: s.api))
-        default: break
-        }
-    }
-    private func read(_ s: Sock) {
-        s.c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [weak self] d, _, done, err in
-            guard let self, !s.dead else { return }
-            if let d, !d.isEmpty { s.up ? self.frames(s, d) : self.upgrade(s, d) }
-            if s.dead { return }
-            if done || err != nil {
-                if !s.up, let r = s.reply { return self.refused(s, r.status, r.headers) }
-                return self.end(s, err.map { LiveVoice.why(0, "", $0, api: s.api) } ?? (s.up ? "lost the connection" : "closed the connection before answering"))
-            }
-            self.read(s)
-        }
-    }
-    /// The reply to the upgrade: 101 and the right accept opens the socket; anything else is a refusal, read to its end.
-    private func upgrade(_ s: Sock, _ d: Data) {
-        if s.reply != nil {
-            if s.body.count < 64 << 10 { s.body += d.prefix((64 << 10) - s.body.count) }
-            if s.body.count >= 64 << 10 || wsBodyDone(s.reply!.headers, s.body) { refused(s, s.reply!.status, s.reply!.headers) }
-            return
-        }
-        s.head += d
-        guard let r = wsReply(s.head) else { if s.head.count > 64 << 10 { end(s, "sent a reply Greenlight can't read") }; return }
-        s.head = Data()
-        guard r.status == 101 else {
-            s.reply = (r.status, r.headers); s.body = r.rest
-            if wsBodyDone(r.headers, s.body) { refused(s, r.status, r.headers) }
-            else { q.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refused(s, r.status, r.headers) } }
-            return
-        }
-        guard r.headers["sec-websocket-accept"] == wsAccept(s.nonce) else { return end(s, "answered the upgrade wrongly (a proxy in the way?)") }
-        s.up = true
-        flush(s)
-        if !r.rest.isEmpty { frames(s, r.rest) }
-    }
-    private func refused(_ s: Sock, _ status: Int, _ h: [String: String]) {
-        guard !s.dead else { return }
-        let m = liveRefusal(httpBody(h, s.body), h), ref = liveReplyRef(h)
-        // the headers that tell one server from another, for Console (not x-error-json or cookies: they can carry account details)
-        let shown = ["server", "content-type", "content-length", "transfer-encoding", "connection", "via", "cf-ray", "x-request-id"]
-        let hdrs = shown.compactMap { k in h[k].map { "\(k): \($0)" } }.joined(separator: "; ")
-        let refText = ref ?? "no request id"
-        liveLog.error("\(s.api.name, privacy: .public): upgrade refused, HTTP \(status, privacy: .public), \(refText, privacy: .public): \(m, privacy: .public) [\(hdrs, privacy: .public)]")
-        end(s, LiveVoice.why(status, m, ref: ref, api: s.api))
-    }
-    private func frames(_ s: Sock, _ d: Data) {
-        for m in s.reader.feed(d) {
-            switch m {
-            case .text(let p), .binary(let p):
-                let es = s.api.events(p)
-                for e in es {
-                    if case .resumable(let h) = e { handle = h }
-                    if e == .started, !s.started { s.started = true; flush(s) }
-                }
-                if !es.isEmpty { DispatchQueue.main.async { if self.isCurrent(s.gen) { es.forEach { self.on?($0) } } } }
-            case .ping(let p): s.c.send(content: wsFrame(0xA, p), completion: .contentProcessed { _ in })
-            case .pong: break
-            case .close(let c, let why):
-                if c != 1000 { liveLog.notice("\(s.api.name, privacy: .public) closed: \(c, privacy: .public) \(why, privacy: .public)") }
-                return end(s, s.api.closed(c, why) ?? (c == 1000 || c == 1005 ? "closed the connection" : "closed the connection (\(c)\(why.isEmpty ? "" : ": \(why)"))"),
-                           last: wsFrame(0x8, Data([0x03, 0xE8])))  // the close's answer, sent before the socket goes
-            }
-        }
-        if s.reader.broken { end(s, "sent a message over 16 MB") }
-    }
-    /// On q: the socket is done; voice mode hears why, unless it has moved on to another.
-    private func end(_ s: Sock, _ why: String, last: Data? = nil) {
-        guard !s.dead else { return }
-        s.dead = true
-        if sock === s { sock = nil }
-        if let last { s.c.send(content: last, completion: .contentProcessed { _ in s.c.cancel() }) } else { s.c.cancel() }
-        DispatchQueue.main.async { if self.isCurrent(s.gen) { self.on?(.closed(why)) } }
-    }
-    /// On q: a text frame, now or once the upgrade (and, for Gemini Live, its setupComplete) is through.
-    private func write(_ s: Sock, _ text: String) {
-        let f = wsFrame(0x1, Data(text.utf8))
-        if s.open { s.c.send(content: f, completion: .contentProcessed { _ in }) } else { s.queued.append(f) }
-    }
-    /// On q: what waited goes, the hello first; Gemini Live gets the rest once it has answered the hello.
-    private func flush(_ s: Sock) {
-        let n = s.open ? s.queued.count : min(1, s.queued.count)
-        s.queued.prefix(n).forEach { s.c.send(content: $0, completion: .contentProcessed { _ in }) }
-        s.queued.removeFirst(n)
-    }
-    func send(_ o: [String: Any]) {
-        guard let d = try? JSONSerialization.data(withJSONObject: o), let s = String(data: d, encoding: .utf8) else { return }
-        q.async { if let k = self.sock, !k.dead { self.write(k, s) } }
-    }
-    /// Mic audio, already in `fmt` (16-bit mono), sent in 100 ms pieces once the WebSocket upgrade (and Gemini Live's setup) is through.
-    /// Dropped before upgrade so a slow TCP/TLS connect never flushes a >5 s burst that trips input_audio_rate_limit_exceeded.
-    /// `silent`: voice mode is muted, so zeros of the same length go instead (as they do for any buffer reaching `q` after the mute).
-    func mic(_ b: AVAudioPCMBuffer, silent: Bool = false) {
-        guard let p = b.int16ChannelData, b.frameLength > 0 else { return }
-        let n = Int(b.frameLength) * 2, d = silent ? Data(count: n) : Data(bytes: p[0], count: n)
-        q.async {
-            guard let k = self.sock, !k.dead, k.open else { self.pending = Data(); return }
-            self.pending += self.muted ? Data(count: n) : d
-            guard self.pending.count >= Int(k.api.micRate) / 5 else { return }  // 100 ms of 16-bit samples
-            let o = k.api.audio(self.pending.base64EncodedString())
-            self.pending = Data()
-            if let j = try? JSONSerialization.data(withJSONObject: o), let s = String(data: j, encoding: .utf8) { self.write(k, s) }
-        }
-    }
-    /// Voice mode's mute, on `q` like the audio itself: a buffer the tap let through just before the mute, queued after this, goes as
-    /// silence, and whatever wasn't sent yet is dropped.
-    private var muted = false
-    func mute(_ m: Bool) { q.async { self.muted = m; if m { self.pending = Data() } } }
-    func close() {
-        genLock.lock(); liveGen += 1; genLock.unlock()
-        on = nil
-        q.async {
-            guard let s = self.sock else { return }
-            self.sock = nil
-            guard !s.dead else { return }
-            s.dead = true
-            guard s.up else { return s.c.cancel() }
-            if let b = s.api.bye { s.c.send(content: wsFrame(0x1, Data(b.utf8)), completion: .contentProcessed { _ in }) }
-            s.c.send(content: wsFrame(0x8, Data([0x03, 0xE8])), completion: .contentProcessed { _ in s.c.cancel() })
-            self.q.asyncAfter(deadline: .now() + 2) { s.c.cancel() }
-        }
-    }
-    /// Why the socket failed, in words: an HTTP status with the server's reason, or a network error.
-    /// `ref` (a request id) goes on every refusal, so a screenshot of one is enough to look it up.
-    static func why(_ code: Int, _ detail: String = "", _ err: Error? = nil, ref: String? = nil, api: LiveAPI = .openAI) -> String {
-        let d = detail.hasPrefix("\(code) ") ? String(detail.dropFirst("\(code) ".count)) : detail  // Cloudflare's title has the code
-        let r = d.hasSuffix(".") ? String(d.dropLast()) : d
-        let more = (r.isEmpty ? "" : ": \(r)") + (ref.map { "; \($0)" } ?? "")
-        switch code {
-        case 401: return "refused the \(api.keyName) key (401\(ref.map { "; \($0)" } ?? ""))"
-        case 403, 404: return "isn't available to this \(api.keyName) key's project (\(code)\(more)): it needs access to \(api.model)"
-        case 429: return "is over its rate or concurrent-session limit (429\(more))"
-        case 0: break
-        default: return "refused the connection (\(code)\(more))"
-        }
-        if let e = err as? NWError {
-            if case .posix(let c) = e, c == .ETIMEDOUT { return "didn't answer in time" }
-            if case .dns = e { return "couldn't look up \(api.host) (\(e.localizedDescription)); is this Mac online?" }
-            if case .tls = e { return "couldn't make a secure connection to \(api.host) (\(e.localizedDescription)); a proxy or security tool may be intercepting it" }
-            return "couldn't reach \(api.host) (\(e.localizedDescription)); a firewall like Little Snitch may be blocking it"
-        }
-        return err.map { "lost the connection (\($0.localizedDescription))" } ?? "lost the connection"
-    }
-}
-
-// MARK: Settings' GPT-Live and Gemini Live voice preview
-//
-// GPT-Live has no text-to-speech endpoint, and OpenAI's TTS has only two of its voices (marin, cedar), so a preview is a short session
-// of its own. Told to speak first, it says one line with no hand-off. It speaks only while it hears something, so it hears silence.
-// Measured 2026-11-20: 3 of 3 sessions said the line exactly, with the first audio ~1.9 s after opening.
-
-let livePreviewLine = "Hello. This is how I sound."
-let livePreviewRule = "You are a voice preview. As soon as the session starts, before the user says anything, say exactly: \(livePreviewLine) Then stay silent."
-
-/// Which of a preview's audio to play, and when it's over: nothing before the first speech (GPT-Live streams silence), then all of it
-/// until 0.8 s of quiet, or 8 s of it in all (it shouldn't ramble, but a preview stays short).
-struct PreviewTrack {
-    var spoke = false, quiet = 0.0, length = 0.0
-    mutating func take(_ pcm: Data) -> (play: Bool, done: Bool) {
-        let loud = audible(pcm), secs = Double(pcm.count) / 48000
-        if !spoke { guard loud else { return (false, false) }; spoke = true }
-        quiet = loud ? 0 : quiet + secs
-        length += secs
-        return (true, quiet > 0.8 || length >= 8)
-    }
-}
-
-/// Whether the output the voice plays on (the picked one, else the default) is muted (then a preview isn't worth a session).
-func outputMuted() -> Bool {
-    guard let dev = AudioPick.output.connected ?? systemAudioDevice(.output) else { return false }
-    var m = UInt32(0), size = UInt32(MemoryLayout<UInt32>.size)
-    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
-    return AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &m) == noErr && m != 0
-}
-
-// MARK: Audio devices (Settings › Chat & voice › Microphone & speakers)
-
-/// A Core Audio device the voice can use: its UID (stable across unplugging; what's saved) and its name.
-struct AudioDevice: Hashable { let uid: String, name: String }
-
-/// The mic and the speakers picked in Settings: `ud` holds the device's UID ("" or unset: the system default) and the name it had,
-/// so a pick that's unplugged still reads as itself. Never the Mac's own default: that's left alone.
-enum AudioPick: String {
-    case input = "audioIn", output = "audioOut"
-    var scope: AudioObjectPropertyScope { self == .input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput }
-    var uid: String { ud.string(forKey: rawValue) ?? "" }
-    var name: String { ud.string(forKey: rawValue + "Name") ?? "" }
-    func set(_ d: AudioDevice?) { ud.set(d?.uid ?? "", forKey: rawValue); ud.set(d?.name ?? "", forKey: rawValue + "Name") }
-    /// The picked device's ID while it's connected; nil with no pick or when it's gone.
-    var connected: AudioObjectID? { uid.isEmpty ? nil : coreAudioDevices(scope).first { $0.1.uid == uid }?.0 }
-}
-
-/// What a pick comes to with these devices connected: the system default (no pick), the pick, or the default standing in for a
-/// pick that isn't connected.
-enum AudioRoute: String { case system, picked, missing }
-func audioRoute(_ uid: String, _ present: [AudioDevice]) -> AudioRoute { uid.isEmpty ? .system : present.contains { $0.uid == uid } ? .picked : .missing }
-
-/// The devices with channels in this scope, as Settings lists them. --unittest and --uitest get `AudioDevices.fake` instead: no
-/// real names in a screenshot, and a CI Mac with no audio hardware still has a list.
-func coreAudioDevices(_ scope: AudioObjectPropertyScope) -> [(AudioObjectID, AudioDevice)] {
-    if let fake = AudioDevices.fake { return (scope == kAudioDevicePropertyScopeInput ? fake.0 : fake.1).enumerated().map { (AudioObjectID(9000 + $0.offset), $0.element) } }
-    let sys = AudioObjectID(kAudioObjectSystemObject)
-    var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    var size = UInt32(0)
-    guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
-    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-    guard AudioObjectGetPropertyData(sys, &a, 0, nil, &size, &ids) == noErr else { return [] }
-    return ids.compactMap { id in
-        // Voice processing's own aggregate (VPAUAggregateAudioDevice), the system's and ours (duplexDevice), and other hidden devices
-        // aren't anything to pick
-        guard audioChannels(id, scope) > 0, audioUInt(id, kAudioDevicePropertyIsHidden) == 0,
-              let uid = audioString(id, kAudioDevicePropertyDeviceUID), !uid.isEmpty, !uid.hasPrefix("VPAUAggregate"), !uid.hasPrefix("CADefaultDeviceAggregate"), !uid.hasPrefix("dev.greenlight.voice."),
-              let name = audioString(id, kAudioObjectPropertyName) else { return nil }
-        return (id, AudioDevice(uid: uid, name: name))
-    }
-}
-
-/// The Mac's default input or output device.
-func systemAudioDevice(_ p: AudioPick) -> AudioObjectID? {
-    let id = audioUInt(AudioObjectID(kAudioObjectSystemObject), p == .input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice)
-    return id.flatMap { $0 == 0 ? nil : $0 }
-}
-
-/// Points an I/O unit's `element` at the picked device: element 0 of an input-only or output-only engine's unit, or one side of the
-/// voice-processing unit (1 the mic, 0 the output). With no pick, a unit still on the default is left alone, so it keeps following the
-/// system default as before, and one pinned earlier (a pick since cleared) goes back to the default. A pick that isn't connected, or
-/// one the unit refuses (gone between the listing and the set), gets the system default. Returns the route it took (the tests read it).
-@discardableResult func pinAudio(_ unit: AudioUnit?, _ p: AudioPick, element: AudioUnitElement = 0) -> AudioRoute {
-    guard let unit else { return p.uid.isEmpty ? .system : .missing }
-    let size = UInt32(MemoryLayout<AudioDeviceID>.size), picked = p.connected
-    func set(_ id: AudioObjectID) -> Bool { var id = id; return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &id, size) == noErr }
-    if p.uid.isEmpty {
-        var cur = AudioDeviceID(0), n = size
-        if let def = systemAudioDevice(p), AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, element, &cur, &n) == noErr, cur != def { _ = set(def) }
-        return .system
-    }
-    if let picked, set(picked) { return .picked }
-    if picked != nil { liveLog.error("voice: couldn't set the \(p.rawValue, privacy: .public) device") }
-    if let def = systemAudioDevice(p) { _ = set(def) }
-    return .missing
-}
-
-/// A private device (this process only) of a mic and an output, for voice mode without voice processing: macOS runs an engine's
-/// input and output on one unit, so one device has to carry both (as the system's own default aggregate does). The output's clock
-/// leads and the mic's drift is corrected. Destroy it with AudioHardwareDestroyAggregateDevice once the engine is off it.
-func duplexDevice(_ mic: AudioObjectID, _ out: AudioObjectID) -> AudioObjectID? {
-    guard let m = audioString(mic, kAudioDevicePropertyDeviceUID), let o = audioString(out, kAudioDevicePropertyDeviceUID) else { return nil }
-    let d: [String: Any] = [kAudioAggregateDeviceUIDKey: "dev.greenlight.voice.\(UUID().uuidString)", kAudioAggregateDeviceNameKey: "Greenlight voice",
-                            kAudioAggregateDeviceIsPrivateKey: 1, kAudioAggregateDeviceMainSubDeviceKey: o,
-                            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: o], [kAudioSubDeviceUIDKey: m, kAudioSubDeviceDriftCompensationKey: 1]]]
-    var id = AudioObjectID(0)
-    return AudioHardwareCreateAggregateDevice(d as CFDictionary, &id) == noErr && id != 0 ? id : nil
-}
-
-extension AVAudioIONode {
-    /// The node's I/O unit. macOS 27 lends it through withAudioUnit and deprecated `audioUnit` (see `link`'s note).
-    func withUnit<R>(_ body: (AudioUnit?) -> R) -> R {
-        #if compiler(>=6.4)
-        if #available(macOS 27, *) { return withAudioUnit { u in body(u) } } else { return body(audioUnit) }
-        #else
-        return body(audioUnit)
-        #endif
-    }
-    /// pinAudio on this node's unit.
-    @discardableResult func pin(_ p: AudioPick, element: AudioUnitElement = 0) -> AudioRoute { withUnit { pinAudio($0, p, element: element) } }
-}
-
-private func audioUInt(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32? {
-    var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    var v = UInt32(0), size = UInt32(MemoryLayout<UInt32>.size)
-    return AudioObjectGetPropertyData(id, &a, 0, nil, &size, &v) == noErr ? v : nil
-}
-private func audioString(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String? {
-    var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-    var s: Unmanaged<CFString>?
-    let err = withUnsafeMutablePointer(to: &s) { AudioObjectGetPropertyData(id, &a, 0, nil, &size, $0) }
-    return err == noErr ? s?.takeRetainedValue() as String? : nil
-}
-func audioChannels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Int {
-    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-    var size = UInt32(0)
-    guard AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size) == noErr, size > 0 else { return 0 }
-    let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
-    defer { raw.deallocate() }
-    guard AudioObjectGetPropertyData(id, &a, 0, nil, &size, raw) == noErr else { return 0 }
-    return UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self)).reduce(0) { $0 + Int($1.mNumberChannels) }
-}
-
-/// The connected mics and outputs for Settings' pickers, kept current as devices come and go.
-final class AudioDevices: ObservableObject {
-    static let shared = AudioDevices()
-    /// (inputs, outputs) under --unittest and --uitest, in place of the real ones.
-    static var fake: ([AudioDevice], [AudioDevice])? = unittest || uitest
-        ? ([AudioDevice(uid: "test-mic", name: "Built-in Microphone"), AudioDevice(uid: "test-usb", name: "USB Headset")],
-           [AudioDevice(uid: "test-spk", name: "Built-in Speakers"), AudioDevice(uid: "test-usb", name: "USB Headset")]) : nil
-    @Published private(set) var inputs = [AudioDevice]()
-    @Published private(set) var outputs = [AudioDevice]()
-    /// Posted (on the main queue) when the Mac's default input or output changes; userInfo["input"] says which.
-    static let defaultsChanged = Notification.Name("greenlightAudioDefaultsChanged")
-    /// Posted (on the main queue, after the lists are current) when a device comes or goes.
-    static let listChanged = Notification.Name("greenlightAudioDevicesChanged")
-    private init() {
-        refresh()
-        let sys = AudioObjectID(kAudioObjectSystemObject)
-        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(sys, &a, .main) { [weak self] _, _ in
-            self?.refresh(); NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
-        }
-        for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
-            var d = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            let input = sel == kAudioHardwarePropertyDefaultInputDevice
-            AudioObjectAddPropertyListenerBlock(sys, &d, .main) { _, _ in NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil, userInfo: ["input": input]) }
-        }
-    }
-    func refresh() { inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1); outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1) }
-    func list(_ p: AudioPick) -> [AudioDevice] { p == .input ? inputs : outputs }
-}
-
-/// Dictation's recording: Settings' mic (else the default) into voiceFile as 16 kHz mono 16-bit WAV, each buffer's level to `meter`.
-/// An engine, not AVAudioRecorder: that one can't be pointed at a device. The engine stops itself when the devices change (the mic
-/// unplugged, AirPods switching format as their mic opens): it starts again on the new format, the picked mic else the default, into
-/// the same file. Only if it can't (or keeps changing) does `lost` say so, and what it heard until then is kept.
-final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the rest is touched on the main thread only
-    let engine = AVAudioEngine()
-    private let lock = NSLock()
-    private var file: AVAudioFile?  // the tap writes only while it's here; stop() takes it away first
-    private var obs: NSObjectProtocol?
-    private let meter: (Float) -> Void
-    private var restarts = 0, lastChange = Date.distantPast  // a device that changes again on every start gets three, then `lost`
-
-    init?(meter: @escaping (Float) -> Void, lost: @escaping () -> Void) {
-        self.meter = meter
-        let wav: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1,
-                                  AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
-        guard let f = try? AVAudioFile(forWriting: voiceFile, settings: wav, commonFormat: .pcmFormatFloat32, interleaved: false) else { return nil }
-        file = f
-        guard run() else { return nil }
-        // Apple: don't stop or free the engine inside its own configuration-change notification. Recover (or give up, which frees
-        // it) on the next turn of the main queue.
-        obs = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in DispatchQueue.main.async {
-            guard let self, self.obs != nil else { return }  // stopped meanwhile
-            self.engine.stop(); self.engine.inputNode.removeTap(onBus: 0)
-            self.restarts = Date().timeIntervalSince(self.lastChange) < 5 ? self.restarts + 1 : 1  // only changes close together count
-            self.lastChange = Date()
-            if self.restarts > 3 || !self.run() { lost() }
-        } }
-    }
-
-    /// Taps the mic in its current format and starts the engine; false when there's no mic or it won't start.
-    private func run() -> Bool {
-        let input = engine.inputNode
-        if !AudioPick.input.uid.isEmpty { input.pin(.input) }  // nothing picked: the engine follows the default as AVAudioRecorder did
-        lock.lock(); let fmt = file?.processingFormat; lock.unlock()
-        let inF = input.outputFormat(forBus: 0)
-        guard let fmt, inF.sampleRate > 0, inF.channelCount > 0,  // no mic: a tap would raise, not throw
-              let conv = AVAudioConverter(from: inF, to: fmt) else { return false }
-        if inF.channelCount > 1 { conv.channelMap = [0] }
-        let meter = meter
-        do {
-            try input.tap(onBus: 0, bufferSize: 1024, format: inF) { [weak self] b, _ in
-                guard let self, let m = convert(b, conv, fmt) else { return }
-                self.lock.lock(); try? self.file?.write(from: m); self.lock.unlock()
-                let l = level(m)
-                DispatchQueue.main.async { meter(l) }
-            }
-            engine.prepare(); try engine.start()
-            return true
-        } catch { input.removeTap(onBus: 0); return false }
-    }
-
-    /// Stops recording and finishes the WAV: close() writes its header (on macOS 14, dropping the last reference to it does).
-    func stop() {
-        if let obs { NotificationCenter.default.removeObserver(obs) }
-        obs = nil
-        engine.stop(); engine.inputNode.removeTap(onBus: 0)
-        lock.lock(); let f = file; file = nil; lock.unlock()
-        if #available(macOS 15, *) { f?.close() }
-    }
-}
 
 /// Picking a GPT-Live or Gemini Live voice in Settings (or Test) says livePreviewLine in it (Gemini Live's once previewKick asks it to).
 /// One preview at a time: a new pick, Stop, closing Settings, changing the speaking voice or starting voice mode ends the last one.
@@ -2125,170 +1335,3 @@ final class LivePreview: ObservableObject {
 }
 
 
-/// The canvas in typed chat (#208): the stage's own page in a panel above the transcript, drawn when a typed reply has a
-/// ```stage block or a table (which the transcript can't draw). Collapsing it is remembered.
-final class Canvas: ObservableObject {
-    @Published var has = false
-    @Published var collapsed = ud.bool(forKey: "canvasCollapsed") {
-        didSet {
-            ud.set(collapsed, forKey: "canvasCollapsed")
-            if !collapsed { fresh = false; DispatchQueue.main.async { [weak self] in self?.fit() } }  // your place in the transcript stays; refit once shown
-        }
-    }
-    @Published var fresh = false  // drawn while collapsed: its header says so
-    @Published var height: CGFloat = Canvas.preferredHeight ?? Canvas.tallest  // the panel's body: the height you dragged it to, else its content's, up to `tallest`
-    static let tallest: CGFloat = 280, shortest: CGFloat = 96, tallestDragged: CGFloat = 720
-    /// The height you dragged the panel to (#14), kept; nil: it fits its content.
-    static var preferredHeight: CGFloat? { let h = ud.double(forKey: "canvasHeight"); return h > 0 ? canvasHeight(CGFloat(h)) : nil }
-    /// Drags the panel to `h` (clamped); nil goes back to fitting its content.
-    func prefer(_ h: CGFloat?) {
-        ud.set(h.map { Double(canvasHeight($0)) } ?? 0, forKey: "canvasHeight")
-        if let h { height = canvasHeight(h); core?.canvasTick += 1 } else { fit() }
-    }
-    /// The latest card drawn (#14): Copy Markdown copies it, Pop out shows it in its own window.
-    private(set) var last: (f: String, arg: Any)?
-    var markdown: String { last.map { stageMarkdown($0.f, $0.arg) } ?? "" }
-    private var targets = StageTargets()
-    private var pop: CanvasPopout?
-    weak var core: Core?
-    private var nav: Voice.StageNav?, pending = [(String, [Any])]()
-    var queued: Int { pending.count }  // calls waiting for the page (tests)
-    private(set) var webLoaded = false
-    /// Returns `web` only if already instantiated, so passive probes never force-create a hidden WebView.
-    var loadedWeb: WKWebView? { webLoaded ? web : nil }
-    private(set) lazy var web: WKWebView = {
-        webLoaded = true
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
-        UITestServer.installErrorCollector(cfg)
-        let u = page("stage"), n = Voice.StageNav(u); nav = n
-        n.ws = { [weak self] a, i in guard let self else { return }; self.core?.stageAct(a, self.targets.name(i)) }
-        let v = WKWebView(frame: .zero, configuration: cfg)  // no message handlers: nothing on the canvas can reach the app
-        v.navigationDelegate = n; v.uiDelegate = n
-        v.setValue(false, forKey: "drawsBackground")
-        n.loaded = { [weak self] in self?.flush() }
-        if let u { v.loadFileURL(u, allowingReadAccessTo: u) }
-        return v
-    }()
-    func draw(_ f: String, _ arg: Any) {
-        has = true; last = (f, arg); pending.append((f, [arg])); if collapsed { fresh = true }
-        if nav?.ready == true { flush() } else { _ = web }
-        core?.canvasTick += 1  // the transcript keeps its newest reply in view as the panel changes
-    }
-    /// The look, the app's theme and the motion setting, now: on each draw, and when any of them changes (Voice.look and
-    /// thinkingMotion call it). The page also learns it's the canvas: no voice hints there.
-    func retheme() {
-        guard let c = core, nav?.ready == true else { return }
-        web.appearance = c.voice.stageAppearance
-        web.evaluateJavaScript("(s => { \(delegate.themeVars()) \(c.voice.look.vars) \(c.voice.motionVars) document.body.dataset.surface = 'canvas'; })(document.documentElement.style)")  // safety-ok: the app's own theme statements, as Voice.js() sends them
-        pop?.retheme(core: c)
-    }
-    /// A new conversation: nothing of the last one stays, its cards (the page's history) included, nor a draw still waiting.
-    func reset() {
-        has = false; fresh = false; pending = []; height = Canvas.preferredHeight ?? Canvas.tallest; last = nil
-        targets = StageTargets()  // the new page knows none of the old indexes
-        if nav?.ready == true, let u = page("stage") { nav?.ready = false; web.loadFileURL(u, allowingReadAccessTo: u) }  // a draw meanwhile waits for the new page
-    }
-    private func fit() {
-        guard nav?.ready == true, has, !collapsed else { return }
-        if let h = Canvas.preferredHeight { height = h; return }  // you sized it: it stays that size
-        let js = "(() => { const s = document.getElementById('s'); if (!s) return 0; if (s.classList.contains('frame')) return 280; const t = s.getBoundingClientRect().top, p = parseFloat(getComputedStyle(s).paddingBottom) || 24; return [...s.children].reduce((a, e) => Math.max(a, e.getBoundingClientRect().bottom - t), 0) + p; })()"
-        web.evaluateJavaScript(js) { [weak self] h, _ in  // safety-ok: a constant expression, no data in it
-            guard let self, let h = h as? Double, h > 0 else { return }
-            self.height = min(Canvas.tallest, max(Canvas.shortest, CGFloat(h.rounded(.up)))); self.core?.canvasTick += 1
-        }
-    }
-    private func flush() {
-        guard let c = core, nav?.ready == true else { return }
-        retheme()
-        guard has, !pending.isEmpty else { return }
-        web.callJS("stage.targets", [targets.update(c.pucks)])  // the workspaces its rows and chips link to (#14)
-        web.callJS("stage.refs", [refStatus(c.pucks)])  // the snapshot's MRs as chips: a table's refs say their status
-        pending.forEach { web.callJS($0.0, $0.1) }; pending = []
-        fit()
-    }
-    /// Copy Markdown (#14): the latest card as Markdown on the clipboard. False when there's nothing to copy.
-    @discardableResult func copyMarkdown() -> Bool {
-        let md = markdown
-        guard !md.isEmpty else { return false }
-        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(md, forType: .string)
-        Diag.event("action", ["cmd": "canvas_copy"])
-        return true
-    }
-    /// Pop out (#14): the latest card in a floating window of its own, the same page and look; one window, brought up to date.
-    func popOut() {
-        guard let c = core, let last else { return }
-        let p = pop ?? CanvasPopout(onClose: { [weak self] in self?.pop = nil })
-        pop = p
-        p.show(last.f, last.arg, core: c, targets: targets)
-        Diag.event("action", ["cmd": "canvas_popout"])
-    }
-}
-/// Drags the canvas between its shortest and the tallest it can be dragged to, on whole points.
-func canvasHeight(_ h: CGFloat) -> CGFloat { min(Canvas.tallestDragged, max(Canvas.shortest, h.rounded())) }
-
-/// The canvas's card in its own floating window (#14): a fresh stage page with no message handlers, like the canvas's own,
-/// drawn once with the card and the workspaces its links go to (its own copy of the list, so its indexes stay its own).
-final class CanvasPopout: NSObject, NSWindowDelegate {
-    private var window: NSPanel?, web: WKWebView?, nav: Voice.StageNav?, targets = StageTargets()
-    private let onClose: () -> Void
-    init(onClose: @escaping () -> Void) { self.onClose = onClose }
-    func show(_ f: String, _ arg: Any, core c: Core, targets t: StageTargets) {
-        targets = t
-        let w = window ?? makeWindow(core: c)
-        let keys = targets.update(c.pucks), theme = "(s => { \(delegate.themeVars()) \(c.voice.look.vars) \(c.voice.motionVars) document.body.dataset.surface = 'canvas'; })(document.documentElement.style)"
-        let draw = { [weak self, weak c] in
-            guard let self, let c, let web = self.web else { return }
-            web.appearance = c.voice.stageAppearance
-            web.evaluateJavaScript(theme)  // safety-ok: the app's own theme statements, as Canvas.retheme sends them
-            web.callJS("stage.targets", [keys]); web.callJS("stage.refs", [refStatus(c.pucks)]); web.callJS(f, [arg])
-        }
-        if nav?.ready == true, let u = page("stage") { nav?.loaded = draw; nav?.ready = false; web?.loadFileURL(u, allowingReadAccessTo: u) }  // a clean page: only this card
-        else { nav?.loaded = draw }
-        w.makeKeyAndOrderFront(nil)
-    }
-    private func makeWindow(core c: Core) -> NSPanel {
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
-        UITestServer.installErrorCollector(cfg)
-        let u = page("stage"), n = Voice.StageNav(u)
-        n.ws = { [weak self, weak c] a, i in guard let self else { return }; c?.stageAct(a, self.targets.name(i)) }
-        let v = WKWebView(frame: .zero, configuration: cfg)  // no message handlers: nothing on it can reach the app
-        v.navigationDelegate = n; v.uiDelegate = n
-        v.setValue(false, forKey: "drawsBackground")
-        let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 460), styleMask: [.titled, .closable, .resizable, .miniaturizable, .utilityWindow],
-                        backing: .buffered, defer: false)
-        w.title = "Canvas"; w.isFloatingPanel = true; w.hidesOnDeactivate = false; w.isReleasedWhenClosed = false
-        w.backgroundColor = dsDynamic(DS.Palette.bgSurface); w.minSize = NSSize(width: 320, height: 200)
-        w.contentView = v; w.delegate = self
-        if !w.setFrameUsingName("canvas-popout") { w.center() }
-        w.setFrameAutosaveName("canvas-popout")
-        window = w; web = v; nav = n
-        if let u { v.loadFileURL(u, allowingReadAccessTo: u) }
-        return w
-    }
-    func retheme(core c: Core) {
-        guard nav?.ready == true, let web else { return }
-        web.appearance = c.voice.stageAppearance
-        web.evaluateJavaScript("(s => { \(delegate.themeVars()) \(c.voice.look.vars) \(c.voice.motionVars) document.body.dataset.surface = 'canvas'; })(document.documentElement.style)")  // safety-ok: the app's own theme statements, as Canvas.retheme sends them
-    }
-    func windowWillClose(_ notification: Notification) {
-        web?.navigationDelegate = nil; web?.uiDelegate = nil
-        window = nil; web = nil; nav = nil
-        onClose()
-    }
-}
-
-/// Settings ▸ Thinking visual's choices, in its order: stage.html's VISUALS ids (sent as data-visual) and their names.
-enum ThinkingVisual: String, CaseIterable {
-    case phyllotaxis, murmuration, sieve, contour, flow
-    var name: String {
-        switch self {
-        case .phyllotaxis: return "Phyllotaxis"
-        case .murmuration: return "Murmuration"
-        case .sieve: return "Prime sieve"
-        case .contour: return "Contour lines"
-        case .flow: return "Flow field"
-        }
-    }
-}

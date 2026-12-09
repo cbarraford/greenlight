@@ -1,7 +1,13 @@
 import AppKit
 
 let app = NSApplication.shared
-let delegate = App()
+private var _delegate: App?
+var delegate: App {
+    if let d = _delegate { return d }
+    let d = App()
+    _delegate = d
+    return d
+}
 if uitest || unittest { sweepTestDomains() }
 #if GREENLIGHT_TESTS
 if CommandLine.arguments.contains("--vimtest") { vimTest() }
