@@ -1880,13 +1880,13 @@ test("full send: a ping lifts only its own host's workspace: a same-named twin o
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, []) }, fsSnap());  // the server's snapshot alone (no _runHost): a Mac ping isn't about it
   await page.evaluate(a => mc.bell(1, false, a), ask("local", false));
   assert.equal(await page.evaluate(() => !!puckOf("plan-c").asked), false, "this Mac's ping lifted the server's unmerged plan-c");
-  await page.evaluate(a => mc.bell(1, false, a), ask("horcrux", true));
+  await page.evaluate(a => mc.bell(1, false, a), ask("server", true));
   assert.equal(await page.evaluate(() => !!puckOf("plan-c").asked), true, "the server's ping didn't lift its own unmerged plan-c");
-  await page.evaluate(([s, a]) => { mc.update(s); mc.bell(1, false, a) }, [snap, ask("horcrux", true)]);
+  await page.evaluate(([s, a]) => { mc.update(s); mc.bell(1, false, a) }, [snap, ask("server", true)]);
   assert.equal(await page.evaluate(() => !!puckOf("plan-c").asked), false, "the server's ping lifted this Mac's plan-c");
   await page.evaluate(a => mc.bell(1, false, a), ask("local", false));
   assert.equal(await page.evaluate(() => puckOf("plan-c").asked && puckOf("plan-c").asked.id), "q1", "this Mac's ping didn't lift its plan-c");
-  assert.deepEqual(await page.evaluate(([l, r]) => [dqWs("plan-c", l).ws, dqWs("plan-c", r).ws], [ask("local", false)[0], ask("horcrux", true)[0]]),
+  assert.deepEqual(await page.evaluate(([l, r]) => [dqWs("plan-c", l).ws, dqWs("plan-c", r).ws], [ask("local", false)[0], ask("server", true)[0]]),
                    ["plan-c", undefined], "the Decision Queue's row jumps to the asking host's workspace, never its twin");
   await page.click("#bar .seg button[data-view=fullsend]");
   assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
