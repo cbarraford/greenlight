@@ -648,6 +648,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         ]
         selCore.modelFallbacks = [ModelFallback(harness: "agy", model: "gemini-4-neon-high", effort: "high")]
         let fbPersisted = savedModelFallbacks("modelFallbacks") == selCore.modelFallbacks
+        var fallbackEvents = 0
+        let fbSub = selCore.$modelFallbacks.dropFirst().sink { _ in fallbackEvents += 1 }
+        selCore.model = "claude-sonnet-5-5"  // same harness, fallbacks unchanged: must not fire spurious @Published writeback
+        let noSpuriousFallbackWrite = fallbackEvents == 0
+        _ = fbSub
         selCore.modelFallbacks = nil
         selCore.recordLocalLimit("claude", now: Date(timeIntervalSince1970: nowEpoch))
         let cappedNow = selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 60))
@@ -669,7 +674,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && !isLimitOrAuthErrorText("line 429: syntax error")
               && !isLimitOrAuthErrorText("all good")
               && cappedNow && uncappedAfterClear
-              && fbPersisted && savedModelFallbacks("modelFallbacks") == nil)
+              && fbPersisted && noSpuriousFallbackWrite && savedModelFallbacks("modelFallbacks") == nil)
+    }
+    do {  // Settings durations: "NaN" / "∞" typed in the field, or a NaN already saved, never reach the page (a NaN boot dict dropped term.bootstrap)
+        let saved = ["sidebarSlide", "rideTime"].map { ($0, ud.object(forKey: $0)) }  // --selftest runs this on the real defaults
+        defer { for (k, v) in saved { if let v { ud.set(v, forKey: k) } else { ud.removeObject(forKey: k) } } }
+        ud.set(Double.nan, forKey: "sidebarSlide"); ud.set(Double.infinity, forKey: "rideTime")
+        let nanLoaded = Core().sidebarSlide == 0.25 && storedSeconds("sidebarSlide") == nil && storedSeconds("rideTime") == nil
+        ud.set(1.5, forKey: "sidebarSlide")
+        let kept = storedSeconds("sidebarSlide") == 1.5
+        check("seconds: NaN/∞ rejected, 0–5 clamp, a saved NaN loads the default",
+              clampedSeconds(.nan) == nil && clampedSeconds(.infinity) == nil && clampedSeconds(-1) == 0
+              && clampedSeconds(7) == 5 && clampedSeconds(0.3) == 0.3 && nanLoaded && kept)
     }
     let rs = RulesStore()
     rs.got(["stages": [["key": "qa", "req": "qa", "done": "label= "]], "builtins": ["ci": "CI"], "options": ["k": "ok"], "rules": "r", "intro": "i", "source": "default"])

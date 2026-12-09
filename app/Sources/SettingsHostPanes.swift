@@ -1,0 +1,682 @@
+import AppKit
+import SwiftUI
+
+extension SettingsView {
+    // MARK: Greenlight, on its host
+
+    @ViewBuilder var automation: some View {
+        heading("Automation", "What Greenlight does on \(hostLabel) between your visits: scanning workspaces, and the background agents that build the dashboard.")
+        let failed = !c.greenlightEveryNote.isEmpty && !c.greenlightEveryLoading
+        box("Workspace scan") {
+            row("Scan every", c.greenlightEveryLoading ? "Checking \(hostLabel)…" : c.greenlightEvery == 0 ? "Off: nothing scans or starts agents on a schedule."
+                : "Scans every workspace on \(hostLabel), starts agents when work is waiting, and refreshes the dashboard.") {
+                Picker("Scan interval", selection: Binding(get: { c.greenlightEvery }, set: c.setGreenlightEvery)) {
+                    Text("Off").tag(0)
+                    ForEach([10, 15, 30, 60], id: \.self) { Text($0 == 60 ? "1 hour" : "\($0) min").tag($0) }
+                }.labelsHidden().fixedSize().onAppear(perform: c.loadGreenlightEvery).disabled(c.greenlightEveryLoading)
+            }
+        }
+        if failed {
+            banner("crashed", c.greenlightEveryNote + " The schedule shown may be out of date.", failed: true) { Button("Retry", action: c.loadGreenlightEvery) }
+                .padding(.top, -DS.Space.s16)
+        }
+        box("Background agents") {
+            ruled(ModelSelector(c: c, title: "Workspace pages", hint: "Builds each workspace's page on the dashboard.", model: $c.designModel, effort: $c.designEffort, allowedHarnesses: writerHarnesses, fallbacks: $c.designFallbacks, tier: .fast))
+            dependent(off: false) {
+                row("Rebuild", c.designParallel == 0 ? "A page builds only when you open it." : "Workspaces whose state changed rebuild in the background.") {
+                    Picker("Rebuild pages", selection: Binding(get: { c.designParallel > 0 }, set: { c.designParallel = $0 ? max(c.designParallel, 3) : 0 })) {
+                        Text("On demand").tag(false); Text("Background").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                }
+                if c.designParallel > 0 {
+                    row("Pages at once") { Stepper("\(c.designParallel)", value: $c.designParallel, in: 1...10).fixedSize().accessibilityLabel("Parallel builds") }
+                }
+            }
+            ruled(ModelSelector(c: c, title: "Next-step suggestions", hint: "Suggests the next action on each hex when its state moves.", model: $c.nextModel, effort: $c.nextEffort, allowedHarnesses: writerHarnesses, fallbacks: $c.nextFallbacks, tier: .fast))
+            row("Idle check-in", "When you're at your Mac but haven't done anything in Greenlight for this long, the chat suggests what to work on next.") {
+                Picker("Idle check-in", selection: $c.checkInMins) { Text("Off").tag(0); Text("15 min").tag(15); Text("30 min").tag(30); Text("1 hour").tag(60) }.labelsHidden().fixedSize()
+            }
+            row("Watch workspaces", "When a workspace starts needing you, the chat looks into it and asks you a question if one's worth asking.") {
+                Toggle("Watch workspaces", isOn: $c.watch).labelsHidden().toggleStyle(.switch)
+            }
+        }
+        box("Full send", aside: "fullsend.py on \(hostLabel)") {
+            ruled(ModelSelector(c: c, title: "Full send model", hint: "Runs the agents in the workspaces you hand to Chief and makes Chief's calls for them. Chief's chat keeps its own model.",
+                                model: Binding(get: { c.fsModel }, set: { c.fullSendConfig(model: $0) }),
+                                effort: Binding(get: { c.fsEffort }, set: { c.fullSendConfig(effort: $0) }), tier: .capable))
+                .onAppear { c.fullSendConfig() }
+            if !c.fsNote.isEmpty { ruled(note(c.fsNote).padding(DS.Space.s16)) }
+        }
+        box("System One", aside: "decide.py on \(hostLabel)") {
+            row("Quick decisions", c.s1Provider == "local" ? "Off: greenlight's own patterns decide. On: a fast model reads what each agent's terminal shows (any harness), what your goals ask (hold, stay draft, park, revisit) and which hexes Chief's reply is about."
+                : "Reads what each agent's terminal shows, what your goals ask and which hexes Chief's reply is about. Patterns still hold: a model only adds a hold, never takes one away.") {
+                if c.s1Loading { ProgressView().controlSize(.small) }
+                Picker("System One model", selection: Binding(get: { c.s1Provider }, set: { c.setSystemOne(provider: $0) })) {
+                    Text("Off").tag("local"); Text("Jev").tag("jev"); Text("Haiku").tag("haiku")
+                }.labelsHidden().pickerStyle(.segmented).fixedSize().onAppear(perform: c.loadSystemOne)
+            }
+            dependent(off: c.s1Provider == "local") {
+                row("If it fails", "Asked when the first model errors or times out; after it, the patterns.") {
+                    Picker("System One fallback", selection: Binding(get: { c.s1Fallback }, set: { c.setSystemOne(fallback: $0) })) {
+                        Text("Patterns").tag("")
+                        if c.s1Provider != "haiku" { Text("Haiku").tag("haiku") }
+                        if c.s1Provider != "jev" { Text("Jev").tag("jev") }
+                    }.labelsHidden().fixedSize()
+                }
+                row("TypeSafe key", c.s1Key ? "Stored on \(hostLabel), for Jev." : "Jev needs one: set it here, or TYPESAFE_API_KEY on \(hostLabel).") {
+                    Button(c.s1Key ? "Change key…" : "Set key…") { actions.setTypesafeKey() }
+                }
+                row("Test", c.s1Test.isEmpty ? "Asks each model a question with a known answer." : c.s1Test) { Button("Test") { c.testSystemOne() } }
+            }
+            if !c.s1Note.isEmpty { ruled(note(c.s1Note).padding(DS.Space.s16)) }
+        }
+        // ponytail: auto-run is loaded per repo, so it's a link, not the design's every-repo table
+        banner("bolt", "Auto-run jobs (Fix CI, Resolve threads, Fix conflicts, Verify, Review) are set per repository.") { Button("Open Repositories") { c.settingsTab = "Repositories" } }
+    }
+
+    // MARK: Autonomy (autonomy.py on the host)
+
+    static let kindTitle = ["delete-workspace": "Delete a finished workspace", "keep-draft": "Keep a PR as a draft", "merge-held": "Merge a held PR",
+                            "milestone": "Set a milestone", "agent-stuck": "Unstick an agent", "signoff": "Sign off a step"]
+    func kindStats(_ k: AutonomyReport.Kind) -> String? {
+        let past = k.n.map { n in "\(k.right ?? 0) of \(n) guesses matched your answer." }  // none checked yet: no hint, the section says it once
+        return k.eligible ? past : "A human gate: Greenlight never answers this for you, nor preselects it."
+    }
+    @ViewBuilder var autonomyPane: some View {
+        heading("Autonomy", "Greenlight guesses your answer from what you answered before, and asks whenever it isn't sure.")
+        Group {
+            if let r = c.autonomy {
+                ForEach(r.candidates, id: \.kind) { cand in
+                    banner("graduation", "\(Self.kindTitle[cand.kind] ?? cand.kind): \(cand.right) of \(cand.n) sure guesses were right. Let Greenlight answer these itself?") {
+                        Button("Turn on") { c.setAutonomy(["--auto", cand.kind, "on"]) }
+                    }
+                }
+                box("Answered for you", aside: "At 95% sure, with the kind turned on here, it answers an inactive choice such as keep draft; you can ask it to reconsider. At 65% it preselects the answer in the bell.\(r.kinds.contains { $0.n != nil } ? "" : " No guesses checked yet.")") {
+                    ForEach(r.kinds, id: \.kind) { k in
+                        row(Self.kindTitle[k.kind] ?? k.kind, kindStats(k)) {
+                            if k.eligible {
+                                Toggle(Self.kindTitle[k.kind] ?? k.kind, isOn: Binding(get: { k.opted }, set: { c.setAutonomy(["--auto", k.kind, $0 ? "on" : "off"]) }))
+                                    .labelsHidden().toggleStyle(.switch)
+                            } else {
+                                Label { Text("Always asks") } icon: { Image(ds: "lock") }.font(ds(DS.TypeRole.body)).foregroundColor(sub)
+                            }
+                        }
+                    }
+                }
+                box("Questions nobody asked for") {
+                    row("Ping gate", "Idle check-ins and the watch go out only while you act on them more often than you dismiss them (✕, or left unanswered a day).") {
+                        Picker("Ping gate", selection: Binding(get: { r.gate }, set: { c.setAutonomy(["--gate", "\($0)"]) })) {
+                            Text("Off").tag(0.0); Text("Lenient").tag(0.25); Text("Balanced").tag(0.35); Text("Strict").tag(0.5)
+                        }.labelsHidden().fixedSize()
+                    }
+                }
+                if !r.recent.isEmpty {
+                    box("Answered for you lately") {
+                        ForEach(r.recent) { a in
+                            ruled(AutonomyActRow(a: a, title: Self.kindTitle[a.kind] ?? a.kind, fg: fg, dim: dim) { c.undoAudit(a.id) })
+                        }
+                    }
+                }
+            } else if c.autonomyNote.isEmpty {
+                HStack(spacing: DS.Space.s8) { ProgressView().controlSize(.small); note("Reading \(hostLabel)…") }
+            }
+            if !c.autonomyNote.isEmpty {
+                banner("alert", c.autonomyNote) { Button("Retry", action: c.loadAutonomy) }
+            }
+        }.onAppear(perform: c.loadAutonomy)
+    }
+
+    // Projects: the Basement's projects.json on this Mac ([{id, name, repos, dirs, dir?}]), saved as you change them. The one editor for them
+    // (the Basement's Edit projects… and Greenlight Center's open it).
+    func pid(_ p: [String: Any]) -> String { p["id"] as? String ?? "" }
+    func pname(_ p: [String: Any]) -> String { p["name"] as? String ?? "Project" }
+    func pstrings(_ p: [String: Any], _ k: String) -> [String] { p[k] as? [String] ?? [] }
+    func projectOf(_ r: String) -> [String: Any]? { rs.projs.first { pstrings($0, "repos").contains(r) } }
+    var allRepos: [String] { Array(Set(rs.repos + rs.projs.flatMap { pstrings($0, "repos") })).sorted() }
+
+    func commitProjects(_ edit: (inout [[String: Any]]) -> Void) {
+        var list = rs.projs; edit(&list)
+        if actions.saveProjects(list) { rs.projs = list; rs.projNote = "" } else { rs.projNote = "Couldn't save the projects." }
+    }
+    /// A repo in one project (to: "" takes it out of every project).
+    func setProject(_ r: String, _ to: String) {  // ponytail: a repo the Basement put in two projects ends up in one
+        commitProjects { l in for j in l.indices { l[j]["repos"] = pstrings(l[j], "repos").filter { $0 != r } + (pid(l[j]) == to ? [r] : []) } }
+    }
+    @discardableResult func addProject() -> String {
+        let id = "p" + String(UUID().uuidString.lowercased().filter { $0.isLetter || $0.isNumber }.prefix(12))
+        commitProjects { $0.append(["id": id, "name": "New project", "repos": [String](), "dirs": [String]()]) }
+        rs.proj = id
+        return id
+    }
+    func deleteProject(_ id: String) {
+        let a = NSAlert(); a.messageText = "Delete \(pname(rs.projs.first { pid($0) == id } ?? [:]))?"
+        a.informativeText = "Its repositories stay; they just aren't in a project. Folders and terminals aren't touched."
+        a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        commitProjects { $0.removeAll { pid($0) == id } }
+        rs.proj = rs.projs.first.map(pid) ?? ""
+    }
+    /// Choose folder…: the system's picker, for folders on this Mac (a remote host's: type the path).
+    func chooseDir() {
+        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = "Add folder"
+        guard p.runModal() == .OK, let u = p.url else { return }
+        rs.draftDir = u.path; addDir()
+    }
+    func addDir() {
+        var d = rs.draftDir.trimmingCharacters(in: .whitespaces)
+        if (host.isEmpty || host == "local") && (d == "~" || d.hasPrefix("~/")) { d = NSHomeDirectory() + d.dropFirst() }
+        while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
+        guard d.range(of: #"^/[\w./@+-]{1,300}$"#, options: .regularExpression) != nil, !d.contains("..") else {
+            rs.projNote = "\(d) isn't a full path (letters, digits and ._-@+/ only)."; return
+        }
+        let id = rs.proj
+        commitProjects { l in if let j = l.firstIndex(where: { pid($0) == id }), !pstrings(l[j], "dirs").contains(d) { l[j]["dirs"] = pstrings(l[j], "dirs") + [d] } }
+        rs.draftDir = ""
+    }
+
+    @ViewBuilder var projects: some View {
+        split("Projects", "Repositories and the folders they're checked out in. Each gets its own Basement window.", add: ("New project", { _ = addProject() }),
+              empty: rs.projs.isEmpty ? ("folder", "No projects yet", "A project is a set of repositories and the folders they're checked out in.") : nil) {
+            ForEach(rs.projs.indices, id: \.self) { i in
+                let p = rs.projs[i], n = pstrings(p, "repos").count, d = pstrings(p, "dirs").count
+                listItem(pname(p), "\(n) \(n == 1 ? "repo" : "repos") · \(d) \(d == 1 ? "folder" : "folders")", on: pid(p) == rs.proj, icon: "folder") { rs.proj = pid(p); rs.draftDir = ""; rs.projNote = "" }
+            }
+        } detail: {
+            if let i = rs.projs.firstIndex(where: { pid($0) == rs.proj }) { projectDetail(i) } else { emptyDetail("folder", "No project selected", "Pick one from the list, or make a new one under it.") }
+            if !rs.projNote.isEmpty { note(rs.projNote) }
+        }.onAppear { if !rs.projs.contains(where: { pid($0) == rs.proj }) { rs.proj = rs.projs.first.map(pid) ?? "" } }
+    }
+
+    @ViewBuilder func projectDetail(_ i: Int) -> some View {
+        let p = rs.projs[i], id = pid(p), dirs = pstrings(p, "dirs"), repos = pstrings(p, "repos"), opensIn = p["dir"] as? String ?? dirs.first
+        let mutate: ((inout [String: Any]) -> Void) -> Void = { fn in
+            commitProjects { l in if let idx = l.firstIndex(where: { pid($0) == id }) { fn(&l[idx]) } }
+        }
+        HStack(spacing: DS.Space.s12) {
+            TextField("Project name", text: Binding(get: { pname(p) }, set: { v in mutate { $0["name"] = String(v.prefix(80)) } }))
+                .textFieldStyle(.plain).font(sys(size: 20, weight: .bold)).foregroundColor(fg)
+            Button("Delete", role: .destructive) { deleteProject(id) }
+        }
+        box("Terminal") {
+            row("New terminals open in", "Empty: the project's first folder.") {
+                Picker("New terminals open in", selection: Binding(get: { p["dir"] as? String ?? "" }, set: { v in mutate { $0["dir"] = v.isEmpty ? nil : v } })) {
+                    Text("First folder").tag("")
+                    ForEach(dirs, id: \.self) { Text($0).tag($0) }
+                }.labelsHidden().frame(maxWidth: 260)
+            }
+        }
+        box("Folders", aside: "Full paths on \(hostLabel)") {
+            ForEach(dirs, id: \.self) { d in
+                pathRow("folder", d) {
+                    if d == opensIn { chip("new terminals") }
+                    else { Button("Open terminals here") { mutate { $0["dir"] = d } }.buttonStyle(.borderless).font(sys(size: DS.TypeRole.label.size)) }
+                    xButton("Remove \(d)") { mutate { $0["dirs"] = pstrings($0, "dirs").filter { $0 != d }; if $0["dir"] as? String == d { $0["dir"] = nil } } }
+                }
+            }
+            ruled(HStack(spacing: 10) {
+                TextField("~/src/another-repo", text: $rs.draftDir).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).onSubmit(addDir)
+                    .accessibilityLabel("New folder path")
+                Button("Add folder", action: addDir).disabled(rs.draftDir.trimmingCharacters(in: .whitespaces).isEmpty)
+                if host.isEmpty || host == "local" { Button("Choose folder…", action: chooseDir) }
+            }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10))
+        }
+        box("Repositories", aside: "\(repos.count) \(repos.count == 1 ? "repo" : "repos")") {
+            ForEach(repos, id: \.self) { r in
+                pathRow("branch", r) {
+                    Button("Open") { c.settingsTab = "Repositories"; rs.adding = false; rs.pick(r) }.buttonStyle(.borderless)
+                    xButton("Remove \(r) from this project") { setProject(r, "") }
+                }
+            }
+            if repos.isEmpty { ruled(note("No repositories in this project yet.").padding(DS.Space.s16).frame(maxWidth: .infinity, alignment: .leading)) }
+            ruled(HStack {
+                Menu("Add a repository…") {
+                    ForEach(allRepos.filter { !repos.contains($0) }, id: \.self) { r in
+                        Button(r + (projectOf(r).map { " (from \(pname($0)))" } ?? "")) { setProject(r, id) }
+                    }
+                }.fixedSize()
+                Spacer()
+            }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10))
+        }
+    }
+
+    @ViewBuilder var repositories: some View {
+        split("Repositories", "Each repo's project, its lifecycle, and the prompts behind the hover card's buttons.",
+              add: ("Add repository", { rs.adding = true; rs.draftRepo = ""; rs.draftProj = rs.projs.first.map(pid) ?? ""; rs.projNote = "" }),
+              empty: allRepos.isEmpty && !rs.adding && !rs.busy ? ("branch", "No repositories yet", rs.projNote.isEmpty ? "A repository gets its own lifecycle, rules and prompts here." : rs.projNote) : nil) {
+            ForEach(allRepos, id: \.self) { r in
+                let on = !rs.adding && rs.repo == r
+                let hostTag = lookupRepoHost(r, in: rs.repoHosts)?.target == "mac" ? " · Mac" : ""
+                listItem(r, (projectOf(r).map(pname) ?? "No project") + hostTag, on: on, tag: on && rs.source == "yours" ? "yours" : nil) { rs.adding = false; rs.projNote = ""; rs.pick(r) }
+            }
+            if allRepos.isEmpty && rs.busy { note("Loading…").padding(DS.Space.s12) }
+        } detail: {
+            if rs.adding { addRepoForm } else if !rs.repo.isEmpty { repoDetail } else { emptyDetail("branch", "No repository selected", "Pick one from the list, or add one under it.") }
+        }.onAppear { takeRepo() }.onChange(of: c.settingsRepo) { takeRepo() }
+    }
+
+    func takeRepo() {  // "repo", "repo/kind" (Prompts), "repo/stages|auto|rules", or "+" (Add repository)
+        if c.settingsRepo == "+" {
+            rs.adding = true; rs.draftRepo = ""; rs.draftProj = rs.projs.first.map(pid) ?? ""; rs.projNote = ""; c.settingsRepo = ""
+            return
+        }
+        let p = c.settingsRepo.split(separator: "/").map(String.init); if p.isEmpty { return }
+        if p.count > 1 {
+            if RulesStore.kinds.contains(where: { $0.0 == p[1] }) { rs.kind = p[1]; rs.rtab = "prompts" }
+            else if ["stages", "auto", "rules", "prompts"].contains(p[1]) { rs.rtab = p[1] }
+        }
+        rs.adding = false; rs.pick(p[0]); c.settingsRepo = ""
+    }
+
+    @ViewBuilder var addRepoForm: some View {
+        box("Add a repository") {
+            row("Name", "The repository's folder name: the last part of its path. A remote like gitlab.com/group/repo works too.") {
+                TextField("repo", text: $rs.draftRepo).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 240).onSubmit(addRepo)
+            }
+            row("Project") {
+                Picker("Project", selection: $rs.draftProj) { ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]), maxWidth: 115, middle: true)).tag(pid(rs.projs[j])) } }.labelsHidden().fixedSize()
+                Button("New project…") { rs.draftProj = addProject(); rs.proj = rs.draftProj }.fixedSize()
+            }
+        }
+        if !rs.projNote.isEmpty { note(rs.projNote) }
+        HStack {
+            Spacer()
+            Button("Cancel") { rs.adding = false }
+            Button("Add repository", action: addRepo).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                .disabled(rs.draftRepo.trimmingCharacters(in: .whitespaces).isEmpty || rs.draftProj.isEmpty)
+        }
+    }
+    func addRepo() {
+        var name = String(rs.draftRepo.trimmingCharacters(in: .whitespaces).split(separator: "/").last ?? "")
+        if name.hasSuffix(".git") { name.removeLast(4) }
+        guard name.range(of: #"^[\w.-]{1,100}$"#, options: .regularExpression) != nil else { rs.projNote = "A repo name is letters, digits and ._- only."; return }  // it reaches a shell command
+        guard !rs.draftProj.isEmpty else { rs.projNote = "Pick a project for it."; return }
+        setProject(name, rs.draftProj)
+        rs.adding = false; rs.rtab = "stages"; rs.pick(name)
+    }
+
+    func removeRepo(_ r: String) {
+        let a = NSAlert(); a.messageText = "Remove \(r) from Greenlight?"
+        a.informativeText = "Your git repository, branches, and files on disk aren't touched. Greenlight stops tracking it and removes its saved project assignment, lifecycle, prompts, and auto-run settings."
+        a.addButton(withTitle: "Remove"); a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let forge = rs.repoPaths[r]
+        rs.removeRepo(r) { note in
+            let drop = Set([r] + (forge.map { [$0] } ?? []))
+            commitProjects { l in for j in l.indices { l[j]["repos"] = pstrings(l[j], "repos").filter { !drop.contains($0) } } }
+            if rs.repo.isEmpty, let next = allRepos.first { rs.pick(next) }
+            if !note.isEmpty { rs.projNote = note }
+            actions.pushTrees()
+            actions.rescan()
+        }
+    }
+
+    @ViewBuilder var repoDetail: some View {
+        let proj = projectOf(rs.repo), own = rs.source == "yours"
+        HStack(alignment: .top, spacing: DS.Space.s12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(rs.repo).font(ds(DS.TypeRole.strong)).foregroundColor(fg)  // the pane's title is the only 15
+                if let subtitle = rs.repoPaths[rs.repo] ?? rs.repoCheckouts[rs.repo] ?? rs.localRepoCheckouts[rs.repo] { note(subtitle) }
+            }
+            Spacer(minLength: 0)
+            Button("Remove", role: .destructive) { removeRepo(rs.repo) }.disabled(rs.busy)
+                .accessibilityLabel("Remove \(rs.repo)")
+        }
+        if !rs.projNote.isEmpty { note(rs.projNote) }
+        box {
+            row("Project", "Opens with the project's folders in the Basement. No project takes it out.") {
+                Picker("Project", selection: Binding(get: { proj.map(pid) ?? "" }, set: {
+                    if $0 == "+" { setProject(rs.repo, addProject()); c.settingsTab = "Projects" } else { setProject(rs.repo, $0) }
+                })) {
+                    Text("No project").tag("")
+                    ForEach(rs.projs.indices, id: \.self) { j in Text(Self.pickName(pname(rs.projs[j]), maxWidth: 200, middle: true)).tag(pid(rs.projs[j])) }  // as wide as its longest item
+                    Divider()
+                    Text("New project…").tag("+")  // "+" is no project's id
+                }.labelsHidden().fixedSize()
+            }
+            row("Run Chief and agents on", repoHostHelp) {
+                Picker("Host", selection: Binding(get: { rs.repoHostMode }, set: { rs.setHost($0) })) {
+                    Text("Server").tag("server")
+                    Text("Mac").tag("mac")
+                    Text("Auto").tag("auto")
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+        }
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            // Segmented tabs centred when they fit; shorter "Auto (N)" when a count would widen every segment past 820pt (#372)
+            let autoFull = rs.autoOn.isEmpty ? "Auto-run" : "Auto-run (\(rs.autoOn.count))"
+            let autoShort = rs.autoOn.isEmpty ? "Auto-run" : "Auto (\(rs.autoOn.count))"
+            ViewThatFits(in: .horizontal) {
+                Picker("Repository settings", selection: $rs.rtab) {
+                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                }.pickerStyle(.segmented).labelsHidden().fixedSize().frame(maxWidth: .infinity)
+                Picker("Repository settings", selection: $rs.rtab) {
+                    Text("Lifecycle").tag("stages"); Text(autoShort).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                }.pickerStyle(.segmented).labelsHidden().fixedSize().frame(maxWidth: .infinity)
+                Picker("Repository settings", selection: $rs.rtab) {
+                    Text("Lifecycle").tag("stages"); Text(autoFull).tag("auto"); Text("Rules").tag("rules"); Text("Prompts").tag("prompts")
+                }.labelsHidden().fixedSize()
+            }
+            if !rs.source.isEmpty { HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+                Text(own ? "Your own lifecycle: \(greenlightHome)/lifecycles/\(rs.repo.replacingOccurrences(of: "/", with: "__")).md on \(hostLabel)." : "Using the \(rs.source) lifecycle. Saving makes it your own.")
+                    .font(sys(size: DS.TypeRole.label.size)).foregroundColor(own ? accent : dim).fixedSize(horizontal: false, vertical: true)
+                if own { Button("Use default", action: rs.reset).buttonStyle(.link).font(sys(size: DS.TypeRole.label.size)).disabled(rs.busy) }
+            } }
+        }
+        switch rs.rtab {
+        case "auto": autoRun
+        case "rules":
+            editor($rs.rules, "Rules for \(rs.repo)", height: 220, title: "Rules", aside: "Markdown · every agent on \(rs.repo) follows these")
+            editor($rs.checklist, "Checklist for \(rs.repo)", height: 180, title: "Reliability checklist", aside: "Diff-triggered checks · run only when matching files change",
+                   placeholder: "- `app/*.html`: drive the changed dialogs with real clicks")
+            saveRow("Save", rs.save)
+        case "prompts": prompts
+        default: lifecycle
+        }
+    }
+
+    var repoHostHelp: String {
+        switch rs.repoHostMode {
+        case "mac": return "Runs Chief and agents on this Mac (for local apps, Xcode, GUI tests)."
+        case "auto":
+            if rs.repoNeedsMac {
+                return "Auto: runs on this Mac" + (rs.repoNeedsMacReason.isEmpty ? "." : " (\(rs.repoNeedsMacReason)).")
+            }
+            return "Auto: runs on \(hostLabel) (no Mac-only markers detected)."
+        default:
+            return isLocalHost(host) ? "Runs Chief and agents on this Mac (no remote server set in Hosts)." : "Runs Chief and agents on \(host) (default)."
+        }
+    }
+
+    func optBinding(_ k: String) -> Binding<Bool> {
+        Binding(get: { rs.options[k] != nil }, set: { v in if v { rs.options[k] = "" } else { rs.options[k] = nil } })
+    }
+    func optText(_ k: String) -> Binding<String> {
+        Binding(get: { rs.options[k] ?? "" }, set: { v in
+            let s = v.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
+            if s.isEmpty { rs.options[k] = nil } else { rs.options[k] = s }
+        })
+    }
+    func optChoice(_ k: String) -> Binding<String> {
+        Binding(get: { (rs.options[k] ?? "").lowercased() }, set: { v in
+            if v.isEmpty { rs.options[k] = nil } else { rs.options[k] = v }
+        })
+    }
+    var humanApprovalBinding: Binding<String> {
+        Binding(
+            get: {
+                if let v = rs.options["human_approval"]?.lowercased(), v == "true" || v == "false" { return v }
+                return rs.options["no_human_approval"] != nil ? "false" : ""
+            },
+            set: { v in
+                rs.options["no_human_approval"] = nil
+                if v.isEmpty { rs.options["human_approval"] = nil } else { rs.options["human_approval"] = v }
+            }
+        )
+    }
+
+    @ViewBuilder var lifecycle: some View {
+        box("Stages", aside: "In order. The first unmet stage is the MR's next step.") {
+            ForEach(rs.stages.indices, id: \.self) { i in stageRow(i) }
+            ruled(HStack {
+                Menu("Add stage…") {
+                    ForEach(rs.builtins.keys.sorted().filter { k in !rs.stages.contains { $0.key == k } }, id: \.self) { k in
+                        Button("\(k) (built-in)") { rs.stages.insert(Stage(key: k, req: rs.builtins[k] ?? "", done: ""), at: max(0, rs.stages.count - 1)) }
+                    }
+                    Divider()
+                    Button("Your own (sign-off, label or check)…") { rs.stages.insert(Stage(key: "stage\(rs.stages.count + 1)", req: "", done: "signoff"), at: max(0, rs.stages.count - 1)) }
+                }.fixedSize()
+                Spacer()
+            }.padding(.horizontal, DS.Space.s16).padding(.vertical, 10))
+        }
+        box("Options") {
+            toggleRow("Solo", "Nobody else reviews this repo: a mergeable MR with no other approval comes to you to review and merge.", optBinding("solo"))
+            toggleRow("Merge by itself", "Once every step before the merge passes (an agent's reviews and try-out, say), Greenlight merges without waiting on an approval or asking you.", optBinding("automerge"))
+            toggleRow("Merge into any branch", "Greenlight may merge an MR whose target isn't the default branch.", optBinding("merge_any_base"))
+            toggleRow("Auto-rebase", "Dispatch an agent to rebase when the forge reports the branch needs a rebase with no conflicts.", optBinding("auto_rebase"))
+            row("Merge method", "Overrides your global config.json merge_method for this repository.") {
+                Picker("Merge method", selection: optChoice("merge_method")) {
+                    Text("Default").tag(""); Text("Merge").tag("merge"); Text("Squash").tag("squash"); Text("Rebase").tag("rebase")
+                }.labelsHidden().frame(width: 140)
+            }
+            row("Human approval", "Overrides your global require_human_approval setting for this repository.") {
+                Picker("Human approval", selection: humanApprovalBinding) {
+                    Text("Default").tag(""); Text("Required").tag("true"); Text("Not required").tag("false")
+                }.labelsHidden().frame(width: 140)
+            }
+            row("Review bot", "Overrides global review_bot for this repo. Set to none to disable.") {
+                TextField("Global default", text: optText("review_bot")).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 180)
+            }
+            row("Milestone prefix", "Active milestone prefix for the milestone step (default Release-).") {
+                TextField("Release-", text: optText("milestone")).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(width: 180)
+            }
+        }
+        saveRow("Save", rs.save)
+    }
+
+    func stageRow(_ i: Int) -> some View {
+        let safeStage: () -> Stage = { i < rs.stages.count ? rs.stages[i] : Stage(key: "", req: "", done: "") }
+        let keyBind = Binding(get: { safeStage().key }, set: { if i < rs.stages.count { rs.stages[i].key = $0 } })
+        let reqBind = Binding(get: { safeStage().req }, set: { if i < rs.stages.count { rs.stages[i].req = $0 } })
+        let doneBind = Binding(get: { safeStage().done }, set: { if i < rs.stages.count { rs.stages[i].done = $0 } })
+        let runBind = Binding(get: { safeStage().run }, set: { if i < rs.stages.count { rs.stages[i].run = $0 } })
+        let ownerBind = Binding(get: { safeStage().owner }, set: { if i < rs.stages.count { rs.stages[i].owner = $0 } })
+        let phaseBind = Binding(get: { safeStage().phase }, set: { if i < rs.stages.count { rs.stages[i].phase = $0 } })
+        let cur = safeStage(), builtin = rs.builtins[cur.key] != nil
+        let badge = builtin ? "Built-in" : cur.done.hasPrefix("label=") ? "Label" : cur.done.hasPrefix("check=") ? "CI check" : "Your sign-off"
+        let moves = HStack(spacing: 0) {
+            Button { if i > 0 && i < rs.stages.count { rs.stages.swapAt(i, i - 1) } } label: { Image(ds: "chevron-up").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i == 0).accessibilityLabel("Move stage \(i + 1) up")
+            Button { if i + 1 < rs.stages.count { rs.stages.swapAt(i, i + 1) } } label: { Image(ds: "chevron-down").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(i >= rs.stages.count - 1).accessibilityLabel("Move stage \(i + 1) down")
+            Button { if i < rs.stages.count && rs.stages.count > 1 { rs.stages.remove(at: i) } } label: { Image(ds: "close").frame(width: 24, height: 24).contentShape(Rectangle()) }.disabled(rs.stages.count <= 1).padding(.leading, DS.Space.s8).accessibilityLabel("Remove stage \(i + 1)")
+        }.buttonStyle(.borderless).foregroundColor(sub).frame(height: 24)
+        // The fields share the row's width with nothing beside them (the buttons sit on the key's line) and give way down to a floor,
+        // so a custom stage fits Repositories' detail at Settings' minimum width (#372)
+        return ruled(HStack(alignment: .top, spacing: DS.Space.s12) {
+            Text("\(i + 1)").font(sys(size: DS.TypeRole.label.size).monospacedDigit()).foregroundColor(dim).frame(width: 18, alignment: .trailing).padding(.top, 5)
+            VStack(alignment: .leading, spacing: DS.Space.s4) {
+                HStack(spacing: DS.Space.s8) {
+                    if builtin { Text(cur.key).font(sys(size: DS.TypeRole.label.size, weight: .semibold, design: .monospaced)).foregroundColor(fg).padding(.top, 4) }
+                    else { TextField("key", text: keyBind).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).frame(minWidth: 60, maxWidth: 180).accessibilityLabel("Stage \(i + 1) key") }
+                    Text(badge).font(sys(size: DS.TypeRole.caption.size, weight: .medium))
+                        .foregroundColor(builtin ? sub : accent).padding(.horizontal, DS.Space.s8).frame(height: 20)
+                        .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(builtin ? surface : accent.opacity(0.12))).padding(.top, 2).fixedSize()
+                    Spacer(minLength: 0)
+                    moves
+                }
+                if builtin {  // `code` in the requirement reads as code; a long one opens on More
+                    let long = cur.req.count > 160, open = rs.openStages.contains(cur.key)
+                    Text((try? AttributedString(markdown: cur.req, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(cur.req))
+                        .font(ds(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(long && !open ? 2 : nil).fixedSize(horizontal: false, vertical: true)
+                    if long {
+                        Button(open ? "Less" : "More") { rs.openStages.formSymmetricDifference([cur.key]) }
+                            .buttonStyle(.plain).font(ds(DS.TypeRole.caption)).foregroundColor(Color(accentSet.fg, dark: isDark)).accessibilityLabel(open ? "Show less of stage \(i + 1)" : "Show all of stage \(i + 1)")
+                    }
+                }
+                else {
+                    TextField("Requirement", text: reqBind).textFieldStyle(DSField()).accessibilityLabel("Stage \(i + 1) requirement")
+                    HStack(spacing: DS.Space.s8) {
+                        Picker("Done when", selection: Binding(
+                            get: { doneBind.wrappedValue.hasPrefix("label=") ? "label" : doneBind.wrappedValue.hasPrefix("check=") ? "check" : "signoff" },
+                            set: { doneBind.wrappedValue = $0 == "label" ? "label=" : $0 == "check" ? "check=" : "signoff" })) {
+                            Text("You sign off").tag("signoff"); Text("It has a label").tag("label"); Text("CI check passes").tag("check")
+                        }.labelsHidden().frame(width: 150)
+                        if doneBind.wrappedValue.hasPrefix("label=") {
+                            TextField("label", text: Binding(get: { String(doneBind.wrappedValue.dropFirst(6)) }, set: { doneBind.wrappedValue = "label=" + $0 }))
+                                .textFieldStyle(DSField()).frame(minWidth: 80, maxWidth: 160).accessibilityLabel("Stage \(i + 1) label")
+                        } else if doneBind.wrappedValue.hasPrefix("check=") {
+                            TextField("check name", text: Binding(get: { String(doneBind.wrappedValue.dropFirst(6)) }, set: { doneBind.wrappedValue = "check=" + $0 }))
+                                .textFieldStyle(DSField()).frame(minWidth: 80, maxWidth: 160).accessibilityLabel("Stage \(i + 1) check")
+                        } else {
+                            TextField("Run command (optional)", text: runBind).textFieldStyle(DSField()).font(sys(size: DS.TypeRole.label.size, design: .monospaced))
+                                .frame(minWidth: 80, maxWidth: 200).accessibilityLabel("Stage \(i + 1) run command")
+                        }
+                    }
+                    HStack(spacing: DS.Space.s8) {
+                        Picker("Owner", selection: ownerBind) {
+                            Text("Default owner").tag(""); Text("Agent").tag("agent"); Text("You").tag("me"); Text("Reviewers").tag("reviewers"); Text("CI").tag("ci")
+                        }.labelsHidden().frame(minWidth: 100, maxWidth: 140)
+                        Picker("Phase", selection: phaseBind) {
+                            Text("Default phase").tag(""); Text("Define").tag("define"); Text("Build").tag("build"); Text("Verify").tag("verify"); Text("Review").tag("review"); Text("Land").tag("land")
+                        }.labelsHidden().frame(minWidth: 100, maxWidth: 140)
+                    }
+                }
+            }
+        }.padding(.leading, DS.Space.s12).padding(.trailing, DS.Space.s12).padding(.vertical, 10))
+    }
+
+    @ViewBuilder var autoRun: some View {
+        banner("bolt", "Runs in the MR's workspace in a background tab, once per head commit, one job at a time. Never on goals marked hold, parked or automation. You're notified when it finishes or needs you. Saved as you change it.")
+        box {
+            ForEach(rs.autoKinds, id: \.kind) { k in
+                toggleRow(RulesStore.kinds.first { $0.0 == k.kind }?.1 ?? k.kind.capitalized, k.when, Binding(get: { rs.autoOn[k.kind] != nil }, set: { rs.setAuto(k.kind, $0 ? 0 : nil) }))
+                if let g = rs.autoOn[k.kind], !k.gates.isEmpty {
+                    let gateBind = Binding(get: { g }, set: { rs.setAuto(k.kind, $0) })
+                    dependent(off: false) {
+                        row("Then") {
+                            // Segmented when wide; pop-up at Repositories' 820pt minimum width so long gate names fit (#372)
+                            ViewThatFits(in: .horizontal) {
+                                Picker("\(k.kind): then", selection: gateBind) { ForEach(k.gates.indices, id: \.self) { Text(k.gates[$0]).tag($0) } }
+                                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                                Picker("\(k.kind): then", selection: gateBind) { ForEach(k.gates.indices, id: \.self) { Text(k.gates[$0]).tag($0) } }
+                                    .labelsHidden().fixedSize()
+                            }
+                        }
+                    }
+                }
+            }
+            if rs.autoKinds.isEmpty { note(rs.busy ? "Loading…" : "No auto-run jobs from \(hostLabel).").padding(DS.Space.s16) }
+        }
+    }
+
+    @ViewBuilder var prompts: some View {
+        let kindName = RulesStore.kinds.first { $0.0 == rs.kind }?.1 ?? ""
+        let kindBind = Binding(get: { rs.kind }, set: { rs.kind = $0; rs.getPrompt() })
+        let ownBind = Binding(get: { rs.reviewOwn }, set: { rs.reviewOwn = $0; if $0 && rs.review.isEmpty { rs.review = "{default}\n\n" } })
+        let ownPicker = Picker("Prompt", selection: ownBind) {
+            Text("Your own").tag(true); Text("Default").tag(false)
+        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+        box {
+            // Segmented tabs when wide; pop-up beside the own/default toggle (or stacked) at Repositories' 820pt minimum (#372)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: DS.Space.s12) {
+                    Picker("Button", selection: kindBind) { ForEach(RulesStore.kinds, id: \.0) { Text($0.1).tag($0.0) } }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    Spacer(minLength: DS.Space.s8)
+                    ownPicker
+                }
+                HStack(spacing: DS.Space.s8) {
+                    Picker("Button", selection: kindBind) { ForEach(RulesStore.kinds, id: \.0) { Text($0.1).tag($0.0) } }
+                        .labelsHidden().fixedSize()
+                    Spacer(minLength: DS.Space.s8)
+                    ownPicker
+                }
+                VStack(alignment: .leading, spacing: DS.Space.s8) {
+                    Picker("Button", selection: kindBind) { ForEach(RulesStore.kinds, id: \.0) { Text($0.1).tag($0.0) } }
+                        .labelsHidden().fixedSize()
+                    ownPicker
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(.horizontal, DS.Space.s12).padding(.vertical, 10)
+            VStack(alignment: .leading, spacing: DS.Space.s8) {
+                note("What the \(kindName) button hands its agent. Private to you: \(greenlightHome)/prompts/\(rs.repo)/\(rs.kind).md on \(hostLabel), never in the repo. Fills in \(rs.reviewVars.joined(separator: " ")); {default} pulls in the default.")
+                if rs.reviewOwn { editor($rs.review, "\(kindName) prompt for \(rs.repo)", height: 240) }
+                else {
+                    ScrollView { Text(rs.reviewDefault).font(sys(size: DS.TypeRole.label.size, design: .monospaced)).foregroundColor(sub).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                        .padding(DS.Space.s8).frame(height: 240).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(surface)).overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(edge))
+                }
+            }.padding(DS.Space.s12).overlay(alignment: .top) { Rectangle().fill(line).frame(height: 1) }
+            row("Agent", "Who runs the \(kindName) button, and on which model. Default: the agent Greenlight picks, on its own model.") {
+                Picker("Agent", selection: Binding(get: { !rs.promptModel.isEmpty }, set: { on in
+                    if on { rs.promptModel = c.model.isEmpty ? models[0].1 : c.model; rs.promptEffort = c.effort } else { rs.promptModel = ""; rs.promptEffort = "" }
+                })) { Text("Choose").tag(true); Text("Default").tag(false) }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            if !rs.promptModel.isEmpty {
+                ruled(ModelSelector(c: c, title: "\(kindName) model", hint: "Any harness: Claude Code, Codex, Antigravity, OpenCode, Pi or Gemini CLI.", model: $rs.promptModel, effort: $rs.promptEffort, tier: .capable))
+            }
+        }
+        saveRow("Save prompt", rs.saveReview)
+    }
+
+    @ViewBuilder var instructions: some View {
+        heading("Instructions", "Standing instructions Greenlight reads in the chat and on every run: how to talk to you, what to never do, what to always check. A repo's own rules live in Repositories › Rules.")
+        editor($rs.instructions, "Instructions for Greenlight", height: 380, placeholder: "Reply in short sentences.\nNever push to main without asking.")
+        saveRow("Save instructions", rs.saveInstructions) { note("Instructions.md on \(hostLabel)") }
+        box("Always allowed in the chat", aside: "On \(hostLabel)") {
+            if rs.chatAllow.isEmpty {
+                note("None yet. When the chat asks to run a command, Always allow keeps it here, so it runs without asking again.").padding(DS.Space.s12)
+            }
+            ForEach(rs.chatAllow, id: \.self) { r in
+                row(r.hasPrefix("Bash(") && r.hasSuffix(":*)") ? String(r.dropFirst(5).dropLast(3)) + " …" : r, "Runs without asking") {
+                    Button("Remove", role: .destructive) { rs.removeChatAllow(r) }.disabled(rs.busy).accessibilityLabel("Remove \(r)")
+                }
+            }
+        }
+    }
+
+    /// Settings → Import (#195): another ADE's repos and goals into Greenlight's own engine. Read-only on the other side,
+    /// a goal you have is never overwritten, and it can run again any time.
+    @ViewBuilder var importPane: some View {
+        heading("Import", "Bring repositories and workspace goals in from another workspace app. Nothing there changes, a goal you already have is kept, and you can run it again any time.")
+            .onAppear { rs.importDetect() }
+        box("From", aside: "On \(hostLabel)") {
+            ForEach(RulesStore.importSources, id: \.0) { s in
+                let found = rs.importFound[s.0] == true
+                toggleRow(s.1, found ? "Found" : "Not found", Binding(get: { rs.importOn.contains(s.0) },
+                                                                    set: { on in if on { rs.importOn.insert(s.0) } else { rs.importOn.remove(s.0) }; rs.importTouched = true; rs.importPlan = nil }))
+                    .disabled(!found)
+            }
+            row("Folders", "Git repos up to three levels down, for an app that keeps plain checkouts (Rex, a terminal). Comma-separated full paths.") {
+                TextField("~/code", text: $rs.importPaths).textFieldStyle(.roundedBorder).font(sys(size: DS.TypeRole.label.size, design: .monospaced))
+                    .frame(width: 240).onChange(of: rs.importPaths) { rs.importPlan = nil }.accessibilityLabel("Folders to scan")
+            }
+        }
+        HStack(spacing: DS.Space.s8) {
+            Button("Preview") { rs.importRun(apply: false) }.disabled(rs.busy)
+            Button("Import") { rs.importRun(apply: true) }.buttonStyle(.borderedProminent).disabled(rs.busy || rs.importPlan == nil)
+            if rs.busy { ProgressView().controlSize(.small) }
+            Spacer(minLength: 0)
+        }
+        if let p = rs.importPlan {
+            let repos = (p["repos"] as? [String]) ?? [], goals = (p["goals"] as? [String: Any]) ?? [:], kept = (p["kept"] as? [String: Any]) ?? [:]
+            box("What it adds") {
+                row("Repositories", repos.isEmpty ? "None new" : repos.prefix(4).map(tildePath).joined(separator: "\n") + (repos.count > 4 ? "\n…and \(repos.count - 4) more" : "")) {
+                    Text("\(repos.count)").font(ds(DS.TypeRole.body).monospacedDigit()).foregroundColor(fg)
+                }
+                row("Goals", kept.isEmpty ? "For workspaces with none yet" : "\(kept.count) you already have stay as they are") {
+                    Text("\(goals.count)").font(ds(DS.TypeRole.body).monospacedDigit()).foregroundColor(fg)
+                }
+            }
+            let errs = ((p["sources"] as? [String: Any]) ?? [:]).compactMap { k, v in ((v as? [String: Any])?["error"] as? String).map { (k, $0) } }
+            // an app: "RuntimeError: t3 server not running" → the why, not the class; folders: each one's own reason, whole
+            let apps = errs.filter { $0.0 != "folder" }.map { k, e in "\(k) (\(e.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? e))" }.sorted()
+            if !apps.isEmpty { note("Couldn't read " + apps.joined(separator: ", ") + ". The rest still imports.") }
+            if let f = errs.first(where: { $0.0 == "folder" }) { note((f.1.contains("; ") ? "Skipped folders: " : "Skipped a folder: ") + f.1 + ".") }
+        }
+        if !rs.importDone.isEmpty { note(rs.importDone) }
+        if !rs.status.isEmpty { note(rs.status) }
+    }
+    func tildePath(_ p: String) -> String { let h = NSHomeDirectory(); return p.hasPrefix(h + "/") ? "~" + p.dropFirst(h.count) : p }
+
+    @ViewBuilder var memory: some View {
+        split("Memory", "What Greenlight has learned, one note each. It reads them before every run.",
+              add: ("New note", { rs.note = ""; rs.noteText = "---\nname: \ndescription: \nmetadata:\n  type: project\n---\n\n" }),
+              empty: rs.notes.isEmpty && rs.note.isEmpty && rs.noteText.isEmpty && !rs.busy ? ("bookmark", "No notes yet", "A note is one thing Greenlight has learned. It reads them before every run.") : nil) {
+            ForEach(rs.notes, id: \.name) { n in
+                listItem(n.name, n.text.split(separator: "\n").first { $0.hasPrefix("description:") }.map { $0.dropFirst(12).trimmingCharacters(in: .whitespaces) } ?? "",
+                         on: rs.note == n.name) { rs.note = n.name; rs.noteText = n.text }
+            }
+            if rs.notes.isEmpty && rs.busy { note("Loading…").padding(DS.Space.s12) }
+        } detail: {
+            let existing = rs.notes.contains { $0.name == rs.note }
+            if rs.note.isEmpty && rs.noteText.isEmpty {
+                emptyDetail("bookmark", "No note selected", "Pick one from the list, or start a new one under it.")
+            } else {
+            if existing { Text(rs.note + ".md").font(ds(DS.TypeRole.titleSm)).foregroundColor(fg) }
+            else { TextField("my-decision", text: $rs.note).textFieldStyle(DSField()).frame(width: 260).accessibilityLabel("New note name") }
+            editor($rs.noteText, "Note text", height: 340, title: "Note", aside: "Keep the frontmatter: it's the index line.")
+            saveRow("Save note", rs.saveNote) {
+                Button("Delete note", role: .destructive, action: rs.deleteNote).disabled(rs.busy || !existing)
+            }.disabled(rs.note.isEmpty)
+            note("Notes live in greenlight's memory folder on \(hostLabel). A note deleted here can come back from this Mac's copy on the next sync.sh.")
+            }
+        }
+    }
+}

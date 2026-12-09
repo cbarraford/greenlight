@@ -1,0 +1,232 @@
+import AppKit
+import Foundation
+import WebKit
+
+extension App {
+    func termMessage(_ b: [String: Any], from web: WKWebView?) {
+        guard let wid = termId(web) else { return }  // a closed window's page, still flushing
+        let tid = b["id"] as? Int ?? 0, id = "\(wid):\(tid)", cols = b["cols"] as? Int ?? 80, rows = b["rows"] as? Int ?? 24
+        // ids that reach a shell command: a tmux session name, a worktree path 
+        let session = (b["session"] as? String).flatMap { isValidSessionName($0) ? $0 : nil }
+        if let c = b["cmd"] as? String, b["boot"] == nil, !["in", "size", "badge", "band", "title", "notify", "ready", "painted", "error", "localName", "trees", "turn", "focusWs"].contains(c) {
+            Diag.event("action", ["cmd": c, "page": "terminal"])  // the command, never its payload; keystrokes and resizes aren't actions
+        }
+        switch b["cmd"] as? String {
+        case "ready":
+            for k in Set(Array(ptys.keys) + termBridge.paneIds(prefix: "\(wid):")) where k.hasPrefix("\(wid):") { stopPty(k); ptySession[k] = nil }  // a (re)loaded page starts with no tabs: detach, restore reattaches
+            // ponytail: a reattach shows tmux's current screen only (older scrollback stays in tmux), and sessions a crash
+            // orphaned before a save stay on the socket; reap ones not in the saved layout here if they pile up
+            termLoaded = true
+            func jsonFile(_ u: URL) -> Any? {
+                (try? Data(contentsOf: u)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+            }
+            if let web {
+                termTheme(web)
+                var boot: [String: Any] = [
+                    "asked": askedWorkspaces.sorted(),
+                    "slide": greenlight.sidebarSlide,
+                    "opens": pendingFloor.removeValue(forKey: wid) ?? (wid != 0 || !opensBasement ? "pipe" : "basement"),  // New windows: the Pipe; an L1's Basement: as l1Down asked
+                ]
+                // the floor and the trees before the layout (issue 196): the sidebar is out before the first frame, and a one-project window
+                // has its host and folder at restore, so its first shell doesn't wait on dash.py trees
+                if let projs = jsonFile(projectsFile) { boot["projects"] = projs }
+                // every ready marks its window loaded, a payload or not (none held then: holding needs a published one)
+                let held = paneReplay.takeHeld(for: wid, open: Set(termWins.keys))
+                if var obj = paneReplay.replay(lastTreesObj) {
+                    if !held.isEmpty { obj["pane_events"] = held }
+                    boot["workspaces"] = obj
+                }
+                // a Basement button's worktree before the layout: restore opens it (pendingWs) in place of a first shell
+                if wid == 0 {
+                    wantFloor = nil
+                    if let p = wantWs { wantWs = nil; boot["ws"] = ["path": p, "resume": wantResume]; wantResume = [:] }
+                }
+                if let launch = pendingTermLaunch.removeValue(forKey: wid) {
+                    boot["launch"] = ["path": launch.path, "resume": launch.resume]
+                }
+                if let st = jsonFile(termState(wid)) { boot["restore"] = st }
+                web.callJS("window.term && term.bootstrap", [boot])
+            }
+            flushPalette(web)  // palette actions it missed
+            if lastTreesObj == nil || Date().timeIntervalSince(treesFreshAt) > 5 { pushTrees() }
+        case "painted": break  // its restored layout has drawn: userContentController reveals the window
+        case "open":
+            guard let session else { return }
+            let run = b["run"] as? String ?? ""; if !run.isEmpty { greenlight.active() }  // as a typed command ("in") counts
+            openPane(wid: wid, tid: tid, session: session, ws: b["ws"] as? String ?? "", cols: cols, rows: rows, run: run, web: web)
+        case "focusWs":
+            let ws = b["ws"] as? String ?? ""
+            if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd) }
+        case "in":
+            let d = b["d"] as? String ?? ""
+            if var q = ptyPendingIn[id] {
+                let used = q.reduce(0) { $0 + $1.utf8.count }
+                if used + d.utf8.count <= 4096 { q.append(d); ptyPendingIn[id] = q }
+            }
+            if !termBridge.write(id: id, text: d) { ptys[id]?.write(d) }
+            greenlight.active()
+            if typedKeys(d), let cwd = ptyWs[id] { ([greenlight] + l1s.values.map(\.c)).forEach { $0.typed(in: cwd) } }  // answering an agent Chief pointed at
+        case "size":
+            ptySize[id] = (cols, rows)
+            if !termBridge.resize(id: id, cols: cols, rows: rows) { ptys[id]?.resize(cols: cols, rows: rows) }
+        case "close":  // you closed it: the session goes too, but an agent's own (keep) only detaches, as quitting the app does
+            let kill = App.closeEnds(b, session: session) { self.heldElsewhere($0, except: { $0 == id }) }
+            let wasBridged = termBridge.hasPane(id)
+            stopPty(id, killSession: kill); ptySession[id] = nil
+            if !wasBridged, kill, let session, let at = paneTarget(b["ws"] as? String ?? ""),
+               !termBridge.killSession(host: at.host, session: session) {
+                ssh("\(App.tmux) kill-session -t \(shellQuote("=" + session)) 2>/dev/null", on: at.host)
+            }
+        case "hide":  // its last tab closed: as its close button (upstairs it's out of sight already); a second Center's Basement goes up to it
+            if wid == 0 { if !upstairs, !closeShare(termWindow) { hideLevel(termWindow) } } else if let l = basementOwner(wid) { l1Up(l) } else { closeTermWindow(wid) }
+        case "title": floors[wid]?.project = String((b["text"] as? String ?? "").prefix(80)); floors[wid]?.colors = b["colors"] as? [String] ?? []
+            if let l = b["list"] as? [[String: Any]] { projList = l; projectsLoaded = true; syncL1(); syncDashPaths() }
+        case "side": floors[wid]?.at = b["open"] as? Bool ?? false ? "basement" : "pipe"; if wid == 0 { termSide = b["open"] as? Bool ?? false; syncOrbs() }  // the green light shows only while the Basement's sidebar is open
+        case "only":  // the title's Show projects: this window's set, changed in place (its shells stay)
+            let only = b["only"] as? [String]
+            if b["only"] != nil, !(b["only"] is NSNull), only == nil || only!.count > 100 { return }
+            setTermOnly(wid, only)  // this window's own (window 0's too: the main Center's pick is apart)
+        case "window":  // New window: all projects (only null) or some, by id ("" is No Man's Land)
+            let only = b["only"] as? [String]
+            if b["only"] != nil, !(b["only"] is NSNull), only == nil { return }
+            newTermWindow(only, from: web?.window)
+        case "look":  // Customize look: the page wrote the whole prompt; the answer goes back raw, the page checks every value
+            guard let text = b["text"] as? String, text.count <= 8000 else { return }
+            // ponytail: Sonnet for looks (Haiku's palettes clashed); a Settings picker if you want to choose
+            let lookFallbacks = resolvedModelFallbacks(saved: greenlight.modelFallbacks, primaryModel: "claude-sonnet-5-5", rawOptions: greenlight.availableModels, tier: .capable, allowedHarnesses: writerHarnesses)
+            claudeP(text, model: "claude-sonnet-5-5", fallbacks: lookFallbacks) { [weak web] out in web?.callJS("term.looked", [String(out.prefix(4000))]) }
+        case "band":  // the tab strip's computed color, so the title band matches it
+            if let color = parseCSSColor(b["color"] as? String ?? "") { web?.window?.backgroundColor = color }
+        case "trees": pushTrees()
+        case "rescan": rescan()  // the Basement footer's ↻, as Greenlight Center's
+        case "turn":  // a Claude pane's spinner stayed gone: dash.py turn reads its screen (greenlight's agent_state), answered with term.turn
+            guard let session, let ws = b["ws"] as? String, runsScripts(ws), let at = paneTarget(ws) else { return }  // @host shells: no scripts there; @local: this Mac's own
+            var out = ""
+            ssh("\(pyCmd(on: at.host))/dash.py turn \(shellQuote(session))", on: at.host, onLine: { out += $0 }, onExit: { [weak web] code in
+                let o = out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? ["session": session, "error": "exit \(code)"]
+                web?.callJS("window.term && term.turn", [o])
+            })
+        case "history":  // ⌘F History: capture newest 2 MB of unwrapped tmux scrollback for unified search
+            guard let session, let at = paneTarget(b["ws"] as? String ?? "") else { return }
+            historyProcs.removeValue(forKey: id)?.terminate()
+            var out = ""
+            historyProcs[id] = ssh("\(App.tmux) capture-pane -p -J -S -10000 -t \(shellQuote("=" + session + ":")) 2>/dev/null | tail -c 2000000", on: at.host,
+                onLine: { if out.utf8.count < 2_100_000 { out += String($0.suffix(500_000)) + "\n" } },
+                onExit: { [weak self, weak web] _ in
+                    self?.historyProcs.removeValue(forKey: id)
+                    web?.callJS("window.term && term.history", [tid, out])
+                })
+        case "suggest":  // the sidebar card's next-step button: dash.py suggest (cached per state), answered with term.suggest
+            if let name = b["name"] as? String, isValidWorkspaceName(name) { suggest(name) }
+        case "tree":  // the sidebar's workspace menu: dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path>, answered with term.tree(json)
+            guard let op = b["op"] as? String, sidebarOps.contains(op), (b["text"] as? String)?.count ?? 0 <= 20000, let path = b["path"] as? String,
+                  isValidPosixPath(path) else { return }
+            var out = ""
+            let h = workspaceHost(path: path, fallback: greenlight.chatHost)
+            ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
+                onLine: { out += $0 }, onExit: { [weak self, weak web] code in
+                let js = safeJSONPayload(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
+                web?.callJSRawJSON("window.term && term.tree", js)
+                if op != "info" && op != "diff" && op != "preview" { self?.pushTrees() }
+                if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }
+            })
+        case "palette":
+            openPalette(actionsMode: (b["mode"] as? String) == "actions", from: web?.window)
+        case "dwim":  // ⌘J's palette, typed with nothing to jump to: a board command (dwim.py), else a question for Chief in the chat
+            guard let t = b["text"] as? String else { return }
+            runPaletteDWIM(t, from: web)
+        case "dwimUndo": greenlight.undoToast((b["id"] as? String).flatMap(UUID.init(uuidString:)))
+        case "url":  // a link in a terminal: web links only, the output isn't ours to trust
+            if let u = URL(string: b["url"] as? String ?? ""), ["http", "https"].contains(u.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(u) }
+        case "openFile":  // OSC 8 file:// hyperlink or file:line reference: open in Zed/Cursor/VS Code on that host
+            guard let at = paneTarget(b["ws"] as? String ?? "") else { return }
+            guard let (bid, app, _) = editorApp() else { return toastTerm(web, "No Zed, Cursor or VS Code installed") }
+            var rawPath = (b["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawPath.lowercased().hasPrefix("file://") {
+                guard let u = URL(string: rawPath) ?? rawPath.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
+                      u.scheme?.lowercased() == "file", (u.host ?? "").isEmpty || u.host?.lowercased() == "localhost" else {
+                    return toastTerm(web, "Couldn't open \(rawPath.prefix(200))")
+                }
+                rawPath = u.path
+            }
+            let liveCwd = (b["cwd"] as? String).flatMap { normalizePosixPath($0) } ?? ""
+            let baseCwd = !liveCwd.isEmpty ? liveCwd : at.cwd
+            let localHome = isLocalHost(at.host) ? NSHomeDirectory() : nil
+            let intOpt: (Any?) -> Int? = { ($0 as? Int) ?? ($0 as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : Int(exactly: $0) } }
+            guard let norm = normalizePosixPath(rawPath, cwd: baseCwd, localHome: localHome),
+                  let target = editorOpenFile(bid: bid, host: at.host, path: norm, line: intOpt(b["line"]), col: intOpt(b["col"])) else {
+                return toastTerm(web, "Couldn't open \(rawPath.prefix(200))")
+            }
+            launchEditorTarget(target, app: app)
+        case "settings":  // the hover card's "Edit <repo>'s prompt…"
+            if let r = b["repo"] as? String, isValidRepoName(r) {
+                let k = b["kind"] as? String ?? "", kind = RulesStore.kinds.contains { $0.0 == k } ? "/" + k : ""
+                greenlight.settingsTab = "Repositories"; greenlight.settingsRepo = r + kind; appSettings()
+            } else { if b["tab"] as? String == "Projects" { greenlight.settingsTab = "Projects" }; appSettings() }  // Jump › Settings; Edit projects… (Settings › Projects)
+        case "up": goUp(from: web)  // Jump › Greenlight Center
+        case "localName":  // the sidebar's Rename on this Mac
+            let n = String((b["name"] as? String ?? "").trimmingCharacters(in: .whitespaces).prefix(60)); greenlight.localName = n == localDefault ? "" : n
+        case "notify":  // auto-run's jobs, and an agent that finished or wants you (the page sends one per change, any window)
+            if let t = b["title"] as? String, let body = b["body"] as? String {
+                let pane: [String: Any]? = (b["pane"] as? Int).map { ["wid": wid, "windowNumber": web?.window?.windowNumber ?? -1, "pane": $0, "session": String((b["session"] as? String ?? "").prefix(100)), "ws": String((b["ws"] as? String ?? "").prefix(300))] }
+                greenlight.notify(title: String(t.prefix(200)), body: String(body.prefix(500)), subtitle: nil, reply: false, pane: pane)
+            }
+        case "copy":
+            if let s = b["text"] as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string) }
+        case "save":
+            if let st = b["state"], JSONSerialization.isValidJSONObject(st), let d = try? JSONSerialization.data(withJSONObject: st) {
+                try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+                try? d.write(to: termState(wid), options: .atomic)
+            }
+        case "name":
+            let tab = b["tab"] as? Int ?? 0, auto = b["auto"] as? Bool ?? false
+            let reply: (String) -> Void = { [weak web] n in web?.callJS("window.term && term.named", [tab, n]) }
+            if auto && !greenlight.termAutoName { return reply("") }  // still answer: the page counts auto runs in flight
+            aiTabName(b["text"] as? String ?? "", model: greenlight.termNameModel, effort: greenlight.termNameEffort, fallbacks: greenlight.activeTermNameFallbacks, done: reply)
+        case "badge":  // agents waiting on you, per window: the Dock icon shows the sum
+            termBadges[wid] = max(0, b["n"] as? Int ?? 0)
+            let n = termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+        case "file":  // a dropped or pasted file: written where the pane's shell runs (uid-private 0700 dir, 0600 file), its path goes back to be pasted
+            guard let at = paneTarget(b["ws"] as? String ?? ""), let data = b["data"] as? String, data.count <= 14_000_000,
+                  data.range(of: #"^[A-Za-z0-9+/=]*$"#, options: .regularExpression) != nil else { return }
+            let fname = droppedFileName(b["name"] as? String ?? "")
+            var writtenPath = ""
+            ssh("umask 077; d=\"${XDG_RUNTIME_DIR:-/tmp}/greenlight-$(id -u)\"; [ ! -L \"$d\" ] && mkdir -p \"$d\" && chmod 700 \"$d\" && [ -O \"$d\" ] && p=\"$d/\"\(shellQuote(fname)) && base64 -d > \"$p\" && printf '%s\\n' \"$p\"",
+                on: at.host, stdin: data, onLine: { writtenPath = $0 }, onExit: { [weak web] code in
+                web?.callJS("window.term && term.filed", [tid, code == 0 && !writtenPath.isEmpty ? writtenPath : ""])
+            })
+        case "port":  // a dev-server port chip: localhost here, else through an ssh tunnel to the pane's host first; its state goes back to every window
+            guard let port = b["port"] as? Int, (1024...65535).contains(port), let at = paneTarget(b["ws"] as? String ?? ""),
+                  let u = URL(string: "http://localhost:\(port)") else { return }
+            if at.host.isEmpty || at.host == "local" { NSWorkspace.shared.open(u); return }
+            let key = "\(at.host):\(port)"
+            if tunnels[key]?.isRunning == true { NSWorkspace.shared.open(u); return tunnelState(key, "open") }
+            let p = Process(); p.executableURL = URL(fileURLWithPath: sshBin)
+            p.arguments = ["-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", "\(port):localhost:\(port)"] + devSsh(at.host) + ["--", at.host]
+            p.standardError = FileHandle.nullDevice
+            // ControlPath=none: through a ControlMaster the forward lands on the shared master and this ssh exits at once, so it would outlive the app
+            p.terminationHandler = { [weak self] q in DispatchQueue.main.async { if self?.tunnels[key] === q { self?.tunnels[key] = nil; self?.tunnelState(key, q.terminationStatus == 0 ? "closed" : "failed") } } }  // ssh exiting on its own (port taken, host down, dropped): failed; Cancel removes it first
+            guard (try? p.run()) != nil else { return tunnelState(key, "failed") }
+            tunnels[key] = p; tunnelState(key, "opening")
+            // ponytail: 1.5s for ssh to bind; a local port already in use makes ssh exit (ExitOnForwardFailure), which reads as failed
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard self?.tunnels[key] === p else { return }
+                if p.isRunning { NSWorkspace.shared.open(u); self?.tunnelState(key, "open") } else { self?.tunnelState(key, "failed") }
+            }
+        case "untunnel":  // Cancel / Close on a port row: ends that tunnel
+            guard let port = b["port"] as? Int, let at = paneTarget(b["ws"] as? String ?? "") else { return }
+            let key = "\(at.host):\(port)"
+            if let p = tunnels.removeValue(forKey: key) { p.terminate() }
+            tunnelState(key, "closed")
+        case "edit":  // Open in editor: Zed, Cursor or VS Code, whichever is installed first; over ssh for a remote host
+            guard let at = paneTarget(b["ws"] as? String ?? ""), !at.cwd.isEmpty else { return }
+            guard let (bid, app, _) = editorApp() else { return toastTerm(web, "No Zed, Cursor or VS Code installed") }
+            if let target = editorOpen(bid: bid, host: at.host, cwd: at.cwd) { launchEditorTarget(target, app: app) }
+            else { toastTerm(web, "Couldn't open \(at.cwd) on \(at.host)") }
+        case "error":
+            NSLog("greenlight terminal error: %@", b["text"] as? String ?? "")
+            Diag.event("js_error", ["page": "terminal", "name": b["name"] ?? NSNull(), "line": b["line"] ?? NSNull(), "col": b["col"] ?? NSNull()])
+        default: break
+        }
+    }
+}

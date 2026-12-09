@@ -14,6 +14,10 @@ def _swift_source() -> str:
     return "\n".join(p.read_text(encoding="utf-8") for p in check_safety.swift_files(ROOT))
 
 
+def _read(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
 def _exported_js_methods(html_path: Path, namespace: str) -> set[str]:
     """Extract method names attached to `window.<namespace> = { ... }` in an HTML page."""
     text = html_path.read_text(encoding="utf-8")
@@ -29,8 +33,24 @@ def _exported_js_methods(html_path: Path, namespace: str) -> set[str]:
     return methods
 
 
+def _swift_bridge_calls(swift: str, ns: str) -> set[str]:
+    """Collect `<ns>.<method>` (and `<ns>?.<method>`) targets invoked across Swift bridge helpers."""
+    called: set[str] = set()
+    method_re = re.compile(rf"\b{ns}\??\.([A-Za-z_$][\w$]*)")
+    for m in re.finditer(r"\b(?:callJS|callJSRawJSON|broadcastJS|broadcastRawJSON)\(", swift):
+        arg_text, _ = check_safety._extract_swift_call_arg(swift, m.end() - 1)
+        for lit in re.findall(r'"([^"]*)"', arg_text):
+            called.update(method_re.findall(lit))
+    # Also catch named bridge vars (e.g. `let fn = cond ? "window.mc && mc.logextras" : "window.mc && mc.logshared"`)
+    for lit in re.findall(rf'"window\.{ns}\s*&&\s*{ns}\.([A-Za-z_$][\w$]*)"', swift):
+        called.add(lit)
+    if ns == "stage":  # voice mode's js/put helpers and stage protocol commands call stage.<method> by name
+        called.update(re.findall(r'"stage\.([A-Za-z_$][\w$]*)"', swift))
+    return called
+
+
 def test_swift_to_js_bridge_exports_exist():
-    """Every `callJS("...<ns>.<method>")` in Swift must exist on window.<ns> in its HTML page."""
+    """Every `callJS` / `callJSRawJSON` invoking `<ns>.<method>` in Swift must exist on window.<ns> in its HTML page."""
     swift = _swift_source()
     bridges = {
         "mc": _exported_js_methods(ROOT / "app" / "dashboard.html", "mc"),
@@ -38,11 +58,116 @@ def test_swift_to_js_bridge_exports_exist():
         "stage": _exported_js_methods(ROOT / "app" / "stage.html", "stage"),
     }
     for ns, exported in bridges.items():
-        called = set(re.findall(rf'callJS\(\s*"[^"]*\b{ns}\.([A-Za-z_$][\w$]*)"', swift))
-        if ns == "stage":  # voice mode's js(_:_:) helper calls the stage by name too
-            called |= set(re.findall(r'\bjs\(\s*"stage\.([A-Za-z_$][\w$]*)"', swift))
+        called = _swift_bridge_calls(swift, ns)
+        assert called, f"Expected Swift bridge invocations for {ns}"
         missing = called - exported
-        assert not missing, f"Swift callJS invokes missing {ns}.<method> not exported in HTML: {sorted(missing)}"
+        assert not missing, f"Swift bridge invokes missing {ns}.<method> not exported in HTML: {sorted(missing)}"
+    # Spot-check dynamic/ternary/arrow bridge targets that simple prefix regexes miss
+    assert {"logextras", "logshared", "asked", "answered"} <= _swift_bridge_calls(swift, "mc")
+    assert {"bootstrap", "isRestored", "ws", "showPane"} <= _swift_bridge_calls(swift, "term")
+    assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
+
+
+def _swift_code_only(text: str, literals: list[str] | None = None) -> str:
+    """Swift source with `//` and (nested) `/* */` comments dropped and each string literal (interpolations included)
+    reduced to `""`, so a `reload()`, `}` or `//` inside either can't be read as code. The line count is kept.
+    Each literal it reduced is appended to `literals` when given."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        end = check_safety._skip_swift_string(text, i)
+        if end is not None:
+            if literals is not None:
+                literals.append(text[i:end])
+            out.append('""' + "\n" * text.count("\n", i, end))
+            i = end
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            out.append(" " + "\n" * text.count("\n", i, j))
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+# Recovering a crashed page: reload it, or load it again (`loadFileURL` for the bundled pages, `load(URLRequest…)` for
+# an http(s) one, `loadHTMLString`). A bare `load(` isn't enough: `cache.load()` doesn't touch the web view. It's a
+# text heuristic that leans toward failing: a request held in a variable has to be loaded as `load(URLRequest…)`.
+_RECOVERS_PAGE = re.compile(r"\b(?:reload(?:FromOrigin)?|loadFileURL|loadHTMLString)\(|\bload\(\s*URLRequest\b")
+
+
+def _terminate_handlers_without_reload(swift: str) -> list[str]:
+    """Bodies of `webViewWebContentProcessDidTerminate` implementations that never reload or re-load the page.
+    The source is reduced to code once, from its start, so a commented-out or quoted `func` isn't an implementation
+    and a `reload()` or `}` in a comment or string neither passes nor cuts short the body."""
+    code = _swift_code_only(swift)
+    bad = []
+    for m in re.finditer(r"\bfunc\s+`?webViewWebContentProcessDidTerminate\b`?[^{]*\{", code):
+        body = check_safety._extract_brace_block(code, m.end() - 1)
+        if not _RECOVERS_PAGE.search(body):
+            bad.append(body)
+    return bad
+
+
+def test_webcontent_terminate_handlers_reload():
+    """Implementing webViewWebContentProcessDidTerminate turns off WebKit's auto-reload of a crashed page, so any
+    implementation must reload it itself (or the dashboard/terminal stays blank until relaunch)."""
+    assert _terminate_handlers_without_reload(_swift_source()) == []
+    no_reload = "func webViewWebContentProcessDidTerminate(_ w: WKWebView) { (w as? CenterWeb)?.resetLeaving() }"
+    reloads = "func webViewWebContentProcessDidTerminate(_ w: WKWebView) {\n    (w as? CenterWeb)?.resetLeaving()\n    w.reload()\n}"
+    assert len(_terminate_handlers_without_reload(no_reload)) == 1
+    assert _terminate_handlers_without_reload(reloads) == []
+    head = "func webViewWebContentProcessDidTerminate(_ w: WKWebView) {\n"
+    # a reload only in a comment (line, block or nested block) doesn't count
+    for fake in ("    // TODO w.reload()\n", "    /* w.reload() */\n", "    /* a /* w.reload() */ b */\n"):
+        assert len(_terminate_handlers_without_reload(head + fake + "}\nfunc other() { w.reload() }")) == 1, fake
+    # a `}` or a stray quote in a comment doesn't cut the body short or run it into later code
+    assert _terminate_handlers_without_reload(head + '    // close } here, say "hi\n    w.reload()\n}') == []
+    assert len(_terminate_handlers_without_reload(head + '    // say "hi\n}\nfunc other() { w.reload() }')) == 1
+    # re-loading the page's file or HTML recovers it too; a `//` inside a string isn't a comment
+    assert _terminate_handlers_without_reload(head + "    w.loadFileURL(u, allowingReadAccessTo: d)\n}") == []
+    assert _terminate_handlers_without_reload(head + '    w.load(URLRequest(url: URL(string: "http://x/}")!))\n}') == []
+    # a commented-out (line or block) or quoted implementation is not an implementation
+    assert _terminate_handlers_without_reload("// " + head + "}") == []
+    assert _terminate_handlers_without_reload("/*\n" + head + "}\n*/") == []
+    assert _terminate_handlers_without_reload('let s = """\n' + head + '}\n"""') == []
+    # a `/` earlier on the line, an attribute, or a backticked name doesn't hide a real handler
+    for pre in ("/* x */ ", "let a = 1 / 2; ", 'let u = "http://x"; ', "@objc "):
+        assert len(_terminate_handlers_without_reload(pre + head + "}")) == 1, pre
+    ticked = head.replace("webViewWebContentProcessDidTerminate", "`webViewWebContentProcessDidTerminate`")
+    assert len(_terminate_handlers_without_reload(ticked + "}")) == 1
+    # loading something other than the page, or naming reload() in a string, doesn't recover it
+    for fake in ("    cache.load()\n", "    NSImage.load(x)\n", '    NSLog("not calling reload()")\n'):
+        assert len(_terminate_handlers_without_reload(head + fake + "}")) == 1, fake
+    assert _terminate_handlers_without_reload(head + "    w.loadHTMLString(html, baseURL: nil)\n}") == []
+    # a block comment or a multi-line string keeps its newlines
+    assert _swift_code_only("a /* x\ny */ b") == "a  \n b"
+    assert _swift_code_only('a """\nx\n""" b') == 'a ""\n\n b'
+    # a string inside an interpolation (a `#` that looks like a raw-string opener, a `/*`, a quoted brace) doesn't
+    # knock the lexer out of step: a later handler is still seen, and a body still ends at its own `}`
+    for pre in ('let s = "[\\(String(repeating: "#", count: f))]"\n', 'let s = "\\(a ?? "/*")"\n'):
+        assert len(_terminate_handlers_without_reload(pre + head + '}\nlet z = "q"#\n')) == 1, pre
+    quoted_open = head + '    NSLog("\\(x ? "{" : "")")\n}\nfunc other() { w.reload() }'
+    assert len(_terminate_handlers_without_reload(quoted_open)) == 1
+    assert _terminate_handlers_without_reload(head + '    NSLog("\\(x ? "}" : "")")\n    w.reload()\n}') == []
+    assert len(_terminate_handlers_without_reload(head + '    NSLog("\\(x ? "reload()" : "")")\n}')) == 1
+    # the real sources lex in step: no one-line literal runs across a newline (the quote-in-interpolation bug read
+    # VoiceViews.swift as one literal from line 546 to 643, then fell back in step), and a reload-less handler after
+    # all of them is still found
+    literals: list[str] = []
+    _swift_code_only(_swift_source(), literals)
+    assert [s[:80] for s in literals if "\n" in s and not s.lstrip("#").startswith('"""')] == []
+    assert len(_terminate_handlers_without_reload(_swift_source() + "\n" + head + "}")) == 1
 
 
 def test_dash_snapshot_contract_shape(tmp_path, monkeypatch):
@@ -73,9 +198,12 @@ def test_model_selector_swift_contracts():
     """Reusable ModelSelector avoids SwiftUI macros, uses valid DS icons, and powers all 6 Settings model pickers."""
     import icons
 
-    selector_src = (ROOT / "app" / "Sources" / "ModelSelector.swift").read_text(encoding="utf-8")
-    views_src = (ROOT / "app" / "Sources" / "Views.swift").read_text(encoding="utf-8")
-    config_src = (ROOT / "app" / "Sources" / "Config.swift").read_text(encoding="utf-8")
+    selector_src = _read("app/Sources/ModelSelector.swift")
+    views_src = "\n".join(
+        _read(f"app/Sources/{name}")
+        for name in ("SettingsMacPanes.swift", "SettingsHostPanes.swift", "SettingsView.swift", "Views.swift")
+    )
+    catalog_src = _read("app/Sources/ModelCatalog.swift")
 
     # Command Line Tools swiftc has no SwiftUI macro plugin: @State and @Observable are disallowed
     assert "@State " not in selector_src and "@Observable" not in selector_src
@@ -88,10 +216,79 @@ def test_model_selector_swift_contracts():
     # Every icon returned by ModelManufacturer.icon, modelIcon(for:harness:), and harnessIcon exists in brand/icons
     available_icons, errs = icons.load(ROOT)
     assert errs == []
-    m_mfg = re.search(r"enum ModelManufacturer.*?^\}", config_src, re.S | re.M)
-    m_ico = re.search(r"func modelIcon\(.*?^\}", config_src, re.S | re.M)
-    m_har = re.search(r"func harnessIcon\(.*?^\}", config_src, re.S | re.M)
+    m_mfg = re.search(r"enum ModelManufacturer.*?^\}", catalog_src, re.S | re.M)
+    m_ico = re.search(r"func modelIcon\(.*?^\}", catalog_src, re.S | re.M)
+    m_har = re.search(r"func harnessIcon\(.*?^\}", catalog_src, re.S | re.M)
     assert m_mfg and m_ico and m_har
     referenced = set(re.findall(r'return\s+"([a-z0-9-]+)"', m_mfg.group(0) + "\n" + m_ico.group(0) + "\n" + m_har.group(0)))
     assert referenced and referenced <= set(available_icons), f"unknown icons: {referenced - set(available_icons)}"
 
+
+def test_approval_ttl_parity_between_chat_py_and_core_swift():
+    chat_src = _read("scripts/chat.py")
+    core_src = _read("app/Sources/Core.swift")
+    m_py = re.search(r"^APPROVAL_TTL\s*=\s*(\d+)", chat_src, re.M)
+    m_sw = re.search(r"static let approvalTTL:\s*TimeInterval\s*=\s*(\d+)", core_src)
+    assert m_py and m_sw
+    assert int(m_py.group(1)) == int(m_sw.group(1))
+
+
+def test_session_id_and_resume_contracts_across_python_swift_and_js():
+    import harness
+
+    iv_swift = _read("app/Sources/InputValidation.swift")
+    sessions_js = _read("app/web/shared/sessions.js")
+    dash_html = _read("app/dashboard.html")
+    term_html = _read("app/terminal.html")
+
+    assert harness.SESSION_ID_RE.pattern == r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"
+    assert "/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/" in sessions_js
+    assert "/^mc-[\\w-]{1,64}$/" in sessions_js
+    assert r"\Amc-[\w-]{1,64}\z" in iv_swift
+    assert "// web:sessions:start" in dash_html and "// web:sessions:end" in dash_html
+    assert "// web:sessions:start" in term_html and "// web:sessions:end" in term_html
+    for h_name in harness.H:
+        assert f"{h_name}:" in sessions_js, f"missing RESUME_ID entry for harness {h_name}"
+
+
+def test_thinking_visual_parity_between_swift_and_stage_html():
+    canvas_swift = _read("app/Sources/ChatCanvas.swift")
+    stage_html = _read("app/stage.html")
+
+    m_enum = re.search(r"enum ThinkingVisual: String, CaseIterable \{\s*case\s+([^\n]+)", canvas_swift)
+    assert m_enum
+    swift_cases = [c.strip() for c in m_enum.group(1).split(",")]
+    assert len(swift_cases) >= 5
+
+    m_ret = re.search(r"return\s*\{([^}]+)\};", stage_html[stage_html.index("const VISUALS ="):])
+    assert m_ret
+    js_keys = [k.strip().split(":")[0].strip() for k in m_ret.group(1).split(",") if k.strip()]
+    assert swift_cases == js_keys
+
+
+def test_osc_resume_allowlist_and_regex_parity():
+    import osc
+
+    term_html = _read("app/terminal.html")
+    assert osc.RESUME_ID_RE.pattern == r"^[A-Za-z0-9_.:-]{1,128}$"
+    assert osc.SAFE_VIM_SESSION_RE.pattern == r"^/[\w./@+-]{1,400}\.vim$"
+    assert "const RESUME_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/" in term_html
+    assert r"SAFE_VIM_RE = /^\/[\w./@+-]{1,400}\.vim$/" in term_html
+    assert "7577" in term_html
+
+
+def test_shared_web_blocks_and_gl_layering_invariants():
+    import web_build
+
+    assert web_build.check(ROOT) == []
+    assert check_safety.check_gl_layering(ROOT) == []
+    assert check_safety.check_swift_eval_js(ROOT) == []
+    assert check_safety.check_stage_web_isolated(ROOT) == []
+
+
+def test_ws_state_activity_cap_used_consistently():
+    import ws_state
+
+    assert isinstance(ws_state.CAPS.get("activity"), int) and ws_state.CAPS["activity"] >= 40
+    dash_src = _read("scripts/dash.py")
+    assert 'ws_state.CAPS["activity"]' in dash_src

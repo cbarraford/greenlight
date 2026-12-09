@@ -12,6 +12,13 @@ import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
+/// A Settings duration (Ride animation, Sidebar slide) clamped to 0–5 s; nil for NaN or ±∞, which the number field parses
+/// from "NaN" / "∞". NaN slips through `min`/`max`, and ∞ is rejected too rather than snapped to 5, so the setter keeps the old value.
+func clampedSeconds(_ v: Double) -> Double? { v.isFinite ? min(max(v, 0), 5) : nil }
+
+/// A stored duration, or nil when it's missing or non-finite (a NaN saved before `clampedSeconds` rejected it).
+func storedSeconds(_ key: String) -> Double? { (ud.object(forKey: key) as? Double).flatMap(clampedSeconds) }
+
 final class Core: ObservableObject {
     /// 0: the main chat. n > 0: a second Greenlight Center window's own Chief (chat.py's CHAT_DIR chat-<n>, its own transcript and questions).
     let session: Int
@@ -196,13 +203,49 @@ final class Core: ObservableObject {
     @Published var hq: String?  // the ⌃R query; nil = closed
     @Published var hsel = 0
     var hsaved = "", recalling = false, toEnd = false  // toEnd: the key monitor puts the caret at the end after this key
-    @Published var model = savedModel("model", fallback: "claude-opus-5-5") {
-        didSet {
-            ud.set(model, forKey: "model")
-            if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: effort, newPrimary: model, saved: modelFallbacks),
-               updated != modelFallbacks {
-                modelFallbacks = updated
+    /// Typed UserDefaults keys for model/effort/fallback slots (avoids stringly-typed duplication across the 4 selectors).
+    enum ModelPrefKey {
+        case chat, design, termName, next
+        var modelKey: String {
+            switch self {
+            case .chat: return "model"
+            case .design: return "designModel"
+            case .termName: return "termNameModel"
+            case .next: return "nextModel"
             }
+        }
+        var effortKey: String {
+            switch self {
+            case .chat: return "effort"
+            case .design: return "designEffort"
+            case .termName: return "termNameEffort"
+            case .next: return "nextEffort"
+            }
+        }
+        var fallbacksKey: String {
+            switch self {
+            case .chat: return "modelFallbacks"
+            case .design: return "designFallbacks"
+            case .termName: return "termNameFallbacks"
+            case .next: return "nextFallbacks"
+            }
+        }
+        var tier: ModelTier { self == .chat ? .capable : .fast }
+        var allowedHarnesses: Set<String>? { self == .chat ? nil : writerHarnesses }
+    }
+
+    private func didChangeModelSlot(_ slot: ModelPrefKey, oldValue: String, newValue: String, effort: String, fallbacks: ReferenceWritableKeyPath<Core, [ModelFallback]?>) {
+        ud.set(newValue, forKey: slot.modelKey)
+        let current = self[keyPath: fallbacks]
+        if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: effort, newPrimary: newValue, saved: current),
+           updated != current {
+            self[keyPath: fallbacks] = updated
+        }
+    }
+
+    @Published var model = savedModel(ModelPrefKey.chat.modelKey, fallback: "claude-opus-5-5") {
+        didSet {
+            didChangeModelSlot(.chat, oldValue: oldValue, newValue: model, effort: effort, fallbacks: \.modelFallbacks)
             if harnessOf(model) != harnessOf(oldValue) {
                 expireApprovals(as: "expired_harness", save: false, only: { $0.approvals.contains(where: \.needsClaude) })  // exec ones run on any harness
                 msgs.append(Msg(.note, isClaude ? "Back to the Claude conversation." : "\(modelName) keeps its own conversation, separate from Claude's."))
@@ -211,37 +254,25 @@ final class Core: ObservableObject {
             }
         }
     }
-    @Published var effort = ud.string(forKey: "effort") ?? "medium" { didSet { ud.set(effort, forKey: "effort") } }
-    @Published var modelFallbacks: [ModelFallback]? = savedModelFallbacks("modelFallbacks") {
-        didSet { persistModelFallbacks(modelFallbacks, forKey: "modelFallbacks") }
+    @Published var effort = ud.string(forKey: ModelPrefKey.chat.effortKey) ?? "medium" { didSet { ud.set(effort, forKey: ModelPrefKey.chat.effortKey) } }
+    @Published var modelFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.chat.fallbacksKey) {
+        didSet { persistModelFallbacks(modelFallbacks, forKey: ModelPrefKey.chat.fallbacksKey) }
     }
     // The agent that designs dashboard pages and puck widgets: a Claude model, or a Gemini one through agy.
-    @Published var designModel = savedModel("designModel", fallback: "claude-haiku-5-5") {
-        didSet {
-            ud.set(designModel, forKey: "designModel")
-            if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: designEffort, newPrimary: designModel, saved: designFallbacks),
-               updated != designFallbacks {
-                designFallbacks = updated
-            }
-        }
+    @Published var designModel = savedModel(ModelPrefKey.design.modelKey, fallback: "claude-haiku-5-5") {
+        didSet { didChangeModelSlot(.design, oldValue: oldValue, newValue: designModel, effort: designEffort, fallbacks: \.designFallbacks) }
     }
-    @Published var designEffort = ud.string(forKey: "designEffort") ?? "low" { didSet { ud.set(designEffort, forKey: "designEffort") } }
-    @Published var designFallbacks: [ModelFallback]? = savedModelFallbacks("designFallbacks") {
-        didSet { persistModelFallbacks(designFallbacks, forKey: "designFallbacks") }
+    @Published var designEffort = ud.string(forKey: ModelPrefKey.design.effortKey) ?? "low" { didSet { ud.set(designEffort, forKey: ModelPrefKey.design.effortKey) } }
+    @Published var designFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.design.fallbacksKey) {
+        didSet { persistModelFallbacks(designFallbacks, forKey: ModelPrefKey.design.fallbacksKey) }
     }
     /// The terminal's tab names: written by this model once a tab's output settles, unless you named it.
-    @Published var termNameModel = savedModel("termNameModel", fallback: "claude-haiku-5-5") {
-        didSet {
-            ud.set(termNameModel, forKey: "termNameModel")
-            if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: termNameEffort, newPrimary: termNameModel, saved: termNameFallbacks),
-               updated != termNameFallbacks {
-                termNameFallbacks = updated
-            }
-        }
+    @Published var termNameModel = savedModel(ModelPrefKey.termName.modelKey, fallback: "claude-haiku-5-5") {
+        didSet { didChangeModelSlot(.termName, oldValue: oldValue, newValue: termNameModel, effort: termNameEffort, fallbacks: \.termNameFallbacks) }
     }
-    @Published var termNameEffort = ud.string(forKey: "termNameEffort") ?? "low" { didSet { ud.set(termNameEffort, forKey: "termNameEffort") } }
-    @Published var termNameFallbacks: [ModelFallback]? = savedModelFallbacks("termNameFallbacks") {
-        didSet { persistModelFallbacks(termNameFallbacks, forKey: "termNameFallbacks") }
+    @Published var termNameEffort = ud.string(forKey: ModelPrefKey.termName.effortKey) ?? "low" { didSet { ud.set(termNameEffort, forKey: ModelPrefKey.termName.effortKey) } }
+    @Published var termNameFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.termName.fallbacksKey) {
+        didSet { persistModelFallbacks(termNameFallbacks, forKey: ModelPrefKey.termName.fallbacksKey) }
     }
     /// Starred model + effort pairs, shared by every Settings model selector.
     @Published var modelFavorites = savedModelFavorites() {
@@ -249,32 +280,21 @@ final class Core: ObservableObject {
     }
     @Published var termAutoName = ud.object(forKey: "termAutoName") as? Bool ?? true { didSet { ud.set(termAutoName, forKey: "termAutoName") } }
     // The agent that writes the hover card's next step (dash.py suggest), ahead of time for every puck whose state moved.
-    @Published var nextModel = savedModel("nextModel", fallback: "claude-haiku-5-5") {
-        didSet {
-            ud.set(nextModel, forKey: "nextModel")
-            if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: nextEffort, newPrimary: nextModel, saved: nextFallbacks),
-               updated != nextFallbacks {
-                nextFallbacks = updated
-            }
-        }
+    @Published var nextModel = savedModel(ModelPrefKey.next.modelKey, fallback: "claude-haiku-5-5") {
+        didSet { didChangeModelSlot(.next, oldValue: oldValue, newValue: nextModel, effort: nextEffort, fallbacks: \.nextFallbacks) }
     }
-    @Published var nextEffort = ud.string(forKey: "nextEffort") ?? "low" { didSet { ud.set(nextEffort, forKey: "nextEffort") } }
-    @Published var nextFallbacks: [ModelFallback]? = savedModelFallbacks("nextFallbacks") {
-        didSet { persistModelFallbacks(nextFallbacks, forKey: "nextFallbacks") }
+    @Published var nextEffort = ud.string(forKey: ModelPrefKey.next.effortKey) ?? "low" { didSet { ud.set(nextEffort, forKey: ModelPrefKey.next.effortKey) } }
+    @Published var nextFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.next.fallbacksKey) {
+        didSet { persistModelFallbacks(nextFallbacks, forKey: ModelPrefKey.next.fallbacksKey) }
+    }
+    private func activeFallbacks(for slot: ModelPrefKey, saved: [ModelFallback]?, primary: String) -> [ModelFallback] {
+        resolvedModelFallbacks(saved: saved, primaryModel: primary, rawOptions: availableModels, tier: slot.tier, allowedHarnesses: slot.allowedHarnesses)
     }
     /// Resolved per-provider fallback chains for each of the four Settings model selectors.
-    var activeChatFallbacks: [ModelFallback] {
-        resolvedModelFallbacks(saved: modelFallbacks, primaryModel: model, rawOptions: availableModels, tier: .capable)
-    }
-    var activeDesignFallbacks: [ModelFallback] {
-        resolvedModelFallbacks(saved: designFallbacks, primaryModel: designModel, rawOptions: availableModels, tier: .fast, allowedHarnesses: writerHarnesses)
-    }
-    var activeNextFallbacks: [ModelFallback] {
-        resolvedModelFallbacks(saved: nextFallbacks, primaryModel: nextModel, rawOptions: availableModels, tier: .fast, allowedHarnesses: writerHarnesses)
-    }
-    var activeTermNameFallbacks: [ModelFallback] {
-        resolvedModelFallbacks(saved: termNameFallbacks, primaryModel: termNameModel, rawOptions: availableModels, tier: .fast, allowedHarnesses: writerHarnesses)
-    }
+    var activeChatFallbacks: [ModelFallback] { activeFallbacks(for: .chat, saved: modelFallbacks, primary: model) }
+    var activeDesignFallbacks: [ModelFallback] { activeFallbacks(for: .design, saved: designFallbacks, primary: designModel) }
+    var activeNextFallbacks: [ModelFallback] { activeFallbacks(for: .next, saved: nextFallbacks, primary: nextModel) }
+    var activeTermNameFallbacks: [ModelFallback] { activeFallbacks(for: .termName, saved: termNameFallbacks, primary: termNameModel) }
     /// Providers currently flagged at 100% in usage.py's snapshot or cooling down after a local limit error (for claudeP).
     var usageCappedHarnesses = Set<String>()
     var localLimitUntil = [String: Date]()
@@ -415,7 +435,7 @@ final class Core: ObservableObject {
     @Published var menuClick = ud.string(forKey: "menuClick") ?? "glance" { didSet { ud.set(menuClick, forKey: "menuClick") } }  // menuClickTarget: glance | window
     @Published var termOpens = ud.string(forKey: "termOpens") ?? "pipe" { didSet { ud.set(termOpens, forKey: "termOpens") } }  // the app opens to: greenlight | basement | pipe (New windows: the Pipe)
     /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
-    @Published var rideTime = ud.object(forKey: "rideTime") as? Double ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) { didSet { ud.set(rideTime, forKey: "rideTime") } }
+    @Published var rideTime = storedSeconds("rideTime") ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) { didSet { ud.set(rideTime, forKey: "rideTime") } }
     @Published var localName = ud.string(forKey: "localName") ?? "" { didSet { ud.set(localName, forKey: "localName") } }  // empty: this Mac's hostname
     var localShown: String { localName.trimmingCharacters(in: .whitespaces).isEmpty ? localDefault : localName.trimmingCharacters(in: .whitespaces) }
     // Settings › Hosts: where greenlight runs. The globals host/greenlightHome/greenlightCode read these at launch, so a change asks for a relaunch.
@@ -439,7 +459,7 @@ final class Core: ObservableObject {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
         try? p.run(); NSApp.terminate(nil)
     }
-    @Published var sidebarSlide = ud.object(forKey: "sidebarSlide") as? Double ?? 0.25 { didSet { ud.set(sidebarSlide, forKey: "sidebarSlide") } }  // seconds; 0: no slide
+    @Published var sidebarSlide = storedSeconds("sidebarSlide") ?? 0.25 { didSet { ud.set(sidebarSlide, forKey: "sidebarSlide") } }  // seconds; 0: no slide
     // (The orb's up-face choice, Matte or Traffic light, is retired with those faces: §8.4.)
     @Published var dockIcon = { () -> String in  // Default or Debug (the same icon, its light grey); a stored Orb/MergeLight/ThreeFloors falls back
         let v = ud.string(forKey: "dockIcon") ?? ""
@@ -1098,8 +1118,9 @@ final class Core: ObservableObject {
     // checkInMins, greenlight asks the chat what to work on next, once per quiet stretch.
     // ponytail: work outside Greenlight (an editor, a browser) doesn't count; count pushes from the scan if it nags then
     @Published var checkInMins = ud.object(forKey: "checkInMins") as? Int ?? 30 { didSet { ud.set(checkInMins, forKey: "checkInMins") } }
+    var onSubSessionActive: () -> Void = { delegate.greenlight.active() }
     var lastActive = Date(), checkedIn = false
-    func active() { lastActive = Date(); checkedIn = false; if session > 0 { delegate.greenlight.active() } }  // the check-in is the main chat's
+    func active() { lastActive = Date(); checkedIn = false; if session > 0 { onSubSessionActive() } }  // the check-in is the main chat's
     /// Something else already has the chat (a turn, a Clear, queued messages, an approval or its own open question): hold the check-in.
     var checkInHeld: Bool { run != nil || clearing != 0 || !queue.isEmpty || hasPendingApproval || hasOpenChatQuestion }
     func checkIn() {

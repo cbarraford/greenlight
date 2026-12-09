@@ -1,7 +1,22 @@
 {
  "app/Sources/App.swift": {
-  "colour": 16,
-  "font_size": 2,
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/AudioCore.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/ChatAttachments.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/ChatCanvas.swift": {
+  "colour": 0,
+  "font_size": 0,
   "radius": 0
  },
  "app/Sources/CommandPalette.swift": {
@@ -14,7 +29,32 @@
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/Config.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/Core.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/DashboardBridge.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/Diag.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/FloorChrome.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/FloorNavigator.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
@@ -24,12 +64,42 @@
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/HostRouting.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/Icons.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
  },
+ "app/Sources/InboxViews.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/InputValidation.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/KeychainEnv.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/LiveWebSocket.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
  "app/Sources/MenuBarPopover.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/ModelCatalog.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
@@ -40,6 +110,51 @@
   "radius": 0
  },
  "app/Sources/Models.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/ProcessSSH.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/RulesStore.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/SettingsHostPanes.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/SettingsMacPanes.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/SettingsView.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/SpeechEngine.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/StageProtocol.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/TerminalBridge.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/TerminalRuntime.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0
@@ -65,6 +180,11 @@
   "radius": 0
  },
  "app/Sources/VoiceViews.swift": {
+  "colour": 0,
+  "font_size": 0,
+  "radius": 0
+ },
+ "app/Sources/WindowGeometry.swift": {
   "colour": 0,
   "font_size": 0,
   "radius": 0

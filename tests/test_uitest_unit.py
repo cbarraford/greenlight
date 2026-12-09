@@ -821,8 +821,8 @@ def test_every_ssh_launch_takes_ssh_bin():
     src = Path(__file__).resolve().parents[1] / "app" / "Sources"
     hits = [f"{p.name}:{n}" for p in sorted(src.glob("*.swift"))
             for n, line in enumerate(p.read_text().splitlines(), 1) if '"/usr/bin/ssh"' in line]
-    # sshBinary itself, and localBackendPrefix's shell string (never under --uitest)
-    assert len(hits) == 2 and all(h.startswith("Config.swift:") for h in hits), hits
+    # sshBinary itself (Config.swift), and localBackendPrefix's shell string (HostRouting.swift, never under --uitest)
+    assert len(hits) == 2 and sum(h.startswith("Config.swift:") for h in hits) == 1 and sum(h.startswith("HostRouting.swift:") for h in hits) == 1, hits
 
 
 # A hung --uitest app: deaf to SIGTERM, answers ping, never answers quit (a timed-out gate usually means one). Like the

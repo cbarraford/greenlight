@@ -674,7 +674,10 @@ def test_standby_sweep_stale_claim_collision_and_pipe_hook(tmp_path):
 
 
 def test_app_swift_wires_term_bridge_and_skips_warm_in_pane_hooks():
-    src = (ROOT / "app/Sources/App.swift").read_text()
+    src = "\n".join(
+        (ROOT / f"app/Sources/{name}").read_text()
+        for name in ("App.swift", "TerminalRuntime.swift", "TerminalBridge.swift")
+    )
     assert "final class TermBridgePool" in src
     assert 'case "focusWs":' in src
     hook_body = re.search(r"static func paneRecorderHooks\([^)]*\) -> \[String\] \{.*?\n    \}\n", src, re.S)

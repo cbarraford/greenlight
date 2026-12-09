@@ -1,0 +1,422 @@
+import AppKit
+import SwiftUI
+
+extension SettingsView {
+    // MARK: This Mac
+
+    @ViewBuilder var general: some View {
+        heading("General", "How Greenlight starts and how it shows up on this Mac.")
+        box {
+            row("Opens to", "The floor Greenlight opens on. New windows (⌘N) always open to the Pipe.") {
+                Picker("Opens to", selection: $c.termOpens) { ForEach(Floors.levels, id: \.0) { Text($0.1).tag($0.0) } }
+                    .labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+            row("Name", "What the chat calls itself. ⌃⌥M shows or hides it from any app.") {
+                TextField("Greenlight", text: $c.name).textFieldStyle(DSField()).frame(width: 220)
+            }
+            row("Menu bar click", "Glance shows what needs you, plan usage and quick actions under the icon; right-click opens the menu. Window shows or hides Greenlight, and right-click opens the glance.") {
+                Picker("Menu bar click", selection: $c.menuClick) { Text("Glance").tag("glance"); Text("Window").tag("window") }
+                    .labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+            row("Dock icon", "Debug is the same icon with a grey light. Dev copies start on it.") {
+                HStack(spacing: DS.Space.s16) { ForEach(["Default", "Debug"], id: \.self) { dockTile($0, $0) } }
+            }
+        }
+    }
+
+    func dockTile(_ id: String, _ name: String) -> some View {
+        let on = c.dockIcon == id
+        return Button { c.dockIcon = id } label: {
+            VStack(spacing: DS.Space.s4) {  // the ring is around the icon only, 2pt off it
+                Image(nsImage: Bundle.main.image(forResource: id == "Debug" ? "GreenlightDebug" : "Greenlight") ?? NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
+                    .padding(DS.Space.s4).overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).stroke(on ? Color(accentSet.ring, dark: isDark) : Color.clear, lineWidth: 2))
+                Text(name).font(ds(DS.TypeRole.caption)).foregroundColor(on ? fg : sub)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("\(name) Dock icon\(on ? ", selected" : "")")
+    }
+
+    /// Settings › Appearance (§10.20): appearance, accent, contrast, text, the chat look and the terminal's themes, with a live
+    /// preview. ponytail: the neutral-tint slider and Match terminal need the tokens generated at run time; not here yet.
+    @ViewBuilder var appearance: some View {
+        heading("Appearance", "How every window looks. Changes apply at once.")
+        box {
+            row("Appearance", "System follows macOS. The View menu has the same choice.") {
+                Picker("Appearance", selection: Binding(get: { appearanceMode }, set: { m in c.restyle { ud.set(m, forKey: "appearance") }; actions.tick() })) {
+                    ForEach(App.appearances, id: \.0) { Text($0.1).tag($0.0) }
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+            row("Accent", "The primary button, links, focus and the selected item. Status colours never change.") {
+                HStack(spacing: DS.Space.s4) { ForEach(accents, id: \.id) { AccentDot(c: c, a: $0) } }
+            }
+            row("Contrast", "Follows System Settings › Accessibility › Display › Increase contrast.") {
+                Text(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? "Increased" : "Standard").font(ds(DS.TypeRole.body)).foregroundColor(sub)
+            }
+            row("Text size", "Chat, settings and terminal. The dashboard keeps its own size.") {
+                Text("A").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(sub).accessibilityHidden(true)
+                Slider(value: Binding(get: { fontSize }, set: { v in c.restyle { fontSize = v } }), in: textSizes, step: 1).frame(width: 140).accessibilityLabel("Text size")
+                Text("A").font(sys(size: DS.TypeRole.title.size)).foregroundColor(sub).accessibilityHidden(true)
+                Text("\(Int(fontSize)) pt").font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).frame(width: 36, alignment: .trailing)
+            }
+            row("Chat look", "Default follows the appearance; Phosphor is the terminal's green on near-black.") {
+                Picker("Chat look", selection: Binding(get: { c.voice.look.id }, set: { c.voice.look = lookNamed($0) })) {
+                    Text("Default").tag("default"); Text("Phosphor").tag("phosphor")
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+        }
+        previewCard
+        box("Fonts") {
+            row("Chat font", "Messages, the composer and questions.") { fontPicker("Chat font", chatFont) { chatFont = $0 } }
+            row("Code font", "Code blocks, logs and the terminal.") { fontPicker("Code font", codeFont) { codeFont = $0 } }
+        }
+        box("Terminal theme", aside: "The terminal canvas only") {
+            row("In light", "The Basement's terminals while the app is light.") { termTheme(dark: false) }
+            row("In dark", "The Basement's terminals while the app is dark.") { termTheme(dark: true) }
+        }
+        let custom = c.customPage || !c.fluidURL.isEmpty
+        box("Dashboard") {
+            row("Source", custom ? "Your own page, on the left of the window." : "The live workspace dashboard, on the left of the window.") {
+                Picker("Source", selection: Binding(get: { custom }, set: { v in
+                    c.customPage = v
+                    if !v && !c.fluidURL.isEmpty { c.fluidURL = ""; c.reloadFluid() }
+                })) { Text("Built-in").tag(false); Text("Custom").tag(true) }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+            if custom {
+                dependent(off: false) {
+                    row("Location", "A file on this Mac or an http(s) URL. Return reloads it.") {
+                        TextField("File on this Mac or http(s) URL", text: $c.fluidURL).textFieldStyle(DSField()).onSubmit(c.reloadFluid).frame(width: 240)
+                        Button("Reload", action: c.reloadFluid)
+                    }
+                }
+            }
+        }
+        HStack {
+            Spacer()
+            Button("Reset appearance to defaults") {
+                c.restyle { darkTheme = named("", "Greenlight"); lightTheme = named("", "GitHub Light"); accentName = "signal"; chatFont = "System"; codeFont = "SF Mono"; fontSize = 13
+                    ud.set("auto", forKey: "appearance") }
+                actions.tick()
+            }.buttonStyle(.plain).font(ds(DS.TypeRole.label)).foregroundColor(Color(accentSet.fg, dark: isDark))
+        }
+    }
+
+    /// A live preview: a chat turn, a status and the primary button, in the appearance, accent and text size you've picked.
+    var previewCard: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s12) {
+            Text("Preview").font(ds(DS.TypeRole.strong)).foregroundColor(fg)
+            VStack(alignment: .leading, spacing: DS.Space.s8) {
+                HStack { Spacer(minLength: DS.Space.s48)
+                    Text("Which MRs need me?").font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(fg)
+                        .padding(.horizontal, DS.Space.s12).padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: DS.Radius.md).fill(surface)) }
+                Text("!12 needs your answer; the rest are working.").font(ds(DS.TypeRole.bodyCopy, face: chatFont)).foregroundColor(fg)
+                HStack(spacing: DS.Space.s8) {
+                    Label { Text("Needs you") } icon: { Image(ds: "needs", size: iconSize(DS.TypeRole.label.size)) }.font(ds(DS.TypeRole.label)).foregroundColor(StatusInk.needsInk)
+                    Label { Text("Working") } icon: { Image(ds: "working", size: iconSize(DS.TypeRole.label.size)).modifier(Spin(active: true)) }.font(ds(DS.TypeRole.label)).foregroundColor(StatusInk.working)
+                    Spacer(minLength: DS.Space.s8)
+                    Text("Answer").font(ds(DS.TypeRole.label)).foregroundColor(Color(accentSet.onSolid, dark: isDark)).padding(.horizontal, DS.Space.s12)
+                        .frame(height: DS.Layout.controlHeightMd).background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(accent))
+                }
+            }.padding(DS.Space.s16).background(RoundedRectangle(cornerRadius: DS.Radius.md).fill(card)).overlay(RoundedRectangle(cornerRadius: DS.Radius.md).stroke(line))
+        }.accessibilityElement(children: .combine).accessibilityLabel("Preview")
+    }
+
+    /// The terminal canvas's theme in one appearance (§2.5): a swatch of it and the theme menu.
+    func termTheme(dark: Bool) -> some View {
+        let t = dark ? darkTheme : lightTheme
+        return HStack(spacing: DS.Space.s8) {
+            Text("ab").font(ds(DS.TypeRole.code, mono: true)).foregroundColor(Color(nsColor: t.fg)).frame(width: 32, height: 22)
+                .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(Color(nsColor: t.bg))).overlay(RoundedRectangle(cornerRadius: DS.Radius.xs).stroke(edge)).accessibilityHidden(true)
+            Picker(dark ? "Dark terminal theme" : "Light terminal theme", selection: Binding(get: { t.name }, set: { n in
+                c.restyle { if let t = themes.first(where: { $0.name == n }) { if dark { darkTheme = t } else { lightTheme = t } } }
+            })) { ForEach(themes.filter { $0.dark == dark }, id: \.name) { Text($0.name).tag($0.name) } }.labelsHidden().fixedSize()
+        }
+    }
+
+    func fontPicker(_ label: String, _ current: String, _ set: @escaping (String) -> Void) -> some View {
+        Picker(label, selection: Binding(get: { current }, set: { v in c.restyle { set(v) } })) {
+            ForEach(fontChoices, id: \.self) { Text($0).tag($0) }
+        }.labelsHidden().fixedSize()
+    }
+
+    /// Settings ▸ Speaking voice's note for the voice picked.
+    var speakingHint: String {
+        switch Speech.shared.kind {
+        case "live": return "OpenAI's GPT-Live 1.1 holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. About $0.05 a minute while voice mode is on; if it fails, voice mode stops and says why (no Apple voice standing in)."
+        case "gemini": return "Google's Gemini 4 Live (preview) holds the conversation: it hears you, hands each request to \(c.name) and reads its answer. It only speaks answers to what you say: replies to typed messages, check-ins and voice mode's own notes stay on screen. Google lists about $0.005 a minute listening and $0.02 speaking, plus each turn re-reads the conversation so far; on Google's free tier what you say may be used to improve its products. If it fails, voice mode stops and says why."
+        default: return "Kokoro runs on this Mac. ElevenLabs is paid and is sent each line. Either falls back to Apple's voice."
+        }
+    }
+    @ViewBuilder var chat: some View {
+        heading("Chat & voice", "The chat pane's model, and dictating into it from any app.")
+        box("Model") {
+            ruled(ModelSelector(c: c, title: "Chat model", hint: "Changes apply from your next message.", model: $c.model, effort: $c.effort, fallbacks: $c.modelFallbacks, tier: .capable))
+            toggleRow("Live activity", "Under the reply as \(c.name) works: the running tool call, time, tokens and speed, like Claude Code.", $c.liveLine)
+            toggleRow("Verbose activity", "A live log above the message box: \(c.name)'s every command with its output, what your agents are doing, and each move Greenlight makes.", $c.verbose)
+        }
+        box("Microphone & speakers") {
+            devicePicker("Microphone", .input, "What dictation and voice mode hear.")
+            devicePicker("Speakers", .output, "Where voice mode and voice previews play.")
+        }
+        let status = engineStatus  // "Ready · …" or "Not ready · …": the hint says it, no dot
+        box("Dictation") {
+            row("Engine", status) {
+                Picker("Voice engine", selection: $c.engine) { ForEach(engines, id: \.0) { Text($0.1).tag($0.0) } }.labelsHidden().fixedSize()
+            }
+            if c.engine == "whisper" { dependent(off: false) { row("Whisper model") { Button("Choose model…") { actions.pickModel() } } } }
+            if c.engine == "openai" { dependent(off: false) { row("OpenAI key", openAIKeySource()) { Button("Set key…") { actions.setKey() } } } }
+            row("Shortcut", "Press it in any app to dictate to the chat.") { shortcutEditor }
+        }
+        box("Voice mode") {
+            row("Anthropic key", "Says what \(c.name) is doing on the voice stage when it's been quiet a while. Stored in your Keychain; without it the line names the step.") {
+                Button("Set key…") { actions.askKey("anthropic", "Anthropic API key", "voice mode's status line (Claude Haiku 5.5)") }
+            }
+            row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
+                Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); preview.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
+                    ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }
+                }.labelsHidden().fixedSize()
+            }
+            if Speech.shared.kind == "kokoro" { dependent(off: false) { row("Kokoro voice", "a = American, b = British; f/m = female/male.") {
+                Picker("Kokoro voice", selection: Binding(get: { Speech.shared.kokoroVoice }, set: { ud.set($0, forKey: "kokoroVoice"); c.objectWillChange.send() })) {
+                    ForEach(Speech.kokoroVoices, id: \.self) { Text($0).tag($0) }
+                }.labelsHidden().fixedSize()
+            } } }
+            if let api = LiveAPI.of(Speech.shared.kind) { dependent(off: false) {
+                if api.kind == "live" { row("OpenAI key", openAIKeySource() + " The same key as the OpenAI Whisper engine.") { Button("Set key…") { actions.setKey() } } }
+                else { row("Gemini key", geminiKeySource()) { Button("Set key…") { actions.askKey("gemini", "Gemini API key", "Gemini Live voice mode") } } }
+                row("\(api.name) voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
+                    if case .loading = preview.phase { ProgressView().controlSize(.small).accessibilityLabel("Getting the voice") }
+                    Button { preview.busy ? preview.stop() : preview.play(api.voice, voiceOn: c.voice.on, api: api) } label: {
+                        Image(ds: preview.busy ? "stop" : "play").frame(width: 14)
+                    }.help(preview.busy ? "Stop the preview" : "Hear this voice").accessibilityLabel(preview.busy ? "Stop the preview" : "Hear this voice")
+                    Picker("\(api.name) voice", selection: Binding(get: { api.voice }, set: {
+                        guard $0 != api.voice else { return }
+                        ud.set($0, forKey: api.voiceKey); c.voiceTest = ""; c.objectWillChange.send()
+                        preview.play($0, voiceOn: c.voice.on, api: api)
+                    })) {
+                        ForEach(api.voices, id: \.self) { Text($0.capitalized).tag($0) }
+                    }.labelsHidden().fixedSize()
+                }
+            } }
+            if Speech.shared.kind == "eleven" { dependent(off: false) {
+                row("ElevenLabs key", "Stored in your Keychain.") { Button("Set key…") { actions.askKey("elevenlabs", "ElevenLabs API key", "voice mode's speaking voice") } }
+                row("ElevenLabs voice ID", "From elevenlabs.io → Voices. Empty: Sarah.") {
+                    TextField("EXAVITQu4vr4xnSDxMaL", text: Binding(get: { ud.string(forKey: "elevenVoice") ?? "" }, set: { ud.set($0.trimmingCharacters(in: .whitespaces), forKey: "elevenVoice"); Speech.shared.warm() })).frame(width: 216)
+                }
+            } }
+            if Speech.shared.kind != "apple" && LiveAPI.of(Speech.shared.kind) == nil { dependent(off: false) {
+                row("Test the voice", c.voiceTest.isEmpty ? "Says one line now, in this voice, and shows why if it can't." : c.voiceTest) {
+                    Button("Test") {
+                        let name = Speech.kinds.first { $0.0 == Speech.shared.kind }?.1 ?? "this voice"
+                        c.voiceTest = "Asking \(name)…"
+                        Speech.shared.test("Hi, this is how \(c.name) sounds.") { why in c.voiceTest = why.map { "Failed: \($0)" } ?? "Played by \(name). Voice mode will use it." }
+                    }
+                }
+            } }
+            row("Thinking motion", "While \(c.name) works, the thinking visual below plays on the stage and gives way as the answer arrives. Off: the stage stays still. Reduce Motion keeps it still either way.") {
+                Toggle("Thinking motion", isOn: Binding(get: { c.voice.thinkingMotion }, set: { c.voice.thinkingMotion = $0; c.objectWillChange.send() })).labelsHidden().toggleStyle(.switch)
+            }
+            dependent(off: !c.voice.thinkingMotion) {
+                row("Thinking visual", "What the stage draws while \(c.name) works.") {
+                    ForEach(ThinkingVisual.allCases, id: \.self) { VisualTile(c: c, v: $0) }
+                }
+            }
+            row("Echo cancellation", "Keeps \(c.name)'s voice out of the mic. Off for a screen recording: with it on, macOS can turn your mic down in other apps and leave \(c.name)'s voice out of the recording. Applies when voice mode next starts.") {
+                // a new engine: the old one's output is still wired for voice processing
+                Toggle("Echo cancellation", isOn: Binding(get: { c.voice.echoCancel }, set: { ud.set($0, forKey: "voiceEcho"); c.voice.staleEngine = true; c.objectWillChange.send() })).labelsHidden().toggleStyle(.switch)
+            }
+            dependent(off: !c.voice.echoCancel) {
+                row("Interrupt by talking", "Talk over \(c.name) to cut it off. Off: it finishes each answer first (for speakers that echo).") {
+                    Toggle("Interrupt by talking", isOn: Binding(get: { c.voice.bargeIn }, set: { ud.set($0, forKey: "voiceBargeIn"); c.objectWillChange.send() })).labelsHidden().toggleStyle(.switch)
+                }
+            }
+        }
+        HStack(spacing: DS.Space.s4) {
+            note("Standing instructions for Greenlight have their own page:")
+            Button("Instructions") { c.settingsTab = "Instructions" }.buttonStyle(.link).font(sys(size: DS.TypeRole.label.size))
+        }.padding(.horizontal, 10)
+    }
+
+    /// A device picker: System default, the connected devices, and a pick that's unplugged (kept, named, not connected). Saved at once;
+    /// dictation uses it from its next recording, voice mode from its next start.
+    func devicePicker(_ label: String, _ p: AudioPick, _ hint: String) -> some View {
+        let list = audio.list(p), uid = p.uid, route = audioRoute(uid, list)
+        return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
+            if route == .missing {  // the state in a shape too, not only the words (§13)
+                Image(ds: "alert", size: iconSize(DS.TypeRole.body.size)).foregroundColor(dim).help("Not connected").accessibilityLabel("Not connected")
+            }
+            Picker(label, selection: Binding(get: { p.uid }, set: { u in
+                guard u != p.uid else { return }
+                p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // redraws the picker; engines read the pick as they start
+            })) {
+                Text("System default").tag("")
+                if route == .missing { Text("\(Self.pickName(p.name, max: 20)) (not connected)").tag(uid) }  // the suffix counts toward the width too
+                ForEach(list, id: \.uid) { Text(Self.pickName($0.name)).tag($0.uid) }
+            }.labelsHidden().fixedSize()
+        }
+    }
+
+    /// A name in its picker, at most `max` characters. A pop-up is as wide as its longest item, so one long name (even an
+    /// unpicked one) would push the row, and the window, past its edge. For a device the end goes: makers put the model up front
+    /// ("Jabra Evolve2 65 …"). `middle` keeps both ends instead, for names told apart at the end ("Customer services — EU" / "— US").
+    // ponytail: characters, not points; a name of wide glyphs (CJK, emoji) can still run past the row at Settings' 820pt minimum. Measure with the
+    // control's NSFont if that turns up.
+    static func pickName(_ s: String, max: Int = 28, middle: Bool = false) -> String {
+        guard s.count > max else { return s }
+        return middle ? s.prefix(max / 2) + "…" + s.suffix(max - 1 - max / 2) : s.prefix(max - 1) + "…"
+    }
+
+    /// Shortens `s` to fit `maxWidth` points in the control's system font, so wide glyphs (uppercase, CJK, emoji) never push a
+    /// pop-up past its column (#372). `middle: true` keeps both ends so long model/project names sharing a prefix stay distinct.
+    static func pickName(_ s: String, maxWidth: CGFloat, middle: Bool = false) -> String {
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]
+        let width: (String) -> CGFloat = { ($0 as NSString).size(withAttributes: attrs).width }
+        guard width(s) > maxWidth, s.count > 2 else { return s }
+        let chars = Array(s)
+        var lo = 1, hi = chars.count - 1
+        func cut(_ n: Int) -> String {
+            if !middle { return String(chars.prefix(n)) + "…" }
+            let left = (n + 1) / 2, right = n - left
+            return String(chars.prefix(left)) + "…" + String(chars.suffix(right))
+        }
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if width(cut(mid)) <= maxWidth { lo = mid } else { hi = mid - 1 }
+        }
+        return cut(lo)
+    }
+
+    /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
+    static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
+        let why = audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
+        return voiceOn ? why + " Voice mode switches when it next starts." : why
+    }
+
+    /// Under Engine: what the chosen engine will actually do, and whether it's ready.
+    var engineStatus: String {
+        switch c.engine {
+        case "whisper":
+            let m = URL(fileURLWithPath: whisperModel())
+            if !FileManager.default.isExecutableFile(atPath: whisperBin()) { return "Not ready: whisper-cli isn't at \(whisperBin())." }
+            return FileManager.default.fileExists(atPath: m.path) ? "Ready · model \(m.lastPathComponent)" : "Not ready: model \(m.lastPathComponent) is missing. Choose a model below."
+        case "openai":
+            let m = ud.string(forKey: "openaiModel") ?? "whisper-1"
+            if settingsOpenAIKey() != nil { return "Ready · key set · model \(m)" }
+            guard let env = openAIEnv.peek() else { return "Looking for OPENAI_API_KEY in your shell…" }
+            return env == nil ? "Not ready: no API key. Set one below, or export OPENAI_API_KEY and relaunch." : "Ready · key from OPENAI_API_KEY · model \(m)"
+        default:
+            return appleOnDevice ? "Ready · transcribes on this Mac; audio never leaves it." : "Ready · on-device recognition isn't available here, so audio goes to Apple's servers."
+        }
+    }
+
+    /// The voice shortcut's keys and Change…; while recording, an inline prompt in their place.
+    @ViewBuilder var shortcutEditor: some View {
+        if c.keying {
+            Text("Press shortcut… Esc cancels").font(sys(size: DS.TypeRole.label.size, weight: .medium)).foregroundColor(StatusInk.workingInk)
+                .padding(.horizontal, DS.Space.s8).frame(height: 22)
+                .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).stroke(StatusInk.working, style: StrokeStyle(lineWidth: 1, dash: [3])))
+        } else {
+            HStack(spacing: DS.Space.s8) { keycaps(c.shortcut); Button("Change…") { actions.recordShortcut() } }
+        }
+    }
+
+    @ViewBuilder var keyboard: some View {
+        heading("Keyboard", "Editing in the chat input, and every shortcut in one place.")
+        box("Chat input") {
+            toggleRow("Vim editing", "Esc for normal mode · i or a to insert · v to select.", $c.vim)
+            dependent(off: !c.vim) {
+                row("Starting mode", "The mode each new message starts in.") {
+                    Picker("Starting mode", selection: $c.vimStart) { Text("Insert").tag("insert"); Text("Normal").tag("normal") }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                }
+            }
+        }
+        shortcuts("In the app", [("New window", "⌘N"), ("Settings", "⌘,"), ("Show or hide chat", "⇧⌘C"), ("Live chat on or off (Esc leaves)", "⇧⌘L"),
+                                 ("Show or hide terminal", "⇧⌘T"), ("Reload dashboard", "⌘R"), ("Up or down a floor", "⌘↑|⌘↓")])
+        shortcuts("While typing in the chat", [("Search chat history", "⌃R"), ("Previous or next sent message", "↑|↓"), ("New line", "⇧↩")])
+        shortcuts("In any app", [("Show or hide \(c.name)", "⌃⌥M"), ("Dictate to chat", c.shortcut)])
+    }
+
+    /// One column: the label on the left, its keys on one right edge.
+    func shortcuts(_ t: String, _ keys: [(String, String)]) -> some View {
+        box(t) { ForEach(keys, id: \.0) { a, k in shortcut(a, k) } }
+    }
+    func shortcut(_ a: String, _ k: String) -> some View {
+        ruled(HStack(spacing: DS.Space.s8) {
+            Text(a).font(ds(DS.TypeRole.body)).foregroundColor(fg).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: DS.Space.s8)
+            if a == "Dictate to chat" { shortcutEditor } else { keycaps(k) }  // the voice shortcut is edited where it's listed
+        }.padding(.horizontal, DS.Space.s16).frame(minHeight: DS.Layout.controlHeightLg))
+    }
+
+    /// "↑|↓" is either key, as separate caps; a chord is one cap with its modifiers spaced.
+    func keycaps(_ k: String) -> some View {
+        HStack(spacing: DS.Space.s4) {
+            ForEach(Array(k.split(separator: "|").enumerated()), id: \.offset) { i, key in
+                if i > 0 { Text("or").font(ds(DS.TypeRole.caption)).foregroundColor(Color(DS.Palette.fgFaint, dark: isDark)) }
+                Text(key.count > 4 ? String(key) : key.map(String.init).joined(separator: "\u{2009}")).font(ds(DS.TypeRole.labelSm)).foregroundColor(sub)
+                    .padding(.horizontal, DS.Space.s4 + 2).frame(minWidth: 22).frame(height: 20)
+                    .background(RoundedRectangle(cornerRadius: DS.Radius.xs).fill(surface)).overlay(RoundedRectangle(cornerRadius: DS.Radius.xs).stroke(edge))
+            }
+        }
+    }
+
+    @ViewBuilder var terminal: some View {
+        heading("Terminal", "The Basement's tabs, and the orbs that ride between it and Greenlight Center.")
+        box("Floating orbs") {
+            toggleRow("Show floating orbs", "The buttons bottom right that ride between floors. Off: ⌘↑ / ⌘↓ still ride.",
+                      Binding(get: { !c.orbsHidden }, set: { c.orbsHidden = !$0 }))
+            row("Ride animation", "The orb's flip between floors. 0: you're just there.") { seconds("Ride animation", $c.rideTime) }
+            row("Sidebar slide", "How long the Basement's sidebar takes to slide in. 0: it's just there.") { seconds("Sidebar slide", $c.sidebarSlide) }
+        }
+        box("Tab names") {
+            toggleRow("Name tabs with AI", "Once a tab's output settles, names it from what's on screen. A name you type always wins.", $c.termAutoName)
+            dependent(off: !c.termAutoName) {
+                ruled(ModelSelector(c: c, title: "Naming model", model: $c.termNameModel, effort: $c.termNameEffort, allowedHarnesses: writerHarnesses, fallbacks: $c.termNameFallbacks, tier: .fast))
+            }
+        }
+    }
+
+    /// A duration: a slider for the usual 0–2s, a field for up to 5s. 0 is off, and each row's hint says so.
+    func seconds(_ label: String, _ v: Binding<Double>) -> some View {
+        let b = Binding(get: { v.wrappedValue }, set: { if let s = clampedSeconds($0) { v.wrappedValue = s } })
+        return HStack(spacing: DS.Space.s8) {
+            Slider(value: Binding(get: { min(b.wrappedValue, 2) }, set: { b.wrappedValue = ($0 * 20).rounded() / 20 }), in: 0...2)
+                .frame(width: 130).accessibilityLabel(label)  // no `step:`, which draws 41 tick marks
+            TextField(label, value: b, format: .number.precision(.fractionLength(0...2))).textFieldStyle(DSField()).multilineTextAlignment(.trailing).frame(width: 52)
+            Text("s").foregroundColor(sub)
+        }
+    }
+
+    @ViewBuilder var hosts: some View {
+        let ssh = sshHosts(), env = ProcessInfo.processInfo.environment["GREENLIGHT_HOST"]
+        heading("Hosts", "Where Greenlight runs your agents and workspaces, and the machines the Basement opens shells on.")
+        box("Greenlight runs on") {
+            row("Host", c.hostCheck.isEmpty ? "Needs ssh key auth. Its workspaces, agents, timer and chat live there; this Mac only shows them." : c.hostCheck) {
+                Picker("Host", selection: $c.runHost) {
+                    Text("This Mac").tag("local")
+                    ForEach(ssh + (c.runHost == "local" || ssh.contains(c.runHost) ? [] : [c.runHost]), id: \.self) { Text($0).tag($0) }
+                }.labelsHidden().frame(width: 180, alignment: .trailing)
+                Button("Test") { c.testHost() }.help("Test the connection")
+            }
+            dependent(off: false) {
+                row("State folder", "On that host.") { TextField("~/.greenlight", text: $c.runHome).textFieldStyle(DSField()).frame(width: 240) }
+                row("Code folder", "Where greenlight.py lives on that host.") { TextField("~/.claude/skills/greenlight", text: $c.runCode).textFieldStyle(DSField()).frame(width: 240) }
+            }
+        }
+        if c.hostPending || env != nil {  // one notice, under the card it's about
+            banner(env == nil ? "refresh" : "info", [env.map { "GREENLIGHT_HOST=\($0) is set, and it wins over this setting." },
+                                                       c.hostPending ? "Greenlight reads the host at launch. Relaunch to apply." : nil].compactMap { $0 }.joined(separator: " ")) {
+                if c.hostPending { Button("Relaunch") { c.relaunch() } }
+            }.padding(.top, -DS.Space.s16)
+        }
+        box("The Basement's hosts", aside: "From ~/.ssh/config") {
+            row("This Mac's name", "Shown in the Basement's sidebar. Empty: its hostname.") { TextField(localDefault, text: $c.localName).textFieldStyle(DSField()).frame(width: 240) }
+            pathRow("laptop", c.localShown) { Text("local").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
+            ForEach(ssh, id: \.self) { h in pathRow("server", h) { if h == host { chip("runs Greenlight") } else { Text("ssh").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) } } }
+            ruled(HStack {
+                note("Every Host in ~/.ssh/config, minus wildcards, git hosts and -ts twins. A new one shows after a relaunch.")
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(.trailing, DS.Space.s12)
+                Button("Edit ~/.ssh/config") { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", NSHomeDirectory() + "/.ssh/config"]) }
+            }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12))
+        }
+    }
+
+}
