@@ -720,7 +720,7 @@ final class UITestServer {
             case "setFrame":  // --window l1:<id> --x --y --width --height: a frame as a monitor's layout left it
                 guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
                 win.setFrame(NSRect(x: req["x"] as? Double ?? 0, y: req["y"] as? Double ?? 0, width: req["width"] as? Double ?? 900, height: req["height"] as? Double ?? 600), display: true)
-                win.saveFrame(usingName: win.frameAutosaveName)
+                if !win.frameAutosaveName.isEmpty { win.saveFrame(usingName: win.frameAutosaveName) }
                 done(["ok": true, "l1": UITestServer.l1State(app)])
             case "close":  // --window l1:<id>, view:<name> or dashboard (the main one hides): its close button
                 let t = req["window"] as? String ?? ""

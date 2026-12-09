@@ -1466,10 +1466,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.contentView = split
         split.layoutSubtreeIfNeeded()
         split.setPosition(split.bounds.width - 440, ofDividerAt: 0)
-        split.autosaveName = "chatSplit"  // restores a dragged divider over the default
+        if !uitest { split.autosaveName = "chatSplit" }  // restores a dragged divider over the default; AppKit keeps it where --uitest's ud can't remove it
         loadFluid()
-        if w.setFrameUsingName("main") { onScreen(w) } else { w.center() }
-        w.setFrameAutosaveName("main")
+        if !uitest {  // AppKit keeps frames in the binary's own domain (never --uitest's ud), and --uitest sets window's frame on launch
+            if w.setFrameUsingName("main") { onScreen(w) } else { w.center() }
+            w.setFrameAutosaveName("main")
+        }
         return w
     }()
 
@@ -2687,8 +2689,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.minSize = NSSize(width: 340, height: 360)
         w.contentView = NSView()
         w.delegate = self
-        if !w.setFrameUsingName(name) { w.center() }
-        w.setFrameAutosaveName(name)
+        if uitest || !w.setFrameUsingName(name) { w.center() }
+        if !uitest { w.setFrameAutosaveName(name) }
         return w
     }
 
