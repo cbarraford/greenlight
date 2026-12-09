@@ -812,12 +812,17 @@ const localLights = () => skinOk(half(acctCfg.look, "dark"));
 // ponytail: Light wears the light half; a /design edit still writes the dark one, pair the edits by mode if that matters
 const worn = () => lights === "own" ? (light ? skinLight : skin) : lights === "local" ? (light ? skinOk(half(acctCfg.look, "light")) : localLights()) : {};
 paint();
-// the screen's theme for ghostty-web. A selection is the screen's colours swapped, as Ghostty draws one with no selection-background
-// or selection-foreground set, and as tmux draws a drag in Greenlight's tmux (App.tmuxOpts' mode-style reverse): one look, light or dark.
-// ghostty-web's own default was a fixed light grey, a black bar beside it in light (issue 457). Your Ghostty theme's selection colours still win.
-const theme = () => ({cursor: fg, selectionBackground: fg, selectionForeground: bg, ...colors, background: bg, foreground: fg});
+// the screen's theme for ghostty-web. A selection is the screen's colours swapped: tmux's drag (App.tmuxOpts' mode-style reverse) and
+// Ghostty's own with no selection-background/-foreground set, so every selection in a pane is one look, light or dark (issue 457).
+// Your Ghostty colours win; a value a canvas can't draw (Ghostty's cell-foreground, cell-background) keeps the swap
+const theme = () => {
+  const t = {cursor: fg, ...colors, background: bg, foreground: fg};
+  if (!CSS.supports("color", t.selectionBackground)) t.selectionBackground = fg;
+  if (!CSS.supports("color", t.selectionForeground)) t.selectionForeground = bg;
+  return t;
+};
 // ponytail: the app always passes its theme's background, so in Greenlight this only fires for a page opened without one; the app re-themes on the next window.
-// ghostty-web's core takes the screen's colours once, at the pane's start, and tmux's reverse swaps those: the selection keeps that pair too
+// The selection keeps the pane's starting pair, as its cells do: ghostty-web's core takes the screen's colours once
 sys.addEventListener("change", () => { paint(); if (own) panes.forEach(p => { try { const {selectionBackground, selectionForeground} = p.t.options.theme;
   p.t.renderer.setTheme({...theme(), selectionBackground, selectionForeground}); p.t.refresh?.(0, p.t.rows - 1) } catch { } }) });
 window.onerror = (msg, src, line, col, e) => post({cmd: "error", text: `${msg} @${line}`, name: e?.name || "Error", line, col});  // the diag trail keeps name/line/col only
