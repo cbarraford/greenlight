@@ -3493,7 +3493,8 @@ function palAll(){
 const histFree = () => $("dlg").hidden && $("pal").hidden && !editing && !document.activeElement?.closest?.("#card textarea");  // not over a dialog, the palette, a rename or a goal you're typing
 // Back and Forward, in both palettes, while each has somewhere to go
 const histActs = () => [[-1, "histBack", "Back", "chevron-left", "⌥⌘["], [1, "histForward", "Forward", "chevron-right", "⌥⌘]"]].map(([d, id, title, icon, shortcut]) => {
-  const t = histNext(d); return t && {d, id, group: "Go to", title, icon, shortcut, desc: `${title} to ${shown(tabName(t))}${t.ws !== curWs ? ` in ${wsName(t.ws)}` : ""}, the terminal you were on.`} }).filter(Boolean);
+  const t = histNext(d), n = t && shown(tabName(t)), w = t && wsName(t.ws);  // a tab named after its workspace says it once
+  return t && {d, id, group: "Go to", title, icon, shortcut, desc: `${title} to ${n}${t.ws !== curWs && w !== n ? ` in ${w}` : ""}, the terminal you were on.`} }).filter(Boolean);
 function palActs(){
   const up = ico("arrow-up", 16), gear = ico("settings", 16), side = document.body.classList.contains("noside");
   return [

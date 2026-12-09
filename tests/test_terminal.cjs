@@ -3470,6 +3470,9 @@ test("Back and Forward in both palettes (⌘⇧P and the app's), with their keys
   await page.keyboard.press("Enter");
   assert.equal(await page.evaluate(() => cur.key), start, "the palette's Back went back");
   assert.deepEqual(await acts(), ["histForward Forward ⌥⌘]"]);
+  const fwdDesc = name => page.evaluate(([k, n]) => { tabs.find(t => t.key === k).name = n; return term.paletteSnapshot().actions.find(a => a.id === "histForward").desc }, [A, name]);
+  assert.equal(await fwdDesc("shell"), "Forward to shell in fix-login, the terminal you were on.", "where it goes, and in which workspace");
+  assert.equal(await fwdDesc("fix-login"), "Forward to fix-login, the terminal you were on.", "a tab named after its workspace says it once");
   assert.equal(await page.evaluate(() => term.runPaletteAction("histForward")), true, "the app's palette runs it");
   assert.equal(await page.evaluate(() => cur.key), A);
   assert.equal(await page.evaluate(() => term.runPaletteAction("histForward")), false, "nothing to redo");
