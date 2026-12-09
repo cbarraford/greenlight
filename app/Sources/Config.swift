@@ -1431,6 +1431,8 @@ final class RulesStore: ObservableObject {
     @Published var intro = ""
     @Published var source = ""
     @Published var builtins = [String: String]()
+    var loadedDoc = [String: Any]()  // the parts this page loaded as their base's (tracks_base), as loaded, and that base's kind (src):
+                                     // a save sends them back, so one you never touched keeps following its base (dash.py lifecycle-set)
     @Published var instructions = ""
     @Published var chatAllow = [String]()  // the rules Chief's Always allow kept (chat-allow.json, chief_perms)
     @Published var notes = [(name: String, text: String)]()
@@ -1689,7 +1691,7 @@ final class RulesStore: ObservableObject {
                 ssh("\(pyCmd(on: "local"))/dash.py task host-set \(shellQuote(r))", on: "local", stdin: mode)
             }
             guard self.hostSeqByRepo[r] == seq else { return }
-            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts }
+            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = nil }  // yours now
             if let src = j["source"] as? String, self.repo == r { self.source = src }
             self.applyHostInfo(j, for: r, clearOnChange: true)
         }
@@ -1740,12 +1742,18 @@ final class RulesStore: ObservableObject {
             stages = ((j["stages"] as? [[String: String]]) ?? []).map {
                 Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "")
             }
-            var newOpts = j["options"] as? [String: String] ?? [:]
+            let served = j["options"] as? [String: String] ?? [:]
+            var newOpts = served
             if !applyHost { newOpts["host"] = keptHostOpt }
             options = newOpts
             rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
             builtins = j["builtins"] as? [String: String] ?? [:]
+            let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
+            var shown = lifecycleDoc()
+            shown["options"] = served  // the host's, not a host pick in flight
+            loadedDoc = shown.filter { tracks.contains($0.key) }
+            loadedDoc["src"] = j["tracks_src"] as? String  // their base's kind: a save treats them as unsent only while it's the same kind
         }
         if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
     }
@@ -1762,8 +1770,8 @@ final class RulesStore: ObservableObject {
             status = "Option \(k) can't contain backticks or newlines."; return
         }
         let r = repo
-        let doc: [String: Any] = ["stages": stages.map { ["key": $0.key, "req": $0.req, "done": $0.done, "run": $0.run, "owner": $0.owner, "phase": $0.phase] },
-                                  "options": options, "rules": rules, "checklist": checklist, "intro": intro]
+        var doc = lifecycleDoc()
+        doc["loaded"] = loadedDoc
         let s = String(decoding: (try? JSONSerialization.data(withJSONObject: doc)) ?? Data(), as: UTF8.self)
         let seq = nextHostSeq(for: r)
         call("lifecycle-set", r, s) { [weak self] j in
@@ -1774,6 +1782,11 @@ final class RulesStore: ObservableObject {
             self.got(j, for: r, clearOnChange: true, applyHost: self.hostSeqByRepo[r] == seq)
             if self.repo == r { self.status = "Saved." }
         }
+    }
+    /// The page's lifecycle as lifecycle-set takes it.
+    func lifecycleDoc() -> [String: Any] {
+        ["stages": stages.map { ["key": $0.key, "req": $0.req, "done": $0.done, "run": $0.run, "owner": $0.owner, "phase": $0.phase] },
+         "options": options, "rules": rules, "checklist": checklist, "intro": intro]
     }
     func reset() {
         let r = repo

@@ -3848,8 +3848,25 @@ def settings(op, arg, stdin):
         f = greenlight.STATE / "lifecycles" / f"{stem}.md"
         if op == "lifecycle-set":
             data = json.loads(stdin)
-            # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it
-            md = greenlight.stamped_lifecycle_md(arg, data, unsent=[k for k in ("checklist", "local_checks") if k not in data])
+            # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it.
+            # loaded: the parts the page showed as their base's (tracks_base) as it loaded them, and that base's kind (src:
+            # tracks_src). One sent back unchanged that is the same kind of base's here too is as unsent, so a base change since
+            # the page loaded (or one it couldn't see: git failed, a host with this fix on another skill version) doesn't
+            # freeze it as yours. Any other part is written as sent: a mirrored save still repairs a host whose copy drifted,
+            # a playbook the page showed is never swapped for the lifecycle standing in while it awaits re-approval, and a
+            # save that re-stamps the copy (restamps) never lands your file's older text under the new stamp
+            loaded = data.pop("loaded", None)
+            loaded = loaded if isinstance(loaded, dict) else {}
+            unsent, kept = [k for k in ("checklist", "local_checks") if k not in data], []
+            if loaded and (cur := greenlight.lifecycle_doc(arg))["tracks_src"] == loaded.get("src") and not cur.get("restamps"):
+                kept = [k for k in cur["tracks_base"] if k in data and k in loaded and data[k] == loaded[k]]
+            try:
+                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + kept)
+            except ValueError:
+                rest = [k for k in kept if k not in greenlight.REFUSABLE]
+                if rest == kept:
+                    raise
+                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + rest)  # the base's steps can't be saved: as sent
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(md)
         elif op == "lifecycle-reset":

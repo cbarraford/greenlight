@@ -1067,6 +1067,29 @@ assert greenlight._forge_key("ssh://git" + _at + "git.example.com:2222/acme/app.
 assert {greenlight._forge_key(r) for r in ("git" + _at + "h:2222/x://y", "git" + _at + "h:x://y", "y:x://h.example:3000/a")} == {""}  # git refuses them
 assert greenlight._forge_key("/srv/repos/app") == ""
 assert greenlight._forge_key("git" + _at + "gitlab.com:acme/ops/app.git") == "gitlab.com/acme/ops/app" == greenlight._forge_key("ssh://git" + _at + "ALTSSH.GitLab.com:443/acme/ops/app.git")
+# #462: a forge's path case, a leading slash in its scp path, its port, an upper-case scheme and a helper:: prefix don't count
+assert {greenlight._forge_key(r) for r in ("https://GitHub.com/Acme/App", "git" + _at + "github.com:/acme/app.git", "HTTPS://github.com/acme/app",
+        "persistent-https::https://github.com/acme/app", "https://github.com:8443/acme/app", "Git+SSH://git" + _at + "github.com/acme/app")} == {"github.com/acme/app"}
+assert greenlight._forge_key("git" + _at + "srv:/git/app.git") == greenlight._forge_key("ssh://git" + _at + "srv/git/app") == "srv/git/app"  # both absolute
+assert greenlight._forge_key("HTTPS://git.example.com/Acme/App") == "git.example.com/Acme/App"  # a self-hosted path keeps its case
+# a home-relative path (scp's host:repo, ssh's /~/repo) is keyed by user@host: two users' repos on one server never share one
+assert greenlight._forge_key("alice" + _at + "srv:app") == greenlight._forge_key("ssh://alice" + _at + "srv/~/app.git") == greenlight._forge_key("alice" + _at + "srv:~/app") == "alice@srv/app"
+assert [greenlight._forge_key(r) for r in ("alice" + _at + "srv:app", "bob" + _at + "srv:app", "srv:app", "srv:/app")] == [
+    "alice@srv/app", "bob@srv/app", "@srv/app", "srv/app"]
+assert greenlight._forge_key("git" + _at + "gitlab.example.com:team/app") != greenlight._forge_key("https://gitlab.example.com/team/app")  # only stops a follow
+# ~ is a home only over ssh (git's rule): https's and git://'s ~/ is a literal path, never the scp repo's
+assert {greenlight._forge_key(r) for r in ("https://alice" + _at + "srv/~/app", "https://srv/~/app", "git://srv/~/app")} == {"srv/~/app"}
+assert greenlight._forge_key("srv:/~/app") == greenlight._forge_key("Git+SSH://srv/~/app") == "@srv/app"  # git strips scp's / before ~
+assert greenlight._forge_key("ssh://alice" + _at + "srv:2222/~/app") == "alice@srv:2222/app"
+# ~bob over ssh is bob's home, whoever logs in (no login starts with ~): never https's or git://'s ~bob userdir, nor bob's own login
+assert {greenlight._forge_key(r) for r in ("srv:~bob/app", "alice" + _at + "srv:/~bob/app", "ssh://srv/~bob/app")} == {"~bob@srv/app"}
+assert len({greenlight._forge_key(r) for r in ("srv:~bob/app", "https://srv/~bob/app", "bob" + _at + "srv:app")}) == 3
+assert greenlight._forge_key("ssh://~bob" + _at + "srv/~/app") == greenlight._forge_key("~bob" + _at + "srv:app") == ""  # no such login
+assert {greenlight._forge_key(r) for r in ("file:///srv/app", "https://srv", "ssh://" + _at + "srv/~/app")} == {""}  # no host or path, or an empty user
+# an IPv6 literal is one host: no hextet is a port, and a real port stays
+assert greenlight._forge_key("ssh://git" + _at + "[2001:db8::1]/team/app") == "[2001:db8::1]/team/app" == greenlight._forge_key("git" + _at + "[2001:db8::1]:/team/app")
+assert greenlight._forge_key("ssh://git" + _at + "[2001:db8::1]:2222/team/app") == "[2001:db8::1]:2222/team/app"
+assert greenlight._forge_key("[git" + _at + "srv:22]:team/app") == ""  # git's [user@host:port]:path form: no key (its checkout is the id)
 _own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
 assert greenlight.evaluate(cw, mr(labels=[]), None)["step"] == "qa"

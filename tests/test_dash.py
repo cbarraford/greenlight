@@ -692,6 +692,140 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_l
     _lb.write_text(_lcv("make lint3"))
     _g = dash.settings("lifecycle-get", "lc", "")
     assert "lint3" in _g["local_checks"] and _g["options"].get("host") == "mac" and _g["rules"] == "Mine 2.", _g
+# a Settings page loaded before its base changed, saved after: the app sends back the parts it loaded as the base's
+# (tracks_base), so only the parts you changed on that page become yours; the rest keep following (and a part you did
+# change is saved as you wrote it)
+_app = lambda g: {"stages": [{k: s.get(k, "") for k in ("key", "req", "done", "run", "owner", "phase")} for s in g["stages"]],
+                  "options": g["options"], "rules": g["rules"], "checklist": g["checklist"], "intro": g["intro"]}
+_echo = lambda g: {k: v for k, v in _app(g).items() if k in g["tracks_base"]} | {"src": g["tracks_src"]}  # RulesStore.got()'s loadedDoc
+_sv = lambda order, rules: "# lc\n\nWhy.\n\n" + "\n".join(f"{i}. `{k}` — {k}." for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n"
+_keys = lambda g: [s["key"] for s in g["stages"]]
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+    _lb.write_text(_sv(["ci_green", "verified", "reviewed", "merge"], "r1"))
+    dash.settings("lifecycle-reset", "lc", "")
+    _g = dash.settings("lifecycle-get", "lc", "")  # no copy yet: every part is the base's
+    assert (_g["source"], _g["tracks_src"], _g["tracks_base"]) == ("bundled", "bundled", list(dash.greenlight.BASE_PARTS)), _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _lb.write_text(_sv(["ci_green", "reviewed", "verified", "merge"], "r2"))  # the base moves before your first save
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_keys(_g), _g["rules"], _g["intro"]) == (["ci_green", "reviewed", "verified", "merge"], "r2", "Mine."), _g
+    assert "intro" not in _g["tracks_base"] and "rules" in _g["tracks_base"], _g
+    _page, _loaded = _app(_g), _echo(_g)  # the page opens on base r2...
+    _lb.write_text(_sv(["ci_green", "verified", "reviewed", "merge"], "r3"))  # ...the base reorders and rewrites its rules...
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"options": {"solo": ""}, "loaded": _loaded}))  # ...you save one edit
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _keys(_g) == ["ci_green", "verified", "reviewed", "merge"] and _g["rules"] == "r3", _g
+    assert (_g["options"], _g["intro"], sorted(_g["follows_base"])) == ({"solo": ""}, "Mine.", ["rules", "stages"]), _g
+    _lb.write_text(_sv(["ci_green", "verified", "reviewed", "milestone", "merge"], "r4"))  # and they keep following
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _keys(_g)[-2:] == ["milestone", "merge"] and _g["rules"] == "r4", _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _lb.write_text(_sv(["ci_green", "merge"], "r5"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"rules": "Mine.", "loaded": _loaded}))  # a part you changed is yours
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "Mine." and _keys(_g) == ["ci_green", "merge"] and _g["follows_base"] == ["stages"], _g
+    # a save mirrored to a host whose copy drifted (an earlier mirror failed): a part the page showed as the base's but that
+    # is yours here is written as the page sent it, as before; one that is the base's there too keeps following
+    _lb.write_text(_sv(["ci_green", "merge"], "r6"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    _page, _loaded = _app(_g) | {"rules": "r6"}, _echo(_g) | {"rules": "r6"}  # the other host's page: its rules are the base's
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 2.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["rules"], _g["intro"]) == ("r6", "Mine 2.") and "rules" in _g["tracks_base"], _g
+    _lb.write_text(_sv(["ci_green", "merge"], "r7"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "r7"  # repaired: it follows the base again
+    _page = _app(_g)
+    _lb.write_text(_sv(["ci_green", "verified", "merge"], "r8"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page))  # an older app sends nothing back: what it showed is yours, as before
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _keys(_g) == ["ci_green", "merge"] and _g["rules"] == "r7" and "follows_base" not in _g, _g
+    for _junk in ("rules", ["rules"], None):  # a loaded that isn't an object is ignored ("rules": a substring test would pass it)
+        dash.settings("lifecycle-set", "lc", json.dumps(_page | {"loaded": _junk}))
+        _g = dash.settings("lifecycle-get", "lc", "")
+        assert _g["rules"] == "r7" and "follows_base" not in _g, _g
+    # a first save whose base's steps can't be saved by now (merge before a built-in step): the steps you saw, as sent; the
+    # rest you left alone still follow
+    dash.settings("lifecycle-reset", "lc", "")
+    _g = dash.settings("lifecycle-get", "lc", "")
+    _page, _loaded = _app(_g), _echo(_g)
+    _lb.write_text(_sv(["merge", "ci_green"], "r9"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["source"], _keys(_g), _g["rules"], _g["intro"]) == ("yours", ["ci_green", "verified", "merge"], "r9", "Mine."), _g
+    assert "rules" in _g["tracks_base"] and "stages" not in _g["tracks_base"], _g
+    _lb.write_text(_sv(["ci_green", "merge"], "r10"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_keys(_g), _g["rules"]) == (["ci_green", "verified", "merge"], "r10"), _g
+# a copy whose bundled base is gone by the time you save (default.md stands in): what the page showed is written as sent
+# (as on main), never your file's older text under a stamp over default.md
+dash.settings("lifecycle-reset", "lc", "")
+_gone = [False]
+_dflt = dash.greenlight.ROOT / "lifecycles/default.md"
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_dflt, _dflt.read_text(), "default") if _gone[0]
+                       else (_lb, _lb.read_text(), "bundled")):
+    _lb.write_text(_sv(["ci_green", "merge"], "P0"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
+    _lb.write_text(_sv(["ci_green", "merge"], "P1"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "P1" and _g["follows_base"] == ["rules"], _g  # the page shows the followed P1...
+    _page, _loaded = _app(_g), _echo(_g)
+    _gone[0] = True  # ...the bundled file is removed...
+    assert dash.settings("lifecycle-get", "lc", "")["restamps"]  # (a save re-stamps the copy: none of it follows)
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 2.", "loaded": _loaded}))  # ...you save
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["rules"], _g["intro"]) == ("P1", "Mine 2."), _g
+    # the reverse: the page opened while the bundled file was gone, and it's back by the save: what you left alone follows
+    dash.settings("lifecycle-reset", "lc", "")
+    _gone[0] = False
+    _lb.write_text(_sv(["ci_green", "merge"], "P0"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
+    _gone[0] = True
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["restamps"] and "rules" in _g["tracks_base"], _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _gone[0] = False
+    _lb.write_text(_sv(["ci_green", "merge"], "P1"))
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 3.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["rules"], _g["intro"], _g["follows_base"]) == ("P1", "Mine 3.", ["rules"]), _g
+# a first save while the repo playbook the page showed awaits your re-approval (default.md stands in): the playbook's text
+# as the page showed it, never default.md's steps (stamped over default.md, as on main: what differs from it is yours)
+dash.settings("lifecycle-reset", "lc", "")
+_pb = Path(tempfile.mkdtemp()) / "lifecycle.md"
+_pb.write_text(_sv(["ci_green", "deploy", "merge"], "Repo rule."))
+_src = ["repo"]
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo") if _src[0] == "repo" and repo
+                       else (dash.greenlight.ROOT / "lifecycles/default.md", (dash.greenlight.ROOT / "lifecycles/default.md").read_text(), "default")), \
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: "rid" if kind == "repo" else Path(f).name):
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["source"], _g["tracks_src"]) == ("repo", "repo"), _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _src[0] = "default"  # the playbook changed on main: it awaits your approval
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_keys(_g), _g["rules"], _g["intro"]) == (["ci_green", "deploy", "merge"], "Repo rule.", "Mine."), _g
+# a copy following its repo playbook, saved after the repo's id changed (another repo by that name, or a new remote): what
+# the page showed is written, not your file's older text under the new repo's stamp
+dash.settings("lifecycle-reset", "lc", "")
+_rid = ["rid1"]
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_pb, _pb.read_text(), "repo")), \
+        mock.patch.object(dash.greenlight, "_base_id", lambda p, kind, f=None: _rid[0] if kind == "repo" else Path(f).name):
+    _pb.write_text(_sv(["ci_green", "merge"], "R1"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
+    _pb.write_text(_sv(["ci_green", "merge"], "R2"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "R2" and _g["follows_base"] == ["rules"], _g
+    _page, _loaded = _app(_g), _echo(_g)
+    _rid[0] = "rid2"
+    assert dash.settings("lifecycle-get", "lc", "")["restamps"]
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 2.", "loaded": _loaded}))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["rules"], _g["intro"]) == ("R2", "Mine 2.") and not _g.get("restamps"), _g  # stamped over this repo now
 dash.settings("lifecycle-reset", "lc", "")
 assert dash.settings("lifecycle-reset", "greenlight", "")["source"] == "bundled"
 assert dash.settings("lifecycle-get", "../x", "")["error"]

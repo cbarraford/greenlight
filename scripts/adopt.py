@@ -85,9 +85,10 @@ def _valid_branch(branch):
 # --- project mapping ---------------------------------------------------------------------------
 
 def parse_remote(url):
-    """git@host:a/b.git | https://user@host/a/b | ssh://git@host:22/a/b | host/a/b -> (host, "a/b")."""
+    """git@host:a/b.git | https://user@host/a/b | ssh://git@host:22/a/b | ssh://[::1]:22/a/b | host/a/b -> (host, "a/b").
+    A scheme in any case; an IPv6 literal is the host in its brackets (none of its hextets is a port)."""
     u = (url or "").strip().removesuffix("/").removesuffix(".git")
-    m = re.match(r"^(?:[a-z+]+://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/](.+)$", u)
+    m = re.match(r"^(?:[A-Za-z0-9][A-Za-z0-9+.-]*://)?(?:[^@/[]+@)?(\[[^\]/]*\]|[^/:]+)(?::\d+)?[:/](.+)$", u)
     return (m[1], m[2]) if m else (None, None)
 
 

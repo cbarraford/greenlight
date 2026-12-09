@@ -888,12 +888,18 @@ SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.
 
 def lifecycle_doc(project):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
-    follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` /
-    `Phase:`. follows_base: the parts of your own copy taken from its base ({file, source}) instead, because you never changed them
-    (saved: your file's own text of each)."""
+    tracks_base, tracks_src, follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``,
+    and may set `Owner:` / `Phase:`. tracks_base: the parts that are their base's, not yours (all of a lifecycle that isn't your
+    copy; of your copy, each still equal to its stamp), and tracks_src that base's kind (repo, bundled, default; "" for a copy
+    without a stamp); restamps: its stamp's base can't be followed now and a save won't keep the stamp, so none of them follows. follows_base: those
+    of them taken from its base ({file, source}) instead, because it changed since (saved: your file's own text of each)."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
-    if source == "yours" and (stamp := _stamp(text)):
+    if source != "yours":
+        return doc | {"tracks_base": list(BASE_PARTS), "tracks_src": source}
+    stamp = _stamp(text)
+    doc.update(tracks_base=[], tracks_src=stamp.get("src", ""))
+    if stamp:
         _follow_base(project, doc, stamp)
     return doc
 
@@ -903,6 +909,8 @@ def lifecycle_doc(project):
 # A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
 BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>\n]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
 BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
+REFUSE_STUB = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, as it takes them
+REFUSABLE = tuple(REFUSE_STUB)
 TIDY_ROUNDS = 20  # _as_saved: saves before a base must have settled (each nested Run:/Owner: token takes one)
 
 
@@ -916,32 +924,48 @@ REPO_FAIL_TTL = 60  # _base_id: a git that never answered is asked again sooner 
 
 
 SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com", "altssh.bitbucket.org": "bitbucket.org"}
-# Ports dropped from a key. Any other port stays in it, so one server's ssh on :2222 and its https get two keys; that only
-# stops a follow, it never merges two projects.
+# The forges themselves: one project namespace on every port and protocol, its paths case-insensitive, never a home directory
+FORGE_HOSTS = {"github.com", "gitlab.com", "bitbucket.org"}
+# Ports dropped from a key. Any other port stays in it (a forge's never does), so one server's ssh on :2222 and its https get
+# two keys; that only stops a follow, it never merges two projects.
 DEFAULT_PORTS = {"22", "80", "443", "9418"}
 _SCHEME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*://")  # git's is_url: a remote that starts so is a URL
+_HOST = r"(?:\[[^\]/]*\]|[^/:\[\]]+)"  # an IPv6 literal in its brackets (its hextets are no port), or a name
+SSH_SCHEMES = {"ssh", "git+ssh", "ssh+git"}  # git's only remotes whose ~ is the user's home (https's is a literal path)
+
+
+def _scp_url(remote):
+    """git's rule without a scheme: [user@]host:path when a colon comes before any slash (all after it is the path, an
+    all-digit owner too, never a port), as the ssh:// URL it means: a relative path is under the user's home (/~/); None for
+    anything else (a local path; a later "://" is one git refuses)."""
+    if "://" in remote or not (m := re.match(rf"((?:[^@/:\[]*@)?{_HOST}):(.*)", remote, re.S)):
+        return None
+    if m[2].startswith("/"):
+        return f"ssh://{m[1]}{m[2]}"
+    return f"ssh://{m[1]}/{'' if m[2].startswith('~') else '~/'}{m[2]}"
 
 
 def _forge_key(remote):
-    """A remote's host/path however it's written (adopt.parse_remote), its host lowercased (a path's case can matter); "" when
-    it names no host (a plain local or relative path). A port outside DEFAULT_PORTS stays in it; the forges' SSH-over-443
-    hosts are the forge's own (SSH_443_HOSTS)."""
-    import adopt  # noqa: PLC0415 - adopt imports greenlight
-    remote = remote.strip()
-    # git's rule without a scheme: user@host:path when a colon comes before any slash (all after it is the path, an all-digit
-    # owner too, never a port; git's rare user@[host:port]:path form gets a key of its own), anything else a local path; a "://"
-    # later on is one git refuses
-    if not _SCHEME_RE.match(remote):
-        if "://" in remote:
+    """A remote's host/path however it's written, its host lowercased (a path's case can matter); "" when it names no host (a
+    plain local or relative path). Its scheme's case, a user or token and a `helper::` prefix don't count. A port outside
+    DEFAULT_PORTS stays in it; the forges' SSH-over-443 hosts are the forge's own (SSH_443_HOSTS), and a forge's path is
+    lowercased with no leading slash. A path under the user's home over ssh (scp's host:repo, ssh's /~/repo) is keyed by
+    user@host, so two users' repos on one self-hosted server never share a key."""
+    remote = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*::", "", remote.strip(), count=1)  # git's <helper>::<address>: the address
+    if not _SCHEME_RE.match(remote) and not (remote := _scp_url(remote) or ""):
+        return ""
+    m = re.match(rf"([^:]+)://(?:([^@/:\[]+)[^@/\[]*@)?({_HOST})(?::(\d+))?/(.+)", remote.removesuffix("/").removesuffix(".git"), re.S)
+    if not m or "@" in m[3]:  # none, or a host with an @ (git's rare [user@host:port]:path, an empty user): no key (its checkout is the id)
+        return ""
+    host, path = SSH_443_HOSTS.get(h := m[3].lower(), h), m[5]
+    if host in FORGE_HOSTS:
+        return f"{host}/{path.removeprefix('~/').lstrip('/').lower()}"
+    if m[1].lower() in SSH_SCHEMES and path.startswith("~"):  # ~ is the user's home, ~bob bob's (no login starts with ~)
+        if (m[2] or "").startswith("~"):
             return ""
-        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote, count=1)
-        if not scp:
-            return ""
-    m = re.match(_SCHEME_RE.pattern + r"(?:[^@/]+@)?[^/:]+:(\d+)/", remote)
-    port = f":{m[1]}" if m and m[1] not in DEFAULT_PORTS else ""
-    host, path = adopt.parse_remote(remote)
-    host = (host or "").lower()
-    return f"{SSH_443_HOSTS.get(host, host)}{port}/{path}" if host else ""
+        who, _, path = path.partition("/")
+        host = f"{(m[2] or '') if who == '~' else who}@{host}"
+    return f"{host}{f':{m[4]}' if m[4] and m[4] not in DEFAULT_PORTS else ''}/{path}"
 
 
 def _base_id(project, kind, f=None):
@@ -974,15 +998,22 @@ def _follow_base(project, doc, stamp):
     """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
     them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
     your approval, a bundled file is gone, or this is another repo by the same name), all stays yours; so does a part of the
-    base no save could write (_as_saved's refused: a step lifecycle_md refuses), so your copy still saves."""
+    base no save could write (_as_saved's refused: a step lifecycle_md refuses), so your copy still saves. doc["tracks_base"]:
+    the parts equal to the stamp; doc["restamps"]: the stamp's base can't be followed as of now and a save won't keep the stamp
+    (_keeps_stamp), so a save stamps the copy over the base standing in."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
+    doc["tracks_base"] = same
     src = stamp.get("src", "")
-    if src == "repo" and (not stamp.get("id") or _base_id(project, "repo") != stamp["id"]):
-        return  # another repo by that name, or one that can't be told apart: its playbook isn't even read (nor pinged about)
+    if src == "repo" and (not stamp.get("id") or (bid := _base_id(project, "repo")) != stamp["id"]):
+        if stamp.get("id") and bid:  # another repo by that name (or the remote changed)
+            doc["restamps"] = True
+        return  # its playbook isn't even read (nor pinged about)
     found = _kind_base(project, src)
     if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
-        return  # another base: the playbook awaits your approval, or a bundled file is gone
+        if src != "repo":  # a bundled file is gone
+            doc["restamps"] = True
+        return  # another base: the playbook awaits your approval (the stamp is kept), or a bundled file is gone
     base, refused = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
     if moved := [k for k in same if k not in refused and stamp[k] != _part_hash(base, k)]:  # the base moved since the stamp
         doc["saved"] = {k: doc[k] for k in moved}  # your file's own text of each
@@ -1037,7 +1068,7 @@ def _as_saved(project, f, text, kind):
     a part you never changed hashes equal to its stamp. refused: the parts no save could write, at any round (steps
     lifecycle_md refuses; options are checked too, though a parsed file can't hold one it refuses), kept as written."""
     base = _parse_lifecycle(f, text, kind)
-    stub = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, each checked alone
+    stub = REFUSE_STUB  # each checked alone
     cur, refused = base, set()
     for _ in range(TIDY_ROUNDS):  # a round that changes a step drops a token from it: it settles
         refused |= {k for k in stub if not _writes(project, {**stub, k: cur[k]})}

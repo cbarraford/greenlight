@@ -87,6 +87,9 @@ def test_parse_remote_and_repo_map(gl_home):
     assert parse("https://oauth2:tok" + "@gitlab.com/acme/crypto/sigs/") == ("gitlab.com", "acme/crypto/sigs")
     assert parse("ssh://git" + "@gitlab.com:22/acme/indexer.git") == ("gitlab.com", "acme/indexer")
     assert parse("") == (None, None)
+    assert parse("ssh://git" + "@[2001:db8::1]:2222/acme/indexer.git") == ("[2001:db8::1]", "acme/indexer")  # no hextet is a port
+    assert parse("ssh://[::1]/acme/indexer") == ("[::1]", "acme/indexer")
+    assert parse("HTTPS://GitHub.com/acme/widgets") == ("GitHub.com", "acme/widgets")  # a scheme in any case
 
     repos = {
         "repos": [
