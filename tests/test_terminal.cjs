@@ -3416,6 +3416,77 @@ test("command palette bridge: term.paletteSnapshot() and term.runPaletteAction()
   assert.equal(await page.evaluate(() => term.runPaletteAction("unknownAction")), false, "unknown action returns false");
 });
 
+test("⌥⌘[ / ⌥⌘] (#294): Back and Forward through the terminals you've shown, across workspaces; a new visit drops Forward; a closed tab drops out", async page => {
+  const row = n => page.click(`#tree .ws:has(.wn:text-is('${n}'))`);
+  const at = () => page.evaluate(() => cur.key);
+  const wsOf = () => page.evaluate(() => cur.ws);
+  const go = async k => { await page.keyboard.press(`Meta+Alt+${k}`); await page.waitForTimeout(30) };
+  const start = await at(), inBefore = (await posts(page, "in")).length;
+  await go("BracketLeft"); assert.equal(await at(), start, "Back from the first terminal does nothing");
+  await go("BracketRight"); assert.equal(await at(), start, "Forward with nothing to redo does nothing");
+  await row("fix-login"); const A = await at(); assert.equal(await wsOf(), "/w/fix-login");
+  await row("sidebar"); const B = await at(); assert.equal(await wsOf(), "/w/sidebar");
+  await go("BracketLeft"); assert.equal(await at(), A, "Back: the tab in the other workspace");
+  assert.equal(await wsOf(), "/w/fix-login");
+  assert.equal(await page.evaluate(() => tabs.filter(t => !t.r.hidden).map(t => t.key).join()), String(A), "it's the one on screen");
+  assert.ok(await page.$eval("#tree .ws.on .wn", e => e.textContent === "fix-login"), "the sidebar follows");
+  await go("BracketRight"); assert.equal(await at(), B, "Forward redoes it");
+  await go("BracketRight"); assert.equal(await at(), B, "nothing past the end");
+  await go("BracketLeft"); await go("BracketLeft"); assert.equal(await at(), start, "back to where it started");
+  await go("BracketLeft"); assert.equal(await at(), start);
+  assert.equal((await posts(page, "in")).length, inBefore, "the keys never reach the shell");
+
+  await row("review"); const C = await at();  // a new visit after going back: the old Forward goes, as in a browser
+  await go("BracketRight"); assert.equal(await at(), C, "a new visit drops Forward");
+  await go("BracketLeft"); assert.equal(await at(), start); await go("BracketRight"); assert.equal(await at(), C);
+
+  await page.keyboard.press("Meta+t"); await page.waitForTimeout(50); const C2 = await at();  // tabs in one workspace count too
+  assert.notEqual(C2, C); assert.equal(await wsOf(), "/w/review");
+  await page.keyboard.press("Control+Tab"); assert.equal(await at(), C, "⌃Tab is a visit");
+  await go("BracketLeft"); assert.equal(await at(), C2);
+  await go("BracketLeft"); assert.equal(await at(), C);
+  await page.hover(`#tabs .tab:nth-child(2)`); await page.click(`#tabs .tab:nth-child(2) .x`);  // close C2, in both lists now, from the strip
+  assert.equal(await page.evaluate(k => tabs.some(t => t.key === k), C2), false, "closed");
+  await go("BracketRight"); assert.equal(await at(), C, "Forward skips the closed tab: nothing left to redo");
+  await go("BracketLeft"); assert.equal(await at(), start, "Back skips it too");
+  await go("BracketRight"); assert.equal(await at(), C);
+
+  await row("fix-login"); await page.keyboard.press("Meta+Alt+w"); await page.waitForTimeout(50);  // closing the tab you're on
+  assert.equal(await page.evaluate(k => tabs.some(t => t.key === k), A), false);
+  const after = await at(); await go("BracketLeft"); assert.notEqual(await at(), after, "Back still works after closing the current tab");
+  assert.ok(await page.evaluate(() => tabs.includes(cur)), "and lands on a live tab");
+});
+
+test("Back and Forward in both palettes (⌘⇧P and the app's), with their keys, only while there's somewhere to go; ⌘[ / ⌘] still move between panes", async page => {
+  const acts = () => page.evaluate(() => term.paletteSnapshot().actions.filter(a => a.id.startsWith("hist")).map(a => `${a.id} ${a.title} ${a.shortcut}`));
+  assert.deepEqual(await acts(), [], "nothing to go back to: no entries");
+  const start = await page.evaluate(() => cur.key);
+  await page.click("#tree .ws:has(.wn:text-is('fix-login'))"); const A = await page.evaluate(() => cur.key);
+  assert.deepEqual(await acts(), ["histBack Back ⌥⌘["]);
+  assert.match(await page.evaluate(() => term.paletteSnapshot().actions.find(a => a.id === "histBack").desc), /^Back to .+, the terminal you were on\.$/);
+  await page.keyboard.press("Meta+Shift+p"); await page.keyboard.type("back");
+  assert.equal(await page.$eval("#pres .sel .m", m => m.textContent), "Back");
+  assert.equal(await page.$eval("#pv .sc kbd", k => k.textContent), "⌥⌘[", "its shortcut shows");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => cur.key), start, "the palette's Back went back");
+  assert.deepEqual(await acts(), ["histForward Forward ⌥⌘]"]);
+  assert.equal(await page.evaluate(() => term.runPaletteAction("histForward")), true, "the app's palette runs it");
+  assert.equal(await page.evaluate(() => cur.key), A);
+  assert.equal(await page.evaluate(() => term.runPaletteAction("histForward")), false, "nothing to redo");
+  assert.equal(await page.evaluate(() => term.back()), true, "the app's Window › Back");
+  assert.equal(await page.evaluate(() => cur.key), start);
+  assert.equal(await page.evaluate(() => term.forward()), true);
+
+  await page.keyboard.press("Meta+d"); await page.waitForTimeout(50);  // two panes: ⌘[ moves between them, ⌥⌘[ doesn't
+  const pane = () => page.evaluate(() => paneOf(cur).indexOf(cur.focus));
+  const p0 = await pane(); await page.keyboard.press("Meta+BracketLeft"); const p1 = await pane();
+  assert.notEqual(p1, p0, "⌘[ moves to the other pane");
+  await page.keyboard.press("Meta+Alt+BracketLeft");
+  assert.equal(await page.evaluate(() => cur.key), start, "⌥⌘[ goes back a terminal…");
+  await page.keyboard.press("Meta+Alt+BracketRight");
+  assert.equal(await page.evaluate(() => cur.key), A); assert.equal(await pane(), p1, "…and never moves a pane");
+});
+
 test("nativePalette=1 forwards ⌘J, ⌘⇧P, and #jump to Swift while keeping ⌘K clear screen untouched", async page => {
   await page.evaluate(() => openWs("/w/fix-login"));
   await page.click("#jump");

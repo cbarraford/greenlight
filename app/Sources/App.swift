@@ -2205,6 +2205,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                             ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"),
                                             ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
                                             ("Decision Queue", "appQueue", "U"), ("Reload Dashboard", "appReload", "r")], target: self)
+        // the Basement's Back / Forward (issue 294): ⌥⌘[ / ⌥⌘], which the page answers itself; a click here asks the key terminal window
+        let win = NSApp.windowsMenu, at = (win?.indexOfItem(withTitle: "Actions…") ?? -1) + 1
+        for (i, (t, a, k)) in [("Back", #selector(appTermBack), "["), ("Forward", #selector(appTermForward), "]")].enumerated() {
+            let it = NSMenuItem(title: t, action: a, keyEquivalent: k)
+            it.keyEquivalentModifierMask = [.command, .option]; it.target = self
+            win?.insertItem(it, at: at + i)
+        }
         _ = menu("Help", [("Report a Bug…", "appReportBug", "")], target: self)
         NSApp.mainMenu = bar
     }
@@ -2350,6 +2357,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// ⌘J from any floor: unified cross-floor Command Palette (DESIGN.md §10.15).
     @objc func appJumpTerm() { togglePalette(actionsMode: false) }
+    /// Window › Back / Forward through the terminals shown in the key Basement window. Its keys already went to the page as keydown
+    /// (term.html answers ⌥⌘[ / ⌥⌘]): only a click runs it from here, so a key that reaches both never goes two steps.
+    @objc func appTermBack() { termHistory("term.back") }
+    @objc func appTermForward() { termHistory("term.forward") }
+    func termHistory(_ fn: String) {
+        guard NSApp.currentEvent?.type != .keyDown, let k = NSApp.keyWindow, termWins.values.contains(k) else { return }
+        (k.contentView as? WKWebView)?.callJS(fn)
+    }
     /// ⌘⇧P from any floor: Command Palette directly in `>` Actions mode.
     @objc func appPaletteActions() { togglePalette(actionsMode: true) }
 
@@ -2573,6 +2588,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             item.title = w?.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
             return w.map { $0.styleMask.contains(.resizable) && !$0.collectionBehavior.contains(.fullScreenAuxiliary) || $0.styleMask.contains(.fullScreen) } ?? false
         }
+        if item.action == #selector(appTermBack) || item.action == #selector(appTermForward) { return NSApp.keyWindow.map { termWins.values.contains($0) } ?? false }
         if item.action == #selector(appAppearanceMenu(_:)) { item.state = Self.appearances.indices.contains(item.tag) && Self.appearances[item.tag].0 == appearanceMode ? .on : .off; return true }
         guard item.action == #selector(appMuteMic) else { return true }
         item.title = micMenuTitle(muted: liveVoice.micMuted)
