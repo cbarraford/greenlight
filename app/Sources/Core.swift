@@ -227,17 +227,18 @@ final class Core: ObservableObject {
         var allowedHarnesses: Set<String>? { self == .chat ? nil : writerHarnesses }
     }
 
-    private func didChangeModelSlot(_ slot: ModelPrefKey, oldValue: String, newValue: String, effort: String, fallbacks: inout [ModelFallback]?) {
+    private func didChangeModelSlot(_ slot: ModelPrefKey, oldValue: String, newValue: String, effort: String, fallbacks: ReferenceWritableKeyPath<Core, [ModelFallback]?>) {
         ud.set(newValue, forKey: slot.modelKey)
-        if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: effort, newPrimary: newValue, saved: fallbacks),
-           updated != fallbacks {
-            fallbacks = updated
+        let current = self[keyPath: fallbacks]
+        if let updated = updatingFallbacksAfterPrimaryChange(oldPrimary: oldValue, oldEffort: effort, newPrimary: newValue, saved: current),
+           updated != current {
+            self[keyPath: fallbacks] = updated
         }
     }
 
     @Published var model = savedModel(ModelPrefKey.chat.modelKey, fallback: "claude-opus-5-5") {
         didSet {
-            didChangeModelSlot(.chat, oldValue: oldValue, newValue: model, effort: effort, fallbacks: &modelFallbacks)
+            didChangeModelSlot(.chat, oldValue: oldValue, newValue: model, effort: effort, fallbacks: \.modelFallbacks)
             if harnessOf(model) != harnessOf(oldValue) {
                 expireApprovals(as: "expired_harness", save: false, only: { $0.approvals.contains(where: \.needsClaude) })  // exec ones run on any harness
                 msgs.append(Msg(.note, isClaude ? "Back to the Claude conversation." : "\(modelName) keeps its own conversation, separate from Claude's."))
@@ -252,7 +253,7 @@ final class Core: ObservableObject {
     }
     // The agent that designs dashboard pages and puck widgets: a Claude model, or a Gemini one through agy.
     @Published var designModel = savedModel(ModelPrefKey.design.modelKey, fallback: "claude-haiku-5-5") {
-        didSet { didChangeModelSlot(.design, oldValue: oldValue, newValue: designModel, effort: designEffort, fallbacks: &designFallbacks) }
+        didSet { didChangeModelSlot(.design, oldValue: oldValue, newValue: designModel, effort: designEffort, fallbacks: \.designFallbacks) }
     }
     @Published var designEffort = ud.string(forKey: ModelPrefKey.design.effortKey) ?? "low" { didSet { ud.set(designEffort, forKey: ModelPrefKey.design.effortKey) } }
     @Published var designFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.design.fallbacksKey) {
@@ -260,7 +261,7 @@ final class Core: ObservableObject {
     }
     /// The terminal's tab names: written by this model once a tab's output settles, unless you named it.
     @Published var termNameModel = savedModel(ModelPrefKey.termName.modelKey, fallback: "claude-haiku-5-5") {
-        didSet { didChangeModelSlot(.termName, oldValue: oldValue, newValue: termNameModel, effort: termNameEffort, fallbacks: &termNameFallbacks) }
+        didSet { didChangeModelSlot(.termName, oldValue: oldValue, newValue: termNameModel, effort: termNameEffort, fallbacks: \.termNameFallbacks) }
     }
     @Published var termNameEffort = ud.string(forKey: ModelPrefKey.termName.effortKey) ?? "low" { didSet { ud.set(termNameEffort, forKey: ModelPrefKey.termName.effortKey) } }
     @Published var termNameFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.termName.fallbacksKey) {
@@ -273,7 +274,7 @@ final class Core: ObservableObject {
     @Published var termAutoName = ud.object(forKey: "termAutoName") as? Bool ?? true { didSet { ud.set(termAutoName, forKey: "termAutoName") } }
     // The agent that writes the hover card's next step (dash.py suggest), ahead of time for every puck whose state moved.
     @Published var nextModel = savedModel(ModelPrefKey.next.modelKey, fallback: "claude-haiku-5-5") {
-        didSet { didChangeModelSlot(.next, oldValue: oldValue, newValue: nextModel, effort: nextEffort, fallbacks: &nextFallbacks) }
+        didSet { didChangeModelSlot(.next, oldValue: oldValue, newValue: nextModel, effort: nextEffort, fallbacks: \.nextFallbacks) }
     }
     @Published var nextEffort = ud.string(forKey: ModelPrefKey.next.effortKey) ?? "low" { didSet { ud.set(nextEffort, forKey: ModelPrefKey.next.effortKey) } }
     @Published var nextFallbacks: [ModelFallback]? = savedModelFallbacks(ModelPrefKey.next.fallbacksKey) {

@@ -4246,13 +4246,14 @@ window.term = {
   restore,
   bootstrap: cfg => {
     if (!cfg || typeof cfg !== "object") return;
-    if ("asked" in cfg) window.term.asked(cfg.asked);
-    window.term.projects(cfg.projects ?? null);
-    if ("slide" in cfg) window.term.slide(cfg.slide);
-    if ("opens" in cfg) window.term.opens(cfg.opens);
-    if (cfg.workspaces) window.term.workspaces(cfg.workspaces);
-    if (cfg.ws) window.term.ws(cfg.ws.path, cfg.ws.resume);
-    if (cfg.launch) window.term.ws(cfg.launch.path, cfg.launch.resume);
+    const step = (name, fn) => { try { fn(); } catch (e) { console.error("term.bootstrap " + name + ":", e); } };
+    if ("asked" in cfg) step("asked", () => window.term.asked(cfg.asked));
+    step("projects", () => window.term.projects(cfg.projects ?? null));
+    if ("slide" in cfg) step("slide", () => window.term.slide(cfg.slide));
+    if ("opens" in cfg) step("opens", () => window.term.opens(cfg.opens));
+    if (cfg.workspaces) step("workspaces", () => window.term.workspaces(cfg.workspaces));
+    if (cfg.ws) step("ws", () => window.term.ws(cfg.ws.path, cfg.ws.resume));
+    if (cfg.launch) step("launch", () => window.term.ws(cfg.launch.path, cfg.launch.resume));
     restore(cfg.restore ?? null);
   },
   tree: o => { treeDone(o) },

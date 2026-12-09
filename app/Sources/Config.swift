@@ -121,6 +121,9 @@ func page(_ name: String) -> URL? {
     return Bundle.main.url(forResource: name, withExtension: "html")
 }
 
+/// A JSON object string already validated and re-serialized by `safeJSON(_:fallback:)`.
+struct ValidatedJSON { fileprivate let raw: String }
+
 /// Validates a backend stdout string as a single JSON object (re-serialized cleanly), or serializes `fallback`.
 func safeJSON(_ out: String, fallback: [String: Any] = [:]) -> String {
     if out.hasPrefix("{"), let d = out.data(using: .utf8),
@@ -134,6 +137,11 @@ func safeJSON(_ out: String, fallback: [String: Any] = [:]) -> String {
     return "{}"
 }
 
+/// Validates a backend stdout string as a `ValidatedJSON` payload (avoids redundant main-thread re-parsing in `callJSRawJSON`).
+func safeJSONPayload(_ out: String, fallback: [String: Any] = [:]) -> ValidatedJSON {
+    ValidatedJSON(raw: safeJSON(out, fallback: fallback))
+}
+
 extension WKWebView {
     /// Safely invokes a JS function path (e.g. "window.mc && mc.openPage") with JSON-serialized arguments.
     func callJS(_ fn: String, _ args: [Any] = [], done: ((Any?, Error?) -> Void)? = nil) {
@@ -143,6 +151,11 @@ extension WKWebView {
         evaluateJavaScript("(() => { const f = \(fn); return typeof f === 'function' ? f(...\(json)) : undefined; })()", completionHandler: done)  // safety-ok
     }
 
+    /// Safely invokes a JS function path with a pre-validated JSON payload (zero extra parse/serialize round-trips).
+    func callJSRawJSON(_ fn: String, _ payload: ValidatedJSON, done: ((Any?, Error?) -> Void)? = nil) {
+        evaluateJavaScript("(() => { const f = \(fn); return typeof f === 'function' ? f(\(payload.raw)) : undefined; })()", completionHandler: done)  // safety-ok
+    }
+
     /// Safely invokes a JS function path with a pre-serialized JSON object/array string (validated via JSONSerialization).
     func callJSRawJSON(_ fn: String, _ rawJSON: String, done: ((Any?, Error?) -> Void)? = nil) {
         guard let data = rawJSON.data(using: .utf8),
@@ -150,7 +163,7 @@ extension WKWebView {
               JSONSerialization.isValidJSONObject(obj),
               let clean = try? JSONSerialization.data(withJSONObject: obj),
               let json = String(data: clean, encoding: .utf8) else { return }
-        evaluateJavaScript("(() => { const f = \(fn); return typeof f === 'function' ? f(\(json)) : undefined; })()", completionHandler: done)  // safety-ok
+        callJSRawJSON(fn, ValidatedJSON(raw: json), done: done)
     }
 }
 

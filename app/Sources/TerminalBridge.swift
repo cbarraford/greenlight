@@ -24,7 +24,7 @@ extension App {
                 termTheme(web)
                 var boot: [String: Any] = [
                     "asked": askedWorkspaces.sorted(),
-                    "slide": greenlight.sidebarSlide,
+                    "slide": greenlight.sidebarSlide.isFinite ? greenlight.sidebarSlide : 0.25,
                     "opens": pendingFloor.removeValue(forKey: wid) ?? (wid != 0 || !opensBasement ? "pipe" : "basement"),  // New windows: the Pipe; an L1's Basement: as l1Down asked
                 ]
                 // the floor and the trees before the layout (issue 196): the sidebar is out before the first frame, and a one-project window
@@ -125,7 +125,7 @@ extension App {
             let h = workspaceHost(path: path, fallback: greenlight.chatHost)
             ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(b["force"] as? Bool == true ? " --force" : "")", on: h, stdin: b["text"] as? String ?? "",
                 onLine: { out += $0 }, onExit: { [weak self, weak web] code in
-                let js = safeJSON(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
                 web?.callJSRawJSON("window.term && term.tree", js)
                 if op != "info" && op != "diff" && op != "preview" { self?.pushTrees() }
                 if let what = actedVerb[op], let c = self?.greenlight { c.acted(op == "new" ? c.made(out) ?? c.wsName(path: path) : c.wsName(path: path), what, code, out) }

@@ -648,6 +648,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         ]
         selCore.modelFallbacks = [ModelFallback(harness: "agy", model: "gemini-4-neon-high", effort: "high")]
         let fbPersisted = savedModelFallbacks("modelFallbacks") == selCore.modelFallbacks
+        var fallbackEvents = 0
+        let fbSub = selCore.$modelFallbacks.dropFirst().sink { _ in fallbackEvents += 1 }
+        selCore.model = "claude-sonnet-5-5"  // same harness, fallbacks unchanged: must not fire spurious @Published writeback
+        let noSpuriousFallbackWrite = fallbackEvents == 0
+        _ = fbSub
         selCore.modelFallbacks = nil
         selCore.recordLocalLimit("claude", now: Date(timeIntervalSince1970: nowEpoch))
         let cappedNow = selCore.isLocallyCapped("claude", now: Date(timeIntervalSince1970: nowEpoch + 60))
@@ -669,7 +674,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && !isLimitOrAuthErrorText("line 429: syntax error")
               && !isLimitOrAuthErrorText("all good")
               && cappedNow && uncappedAfterClear
-              && fbPersisted && savedModelFallbacks("modelFallbacks") == nil)
+              && fbPersisted && noSpuriousFallbackWrite && savedModelFallbacks("modelFallbacks") == nil)
     }
     let rs = RulesStore()
     rs.got(["stages": [["key": "qa", "req": "qa", "done": "label= "]], "builtins": ["ci": "CI"], "options": ["k": "ok"], "rules": "r", "intro": "i", "source": "default"])

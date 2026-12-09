@@ -277,11 +277,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// it (dashboard.html keysAway). Until the page has run keysLeft, its CenterWindow won't hand it the keys.
     final class CenterWeb: WKWebView {
         private(set) var leaving = 0  // keysLeft calls the page hasn't run yet
-        func resetLeaving() { leaving = 0 }
+        private var leavingGen: UInt64 = 0
+        func resetLeaving() { leavingGen &+= 1; leaving = 0 }
         override func resignFirstResponder() -> Bool {
             guard super.resignFirstResponder() else { return false }
+            let gen = leavingGen
             leaving += 1
-            callJS("window.keysLeft") { [weak self] _, _ in self?.leaving = max(0, (self?.leaving ?? 1) - 1) }  // run, or failed (no page, a crash): done either way
+            callJS("window.keysLeft") { [weak self] _, _ in
+                guard let self, self.leavingGen == gen else { return }
+                self.leaving = max(0, self.leaving - 1)
+            }  // run, or failed (no page, a crash): done either way
             return true
         }
     }
@@ -303,7 +308,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var mainWebs: [WKWebView] { [fluid] + viewWindows.values.compactMap { $0.contentView as? WKWebView } }  // the main window's pick, chat and lit hexes
     var webs: [WKWebView] { mainWebs + l1s.values.map(\.web) }
     func broadcastJS(_ fn: String, _ args: [Any] = []) { webs.forEach { $0.callJS(fn, args) } }
-    func broadcastRawJSON(_ fn: String, _ json: String) { webs.forEach { $0.callJSRawJSON(fn, json) } }
+    func broadcastRawJSON(_ fn: String, _ payload: ValidatedJSON) { webs.forEach { $0.callJSRawJSON(fn, payload) } }
     /// The webview that shows a view: its own window if it has one, else the main window.
     func web(showing v: String) -> WKWebView { viewWindows[v]?.contentView as? WKWebView ?? fluid }
 
@@ -742,7 +747,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let fbs = fallbackCLIArgs(greenlight.activeNextFallbacks, explicit: greenlight.nextFallbacks != nil)
         ssh("\(pyCmd(on: h))/dash.py suggest \(shellQuote(name)) --model \(shellQuote(greenlight.nextModel)) --effort \(shellQuote(greenlight.nextEffort))\(fbs)", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
             self?.suggesting.remove(name)
-            let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
+            let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
             self?.broadcastRawJSON("window.mc && mc.suggest", js)
             self?.termWebs.forEach { $0.callJSRawJSON("window.term && term.suggest", js) }  // the sidebar card's button
         })
@@ -1237,7 +1242,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         NSLayoutConstraint.activate([chat.leadingAnchor.constraint(equalTo: home.leadingAnchor), chat.trailingAnchor.constraint(equalTo: home.trailingAnchor),
                                      chat.topAnchor.constraint(equalTo: home.topAnchor), chat.bottomAnchor.constraint(equalTo: home.bottomAnchor)])
     }
-    var chatShown: Bool { greenlight.chatOut ? chatWindow.isVisible : window.isVisible && !chatSlot.isHidden }
+    var chatShown: Bool { greenlight.chatOut ? chatWindowLoaded && chatWindow.isVisible : window.isVisible && !chatSlot.isHidden }
 
     func setChat(hidden: Bool) {
         if !greenlight.prompting { greenlight.hint = "" }  // a hovered control going away sends no hover-exit
@@ -1320,7 +1325,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// no pick of its own (Settings, one closed under the palette): the main window's floor that's up.
     func setPick(_ only: [String]?, window k: NSWindow?) {
         // Popped out, the chat serves both floors: ⌘J picks for the one that's up (⌘N from it still copies Center's). Docked, it's the Center's
-        let k = greenlight.chatOut && k === chatWindow ? nil : k
+        let k = greenlight.chatOut && chatWindowLoaded && k === chatWindow ? nil : k
         if let c = l1Of(k) { return setPick(only, in: c.l) }
         guard let wid = termWins.first(where: { $0.value === k })?.key ?? (upstairs ? nil : 0) else { return setPick(only) }
         setTermOnly(wid, only)

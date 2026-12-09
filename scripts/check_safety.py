@@ -2,7 +2,7 @@
 """Static safety & security guardrails for Greenlight.
 
 Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
-  1. No raw quoted string interpolation inside Swift `evaluateJavaScript(...)` (single- or multi-line).
+  1. No raw string interpolation inside Swift `evaluateJavaScript(...)` (single-, multi-line, or `#`-delimited).
   2. No stray `UserDefaults.standard` in Swift (must route through `ud` so `--uitest` stays isolated).
   3. No unapproved `shell=True` in Python scripts without `# noqa: S602`.
   4. Content-Security-Policy present in dashboard.html, terminal.html, and stage.html.
@@ -11,7 +11,7 @@ Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
   7. Valid JS syntax across inline `<script>` blocks in app/*.html, `tests/*.cjs` / `tests/*.js` and `scripts/*.cjs`.
   8. No dynamic JS execution (`eval`, `new Function`, `document.write`) or `debugger` in app/*.html.
   9. Design-token drift ratchet: literal colours, font sizes, radii and shadows in app/*.html (outside the
-     generated `ds-tokens` block) and in Swift (outside Config.swift and Tokens.swift) may only go down from
+     generated `ds-tokens` block) and in Swift (outside ThemeBridge.swift and Tokens.swift) may only go down from
      scripts/drift_baseline.json. Lower the baseline with `check_safety.py --update-drift` once they fall.
  10. No `@State` / `@Observable` in Swift: SwiftUI macros the Command Line Tools swiftc can't expand (use @StateObject).
 """
@@ -38,49 +38,52 @@ def swift_files(root=ROOT):
     return [single] if single.is_file() else []
 
 
+def _skip_swift_string(text, i):
+    """If a Swift string literal (normal, multiline, or `#`-delimited) starts at `i`, return the index after it."""
+    n = len(text)
+    hashes = 0
+    while i + hashes < n and text[i + hashes] == "#":
+        hashes += 1
+    if text.startswith('"""', i + hashes):
+        delim = '"""' + "#" * hashes
+        i += hashes + 3
+    elif i + hashes < n and text[i + hashes] == '"':
+        delim = '"' + "#" * hashes
+        i += hashes + 1
+    else:
+        return None
+    esc = "\\" + "#" * hashes
+    while i < n:
+        if text.startswith(delim, i):
+            return i + len(delim)
+        if text.startswith(esc + '"', i) or text.startswith(esc + "\\", i):
+            i += len(esc) + 1
+            continue
+        i += 1
+    return n
+
+
 def _extract_swift_call_arg(text, open_paren_idx):
     """Return the argument slice inside `(...)` starting at `open_paren_idx`, respecting Swift string literals."""
     i = open_paren_idx + 1
     n = len(text)
     depth = 1
-    in_str = False
-    in_triple = False
     while i < n and depth > 0:
-        if in_triple:
-            if text.startswith('"""', i):
-                in_triple = False
-                i += 3
-                continue
-            i += 2 if text[i] == "\\" else 1
+        end_str = _skip_swift_string(text, i)
+        if end_str is not None:
+            i = end_str
             continue
-        if in_str:
-            if text[i] == "\\":
-                i += 2
-                continue
-            if text[i] == '"':
-                in_str = False
-            i += 1
-            continue
-        if text.startswith('"""', i):
-            in_triple = True
-            i += 3
-        elif text[i] == '"':
-            in_str = True
-            i += 1
-        elif text[i] == "(":
+        if text[i] == "(":
             depth += 1
-            i += 1
         elif text[i] == ")":
             depth -= 1
-            i += 1
-        else:
-            i += 1
+        i += 1
     return text[open_paren_idx:i], i
 
 
 def _has_swift_interp(call_text):
-    """Detect any Swift string interpolation (`\\(`) inside an `evaluateJavaScript(...)` call argument."""
-    return r"\(" in call_text
+    """Detect any Swift string interpolation (`\\(` or `\\#(`) inside an `evaluateJavaScript(...)` call argument."""
+    return bool(re.search(r"\\#*\(", call_text))
 
 
 def check_swift_eval_js(root=ROOT):
@@ -134,15 +137,39 @@ def check_swift_macros(root=ROOT):
     return errs
 
 
+def _extract_brace_block(text, open_brace_idx):
+    """Return the brace-balanced `{...}` slice starting at `open_brace_idx`, respecting Swift string literals."""
+    i = open_brace_idx + 1
+    n = len(text)
+    depth = 1
+    while i < n and depth > 0:
+        end_str = _skip_swift_string(text, i)
+        if end_str is not None:
+            i = end_str
+            continue
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    return text[open_brace_idx:i]
+
+
 def check_stage_web_isolated(root=ROOT):
     errs = []
     root = Path(root)
+    patterns = (
+        ("stageWeb", re.compile(r"lazy var stageWeb\s*:\s*WKWebView\s*=\s*\{")),
+        ("StageWebViewFactory", re.compile(r"\benum\s+StageWebViewFactory\s*\{")),
+    )
     for path in swift_files(root):
         text = path.read_text()
-        m = re.search(r"lazy var stageWeb\s*:\s*WKWebView\s*=\s*\{(.*?)\}\(\)", text, re.S)
-        if m and "userContentController.add" in m.group(1):
-            errs.append(f"{path.relative_to(root)}: stageWeb must not attach any WKScriptMessageHandler")
-        if re.search(r"\bstageWeb\b[^\n]*userContentController\.add", text):
+        for label, pat in patterns:
+            for m in pat.finditer(text):
+                block = _extract_brace_block(text, m.end() - 1)
+                if "userContentController.add(" in block:
+                    errs.append(f"{path.relative_to(root)}: {label} must not attach any WKScriptMessageHandler")
+        if re.search(r"\bstageWeb\b[^\n]*userContentController\.add\(", text):
             errs.append(f"{path.relative_to(root)}: stageWeb must not attach any WKScriptMessageHandler")
     return errs
 

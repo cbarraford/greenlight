@@ -149,19 +149,20 @@ extension App {
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost)
             ssh("\(pyCmd(on: h))/dash.py transcript \(shellQuote(name))\(before.isEmpty ? "" : " --before \(shellQuote(before))")", on: h, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSON(out, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(out, fallback: ["name": name, "before": before.isEmpty ? NSNull() : before, "error": noAnswer(h, code)])
                 from.callJSRawJSON("window.mc && mc.transcript", js)
             })
         }
         // All output's extras: the sessions' tokens and cost, the files touched (logextras); a redacted copy of the log to share (logshare).
         if cmd == "logextras" || cmd == "logshare", let name = b["name"] as? String {
-            let text = String((b["text"] as? String ?? "").prefix(4 << 20)), cb = cmd == "logextras" ? "mc.logextras" : "mc.logshared"
-            guard isWsName(name) else { from.callJS("window.mc && \(cb)", [["name": name, "error": badNameErr]]); return }
+            let text = String((b["text"] as? String ?? "").prefix(4 << 20))
+            let fn = cmd == "logextras" ? "window.mc && mc.logextras" : "window.mc && mc.logshared"
+            guard isWsName(name) else { from.callJS(fn, [["name": name, "error": badNameErr]]); return }
             var out = ""
             let h = workspaceHost(name: name, fallback: winHost), req = max(0, min(b["req"] as? Int ?? 0, 1_000_000_000))  // a share's answer names its ask
             ssh("\(pyCmd(on: h))/dash.py \(cmd) \(shellQuote(name)) --req \(req)", on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSON(out, fallback: ["name": name, "req": req, "error": noAnswer(h, code)])
-                from.callJSRawJSON("window.mc && \(cb)", js)
+                let js = safeJSONPayload(out, fallback: ["name": name, "req": req, "error": noAnswer(h, code)])
+                from.callJSRawJSON(fn, js)
             })
         }
         // The Stats sheet: diag.py bench over 7 or 30 days on the window's host, repo names resolved there (dash.py stats).
@@ -169,7 +170,7 @@ extension App {
             let window = (b["window"] as? String) == "30d" ? "30d" : "7d"  // an allowlist: nothing the page sends reaches the shell
             var out = ""
             ssh("\(pyCmd(on: winHost))/dash.py stats --since \(window)", on: winHost, onLine: { out += $0 }, onExit: { code in
-                let js = safeJSON(out, fallback: ["window": window, "error": noAnswer(winHost, code)])
+                let js = safeJSONPayload(out, fallback: ["window": window, "error": noAnswer(winHost, code)])
                 from.callJSRawJSON("window.mc && mc.stats", js)
             })
         }
@@ -205,7 +206,7 @@ extension App {
             if cmd == "answer" { greenlight.log(.greenlight, name, .action, "\(chat ? "chatting with" : "answering") its agent: \(batch ? "\(text.count) characters of answers" : text)") }
             ssh(remote, on: h, stdin: text, onLine: { out += $0 }, onExit: { code in
                 if cmd == "answer" { chief.acted(name, "answer its agent", code, out) }
-                let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
                 from.callJSRawJSON(cmd == "ask" ? "window.mc && mc.asked" : "window.mc && mc.answered", js)
             })
         }
@@ -217,7 +218,7 @@ extension App {
             greenlight.log(.greenlight, name, .action, on ? "parking" : "unparking")
             ssh("\(pyCmd(on: h))/dash.py park \(shellQuote(name)) \(on ? "on" : "off")", on: h, onLine: { out += $0 }, onExit: { code in
                 chief.acted(name, on ? "park" : "unpark", code, out)
-                let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
                 from.callJSRawJSON("window.mc && mc.parked", js)
             })
         }
@@ -277,7 +278,7 @@ extension App {
             let h = op == "new" ? resolveRepoTargetHost(arg, repoHosts: repoHosts, defaultHost: winHost) : winHost
             ssh("\(pyCmd(on: h))/dash.py task \(op) \(shellQuote(arg))", on: h, stdin: b["text"] as? String ?? "", onLine: { out += $0 }, onExit: { code in
                 if op == "new" { let made = chief.made(out); chief.acted(made ?? arg, made == nil ? "start a task" : "start a task in \(arg)", code, out) }
-                let js = safeJSON(out, fallback: ["op": op, "arg": arg, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(out, fallback: ["op": op, "arg": arg, "error": noAnswer(h, code)])
                 from.callJSRawJSON("window.mc && mc.tasked", js)
             })
         }
@@ -293,7 +294,7 @@ extension App {
             greenlight.log(.greenlight, who, .action, ["merge": "merging", "ready": "marking ready", "signoff": "signing off"][op] ?? op)
             ssh("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))", on: h, onLine: { out += $0 }, onExit: { code in
                 chief.acted(who, actedVerb[op] ?? op, code, out)
-                let js = safeJSON(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(out, fallback: ["op": op, "path": path, "error": noAnswer(h, code)])
                 from.callJSRawJSON("window.mc && mc.merged", js)
             })
         }
@@ -350,19 +351,19 @@ extension App {
             greenlight.log(.greenlight, name, .action, "starting an agent: \(prompt)")
             ssh("\(pyCmd(on: h))/dash.py run \(shellQuote(name))\(kindArg)", on: h, stdin: prompt, onLine: { out += $0 }, onExit: { code in
                 chief.acted(name, "start an agent", code, out)
-                let js = safeJSON(out, fallback: ["name": name, "error": noAnswer(h, code)])
+                let js = safeJSONPayload(out, fallback: ["name": name, "error": noAnswer(h, code)])
                 from.callJSRawJSON("window.mc && mc.ran", js)
             })
         }
     }
 
     func webView(_ w: WKWebView, didStartProvisionalNavigation _: WKNavigation!) {
-        (w as? CenterWeb)?.resetLeaving()
         let id = ObjectIdentifier(w)
         readyDash.remove(id); waitingDash.remove(id)
     }
 
-    func webViewWebContentProcessDidTerminate(_ w: WKWebView) {
+    // Reset leaving once a new page commits (leaving webViewWebContentProcessDidTerminate unimplemented so WebKit still auto-reloads crashed pages).
+    func webView(_ w: WKWebView, didCommit _: WKNavigation!) {
         (w as? CenterWeb)?.resetLeaving()
     }
 

@@ -27,7 +27,6 @@ final class Speech {
     var kokoroVoice: String { ud.string(forKey: "kokoroVoice") ?? "af_heart" }
     var elevenVoice: String { ud.string(forKey: "elevenVoice").flatMap { $0.isEmpty ? nil : $0 } ?? "EXAVITQu4vr4xnSDxMaL" }  // "Sarah", a premade voice
     var proc: Process?, kin: FileHandle?, kout: FileHandle?
-    private var kokoroGen = 0  // bumped on stop/failure so a late warm() callback never adopts a dead/replaced child
     var ready = false  // Kokoro has loaded (the first start installs ~1 GB through uv)
     private let statusLock = NSLock()
     private var _status = ""  // why the last line wasn't in the chosen voice, "" when it was
@@ -150,7 +149,6 @@ final class Speech {
         } catch {  // it died: restart it once it had been working (a failed start stays failed, no respawn loop)
             let was = ready
             if proc === p {
-                kokoroGen += 1
                 ready = false; status = was ? "Kokoro stopped, restarting" : "Kokoro didn't start"
                 proc?.terminate(); try? self.kin?.close(); try? self.kout?.close()
                 proc = nil; self.kin = nil; self.kout = nil
@@ -181,21 +179,23 @@ final class Speech {
             self.status = "Kokoro is loading (the first time downloads about 1 GB)"
             do { try p.run() } catch { self.status = "Kokoro: \(error.localizedDescription)"; return }
             let wIn = i.fileHandleForWriting, wOut = o.fileHandleForReading, v = self.kokoroVoice
-            self.kokoroGen += 1
-            let myGen = self.kokoroGen
-            self.proc = p; self.kin = wIn; self.kout = wOut
+            self.proc = p  // kin/kout stay owned by warm() until kokoroRead finishes so stop() never closes handles while readExact is blocked on them
             DispatchQueue.global().async {
                 let ok = (try? self.kokoroRead("Ready.", kin: wIn, kout: wOut, voice: v)) != nil
                 self.q.async {
-                    guard self.proc === p, self.kokoroGen == myGen else {
+                    guard self.proc === p else {
                         if p.isRunning { p.terminate() }
                         try? wIn.close(); try? wOut.close()
                         return
                     }
-                    self.ready = ok
-                    self.status = ok ? "" : "Kokoro didn't start"
-                    if !ok {
-                        self.proc?.terminate(); try? self.kin?.close(); try? self.kout?.close()
+                    if ok {
+                        self.kin = wIn; self.kout = wOut
+                        self.ready = true
+                        self.status = ""
+                    } else {
+                        self.ready = false
+                        self.status = "Kokoro didn't start"
+                        self.proc?.terminate(); try? wIn.close(); try? wOut.close()
                         self.proc = nil; self.kin = nil; self.kout = nil
                     }
                 }
@@ -204,7 +204,6 @@ final class Speech {
     }
     func stop() {
         q.async {
-            self.kokoroGen += 1
             self.proc?.terminate(); try? self.kin?.close(); try? self.kout?.close()
             self.proc = nil; self.kin = nil; self.kout = nil; self.ready = false
         }

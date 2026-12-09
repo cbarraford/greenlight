@@ -3575,6 +3575,26 @@ test("nativePalette=1 forwards ⌘J, ⌘⇧P, and #jump to Swift while keeping �
   assert.ok(inAfter.some(m => m.d === "\x0c"), "⌘K still clears the terminal pane");
   assert.equal((await posts(page, "palette")).length, palPosts.length, "⌘K never triggers palette");
 }, "?nativePalette=1");
+
+test("term.bootstrap still runs restore even when an earlier step throws", async page => {
+  const before = (await posts(page, "open")).length;
+  const restored = await page.evaluate(() => {
+    const origWorkspaces = window.term.workspaces;
+    window.term.workspaces = () => { throw new Error("boom"); };
+    try {
+      window.term.bootstrap({
+        workspaces: {trees: []},
+        restore: {tabs: [{ws: "/w/fix-login", tree: {s: "mc-boot-recover"}}]},
+      });
+    } finally {
+      window.term.workspaces = origWorkspaces;
+    }
+    return window.term.isRestored();
+  });
+  assert.equal(restored, true);
+  const opens = (await posts(page, "open")).slice(before);
+  assert.ok(opens.some(m => m.session === "mc-boot-recover"), "restore opened the saved tab despite workspaces throwing");
+});
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

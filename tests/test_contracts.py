@@ -33,6 +33,22 @@ def _exported_js_methods(html_path: Path, namespace: str) -> set[str]:
     return methods
 
 
+def _swift_bridge_calls(swift: str, ns: str) -> set[str]:
+    """Collect `<ns>.<method>` (and `<ns>?.<method>`) targets invoked across Swift bridge helpers."""
+    called: set[str] = set()
+    method_re = re.compile(rf"\b{ns}\??\.([A-Za-z_$][\w$]*)")
+    for m in re.finditer(r"\b(?:callJS|callJSRawJSON|broadcastJS|broadcastRawJSON)\(", swift):
+        arg_text, _ = check_safety._extract_swift_call_arg(swift, m.end() - 1)
+        for lit in re.findall(r'"([^"]*)"', arg_text):
+            called.update(method_re.findall(lit))
+    # Also catch named bridge vars (e.g. `let fn = cond ? "window.mc && mc.logextras" : "window.mc && mc.logshared"`)
+    for lit in re.findall(rf'"window\.{ns}\s*&&\s*{ns}\.([A-Za-z_$][\w$]*)"', swift):
+        called.add(lit)
+    if ns == "stage":  # voice mode's js/put helpers and stage protocol commands call stage.<method> by name
+        called.update(re.findall(r'"stage\.([A-Za-z_$][\w$]*)"', swift))
+    return called
+
+
 def test_swift_to_js_bridge_exports_exist():
     """Every `callJS` / `callJSRawJSON` invoking `<ns>.<method>` in Swift must exist on window.<ns> in its HTML page."""
     swift = _swift_source()
@@ -42,11 +58,16 @@ def test_swift_to_js_bridge_exports_exist():
         "stage": _exported_js_methods(ROOT / "app" / "stage.html", "stage"),
     }
     for ns, exported in bridges.items():
-        called = set(re.findall(rf'(?:callJS|callJSRawJSON|broadcastJS|broadcastRawJSON)\(\s*"[^"]*\b{ns}\.([A-Za-z_$][\w$]*)"', swift))
-        if ns == "stage":  # voice mode's js(_:_:) helper calls the stage by name too
-            called |= set(re.findall(r'\bjs\(\s*"stage\.([A-Za-z_$][\w$]*)"', swift))
+        called = _swift_bridge_calls(swift, ns)
+        assert called, f"Expected Swift bridge invocations for {ns}"
         missing = called - exported
         assert not missing, f"Swift bridge invokes missing {ns}.<method> not exported in HTML: {sorted(missing)}"
+    # Spot-check dynamic/ternary/arrow bridge targets that simple prefix regexes miss
+    assert {"logextras", "logshared", "asked", "answered"} <= _swift_bridge_calls(swift, "mc")
+    assert {"bootstrap", "isRestored", "ws", "showPane"} <= _swift_bridge_calls(swift, "term")
+    assert {"wait", "hold", "chart", "html"} <= _swift_bridge_calls(swift, "stage")
+    # App must not implement webViewWebContentProcessDidTerminate without reload, or WebKit stops auto-reloading crashed pages
+    assert not re.search(r"\bfunc\s+webViewWebContentProcessDidTerminate\b", swift)
 
 
 def test_dash_snapshot_contract_shape(tmp_path, monkeypatch):

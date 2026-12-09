@@ -41,7 +41,7 @@ func parseCSSColor(_ css: String) -> NSColor? {
     return NSColor(srgbRed: n[0] / k, green: n[1] / k, blue: n[2] / k, alpha: 1)
 }
 
-/// Distinct hue palette for project chips in dark/light mode, matching terminal.html's project dots.
+/// Distinct hue palette for dashboard.html's Open projects tiles (legacy; terminal.html uses --ds-neutral-9).
 func projectChipPalette(dark: Bool) -> [String] {
     dark
         ? ["#FF9F0A", "#4DA3FF", "#30D158", "#C597FF", "#66D4CF", "#FFD60A", "#FF6259"]

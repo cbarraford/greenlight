@@ -51,16 +51,19 @@ with tempfile.TemporaryDirectory() as td:
     make_clean_repo(root)
     assert check_safety.run_all(root) == [], check_safety.run_all(root)
 
-    # 2. Catches single-line, multi-line, inner-paren, leading-paren, and triple-quoted raw interpolation in evaluateJavaScript
+    # 2. Catches single-line, multi-line, inner-paren, leading-paren, triple-quoted, unquoted, and raw-string interpolation in evaluateJavaScript
     (root / "app" / "Sources" / "App.swift").write_text(
         'web.evaluateJavaScript("mc.open(\\"\\(name)\\")")\n'
         'web.evaluateJavaScript(\n    "term.go(\'\\(x)\')"\n)\n'
         'web.evaluateJavaScript("foo(1); bar(\'\\(u)\')")\n'
         'web.evaluateJavaScript("""\n  mc.open("\\(u)")\n""")\n'
         'cb() { web.evaluateJavaScript(\n    "mc.open(\'\\(u)\')"\n) }\n'
+        'web.evaluateJavaScript("mc.mode(\\(x))")\n'
+        'web.evaluateJavaScript(#"f(\\#(x))"#)\n'
+        'web.evaluateJavaScript(#"a") + \\#(x)"#)\n'
     )
     eval_errs = check_safety.check_swift_eval_js(root)
-    assert len(eval_errs) == 5, eval_errs
+    assert len(eval_errs) == 8, eval_errs
     (root / "app" / "Sources" / "App.swift").write_text(
         'web.evaluateJavaScript("mc.open(\\"\\(name)\\")") // safety-ok\n'
     )
@@ -81,11 +84,24 @@ with tempfile.TemporaryDirectory() as td:
     assert [e.split(":")[1] for e in macro_errs] == ["1", "2"], macro_errs
     (root / "app" / "Sources" / "Views.swift").unlink()
 
-    # 4. Catches WKScriptMessageHandler attached to stageWeb
+    # 4. Catches WKScriptMessageHandler attached to stageWeb or StageWebViewFactory (allowing addUserScript)
     (root / "app" / "Sources" / "VoiceEngine.swift").write_text(
         'lazy var stageWeb: WKWebView = {\n    c.userContentController.add(self, name: "x")\n}()\n'
     )
     assert len(check_safety.check_stage_web_isolated(root)) == 1
+    (root / "app" / "Sources" / "VoiceEngine.swift").write_text(
+        'lazy var stageWeb: WKWebView = {\n    return StageWebViewFactory.make(url: nil, nav: n)\n}()\n'
+    )
+    (root / "app" / "Sources" / "ChatCanvas.swift").write_text(
+        'enum StageWebViewFactory {\n    static func make() {\n        cfg.userContentController.addUserScript(s)\n    }\n}\n'
+    )
+    assert check_safety.check_stage_web_isolated(root) == []
+    (root / "app" / "Sources" / "ChatCanvas.swift").write_text(
+        'enum StageWebViewFactory {\n    static func make() {\n        cfg.userContentController.add(handler, name: "x")\n    }\n}\n'
+    )
+    stage_errs = check_safety.check_stage_web_isolated(root)
+    assert len(stage_errs) == 1 and "StageWebViewFactory" in stage_errs[0], stage_errs
+    (root / "app" / "Sources" / "ChatCanvas.swift").unlink()
 
     # 5. Catches unapproved shell=True in scripts/ AND app/kokoro.py
     (root / "scripts" / "bad.py").write_text('subprocess.run("ls", shell=True)\n')
