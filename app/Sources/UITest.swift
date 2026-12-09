@@ -228,6 +228,7 @@ final class UITestServer {
                 if parts.count == 2, let id = Int(parts[1]) { return app.l1s[id]?.web }
                 if parts.count == 3, let id = Int(parts[1]), let win = app.l1s[id] {
                     if parts[2] == "stage" { return win.c.voice.stageWeb }
+                    if parts[2] == "basement" { return win.tid.flatMap { app.termWins[$0]?.contentView as? WKWebView } }
                     if parts[2] == "canvas" { return win.c.canvas.web }
                 }
                 return nil
@@ -247,7 +248,7 @@ final class UITestServer {
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
         default:
             if target.hasPrefix("l1:"), target.hasSuffix(":chat"), let id = Int(target.dropFirst(3).dropLast(5)) { return app.l1s[id]?.chatWin }  // an L1's popped-out chat
-            return l1(target, app: app)?.w ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
+            return l1(target, app: app)?.w ?? l1Basement(target, app: app) ?? view(target, app: app) ?? termWin(target, app: app) ?? (target.contains(":") ? nil : app.upstairs ? app.window : app.termWindow)
         }
     }
 
@@ -255,6 +256,13 @@ final class UITestServer {
     private func l1(_ target: String, app: App) -> App.L1? {
         guard target.hasPrefix("l1:"), let id = Int(target.dropFirst(3)) else { return nil }
         return app.l1s[id]
+    }
+
+    /// "l1:<id>:basement": that window's own Basement (issue 450), once a trip down has made it.
+    private func l1Basement(_ target: String, app: App) -> NSWindow? {
+        let parts = target.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "l1", parts[2] == "basement", let id = Int(parts[1]), let t = app.l1s[id]?.tid else { return nil }
+        return app.termWins[t]
     }
 
     /// "view:<name>": a view the main window gave its own window (its pop-out button).
@@ -297,6 +305,19 @@ final class UITestServer {
         ["visible": w.isVisible, "x": Int(w.frame.minX), "y": Int(w.frame.minY), "width": Int(w.frame.width), "height": Int(w.frame.height),
          "fullScreen": w.styleMask.contains(.fullScreen), "onActiveSpace": w.isOnActiveSpace, "aux": w.collectionBehavior.contains(.fullScreenAuxiliary)]
     }
+    /// The app active over the others, a regular one: an accessory app is never made active, nor has a full-screen Space.
+    private func activateApp() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    /// A window by its uitest target name: dashboard, terminal, l1:<id>, l1:<id>:basement, terminal:<id>, else other.
+    static func name(_ w: NSWindow, _ app: App) -> String {
+        if w === app.window { return "dashboard" }
+        if w === app.termWindow { return "terminal" }
+        if let l = app.l1s.values.first(where: { $0.w === w }) { return "l1:\(l.id)" }
+        if let t = app.termWins.first(where: { $0.value === w })?.key { return app.basementOwner(t).map { "l1:\($0.id):basement" } ?? "terminal:\(t)" }
+        return "other"
+    }
     /// Every Greenlight Center window as the app holds it: its projects, title-bar chip, title, frame, and what's saved for a relaunch.
     static func l1State(_ app: App) -> [String: Any] {
         func frame(_ w: NSWindow) -> [Int] { [Int(w.frame.minX), Int(w.frame.minY), Int(w.frame.width), Int(w.frame.height)] }
@@ -304,14 +325,17 @@ final class UITestServer {
         let others: [[String: Any]] = app.l1s.values.sorted { $0.id < $1.id }.map { l in
             ["id": l.id, "only": l.only ?? NSNull(), "chip": l.floor.project, "title": l.w.title, "visible": l.w.isVisible, "frame": frame(l.w),
              "scope": app.scope(l.only) ?? NSNull(), "chatHost": l.c.chatHost, "keys": UITestServer.responder(l.w, l.web),
+             "basement": l.tid ?? NSNull(), "basementVisible": l.tid.flatMap { app.termWins[$0]?.isVisible } ?? false,
              "chat": chatState(l.c, l.chat, slot: l.slot, hidden: l.chatHidden, shown: l.chatShown, win: l.chatWin)]
         }
         return ["main": ["only": app.mainOnly ?? NSNull(), "chip": app.l1Floor.project, "title": app.window.title, "visible": app.window.isVisible,
                          "frame": frame(app.window), "chatHost": app.greenlight.chatHost, "scope": app.pickScope ?? NSNull(),
                          "chat": chatState(app.greenlight, app.chat, slot: app.chatSlot, hidden: app.chatHidden, shown: app.chatShown,
                                            win: app.greenlight.chatOut ? app.chatWindow : nil)] as [String: Any],
-                "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "projectsLoaded": app.projectsLoaded, "screens": screens,
-                "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull(), "windowNumber": app.termWins[$0]?.windowNumber ?? -1] as [String: Any] }]
+                "others": others, "saved": ud.array(forKey: "l1Windows") ?? [], "savedTerms": ud.array(forKey: "termWindows") ?? [],
+                "projectsLoaded": app.projectsLoaded, "screens": screens,
+                "terms": app.termWins.keys.sorted().map { ["id": $0, "only": app.termOnly($0) ?? NSNull(), "windowNumber": app.termWins[$0]?.windowNumber ?? -1,
+                                                           "l1": app.basementOwner($0)?.id ?? NSNull()] as [String: Any] }]
     }
 
     /// A Center window's chat as it's laid out: in its pane (under the pane's 1px edge) or its own window, hidden or not, and how many
@@ -348,7 +372,7 @@ final class UITestServer {
                 done([
                     "ok": true,
                     "upstairs": app.upstairs,
-                    "wantFloor": app.wantFloor ?? "",
+                    "wantFloor": app.wantFloor ?? "", "pendingFloor": app.pendingFloor.keys.sorted(),  // an L1 Basement's floor its page hasn't had yet
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
                               "age": Date().timeIntervalSince(app.treesAt), "freshAge": Date().timeIntervalSince(app.treesFreshAt),
                               "streamAge": Date().timeIntervalSince(app.streamTreesAt),
@@ -399,8 +423,7 @@ final class UITestServer {
                         "terminal": UITestServer.winState(app.termWindow),
                         "settings": UITestServer.winState(app.settingsWindow),
                     ],
-                    "fsShare": app.fsShare.map { ["host": $0.host === app.window ? "dashboard" : $0.host === app.termWindow ? "terminal" : "other",
-                                                  "guest": $0.guest === app.window ? "dashboard" : $0.guest === app.termWindow ? "terminal" : "other"] } ?? [:],
+                    "fsShare": app.fsShare.map { ["host": UITestServer.name($0.host, app), "guest": UITestServer.name($0.guest, app)] } ?? [:],
                 ])
             }
 
@@ -638,7 +661,9 @@ final class UITestServer {
             case "paletteState":
                 done(["ok": true, "visible": app.palettePanel?.isVisible == true, "query": app.paletteModel.query,
                       "scope": app.paletteModel.scope.rawValue, "items": app.paletteModel.allItems.map { $0.id },
-                      "selected": app.paletteModel.selectedItem?.item.id ?? "", "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
+                      "selected": app.paletteModel.selectedItem?.item.id ?? "",
+                      "termWindow": app.paletteTermWeb?.window.map { UITestServer.name($0, app) } ?? NSNull(),  // the Basement its tab items are
+                      "pending": Dictionary(uniqueKeysWithValues: app.pendingPalette.map { (String($0.key), $0.value.count) })])
             case "lastBanner":  // the userInfo of the banner Core.notify would have posted last (none: --uitest posts no OS banner)
                 done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
             case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
@@ -714,8 +739,7 @@ final class UITestServer {
                 done(["ok": true])
             case "fullScreen":  // --window dashboard|terminal: its green button (Enter or Exit Full Screen)
                 guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
-                if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }  // an accessory app can't have a full-screen Space
-                NSApp.activate(ignoringOtherApps: true); win.toggleFullScreen(nil)
+                activateApp(); win.toggleFullScreen(nil)  // an accessory app can't have a full-screen Space
                 done(["ok": true])
             case "setFrame":  // --window l1:<id> --x --y --width --height: a frame as a monitor's layout left it
                 guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
@@ -727,6 +751,24 @@ final class UITestServer {
                 guard t.contains(":") || t == "dashboard", let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
                 w.performClose(nil)
                 done(["ok": true, "l1": UITestServer.l1State(app)])
+            case "activate":  // --window W: the app active with W key, as a click on W leaves it on a desktop (--uitest never is otherwise)
+                guard let win = window(for: req["window"] as? String ?? "", app: app) else { return done(["ok": false, "error": "no window"]) }
+                activateApp(); win.makeKeyAndOrderFront(nil)
+                func check(_ n: Int) {  // macOS may take a moment, or refuse (a locked screen): up to 3 s
+                    if NSApp.isActive && NSApp.keyWindow === win || n == 0 { return done(["ok": true, "active": NSApp.isActive, "key": NSApp.keyWindow === win]) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { check(n - 1) }
+                }
+                check(30)
+            case "keyEquivalent":  // --key t: ⌘T, --key T: ⌘⇧T, as the keyboard sends it: NSApp.sendEvent to the key window, then the main menu
+                guard let k = NSApp.keyWindow, let key = req["key"] as? String, let code = ["t": 17, "g": 5][key.lowercased()] else { return done(["ok": false, "error": "no key window or key"]) }
+                let flags: NSEvent.ModifierFlags = key == key.lowercased() ? .command : [.command, .shift]
+                func ev(_ type: NSEvent.EventType) -> NSEvent? {
+                    NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: k.windowNumber,
+                                     context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: UInt16(code))
+                }
+                guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
+                NSApp.sendEvent(down); NSApp.sendEvent(up)
+                done(["ok": true])
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
@@ -1040,6 +1082,8 @@ extension UITestServer {
             }
             guard let down = ev(.keyDown), let up = ev(.keyUp) else { return "no event" }
             win.sendEvent(down); win.sendEvent(up)  // the window's own dispatch: to its first responder, never moved here
+        } else if what == "toggle" || what == "up" {  // "toggle@W", "up@W": ⌘⇧T and ⌘⇧G with W the key window (--uitest never makes one key)
+            what == "toggle" ? app.toggleTerm(in: win) : app.goUp(in: win)
         } else if what == "keys", let web = webView(for: target, app: app) {
             win.makeFirstResponder(web)  // "keys@l1:<id>": that Center's page takes the keys back, as "keys" does for the main one
         } else { return "unknown step: \(step)" }

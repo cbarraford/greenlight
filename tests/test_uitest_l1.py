@@ -10,9 +10,11 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
      there and ⌘N makes a full-size L1 window; in a terminal it waits for the palette to close. New windows stay on screen.
   5. Each window's title and Chief scope follow its projects; after a relaunch every L1 window comes back with its
      projects, and one left on a monitor that's gone is put back on a screen.
-  6. Its close button forgets it.
+  6. Its close button forgets it, and its Basement with it.
   7. Its chat pane is the main window's (issue 455): the pane's edge, the header's style, voice and pop-out knobs, its own
      chat toggle and pop-out window.
+  Each Center window has floors of its own (issue 450): an L1's floor bar, ⌘⇧T, ⌘⇧G, Decision Queue b, Chief [console:], voice stage and
+  palette go down to a Basement of its own, made on its projects in its place, and up again to it; the main window's floors never move.
   Terminal windows too, the main window's Basement included: each has its own projects (Show projects in one changes no
   other window, the main one's pick changes none of them) and gets them back after a relaunch. The Command Palette's
   project items (⌘J) pick for the window it opened over, never another; over Settings or the popped-out chat, for the main
@@ -136,9 +138,131 @@ def full_screen_scope(ui, up, down):
             time.sleep(1.5)
 
 
+def floors_seen(ui):
+    """Which floor of each Greenlight Center window is in front: (Center, Basement) for each L1 by its id, (upstairs, Center, Basement) for the main one."""
+    st, s = l1(ui), ui.state()
+    return {"main": (s["upstairs"], s["windows"]["dashboard"]["visible"], s["windows"]["terminal"]["visible"]),
+            **{o["id"]: (o["visible"], o["basementVisible"]) for o in st["others"]}}
+
+
+def settle(ui, want, what):
+    wait(lambda: floors_seen(ui) == want, what=what)
+
+
+def own_floors(ui, a, b):
+    """Issue 450: each Greenlight Center window has floors of its own. With the main window's Basement on a pick of its own (Auth),
+    L1 a (Auth) and L1 b (Metrics) each go down by a real click on its floor bar to a Basement of its own, made on its projects,
+    which takes its place (it steps aside; no other window shows or hides), and come up again to themselves, after a workspace jump
+    downstairs too. ⌘⇧T and ⌘⇧G in either floor of one switch that window's floors alone. The main Center is closed."""
+    term_pick(ui, "terminal", ["pauth"])
+    wait(lambda: terms(ui)[0] == ["pauth"], what="the main Basement's own pick")
+    assert ui.action("close", window="dashboard")["ok"]
+    wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="main Center hidden")
+    for wid, only, ws in ((a, ["pauth"], "fix-auth"), (b, ["pmetrics"], "add-metrics")):
+        target, base, path = f"l1:{wid}", f"l1:{wid}:basement", str(ui.root / "worktrees" / ws)
+        was = floors_seen(ui)
+        assert was[wid] == (True, False) and was["main"][1:] == (False, False), was
+        for jump in (False, True):
+            assert ui.action("press", steps=[f"click:Floors#1@{target}"])["ok"]
+            settle(ui, {**was, wid: (False, True)}, f"L1 {wid} down to its own Basement, in its place, no other window moved")
+            wait(lambda: ui.state()["pendingFloor"] == [], what="its page has the floor it was asked for")
+            tid = other(l1(ui), wid)["basement"]
+            assert tid not in (None, 0) and terms(ui)[tid] == only, (wid, tid, terms(ui))
+            wait(lambda base=base, only=only: term_only(ui, base) == only, what=f"L1 {wid}'s Basement page on its projects")
+            ui.wait_for(base, "Boolean(window.term) && !document.body.classList.contains('noside')", timeout=15)  # the Basement, not the Pipe
+            if jump:
+                assert ui.eval(base, f"(term.ws({json.dumps(path)}, {{}}), 1)")["result"] == 1
+                ui.wait_for(base, f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
+            assert ui.action("press", steps=[f"click:Floors#0@{base}"])["ok"]
+            settle(ui, was, f"up again to L1 {wid}, no other window moved")
+        for step, down in ((f"toggle@{target}", True), (f"toggle@{base}", False), (f"toggle@{target}", True), (f"up@{base}", False)):
+            assert ui.action("press", steps=[step])["ok"]
+            settle(ui, {**was, wid: (not down, down)}, f"{step}: L1 {wid}'s own floors")
+        assert terms(ui)[0] == ["pauth"] and term_only(ui, "terminal") == ["pauth"], "an L1's trip changed the main Basement's pick"
+    assert other(l1(ui), a)["basement"] != other(l1(ui), b)["basement"], "two L1s share a Basement"
+    assert ui.action("paletteProject", window="terminal")["ok"] and terms(ui)[0] is None  # the main Basement back on All
+    print(f"ok  L1 {a} (Auth) and L1 {b} (Metrics) each go down to a Basement of their own on their projects and up to themselves, by the"
+          " floor bar, ⌘⇧T and ⌘⇧G; the main window's floors and its Basement's pick (Auth) never move (issue 450)")
+
+
+MENU = {"T": "Basement (Terminal)", "G": "Up to Greenlight Center"}  # the Window menu's ⌘⇧T and ⌘⇧G
+
+
+def keyboard_floors(ui, a):
+    """⌘⇧T / ⌘⇧G in L1 a's floors switch that window's alone (⌘⇧G in its Center keeps it up: the main Center never comes over
+    it); in the main window's, the main ones. First as Window menu clicks with each window as if key (--uitest never makes
+    one key), the palette over L1 a's floors too; then, when macOS lets the app be active, as the keyboard sends them:
+    NSApp.sendEvent to the real key window, then the main menu. Run it last before the relaunch, which makes the app an
+    inactive one again."""
+    def by_menu(win, key):
+        r = ui.action("menuItem", text=MENU[key], window=win)
+        assert r["ok"] and r["enabled"], (win, key, r)
+
+    def by_keys(win, key):
+        r = ui.action("activate", window=win)
+        assert r["ok"] and r["key"], (win, r)
+        assert ui.action("keyEquivalent", key=key)["ok"]
+
+    def walk(send, how):
+        assert ui.action("floor", to="center")["ok"]
+        wait(lambda: floors_seen(ui)["main"] == (True, True, False) and floors_seen(ui)[a] == (True, False), what=f"the main Center and L1 {a} up")
+        was = floors_seen(ui)
+        for win, key, want in ((f"l1:{a}", "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "T", was),
+                               (f"l1:{a}", "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "G", was),
+                               ("dashboard", "T", {**was, "main": (False, False, True)}), ("terminal", "G", was)):  # G, not T: the main Basement's ⌘⇧T hides it
+            send(win, key)
+            settle(ui, want, f"{how} ⌘⇧{key} with {win} key: its own floors, no other window moved")
+        assert ui.action("close", window="dashboard")["ok"]  # so the main Center coming up over L1 a would show
+        closed = wait(lambda: (f := floors_seen(ui))["main"][1:] == (False, False) and f, what="the main Center closed")
+        send(f"l1:{a}", "G")
+        time.sleep(1)  # the main Center's show() or ride would land in that time
+        assert floors_seen(ui) == closed, (f"{how} ⌘⇧G in L1 {a}'s Center brought another floor up", floors_seen(ui), closed)
+        assert ui.action("floor", to="center")["ok"]  # the main Center back, as the steps after expect
+        wait(lambda: floors_seen(ui) == was, what="the main Center back up")
+
+    walk(by_menu, "Window menu:")
+    was = floors_seen(ui)
+    for win, button, key, want in ((f"l1:{a}", "#pal-btn", "T", {**was, a: (False, True)}), (f"l1:{a}:basement", "#jump", "G", was)):
+        open_palette(ui, win, button)  # the palette panel is the key window
+        by_menu("palette", key)
+        settle(ui, want, f"Window › {MENU[key]} with the palette over {win} key: that window's floors")
+        if ui.action("paletteState")["visible"]:
+            assert ui.key("palette", "escape")["ok"]
+        wait(lambda: not ui.action("paletteState")["visible"], what="the palette closed")
+    print(f"ok  Window › Basement (⌘⇧T) and Up to Greenlight Center (⌘⇧G): in L1 {a}'s Center and Basement, and the palette over"
+          " either, its own floors (⌘⇧G in its Center keeps it up); in the main ones the main floors")
+    r = ui.action("activate", window=f"l1:{a}")
+    assert r["ok"], r
+    if not (r["active"] and r["key"]):
+        print(f"skip ⌘⇧T/⌘⇧G from the keyboard: macOS didn't make the app active (a locked screen?): {r}")  # UNPROVEN
+        return
+    walk(by_keys, "keyboard:")
+    print(f"ok  ⌘⇧T / ⌘⇧G from the keyboard (the app active, each window key in turn): L1 {a}'s and the main window's own floors")
+
+
+def palette_center_fresh_l1(ui):
+    """The palette's Go to Greenlight Center over a second Center that has never been down (no Basement yet), the main Center
+    closed: it stays up, and the main Center stays closed (issue 450)."""
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: floors_seen(ui)["main"] == (True, True, False), what="the main Center up")
+    f = ui.action("newL1", only=["pmetrics"])["id"]
+    ui.wait_for(f"l1:{f}", "Boolean(document.querySelector('#pal-btn'))", timeout=15)  # its page drew its palette button
+    assert ui.action("close", window="dashboard")["ok"]
+    was = wait(lambda: (s := floors_seen(ui))["main"][1:] == (False, False) and s[f] == (True, False) and s, what="the main Center closed, the new L1 up")
+    palette_jump(ui, f"l1:{f}", "#pal-btn", "action", "Greenlight Center", "appAct:goCenter")
+    time.sleep(1)  # the main Center's show() would land in that time
+    assert floors_seen(ui) == was, ("the palette's Go to Greenlight Center over a fresh L1 moved another floor", floors_seen(ui), was)
+    assert other(l1(ui), f)["basement"] is None, "Go to Greenlight Center made its Basement"
+    assert ui.action("close", window=f"l1:{f}")["ok"]
+    assert ui.action("floor", to="center")["ok"]
+    wait(lambda: floors_seen(ui)["main"] == (True, True, False), what="the main Center back up")
+    print("ok  the palette's Go to Greenlight Center over a second Center never down keeps it up; the main Center stays closed")
+
+
 def queue_to_basement(ui, a):
     """The Decision Queue's b on a waiting agent, by real clicks and keys: down to its own tmux session (the puck's resume, not
-    a new tab), and up again to the Center it came from: a second Center window (the main one closed), then the main one."""
+    a new tab) in the Basement of the Center it was pressed in, and up again to that Center: a second Center window (the main
+    one closed), then the main one."""
     ws = str(ui.root / "worktrees" / "fix-auth")
     fake = ui.root / "fake-agent" / "claude"  # a binary named claude: the board lists its session as the agent's (test_uitest.py)
     fake.parent.mkdir(exist_ok=True)
@@ -149,25 +273,32 @@ def queue_to_basement(ui, a):
     for t in ("dashboard", f"l1:{a}"):
         ui.wait_for(t, resume, timeout=40)
     assert ui.action("pushTrees")["ok"]
-    ui.wait_for("terminal", "trees.some(w => (w.agentSessions || []).includes('mc-uitest-dq'))", timeout=20)
+    for t in ("terminal", f"l1:{a}:basement"):
+        ui.wait_for(t, "trees.some(w => (w.agentSessions || []).includes('mc-uitest-dq'))", timeout=20)
 
     def down_and_up(target, back):
+        base = "terminal" if target == "dashboard" else f"{target}:basement"  # its own Basement (issue 450)
         ui.wait_for(target, "Boolean(document.querySelector('.dqbtn'))", timeout=20)
         assert ui.native_click(target, ".dqbtn")["ok"]
         ui.wait_for(target, "ui.dq.open", timeout=10)
         cur = ui.eval(target, "dqCur(dqItems())?.path")["result"]
         assert cur == ws, (target, cur, ui.eval(target, "dqItems().map(i => i.key)"))
+        on_ws = f"tabs.filter(t => t.ws === {json.dumps(ws)}).length"
+        had = ui.eval(base, f"window.tabs ? [{on_ws}, tabs.some(t => paneOf(t).some(p => p.session === 'mc-uitest-dq'))] : [0, false]")["result"]
         assert ui.key(target, "b")["ok"]
-        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what=f"{target}: the Basement")
-        if target == "dashboard":  # one floor in front: the main Center steps aside, even when a second Center's trip left it up
-            wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Center to step aside")
-        ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(ws)} && cur.focus.session === 'mc-uitest-dq'", timeout=15)
-        assert ui.eval("terminal", f"tabs.filter(t => t.ws === {json.dumps(ws)}).length")["result"] == 1, "b opened a second tab, not the agent's"
-        assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+        key = "main" if target == "dashboard" else int(target[3:])
+        wait(lambda: floors_seen(ui)[key][-2:] == (False, True), what=f"{target}: its Basement in its place")  # one floor in front
+        ui.wait_for(base, f"term.focusInfo().path === {json.dumps(ws)} && cur.focus.session === 'mc-uitest-dq'", timeout=15)
+        n = ui.eval(base, "tabs.filter(t => paneOf(t).some(p => p.session === 'mc-uitest-dq')).length")["result"]
+        assert n == 1, f"b opened {n} tabs on the agent's session, not its one"
+        assert ui.eval(base, on_ws)["result"] == had[0] + (0 if had[1] else 1), "b opened a tab beside the agent's"  # own_floors left a shell on it
+        assert ui.action("floorBar", window=base, to="greenlight")["ok"]
         wait(lambda: back(ui.state()), what=f"{target}: up again to the Center b was pressed in")
 
     def on_a(s):
-        return other(l1(ui), a)["visible"] and not s["windows"]["terminal"]["visible"] and not s["windows"]["dashboard"]["visible"]
+        o = other(l1(ui), a)
+        return o["visible"] and not o["basementVisible"] and not s["windows"]["terminal"]["visible"] and not s["windows"]["dashboard"]["visible"]
+
     down_and_up(f"l1:{a}", on_a)
     assert ui.action("floor", to="center")["ok"]
     wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the ride up landed")
@@ -196,10 +327,20 @@ def chief_console(ui, target, keys):
     assert r["ok"], r
 
 
-def palette_jump(ui, target, button, scope, text, hit, command=False):
-    """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
+def open_palette(ui, target, button):
+    """⌘J by a real click on `target`'s `button`."""
     assert ui.native_click(target, button)["ok"]
     wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over {target}")
+
+
+def palette_jump(ui, target, button, scope, text, hit, command=False):
+    """⌘J by a real click on `target`'s `button`, Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
+    open_palette(ui, target, button)
+    palette_pick(ui, scope, text, hit, command)
+
+
+def palette_pick(ui, scope, text, hit, command=False):
+    """In the open palette: Tab to `scope`, `text` typed, Return (⌘ with `command`) on the `hit`."""
     for _ in range(5):  # Tab steps all → tab → ws → host → action
         if ui.action("paletteState")["scope"] == scope:
             break
@@ -211,33 +352,47 @@ def palette_jump(ui, target, button, scope, text, hit, command=False):
 
 
 def both_centers_up(ui, a, down_and_up, on_main):
-    """The main Center left on screen beside L1 a (the checks above and below close it): after a trip down from L1 a, the main
-    Center's own b goes down from the main Center, and an extra Basement window's palette goes up to it, never to L1 a."""
+    """The main Center left on screen beside L1 a, their floors never mix (issue 450): L1 a's trip down to its own Basement leaves
+    the main window's floors as they were, and while it's on, the main Center's own b, Chief and floor bar go down to the main Basement
+    and up again to the main Center, never touching L1 a's; up from L1 a's Basement lands on L1 a; another window's palette goes up to
+    the main Center, never to L1 a."""
+    base = f"l1:{a}:basement"
+
     def from_a():
+        was = floors_seen(ui)
         assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
-        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="down from L1 a")
+        settle(ui, {**was, a: (False, True)}, "down from L1 a to its own Basement, the main window's floors as they were")
+
+    def a_down():
+        assert floors_seen(ui)[a] == (False, True), ("the main window's trip moved L1 a's floors", floors_seen(ui))
+
     from_a()
-    down_and_up("dashboard", on_main)  # still in the Basement L1 a went down to
-    from_a()
-    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
-    wait(lambda: other(l1(ui), a)["visible"] and not ui.state()["windows"]["terminal"]["visible"], what="up again to L1 a")
-    assert ui.state()["upstairs"] is True, "returning to L1 a while main Center is visible must restore upstairs"
-    down_and_up("dashboard", on_main)  # back up on L1 a, the main Center still up beside it
+    down_and_up("dashboard", on_main)  # L1 a still down in its own Basement
+    a_down()
+    was = floors_seen(ui)
+    assert ui.action("floorBar", window=base, to="greenlight")["ok"]
+    settle(ui, {**was, a: (True, False)}, "up again to L1 a, the main Center as it was")
+    assert on_main(ui.state()), "L1 a's floors moved the main window's"
     from_a()  # the main Chief's [console:], typed in the main composer while L1 a's trip is on
     chief_console(ui, "dashboard", lambda: ui.state()["keys"])
     wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Chief's [console:]: the main Center steps aside")
     ui.wait_for("terminal", "cur.focus.session === 'mc-uitest-dq'", timeout=20)
+    a_down()
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up after the main Chief's [console:]: the main Center, not L1 a")
-    from_a()  # the main Center's floor bar while L1 a's trip is on: down from it, its ringed workspace's tab in front
-    metrics = str(ui.root / "worktrees" / "add-metrics")
+    a_down()
+    metrics = str(ui.root / "worktrees" / "add-metrics")  # the main Center's floor bar while L1 a's trip is on: its ringed workspace's tab
+    assert ui.eval("terminal", f"(term.ws({json.dumps(metrics)}, {{}}), 1)")["result"] == 1  # a tab there to follow (followDown opens none)
+    ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(metrics)}", timeout=15)
+    assert ui.eval("terminal", "term.follow(" + json.dumps(str(ui.root / "worktrees" / "fix-auth")) + ")")["result"] is True  # off it again
     assert ui.eval("dashboard", f"mc.ringPath({json.dumps(metrics)})")["result"] is True
     assert ui.action("floorBar", window="dashboard", to="basement")["ok"]
     wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main floor bar: the main Center steps aside")
     ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(metrics)}", timeout=15)
+    a_down()
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up after the main floor bar: the main Center, not L1 a")
-    from_a()
+    a_down()
     assert ui.action("newWindow", window="terminal")["ok"]
     wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
     tw = f"terminal:{wid}"
@@ -257,22 +412,26 @@ def both_centers_up(ui, a, down_and_up, on_main):
     ui.wait_for("terminal", "!document.body.classList.contains('noside')", timeout=15)
     assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: on_main(ui.state()), what="up after palette goBasement over main Center")
-    print("ok  with both Centers up, the main Center's b, Chief and floor bar leave the main Center (after L1 a's trip and its return), another window's palette goes up to it, and palette Go to Basement opens the sidebar")
+    a_down()
+    assert ui.action("floorBar", window=base, to="greenlight")["ok"]
+    wait(lambda: floors_seen(ui)[a] == (True, False) and on_main(ui.state()), what="up again to L1 a at last, the main Center as it was")
+    print("ok  with both Centers up, L1 a's trip leaves the main window's floors be, and the main Center's b, Chief and floor bar go down to the main"
+          " Basement and up to the main Center, leaving L1 a's Basement be; another window's palette goes up to it, and palette Go to Basement opens the sidebar")
 
 
 def l1_ways_down(ui, a, ws, on_a):
     """A second Center's other ways down, each by its own entry (its composer's keys, a real click, real palette keys), with the main
     Center closed: its Chief's [console: …], its voice stage's Open in the Basement, and the palette over it (a workspace jump by Return and
-    ⌘Return, and Go to Basement). Up again lands on that window, never the main one. Each starts right after an up, which clears the return window."""
+    ⌘Return, and Go to Basement) go down to its own Basement (issue 450), and up again lands on that window, never the main one."""
     assert ui.action("close", window="dashboard")["ok"]
     wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="the main Center to close")
-    target, at_ws = f"l1:{a}", f"term.focusInfo().path === {json.dumps(ws)}"
+    target, base, at_ws = f"l1:{a}", f"l1:{a}:basement", f"term.focusInfo().path === {json.dumps(ws)}"
 
     def via(what, go, focus):
         go()
-        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what=f"{what}: the Basement")
-        ui.wait_for("terminal", focus, timeout=20)
-        assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
+        wait(lambda: floors_seen(ui)[a] == (False, True) and not ui.state()["windows"]["terminal"]["visible"], what=f"{what}: its own Basement")
+        ui.wait_for(base, focus, timeout=20)
+        assert ui.action("floorBar", window=base, to="greenlight")["ok"]
         wait(lambda: on_a(ui.state()), what=f"{what}: up again to L1 {a}, not the main Center")
 
     via("its Chief's [console:], typed in its composer", lambda: chief_console(ui, target, lambda: other(l1(ui), a)["keys"]),
@@ -295,18 +454,48 @@ def l1_ways_down(ui, a, ws, on_a):
     via("the palette's ⌘Return over it", jump("ws", "fix-auth", "ws:", command=True), at_ws)
     via("the palette's Go to Basement over it", jump("action", "Basement (Terminal)", "appAct:goBasement"), "Boolean(window.term)")
 
-    def main_chief():  # the main Chief's [console:] lands while you're downstairs from L1 a (a walk-through's next step, a voice turn)
-        assert ui.action("floorBar", window=target, to="basement")["ok"]
-        wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="down from L1 a")
-        metrics = str(ui.root / "worktrees" / "add-metrics")
-        assert ui.action("openWorkspace", path=metrics)["ok"]
-        ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(metrics)}", timeout=15)
-        assert ui.action("sendChat", text="uitest-l1-console where now")["ok"]  # the main Center is closed: no composer to type in
-    via("the main Chief's [console:] with the main Center closed", main_chief, "cur.focus.session === 'mc-uitest-dq'")
-    assert ui.action("floor", to="center")["ok"]
+    # the main Chief's [console:] lands while you're down from L1 a (a walk-through's next step, a voice turn): the main Basement, L1 a's left be
+    assert ui.action("floorBar", window=target, to="basement")["ok"]
+    wait(lambda: floors_seen(ui)[a] == (False, True), what="down from L1 a")
+    assert ui.action("sendChat", text="uitest-l1-console where now")["ok"]  # the main Center is closed: no composer to type in
+    wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="the main Chief's [console:]: the main Basement")
+    ui.wait_for("terminal", "cur.focus.session === 'mc-uitest-dq'", timeout=20)
+    assert floors_seen(ui)[a] == (False, True), ("the main Chief's [console:] moved L1 a's floors", floors_seen(ui))
+    assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
     wait(lambda: (s := ui.state())["upstairs"] and not s["riding"] and s["windows"]["dashboard"]["visible"], what="the main Center back up")
-    print(f"ok  L1 {a}'s Chief [console:], voice stage link and palette (Return, ⌘Return, Go to Basement) go down from it and come back up to it;"
-          " so does a trip on which the main Chief's [console:] lands")
+    assert floors_seen(ui)[a] == (False, True), ("the main window's way up moved L1 a's floors", floors_seen(ui))
+    assert ui.action("floorBar", window=base, to="greenlight")["ok"]
+    wait(lambda: floors_seen(ui)[a] == (True, False), what="up again to L1 a")
+    print(f"ok  L1 {a}'s Chief [console:], voice stage link and palette (Return, ⌘Return, Go to Basement) go down to its own Basement and come"
+          " back up to it; the main Chief's [console:] on its trip goes to the main Basement, leaving L1 a's be")
+
+
+def palette_tabs_over(ui, win):
+    """⌘J (the Window menu's Command Palette…) over `win`: the Basement tab items it lists."""
+    r = ui.action("menuItem", text="Command Palette…", window=win)
+    assert r["ok"] and r["enabled"], r
+    wait(lambda: ui.action("paletteState")["visible"], what=f"⌘J over {win}")
+    return wait(lambda: sorted(i for i in ui.action("paletteState")["items"] if i.startswith("tab:")) or None, what=f"tab items over {win}")
+
+
+def palette_over_chat(ui, a, was):
+    """The palette over L1 a's popped-out chat is L1 a's (issue 450): its own Basement's tabs, and Go to Basement / Go to
+    Greenlight Center switch its floors, never the main window's. `was`: the floors with L1 a up."""
+    mine = palette_tabs_over(ui, f"l1:{a}")
+    assert ui.action("paletteState")["termWindow"] == f"l1:{a}:basement", ui.action("paletteState")
+    assert ui.key("palette", "escape")["ok"]
+    wait(lambda: not ui.action("paletteState")["visible"], what="the palette closed")
+    assert palette_tabs_over(ui, f"l1:{a}:chat") == mine, "the palette over L1's chat lists another Basement's tabs"
+    assert ui.action("paletteState")["termWindow"] == f"l1:{a}:basement", ("the palette over L1's chat is bound to another Basement", ui.action("paletteState"))
+    palette_pick(ui, "action", "Basement (Terminal)", "appAct:goBasement")  # over its chat: down to its own Basement
+    settle(ui, {**was, a: (False, True)}, f"the palette's Go to Basement over L1 {a}'s chat: its own Basement")
+    palette_tabs_over(ui, f"l1:{a}:chat")
+    palette_pick(ui, "action", "Basement (Terminal)", "appAct:goBasement")  # L1 down: it stays down, the main Basement stays hidden
+    time.sleep(1)  # the main Basement's ride would land in that time
+    assert floors_seen(ui) == {**was, a: (False, True)}, ("Go to Basement over L1's chat, L1 down, moved another floor", floors_seen(ui))
+    palette_tabs_over(ui, f"l1:{a}:chat")
+    palette_pick(ui, "action", "Greenlight Center", "appAct:goCenter")
+    settle(ui, was, f"the palette's Go to Greenlight Center over L1 {a}'s chat: up to L1 {a}")
 
 
 def chat_pane(ui, a, shots):
@@ -346,6 +535,13 @@ def chat_pane(ui, a, shots):
     assert not chats()[0]["out"] and chats()[0]["inPane"], ("the main chat popped out too", chats()[0])
     r = ui.screenshot(shots / "l1-chat-out.png", window=f"l1:{a}:chat")
     assert r["ok"], r
+    was = floors_seen(ui)
+    for key, down in (("T", True), ("T", False), ("T", True), ("G", False)):  # ⌘⇧T / ⌘⇧G in its popped-out chat: L1's own floors (issue 450)
+        r = ui.action("menuItem", text=MENU[key], window=f"l1:{a}:chat")
+        assert r["ok"] and r["enabled"], r
+        settle(ui, {**was, a: (not down, down)}, f"⌘⇧{key} in L1 {a}'s chat window: its own floors")
+    palette_over_chat(ui, a, was)
+    print(f"ok  ⌘⇧T / ⌘⇧G and the palette over L1 {a}'s popped-out chat: its own Basement's tabs, its own floors")
     assert ui.action("openProjects", window=f"l1:{a}:chat", here=False)["ok"]  # ⌘⇧N from its popped-out chat: L1's own dialog
     wait(lambda: ui.eval(f"l1:{a}", "Boolean(document.querySelector('#pp form'))").get("result"), what=f"Open projects in L1 {a} from its chat window")
     assert not ui.eval("dashboard", "Boolean(document.querySelector('#pp form'))").get("result"), "the main window opened the dialog"
@@ -406,23 +602,7 @@ def main():
         st = l1(ui)
         assert other(st, a)["chip"] == "Auth" and other(st, b)["chip"] == "Metrics" and st["main"]["chip"] == "All projects", st
 
-        # Hide the main Center: the old ride-to-main path must fail even though L1 a stays visible downstairs.
-        assert ui.action("close", window="dashboard")["ok"]
-        wait(lambda: not ui.state()["windows"]["dashboard"]["visible"], what="main Center hidden")
-        for jump in (False, True):
-            assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
-            wait(lambda: ui.state()["windows"]["terminal"]["visible"], what="the Basement")
-            if jump:
-                path = str(ui.root / "worktrees" / "add-metrics")
-                assert ui.action("openWorkspace", path=path)["ok"]
-                ui.wait_for("terminal", f"term.focusInfo().path === {json.dumps(path)}", timeout=15)
-            assert ui.action("floorBar", window="terminal", to="greenlight")["ok"]
-            def back_on_a():
-                state = ui.state()
-                return (other(l1(ui), a)["visible"] and not state["windows"]["terminal"]["visible"]
-                        and not state["windows"]["dashboard"]["visible"] and not state["upstairs"])
-            wait(back_on_a, what="L1 a back in front, Basement and main Center hidden")
-        print("ok  up returns to L1 a, including after a workspace jump downstairs; main Center stays hidden")
+        own_floors(ui, a, b)  # leaves the main Center closed
         queue_to_basement(ui, a)  # leaves the main Center up
         assert other(st, a)["title"].endswith("· Auth") and other(st, b)["title"].endswith("· Metrics"), st
         assert other(st, a)["scope"] and other(st, b)["scope"] and other(st, a)["scope"] != other(st, b)["scope"], "each Chief has its own scope"
@@ -515,12 +695,13 @@ def main():
             st = l1(ui)
             return {"main": st["main"]["only"], **{f"l1:{o['id']}": o["only"] for o in st["others"]}, **{f"terminal:{k}": v for k, v in terms(ui).items()}}
         for target, key, to in ((f"l1:{a}", f"l1:{a}", "pmetrics"), (f"terminal:{t}", f"terminal:{t}", None),
+                                (f"l1:{a}:basement", f"terminal:{other(l1(ui), a)['basement']}", "pmetrics"),  # an L1's own Basement (issue 450)
                                 ("terminal", "terminal:0", "pmetrics"), ("dashboard", "main", "pauth")):
             was = windows()
             pal(target, [to] if to else None)
             want = {**was, key: [to] if to else None}
             assert windows() == want, (target, windows(), want)
-            if target.startswith("terminal"):
+            if target.startswith("terminal") or target.endswith(":basement"):
                 wait(lambda target=target, to=to: term_only(ui, target) == ([to] if to else None), what=f"{target}'s page to show the palette's pick")
             pal(target, was[key])
             assert windows() == was, (target, windows(), was)
@@ -620,6 +801,8 @@ def main():
         # 5. relaunch: every L1 window back with its projects; one on an unplugged monitor back on a screen
         for wid in extra:
             assert ui.action("close", window=f"l1:{wid}")["ok"]
+        palette_center_fresh_l1(ui)
+        keyboard_floors(ui, a)  # last before the relaunch: it makes the app active
         st = l1(ui)
         assert sorted(o["id"] for o in st["others"]) == sorted([a, b, c]) and sorted(x["id"] for x in st["saved"]) == sorted([a, b, c]), st
         r = ui.action("setFrame", window=f"l1:{a}", x=-30000, y=-30000, width=1000, height=700)
@@ -627,8 +810,22 @@ def main():
         # A narrow main window in this session must not autosave and squeeze the chat pane on relaunch.
         assert ui.action("setFrame", window="dashboard", x=40, y=90, width=801, height=760)["ok"]
         kept = other(l1(ui), b)["frame"]
+        a_base, b_base = other(l1(ui), a)["basement"], other(l1(ui), b)["basement"]
+        shells = "[...panes.values()].filter(p => !p.keep).map(p => p.session)"
+        a_sessions = ui.eval(f"l1:{a}:basement", shells)["result"]
+        b_sessions = ui.eval(f"l1:{b}:basement", "[...panes.values()].map(p => p.session)")["result"]
+        assert b_base and b_sessions and a_sessions, (b_base, a_sessions, b_sessions)
+        fix_auth = str(ui.root / "worktrees" / "fix-auth")
+        assert a_base and ui.eval(f"l1:{a}:basement", f"tabs.some(t => t.ws === {json.dumps(fix_auth)})")["result"] is True
+        def born(s):  # a session's id and start: the same after a relaunch only if it lived through it, not made again by name
+            p = subprocess.run(["tmux", "-L", ui.tmux_socket, "display-message", "-p", "-t", "=" + s + ":", "#{session_id} #{session_created}"],
+                               capture_output=True, text=True, timeout=5)
+            return p.stdout.strip() if p.returncode == 0 else None
+        wait(lambda: all(born(s) for s in a_sessions + b_sessions), what="both L1 Basements' shells up before the relaunch")
+        was_born = {s: born(s) for s in a_sessions + b_sessions}
         print(f"    before relaunch: a's frame {other(l1(ui), a)['frame']}, screens {st['screens']}")
-        ui.relaunch()
+        ui.relaunch(keep_tmux=True)  # as a real quit, the Basements' shells live on in tmux
+        assert {s: born(s) for s in a_sessions + b_sessions} == was_born, "the relaunch's quit ended the L1 Basements' shells"
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
         st = l1(ui)
         assert st["main"]["chat"]["paneWidth"] >= 400, ("relaunch restored a narrow main frame and squeezed chat", st["main"])
@@ -645,17 +842,45 @@ def main():
         assert other(st, b)["frame"] == kept, (other(st, b)["frame"], kept)
         assert all(other(st, w)["visible"] for w in (a, b, c))
         print(f"ok  after relaunch L1 {a} (Auth), {b} (Auth + Metrics), {c} (Metrics) are back as they were; {a} was moved back on screen to {fa}")
+        assert all(o["basement"] is None for o in st["others"]) and a_base not in terms(ui), "a relaunch made an L1's Basement before its trip down"
+        assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+        wait(lambda: floors_seen(ui)[a] == (False, True), what=f"L1 {a} down after the relaunch")
+        assert other(l1(ui), a)["basement"] == a_base and terms(ui)[a_base] == ["pauth"], (other(l1(ui), a), terms(ui))
+        ui.wait_for(f"l1:{a}:basement", f"term.isRestored() && tabs.some(t => t.ws === {json.dumps(fix_auth)})", timeout=20)
+        assert ui.action("floorBar", window=f"l1:{a}:basement", to="greenlight")["ok"]
+        wait(lambda: floors_seen(ui)[a] == (True, False), what=f"L1 {a} up again")
+        print(f"ok  after relaunch L1 {a}'s own Basement comes back on its first trip down, the same window ({a_base}) with its tabs")
 
         # no page errors in any L1 window
         for t in ("dashboard", f"l1:{a}", f"l1:{b}", f"l1:{c}"):
             r = ui.eval(t, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
             assert r["ok"] and r["result"] == [], (t, r)
 
-        # 6. close buttons forget them
+        # 6. close buttons forget them. An L1's Basement's goes up to it, its shells kept; its Center's closes both floors, ending the
+        # Basement's shells, even one a relaunch never made again (its saved layout's)
+        def tmux_has(s):
+            return subprocess.run(["tmux", "-L", ui.tmux_socket, "has-session", "-t", "=" + s], capture_output=True).returncode == 0
+        assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
+        wait(lambda: floors_seen(ui)[a] == (False, True), what=f"L1 {a} down")
+        wait(lambda: sorted(ui.eval(f"l1:{a}:basement", shells).get("result") or []) == sorted(a_sessions),
+             what=f"L1 {a}'s Basement back on its shells {a_sessions}")
+        assert {s: born(s) for s in a_sessions} == {s: was_born[s] for s in a_sessions}, "its tabs made their shells again"
+        assert ui.action("close", window=f"l1:{a}:basement")["ok"]
+        wait(lambda: floors_seen(ui)[a] == (True, False), what=f"L1 {a}'s Basement's close button: up to L1 {a}")
+        time.sleep(2)  # a kill (a bridge message or a tmux process) would land in that time
+        assert a_base in terms(ui), ("the red button closed L1 a's Basement", terms(ui))
+        assert all(tmux_has(s) for s in a_sessions), ("its shells went", [(s, tmux_has(s)) for s in a_sessions])
+        assert other(l1(ui), b)["basement"] is None, "a relaunch made L1 b's Basement before a trip down"
+        assert {s: born(s) for s in b_sessions} == {s: was_born[s] for s in b_sessions}, "L1 b's layout's shells went before its close"
         for wid in (a, b, c):
             assert ui.action("close", window=f"l1:{wid}")["ok"]
+        wait(lambda: not any(tmux_has(s) for s in a_sessions + b_sessions), what="the closed L1s' Basements' shells to end (made or not)")
+
+
         st = l1(ui)
         assert st["others"] == [] and st["saved"] == [], st
+        wait(lambda: not any(d.get("l1") for d in l1(ui)["savedTerms"]) and a_base not in terms(ui), what="their Basements to go with them")
+
         print("ok  closing every extra L1 window forgets it (nothing left to reopen); zero page errors")
     print(f"all L1 multi-window uitest checks passed (shots in {shots})")
 

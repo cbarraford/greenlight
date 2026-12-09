@@ -1906,39 +1906,70 @@ def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
         print(f"ok  {what}: lands up with the queue open and the keys")
 
 
+def l1_floors(ui1: uitest.UITestSession, lid: int) -> tuple[bool, bool]:
+    """(Center, Basement): which of L1 `lid`'s floors is in front."""
+    o = next(o for o in ui1.action("l1State")["l1"]["others"] if o["id"] == lid)
+    return o["visible"], o["basementVisible"]
+
+
+def main_floors(ui1: uitest.UITestSession) -> tuple:
+    st = ui1.state()
+    return st["upstairs"], st["windows"]["dashboard"]["visible"], st["windows"]["terminal"]["visible"]
+
+
 def verify_window_floor_bars(ui1: uitest.UITestSession) -> None:
-    """The other windows' floor bars, by real clicks: an L1 Center's way down (floorDown from its page) shows the main
-    Basement on the L1's workspace (ring or open page), opens nothing for one without a tab; an extra Basement window's
-    way up (followUp(web), show(from:)) rings that window's tab's workspace in Center, whichever floor the main is on."""
+    """The other windows' floor bars, by real clicks: an L1 Center's way down goes to a Basement of its own (issue 450), on the L1's
+    workspace (ring or open page), opening nothing for one without a tab, and up again to the L1, whichever floor the main window is on,
+    which never moves; an extra Basement window's way up (followUp(web), show(from:)) rings that window's tab's workspace in Center."""
     names, a, b = two_tabbed(ui1)
     lid = ui1.action("newL1")["id"]
-    l1 = f"l1:{lid}"
+    l1, base = f"l1:{lid}", f"l1:{lid}:basement"
     ui1.wait_for(l1, f"Boolean(window.mc) && [...document.querySelectorAll('#main .cell')].some(e => e.dataset.name === {names[a]!r})", timeout=15)
+
+    def down(main_was: tuple, focus: str) -> None:
+        press(ui1, f"click:Floors#1@{l1}")
+        wait_state(ui1, lambda st: l1_floors(ui1, lid) == (False, True), "the L1's floor bar goes down to its own Basement")
+        ui1.wait_for(base, f"{BASEMENT} && {focus}", timeout=10)
+        wait_state(ui1, lambda st: st["pendingFloor"] == [], "pendingFloor cleared once its page has the floor")
+        assert main_floors(ui1) == main_was, "an L1's way down moved the main window's floors"
+
+
+    def up(main_was: tuple) -> None:
+        press(ui1, f"click:Floors#0@{base}")
+        wait_state(ui1, lambda st: l1_floors(ui1, lid) == (True, False), "its Basement's floor bar goes up to the L1")
+        assert main_floors(ui1) == main_was, "an L1's way up moved the main window's floors"
     try:
+        down(main_floors(ui1), "term.isRestored()")  # its Basement, made now: a tab on each workspace
+        for p in (a, b):
+            ui1.eval(base, f"term.ws({p!r}, {{}})")
+            ui1.wait_for(base, f"window.term.focusInfo().path === {p!r}", timeout=10)
+        up(main_floors(ui1))
         for main_up in (True, False):
             be_on(ui1, main_up, "start")
-            assert ui1.eval("terminal", f"term.follow({b!r})")["result"] is True
+            was, main_tab = main_floors(ui1), ui1.eval("terminal", "term.focusInfo().path")["result"]
+            assert ui1.eval(base, f"term.follow({b!r})")["result"] is True
             assert ui1.eval(l1, f"mc.ringPath({a!r})")["result"] is True
-            press(ui1, f"click:Floors#1@{l1}")
-            landed(ui1, False, "the L1's floor bar goes down")
-            ui1.wait_for("terminal", f"{BASEMENT} && window.term.focusInfo().path === {a!r}", timeout=10)
-            wait_state(ui1, lambda st: st["wantFloor"] == "", "wantFloor cleared")
-            print(f"ok  L1 floor bar down (main {'up' if main_up else 'down'}): the Basement shows the L1's ringed workspace's tab")
+            down(was, f"window.term.focusInfo().path === {a!r}")
+            assert ui1.eval("terminal", "term.focusInfo().path")["result"] == main_tab, "the main Basement followed the L1"
+            up(was)
+            print(f"ok  L1 floor bar down (main {'up' if main_up else 'down'}): its own Basement shows its ringed workspace's tab, and up again to it")
+        was = main_floors(ui1)
         ui1.eval(l1, f"mc.openPage({names[b]!r})")
         ui1.wait_for(l1, f"ui.page?.name === {names[b]!r}", timeout=10)
-        press(ui1, f"click:Floors#1@{l1}")
-        ui1.wait_for("terminal", f"window.term.focusInfo().path === {b!r}", timeout=10)
-        print("ok  L1 floor bar down from an open page: the Basement shows the page's workspace's tab")
+        down(was, f"window.term.focusInfo().path === {b!r}")
+        print("ok  L1 floor bar down from an open page: its Basement shows the page's workspace's tab")
+        up(was)
         ui1.eval(l1, "closePage()")
-        count = ui1.eval("terminal", "tabs.length")["result"]
-        ui1.eval("terminal", f"tabs.filter(t => t.ws === {a!r}).forEach(t => closeTab(t))")
-        ui1.wait_for("terminal", f"tabs.length < {count} && window.term.focusInfo().path === {b!r}", timeout=5)
-        count = ui1.eval("terminal", "tabs.length")["result"]
+        count = ui1.eval(base, "tabs.length")["result"]
+        ui1.eval(base, f"tabs.filter(t => t.ws === {a!r}).forEach(t => closeTab(t))")
+        ui1.wait_for(base, f"tabs.length < {count} && window.term.focusInfo().path === {b!r}", timeout=5)
+        count = ui1.eval(base, "tabs.length")["result"]
         assert ui1.eval(l1, f"mc.ringPath({a!r})")["result"] is True
-        press(ui1, f"click:Floors#1@{l1}")
+        down(was, "true")
         time.sleep(1)  # nothing must happen: no wait to end on
-        assert ui1.eval("terminal", "[term.focusInfo().path, tabs.length]")["result"] == [b, count], "a workspace with no tab opened one"
+        assert ui1.eval(base, "[term.focusInfo().path, tabs.length]")["result"] == [b, count], "a workspace with no tab opened one"
         print("ok  L1 floor bar down for a workspace with no tab: opens nothing")
+        up(was)
         assert ui1.action("openWorkspace", path=a)["ok"]
         ui1.wait_for("terminal", f"window.term.focusInfo().path === {a!r}", timeout=10)
     finally:

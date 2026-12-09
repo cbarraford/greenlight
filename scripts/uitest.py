@@ -1352,8 +1352,8 @@ def _catch_kills() -> None:
                 signal.signal(sig, _on_kill)
 
 
-def _find_session_pids(root_dir: Path) -> set[int]:
-    """Find PIDs (and their descendants) whose argv references this isolated `gl-uitest-*` root."""
+def _find_session_pids(root_dir: Path, spare: frozenset[int] = frozenset()) -> set[int]:
+    """Find PIDs (and their descendants) whose argv references this isolated `gl-uitest-*` root, never `spare` or under it."""
     if not root_dir.name.startswith("gl-uitest-"):
         return set()
     # ww: an inherited COLUMNS (`import readline` exports 80 on Linux) cut the argv, and the root in it, at 80 columns
@@ -1378,6 +1378,12 @@ def _find_session_pids(root_dir: Path) -> set[int]:
             seeds.append(pid)
     # Never signal ourselves or any ancestor up to PID 1
     protected: set[int] = set()
+    kept = list(spare)  # a kept tmux server and its panes' shells (some name the root too)
+    while kept:
+        pid = kept.pop()
+        if pid not in protected:
+            protected.add(pid)
+            kept.extend(children.get(pid, ()))
     cur = os.getpid()
     while cur > 1 and cur not in protected:
         protected.add(cur)
@@ -1393,13 +1399,24 @@ def _find_session_pids(root_dir: Path) -> set[int]:
     return found
 
 
-def _reap_session_processes(root_dir: Path, pgid: int | None = None) -> None:
-    """Terminate the app's process group plus detached child sessions (e.g. chat.py) before rmtree."""
+def _tmux_server_pid(socket: str) -> int | None:
+    """The pid of the tmux server on `socket`, if one runs."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        p = subprocess.run(["tmux", "-L", socket, "list-sessions", "-F", "#{pid}"], capture_output=True, text=True, timeout=5)
+        first = (p.stdout.split() or [""])[0]
+        if p.returncode == 0 and first.isdigit():  # the server's pid, on every session's line
+            return int(first)
+    return None
+
+
+def _reap_session_processes(root_dir: Path, pgid: int | None = None, spare: frozenset[int] = frozenset()) -> None:
+    """Terminate the app's process group plus detached child sessions (e.g. chat.py) before rmtree; `spare` (a tmux
+    server, in a session of its own) and what runs under it live on."""
     my_pgrp = os.getpgrp()
     if pgid and pgid > 1 and pgid != my_pgrp:
         with contextlib.suppress(OSError):
             os.killpg(pgid, signal.SIGTERM)
-    pids = _find_session_pids(root_dir)
+    pids = _find_session_pids(root_dir, spare)
     for pid in pids:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGTERM)
@@ -1412,11 +1429,11 @@ def _reap_session_processes(root_dir: Path, pgid: int | None = None) -> None:
                 pg_alive = True
             except OSError:
                 pass
-        pids = _find_session_pids(root_dir)
+        pids = _find_session_pids(root_dir, spare)
         if not pg_alive and not pids:
             return
         time.sleep(0.05)
-    pids = _find_session_pids(root_dir)  # before the group dies: a detached child is found only under its app
+    pids = _find_session_pids(root_dir, spare)  # before the group dies: a detached child is found only under its app
     if pgid and pgid > 1 and pgid != my_pgrp:
         with contextlib.suppress(OSError):
             os.killpg(pgid, signal.SIGKILL)
@@ -1526,10 +1543,14 @@ class UITestSession:
         if work_row and Path(work_row["path"]).is_dir():
             self._seed_pane("uitest-work", work_row["path"], "⠋ Claude", "Working on changes...\\n")
 
-    def relaunch(self):
-        """Quit the app (its windows save what they show) and start it again on the same home, fixture and defaults."""
+    def relaunch(self, keep_tmux=False):
+        """Quit the app (its windows save what they show) and start it again on the same home, fixture and defaults.
+        keep_tmux: the session's tmux server and its shells live through the quit, as a real quit leaves them (else the
+        reaping of everything that names this session's root ends it: its first session's argv does)."""
         assert self.suite, "relaunch needs keep_defaults=True"
-        self._quit()
+        server = _tmux_server_pid(self.tmux_socket) if keep_tmux else None
+        assert server or not keep_tmux, "keep_tmux: no tmux server to keep"
+        self._quit(spare=frozenset({server}) if server else frozenset())
         if self.socket_path.exists():
             self.socket_path.unlink()
         return self._launch(self.binary, self.root / "bin", self.root / "web")
@@ -1696,9 +1717,9 @@ class UITestSession:
             time.sleep(interval)
         raise TimeoutError(f"wait_for({target}, {js_predicate!r}) timed out; last={last}")
 
-    def _reap_process_group(self, pgid: int | None) -> None:
+    def _reap_process_group(self, pgid: int | None, spare: frozenset[int] = frozenset()) -> None:
         """Terminate any lingering child processes (e.g. dash.py stream, chat.py) before deleting tempdir."""
-        _reap_session_processes(self.root, pgid)
+        _reap_session_processes(self.root, pgid, spare)
 
     def _cut(self):
         """Kill now, no quit asked: the tmux servers, the app's group and everything else under the app (children in
@@ -1720,7 +1741,7 @@ class UITestSession:
             shutil.rmtree(self.root, ignore_errors=True)
             _LIVE.discard(self)  # last: until then a first signal here still cuts this session, not the default death
 
-    def _quit(self):
+    def _quit(self, spare: frozenset[int] = frozenset()):
         pgid = self.proc.pid if self.proc is not None else None
         if self.socket_path.exists():
             try:
@@ -1735,7 +1756,7 @@ class UITestSession:
                 self.proc.kill()
                 self.proc.wait(timeout=2)
             self.proc = None
-        self._reap_process_group(pgid)
+        self._reap_process_group(pgid, spare)
         if hasattr(self, "_log") and self._log:
             try:
                 self._log.close()

@@ -2010,6 +2010,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           && !App.closeEnds(["cmd": "close", "keep": true], session: "mc-agent", held: { _ in false })
           && !App.closeEnds(["cmd": "close"], session: "mc-agent", held: { _ in true })
           && !App.closeEnds(["cmd": "close"], session: nil, held: { _ in false }))
+    let layout = #"{"cur":0,"tabs":[{"ws":"/w/a","tree":{"col":true,"flex":["1","1"],"kids":[{"s":"mc-a1"},{"s":"mc-agent","keep":true}]}},{"ws":"@h:/w/b","tree":{"s":"mc-b"}},{"ws":"/w/c"}]}"#
+    let panes = App.layoutPanes(Data(layout.utf8)).map { "\($0["session"] ?? "")|\($0["ws"] ?? "")|\($0["keep"] ?? "")" }
+    check("pane: a saved layout (an L1 Basement a relaunch never made again) lists each pane's session, its tab's worktree and keep, as closeAll would",
+          panes == ["mc-a1|/w/a|false", "mc-agent|/w/a|true", "mc-b|@h:/w/b|false"]
+          && App.layoutPanes(nil).isEmpty && App.layoutPanes(Data("[]".utf8)).isEmpty && App.layoutPanes(Data("{\"tabs\":7}".utf8)).isEmpty)
+
     // paneCmd's long run, for real: a login shell, then tmux where it's on PATH (else that shell), evals it byte for byte past tmux's
     // 16 KB command line, prints runMark and leaves no temp file; onto the live session again it saves nothing. Its own tmux socket,
     // no pane recorder (its hooks name the real socket and home), killed after through a login shell as the pane found tmux.
