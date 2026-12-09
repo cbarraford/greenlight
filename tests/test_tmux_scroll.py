@@ -281,3 +281,21 @@ def test_a_press_in_an_edge_row_then_the_wheel_scrolls_with_the_wheel(pane):
     assert pane.fmt("#{scroll_position}") == "1", "top row, wheel down: down it stays"
     pane.send(release(6, 1))
     assert pane.fmt("#{pane_in_mode}") == "0"
+
+
+BADGE = re.compile(rb"\[\d+/\d+\]")  # copy-mode's position indicator, top right
+
+
+def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
+    # #458: a drag's copy-mode is a selection, not a trip into the history, so it draws no [0/N] over the top row
+    pane.send(b"clear; seq 1 300\r", 1.0)
+    pane.out = b""
+    pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
+    assert pane.fmt("#{pane_in_mode} #{selection_present}") == "1 1", "held: still tmux's copy-mode selection"
+    assert not BADGE.search(pane.out), "a held drag draws no position badge"
+    pane.send(release(3, 8))
+    assert pane.fmt("#{pane_in_mode}") == "0"
+    pane.out = b""
+    pane.send(UP * 5)
+    assert pane.fmt("#{pane_in_mode} #{scroll_position}") == "1 4"
+    assert BADGE.search(pane.out), "the wheel scrolled into the history still shows where it is"
