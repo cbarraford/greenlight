@@ -289,6 +289,11 @@ def selftest(cmd, cwd="."):
     return code
 
 
+def failed_job_names(mr):
+    """The named failed jobs of an MR, in order (records may lack a name or hold None)."""
+    return [j["name"] for j in mr.get("failed_jobs") or [] if j.get("name")]
+
+
 def place(r, nxt=None):
     """A scan row's place in the lifecycle. nxt: the row's next step as evaluate() gave it, before the agent overlay
     changed its owner (the row's own `next` otherwise). The agent's state is applied on top by now().
@@ -381,7 +386,7 @@ def _place(r, nxt, ck):
     if step == "ci_green":
         if owner == "ci":
             return spot("verify", "pipeline-running", "ci", "others", do=f"Waiting for the pipeline on {ref} to finish.", why=why)
-        jobs = ", ".join(j["name"] for j in (mr.get("failed_jobs") or [])[:3])
+        jobs = ", ".join(failed_job_names(mr)[:3])
         return spot("verify", "pipeline-green", "author", "agent", "Fix CI",
                     f"The pipeline failed on {ref}{f' ({jobs})' if jobs else ''}. Start an agent to find the first real error and fix it.", why)
     if step == "no_conflicts":

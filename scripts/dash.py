@@ -335,6 +335,14 @@ def _ci_notes(r):
         return []
 
 
+def _failed_job_line(j):
+    name, stage, url = j.get("name"), j.get("stage"), j.get("url")
+    if not (name or stage or url):
+        return ""
+    head = f"{name or '?'}{f' ({stage})' if stage else ''}"
+    return f"{head}: {url}" if url else head
+
+
 def prompt_vals(r, ci=False):
     """The {vars} a row's move prompts fill in (COMMON + KINDS). ci: read the CI notes ledger too."""
     mr = r.get("mr") or {}
@@ -344,7 +352,7 @@ def prompt_vals(r, ci=False):
     return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
                              doc["rules"] or None, doc["checklist"] or None)),
                 last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
-                failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
+                failed_jobs=lines(s for j in mr.get("failed_jobs") or [] if (s := _failed_job_line(j))),
                 goal=r.get("goal") or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if ci else None)
 
 
@@ -395,7 +403,8 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False):
             text, own = filled_prompt(r, kind, vals)
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
-            out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": [j["name"] for j in mr.get("failed_jobs") or []]})
+            out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []),
+                        "jobs": lifestage.failed_job_names(mr)})
             agent, flags = move_launch(r, pick_of(picks.get(kind)))  # agent: the harness the Basement starts; flags: its launch args
             out[-1].update(agent=agent, flags=flags)
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
