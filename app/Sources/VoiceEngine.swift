@@ -36,14 +36,14 @@ final class Voice: NSObject, ObservableObject {
         }
     }
     @Published var captions = ud.object(forKey: "captions") as? Bool ?? true {
-        didSet { ud.set(captions, forKey: "captions"); for v in Voice.all.allObjects where v.captions != captions { v.captions = captions } }  // every window's voice
+        didSet { ud.set(captions, forKey: "captions"); spread(\.captions) }
     }
     /// Settings ▸ Thinking motion: the stage's field of needles while Chief works, which lands as the lines of what it shows
     /// (stage.html's fx). On unless turned off; Reduce Motion keeps the stage still either way.
     @Published var thinkingMotion = ud.object(forKey: "thinkingMotion") as? Bool ?? true {
         didSet {
             ud.set(thinkingMotion, forKey: "thinkingMotion")
-            for v in Voice.all.allObjects where v.thinkingMotion != thinkingMotion { v.thinkingMotion = thinkingMotion }  // Settings sets the main chat's: every window's stage
+            spread(\.thinkingMotion)  // Settings sets the main chat's: every window's stage
             // While the page loads, the queued call still carries the old value: correct it there.
             if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + motionVars }  // safety-ok: a hardcoded on/off
             core?.canvas.retheme()  // the chat canvas too (#208)
@@ -58,7 +58,7 @@ final class Voice: NSObject, ObservableObject {
     @Published var thinkingVisual = ThinkingVisual(rawValue: ud.string(forKey: "thinkingVisual") ?? "") ?? .phyllotaxis {
         didSet {
             ud.set(thinkingVisual.rawValue, forKey: "thinkingVisual")
-            for v in Voice.all.allObjects where v.thinkingVisual != thinkingVisual { v.thinkingVisual = thinkingVisual }
+            spread(\.thinkingVisual)
             if stageNav?.ready == true { stageWeb.evaluateJavaScript(motionVars) } else if let q = stageNav?.queued { stageNav?.queued = q + ";\n" + motionVars }  // safety-ok: fixed enum ids
             core?.canvas.retheme()
         }
@@ -289,8 +289,16 @@ final class Voice: NSObject, ObservableObject {
     }
     /// Every chat's voice: the main window's and each second Greenlight Center's (Core.voice).
     static let all = NSHashTable<Voice>.weakObjects()
+    /// The voice mode that's on or starting, whichever window's chat it's in (one at a time: start()).
+    static var live: Voice? { all.allObjects.first { $0.on || $0.starting } }
+    /// A setting each window's Voice keeps its own copy of (stored, read once): this one's value, to every other window's.
+    private static var spreading = false
+    private func spread<T: Equatable>(_ k: ReferenceWritableKeyPath<Voice, T>) {
+        let was = Voice.spreading; Voice.spreading = true; defer { Voice.spreading = was }
+        for v in Voice.all.allObjects where v[keyPath: k] != self[keyPath: k] { v[keyPath: k] = self[keyPath: k] }
+    }
     /// A chat's dictation (its mic button) is recording: it has the mic, whichever window it's in.
-    static var dictating: Bool { all.allObjects.contains { $0.core?.recording != nil } }
+    static var dictating: Bool { all.allObjects.contains { $0.core.map { $0.recording != nil || $0.startingVoice } ?? false } }
     override init() {
         super.init()
         Voice.all.add(self)
@@ -1068,8 +1076,9 @@ final class Voice: NSObject, ObservableObject {
     /// on its own, and what it transcribes after a mute is dropped, so there it stays open mic.
     @Published var ptt = ud.bool(forKey: "voicePTT") {
         didSet {
-            guard ptt != oldValue else { return }; ud.set(ptt, forKey: "voicePTT"); holding = false; pttGen += 1; if on && !isLive { setMicMuted(ptt) }; Diag.event("voice", ["ptt": ptt])
-            for v in Voice.all.allObjects where v.ptt != ptt { v.ptt = ptt }  // every window's voice
+            guard ptt != oldValue else { return }; ud.set(ptt, forKey: "voicePTT"); holding = false; pttGen += 1; if on && !isLive { setMicMuted(ptt) }
+            if !Voice.spreading { Diag.event("voice", ["ptt": ptt]) }  // once per change, not once per window
+            spread(\.ptt)
         }
     }
     @Published private(set) var holding = false

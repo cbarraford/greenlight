@@ -2230,8 +2230,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func frontMain() { show(); if !window.isKeyWindow { presentWindow(window, activate: false) } }  // --uitest: ordered back, as ever
     func openProjects(in k: NSWindow?) {
         if let c = l1Of(k) {
-            if let l = c.l { if !l.w.isKeyWindow { presentWindow(l.w, activate: false) } }  // from its popped-out chat: up comes its window, as the main one's
-            else if c.w !== window, !viewWindows.values.contains(c.w) { frontMain() }  // the popped-out chat: its dialog is the main window's, so up it comes
+            if let l = c.l, !l.w.isKeyWindow { presentWindow(l.w, activate: false) }  // from its popped-out chat: up comes its window, as the main one's
+            else if c.l == nil, c.w !== window, !viewWindows.values.contains(c.w) { frontMain() }  // the popped-out chat: its dialog is the main window's, so up it comes
             l1Pick(here: false, in: c.l, on: c.w.contentView as? WKWebView); return
         }
         if let k, termWins.values.contains(k) { (k.contentView as? WKWebView)?.callJS("window.newWindowIfFree"); return }  // not over its dialog, palette or a rename
@@ -2543,15 +2543,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     var lastToggle = Date.distantPast
     /// The voice mode that's on, whichever Center window's chat it's in (one at a time: Voice.start); none: the main chat's.
-    var liveVoice: Voice { Voice.all.allObjects.first { $0.on || $0.starting } ?? greenlight.voice }
-    @objc func appLive() { live(in: NSApp.keyWindow) }  // ⇧⌘L: live chat on (showing the chat first) or off
+    var liveVoice: Voice { Voice.live ?? greenlight.voice }
+    @objc func appLive() { live(in: keyCenterWindow) }  // ⇧⌘L: live chat on (showing the chat first) or off
     /// Voice mode off wherever it's on; else on in the chat of the Center `k` is (a second one's, or the main one's).
     func live(in k: NSWindow?) {
         let v = liveVoice
         if v.on || v.starting { return v.toggle() }
-        if let l = centerL1(k) { setChat(l, hidden: false) } else { setChat(hidden: false) }
+        let l = centerL1(k)
+        if let l { setChat(l, hidden: false) } else { setChat(hidden: false) }
         NSApp.activate(ignoringOtherApps: true)
-        (centerL1(k)?.c.voice ?? greenlight.voice).toggle()
+        (l?.c.voice ?? greenlight.voice).toggle()
     }
     @objc func appMuteMic() {  // ⇧⌘M: voice mode's mic, muted or not. Shows the chat, whose mic knob and status say which
         let v = liveVoice
@@ -2577,7 +2578,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         item.title = micMenuTitle(muted: liveVoice.micMuted)
         return liveVoice.on
     }
-    @objc func appToggleChat() { toggleChat(in: centerL1(NSApp.keyWindow), active: NSApp.isActive) }  // the chat of the Center you're in
+    @objc func appToggleChat() { toggleChat(in: centerL1(keyCenterWindow), active: NSApp.isActive) }  // the chat of the Center you're in
+    /// The window a menu key acts in: the key one, or the one the palette opened over while the palette has the keys.
+    var keyCenterWindow: NSWindow? { NSApp.keyWindow.flatMap { $0 === palettePanel ? paletteReturnWindow : $0 } }
     /// The second Greenlight Center window `k` is, or whose chat `k` is (popped out); nil for any other window.
     func centerL1(_ k: NSWindow?) -> L1? { k.flatMap { k in l1s.values.first { $0.w === k || $0.chatWin === k } } }
     /// l: an L1's chat; nil: the main one's. active: the app's in front (a click on a page's toggle is in it), else a shown chat stays.
@@ -4439,7 +4442,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             show(); web(showing: "hex").callJS("window.mc && mc.glance", ["task"])
         case .center: goUp()  // as the other ways up: Center rings the tab's workspace; mid-ride it queues
         case .basement: followDown(); basement()
-        case .voice: appLive()
+        case .voice: live(in: nil)  // the glance's switch is the main chat's
         case .inbox: greenlight.settingsOpen = false; greenlight.inboxOpen = true; show()
         case .open(let name): greenlight.openPage(name)
         case .quit: NSApp.terminate(nil)

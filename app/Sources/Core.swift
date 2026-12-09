@@ -917,7 +917,7 @@ final class Core: ObservableObject {
     /// Mic button / voice shortcut: start recording, or stop and transcribe into the input box (not sent).
     var startingVoice = false
     func toggleVoice() {
-        if Voice.all.allObjects.contains(where: { $0.on || $0.starting }) { return }  // voice mode has the mic, or is about to (any window's)
+        if Voice.live != nil { return }  // voice mode has the mic, or is about to (any window's)
         if recording != nil { stopVoice() } else if !transcribing && !startingVoice { startVoice() }
     }
 
@@ -926,7 +926,7 @@ final class Core: ObservableObject {
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] ok in DispatchQueue.main.async {
             guard let self else { return }
             self.startingVoice = false
-            guard self.recording == nil, !self.transcribing else { return }
+            guard self.recording == nil, !self.transcribing, Voice.live == nil else { return }  // voice mode (any window's) took the mic meanwhile
             guard ok else { return self.msgs.append(Msg(.note, "Microphone access is off: System Settings → Privacy & Security → Microphone → Greenlight.")) }
             guard let d = Dictation(meter: { [weak self] l in if let self, self.recording != nil { self.levels = Array(self.levels.dropFirst()) + [l] } }, lost: { [weak self] in
                 guard let self, self.recording != nil else { return }
