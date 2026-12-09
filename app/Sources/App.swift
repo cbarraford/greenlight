@@ -2358,13 +2358,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// ⌘J from any floor: unified cross-floor Command Palette (DESIGN.md §10.15).
     @objc func appJumpTerm() { togglePalette(actionsMode: false) }
     /// Window › Back / Forward through the terminals shown in the key Basement window. The page answers ⌥⌘[ / ⌥⌘] itself (by the
-    /// physical [ and ] keys); one of those that comes here is one it turned down (a dialog, a goal being typed), so it stays down.
-    /// A click, Return in the menu, or another layout's [ runs it, and the page still checks it's free.
+    /// physical [ and ] keys) while it has the keys; one of those that comes here from it is one it turned down (a dialog, a goal
+    /// being typed), so it stays down. A click, Return in the menu, another layout's [, or the keys while a title-bar control has
+    /// them run it, and the page still checks it's free.
     @objc func appTermBack() { termHistory("term.back") }
     @objc func appTermForward() { termHistory("term.forward") }
     func termHistory(_ fn: String) {
-        if let e = NSApp.currentEvent, e.type == .keyDown, [kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket].contains(Int(e.keyCode)) { return }
-        (keyTermWindow?.contentView as? WKWebView)?.callJS(fn)
+        guard let web = keyTermWindow?.contentView as? WKWebView else { return }
+        if let e = NSApp.currentEvent, e.type == .keyDown, [kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket].contains(Int(e.keyCode)),
+           web.window?.firstResponder === web { return }
+        web.callJS(fn)
     }
     /// --uitest: the window a menu click is in (the app is never active there, so it has no key window)
     weak var uitestKeyWindow: NSWindow?

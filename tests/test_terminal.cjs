@@ -3492,11 +3492,16 @@ test("Back and Forward in both palettes (⌘⇧P and the app's), with their keys
   assert.deepEqual([await page.evaluate(() => cur.key), await pane()], [A, p1], "⌃⌥⌘[ does neither");
 
   await page.keyboard.press("Meta+Shift+p");  // the app's Window › Back never goes over the palette, a dialog or a goal you're typing
-  assert.equal(await page.evaluate(() => term.back()), false, "not over the palette"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
-  assert.equal(await page.evaluate(() => cur.key), A);
+  assert.equal(await page.evaluate(() => term.back()), false, "not over the palette"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");  // its ">", then it
+  assert.deepEqual(await page.evaluate(() => [$("pal").hidden, cur.key]), [true, A]);
   await page.evaluate(() => rename(cur)); assert.equal(await page.evaluate(() => term.back()), false, "not during a rename");
   await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Tab name"); await page.keyboard.press("Escape");  // the field takes the keys a frame later
   assert.equal(await page.evaluate(() => term.back()), true, "free again");
+  await page.locator("#tree .ws:has(.wn:text-is('review'))").focus(); await page.keyboard.press("Shift+F10"); await page.waitForSelector("#card:not([hidden])");
+  await page.click("#card .goal"); await page.waitForSelector("#card textarea"); await page.focus("#card textarea");  // a goal being typed keeps its keys
+  const here = await page.evaluate(() => cur.key);
+  await page.keyboard.press("Meta+Alt+BracketRight"); await page.keyboard.press("Meta+Alt+BracketLeft");
+  assert.deepEqual(await page.evaluate(() => [cur.key, histNext(1)?.key, term.forward()]), [here, A, false], "Forward has somewhere to go, yet neither the keys nor the app's menu move it");
 });
 
 test("an auto-run's unfocused tab is no visit: Back and Forward stay as you left them", async page => {

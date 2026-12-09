@@ -907,12 +907,11 @@ final class UITestServer {
         guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
         if win.firstResponder !== web { win.makeFirstResponder(web) }
         // "equiv": as AppKit routes a ⌘ key, the window's views (the page) first, then the main menu, else a plain keyDown
-        var via = "keyDown"
         if req["equiv"] as? Bool ?? false {
-            if win.performKeyEquivalent(with: down) { via = "window" } else if NSApp.mainMenu?.performKeyEquivalent(with: down) == true { via = "menu" } else { web.keyDown(with: down) }
+            if !win.performKeyEquivalent(with: down), NSApp.mainMenu?.performKeyEquivalent(with: down) != true { web.keyDown(with: down) }
         } else { web.keyDown(with: down) }
         web.keyUp(with: up)
-        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command), "option": flags.contains(.option), "via": via])
+        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command), "option": flags.contains(.option)])
     }
 
     private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {

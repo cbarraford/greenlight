@@ -232,8 +232,7 @@ def history(ui):
     ui.wait_for("terminal", f"cur.key !== {y}")
     z = at()
     assert len({x, y, z}) == 3, (x, y, z)
-    res = go("[", "\u201c")
-    assert res["ok"] and res["via"] == "window", ("the page (the web view) takes the key, never the menu", res)
+    assert go("[", "\u201c")["ok"]
     ui.wait_for("terminal", f"cur.key === {y}")
     time.sleep(0.3)
     assert at() == y, "one ⌥⌘[ went back more than one step (the page and the menu both took it)"
@@ -243,10 +242,11 @@ def history(ui):
     ui.wait_for("terminal", f"cur.key === {x} && !curWs.endsWith('/add-metrics')")
     print("ok  ⌥⌘[ / ⌥⌘] through the key-equivalent path: one step per press, across workspaces")
 
-    res = ui.action("menuItem", text="Forward", window="terminal")  # Window › Forward, clicked: z, then Back to x again
+    res = ui.action("menuItem", text="Forward", window="terminal")  # Window › Forward, clicked: y, then Back to x again
     assert res["ok"] and res["enabled"], res
     ui.wait_for("terminal", f"cur.key === {y}")
-    assert ui.action("menuItem", text="Back", window="terminal")["enabled"]
+    res = ui.action("menuItem", text="Back", window="terminal")
+    assert res["ok"] and res["enabled"], res
     ui.wait_for("terminal", f"cur.key === {x}")
     res = ui.action("menuItem", text="Back", window="dashboard")
     assert res["ok"] and not res["enabled"], ("Back is off over Greenlight Center", res)
