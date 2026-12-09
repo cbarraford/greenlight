@@ -1468,8 +1468,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         split.setPosition(split.bounds.width - 440, ofDividerAt: 0)
         if !uitest { split.autosaveName = "chatSplit" }  // restores a dragged divider over the default; AppKit keeps it where --uitest's ud can't remove it
         loadFluid()
-        if w.setFrameUsingName(App.frameName("main")) { onScreen(w) } else { w.center() }
-        w.setFrameAutosaveName(App.frameName("main"))
+        if !uitest {  // AppKit keeps frames in the binary's own domain (never --uitest's ud), and --uitest sets window's frame on launch
+            if w.setFrameUsingName("main") { onScreen(w) } else { w.center() }
+            w.setFrameAutosaveName("main")
+        }
         return w
     }()
 
@@ -2651,7 +2653,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         tick()  // the dashboard's chat toggle
     }
 
-    lazy var chatWindow: NSWindow = makeChatWindow(greenlight.name, frame: App.frameName("chat"))
+    lazy var chatWindow: NSWindow = makeChatWindow(greenlight.name, frame: "chat")
     /// A chat's own window (its pop-out knob): the main chat's, or an L1's; closing it docks the chat back.
     func makeChatWindow(_ title: String, frame name: String) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 680), styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -2663,8 +2665,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.minSize = NSSize(width: 340, height: 360)
         w.contentView = NSView()
         w.delegate = self
-        if !w.setFrameUsingName(name) { w.center() }
-        w.setFrameAutosaveName(name)
+        if uitest || !w.setFrameUsingName(name) { w.center() }
+        if !uitest { w.setFrameAutosaveName(name) }
         return w
     }
 
@@ -2922,10 +2924,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Where AppKit keeps an L1 window's frame (and its chat divider): the app's standard defaults, which every --uitest run of one binary shares
     /// while their ids all start at 1, so a run's are its own there.
-    func l1FrameName(_ id: Int, _ kind: String = "main") -> String { "\(App.frameName(kind))-\(id)" }
-    /// A window's AppKit frame autosave name. AppKit keeps frames in the binary's own domain, never --uitest's ud: a test run keys
-    /// them by its suite, so it never starts from the frame an earlier run left (a resized main window narrowed the next run's chat pane).
-    static func frameName(_ kind: String) -> String { uitest ? "\(kind)-\(uitestSuiteName ?? "")" : kind }
+    func l1FrameName(_ id: Int, _ kind: String = "main") -> String { uitest ? "\(kind)-\(uitestSuiteName ?? "")-\(id)" : "\(kind)-\(id)" }
     /// A saved frame on a monitor that's gone: back on the main screen (multi-monitor setups unplug).
     func onScreen(_ w: NSWindow) {
         let f = fitOnScreen(w.frame, screens: NSScreen.screens.map(\.visibleFrame))
@@ -4595,10 +4594,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         l1s.values.forEach { $0.c.proc?.terminate(); if !$0.c.voice.idle { $0.c.voice.stopAll() } }
         Speech.shared.stop()
         uitestServer?.stop()
-        if let suite = uitestSuiteName, uitestSuiteKept == nil {  // a kept one is the test's to remove
-            dropDomain(suite)
-            for k in ["main", "chat"] { NSWindow.removeFrame(usingName: App.frameName(k)) }  // and this run's frames, from AppKit's domain
-        }
+        if let suite = uitestSuiteName, uitestSuiteKept == nil { dropDomain(suite) }  // a kept one is the test's to remove
         try? FileManager.default.removeItem(atPath: Diag.marker)  // a clean quit: no prev_crash next launch
     }  // port tunnels die with the app
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.

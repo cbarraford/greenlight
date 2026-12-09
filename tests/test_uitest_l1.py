@@ -372,7 +372,8 @@ def chat_pane(ui, a, shots):
 
 
 # What an earlier run of the same binary left in AppKit's domain (CI's Greenlight-ci, a cached build's Greenlight-<key>): a main window
-# resized narrow and a chat divider dragged to a 229pt pane. A run starting from them gave the main chat a narrower pane than a fresh L1's.
+# resized narrow and a chat divider dragged to a 229pt pane. Restoring either squeezed main's chat pane below 400pt even after --uitest's
+# 1300x900 resize, giving main fewer headerKnobs than a fresh L1.
 LEAKED_MAIN = ["-NSWindow Frame main", "40 90 801 760 0 0 1920 1050",
                "-NSSplitView Subview Frames chatSplit",
                '("0.000000, 0.000000, 571.000000, 728.000000, NO, NO", "572.000000, 0.000000, 229.000000, 728.000000, NO, NO")']
@@ -389,8 +390,8 @@ def main():
     with uitest.UITestSession(fixture="projects", binary=binary, keep_defaults=True, args=LEAKED_MAIN) as ui:
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list")
         m = l1(ui)["main"]
-        assert m["frame"][2:] != [801, 760] and m["chat"]["paneWidth"] >= 400, ("the main window took an earlier run's frame or divider", m)
-        print(f"ok  the main window ignores the frame and chat divider an earlier run left: {m['frame'][2:]}, a {m['chat']['paneWidth']}pt chat pane")
+        assert m["chat"]["paneWidth"] >= 400, ("the main window took an earlier run's frame or divider", m)
+        print(f"ok  the main window ignores the frame and chat divider an earlier run left: a {m['chat']['paneWidth']}pt chat pane")
         assert ui.action("floor", to="center")["ok"]
         both = ["add-metrics", "fix-auth"]
         assert shown(ui, "dashboard") == both
@@ -623,11 +624,14 @@ def main():
         assert sorted(o["id"] for o in st["others"]) == sorted([a, b, c]) and sorted(x["id"] for x in st["saved"]) == sorted([a, b, c]), st
         r = ui.action("setFrame", window=f"l1:{a}", x=-30000, y=-30000, width=1000, height=700)
         assert r["ok"], r
+        # A narrow main window in this session must not autosave and squeeze the chat pane on relaunch.
+        assert ui.action("setFrame", window="dashboard", x=40, y=90, width=801, height=760)["ok"]
         kept = other(l1(ui), b)["frame"]
         print(f"    before relaunch: a's frame {other(l1(ui), a)['frame']}, screens {st['screens']}")
         ui.relaunch()
         wait(lambda: l1(ui)["projectsLoaded"], what="the projects list after relaunch")
         st = l1(ui)
+        assert st["main"]["chat"]["paneWidth"] >= 400, ("relaunch restored a narrow main frame and squeezed chat", st["main"])
         got = {o["id"]: o["only"] for o in st["others"]}
         assert got == {a: ["pauth"], b: ["pauth", "pmetrics"], c: ["pmetrics"]}, got
         assert st["main"]["only"] == ["pmetrics"], st["main"]
