@@ -47,7 +47,6 @@ widgets, so a bad layout degrades to fewer cards, never to executed output.
 import base64
 import calendar
 import contextlib
-from datetime import datetime, timezone
 import hashlib
 import importlib
 import json
@@ -57,7 +56,6 @@ import re
 import shutil
 import signal
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -73,7 +71,6 @@ import external  # noqa: E402
 import fullsend  # noqa: E402
 import audit  # noqa: E402
 import blocking  # noqa: E402
-import ci_intel  # noqa: E402
 import conflict_radar  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
@@ -124,318 +121,43 @@ WIDE = ("files", "list")
 PAGE_V = 2  # bump when the layout shape changes so cached pages are redesigned
 
 
-def block_of(r, blk):
-    """The block on me for this row's open MR (blocking.py's last scan), or None."""
-    mr = r.get("mr") or {}
-    return mr.get("state") == "opened" and (blk or {}).get(f"{r.get('project')}!{mr.get('iid')}") or None
-
-
-PROMPTS = greenlight.ROOT / "prompts"  # the defaults everyone starts from: <kind>.md
-COMMON = ("mr", "url", "title", "branch", "target", "sha", "rules", "checklist")  # rules, checklist: the lifecycle's ## Rules and ## Checklist
-KINDS = {"review": ("last_review_sha", "last_review_base"), "threads": ("threads",), "ci": ("failed_jobs", "pipeline_url", "ci_notes"), "conflicts": (),
-         "verify": ("goal", "project", "iid")}  # card order is MOVES
-
-
-def own_prompt(repo, kind):
-    return greenlight.STATE / "prompts" / repo / f"{kind}.md"  # yours, private to this host
-
-
-def prompt_of(repo, kind, project=None):
-    """(template, yours): ~/.greenlight/prompts/<repo>/<kind>.md, else the repo main checkout's .greenlight/prompts/<kind>.md
-    (only once trust.py allows its playbook), else the bundled prompts/<kind>.md. {default} in yours pulls in the one below it."""
-    d = greenlight.repo_prompt(project or repo, kind) or (PROMPTS / f"{kind}.md").read_text().strip()
-    f = own_prompt(repo, kind)
-    return (f.read_text().strip().replace("{default}", d), True) if f.exists() else (d, False)
-
-
-def _agents_file(repo):
-    return greenlight.STATE / "prompts" / repo / "agents.json"  # {kind: {model, effort}}: the agent each button's prompt runs on
-
-
-def prompt_agents(repo):
-    """Settings › Repositories › Prompts' agent picks for repo: {kind: {"model": id, "effort": level}}, {} when none."""
-    try:
-        d = json.loads(_agents_file(repo).read_text())
-    except (OSError, ValueError):
-        return {}
-    return d if isinstance(d, dict) else {}
-
-
-MODEL_ID_RE = harness.MODEL_RE  # a model id harness.interactive() takes (it lands on a command line, argv-quoted)
-
-
-def pick_of(c):
-    """(harness, model or None, effort or None) for one saved pick, or None (unset or bad): the default agent runs it."""
-    spec = c.get("model") if isinstance(c, dict) else None
-    if not isinstance(spec, str) or not MODEL_ID_RE.fullmatch(spec):
-        return None
-    h, m = harness.route(spec)  # an id naming no harness runs on claude, as the app's routeModel shows it
-    if m and not MODEL_ID_RE.fullmatch(m):  # "claude:--flag": the part after the harness can't pose as an option either
-        return None
-    return harness.canonical(h), m, c.get("effort") if c.get("effort") in harness.EFFORTS else None
-
-
-def prompt_agent(repo, kind):
-    return pick_of(prompt_agents(repo).get(kind))
-
-
-def move_launch(r, pick):
-    """(agent, flags) a move's Basement tab starts with: its prompt's pick, else the default agent. The flags are what
-    orchestrate's own launch gives that agent (harness.interactive): its permission args, its trust in this worktree,
-    claude's Stop-ask hook (harness.ask_hook), then the pick's model and effort. Model and effort alone once started agy
-    with neither, and it stopped on every command."""
-    agent, model, effort = pick or (harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0]), None, None)
-    agent = agent if agent in harness.H else "claude"  # as the Basement's normAgent: an unknown name runs Claude
-    return agent, harness.interactive(agent, None, cwd=r.get("path"), model=model, effort=effort)[1:]
-
-
-def launch_flags(pick):
-    """`agent launch`'s --model/--effort for a pick (nothing for an unset part: the harness's own default)."""
-    _, m, e = pick or (None, None, None)
-    return [*(["--model", m] if m else []), *(["--effort", e] if e else [])]
-
-
-def _set_prompt_agent(repo, kind, raw):
-    """Save (or, with no model, clear) kind's agent pick for repo; an error string when stdin isn't {model, effort}."""
-    try:
-        o = json.loads(raw or "{}")
-    except ValueError:
-        return "bad agent pick"
-    if not isinstance(o, dict):
-        return "bad agent pick"
-    d = prompt_agents(repo)
-    if o.get("model"):
-        if not pick_of(o):
-            return "bad model id"
-        d[kind] = {"model": o["model"], **({"effort": o["effort"]} if o.get("effort") in harness.EFFORTS else {})}
-    else:
-        d.pop(kind, None)
-    f = _agents_file(repo)
-    if d:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(f, json.dumps(d, indent=1))
-    else:
-        f.unlink(missing_ok=True)
-    return None
-
-
-# Settings › Repositories › Auto-run: kind → (when, [(gate label, what the unattended run may do)]). Merge has no gate: greenlight merges.
-AUTO = {
-    "ci": ("The pipeline failed on your MR", [("Stop before push", "Stop before pushing and wait for me."),
-                                              ("Push the fix", "You have my OK to push once the fix is proven; don't retry jobs.")]),
-    "conflicts": ("Your MR has merge conflicts", [("Stop before push", "Stop before pushing and wait for me."),
-                                                  ("Force-push", "OK to git push --force-with-lease once resolved and tests pass; if both sides can't hold, stop and ask.")]),
-    "threads": ("Your MR has unresolved threads", [("Stop before push", "Stop before pushing and wait for me."),
-                                                   ("Push, draft replies", "Push the fixes, but don't post or resolve anything; leave the replies here."),
-                                                   ("Push, post & resolve", "Push, post your replies, and resolve only the threads you fixed.")]),
-    "verify": ("Your MR needs end-to-end verification", [("Report only", "Run the verification and report what you found; don't push or record a verdict."),
-                                                         ("Record verdict", "Run the verification, save its evidence, and record the verdict with greenlight.py verify.")]),
-    "review": ("Your review is the next move", [("Draft only", "Don't post anything; leave the findings here."),
-                                                ("Post comments", "Post the findings as review comments; never approve.")]),
-    "merge": ("greenlight says it can merge now", []),
-}
-FULL_SEND_AUTO = {"conflicts": 1, "ci": 1, "threads": 2, "verify": 1}  # AUTO's gate per kind for a full-send dispatch: push, post, record
-HOLD_RE = re.compile(r"\s*Don't push, post, resolve or retry anything until I say so\.")  # the prompts' own stop, which an auto run lifts
-AUTO_HEAD = "This run was started automatically by Greenlight; nobody is watching. "
-DEFER = "Skip any step below the note above rules out (it wins over this paragraph):"  # orchestrate.NO_PUSH_LINES says the same
-PUSH_RULE = (f" Before any push, run `python3 {greenlight.HERE / 'greenlight.py'} scan --workspace .` to refresh this workspace's goal "
-             f"and MR, then `python3 {audit.HERE / 'audit.py'} gate push --execute` from its clean worktree. "
-             "The gate audits and pushes the exact commit; use `--target <base branch>` for a nondefault target and do not run a separate git push. "
-             f"Before creating a draft PR/MR, put its exact title, body, and target branch in a JSON file outside the worktree and run "
-             f"`python3 {audit.HERE / 'audit.py'} gate pr <metadata.json> --execute`; the gate audits and creates it. "
-             "Stop and report any block.")
-
-
-def _atomic_write(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(text)
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def autorun():
-    """~/.greenlight/autorun.json: {repo: {kind: gate index}}; a kind that's there is on."""
-    f = greenlight.STATE / "autorun.json"
-    try:
-        return json.loads(f.read_text()) if f.exists() else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def merge_how(cmd):
-    """'Squash', 'Rebase' or 'Merge': how greenlight's merge cmd lands it."""
-    return next((f[2:].capitalize() for f in cmd if f in ("--squash", "--rebase")), "Merge")
-
-
-CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-
-
-def _strip_ctrl(text):
-    return CTRL_RE.sub("", text) if isinstance(text, str) else text
-
-
-def _signoff_move(r):
-    """Sign-off move for a custom stage waiting on `me` (pre-MR, pre-merge, or post-merge), or None."""
-    mr, nxt = r.get("mr") or {}, r.get("next") or {}
-    if nxt.get("owner") != "me" or "signoff" not in (nxt.get("cmd") or []):
-        return None
-    greenlight.seed_row_main(r)
-    step = nxt.get("step")
-    if mr.get("state") == "merged" and step not in greenlight.post_merge(r["project"]):
-        return None  # a row from before the lifecycle dropped the step: the next scan says done
-    st = next((s for s in greenlight.lifecycle_doc(r["project"])["stages"] if s["key"] == step), None)
-    if not st or st["done"] != "signoff":
-        return None
-    return {"kind": "signoff", "step": step, "run": st["run"]}
-
-
-def auto_prompt(kind, g, prompt):
-    """An unattended run's prompt: the run's head, its Auto-run gate's words and audit.py's brief, then the move's prompt."""
-    return f"{AUTO_HEAD}{AUTO[kind][1][g][1]} {audit.brief(kind, g)}".rstrip() + f"\n\n{prompt}"
-
-
-def _attach_auto(out, r, mr, mine, on_auto, stuck):
-    """Mark moves that Settings › Repositories › Auto-run will run unattended."""
-    for m in out:
-        if stuck and m["kind"] != "merge":
-            continue  # never auto-retry a stuck stage unattended
-        g = on_auto.get(m["kind"]) if m["kind"] not in ("ready", "signoff") and not (m["kind"] == "merge" and len(out) > 1) \
-            and (mine or m["kind"] not in ("conflicts", "ci", "threads")) else None  # unattended pushes only to your own branch
-        if not (isinstance(g, int) and 0 <= g < max(1, len(AUTO[m["kind"]][1]))):
-            continue
-        if m["kind"] != "merge":  # the run's own gate, then audit.py's: the contracts before it pushes, the outbound scorer before it posts
-            then = "Then:" if g == len(AUTO[m["kind"]][1]) - 1 else DEFER  # a lower gate ("Push, draft replies") rules out steps below it
-            body = HOLD_RE.sub("", m["prompt"]).replace("When I say so:", then) if g else m["prompt"]  # gate 0 is "stop before push"
-            m["sha"], m["auto"] = mr.get("sha"), auto_prompt(m["kind"], g, body)
-            continue
-        tag = audit.ident(r, mr)
-        v = audit.cached(r.get("path") or "", mr.get("sha") or "", tag)  # an unattended merge waits on the semantic audit of this head
-        scoped = r.get("project") and mr.get("iid") and r.get("forge") and mr.get("target_branch")
-        valid = audit.fresh(v) and (not scoped or audit.same_target(v, r["project"], mr["iid"], r["forge"], mr["sha"], mr["target_branch"]))
-        if valid and v.get("ok"):
-            m["sha"], m["auto"] = mr.get("sha"), True
-        elif valid:
-            m["audit"] = audit.summary(v)  # held: the user was pinged the failed contracts; the card's Merge is still theirs
-        elif r.get("path") and mr.get("sha"):
-            audit.kick(r["path"], mr["sha"], escalate=True, tag=tag,
-                       spec={"target": mr.get("target_branch"), "goal": audit.goal_of(r, mr), "project": r.get("project"),
-                             "iid": mr.get("iid"), "forge": r.get("forge"), "name": r.get("name"),
-                             "ref": mr.get("ref"), "web_url": mr.get("web_url")})
-            m["audit"] = "auditing"
-
-
-def _ci_notes(r):
-    """ci_intel.py's read of the failed jobs, for the Fix CI prompt's {ci_notes}; never breaks the prompt."""
-    try:
-        return ci_intel.notes_for(r)
-    except Exception:  # noqa: BLE001 - an unreadable ledger only drops the notes
-        return []
-
-
-def _failed_job_line(j):
-    name, stage, url = j.get("name"), j.get("stage"), j.get("url")
-    if not (name or stage or url):
-        return ""
-    head = f"{name or '?'}{f' ({stage})' if stage else ''}"
-    return f"{head}: {url}" if url else head
-
-
-def prompt_vals(r, ci=False):
-    """The {vars} a row's move prompts fill in (COMMON + KINDS). ci: read the CI notes ledger too."""
-    mr = r.get("mr") or {}
-    lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
-    greenlight.seed_row_main(r)
-    doc = greenlight.lifecycle_doc(r["project"])
-    return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
-                             doc["rules"] or None, doc["checklist"] or None)),
-                last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
-                failed_jobs=lines(s for j in mr.get("failed_jobs") or [] if (s := _failed_job_line(j))),
-                goal=r.get("goal") or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if ci else None)
-
-
-def filled_prompt(r, kind, vals=None):
-    """(text, yours): the row's prompt for kind (prompt_of) with its {vars} filled, the one a card move sends."""
-    vals, ok = vals or prompt_vals(r, ci=kind == "ci"), set(COMMON + KINDS[kind])  # first: it seeds the main checkout repo_prompt reads
-    text, own = prompt_of(r["project"].rsplit("/", 1)[-1], kind, r["project"])
-    text = re.sub(r"\{(\w+)\}", lambda m: str(vals[m[1]] or "none") if m[1] in ok else m[0], text)  # one pass: a title can't fill in
-    return _strip_ctrl(text), own
-
-
-def moves(r, blk=None, card=None, attempts=None, full_send=False):
-    """Both hover cards' (and the page's) buttons for this row's open MR, most urgent first: conflicts › ci › threads (the MR's fixes) ›
-    review (your review is the next move) › merge (greenlight can merge now; never beside a fix) › ready (take it out of
-    draft, when that waits on you) › signoff (a custom sign-off stage). None → the card
-    shows greenlight's generated next step instead. Each prompt's {vars} filled in. full_send: the orchestrator's dispatch for a
-    full-send workspace (scripts/fullsend.py), whose fixes run unattended at the top gate (FULL_SEND_AUTO); never the dashboard's."""
-    mr, nxt = r.get("mr") or {}, r.get("next") or {}
-    stale_forge = bool(r.get("_stale_forge"))
-    if not mr or mr.get("state") == "merged":
-        sm = None if stale_forge else _signoff_move(r)
-        return [sm] if sm else []
-    if mr.get("state") != "opened":
-        return []
-    mine = mr.get("role") == "author"
-    sm = None if stale_forge else _signoff_move(r)
-    review = nxt.get("owner") == "me" and not sm and (nxt.get("step") == "review" or "review it" in nxt.get("action", ""))
-    v, base = mr.get("verify") or {}, r.get("_base_next") or nxt  # the verified step: a fresh verifier's turn (not while the builder fixes its defects);
-    # base: the step's own owner, before the scan's agent overlay says "working" (the card disables the button while one works)
-    on = {"conflicts": mr.get("conflicts"), "ci": mr.get("pipeline") == "failed", "threads": mr.get("todo_threads"),  # the fixes: on any MR, yours or a review
-          "verify": mine and base.get("step") == "verified" and base.get("owner") == "agent" and v.get("phase") != "fix",
-          "review": review or (block_of(r, blk) or {}).get("reason") == "approval"}
-    out, cmd = [], nxt.get("cmd") or []
-    repo = r["project"].rsplit("/", 1)[-1]
-    goal = r.get("goal") or ""
-    intents = r.get("_intents") or {}
-    held_or_parked = (
-        greenlight.HOLD_RE.search(goal) or greenlight.PARKED_RE.search(goal) or greenlight.AUTOMATION_RE.search(goal)
-        or intents.get("is_held") or intents.get("is_parked")
-        or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
-    )
-    on_auto = {} if held_or_parked or r.get("_stale_forge") else {**autorun().get(repo, {}), **(FULL_SEND_AUTO if full_send else {})}
-    vals = prompt_vals(r, ci=on["ci"])
-    retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
-    picks = prompt_agents(repo)
-    for kind in ("conflicts", "ci", "threads", "verify", "review"):
-        if on[kind]:
-            text, own = filled_prompt(r, kind, vals)
-            if retry_note and "Prior attempt failed" not in text:
-                text = f"{text}\n\n{retry_note}"
-            out.append({"kind": kind, "prompt": text, "own": own, "repo": repo, "n": len(mr.get("todo_threads") or []),
-                        "jobs": lifestage.failed_job_names(mr)})
-            agent, flags = move_launch(r, pick_of(picks.get(kind)))  # agent: the harness the Basement starts; flags: its launch args
-            out[-1].update(agent=agent, flags=flags)
-    fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
-    if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
-        out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})
-    if not fix and not stale_forge and nxt.get("step") == "ready" and nxt.get("owner") == "me" and cmd[:1] in (["gh"], ["glab"]):
-        out.append({"kind": "ready"})
-    if not fix and not stale_forge and sm:
-        out.append(sm)
-    _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
-    if full_send:
-        for m in out:
-            if m["kind"] == "ci" and isinstance(m.get("auto"), str):
-                m["auto"] = full_send_ci(m["auto"], mr.get("source_branch") or r.get("branch") or "the branch", mr.get("target_branch") or "the target")
-    return out
-
-
-FULL_SEND_CI = ("Full send, a failure that isn't this change's (step 3: flaky, infra, or already broken on {target}): don't stop for me. "
-                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, rebase onto {target}, run the "
-                "failed job's own check, and push through the gate with `--force-with-lease`. Otherwise, if it's flaky or infra, retry "
-                "only the failed jobs, once (`gh run rerun <run id> --failed`; GitLab: `glab ci retry <job id>`). Once per commit: "
-                "if this commit's run was already retried, or {target} fails the same job, stop and say so.")
-
-
-def full_send_ci(text, branch, target):
-    """A full-send CI fix's unattended brief: the prompt's own 'retry only when I say so' becomes one rebase or retry when the
-    failure isn't the diff's (a red job nobody may retry otherwise sends every such member back to the user)."""
-    for stop in ("don't retry jobs.", "Retry a flaky job only when I say so."):
-        text = text.replace(stop, "")
-    return f"{text.rstrip()}\n\n{FULL_SEND_CI.format(branch=branch, target=target)}"
-
+from prompt_store import (
+    AUTO as AUTO,
+    AUTO_HEAD as AUTO_HEAD,
+    COMMON as COMMON,
+    CTRL_RE as CTRL_RE,
+    DEFER as DEFER,
+    FULL_SEND_AUTO as FULL_SEND_AUTO,
+    FULL_SEND_CI as FULL_SEND_CI,
+    HOLD_RE as HOLD_RE,
+    KINDS as KINDS,
+    MODEL_ID_RE as MODEL_ID_RE,
+    PROMPTS as PROMPTS,
+    PUSH_RULE as PUSH_RULE,
+    _agents_file as _agents_file,
+    _atomic_write as _atomic_write,
+    _attach_auto as _attach_auto,
+    _ci_notes as _ci_notes,
+    _failed_job_line as _failed_job_line,
+    _set_prompt_agent as _set_prompt_agent,
+    _signoff_move as _signoff_move,
+    _strip_ctrl as _strip_ctrl,
+    auto_prompt as auto_prompt,
+    autorun as autorun,
+    block_of as block_of,
+    filled_prompt as filled_prompt,
+    full_send_ci as full_send_ci,
+    launch_flags as launch_flags,
+    merge_how as merge_how,
+    move_launch as move_launch,
+    moves as moves,
+    own_prompt as own_prompt,
+    pick_of as pick_of,
+    prompt_agent as prompt_agent,
+    prompt_agents as prompt_agents,
+    prompt_of as prompt_of,
+    prompt_vals as prompt_vals,
+)
 
 def _live_goal_guard(path, r):
     """Re-read the live goal for `path` before an automatic merge; return an error string if held/parked or changed."""
@@ -1265,16 +987,36 @@ def mark_external(rows):
                 r["agent"] = "working"  # every page guard (auto-run, auto-merge, Delete) keys on a working agent
 
 
-BIN_RE = re.compile(r"/[\w./@+-]{1,300}")  # fullmatch  # a harness binary the page may type: App.swift resumeOf, terminal.html BIN_OK
-
-
-def harness_bin(h):
-    """config.json's harnesses.<h>.bin when it's a plain absolute path (the page types it), else None: the PATH's."""
-    hs = greenlight.CONFIG.get("harnesses")
-    c = hs.get(h) if isinstance(hs, dict) else None
-    b = c.get("bin") if isinstance(c, dict) else None  # a malformed config.json must not take the snapshot down
-    return b if isinstance(b, str) and BIN_RE.fullmatch(b) and ".." not in b else None
-
+from agent_sessions import (
+    BIN_RE as BIN_RE,
+    _AGY_SESSION_SQL as _AGY_SESSION_SQL,
+    _CODEX_HEAD_CACHE as _CODEX_HEAD_CACHE,
+    _SESSION_KEYS as _SESSION_KEYS,
+    _UUID_TAIL_RE as _UUID_TAIL_RE,
+    _agy_latest_sessions as _agy_latest_sessions,
+    _agy_uri_map as _agy_uri_map,
+    _claude_latest_session as _claude_latest_session,
+    _codex_day_dirs as _codex_day_dirs,
+    _codex_latest_sessions as _codex_latest_sessions,
+    _codex_rollout_head as _codex_rollout_head,
+    _discover_sessions as _discover_sessions,
+    _explicit_session_id as _explicit_session_id,
+    _needed_session_paths as _needed_session_paths,
+    _opencode_latest_sessions as _opencode_latest_sessions,
+    _pair_live_agents as _pair_live_agents,
+    _parse_day_dir as _parse_day_dir,
+    _parse_ts_ms as _parse_ts_ms,
+    _path_alias_map as _path_alias_map,
+    _path_variants as _path_variants,
+    _pick_session as _pick_session,
+    _prune_codex_cache as _prune_codex_cache,
+    _safe_subdirs as _safe_subdirs,
+    _valid_session_id as _valid_session_id,
+    add_sessions as add_sessions,
+    agent_sessions as agent_sessions,
+    created as created,
+    harness_bin as harness_bin,
+)
 
 def resume_agent(ag, w=None):
     """The agent add_resume records: an outside one keeps only its state and `external` (no identity, so it never replaces
@@ -1311,344 +1053,6 @@ def add_resume(pucks, agents):
     return ok
 
 
-def agent_sessions(panes, paths):
-    """{worktree: [our tmux sessions with a pane running an agent's command there]}, by what runs (not a title a quit agent
-    leaves behind): the console keeps an attached agent's tab while its session is one of these."""
-    names = set().union(*last_agent.CMDS.values())
-    out: dict[str, set[str]] = {}
-    for p in panes:
-        s, w = p.get("session") or "", last_agent.owner(p.get("cwd") or "", paths)
-        if w and last_agent.SESSION_RE.fullmatch(s) and last_agent.cmd(p) in names:
-            out.setdefault(w, set()).add(s)
-    return {w: sorted(v) for w, v in out.items()}
-
-
-_CODEX_HEAD_CACHE: dict[tuple[str, int, int], tuple[str, str, str]] = {}
-_UUID_TAIL_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
-_SESSION_KEYS = ("sessionId", "session_id", "conversationId", "conversation_id")
-
-
-def _valid_session_id(val: object) -> str | None:
-    return val if isinstance(val, str) and harness.SESSION_ID_RE.fullmatch(val) else None
-
-
-def _explicit_session_id(ag: object) -> str | None:
-    if not isinstance(ag, dict):
-        return None
-    for k in _SESSION_KEYS:
-        if sid := _valid_session_id(ag.get(k)):
-            return sid
-    return None
-
-
-def _path_variants(path: str) -> list[str]:
-    norm = path.rstrip("/") or "/"
-    real = external.real(path).rstrip("/") or "/"
-    return [norm] if real == norm else [norm, real]
-
-
-def _path_alias_map(paths: set[str]) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for p in paths:
-        for v in _path_variants(p):
-            out.setdefault(v, p)
-    return out
-
-
-def _claude_latest_session(path: str, cutoff: float) -> tuple[float, str] | None:
-    best: tuple[float, str] | None = None
-    for variant in _path_variants(path):
-        proj = Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", variant)
-        try:
-            with os.scandir(proj) as it:
-                for ent in it:
-                    if not ent.name.endswith(".jsonl") or not ent.is_file():
-                        continue
-                    sid = _valid_session_id(ent.name[:-6])
-                    if not sid:
-                        continue
-                    with contextlib.suppress(OSError):
-                        mt = ent.stat().st_mtime
-                        if mt > cutoff and (best is None or mt > best[0]):
-                            best = (mt, sid)
-        except OSError:
-            continue
-    return best
-
-
-def _codex_rollout_head(path: Path, ino: int, size: int) -> tuple[str, str, str]:
-    if size <= 0:
-        return "", "", ""
-    key = (str(path), ino, size)
-    if key in _CODEX_HEAD_CACHE:
-        return _CODEX_HEAD_CACHE[key]
-    cwd, real_cwd, sid = "", "", ""
-    try:
-        with path.open(errors="replace") as fh:
-            first = fh.readline()
-        payload = (json.loads(first).get("payload") or {}) if first else {}
-        if isinstance(payload, dict):
-            src = payload.get("source")
-            if isinstance(src, dict) and "subagent" in src:
-                _CODEX_HEAD_CACHE[key] = ("", "", "")
-                return "", "", ""
-            raw_cwd = str(payload.get("cwd") or "")
-            cwd = (raw_cwd.rstrip("/") or "/") if raw_cwd else ""
-            sid = _valid_session_id(payload.get("id") or payload.get("session_id")) or ""
-    except (OSError, ValueError, AttributeError, TypeError):
-        pass
-    if cwd and not sid and (m := _UUID_TAIL_RE.search(path.stem)):
-        sid = m.group(1)
-    if cwd and sid:
-        real_cwd = external.real(cwd).rstrip("/") or "/"
-    res = (cwd, real_cwd, sid) if cwd and sid else ("", "", "")
-    _CODEX_HEAD_CACHE[key] = res
-    return res
-
-
-def _safe_subdirs(p: Path) -> list[Path]:
-    try:
-        return [c for c in p.iterdir() if c.is_dir()]
-    except OSError:
-        return []
-
-
-def _codex_day_dirs(root: Path, cutoff: float) -> list[Path]:
-    out: list[Path] = []
-    if not root.is_dir():
-        return out
-    for y in _safe_subdirs(root):
-        for m in _safe_subdirs(y):
-            for d in _safe_subdirs(m):
-                with contextlib.suppress(OSError):
-                    dt = _parse_day_dir(y.name, m.name, d.name)
-                    if dt is not None and dt < cutoff - 86400 and d.stat().st_mtime < cutoff - 86400:
-                        continue
-                    out.append(d)
-    return out
-
-
-def _parse_day_dir(y: str, m: str, d: str) -> float | None:
-    if not (y.isdigit() and m.isdigit() and d.isdigit()):
-        return None
-    try:
-        return datetime(int(y), int(m), int(d), tzinfo=timezone.utc).timestamp()  # noqa: UP017
-    except ValueError:
-        return None
-
-
-def _prune_codex_cache(seen_keys: set[tuple[str, int, int]]) -> None:
-    if len(_CODEX_HEAD_CACHE) <= max(len(seen_keys) * 2, 4096):
-        return
-    for k in list(_CODEX_HEAD_CACHE):
-        if k not in seen_keys:
-            _CODEX_HEAD_CACHE.pop(k, None)
-
-
-def _codex_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
-    want = _path_alias_map(paths)
-    root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-    best: dict[str, tuple[float, str]] = {}
-    seen_keys: set[tuple[str, int, int]] = set()
-    for d in _codex_day_dirs(root, cutoff):
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            continue
-        for ent in entries:
-            if not (ent.name.startswith("rollout-") and ent.name.endswith(".jsonl") and ent.is_file()):
-                continue
-            try:
-                st = ent.stat()
-            except OSError:
-                continue
-            if st.st_mtime <= cutoff or st.st_size <= 0:
-                continue
-            seen_keys.add((ent.path, st.st_ino, st.st_size))
-            cwd, real_cwd, sid = _codex_rollout_head(Path(ent.path), st.st_ino, st.st_size)
-            if not sid or not cwd:
-                continue
-            orig = want.get(cwd) or (real_cwd and want.get(real_cwd))
-            if orig and (orig not in best or st.st_mtime > best[orig][0]):
-                best[orig] = (st.st_mtime, sid)
-    _prune_codex_cache(seen_keys)
-    return best
-
-
-_AGY_SESSION_SQL = {
-    (True, True): "select conversation_id, workspace_uris, last_modified_time from conversation_summaries where (parent_conversation_id is null or parent_conversation_id = '')",
-    (True, False): "select conversation_id, workspace_uris, last_modified_time from conversation_summaries",
-    (False, True): "select conversation_id, workspace_uris from conversation_summaries where (parent_conversation_id is null or parent_conversation_id = '')",
-    (False, False): "select conversation_id, workspace_uris from conversation_summaries",
-}
-
-
-def _agy_uri_map(paths: set[str]) -> dict[str, str]:
-    uri_map: dict[str, str] = {}
-    for p in paths:
-        for norm in _path_variants(p):
-            enc = Path(norm).as_uri().rstrip("/") if norm.startswith("/") else f"file://{norm}"
-            for k in (norm, f"file://{norm}", enc):
-                uri_map.setdefault(k, p)
-    return uri_map
-
-
-def _agy_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
-    from urllib.parse import unquote
-
-    root = Path(os.environ.get("AGY_HOME") or Path.home() / ".gemini/antigravity-cli")
-    db_path = root / "conversation_summaries.db"
-    if not db_path.is_file():
-        return {}
-    uri_map = _agy_uri_map(paths)
-    try:
-        db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-        try:
-            cols = {r[1] for r in db.execute("pragma table_info(conversation_summaries)").fetchall()}
-            rows = db.execute(_AGY_SESSION_SQL[("last_modified_time" in cols, "parent_conversation_id" in cols)]).fetchall()
-        finally:
-            db.close()
-    except (OSError, sqlite3.Error, ValueError):
-        return {}
-    best: dict[str, tuple[float, str]] = {}
-    for row in rows:
-        sid = _valid_session_id(row[0])
-        if not sid:
-            continue
-        try:
-            uris = json.loads(row[1]) if isinstance(row[1], str) else []
-        except ValueError:
-            uris = []
-        if not isinstance(uris, list):
-            continue
-        matched = {uri_map[key] for u in uris if isinstance(u, str) for key in (u.rstrip("/") or "/", unquote(u).rstrip("/") or "/") if key in uri_map}
-        if not matched:
-            continue
-        ts_ms = _parse_ts_ms(row[2]) if len(row) > 2 else None
-        mt = (ts_ms / 1000.0) if ts_ms else 0.0
-        if mt <= 0 or mt > cutoff:
-            tr = root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
-            with contextlib.suppress(OSError):
-                mt = max(mt, tr.stat().st_mtime)
-        if mt <= cutoff:
-            continue
-        for orig in matched:
-            prev = best.get(orig)
-            if prev is None or mt > prev[0]:
-                best[orig] = (mt, sid)
-    return best
-
-
-def _opencode_latest_sessions(paths: set[str], cutoff: float) -> dict[str, tuple[float, str]]:
-    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
-    root = Path(os.environ.get("OPENCODE_DATA_HOME") or Path(xdg) / "opencode")
-    db_path = root / "opencode.db"
-    if not db_path.is_file():
-        return {}
-    want = _path_alias_map(paths)
-    has_symlink = any((p.rstrip("/") or "/") != (external.real(p).rstrip("/") or "/") for p in paths)
-    try:
-        db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-        try:
-            rows = db.execute(
-                "select id, directory, time_updated from session"
-                " where (parent_id is null or parent_id = '') and time_archived is null"
-                " order by time_updated desc"
-            ).fetchall()
-        finally:
-            db.close()
-    except (OSError, sqlite3.Error, ValueError):
-        return {}
-    best: dict[str, tuple[float, str]] = {}
-    for sid_raw, directory, updated in rows:
-        dnorm = (str(directory or "").rstrip("/") or "/") if directory else ""
-        if not dnorm:
-            continue
-        orig = want.get(dnorm) or (has_symlink and want.get(external.real(dnorm).rstrip("/") or "/"))
-        if not orig or orig in best:
-            continue
-        sid = _valid_session_id(sid_raw)
-        if not sid:
-            continue
-        ts_ms = _parse_ts_ms(updated)
-        mt = (ts_ms / 1000.0) if ts_ms else 0.0
-        if mt <= cutoff:
-            continue
-        best[orig] = (mt, sid)
-    return best
-
-
-def _pick_session(
-    path: str, ag: dict, live_ag: dict | None, cands: dict[str, tuple[float, str]], native: bool = True
-) -> tuple[str | None, str | None]:
-    want = last_agent.harness_of((live_ag or {}).get("agentType") or ag.get("type"))
-    if sid := _explicit_session_id(live_ag):
-        return want, sid
-    if not native:
-        return None, None
-    born = created(path)
-    fresh = {h: v for h, v in cands.items() if not (born and v[0] and v[0] * 1000 < born)}
-    if want is not None:
-        return (want, fresh[want][1]) if want in fresh else (None, None)
-    if not fresh:
-        return None, None
-    picked_h, (_, cand_sid) = max(fresh.items(), key=lambda kv: kv[1][0])
-    return picked_h, cand_sid
-
-
-def _pair_live_agents(pucks: list[dict], agents: list[tuple[str, dict | None]]) -> list[dict | None]:
-    if len(agents) == len(pucks) and all(agents[i][0] == pucks[i].get("path") for i in range(len(pucks))):
-        return [ag for _, ag in agents]
-    by_path = dict(agents)
-    return [by_path.get(p.get("path", "")) for p in pucks]
-
-
-def _needed_session_paths(pucks: list[dict], live_list: list[dict | None]) -> dict[str, set[str]]:
-    need: dict[str, set[str]] = {"claude": set(), "codex": set(), "agy": set(), "opencode": set()}
-    for puck, live_ag in zip(pucks, live_list):
-        path, ag = puck.get("path"), puck.get("agent")
-        if puck.get("nativeHost") is False or not isinstance(path, str) or not path or not isinstance(ag, dict):
-            continue
-        if _explicit_session_id(live_ag):
-            continue
-        want = last_agent.harness_of((live_ag or {}).get("agentType") or ag.get("type"))
-        for h in (want,) if want is not None else tuple(need):
-            if h in need:
-                need[h].add(path)
-    return need
-
-
-def _discover_sessions(need: dict[str, set[str]], cutoff: float) -> dict[str, dict[str, tuple[float, str]]]:
-    by_path: dict[str, dict[str, tuple[float, str]]] = {}
-    for ws_path in need["claude"]:
-        if hit := _claude_latest_session(ws_path, cutoff):
-            by_path.setdefault(ws_path, {})["claude"] = hit
-    for h_name, fn in (("codex", _codex_latest_sessions), ("agy", _agy_latest_sessions), ("opencode", _opencode_latest_sessions)):
-        if need[h_name]:
-            for ws_path, hit in fn(need[h_name], cutoff).items():
-                if ws_path in need[h_name]:
-                    by_path.setdefault(ws_path, {})[h_name] = hit
-    return by_path
-
-
-def add_sessions(pucks: list[dict], agents: list[tuple[str, dict | None]]) -> None:
-    """Attach each puck's latest agent session_id (and harness/bin) so the Agents view can copy it or open a terminal."""
-    live_list = _pair_live_agents(pucks, agents)
-    need = _needed_session_paths(pucks, live_list)
-    by_path = _discover_sessions(need, time.time() - 30 * 86400)
-    for puck, live_ag in zip(pucks, live_list):
-        path, ag = puck.get("path"), puck.get("agent")
-        if not isinstance(path, str) or not path or not isinstance(ag, dict):
-            continue
-        native = puck.get("nativeHost") is not False
-        picked_h, sid = _pick_session(path, ag, live_ag, by_path.get(path, {}), native=native)
-        if sid:
-            ag["session_id"] = sid
-            if picked_h:
-                ag["session_harness"] = picked_h
-                if native and (b := harness_bin(picked_h)):
-                    ag["session_bin"] = b
-
 
 def basement_panes():
     """Live Basement tmux agent pane states ({session: {state, title}}), regardless of GREENLIGHT_ADE."""
@@ -1665,14 +1069,6 @@ def pane_events():
     except Exception:
         return []
 
-
-def created(path):
-    """ms: a linked worktree's `.git` is a one-line file `git worktree add` writes and nothing rewrites (ignore a repo's `.git` directory)."""
-    try:  # ponytail: `git worktree repair/move` rewrites it too; the branch's first reflog entry if that misleads
-        st = (Path(path) / ".git").stat()
-        return int(st.st_mtime * 1000) if stat.S_ISREG(st.st_mode) else None
-    except OSError:
-        return None
 
 
 def tree(path, every=False):
@@ -2500,9 +1896,9 @@ def run(name, prompt, worktree_id=None, kind="", source="center", saved=False, u
     if not w:
         import peers  # noqa: PLC0415
         return {"error": f"no workspace {name}{peers.hint(worktree_id or name)}"}
-    if ag.get("state") == "working":
+    if ag and ag.get("state") == "working":
         return {"error": "its agent is still working; wait for it to finish"}
-    if ag.get("state") == "waiting":
+    if ag and ag.get("state") == "waiting":
         return {"error": "its agent is waiting on an answer; answer it in its workspace or the chat"}
     row = _scanned_row_for(worktree_id=w["worktreeId"])
     if saved:
@@ -3022,24 +2418,6 @@ def page(name, fresh=False, **designer):
         except Exception as e:  # designer down / out of tokens: keep the old layout, say why
             cached = cached | {"error": f"designer failed: {str(e)[:200]}"}
     return {"name": name, "facts": f, **cached}
-
-
-def _parse_ts_ms(val):
-    """Parse an ISO-8601 timestamp string or epoch number into epoch milliseconds, or None."""
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-        return int(val * 1000) if val < 1e12 else int(val)
-    if not isinstance(val, str) or not val:
-        return None
-    try:
-        s = val.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)  # noqa: UP017
-        return int(dt.timestamp() * 1000)
-    except ValueError:
-        return None
 
 
 def _claude_entries_ts(f):
@@ -3800,118 +3178,17 @@ def _remove_repo(arg, stdin):
 
 def settings(op, arg, stdin):
     """The app's Settings: a repo's lifecycle, host preference, standing instructions, and memory notes."""
-    if op == "repo-hosts":
-        return {"hosts": repo_hosts()}
-    if op == "repo-remove":
-        return _remove_repo(arg, stdin)
-    if op.startswith("import-"):  # Settings → Import: read-only importers (importers.py); stdin {from: [source], paths: [dir]}
-        return import_op(op.removeprefix("import-"), stdin)
-    if op in ("host-get", "host-set"):
-        if not _lifecycle_key(arg):
-            return {"error": "bad repo"}
-        if op == "host-set":
-            return _set_repo_host(arg, stdin.strip().lower())
-        return {"repo": arg, **greenlight.resolve_repo_host(arg, path=_find_repo_path(arg))}
-    if op.startswith("prompt-"):  # the hover card's prompts: arg <repo>/<kind>; yours in ~/.greenlight/prompts/<repo>/<kind>.md
-        repo, _, kind = arg.partition("/")
-        if kind not in KINDS or not re.fullmatch(r"[\w.-]{1,100}", repo) or repo.startswith("."):
-            return {"error": "bad repo or kind"}
-        f = own_prompt(repo, kind)
-        if op == "prompt-agent-set":  # stdin {model, effort}; no model: back to the default agent
-            if err := _set_prompt_agent(repo, kind, stdin):
-                return {"error": err}
-        elif op == "prompt-set" and stdin.strip():
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(stdin.strip() + "\n")
-        elif op == "prompt-set":
-            f.unlink(missing_ok=True)
-        elif op != "prompt-get":
-            return {"error": f"no op {op}"}
-        c = prompt_agents(repo).get(kind)
-        c = c if isinstance(c, dict) else {}
-        return {"kind": kind, "text": f.read_text() if f.exists() else "",
-                "default": greenlight.repo_prompt(repo, kind) or (PROMPTS / f"{kind}.md").read_text().strip(),
-                "own": f.exists(), "vars": COMMON + KINDS[kind], "model": str(c.get("model") or ""), "effort": str(c.get("effort") or "")}
-    if op in ("autorun-get", "autorun-set"):  # arg <repo>; set's stdin {kind: gate index}, a kind left out is off
-        if not re.fullmatch(r"[\w.-]{1,100}", arg) or arg.startswith("."):
-            return {"error": "bad repo"}
-        a = autorun()
-        if op == "autorun-set":
-            on = json.loads(stdin or "{}")
-            a[arg] = {k: g for k, g in on.items() if k in AUTO and isinstance(g, int) and not isinstance(g, bool) and 0 <= g < max(1, len(AUTO[k][1]))}
-            _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
-        return {"on": a.get(arg, {}), "kinds": [{"kind": k, "when": w, "gates": [g for g, _ in gs]} for k, (w, gs) in AUTO.items()]}
-    if op.startswith("lifecycle-"):
-        stem = _lifecycle_key(arg)
-        if not stem:
-            return {"error": "bad repo"}
-        f = greenlight.STATE / "lifecycles" / f"{stem}.md"
-        if op == "lifecycle-set":
-            data = json.loads(stdin)
-            # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it.
-            # loaded: the parts the page showed as their base's (tracks_base) as it loaded them, and that base's kind (src:
-            # tracks_src). One sent back unchanged that is the same kind of base's here too is as unsent, so a base change since
-            # the page loaded (or one it couldn't see: git failed, a host with this fix on another skill version) doesn't
-            # freeze it as yours. Any other part is written as sent: a mirrored save still repairs a host whose copy drifted,
-            # a playbook the page showed is never swapped for the lifecycle standing in while it awaits re-approval, and a
-            # save that re-stamps the copy (restamps) never lands your file's older text under the new stamp
-            loaded = data.pop("loaded", None)
-            loaded = loaded if isinstance(loaded, dict) else {}
-            unsent, kept = [k for k in ("checklist", "local_checks") if k not in data], []
-            if loaded and (cur := greenlight.lifecycle_doc(arg))["tracks_src"] == loaded.get("src") and not cur.get("restamps"):
-                kept = [k for k in cur["tracks_base"] if k in data and k in loaded and data[k] == loaded[k]]
-            try:
-                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + kept)
-            except ValueError:
-                rest = [k for k in kept if k not in greenlight.REFUSABLE]
-                if rest == kept:
-                    raise
-                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + rest)  # the base's steps can't be saved: as sent
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(md)
-        elif op == "lifecycle-reset":
-            f.unlink(missing_ok=True)
-        elif op != "lifecycle-get":
-            return {"error": f"no op {op}"}
-        doc = greenlight.lifecycle_doc(arg)
-        return {**doc, "builtins": greenlight.BUILTIN,
-                "host_info": greenlight.resolve_repo_host(arg, path=_find_repo_path(arg), opts=doc["options"])}
-    if op in ("chat-allow-list", "chat-allow-rm"):  # Settings → Instructions: the rules Chief's Always allow kept (chief_perms)
-        import chief_perms
-        if op == "chat-allow-rm":
-            chief_perms.remove_always(arg)
-        return {"rules": chief_perms.load_always()}
-    if op in ("instructions-get", "instructions-set"):
-        f = greenlight.STATE / "instructions.md"
-        if op == "instructions-set":
-            if stdin.strip():
-                f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_text(stdin.strip() + "\n")
-            else:
-                f.unlink(missing_ok=True)
-        return {"text": f.read_text() if f.exists() else ""}
-    if op.startswith("memory-"):
-        index = MEMORY / "MEMORY.md"
-        lines = index.read_text().splitlines() if index.exists() else []
-        if op != "memory-list":
-            if not re.fullmatch(r"[\w-]{1,100}", arg) or arg == "MEMORY":
-                return {"error": "bad note name"}
-            f, link = MEMORY / f"{arg}.md", f"]({arg}.md)"
-            keep = [ln for ln in lines if link not in ln]
-            if op == "memory-set":
-                MEMORY.mkdir(parents=True, exist_ok=True)
-                f.write_text(stdin.rstrip() + "\n")
-                desc = re.search(r"^description:\s*(.+)$", stdin, re.M)
-                keep.append(f"- [{arg}]({arg}.md) — {desc[1].strip() if desc else arg}")
-            elif op == "memory-delete":
-                f.unlink(missing_ok=True)
-            else:
-                return {"error": f"no op {op}"}
-            if MEMORY.exists():
-                index.write_text("\n".join(keep) + "\n")
-        return {"notes": [{"name": f.stem, "text": f.read_text()} for f in sorted(MEMORY.glob("*.md")) if f.name != "MEMORY.md"]}
-    return {"error": f"no task op {op}"}
-
+    import dash_settings  # noqa: PLC0415
+    return dash_settings.settings(
+        op, arg, stdin,
+        repo_hosts_fn=repo_hosts,
+        remove_repo_fn=_remove_repo,
+        import_op_fn=import_op,
+        lifecycle_key_fn=_lifecycle_key,
+        set_repo_host_fn=_set_repo_host,
+        find_repo_path_fn=_find_repo_path,
+        memory_dir=MEMORY,
+    )
 
 
 def steward_op(op, arg):
@@ -4071,11 +3348,24 @@ def _nap(every):
     _poked = False
 
 
+def _frame_digest(s):
+    """Stable digest of board state (excluding per-tick timestamps/usage/basement) for stream `rev`."""
+    core = {k: v for k, v in s.items() if k not in ("ts", "usage", "basement", "rev")}
+    return hashlib.sha1(json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _stream(every, with_trees=False):
     signal.signal(signal.SIGUSR1, _poke)
+    rev, last_digest = 0, ""
     while True:
         try:
             s = _frame(with_trees)
+            if isinstance(s, dict) and "ts" in s:
+                digest = _frame_digest(s)
+                if digest != last_digest:
+                    rev += 1
+                    last_digest = digest
+                s["rev"] = rev
             print(json.dumps(s), flush=True)
         except BrokenPipeError:
             return
@@ -4107,6 +3397,135 @@ def _model_opts(a):
     return opt
 
 
+def _cli_json(a, fn, base=None, cap=200, err_extra=None):
+    base = base or {}
+    try:
+        out = fn()
+        print(json.dumps({**base, **out} if isinstance(out, dict) else out))
+    except Exception as e:
+        oops(a, e)
+        print(json.dumps({**base, **(err_extra or {}), "error": str(e)[:cap]}))
+
+
+def _cli_run(a):
+    kind = a[a.index("--kind") + 1] if "--kind" in a[:-1] else ""
+    if kind and not re.fullmatch(r"[a-z_]{1,32}", kind):
+        sys.exit("bad --kind")
+    saved, unattended = "--saved" in a[2:], "--unattended" in a[2:]
+    prompt = "" if saved and sys.stdin.isatty() else sys.stdin.read().strip()[:8000]
+    _cli_json(a, lambda: run(a[1], prompt, kind=kind, saved=saved, unattended=unattended) if prompt or saved else {"error": "empty prompt"}, {"name": a[1]})
+
+
+def _cli_ask_answer(a):
+    opt = _model_opts(a)
+    try:
+        if a[0] == "ask":
+            sug = "--suggest" in a[2:]
+            with diag.span("ask") as sp:
+                r = ask_user(a[1], suggest=sug, **opt)
+                sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
+            print(json.dumps(r))
+            return
+        batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
+        text = sys.stdin.read().strip()[:200000 if batch else 4000]
+        with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
+            if not text:
+                r = {"error": "empty answer"}
+            elif batch:
+                try:
+                    r = answer_batch(a[1], (json.loads(text) or {}).get("answers"))
+                except (ValueError, AttributeError):
+                    r = {"error": "no answers to send"}
+            else:
+                r = answer(a[1], text, chat=chat, pick=pick)
+            sp["result"] = "fail" if r.get("error") else r.get("via") or "pass"
+        print(json.dumps({"name": a[1], **r}))
+    except Exception as e:
+        oops(a, e)
+        print(json.dumps({"name": a[1], "error": str(e)[:200]}))
+
+
+def _cli_log_op(a):
+    import log_view  # noqa: PLC0415
+    req = int(a[3]) if len(a) == 4 else None
+    base = {"name": a[1], **({"req": req} if req is not None else {})}
+    fn = (lambda: log_extras(a[1])) if a[0] == "logextras" else (
+        lambda: dict(zip(("text", "removed"), log_view.redact(sys.stdin.read(4 << 20), (a[1], _ws_path(a[1]) or ""))))
+    )
+    _cli_json(a, fn, base)
+
+
+def _cli_tree(a):
+    op, arg = a[1], a[2]
+    dispatch = {
+        "info": lambda: {**tree_info(arg), **tree_session(arg)},
+        "merge": lambda: tree_merge(arg, automatic=False),
+        "auto-merge": lambda: tree_merge(arg, automatic=True),
+        "ready": lambda: tree_ready(arg),
+        "signoff": lambda: tree_signoff(arg),
+        "rm": lambda: tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]),
+        "goal": lambda: tree_goal(arg, sys.stdin.read()[:2000]),
+        "diff": lambda: tree_diff(arg, sys.stdin.read(20).strip()),
+        "new": lambda: tree_new(arg, json.loads(sys.stdin.read(8193) or "{}")),
+        "attempt": lambda: tree_attempt(arg, sys.stdin.read(2048)),
+        "reset-attempts": lambda: tree_reset_attempts(arg),
+        "preview": lambda: tree_preview(arg, sys.stdin.read(4096)),
+        "feedback": lambda: feedback(arg, sys.stdin.read(FEEDBACK_MAX * 2)),
+        "hold": lambda: tree_hold(arg, sys.stdin.read(8).strip() == "on"),
+        "cfg": lambda: tree_cfg(arg, sys.stdin.read(8193)),
+    }
+    _cli_json(a, dispatch[op], {"op": op, "path": arg}, cap=300)
+
+
+_TREE_OPS = frozenset({"info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new",
+                       "diff", "attempt", "reset-attempts", "preview", "feedback", "hold"})
+
+
+def _cli_named_ws(a):
+    cmd = a[0]
+    if cmd == "page":
+        _cli_json(a, lambda: page(a[1], "--fresh" in a, **_model_opts(a)), {"name": a[1]})
+    elif cmd == "suggest":
+        _cli_json(a, lambda: suggest(a[1], **_model_opts(a)), {"name": a[1]})
+    elif cmd == "run":
+        _cli_run(a)
+    elif cmd in ("ask", "answer"):
+        _cli_ask_answer(a)
+    elif cmd == "transcript":
+        before = a[a.index("--before") + 1] if "--before" in a[:-1] else None
+        if before and not re.fullmatch(r"[\w.-]{1,200}:\d{1,9}", before):
+            sys.exit("bad --before")
+        _cli_json(a, lambda: transcript(a[1], before), {"name": a[1]})
+    else:
+        return False
+    return True
+
+
+def _cli_misc(a):
+    if a[:1] == ["park"] and len(a) == 3 and NAME_RE.match(a[1]) and a[2] in ("on", "off"):
+        _cli_json(a, lambda: park(a[1], a[2] == "on"), {"name": a[1]})
+    elif a[:1] == ["task"] and len(a) == 3 and NAME_RE.match(a[2]):
+        _cli_json(a, lambda: task(a[1], a[2], sys.stdin.read().strip()[:20 << 20]), {"op": a[1], "arg": a[2]}, cap=300)
+    elif a[:1] in (["logextras"], ["logshare"]) and len(a) in (2, 4) and NAME_RE.match(a[1]) and (len(a) == 2 or (a[2] == "--req" and a[3].isdigit())):
+        _cli_log_op(a)
+    elif a[:1] == ["turn"] and len(a) == 2 and SESSION_RE.match(a[1]):
+        _cli_json(a, lambda: turn(a[1]), {"session": a[1]})
+    elif a[:1] == ["steward"] and len(a) == 3 and a[1] in ("on", "off", "confirm", "log") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
+        _cli_json(a, lambda: steward_op(a[1], a[2]), {"op": a[1], "name": a[2]}, cap=300)
+    elif a[:1] == ["fullsend"] and len(a) == 3 and a[1] in ("on", "off") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
+        _cli_json(a, lambda: fullsend_op(a[1], a[2]), {"op": a[1], "name": a[2]}, cap=300, err_extra={"ok": False})
+    elif a[:2] == ["fullsend", "config"]:
+        try:
+            fullsend.main(a[1:])
+        except SystemExit:
+            print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E]", **fullsend.conf()}))
+    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
+        _cli_tree(a)
+    else:
+        return False
+    return True
+
+
 def main():
     a = sys.argv[1:]
     if a[:1] == ["snapshot"]:
@@ -4117,147 +3536,20 @@ def main():
         except ValueError:
             every = 10.0
         _stream(every, with_trees="--trees" in a)
-    elif a[:1] == ["page"] and len(a) > 1 and NAME_RE.match(a[1]):
-        opt = _model_opts(a)
-        try:
-            print(json.dumps(page(a[1], "--fresh" in a, **opt)))
-        except Exception as e:
-            oops(a, e)
-            print(json.dumps({"name": a[1], "error": str(e)[:200]}))
-    elif a[:1] == ["suggest"] and len(a) > 1 and NAME_RE.match(a[1]):
-        opt = _model_opts(a)
-        try:
-            print(json.dumps(suggest(a[1], **opt)))
-        except Exception as e:
-            oops(a, e)
-            print(json.dumps({"name": a[1], "error": str(e)[:200]}))
-    elif a[:1] == ["run"] and len(a) > 1 and NAME_RE.match(a[1]):
-        kind = a[a.index("--kind") + 1] if "--kind" in a[:-1] else ""
-        if kind and not re.fullmatch(r"[a-z_]{1,32}", kind):
-            sys.exit("bad --kind")
-        saved, unattended = "--saved" in a[2:], "--unattended" in a[2:]
-        prompt = "" if saved and sys.stdin.isatty() else sys.stdin.read().strip()[:8000]  # --saved: the cap is on the extra text, not the filled prompt
-        try:
-            print(json.dumps({"name": a[1], **(run(a[1], prompt, kind=kind, saved=saved, unattended=unattended) if prompt or saved else {"error": "empty prompt"})}))
-        except Exception as e:
-            oops(a, e)
-            print(json.dumps({"name": a[1], "error": str(e)[:200]}))
-    elif a[:1] in (["ask"], ["answer"]) and len(a) > 1 and NAME_RE.match(a[1]):
-        opt = _model_opts(a)
-        try:
-            if a[0] == "ask":
-                sug = "--suggest" in a[2:]
-                with diag.span("ask") as sp:
-                    r = ask_user(a[1], suggest=sug, **opt)
-                    sp["op"] = "error" if r.get("error") else "suggest" if sug else r.get("kind")
-                print(json.dumps(r))
-            else:
-                batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
-                text = sys.stdin.read().strip()[:200000 if batch else 4000]  # a cut batch is broken JSON: clean_batch caps each field
-                with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
-                    if not text:
-                        r = {"error": "empty answer"}
-                    elif batch:
-                        try:
-                            r = answer_batch(a[1], (json.loads(text) or {}).get("answers"))
-                        except (ValueError, AttributeError):
-                            r = {"error": "no answers to send"}
-                    else:
-                        r = answer(a[1], text, chat=chat, pick=pick)
-                    sp["result"] = "fail" if r.get("error") else r.get("via") or "pass"
-                print(json.dumps({"name": a[1], **r}))
-        except Exception as e:
-            oops(a, e)
-            print(json.dumps({"name": a[1], "error": str(e)[:200]}))
-    elif a[:1] == ["park"] and len(a) == 3 and NAME_RE.match(a[1]) and a[2] in ("on", "off"):
-        try:
-            print(json.dumps({"name": a[1], **park(a[1], a[2] == "on")}))
-        except Exception as e:
-            oops(a, e)
-            print(json.dumps({"name": a[1], "error": str(e)[:200]}))
-    elif a[:1] == ["task"] and len(a) == 3 and NAME_RE.match(a[2]):
-        try:
-            print(json.dumps({"op": a[1], "arg": a[2], **task(a[1], a[2], sys.stdin.read().strip()[:20 << 20])}))
-        except Exception as e:
-            oops(a, e)
-            print(json.dumps({"op": a[1], "arg": a[2], "error": str(e)[:300]}))
-    elif a[:1] == ["transcript"] and len(a) > 1 and NAME_RE.match(a[1]):
-        before = a[a.index("--before") + 1] if "--before" in a[:-1] else None
-        if before and not re.fullmatch(r"[\w.-]{1,200}:\d{1,9}", before):
-            sys.exit("bad --before")
-        try:
-            print(json.dumps({"name": a[1], **transcript(a[1], before)}))
-        except Exception as e:
-            oops(a, e)
-            print(json.dumps({"name": a[1], "error": str(e)[:200]}))
-    elif a[:1] in (["logextras"], ["logshare"]) and len(a) in (2, 4) and NAME_RE.match(a[1]) and (len(a) == 2 or a[2] == "--req" and a[3].isdigit()):
-        import log_view  # noqa: PLC0415
-
-        req = int(a[3]) if len(a) == 4 else None  # echoed: the page drops an answer to an ask it no longer has
-        try:
-            out = log_extras(a[1]) if a[0] == "logextras" else dict(zip(("text", "removed"), log_view.redact(sys.stdin.read(4 << 20), (a[1], _ws_path(a[1]) or ""))))
-        except Exception as e:
-            oops(a, e)
-            out = {"error": str(e)[:200]}
-        print(json.dumps({"name": a[1], **({"req": req} if req is not None else {}), **out}))
-    elif a[:1] == ["board"] and a[1:] in (["--all", "--json"], ["--json", "--all"]):
-        print(json.dumps(board_json()))  # another host's peers.py (#292)
-    elif a[:1] == ["board"] and a[1:] in ([], ["--all"]):
-        print(board(only=False if a[1:] == ["--all"] else None))  # --all: every workspace, past the window's scope
-    elif a[:1] == ["forge"] and (len(a) == 1 or len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1])):
-        print(forge(a[1] if len(a) == 2 else None))
     elif a[:1] == ["trees"]:
         print(json.dumps(trees_payload()))
+    elif a[:1] == ["board"] and a[1:] in (["--all", "--json"], ["--json", "--all"]):
+        print(json.dumps(board_json()))
+    elif a[:1] == ["board"] and a[1:] in ([], ["--all"]):
+        print(board(only=False if a[1:] == ["--all"] else None))
+    elif a[:1] == ["forge"] and (len(a) == 1 or (len(a) == 2 and re.fullmatch(r"[\w.-]+(/[\w.-]+)+", a[1]))):
+        print(forge(a[1] if len(a) == 2 else None))
     elif a[:1] == ["stats"] and a[1:] in ([], ["--since", "7d"], ["--since", "30d"]):
         window = a[2] if len(a) == 3 else "7d"
-        try:
-            out = stats(window)
-        except Exception as e:
-            oops(a, e)
-            out = {"window": window, "error": str(e)[:200]}
-        print(json.dumps(out))
-    elif a[:1] == ["turn"] and len(a) == 2 and SESSION_RE.match(a[1]):
-        try:
-            out = turn(a[1])
-        except Exception as e:
-            oops(a, e)
-            out = {"error": str(e)[:200]}
-        print(json.dumps({"session": a[1], **out}))
-    elif a[:1] == ["steward"] and len(a) == 3 and a[1] in ("on", "off", "confirm", "log") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
-        try:
-            out = steward_op(a[1], a[2])
-        except Exception as e:
-            oops(a, e)
-            out = {"error": str(e)[:300]}
-        print(json.dumps({"op": a[1], "name": a[2], **out}))
-    elif a[:1] == ["fullsend"] and len(a) == 3 and a[1] in ("on", "off") and (NAME_RE.match(a[2]) or ws_state.MR_REF_RE.match(a[2])):
-        try:
-            out = fullsend_op(a[1], a[2])
-        except Exception as e:
-            oops(a, e)
-            out = {"ok": False, "error": str(e)[:300]}
-        print(json.dumps({"op": a[1], "name": a[2], **out}))
-    elif a[:2] == ["fullsend", "config"]:
-        try:
-            fullsend.main(a[1:])  # its argparse: an unknown flag or a missing value is refused, never a silent rewrite
-        except SystemExit:
-            print(json.dumps({"ok": False, "error": "usage: dash.py fullsend config [--model M] [--effort E]", **fullsend.conf()}))
-    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in ("info", "rm", "goal", "cfg", "merge", "auto-merge", "ready", "signoff", "new", "diff", "attempt", "reset-attempts", "preview", "feedback", "hold") and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
-        try:
-            op, arg = a[1], a[2]
-            out = {**tree_info(arg), **tree_session(arg)} if op == "info" else tree_merge(arg, automatic=op == "auto-merge") if op in ("merge", "auto-merge") else tree_ready(arg) if op == "ready" else tree_signoff(arg) if op == "signoff" else tree_rm(arg, "--force" in a[3:], sys.stdin.read()[:2000]) if op == "rm" \
-                else tree_goal(arg, sys.stdin.read()[:2000]) if op == "goal" else tree_diff(arg, sys.stdin.read(20).strip()) if op == "diff" \
-                else tree_new(arg, json.loads(sys.stdin.read(8193) or "{}")) if op == "new" \
-                else tree_attempt(arg, sys.stdin.read(2048)) if op == "attempt" \
-                else tree_reset_attempts(arg) if op == "reset-attempts" \
-                else tree_preview(arg, sys.stdin.read(4096)) if op == "preview" \
-                else feedback(arg, sys.stdin.read(FEEDBACK_MAX * 2)) if op == "feedback" \
-                else tree_hold(arg, sys.stdin.read(8).strip() == "on") if op == "hold" else tree_cfg(arg, sys.stdin.read(8193))
-        except Exception as e:
-            oops(a, e)
-            out = {"error": str(e)[:300]}
-        print(json.dumps({"op": a[1], "path": a[2], **out}))
-    else:
+        _cli_json(a, lambda: stats(window), {"window": window})
+    elif len(a) > 1 and NAME_RE.match(a[1]) and _cli_named_ws(a):
+        return
+    elif not _cli_misc(a):
         sys.exit(__doc__)
 
 

@@ -758,168 +758,250 @@ def would_reset(c, row):
     return _situation_differs(c, row, old_situation, new_situation, goal_changed)
 
 
+_GOAL_ARCHIVE_FIELDS = ("decisions_made", "noted_decisions", "failed_approaches", "noted_risks")
+_MR_ARCHIVE_FIELDS = (
+    "decisions_made", "noted_decisions", "failed_approaches", "noted_risks", "touched_files",
+    "touched_committed", "touched_dirty", "current_hypothesis", "hypothesis_by", "hypothesis_stage",
+    "dispatches", "forks",
+)
+
+
+def _verify_scan_current(row):
+    if not row.get("_scan_id"):
+        return
+    try:
+        marker = (STATE / "scan_id").read_text().split()
+        current_inode = str((STATE / "last.json").stat().st_ino)
+    except OSError:
+        marker, current_inode = [], ""
+    if len(marker) == 2 and marker == [row["_scan_id"], current_inode]:
+        return
+    try:
+        snapshot = json.loads((STATE / "last.json").read_text())
+    except (OSError, ValueError):
+        snapshot = {}
+    if snapshot.get("scan_id") != row["_scan_id"]:
+        raise RuntimeError("scan superseded before card update")
+
+
+def _trim_archive(archive, cap=8):
+    while len(archive) > cap:
+        archive.pop(next(iter(archive)))
+
+
+def _archive_card_state(c, old_situation, old_mr, old_key, new_situation, *, goal_changed, branch_changed, mr_changed, mr_goal_changed):
+    if mr_goal_changed:
+        archive = c.setdefault("mr_goal_archive", {})
+        archive[f"{old_key}:{digest(c.get('goal_source') or '')}"] = {
+            f: copy.deepcopy(c.get(f)) for f in _GOAL_ARCHIVE_FIELDS
+        } | {"sha": c.get("sha")}
+        _trim_archive(archive)
+    if old_situation and old_mr is None and (goal_changed or branch_changed or mr_changed or new_situation[3] is not None):
+        archive = c.setdefault("goal_archive", {})
+        gkey = digest(json.dumps([c.get("forge"), c.get("project"), c.get("branch"), c.get("goal_source") or ""]))
+        archive[gkey] = {f: copy.deepcopy(c.get(f)) for f in _GOAL_ARCHIVE_FIELDS}
+        _trim_archive(archive)
+    if mr_changed:
+        archive = c.setdefault("mr_archive", {})
+        if old_situation[3] is not None:
+            archive[old_key] = {f: copy.deepcopy(c.get(f)) for f in _MR_ARCHIVE_FIELDS} | {"goal_source": c.get("goal_source")}
+            garch = c.setdefault("mr_goal_archive", {})
+            garch[f"{old_key}:{digest(c.get('goal_source') or '')}"] = {
+                f: copy.deepcopy(c.get(f)) for f in _GOAL_ARCHIVE_FIELDS
+            } | {"sha": c.get("sha")}
+            _trim_archive(garch)
+        _trim_archive(archive)
+
+
+def _restore_mr_archive(c, row, new_key, new_situation, source, sha, now, step_changed):
+    unresolved_launches = [d for d in c["dispatches"] if d.get("pending")]
+    previous = c["mr_archive"].get(new_key, {})
+    for field in _MR_ARCHIVE_FIELDS:
+        skip = field in ("dispatches", "forks") or (step_changed and field in ("current_hypothesis", "hypothesis_by", "hypothesis_stage"))
+        restored = None if skip else previous.get(field)
+        default: object = {} if field == "forks" else "" if field in ("current_hypothesis", "hypothesis_by", "hypothesis_stage") else []
+        c[field] = copy.deepcopy(restored if restored is not None else default)
+    c["dispatches"] = unresolved_launches + c["dispatches"]
+    if new_situation[3] is not None:
+        goal_previous = c.get("mr_goal_archive", {}).get(f"{new_key}:{digest(source)}")
+        if goal_previous or previous.get("goal_source") != source:
+            for field in _GOAL_ARCHIVE_FIELDS:
+                c[field] = copy.deepcopy((goal_previous or {}).get(field) or [])
+        if (goal_previous or previous).get("sha") != sha:
+            c["decisions_made"] = list(c.get("noted_decisions") or [])
+    else:
+        gkey = digest(json.dumps([row.get("forge"), row.get("project"), row.get("branch"), source]))
+        prev_free = c.get("goal_archive", {}).get(gkey, {})
+        for field in _GOAL_ARCHIVE_FIELDS:
+            c[field] = copy.deepcopy(prev_free.get(field) or [])
+        c["goal_started_at"] = now
+
+
+def _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sha, now, flags):
+    c["stale_pings"] = merge(c.get("stale_pings", []), [v["ping_key"] for v in c["forks"].values() if v.get("ping_key")])[:40]
+    if flags["step"] or flags["goal"] or flags["branch"] or flags["mr"]:
+        c["handoff_epoch"] = uuid.uuid4().hex
+        c["dispatches"] = [
+            d for d in c["dispatches"]
+            if d.get("pending") or (sha and not flags["mr"] and not flags["goal"] and d.get("sig") == f"rereview@{sha}")
+        ]
+        c["current_hypothesis"] = ""
+        c.pop("hypothesis_by", None)
+        c.pop("hypothesis_stage", None)
+    c["forks"] = {}
+    if old_situation and len(old_situation) > 4 and old_situation[4] != new_situation[4]:
+        c["decisions_made"] = list(c.get("noted_decisions") or [])
+    if flags["mr"]:
+        _restore_mr_archive(c, row, new_key, new_situation, source, sha, now, flags["step"])
+    elif flags["freeform"]:
+        gkey = digest(json.dumps([row.get("forge"), row.get("project"), row.get("branch"), source]))
+        prev_free = c["goal_archive"].get(gkey, {})
+        for field in _GOAL_ARCHIVE_FIELDS:
+            val = prev_free.get(field)
+            c[field] = copy.deepcopy(val if val is not None else [])
+        c["goal_started_at"] = now
+    elif flags["mr_goal"]:
+        prev_goal = c["mr_goal_archive"].get(f"{new_key}:{digest(source)}", {})
+        for field in _GOAL_ARCHIVE_FIELDS:
+            c[field] = copy.deepcopy(prev_goal.get(field) or [])
+        if prev_goal.get("sha") != sha:
+            c["decisions_made"] = list(c.get("noted_decisions") or [])
+
+
+def _sync_published_card_key(row, published_key, key):
+    if published_key == key or not row.get("_scan_id"):
+        return
+    try:
+        snapshot = json.loads((STATE / "last.json").read_text())
+        if snapshot.get("scan_id") != row["_scan_id"]:
+            return
+        changed = False
+        for published in snapshot.get("rows", []):
+            if published.get("id") == row["id"] and published.get("card") == published_key:
+                published["card"] = key
+                changed = True
+        if not changed:
+            return
+        tmp = STATE / f"last.card.{uuid.uuid4().hex}.json"
+        scan_id_tmp = STATE / f"scan_id.card.{uuid.uuid4().hex}"
+        try:
+            tmp.write_text(json.dumps(snapshot))
+            tmp.replace(STATE / "last.json")
+            scan_id_tmp.write_text(f"{row['_scan_id']} {(STATE / 'last.json').stat().st_ino}")
+            scan_id_tmp.replace(STATE / "scan_id")
+        finally:
+            tmp.unlink(missing_ok=True)
+            scan_id_tmp.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass  # the card is saved; a later scan can repair an unavailable snapshot
+
+
+def _situation_changed(c, old_situation, new_situation, mr_changed):
+    if not old_situation:
+        return False
+    changed = (
+        old_situation[0] != new_situation[0]
+        or (new_situation[1] and old_situation[1] and old_situation[1] != new_situation[1])
+        or (new_situation[2] is not None and old_situation[2] is not None and old_situation[2] != new_situation[2])
+        or mr_changed
+        or (len(old_situation) > 4 and old_situation[4] != new_situation[4])
+        or (old_situation[5] if len(old_situation) > 5 else None) != new_situation[5]
+    )
+    return bool(changed or (old_situation[6] if len(old_situation) > 6 else c.get("target_branch")) != new_situation[6])
+
+
+def _detect_card_changes(c, row, old_situation, new_situation, stage, source):
+    moved = c["last_stage"] != stage
+    step_changed = bool(moved and c["last_stage"] and c["last_stage"].split(" ")[-1].split("/")[0] != stage.split(" ")[-1].split("/")[0])
+    branch_changed = bool(c.get("branch") and c["branch"] != row.get("branch"))
+    goal_changed = bool(c["last_stage"] and c.get("goal_source", source) != source and not row.get("_goal_backfill"))
+    old_target = old_situation[6] if old_situation and len(old_situation) > 6 else c.get("target_branch")
+    new_target = new_situation[6]
+    old_key = f"{c.get('forge') or row.get('forge')}:{c.get('project')}:{old_situation[3]}:{old_target}" if old_situation and len(old_situation) > 3 else ""
+    new_key = f"{row.get('forge')}:{row.get('project')}:{new_situation[3]}:{new_target}"
+    mr_changed = bool(old_situation and len(old_situation) > 3 and (
+        old_situation[3] != new_situation[3] and (old_situation[3] is not None or goal_changed or new_key in c.get("mr_archive", {}))
+        or old_situation[3] is not None and new_situation[3] is not None and old_target != new_target
+        or c.get("project") != row.get("project")
+        or c.get("forge") and c.get("forge") != row.get("forge")
+    ))
+    old_mr = old_situation[3] if old_situation and len(old_situation) > 3 else None
+    flags = {
+        "moved": moved, "step": step_changed, "branch": branch_changed, "goal": goal_changed,
+        "mr": mr_changed, "freeform": bool((goal_changed or branch_changed) and old_mr is None and new_situation[3] is None),
+        "mr_goal": bool(goal_changed and old_mr is not None and not mr_changed),
+    }
+    return flags, old_mr, old_key, new_key, new_target
+
+
 def observe(row, contract=None, recs=None):
     """Refresh one card from a scan row. Returns (card, transition) where transition is (old stage, new stage) or None."""
-    name = row["name"]
-    published_key = row.get("card")
-    touch_key = row.get("card") or name
+    name, published_key = row["name"], row.get("card")
+    touch_key = published_key or name
     touch_prior = load(touch_key)
-    same_files_scope = (touch_prior.get("forge") == row.get("forge") and touch_prior.get("project") == row.get("project") and
-                        touch_prior.get("mr_ref") == (row.get("mr") or {}).get("ref", "") and
-                        touch_prior.get("branch") == row.get("branch") and
-                        touch_prior.get("target_branch") == (row.get("mr") or {}).get("target_branch"))
-    touch = touched(row, touch_prior["touched_files"] if same_files_scope else [],
-                    touch_prior.get("touched_dirty", []) if same_files_scope else [],
-                    touch_prior.get("touched_committed") if same_files_scope else [], with_dirty=True)
+    same_files_scope = (
+        touch_prior.get("forge") == row.get("forge") and touch_prior.get("project") == row.get("project")
+        and touch_prior.get("mr_ref") == (row.get("mr") or {}).get("ref", "")
+        and touch_prior.get("branch") == row.get("branch")
+        and touch_prior.get("target_branch") == (row.get("mr") or {}).get("target_branch")
+    )
+    touch = touched(
+        row, touch_prior["touched_files"] if same_files_scope else [],
+        touch_prior.get("touched_dirty", []) if same_files_scope else [],
+        touch_prior.get("touched_committed") if same_files_scope else [], with_dirty=True,
+    )
     with lock():
-        if row.get("_scan_id"):
-            try:
-                marker = (STATE / "scan_id").read_text().split()
-                current_inode = str((STATE / "last.json").stat().st_ino)
-            except OSError:
-                marker, current_inode = [], ""
-            current = len(marker) == 2 and marker == [row["_scan_id"], current_inode]
-        else:
-            current = True
-        if not current:
-            # A killed publisher may have replaced the snapshot but not its fast marker.
-            try:
-                snapshot = json.loads((STATE / "last.json").read_text())
-            except (OSError, ValueError):
-                snapshot = {}
-            if snapshot.get("scan_id") != row["_scan_id"]:
-                raise RuntimeError("scan superseded before card update")
-        key = keyed([row])[0]["card"]  # recheck ownership under the write lock; another observer may have claimed bare
+        _verify_scan_current(row)
+        key = keyed([row])[0]["card"]
         c, now = load(key), int(time.time())
-        touch_current = key == touch_key and c.get("touched_files") == touch_prior.get("touched_files") and \
-            c.get("touched_committed") == touch_prior.get("touched_committed") and c.get("touched_dirty") == touch_prior.get("touched_dirty")
-        touch_scope_current = (c.get("forge"), c.get("project"), c.get("mr_ref"), c.get("branch"), c.get("target_branch")) == \
-            (touch_prior.get("forge"), touch_prior.get("project"), touch_prior.get("mr_ref"), touch_prior.get("branch"), touch_prior.get("target_branch"))
+        touch_current = (
+            key == touch_key and c.get("touched_files") == touch_prior.get("touched_files")
+            and c.get("touched_committed") == touch_prior.get("touched_committed")
+            and c.get("touched_dirty") == touch_prior.get("touched_dirty")
+        )
+        touch_scope_current = (
+            c.get("forge"), c.get("project"), c.get("mr_ref"), c.get("branch"), c.get("target_branch")
+        ) == (
+            touch_prior.get("forge"), touch_prior.get("project"), touch_prior.get("mr_ref"),
+            touch_prior.get("branch"), touch_prior.get("target_branch"),
+        )
         stage, sha = stage_of(row), (row.get("mr") or {}).get("sha") or ""
         source = row.get("goal") or ""
         goal = contract if contract is not None else (c["goal_contract"] if c.get("goal_source") == source and c["goal_contract"] else source)
         failed_jobs = sorted([str(j.get("stage") or ""), str(j.get("name") or "")] for j in (row.get("mr") or {}).get("failed_jobs") or [])
-        situation_now = [row.get("next", {}).get("step"), failed_jobs, (row.get("mr") or {}).get("threads"),
-                         (row.get("mr") or {}).get("iid"), sha, (row.get("mr") or {}).get("threads_fingerprint"),
-                         (row.get("mr") or {}).get("target_branch")]
-        moved = c["last_stage"] != stage
-        step_changed = moved and c["last_stage"] and c["last_stage"].split(" ")[-1].split("/")[0] != stage.split(" ")[-1].split("/")[0]
-        branch_changed = bool(c.get("branch") and c["branch"] != row.get("branch"))
-        goal_changed = bool(c["last_stage"] and c.get("goal_source", source) != source and not row.get("_goal_backfill"))
-        # Missing job details are inconclusive; they must not erase a user's leave-it answer.
+        new_situation = [
+            row.get("next", {}).get("step"), failed_jobs, (row.get("mr") or {}).get("threads"),
+            (row.get("mr") or {}).get("iid"), sha, (row.get("mr") or {}).get("threads_fingerprint"),
+            (row.get("mr") or {}).get("target_branch"),
+        ]
         old_situation = json.loads(c.get("situation_source") or "null")
-        if old_situation and len(old_situation) > 3 and old_situation[3] is not None and not (row.get("mr") or {}).get("iid") and \
-                row.get("next", {}).get("step") == "error":
-            row["_state_reset"] = False
-            row["_mr_inconclusive"] = True
-            return c, None  # a transient missing MR is not evidence that the old request was replaced
-        new_situation = situation_now
-        old_target = old_situation[6] if old_situation and len(old_situation) > 6 else c.get("target_branch")
-        new_target = new_situation[6]
-        old_key = f"{c.get('forge') or row.get('forge')}:{c.get('project')}:{old_situation[3]}:{old_target}" if old_situation and len(old_situation) > 3 else ""
-        new_key = f"{row.get('forge')}:{row.get('project')}:{new_situation[3]}:{new_target}"
-        mr_changed = bool(old_situation and len(old_situation) > 3 and (
-            old_situation[3] != new_situation[3] and
-            (old_situation[3] is not None or goal_changed or new_key in c.get("mr_archive", {})) or
-            old_situation[3] is not None and new_situation[3] is not None and old_target != new_target or
-            c.get("project") != row.get("project") or
-            c.get("forge") and c.get("forge") != row.get("forge")))
-        old_mr = old_situation[3] if old_situation and len(old_situation) > 3 else None
-        freeform_changed = bool((goal_changed or branch_changed) and old_mr is None and new_situation[3] is None)
-        fields_for_goal = ("decisions_made", "noted_decisions", "failed_approaches", "noted_risks")
-        mr_goal_changed = bool(goal_changed and old_mr is not None and not mr_changed)
-        if mr_goal_changed:
-            archive = c.setdefault("mr_goal_archive", {})
-            archive[f"{old_key}:{digest(c.get('goal_source') or '')}"] = {field: copy.deepcopy(c.get(field)) for field in fields_for_goal} | {"sha": c.get("sha")}
-            while len(archive) > 8:
-                archive.pop(next(iter(archive)))
-        if old_situation and old_mr is None and (goal_changed or branch_changed or mr_changed or new_situation[3] is not None):
-            archive = c.setdefault("goal_archive", {})
-            archive[digest(json.dumps([c.get("forge"), c.get("project"), c.get("branch"), c.get("goal_source") or ""]))] = \
-                {field: copy.deepcopy(c.get(field)) for field in fields_for_goal}
-            while len(archive) > 8:
-                archive.pop(next(iter(archive)))
-        if mr_changed:
-            archive = c.setdefault("mr_archive", {})
-            fields = ("decisions_made", "noted_decisions", "failed_approaches", "noted_risks", "touched_files",
-                      "touched_committed", "touched_dirty", "current_hypothesis", "hypothesis_by", "hypothesis_stage",
-                      "dispatches", "forks")
-            if old_situation[3] is not None:
-                archive[old_key] = {field: copy.deepcopy(c.get(field)) for field in fields} | {"goal_source": c.get("goal_source")}
-                goal_archive = c.setdefault("mr_goal_archive", {})
-                goal_archive[f"{old_key}:{digest(c.get('goal_source') or '')}"] = {field: copy.deepcopy(c.get(field)) for field in fields_for_goal} | {"sha": c.get("sha")}
-                while len(goal_archive) > 8:
-                    goal_archive.pop(next(iter(goal_archive)))
-            while len(archive) > 8:
-                archive.pop(next(iter(archive)))
-        situation_changed = bool(old_situation and (old_situation[0] != new_situation[0] or
-            (new_situation[1] and old_situation[1] and old_situation[1] != new_situation[1]) or
-            (new_situation[2] is not None and old_situation[2] is not None and old_situation[2] != new_situation[2]) or
-            mr_changed or
-            len(old_situation) > 4 and old_situation[4] != new_situation[4] or
-            (old_situation[5] if len(old_situation) > 5 else None) != new_situation[5]))
-        situation_changed = situation_changed or bool(old_situation and
-            (old_situation[6] if len(old_situation) > 6 else c.get("target_branch")) != new_situation[6])
-        if old_situation and old_situation[0] == new_situation[0] and not mr_changed:
+        if old_situation and len(old_situation) > 3 and old_situation[3] is not None and not (row.get("mr") or {}).get("iid") and row.get("next", {}).get("step") == "error":
+            row["_state_reset"], row["_mr_inconclusive"] = False, True
+            return c, None
+        flags, old_mr, old_key, new_key, new_target = _detect_card_changes(c, row, old_situation, new_situation, stage, source)
+        _archive_card_state(
+            c, old_situation, old_mr, old_key, new_situation,
+            goal_changed=flags["goal"], branch_changed=flags["branch"], mr_changed=flags["mr"], mr_goal_changed=flags["mr_goal"],
+        )
+        sit_changed = _situation_changed(c, old_situation, new_situation, flags["mr"])
+        if old_situation and old_situation[0] == new_situation[0] and not flags["mr"]:
             if not new_situation[1]:
                 new_situation[1] = old_situation[1]
             if new_situation[2] is None:
                 new_situation[2] = old_situation[2]
-        situation = json.dumps(new_situation)
-        row["_state_reset"] = bool(step_changed or goal_changed or branch_changed or situation_changed)
-        row["_goal_changed"] = goal_changed
+        row["_state_reset"] = bool(flags["step"] or flags["goal"] or flags["branch"] or sit_changed)
+        row["_goal_changed"] = flags["goal"]
         if row["_state_reset"]:
-            c["stale_pings"] = merge(c.get("stale_pings", []), [v["ping_key"] for v in c["forks"].values() if v.get("ping_key")])[:40]
-            if step_changed or goal_changed or branch_changed or mr_changed:
-                c["handoff_epoch"] = uuid.uuid4().hex
-            if step_changed or goal_changed or branch_changed or mr_changed:
-                c["dispatches"] = [d for d in c["dispatches"] if d.get("pending") or (sha and not mr_changed and not goal_changed and d.get("sig") == f"rereview@{sha}")]
-                c["current_hypothesis"] = ""
-                c.pop("hypothesis_by", None)
-                c.pop("hypothesis_stage", None)
-            c["forks"] = {}
-            if old_situation and len(old_situation) > 4 and old_situation[4] != new_situation[4]:
-                c["decisions_made"] = list(c.get("noted_decisions") or [])
-            if mr_changed:
-                unresolved_launches = [d for d in c["dispatches"] if d.get("pending")]
-                previous = c["mr_archive"].get(new_key, {})
-                for field in fields:
-                    restored = previous.get(field) if not (field in ("dispatches", "forks") or step_changed and field in ("current_hypothesis", "hypothesis_by", "hypothesis_stage")) else None
-                    c[field] = copy.deepcopy(restored if restored is not None else {} if field == "forks" else "" if field in ("current_hypothesis", "hypothesis_by", "hypothesis_stage") else [])
-                c["dispatches"] = unresolved_launches + c["dispatches"]
-                if new_situation[3] is not None:
-                    goal_previous = c.get("mr_goal_archive", {}).get(f"{new_key}:{digest(source)}")
-                    if goal_previous or previous.get("goal_source") != source:
-                        for field in fields_for_goal:
-                            c[field] = copy.deepcopy((goal_previous or {}).get(field) or [])
-                    if (goal_previous or previous).get("sha") != sha:
-                        c["decisions_made"] = list(c.get("noted_decisions") or [])
-                if new_situation[3] is None:
-                    previous = c.get("goal_archive", {}).get(digest(json.dumps([row.get("forge"), row.get("project"), row.get("branch"), source])), {})
-                    for field in fields_for_goal:
-                        c[field] = copy.deepcopy(previous.get(field) or [])
-                    c["goal_started_at"] = now
-            elif freeform_changed:
-                previous = c["goal_archive"].get(digest(json.dumps([row.get("forge"), row.get("project"), row.get("branch"), source])), {})
-                for field in fields_for_goal:
-                    value = previous.get(field)
-                    c[field] = copy.deepcopy(value if value is not None else [])
-                c["goal_started_at"] = now  # archive carries A's answers; B's later answers must not be reimported
-            elif mr_goal_changed:
-                previous = c["mr_goal_archive"].get(f"{new_key}:{digest(source)}", {})
-                for field in fields_for_goal:
-                    c[field] = copy.deepcopy(previous.get(field) or [])
-                if previous.get("sha") != sha:
-                    c["decisions_made"] = list(c.get("noted_decisions") or [])
+            _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sha, now, flags)
         assignment_goal = c.get("assignment_goal_source", c.get("goal_source") or "")
         c.update(id=row.get("id"), display_name=name, project=row.get("project"), forge=row.get("forge"), branch=row.get("branch"),
                  mr_ref=(row.get("mr") or {}).get("ref") or "", target_branch=(row.get("mr") or {}).get("target_branch"),
-                 goal_contract=goal, goal_source=source, situation_source=situation)
+                 goal_contract=goal, goal_source=source, situation_source=json.dumps(new_situation))
         c["assignment_goal_source"] = assignment_goal if row.get("_goal_backfill") and touch_prior.get("id") else source
         _observe_steward(c, row, old_mr, new_situation[3], sha, new_target or "")
-        if moved:
+        if flags["moved"]:
             prev_stage = c["last_stage"]
-            if step_changed:
+            if flags["step"]:
                 emit_step_move(row, c["transitions"], prev_stage, stage, now)
             entered = (c["transitions"] or [{}])[0].get("ts")
             c["transitions"] = [{"ts": now, "from": prev_stage, "to": stage}] + c["transitions"]
@@ -932,48 +1014,26 @@ def observe(row, contract=None, recs=None):
         elif touch is None and not same_files_scope and touch_current and touch_scope_current:
             c["touched_files"], c["touched_committed"], c["touched_dirty"] = [], [], []
         c["sha"] = sha
-        if isinstance(row.get("overlaps"), list):  # conflict_radar's sibling overlaps; a scan without the radar keeps the last
+        if isinstance(row.get("overlaps"), list):
             c["overlaps"] = row["overlaps"]
-        elif branch_changed or mr_changed:
+        elif flags["branch"] or flags["mr"]:
             c["overlaps"] = []
-        last = (row.get("agent") or {}).get("last") or ""
-        last = " ".join(last.split())[-600:]
+        last = " ".join(((row.get("agent") or {}).get("last") or "").split())[-600:]
         if last and last != c.get("last_agent_message") and not (c.get("hypothesis_by") == "note" and c.get("hypothesis_stage") == stage):
             c.update(current_hypothesis=last, hypothesis_by="agent")
         c["last_agent_message"] = last
         c["derived_risks"] = risks(row)
         c["open_risks"] = merge(c["derived_risks"], c["noted_risks"])
-        ours = c["decisions_made"]  # preserve answers already attached to this worktree's card during migration
-        c["decisions_made"] = merge(answered(decision_records() if recs is None else recs, row,
-                                               c.get("goal_started_at", 0) if not (row.get("mr") or {}).get("iid") else 0,
-                                               not bool(c.get("goal_archive") or c.get("mr_goal_archive"))),
-                                    ours, c.get("noted_decisions", []))
+        ours = c["decisions_made"]
+        c["decisions_made"] = merge(
+            answered(decision_records() if recs is None else recs, row,
+                     c.get("goal_started_at", 0) if not (row.get("mr") or {}).get("iid") else 0,
+                     not bool(c.get("goal_archive") or c.get("mr_goal_archive"))),
+            ours, c.get("noted_decisions", []),
+        )
         save(c)
-        if published_key != key and row.get("_scan_id"):
-            # A prior observer may have claimed the bare key after this scan chose it.
-            # Keep the published card pointer in sync with the ownership recheck.
-            try:
-                snapshot = json.loads((STATE / "last.json").read_text())
-                if snapshot.get("scan_id") == row["_scan_id"]:
-                    changed = False
-                    for published in snapshot.get("rows", []):
-                        if published.get("id") == row["id"] and published.get("card") == published_key:
-                            published["card"] = key
-                            changed = True
-                    if changed:
-                        tmp = STATE / f"last.card.{uuid.uuid4().hex}.json"
-                        marker = STATE / f"scan_id.card.{uuid.uuid4().hex}"
-                        try:
-                            tmp.write_text(json.dumps(snapshot))
-                            tmp.replace(STATE / "last.json")
-                            marker.write_text(f"{row['_scan_id']} {(STATE / 'last.json').stat().st_ino}")
-                            marker.replace(STATE / "scan_id")
-                        finally:
-                            tmp.unlink(missing_ok=True)
-                            marker.unlink(missing_ok=True)
-            except (OSError, ValueError):
-                pass  # the card is saved; a later scan can repair an unavailable snapshot
-        return c, (c["transitions"][0]["from"], stage) if moved else None
+        _sync_published_card_key(row, published_key, key)
+        return c, (c["transitions"][0]["from"], stage) if flags["moved"] else None
 
 
 def brief(c):

@@ -16,7 +16,7 @@ Every command streams JSON lines (events, see Norm) for the Greenlight app:
                                      # itself first (--always: and keeps its Always-allow rules), a rule one rides on --allowedTools
   chat.py allow [list] | allow rm <rule>      # the Always-allow rules every window's Chief runs with (chief_perms)
 """
-import contextlib, fcntl, glob, hashlib, io, json, math, os, random, re, signal, subprocess, sys, threading, time, uuid
+import contextlib, fcntl, glob, hashlib, io, json, math, os, re, signal, subprocess, sys, threading, time, uuid
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -392,7 +392,7 @@ def window_allow(board):
                 lines_by_name.setdefault(name, []).append(line)
         with open(os.path.join(os.environ.get("GREENLIGHT_HOME") or os.path.expanduser("~/.greenlight"), "last.json")) as fh:
             rows = json.load(fh)["rows"]
-        selected = []
+        matched = []
         for r in rows:
             if r["name"] not in lines_by_name:
                 continue
@@ -403,12 +403,12 @@ def window_allow(board):
                         for shown_ref in refs for line in lines_by_name[r["name"]])
             if exact or any(line.startswith(f"- {r['name']} ({shown_ref}, {r['project']}): ")
                             for shown_ref in refs for line in lines_by_name[r["name"]]):
-                selected.append((r, exact))
+                matched.append((r, exact))
         counts: dict = {}
-        for r, _ in selected:
+        for r, _ in matched:
             ident = (r["name"], r["project"], (r.get("mr") or {}).get("ref"))
             counts[ident] = counts.get(ident, 0) + 1
-        selected = [r for r, exact in selected if exact or counts[(r["name"], r["project"], (r.get("mr") or {}).get("ref"))] == 1]
+        selected = [r for r, exact in matched if exact or counts[(r["name"], r["project"], (r.get("mr") or {}).get("ref"))] == 1]
         return {r["card"]: (r.get("forge") or "", r.get("project") or "", (r.get("mr") or {}).get("ref") or "",
                            (r.get("mr") or {}).get("sha") or "", r.get("goal") or "",
                            (r.get("mr") or {}).get("target_branch") or "", r.get("id") or "", r.get("branch") or "",
@@ -526,7 +526,9 @@ def board_note(query="", key="", seen=None, snapshot=None):
     current_keys = {l for l in full.splitlines() if board_name(l)}
     removed = [k for k in seen["lines"] if k not in current_keys]
     # A changed status line is an update to the same workspace, not a removal.
-    prefix = lambda line: (m[1] if (m := re.match(r"(- .+? \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ", line)) else line)
+    def prefix(line):
+        m = re.match(r"(- .+? \((?:\[[#!]\d+\]\(.+?\)|[#!]\d+|no MR), .+?\)): ", line)
+        return m[1] if m else line
     old_by_prefix: dict = {}
     new_by_prefix: dict = {}
     for line in removed:
@@ -576,17 +578,31 @@ WRAP = "USER MESSAGE (reply to this): "
 ANSWER, ASKED = "\n(answer) ", "\n(asked) "  # greenlight's (not imported: its import reads config and may call the forge)
 RETRY_PREFIX = "Your previous reply ignored the user's message. Answer it now: "
 # What the status says while the model thinks: one picked per stretch of thinking, held until something else shows.
-# Playful, never a claim about real work (no "Searching", "Merging", "Testing"), short enough for the narrow popover.
-THINKING = (
-    "Doodling…", "Scribbling…", "Sketching…", "Tinkering…", "Whittling…", "Knitting…", "Mulling…", "Musing…",
-    "Pondering…", "Ruminating…", "Chewing on it…", "Stewing…", "Marinating…", "Daydreaming…", "Woolgathering…",
-    "Simmering…", "Steeping…", "Brewing…", "Kneading…", "Whisking…", "Stirring the pot…", "Sprouting…",
-    "Blossoming…", "Cloud-watching…", "Stargazing…", "Twiddling…", "Fidgeting…", "Humming…", "Whistling…",
-    "Tapping toes…", "Wiggling…", "Juggling…", "Bamboozling…", "Galumphing…", "Lollygagging…", "Dillydallying…",
-    "Zigzagging…", "Puzzling…", "Jigsawing…", "Untangling…", "Connecting dots…", "Hopscotching…", "Twinkling…",
-    "Shimmering…", "Orbiting…", "Moonwalking…", "Yellow-lighting…", "Mug-warming…", "Blanket-forting…", "Purring…",
+from chat_norm import (
+    AGENT_SUBS as AGENT_SUBS,
+    GEMINI_TOOLS as GEMINI_TOOLS,
+    NOUN_VERB as NOUN_VERB,
+    RUNNER_VALUED as RUNNER_VALUED,
+    RUNNERS as RUNNERS,
+    SHELLS as SHELLS,
+    SUBCOMMANDS as SUBCOMMANDS,
+    THINK_STATUS as THINK_STATUS,
+    THINKING as THINKING,
+    VALUED as VALUED,
+    WRAPPER_VERBS as WRAPPER_VERBS,
+    Norm as Norm,
+    _extract_sub as _extract_sub,
+    _strip_runners as _strip_runners,
+    call as call,
+    clip as clip,
+    cmd_title as cmd_title,
+    codex_base as codex_base,
+    codex_usage as codex_usage,
+    full_input as full_input,
+    short as short,
+    step_title as step_title,
 )
-THINK_STATUS = {"Thinking", "Reasoning"}  # claude/pi/opencode thinking, codex's reasoning item
+
 IGNORED = re.compile(r"^\s*(no response requested\.?)?\s*$", re.I)  # empty, or the model answering only a notification
 
 
@@ -609,553 +625,6 @@ def tokens(norm):
     out = num(norm.tout) or num(norm.out) + num(norm.msg_out)
     return {"in_tokens": num(norm.tin) or None, "out_tokens": out or None, "cost_cents": num(norm.cost) * 100 or None}
 
-
-def short(s, n=160):
-    s = " ".join(str(s).split())
-    return s if len(s) <= n else s[: n - 1] + "…"
-
-
-# Gemini CLI's built-in tools as the Claude Code names step_title and call know (same file_path/command/pattern params)
-GEMINI_TOOLS = {"run_shell_command": "Bash", "read_file": "Read", "read_many_files": "Read", "write_file": "Write", "replace": "Edit",
-                "glob": "Glob", "grep_search": "Grep", "web_fetch": "WebFetch", "google_web_search": "WebSearch", "invoke_agent": "Agent"}
-
-
-RUNNERS = {"python", "python3", "node", "uv", "npx", "env", "sudo", "time", "nice", "nohup", "exec", "timeout", "command"}  # name what they run
-SHELLS = {"sh", "bash", "zsh"}
-SUBCOMMANDS = {"gh", "glab", "git", "orca", "tmux", "docker", "kubectl", "npm", "make", "codex", "claude", "agy"}  # their subcommands name them
-NOUN_VERB = {"gh", "glab", "orca"}  # two words: gh pr list
-WRAPPER_VERBS = {"run", "compose", "stash", "worktree", "remote"}  # …and after these: npm run build, git stash pop (not exec: a prompt)
-VALUED = {"-C", "-L", "-S", "-R", "-t", "-F", "-n", "--repo", "--namespace", "--prefix"}  # a subcommand tool's flags that take the next word
-AGENT_SUBS = {"exec", "review", "mcp", "resume", "login", "apply", "doctor", "update", "config", "plugin", "plugins", "models", "agent", "agents", "changelog", "acp"}  # claude/codex/agy: else a word is the prompt
-RUNNER_VALUED = {"sudo": {"-u", "-g", "-C", "-h", "-p"}, "env": {"-u", "-C", "-S"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
-                 "nice": {"-n"}, "uv": {"--with", "--python", "--from", "-p", "--project", "--directory"}, "npx": {"-p", "--package"}}
-
-
-def _strip_runners(w):
-    while len(w) > 1 and os.path.basename(w[0]) in RUNNERS:
-        if w[1] in ("-c", "-e", "-"):  # python3 -c '…' or a heredoc: inline code, the interpreter is the name
-            return w[:1]
-        i, valued = 1, RUNNER_VALUED.get(os.path.basename(w[0]), ())
-        while i < len(w) and (w[i].startswith("-") or w[i] == "run" or re.match(r"^\d+[smh]?$", w[i])):
-            if w[i] == "-m" and i + 1 < len(w):  # python -m pytest: the module
-                i += 1
-                break
-            i += 2 if w[i] in valued else 1
-        w = w[i:] or w[:1]  # all flags (sudo -E): the runner is the name
-    return w
-
-
-def _extract_sub(prog, w):
-    sub: list[str] = []
-    if not (prog in SUBCOMMANDS or re.search(r"\.(py|sh|js|cjs|mjs)$", prog)):
-        return sub
-    i = 1
-    while i < len(w) and len(sub) < (2 if prog in NOUN_VERB or sub[:1] and sub[0] in WRAPPER_VERBS else 1):
-        if w[i].startswith("-"):
-            if sub and not (prog in NOUN_VERB and w[i] in VALUED):  # flags after the subcommand: its arguments, kept out
-                break
-            i += 2 if w[i] in VALUED else 1  # git -C /w status, gh pr --repo a/b list: flags before the words
-            continue
-        if not re.match(r"^[a-z][a-z0-9_-]*$", w[i]):
-            break
-        sub.append(w[i])
-        i += 1
-    return sub
-
-
-def cmd_title(cmd, _depth=0):
-    """A shell command as what it ran, not "Ran a shell command": the first real program (the script, for an interpreter), with
-    its subcommand (`cd x && python3 /a/greenlight.py scan | tail` → "Ran greenlight.py scan", `gh pr list -R a/b` → "Ran gh pr
-    list"). Arguments stay out: the step's detail has the whole command. The generic line when nothing's left (echo, cd)."""
-    cmd = str(cmd or "")
-    masked = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: "x" * len(m.group()), cmd)  # separators inside quotes don't split
-    cuts = [0] + [x for m in re.finditer(r"&&|\|\||;|\||\n", masked) for x in m.span()] + [len(cmd)]
-    for seg, bare in ((cmd[cuts[i]:cuts[i + 1]], masked[cuts[i]:cuts[i + 1]]) for i in range(0, len(cuts), 2)):
-        w = [x.strip("'\"()") for x in seg.split()]
-        w = [x for x in w if x and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=|^\d?[<>]", x)]  # env assignments, redirections
-        while w and w[0] in ("do", "then", "else", "!"):
-            w = w[1:]
-        if not w or w[0] in ("cd", "export", "set", "source", ".", "true", ":", "echo", "printf", "sleep", "[", "test", "if", "fi",
-                             "done", "for", "while", "until", "case", "esac", "EOF") or w[:2] in (["command", "-v"], ["command", "-V"]):
-            continue  # nothing ran (command -v only looks a program up)
-        if _depth < 8 and os.path.basename(w[0]) in SHELLS and len(w) > 2 and w[1] in ("-c", "-lc"):
-            return cmd_title(" ".join(w[2:]), _depth + 1)
-        w = _strip_runners(w)
-        prog = os.path.basename(w[0])
-        if prog in ("claude", "codex", "agy"):  # a subcommand only right after it, unquoted: any other word is the prompt
-            m = re.search(r"(?:^|[\s/])" + prog + r"\s+(" + "|".join(sorted(AGENT_SUBS)) + r")(?=\s|$)", bare)  # quotes blanked
-            return "Ran " + prog + (" " + m.group(1) if m else "")
-        return short(" ".join(["Ran", prog] + _extract_sub(prog, w)), 60)
-    return "Ran a shell command"
-
-
-def step_title(name, inp):
-    """A tool call as the one-line step the activity list shows: (title, detail)."""
-    p = inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or ""
-    if name in ("Bash", "bash"):
-        return inp.get("description") or cmd_title(inp.get("command", "")), inp.get("command", "")
-    if name.lower() in ("todowrite", "update_plan"):
-        return "Updated the plan", ""
-    if name == "ToolSearch":
-        return "Looked up tools", inp.get("query", "")
-    if name == "Read":
-        return f"Read {os.path.basename(p)}", p
-    if name in ("Edit", "Write", "NotebookEdit"):
-        return f"Edited {os.path.basename(p)}", p
-    if name == "Skill":
-        return "Loaded skill", inp.get("skill", "")
-    if name in ("Task", "Agent"):
-        return "Started an agent", inp.get("description", "")
-    if name in ("Grep", "Glob"):
-        return "Searched files", inp.get("pattern", "")
-    if name in ("WebFetch", "WebSearch"):
-        return "Searched the web" if name == "WebSearch" else "Fetched a page", inp.get("query") or inp.get("url", "")
-    first = next((v for v in inp.values() if isinstance(v, str)), "")
-    return name.split("__")[-1].replace("_", " "), first
-
-
-def clip(s, n=4000, tail=False):
-    """Verbose activity's text: newlines kept, capped to the head (an input) or the tail (an output, where errors land)."""
-    s = str(s or "").strip("\n")
-    if len(s) <= n:
-        return s
-    return "…" + s[-(n - 1):] if tail else s[: n - 1] + "…"
-
-
-def full_input(name, inp):
-    """A tool call's whole input for verbose activity: a shell command as is, anything else as its JSON."""
-    if name in ("Bash", "bash") and isinstance(inp.get("command"), str):
-        return clip(inp["command"])
-    return clip(json.dumps(inp, ensure_ascii=False)) if inp else ""
-
-
-def call(name, inp):
-    """A tool call the way Claude Code prints it: Bash(git status), Read(scripts/chat.py)."""
-    a = inp.get("command") or inp.get("file_path") or inp.get("path") or inp.get("pattern") or inp.get("query") \
-        or inp.get("url") or inp.get("skill") or inp.get("description") or next((v for v in inp.values() if isinstance(v, str)), "")
-    return f"{name.split('__')[-1]}({short(a, 100)})"
-
-
-def codex_base(thread):
-    """The thread's (input, output) token totals so far, from its rollout's last token_count; None if unread."""
-    try:
-        f = max(glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl")), key=os.path.getmtime)
-        with open(f, "rb") as fh:
-            fh.seek(max(0, os.path.getsize(f) - (1 << 20)))
-            for line in reversed(fh.read().splitlines()):
-                if b'"token_count"' in line:
-                    with contextlib.suppress(ValueError):
-                        t = ((json.loads(line).get("payload") or {}).get("info") or {}).get("total_token_usage") or {}
-                        if isinstance(t.get("input_tokens"), int):
-                            return t["input_tokens"], t.get("output_tokens") or 0
-    except (OSError, ValueError, AttributeError, TypeError):
-        pass
-    return None
-
-
-def codex_usage(thread, total=None):
-    """(context, window) from the thread's rollout log, else (None, None).
-    total: turn.completed's input_tokens. The token_count must be this turn's (its running total equals it), not one still in Codex's write queue.
-    `codex exec --json`'s turn.completed carries the thread's cumulative input, not the context; the rollout's last
-    token_count has the latest request's (last_token_usage, what Codex's own footer uses) and the usable window.
-    ponytail: the rollout is Codex's internal format; anything unexpected falls back to tokens-only, never a wrong %."""
-    if not thread:
-        return None, None
-    try:
-        f = max(glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", f"rollout-*-{glob.escape(thread)}.jsonl")), key=os.path.getmtime)
-        with open(f, "rb") as fh:
-            fh.seek(max(0, os.path.getsize(f) - (1 << 20)))  # the last MB: its last token_count
-            lines = fh.read().splitlines()
-        for line in reversed(lines):
-            if b'"token_count"' not in line:
-                continue
-            try:
-                p = json.loads(line).get("payload") or {}
-            except ValueError:
-                continue  # the tail's cut first line
-            info = p.get("info") if p.get("type") == "token_count" else None
-            if info and (info.get("last_token_usage") or {}).get("total_tokens"):
-                if total is not None and (info.get("total_token_usage") or {}).get("input_tokens") != total:
-                    return None, None  # the previous turn's: this one's isn't on disk yet
-                w = info.get("model_context_window")
-                return info["last_token_usage"]["total_tokens"], w if isinstance(w, int) and w > 0 else None
-    except (OSError, ValueError, AttributeError, TypeError):
-        pass
-    return None, None
-
-
-class Norm:
-    """Each harness's JSON lines → the app's events."""
-
-    def __init__(self, verbose=False):
-        self.verbose = verbose  # chat.py send --verbose: whole inputs/outputs on steps, and think events
-        self.msg_t = None  # current API message start, for tok/s
-        self.chars = 0
-        self.out, self.msg_out = 0, 0  # output tokens: finished messages, the current one
-        self.last_tps = 0.0
-        self.context = 0
-        self.window = None
-        self.tin = self.tout = 0  # the turn's tokens, summed over its requests: for diag's chat_turn and automation
-        self.cost = None  # the turn's USD, from the harnesses that report one (Claude)
-        self.base = (0, 0)  # codex: the thread's (in, out) totals before this turn, as its usage is the thread's running total; None: unknown
-        self.thread = None  # codex's thread id, for its rollout log
-        self.text = ""  # last text block, the fallback reply
-        self.reply = None  # what the turn ended on, when it ended well: a question if it closes with an Options line
-        self.cmds = {}  # Bash tool_use id → command, so a background shell can be found and stopped
-        self.shells = {}  # task_id → {id, title, cmd, started}
-        self.running = []  # (id, title) of steps started and not yet done, oldest first
-        self.musing = None  # the phrase for the current stretch of thinking; None once anything else shows
-        self.mused = None  # the last one, so the next stretch picks a different phrase
-        self.plan_t0 = self.plan_last = None  # the plan's first sight, and when an item last got done (this run's evidence of pace)
-        self.plan_k = self.plan_base = self.plan_obs = 0  # items done now, done when first seen (untimed), updates that finished some
-        self.plan_keys = None  # its items, so a replaced list starts its pace over
-        self.gem_open = False  # gemini: an assistant reply block is streaming (its deltas append to self.text)
-        self.denials: list = []  # claude result.permission_denials; persisted atomically under scope_lock on turn commit
-
-    def more(self, e, **kw):
-        """Verbose only: add the non-empty extras to an event; the concise stream stays byte-for-byte what it was."""
-        if self.verbose:
-            e.update({k: v for k, v in kw.items() if v})
-        return e
-
-    def plan(self, items):
-        """The agent's own task list (TodoWrite, codex's todo_list), as (item, status, label now) → a plan event: done of total,
-        the item on now, and a time left only from this run's pace: items seen getting done since the plan appeared, over two
-        or more updates (one update ticking off a batch is one observation), counted down from the last one to now."""
-        n, k, t, keys = len(items), sum(1 for _, st, _ in items if st == "completed"), time.time(), [x for x, _, _ in items]
-        if self.plan_t0 is None or k < self.plan_k or keys != self.plan_keys:  # a new plan, or one rewritten: its pace starts over
-            self.plan_t0, self.plan_base, self.plan_last, self.plan_obs, self.plan_keys = t, k, None, 0, keys
-        elif k > self.plan_k:
-            self.plan_last, self.plan_obs = t, self.plan_obs + 1
-        self.plan_k = k
-        on = next((now or x for x, st, now in items if st == "in_progress"), None) or next((x for x, st, _ in items if st != "completed"), "")
-        eta = None
-        if self.plan_obs >= 2 and k < n:
-            eta = round((self.plan_last - self.plan_t0) / (k - self.plan_base) * (n - k) - (t - self.plan_last))
-            eta = eta if eta > 0 else None  # run past its pace: no estimate
-        return [{"e": "plan", "done": k, "total": n, "title": short(on, 80), "eta": eta}]
-
-    def todos(self, todos):
-        """TodoWrite's (claude, opencode) todos: the active one by its present-tense form."""
-        return self.plan([(x.get("content") or "", x.get("status", ""), x.get("activeForm")) for x in todos or []
-                          if isinstance(x, dict) and x.get("status") != "cancelled"])  # opencode's: dropped work isn't left to do
-
-    def think(self, s):
-        return [{"e": "think", "delta": s}] if self.verbose and s else []
-
-    def phrase(self, evs):
-        """Show thinking as one playful phrase per stretch: the same phrase while it lasts, a fresh one the next time."""
-        for e in evs:
-            if e["e"] == "status" and e["text"] in THINK_STATUS:
-                if self.musing is None:
-                    self.musing = random.choice([p for p in THINKING if p != self.mused])
-                    self.mused = self.musing
-                e["text"], e["thinking"] = self.musing, True  # the app's byline says what it's really doing, not the phrase
-            elif e["e"] in ("status", "step", "text", "text_reset", "done"):  # the status moved on (usage and bg don't show)
-                self.musing = None
-        return evs
-
-    def track(self, evs):
-        """Keep the status on what's happening now: a step's title only while it runs, then what comes next.
-        The app shows a step's title until another status arrives, so without this it stuck after the step ended."""
-        out = []
-        for e in evs:
-            out.append(e)
-            if e["e"] == "step":
-                self.running.append((e["id"], e["title"]))
-            elif e["e"] == "step_done":
-                self.running = [s for s in self.running if s[0] != e["id"]]
-                out.append({"e": "status", "text": self.running[-1][1] if self.running else "Thinking"})  # parallel steps: the newest still going
-            elif e["e"] == "text_reset":
-                out.append({"e": "status", "text": "Writing a reply"})
-            elif e["e"] == "done":
-                self.running = []
-        return out
-
-    @staticmethod
-    def whole(text):
-        """A whole message (codex, opencode) as text events. whole=True: voice mode doesn't speak it as it comes, since it can't tell a
-        progress note ("I'll check the board.") from the reply yet; at done it speaks the reply, the message the turn ended on.
-        It used to speak every note, then the reply, which restates them: the user heard the same phrase two or three times."""
-        return [{"e": "text_reset"}, {"e": "text", "delta": text, "whole": True}]
-
-    def usage(self, u):
-        if not isinstance(u, dict):
-            return 0
-        return (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
-
-    def claude(self, d):
-        t, out = d.get("type"), []
-        if t == "system" and d.get("subtype") == "status" and d.get("status"):
-            out.append({"e": "status", "text": str(d["status"]).capitalize()})
-        elif t == "system" and d.get("subtype") == "task_started" and d.get("is_backgrounded") and d.get("task_id"):
-            self.shells[d["task_id"]] = {"id": d["task_id"], "title": d.get("description") or "Background shell",
-                                         "cmd": self.cmds.get(d.get("tool_use_id"), ""), "started": time.time()}
-            out.append({"e": "bg", "shells": list(self.shells.values())})
-        elif t == "system" and d.get("subtype") == "background_tasks_changed":
-            live = {x["task_id"] for x in (d.get("tasks") or []) if isinstance(x, dict) and "task_id" in x}
-            self.shells = {k: v for k, v in self.shells.items() if k in live}
-            out.append({"e": "bg", "shells": list(self.shells.values())})
-        elif t == "system" and d.get("subtype") == "compact_boundary":
-            self.context = (d.get("compact_metadata") or {}).get("post_tokens") or 0
-            out.append({"e": "usage", "context": self.context})
-        elif t == "stream_event" and isinstance(d.get("event"), dict):
-            ev = d["event"]
-            if ev.get("type") == "message_start":
-                self.msg_t, self.chars = time.time(), 0
-                self.out, self.msg_out = self.out + self.msg_out, 0
-                self.context = self.usage((ev.get("message") or {}).get("usage")) or self.context
-                out.append({"e": "usage", "context": self.context})
-            elif ev.get("type") == "content_block_start" and (ev.get("content_block") or {}).get("type") == "text":
-                out.append({"e": "text_reset"})
-            elif ev.get("type") == "content_block_delta" and isinstance(ev.get("delta"), dict):
-                dl = ev["delta"]
-                s = dl.get("text") or dl.get("thinking") or dl.get("partial_json") or ""
-                self.chars += len(s)
-                if dl.get("type") == "text_delta":
-                    out.append({"e": "text", "delta": s})
-                elif dl.get("type") == "thinking_delta":
-                    out.append({"e": "status", "text": "Thinking"})
-                    out += self.think(s)
-                if self.msg_t and time.time() - self.last_tps > 0.5:  # live estimate, ~4 chars a token
-                    self.last_tps = time.time()
-                    out.append({"e": "usage", "tps": round(self.chars / 4 / max(time.time() - self.msg_t, 0.2), 1),
-                                "out": self.out + max(self.msg_out, self.chars // 4)})
-            elif ev.get("type") == "message_delta" and self.msg_t:
-                n = self.msg_out = (ev.get("usage") or {}).get("output_tokens") or 0
-                out.append({"e": "usage", "tps": round(n / max(time.time() - self.msg_t, 0.2), 1), "out": self.out + n})
-        elif t == "assistant":
-            for c in (d.get("message") or {}).get("content") or []:
-                if not isinstance(c, dict):
-                    continue
-                if c.get("type") == "tool_use":
-                    raw_inp = c.get("input")
-                    inp: dict = raw_inp if isinstance(raw_inp, dict) else {}
-                    cid, cname = c.get("id") or "", c.get("name") or "tool"
-                    self.cmds[cid] = inp.get("command") or ""
-                    title, detail = step_title(cname, inp)
-                    out.append(self.more({"e": "step", "id": cid, "title": short(title, 80), "detail": short(detail), "call": call(cname, inp)},
-                                         input=full_input(cname, inp)))
-                    if cname == "TodoWrite" and not d.get("parent_tool_use_id"):  # a subagent's list isn't the turn's plan
-                        out += self.todos(inp.get("todos"))
-                elif c.get("type") == "text":
-                    self.text = c.get("text") or ""
-        elif t == "user" and isinstance((d.get("message") or {}).get("content"), list):
-            for c in d["message"]["content"]:
-                if isinstance(c, dict) and c.get("type") == "tool_result":
-                    res = c.get("content")
-                    if isinstance(res, list):
-                        res = " ".join(x.get("text", "") for x in res if isinstance(x, dict))
-                    out.append(self.more({"e": "step_done", "id": c.get("tool_use_id"), "ok": not c.get("is_error"), "out": short(res or "", 120)}, full=clip(res, tail=True)))
-        elif t == "result":
-            mu: dict = next(iter((d.get("modelUsage") or {}).values()), {})
-            self.window = (mu.get("contextWindow") if isinstance(mu, dict) else None) or self.window
-            u = d.get("usage") or {}
-            self.tin, self.tout = self.tin + self.usage(u), self.tout + ((u.get("output_tokens") or 0) if isinstance(u, dict) else 0)  # +=: a retry's run adds to the first's
-            if isinstance(d.get("total_cost_usd"), int | float) and not isinstance(d.get("total_cost_usd"), bool):
-                self.cost = (self.cost or 0) + d["total_cost_usd"]
-            self.denials = d.get("permission_denials") if isinstance(d.get("permission_denials"), list) else []
-            out.append({"e": "done", "ok": not d.get("is_error"), "text": d.get("result") or self.text,
-                        "context": self.context, "window": self.window, "ms": d.get("duration_ms")})
-        return out
-
-    def codex(self, d):
-        t = d.get("type")
-        raw_it = d.get("item")
-        it: dict = raw_it if isinstance(raw_it, dict) else {}
-        out: list = []
-        if t == "thread.started":
-            self.thread = d.get("thread_id") or self.thread
-        elif t == "item.started" and it.get("type") == "command_execution":
-            if not it.get("command") or it.get("id") is None:
-                return out
-            cmd = str(it["command"]).split(" -lc ", 1)[-1].strip("'")
-            out.append(self.more({"e": "step", "id": it["id"], "title": cmd_title(cmd), "detail": short(cmd), "call": f"Bash({short(cmd, 100)})"}, input=clip(cmd)))
-        elif t == "item.completed" and it.get("type") == "command_execution":
-            out.append(self.more({"e": "step_done", "id": it.get("id"), "ok": it.get("exit_code") == 0, "out": short(it.get("aggregated_output") or "", 120)},
-                                 full=clip(it.get("aggregated_output"), tail=True)))
-        elif t == "item.completed" and it.get("type") == "reasoning":
-            out += self.think(it.get("text") or "")
-        elif t == "item.completed" and it.get("type") == "agent_message":
-            self.text = it.get("text") or ""
-            out += self.whole(self.text)
-        elif it.get("type") == "todo_list" and t in ("item.started", "item.updated", "item.completed"):
-            out += self.plan([(x.get("text", ""), "completed" if x.get("completed") else "", None) for x in it.get("items") or [] if isinstance(x, dict)])
-        elif it.get("type") in ("mcp_tool_call", "web_search") and t in ("item.started", "item.completed"):
-            mcp = it["type"] == "mcp_tool_call"
-            title, detail = ((it.get("tool") or "tool").replace("_", " "), it.get("server") or "") if mcp else ("Searched the web", it.get("query") or "")
-            if t == "item.started":
-                out.append({"e": "step", "id": it.get("id"), "title": short(title, 80), "detail": short(detail)})
-            else:
-                res = it.get("error") or it.get("result") or ""
-                out.append({"e": "step_done", "id": it.get("id"), "ok": it.get("status") != "failed" and not it.get("error"),
-                            "out": short(res if isinstance(res, str) else json.dumps(res), 120)})
-        elif t == "item.completed" and it.get("type") == "file_change":
-            names = [os.path.basename(c.get("path", "")) for c in it.get("changes") or [] if isinstance(c, dict)]
-            out += [{"e": "step", "id": it.get("id"), "title": short("Edited " + (", ".join(names) or "files"), 80), "detail": ""},
-                    {"e": "step_done", "id": it.get("id"), "ok": it.get("status") != "failed", "out": ""}]
-        elif t == "item.started":
-            out.append({"e": "status", "text": str(it.get("type") or "working").replace("_", " ").capitalize()})
-        elif t == "error" and str(d.get("message") or "").startswith("Reconnecting"):  # a retry, not the end
-            out.append({"e": "status", "text": short(d["message"], 80)})
-        elif t == "turn.completed":
-            u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
-            total = u.get("input_tokens")
-            if self.base is not None and total and total >= self.base[0]:  # less: another thread's rollout
-                self.tin, self.tout = total - self.base[0], (u.get("output_tokens") or 0) - self.base[1]
-            ctx, self.window = codex_usage(self.thread, total)
-            if ctx is None and self.thread:  # Codex writes its rollout from a queue: give the last token_count a moment
-                time.sleep(0.1)
-                ctx, self.window = codex_usage(self.thread, total)
-            self.context = ctx or 0  # unread: 0, so the app keeps its last reading (input_tokens is the running total, not the context)
-            out.append({"e": "done", "ok": True, "text": self.text, "context": self.context, "window": self.window, "ms": None})
-        elif t in ("turn.failed", "error"):
-            out.append({"e": "done", "ok": False, "text": str(d.get("error") or d.get("message")), "context": self.context, "window": self.window, "ms": None})
-        return out
-
-    def opencode(self, d):
-        """`opencode run --format json`: whole parts, a tool only once it finished; no final event (run() adds the done)."""
-        t, pt, out = d.get("type"), d.get("part") or {}, []
-        if t == "tool_use":
-            st = pt.get("state") or {}
-            title, detail = step_title(pt.get("tool", "tool").capitalize(), st.get("input") or {})
-            res = str(st.get("output") or st.get("error") or "")
-            out += [self.more({"e": "step", "id": pt.get("id"), "title": short(st.get("title") or title, 80), "detail": short(detail)},
-                              input=full_input(pt.get("tool", ""), st.get("input") or {})),
-                    self.more({"e": "step_done", "id": pt.get("id"), "ok": st.get("status") == "completed", "out": short(res, 120)}, full=clip(res, tail=True))]
-            if pt.get("tool") == "todowrite":
-                out += self.todos((st.get("input") or {}).get("todos"))
-        elif t == "text":
-            self.text = pt.get("text", "")
-            out += self.whole(self.text)
-        elif t == "reasoning":
-            out.append({"e": "status", "text": "Thinking"})
-            out += self.think(pt.get("text", ""))
-        elif t == "step_finish":
-            tk = pt.get("tokens") or {}
-            self.context = tk.get("input", 0) + (tk.get("cache") or {}).get("read", 0) + (tk.get("cache") or {}).get("write", 0) or self.context
-            self.tin, self.tout = self.tin + (tk.get("input", 0) + (tk.get("cache") or {}).get("read", 0) + (tk.get("cache") or {}).get("write", 0)), self.tout + tk.get("output", 0)
-            out.append({"e": "usage", "context": self.context})
-        elif t == "error":
-            e = d.get("error") or {}
-            out.append({"e": "done", "ok": False, "text": str((e.get("data") or {}).get("message") or e.get("name") or e),
-                        "context": self.context, "window": None, "ms": None})
-        return out
-
-    def gemini(self, d):
-        """`gemini --output-format stream-json`: init, message (assistant deltas), tool_use, tool_result, error, result."""
-        t, out = d.get("type"), []
-        if t == "init":  # a new run (turn()'s retries reuse this Norm): its first delta starts a fresh reply
-            self.gem_open = False
-        elif t == "message" and d.get("role") == "assistant":
-            s = d.get("content") or ""
-            if not d.get("delta") or not self.gem_open:  # a new reply, or a whole one
-                self.text, self.gem_open = "", True
-                out.append({"e": "text_reset"})
-            self.text += s
-            out.append({"e": "text", "delta": s})
-        elif t == "tool_use":
-            self.gem_open = False  # text after a tool is the next reply block
-            name, inp = d.get("tool_name") or "tool", d.get("parameters") or {}
-            if isinstance(inp.get("include"), list):  # read_many_files: its paths, where attach.mentions and the step can see them
-                inp = {**inp, "path": " ".join(map(str, inp["include"]))}
-            name = GEMINI_TOOLS.get(name, name)
-            title, detail = step_title(name, inp)
-            out.append(self.more({"e": "step", "id": d.get("tool_id"), "title": short(title, 80), "detail": short(detail), "call": call(name, inp)},
-                                 input=full_input(name, inp)))
-        elif t == "tool_result":
-            r = str(d.get("output") or (d.get("error") or {}).get("message") or "")
-            out.append(self.more({"e": "step_done", "id": d.get("tool_id"), "ok": d.get("status") == "success", "out": short(r, 120)}, full=clip(r, tail=True)))
-        elif t == "error" and d.get("severity") != "error":  # a warning: the turn goes on
-            out.append({"e": "status", "text": short(d.get("message", ""), 80)})
-        elif t == "error":
-            self.error = d.get("message")
-        elif t == "result":
-            st = d.get("stats") or {}  # its input_tokens sum every request of the run, so they aren't the context size: none shown
-            self.tin, self.tout = self.tin + (st.get("input_tokens") or 0), self.tout + (st.get("output_tokens") or 0)
-            ok = d.get("status") == "success"
-            text = self.text if ok else (d.get("error") or {}).get("message") or getattr(self, "error", None) or self.text or "Gemini CLI failed"
-            out.append({"e": "done", "ok": ok, "text": text, "context": self.context, "window": None, "ms": st.get("duration_ms")})
-        return out
-
-    def agy(self, d):
-        """`agy --print --output-format stream-json`: streamed reply deltas and a final result."""
-        event, out = d.get("event"), []
-        step = d.get("step_update") or {}
-        if event == "init":
-            self.gem_open = False
-        elif event == "step_update" and step.get("step_type") == "agent_response":
-            delta = step.get("text_delta") or ""
-            if delta:
-                if not self.gem_open:
-                    self.text, self.gem_open = "", True
-                    out.append({"e": "text_reset"})
-                self.text += delta
-                out.append({"e": "text", "delta": delta})
-            usage = step.get("usage") or {}
-            if usage:
-                self.context = usage.get("input_tokens", 0) + usage.get("cache_read_tokens", 0) or self.context
-                self.tin, self.tout = self.tin + usage.get("input_tokens", 0) + usage.get("cache_read_tokens", 0), self.tout + usage.get("output_tokens", 0)
-                out.append({"e": "usage", "context": self.context})
-        elif event == "step_update" and step.get("step_type") == "tool":
-            self.gem_open = False
-            info = step.get("tool_info") or {}
-            name, args = step.get("tool_name") or info.get("name") or "tool", info.get("parameters") or {}
-            args = {"command": args.get("CommandLine", "")} if name == "run_command" else args
-            title, detail = step_title("Bash" if name == "run_command" else name, args)
-            ident = f"agy-{step.get('step_index')}"
-            if step.get("state") == "ACTIVE":
-                out.append(self.more({"e": "step", "id": ident, "title": short(title, 80), "detail": short(detail or json.dumps(args)),
-                                      "call": call("Bash" if name == "run_command" else name, args)}, input=clip(json.dumps(args))))
-            elif step.get("state") in ("DONE", "ERROR"):
-                result = str(info.get("output") or info.get("error") or "")
-                ok = step.get("state") == "DONE" and not info.get("error") and (name != "run_command" or "exited with code 0" in result.lower())
-                out.append(self.more({"e": "step_done", "id": ident, "ok": ok,
-                                      "out": short(result, 120)}, full=clip(result, tail=True)))
-        elif event == "result":
-            result = d.get("result") or {}
-            denied = result.get("denied_actions") or []
-            ok = result.get("status") == "SUCCESS" and not denied
-            reply = result.get("response") or self.text
-            duration = result.get("duration_seconds")
-            reason = result.get("error") or ("agy was denied permission for " + ", ".join(str(x.get("action") or "a tool") for x in denied) if denied else "")
-            out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",
-                        "context": self.context, "window": None, "ms": round(duration * 1000) if isinstance(duration, (int, float)) else None})
-        elif event == "error":
-            out.append({"e": "status", "text": short(str(d.get("message") or d.get("error") or "agy error"), 80)})
-        return out
-
-    def pi(self, d):
-        """`pi --mode json`: agent session events."""
-        t, out = d.get("type"), []
-        m, ev = d.get("message") or {}, d.get("assistantMessageEvent") or {}
-        if t == "message_update" and ev.get("type") == "text_start":
-            out.append({"e": "text_reset"})
-        elif t == "message_update" and ev.get("type") == "text_delta":
-            out.append({"e": "text", "delta": ev.get("delta", "")})
-        elif t == "message_update" and ev.get("type") == "thinking_delta":
-            out.append({"e": "status", "text": "Thinking"})
-            out += self.think(ev.get("delta", ""))
-        elif t == "message_end" and m.get("role") == "assistant":
-            u = m.get("usage") or {}
-            self.context = u.get("input", 0) + u.get("cacheRead", 0) + u.get("cacheWrite", 0) or self.context
-            self.tin, self.tout = self.tin + u.get("input", 0) + u.get("cacheRead", 0) + u.get("cacheWrite", 0), self.tout + u.get("output", 0)
-            self.text = "".join(c.get("text", "") for c in m.get("content", []) if c.get("type") == "text") or self.text
-            if m.get("stopReason") in ("error", "aborted"):
-                self.error = m.get("errorMessage") or m["stopReason"]
-            out.append({"e": "usage", "context": self.context})
-        elif t == "tool_execution_start":
-            title, detail = step_title(d.get("toolName", "tool").capitalize(), d.get("args") or {})
-            out.append(self.more({"e": "step", "id": d.get("toolCallId"), "title": short(title, 80), "detail": short(detail)},
-                                 input=full_input(d.get("toolName", ""), d.get("args") or {})))
-        elif t == "tool_execution_end":
-            r = d.get("result")
-            r = " ".join(c.get("text", "") for c in r.get("content", []) if isinstance(c, dict)) if isinstance(r, dict) else str(r or "")
-            out.append(self.more({"e": "step_done", "id": d.get("toolCallId"), "ok": not d.get("isError"), "out": short(r, 120)}, full=clip(r, tail=True)))
-        elif t == "agent_end":
-            err = getattr(self, "error", None)
-            out.append({"e": "done", "ok": not err, "text": err or self.text, "context": self.context, "window": None, "ms": None})
-        return out
 
 
 def session_path(engine):
@@ -1205,15 +674,13 @@ def generation_unlocked():
             return fh.read()
     except OSError:
         value = hashlib.sha1(os.urandom(32)).hexdigest()
-        with open(path, "w") as fh:
-            fh.write(value)
+        _write_private(path, value)
         return value
 
 
 def rotate_generation_unlocked():
     value = hashlib.sha1(os.urandom(32)).hexdigest()
-    with open(os.path.join(DIR, GENERATION), "w") as fh:
-        fh.write(value)
+    _write_private(os.path.join(DIR, GENERATION), value)
     return value
 
 
@@ -1485,8 +952,7 @@ def _spawn_run_proc(cmd):
                     if s:
                         s.close()
             return None, None, "harness process identity unavailable"
-        with open(PIDFILE, "w") as pf:
-            pf.write(json.dumps({"pid": p.pid, "birth": birth}))
+        _write_private(PIDFILE, json.dumps({"pid": p.pid, "birth": birth}))
     return p, birth, None
 
 
@@ -1953,8 +1419,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
         if err_msg:
             return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
-        with open(path, "w") as af:
-            af.write(json.dumps({"id": token, "pid": os.getpid(), "birth": birth}))
+        _write_private(path, json.dumps({"id": token, "pid": os.getpid(), "birth": birth}))
         reserved_gen = generation_unlocked()
         SCOPE_EXPECTED, SCOPE_DIR = (reserved_gen, None), DIR
         SCOPE_TURN_TOKEN = token
@@ -2058,10 +1523,8 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind)
                 os.remove(asked)
             _mark_question_stale_unlocked()
             return
-        with open(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), "w") as qdf:
-            qdf.write(reservation[0] if reservation else "pending")
-        with open(asked, "w") as af:
-            af.write((os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
+        _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
+        _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
                       for name, identity in targets.items()]
         decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
@@ -2528,8 +1991,7 @@ def stop_chat():
             with open(active_path) as fh:
                 active = json.load(fh)
             active["cancelled"] = True
-            with open(active_path, "w") as fh:
-                fh.write(json.dumps(active))
+            _write_private(active_path, json.dumps(active))
         except (OSError, ValueError):
             pass
         cancel_running_unlocked()

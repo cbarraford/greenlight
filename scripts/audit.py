@@ -53,6 +53,24 @@ from urllib.parse import quote, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import bins  # noqa: E402
+from _gl.redaction import (  # noqa: E402
+    EMAIL_RE as EMAIL_RE,
+    EXAMPLE_VALUES as EXAMPLE_VALUES,
+    GATE_PERSONAL_RES as GATE_PERSONAL_RES,
+    HOME_RE as HOME_RE,
+    PERSONAL_RES as PERSONAL_RES,
+    PHONE_GATE_RE as PHONE_GATE_RE,
+    PHONE_RE as PHONE_RE,
+    PRIVATE_KEY_BLOCK_RE as PRIVATE_KEY_BLOCK_RE,
+    PRIVATE_KEY_OPEN_RE as PRIVATE_KEY_OPEN_RE,
+    PUBLIC_EMAIL_DOMAINS as PUBLIC_EMAIL_DOMAINS,
+    ROLE_LOCALS as ROLE_LOCALS,
+    SECRET_RES as SECRET_RES,
+    public_email as public_email,
+    redact_diff_pii as redact_diff_pii,
+    redact_secrets as redact_secrets,
+    unclosed_private_key as unclosed_private_key,
+)
 
 CONTRACTS = {  # check: (contract, the question, phrased so True means the contract holds)
     "diff_matches_goal": ("NoScopeCreep", "Does every change in this diff serve the stated goal, with no unrelated features, refactors, "
@@ -84,29 +102,6 @@ REPLY_RUBRICS = {
                  ["none: an assertion, a thank-you or a promise", "vague", "points at the change", "names the commit, line or test",
                   "names the change and how it was checked"]),
 }
-# A credential shape in outbound text blocks whatever the model says. Kept tight: a false hit stops an unattended run.
-SECRET_RES = [
-    (re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"), "a private key"),
-    (re.compile(r"(?i)\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/-]{20,}={0,2}\b"), "a bearer credential"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "a JWT credential"),
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b"), "a GitHub token"),
-    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"), "a GitLab token"),
-    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "an AWS access key"),
-    (re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}\b"), "an API secret key"),
-    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{20,}\b"), "a Slack token"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "a Google API key"),
-    (re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqps?|https?)://[^\s/@:'\"?]+:[^\s/@'\"?#]+@[^\s/'\"?#]+"),
-     "a credentialed connection URL"),
-    (re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*['\"][^'\"\s]{12,}['\"]"), "a hard-coded credential"),
-]
-PRIVATE_KEY_BLOCK_RE = re.compile(r"-----BEGIN (?P<label>(?:[A-Z ]+ )?PRIVATE KEY)-----.*?-----END (?P=label)-----", re.S)
-PRIVATE_KEY_OPEN_RE = re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----.*", re.S)
-
-
-def unclosed_private_key(text):
-    return bool(PRIVATE_KEY_OPEN_RE.search(PRIVATE_KEY_BLOCK_RE.sub("", text or "")))
-
-
 def _lf_lines(text):
     """Split unified diffs strictly on LF, never on CR or Unicode line separators."""
     return (text or "").split("\n")
@@ -193,9 +188,6 @@ def scrub_removed_private_keys(diff):
             raise ValueError("private-key material remains beside a removed marker: cannot safely audit")
         out.append(line)
     return "".join(out)
-# These complete values are published examples. Substrings such as "test" inside an
-# otherwise valid token are not evidence that the credential is safe to publish.
-EXAMPLE_VALUES = {'AKIAIOSFODNN7EXAMPLE', 'password = "test-password-123"'}
 LOW = ("local", "fallback", "heuristic", "none", "unavailable")  # providers whose answers are guesses: never block or post on their own
 MAXC = 45000  # context chars per question; a longer diff is asked in parts (every part must pass), up to MAXPARTS
 MAXPARTS = 30  # large multi-file PRs still audit every part; beyond this, an error (blocks), not a partial pass
@@ -204,23 +196,6 @@ DEF = {"threshold": 0.8, "post": 0.75, "draft": 0.45, "require_model": True,
 CACHE_VERSION = 6  # 3: merge passes scan each commit's added content; 4: identity emails are no longer scanned;
 #                   5: role (no-reply) emails, decimal/colon-field digits and main-merge commits no longer block;
 #                   6: team role address 'devs' no longer blocks SafeToPublish
-EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
-PHONE_RE = re.compile(r"(?<!\w)(?:\+?1[-. ]?)?(?:\([2-9]\d{2}\)|[2-9]\d{2})[-. ]?[2-9]\d{2}[-. ]?\d{4}\b")
-# The gate's phone shape: PHONE_RE's, minus digits that belong to a bigger number: the fraction of a decimal
-# (e.g. a 10-digit float fraction) or one field of a colon-joined numeric list (e.g. name:N:N). PHONE_RE stays the broad
-# one for redaction and for diag's bug-report scrubber, where a false hit only masks text.
-PHONE_GATE_RE = re.compile(r"(?<![\w.])(?<!\d:)(?:\+?1[-. ]?)?(?:\([2-9]\d{2}\)|[2-9]\d{2})[-. ]?[2-9]\d{2}[-. ]?\d{4}\b(?![.:]\d)")
-HOME_RE = re.compile(r"(/(?:home|Users)/|[A-Za-z]:\\+Users\\+)[^/\\\s]+", re.I)
-PERSONAL_RES = ((EMAIL_RE, "an email address"), (PHONE_RE, "a phone number"), (HOME_RE, "a home-directory username"))
-GATE_PERSONAL_RES = ((EMAIL_RE, "an email address"), (PHONE_GATE_RE, "a phone number"), (HOME_RE, "a home-directory username"))
-PUBLIC_EMAIL_DOMAINS = {"example.com", "example.net", "example.org"}  # IANA-reserved documentation domains
-ROLE_LOCALS = {"noreply", "no-reply", "donotreply", "do-not-reply", "devs"}  # role/team addresses (bot trailers, OpenAPI Contact), no one's mail
-
-
-def public_email(addr):
-    """True for an address that isn't anyone's personal data: a documentation domain, or a role/team address."""
-    local, _, domain = addr.rpartition("@")
-    return domain.lower() in PUBLIC_EMAIL_DOMAINS or local.lower() in ROLE_LOCALS
 
 
 def cfg():
@@ -441,21 +416,6 @@ def published_lines(diff):
     if dest:
         out.append(dest)
     return out
-
-
-def redact_secrets(text):
-    text = PRIVATE_KEY_BLOCK_RE.sub("[private key redacted]", text)
-    text = PRIVATE_KEY_OPEN_RE.sub("[private key redacted]", text)
-    for rx, _ in SECRET_RES:
-        text = rx.sub(lambda m: m[0][:4] + "…" if len(m[0]) > 8 else "…", text)
-    return text
-
-
-def redact_diff_pii(text):
-    """Preserve diff structure for semantic checks without sending personal data in full-diff context."""
-    text = EMAIL_RE.sub(lambda m: m[0] if public_email(m[0]) else "[email redacted]", text)
-    text = PHONE_RE.sub("[phone redacted]", text)
-    return HOME_RE.sub(r"\1[username redacted]", text)
 
 
 def secrets(text, diff=False):
@@ -813,6 +773,8 @@ def origin_push_url(path, project, forge):
     url = urls[0]
     if not url or url.startswith("-") or any(c.isspace() or ord(c) < 32 for c in url):
         return None
+    host: str | None
+    repo: str | None
     if "://" in url:
         parsed = urlparse(url)
         if parsed.scheme.lower() not in ("https", "http", "ssh"):
@@ -1211,6 +1173,8 @@ def post_review_comment(project, iid, forge, sha, cm, expected_refs=None, review
         endpoint = f"projects/{quote(project, safe='')}/merge_requests/{iid}"
         args = ["glab", "api", "-X", "POST", endpoint + "/discussions", "-f", f"body={body}"]
         if path:
+            if gl_refs is None or position is None:
+                raise RuntimeError("GitLab inline review comment requires diff refs and position")
             args += ["-f", "position[position_type]=text", "-f", f"position[base_sha]={gl_refs['base_sha']}",
                      "-f", f"position[start_sha]={gl_refs['start_sha']}", "-f", f"position[head_sha]={sha}",
                      "-f", f"position[old_path]={position['old_path']}", "-f", f"position[new_path]={position['new_path']}"]
@@ -1414,7 +1378,7 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
         refs = forge_refs(project, iid, forge) if scoped else None
         if scoped and (not refs or refs[:2] != (sha, target) or not refs[2]):
             raise RuntimeError("the MR head or target commit changed before the audit")
-        if scoped:
+        if scoped and refs:
             if not os.path.isdir(path) or git(path, "cat-file", "-e", f"{sha}^{{commit}}") is None:
                 raise RuntimeError("the MR's exact source commit is unavailable locally")
             if (git(path, "rev-parse", f"origin/{target}") or "").strip() != refs[2]:
@@ -1568,6 +1532,394 @@ def _arg(args, flag, default=None):
     return default
 
 
+def _pop_flag(args, flag):
+    if flag in args:
+        args.remove(flag)
+        return True
+    return False
+
+
+def _validate_pr_gate_inputs(path, meta_path, execute):
+    metadata = json.loads(Path(meta_path).read_text())
+    if (not isinstance(metadata, dict) or not {"title", "body"} <= set(metadata)
+            or set(metadata) - {"title", "body", "target"}
+            or not all(isinstance(metadata[k], str) for k in ("title", "body"))
+            or not metadata["title"].strip()):
+        raise ValueError("metadata must be JSON with nonempty title, string body, and optional target")
+    row = row_for(path) or {}
+    if not row.get("goal") or not row.get("project") or row.get("forge") not in ("github", "gitlab") or not row.get("branch"):
+        raise RuntimeError("no fully scoped branch in the latest scan; rescan before opening a draft PR")
+    if row.get("mr"):
+        raise RuntimeError("this branch already has a scanned PR; rescan before opening another")
+    if unread_row(row):  # no MR in an unread row isn't "no PR yet"
+        raise RuntimeError("the latest scan couldn't read this branch's PR state; rescan before opening a draft PR")
+    branch = (git(path, "symbolic-ref", "--short", "HEAD") or "").strip()
+    if branch != row["branch"]:
+        raise RuntimeError("checked-out branch does not match the scanned branch")
+    sha = (git(path, "rev-parse", "HEAD") or "").strip()
+    if not sha or (git(path, "status", "--porcelain=v1", "--untracked-files=all") or "").strip():
+        raise RuntimeError("worktree must be clean and committed before opening a draft PR")
+    return metadata, row, branch, sha
+
+
+def _check_pr_push_receipt(path, row, branch, sha, metadata):
+    destination = origin_push_url(path, row["project"], row["forge"])
+    if not destination:
+        raise RuntimeError("origin push destination does not match the scanned forge project")
+    receipt = cached(path, sha, action="push")
+    if (not receipt or receipt.get("new_sha") != sha or receipt.get("project") != row["project"]
+            or receipt.get("forge") != row["forge"] or receipt.get("source") != branch
+            or receipt.get("goal_digest") != hashlib.sha256(goal_of(row).encode()).hexdigest()):
+        raise RuntimeError("no audited push receipt for this branch commit; run gate push --execute first")
+    target = metadata.get("target") or receipt.get("target")
+    if not target or target != receipt.get("target"):
+        raise RuntimeError("draft PR target differs from the audited push target; rescan and audit with --target")
+    if remote_branch_sha(path, destination, branch) != sha:
+        raise RuntimeError("remote branch changed since the audited push; rescan and audit before opening a PR")
+    if not receipt.get("target_oid") or remote_branch_sha(path, destination, target) != receipt["target_oid"]:
+        raise RuntimeError("remote target changed since the audited push; rescan and audit before opening a PR")
+    return destination, receipt, target
+
+
+def _execute_draft_pr(path, row, branch, sha, destination, receipt, target, title, body):
+    if (git(path, "rev-parse", "HEAD") or "").strip() != sha:
+        print("AUDIT ERROR HEAD changed during the PR metadata audit: don't open PR")
+        return 4
+    if (origin_push_url(path, row["project"], row["forge"]) != destination
+            or remote_branch_sha(path, destination, branch) != sha
+            or remote_branch_sha(path, destination, target) != receipt["target_oid"]):
+        print("AUDIT ERROR remote branch, target, or destination changed during the PR metadata audit: don't open PR")
+        return 4
+    try:
+        code = create_draft_pr(path, row["project"], row["forge"], branch, target, title, body)
+        drifted = code == 0 and (remote_branch_sha(path, destination, branch) != sha
+                                 or remote_branch_sha(path, destination, target) != receipt["target_oid"])
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        print(f"AUDIT ERROR PR creation failed: {type(e).__name__}: {redact_diff_pii(redact_secrets(str(e)))}")
+        return 4
+    if code == 0:
+        rescan(path)
+    if drifted:
+        print("AUDIT ERROR remote branch or target changed while opening the draft PR; inspect the new draft before proceeding")
+        return 4
+    return code
+
+
+def _cmd_gate_pr(path, meta_path, execute):
+    destination = receipt = target = None
+    try:
+        metadata, row, branch, sha = _validate_pr_gate_inputs(path, meta_path, execute)
+        if execute:
+            destination, receipt, target = _check_pr_push_receipt(path, row, branch, sha, metadata)
+        title, body = metadata["title"], metadata["body"]
+        res = contracts({"cwd": path, "action": "pr"}, ("no_secrets_or_pii",), outbound=title + "\n" + body)
+    except Exception as e:  # noqa: BLE001
+        print(f"AUDIT ERROR {type(e).__name__}: {redact_diff_pii(redact_secrets(str(e)))}: don't open PR")
+        return 4
+    if res.get("error"):
+        print(f"AUDIT ERROR {res['error']}: don't open PR")
+        return 4
+    print("\n".join(lines(res)) or "audit passed: draft PR metadata")
+    if not res["ok"]:
+        return 3
+    if execute:
+        return _execute_draft_pr(path, row, branch, sha, destination, receipt, target, title, body)
+    return 0
+
+
+def _preflight_push_gate(path, row, mr, requested_target, execute):
+    if not str(row.get("goal") or "").strip():
+        raise RuntimeError(f"no principal goal for {path} in the latest scan")
+    if unread_row(row):  # without its MR facts the gate would skip the head/target/fork checks
+        raise RuntimeError(f"the latest scan couldn't read this workspace's repo ({row['_stale_class']}); fix access or "
+                           "wait for the forge, then rescan before the push audit" if row.get("_stale_repo") else
+                           "the latest scan couldn't evaluate this workspace's MR; fix what its row says, then rescan "
+                           "before the push audit")
+    dirty = git(path, "status", "--porcelain=v1", "--untracked-files=all")
+    if dirty is None or dirty.strip():
+        raise RuntimeError(f"worktree is not clean in {path}; commit changes before the push audit")
+    sha = (git(path, "rev-parse", "HEAD") or "").strip()
+    if not sha:
+        raise RuntimeError("cannot identify the commit to push")
+    scoped = bool(row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch"))
+    refs = forge_refs(row["project"], mr["iid"], row["forge"]) if scoped else None
+    if scoped and (not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
+                   or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
+        raise RuntimeError("scanned MR head or local target ref is stale; rescan and fetch before the push audit")
+    return sha, scoped, refs
+
+
+def _check_push_execute_refs(path, row, mr, scoped, refs, requested_target, execute):
+    if execute and scoped and refs and (git(path, "rev-parse", f"refs/remotes/origin/{mr['source_branch']}") or "").strip() != refs[0]:
+        raise RuntimeError("local source ref is stale; fetch the MR source before the push audit")
+    if execute and scoped and not source_is_origin(row["project"], mr["iid"], row["forge"]):
+        raise RuntimeError("MR source is a fork or cannot be verified as origin; don't push to origin")
+    destination = origin_push_url(path, row["project"], row["forge"]) if (execute and row.get("project") and row.get("forge")) else None
+    if execute and not destination:
+        raise RuntimeError("origin push destination does not match the scanned forge project")
+    tracking_before = ((git(path, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{mr.get('source_branch') or row.get('branch')}") or "").strip()
+                       if execute else None)
+    target = mr.get("target_branch") or requested_target or default_target(path)
+    if not target or (requested_target and mr.get("target_branch") and requested_target != target):
+        raise RuntimeError("no valid target branch for the push audit")
+    target_oid = (git(path, "rev-parse", f"origin/{target}") or "").strip()
+    if execute and not scoped and (not target_oid or remote_branch_sha(path, destination, target) != target_oid):
+        raise RuntimeError("local target ref is stale; fetch and rescan before the push audit")
+    return destination, tracking_before, target, target_oid
+
+
+def _verify_post_audit_push_refs(path, row, mr, scoped, refs, destination, target, target_oid, sha, source_branch, execute):
+    if scoped and forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
+        raise RuntimeError("the MR target changed while the push was audited")
+    if execute and not scoped and remote_branch_sha(path, destination, target) != target_oid:
+        raise RuntimeError("target changed while the push was audited")
+    if (git(path, "rev-parse", "HEAD") or "").strip() != sha:
+        raise RuntimeError("HEAD changed while the push was audited")
+    local_branch = (git(path, "symbolic-ref", "--short", "HEAD") or "").strip()
+    if execute and (not source_branch or local_branch != (row.get("branch") or source_branch)):
+        raise RuntimeError("checked-out branch does not match the scanned source branch")
+    if execute and scoped and local_branch != source_branch and (
+        (git(path, "config", f"branch.{local_branch}.remote") or "").strip() != "origin"
+        or (git(path, "config", f"branch.{local_branch}.merge") or "").strip() != f"refs/heads/{source_branch}"
+    ):
+        raise RuntimeError("checked-out branch does not track the MR source on origin")
+
+
+def _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before, target, target_oid, sha, source_branch, force):
+    if origin_push_url(path, row["project"], row["forge"]) != destination:
+        print("AUDIT ERROR origin push destination changed during the audit: don't push")
+        return 4
+    expected = refs[0] if scoped and refs else None
+    if force and not scoped:
+        expected = remote_branch_sha(path, destination, source_branch)
+        if not expected or not tracking_before or expected != tracking_before:
+            print("AUDIT ERROR pre-PR force push needs a current local source tracking ref; fetch origin before retrying")
+            return 4
+    code = push_audited(path, sha, source_branch, force, expected, destination=destination)
+    if code == 0 and not advance_source_tracking(path, source_branch, sha, tracking_before):
+        print("push completed; local source tracking ref changed concurrently: fetch origin before the next push audit")
+    if code == 0:
+        save(path, mr["sha"] if scoped else sha,
+             {"new_sha": sha, "project": row["project"], "forge": row["forge"], "iid": mr.get("iid"),
+              "target": target, "target_oid": target_oid, "source": source_branch,
+              "goal_digest": hashlib.sha256(goal_of(row).encode()).hexdigest()}, action="push")
+    return code
+
+
+def _cmd_gate_push(path, requested_target, execute, force):
+    import local_gates  # noqa: PLC0415
+    row = refresh_stale_scan(path, execute)
+    mr = row.get("mr") or {}
+    try:
+        sha, scoped, refs = _preflight_push_gate(path, row, mr, requested_target, execute)
+        destination, tracking_before, target, target_oid = _check_push_execute_refs(
+            path, row, mr, scoped, refs, requested_target, execute
+        )
+        gates = local_gates.run(path, row.get("project"), "push", target, sha)
+        if not gates["ok"]:
+            raise LocalGateFailed(gates)
+        diff = branch_diff(path, target, sha)
+        if not diff or not diff.strip():
+            raise RuntimeError(f"git diff failed in {path}")
+        messages, history = branch_messages(path, target, sha), branch_history(path, target, sha)
+        if messages is None or history is None:
+            raise RuntimeError("cannot read the branch's commit history")
+        source_branch = mr.get("source_branch") or (row.get("branch") if not mr else None)
+        res = contracts({"cwd": path, "action": "push"}, MERGE_CHECKS, goal=goal_of(row) + baseline_note(path, target, sha),
+                        diff=diff, outbound="\n".join((messages, history, source_branch or "", target)))
+        _verify_post_audit_push_refs(path, row, mr, scoped, refs, destination, target, target_oid, sha, source_branch, execute)
+    except LocalGateFailed as e:
+        print("\n".join(local_gates.report(e.res)) + "\nfix it, commit, and run the push gate again: don't push")
+        return 3
+    except Exception as e:  # noqa: BLE001
+        print(f"AUDIT ERROR {type(e).__name__}: {e}: don't push")
+        return 4
+    if res.get("error"):
+        print(f"AUDIT ERROR {res['error']}: don't push")
+        return 4
+    if gates["untrusted"]:
+        print("local gates not run: the lifecycle lives in the worktree under test (run the installed skill's audit.py)")
+    print("\n".join([*local_gates.report(gates), "\n".join(lines(res)) or "audit passed: push"]))
+    if not res["ok"]:
+        return 3
+    if execute:
+        return _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before, target, target_oid, sha, source_branch, force)
+    return 0
+
+
+def _validate_post_comments(comments_path, kind, execute):
+    if kind not in ("review", "reply"):
+        raise ValueError("--kind must be review or reply")
+    comments = json.loads(Path(comments_path).read_text())
+    if not (isinstance(comments, list) and all(isinstance(c, dict) and isinstance(c.get("body"), str) for c in comments)):
+        raise AssertionError("want a JSON list of {body, path?, line?, thread?}")
+    if execute and kind == "reply":
+        ids = [cm.get("thread_id") for cm in comments]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate thread_id in reply batch; give each discussion one reply")
+    if execute and kind == "review":
+        keys = [(cm["body"], cm.get("path"), cm.get("line"), cm.get("side", "RIGHT")) for cm in comments]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate review comment in batch; submit each comment once")
+    return comments
+
+
+def _post_scored_comments(row, mr, refs, diff, kind, res, posted):
+    for cm in res["post"]:
+        if forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
+            raise RuntimeError(f"MR changed before posting; already posted: {posted}")
+        if kind == "reply":
+            tid = cm["thread_id"]
+            if live_threads(row["project"], mr["iid"], row["forge"], [tid]).get(tid) != cm["thread"]:
+                raise RuntimeError(f"thread {tid} changed before posting; already posted: {posted}")
+            try:
+                post_reply(row["project"], mr["iid"], row["forge"], tid, cm["body"], cm["thread"])
+            except Exception as e:
+                raise RuntimeError(f"posting thread {tid} failed; already posted: {posted}; inspect forge before retry: {e}") from e
+            posted.append(tid)
+        else:
+            try:
+                posted.append(post_review_comment(row["project"], mr["iid"], row["forge"], refs[0], cm, refs, diff))
+            except Exception as e:
+                raise RuntimeError(f"posting review comment failed; already posted: {posted}; inspect forge before retry: {e}") from e
+    res["posted"], res["post"] = posted, []
+
+
+def _load_post_context(path, comments, kind):
+    row = row_for(path) or {}
+    mr = row.get("mr") or {}
+    if not (row.get("project") and mr.get("iid") and row.get("forge") and mr.get("sha") and mr.get("target_branch")):
+        raise RuntimeError("no fully scanned MR for outbound review; rescan before posting")
+    if kind == "reply":
+        threads = live_threads(row["project"], mr["iid"], row["forge"], [cm.get("thread_id") for cm in comments])
+        for cm in comments:
+            tid = cm.get("thread_id")
+            if not isinstance(tid, str) or not threads.get(tid):
+                raise RuntimeError("reply needs an unresolved live thread_id; fetch the discussion and rescan")
+            cm["thread"] = threads[tid]  # never trust caller-supplied thread text for NoBrushOff
+    refs = forge_refs(row["project"], mr["iid"], row["forge"])
+    receipt = cached(path, mr["sha"], action="push") if kind == "reply" else None
+    pushed = (receipt and receipt.get("project") == row["project"] and receipt.get("iid") == mr["iid"]
+              and receipt.get("target") == mr["target_branch"] and receipt.get("source") == mr.get("source_branch")
+              and receipt.get("new_sha") == (refs or (None,))[0])
+    if not refs or refs[1] != mr["target_branch"] or (refs[0] != mr["sha"] and not pushed) or not refs[2]:
+        raise RuntimeError("the reviewed MR head or target changed; rescan before posting")
+    diff = forge_diff(row["project"], mr["iid"], row["forge"], refs[0])
+    if forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
+        raise RuntimeError("the reviewed MR changed while fetching its diff")
+    if not diff or not diff.strip():
+        raise RuntimeError(f"no diff to review in {path}")
+    return row, mr, refs, diff
+
+
+def _cmd_gate_post(path, comments_path, kind, execute):
+    posted: list = []
+    try:
+        comments = _validate_post_comments(comments_path, kind, execute)
+        row, mr, refs, diff = _load_post_context(path, comments, kind)
+        if kind == "review":
+            for cm in comments:
+                if cm.get("path") and cm.get("line") is not None:
+                    review_position(diff, cm["path"], cm["line"], cm.get("side", "RIGHT"))
+        res = score_outbound({"cwd": path, "action": "post", "kind": kind}, comments, kind=kind,
+                             diff=diff, goal=goal_of(row))
+        if kind == "reply":
+            current_threads = live_threads(row["project"], mr["iid"], row["forge"], [cm["thread_id"] for cm in comments])
+            if any(current_threads.get(cm["thread_id"]) != cm["thread"] for cm in comments):
+                raise RuntimeError("a live thread changed while replies were scored; rescan before posting")
+        if forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
+            raise RuntimeError("the reviewed MR changed while comments were scored")
+        if execute:
+            _post_scored_comments(row, mr, refs, diff, kind, res, posted)
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"error": f"{type(e).__name__}: {e}", "post": [], "draft": [], "drop": [], "posted": posted}))
+        return 4
+    print(json.dumps(res))
+    return 0
+
+
+def _cmd_merge(target_arg, req, esc):
+    if req:  # from greenlight.py's scan: everything it knew, before last.json has the row
+        sp = json.loads(Path(req).read_text())
+        Path(req).unlink(missing_ok=True)
+        row = {"path": sp["path"], "name": sp.get("name"), "project": sp.get("project"), "forge": sp.get("forge"), "goal": sp.get("goal"),
+               "mr": {"sha": sp["sha"], "target_branch": sp.get("target"), "iid": sp.get("iid"),
+                      "ref": sp.get("ref"), "web_url": sp.get("web_url")}}
+        goal, tag = sp.get("goal") or "", sp.get("tag") or ""
+    else:
+        row = row_for(target_arg)
+        goal, tag = goal_of(row), ident(row, (row or {}).get("mr"))
+    mr = (row or {}).get("mr") or {}
+    if not row or not mr.get("sha"):
+        print(json.dumps({"error": f"no scanned MR at {target_arg}"}))
+        return 4
+    try:
+        res = merge_audit(row["path"], sha=mr["sha"], target=mr.get("target_branch"), goal=goal, project=row.get("project"),
+                          iid=mr.get("iid"), forge=row.get("forge"), tag=tag)
+    finally:
+        (state_dir() / f"{key(row['path'], mr['sha'], tag)}.lock").unlink(missing_ok=True)
+    if esc and not res["ok"]:
+        escalate(row, res, tag=tag)
+    if res["ok"] and mr.get("iid"):  # the scan saw "auditing": merge now, not at the next tick
+        import greenlight  # noqa: PLC0415
+        greenlight._trigger_verify_microtick(row.get("project"), mr["iid"], workspace=row["path"], reason="mr")
+    print(json.dumps(res))
+    return 4 if res.get("error") else 0 if res["ok"] else 3
+
+
+def _cmd_publish(file_arg):
+    try:
+        file = Path(file_arg)
+        res = contracts({"action": "publish", "file": file_arg}, ("no_secrets_or_pii",), outbound=file.name + "\n" + file.read_text())
+    except Exception as e:  # noqa: BLE001
+        print(f"AUDIT ERROR {type(e).__name__}: {e}: don't publish")
+        return 4
+    if res.get("error"):
+        print(f"AUDIT ERROR {res['error']}: don't publish")
+        return 4
+    print("\n".join(lines(res)) or "audit passed: publish")
+    return 0 if res["ok"] else 3
+
+
+def _cmd_review(path, requested_target, det_only):
+    root = Path(path or ".").resolve()
+    errs = []
+    for label, cmd in (
+        ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"]),
+        ("safety", [sys.executable, str(root / "scripts" / "check_safety.py")]),
+    ):
+        try:
+            p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+            if p.returncode != 0:
+                errs.append(f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}")
+        except FileNotFoundError:
+            errs.append(f"{label}: tool not installed")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            errs.append(f"{label} failed: {type(e).__name__}")
+    if errs:
+        print("\n".join(errs))
+        return 3
+    if det_only:
+        print("audit review passed (deterministic checks)")
+        return 0
+    try:
+        tgt = requested_target or default_target(str(root))
+        sha = (git(str(root), "rev-parse", "HEAD") or "").strip()
+        diff = branch_diff(str(root), tgt, sha) if tgt and sha else None
+        if diff is None:
+            print(f"AUDIT ERROR could not compute branch diff against target {tgt!r}")
+            return 4
+        res = contracts({"action": "review", "target": tgt}, ("tests_not_weakened", "no_secrets_or_pii"), diff=diff)
+    except Exception as e:  # noqa: BLE001
+        print(f"AUDIT ERROR {type(e).__name__}: {e}")
+        return 4
+    if res.get("error"):
+        print(f"AUDIT ERROR {res['error']}")
+        return 4
+    print("\n".join(lines(res)) or "audit review passed")
+    return 0 if res["ok"] else 3
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["checked-merge"]:
@@ -1577,334 +1929,23 @@ def main(argv=None):
         return 2
     path = _arg(args, "--path", os.getcwd())
     kind = _arg(args, "--kind", "review")
-    esc = "--escalate" in args and not args.remove("--escalate")
-    execute = "--execute" in args and not args.remove("--execute")
-    force = "--force-with-lease" in args and not args.remove("--force-with-lease")
+    esc = _pop_flag(args, "--escalate")
+    execute = _pop_flag(args, "--execute")
+    force = _pop_flag(args, "--force-with-lease")
     requested_target = _arg(args, "--target")
     req = _arg(args, "--req")
     if args[:2] == ["gate", "pr"] and len(args) == 3:
-        try:
-            metadata = json.loads(Path(args[2]).read_text())
-            if not isinstance(metadata, dict) or not {"title", "body"} <= set(metadata) or set(metadata) - {"title", "body", "target"} or not all(
-                isinstance(metadata[k], str) for k in ("title", "body")) or not metadata["title"].strip():
-                raise ValueError("metadata must be JSON with nonempty title, string body, and optional target")
-            row = row_for(path) or {}
-            if not row.get("goal") or not row.get("project") or row.get("forge") not in ("github", "gitlab") or not row.get("branch"):
-                raise RuntimeError("no fully scoped branch in the latest scan; rescan before opening a draft PR")
-            if row.get("mr"):
-                raise RuntimeError("this branch already has a scanned PR; rescan before opening another")
-            if unread_row(row):  # no MR in an unread row isn't "no PR yet"
-                raise RuntimeError("the latest scan couldn't read this branch's PR state; rescan before opening a draft PR")
-            branch = (git(path, "symbolic-ref", "--short", "HEAD") or "").strip()
-            if branch != row["branch"]:
-                raise RuntimeError("checked-out branch does not match the scanned branch")
-            sha = (git(path, "rev-parse", "HEAD") or "").strip()
-            if not sha or (git(path, "status", "--porcelain=v1", "--untracked-files=all") or "").strip():
-                raise RuntimeError("worktree must be clean and committed before opening a draft PR")
-            destination = origin_push_url(path, row["project"], row["forge"]) if execute else None
-            if execute and not destination:
-                raise RuntimeError("origin push destination does not match the scanned forge project")
-            if execute:
-                receipt = cached(path, sha, action="push")
-                if not receipt or receipt.get("new_sha") != sha or receipt.get("project") != row["project"] or \
-                   receipt.get("forge") != row["forge"] or receipt.get("source") != branch or \
-                   receipt.get("goal_digest") != hashlib.sha256(goal_of(row).encode()).hexdigest():
-                    raise RuntimeError("no audited push receipt for this branch commit; run gate push --execute first")
-                target = metadata.get("target") or receipt.get("target")
-                if not target or target != receipt.get("target"):
-                    raise RuntimeError("draft PR target differs from the audited push target; rescan and audit with --target")
-                if remote_branch_sha(path, destination, branch) != sha:
-                    raise RuntimeError("remote branch changed since the audited push; rescan and audit before opening a PR")
-                if not receipt.get("target_oid") or remote_branch_sha(path, destination, target) != receipt["target_oid"]:
-                    raise RuntimeError("remote target changed since the audited push; rescan and audit before opening a PR")
-            title, body = metadata["title"], metadata["body"]
-            res = contracts({"cwd": path, "action": "pr"}, ("no_secrets_or_pii",), outbound=title + "\n" + body)
-        except Exception as e:  # noqa: BLE001
-            print(f"AUDIT ERROR {type(e).__name__}: {redact_diff_pii(redact_secrets(str(e)))}: don't open PR")
-            return 4
-        if res.get("error"):
-            print(f"AUDIT ERROR {res['error']}: don't open PR")
-            return 4
-        print("\n".join(lines(res)) or "audit passed: draft PR metadata")
-        if not res["ok"]:
-            return 3
-        if execute:
-            if (git(path, "rev-parse", "HEAD") or "").strip() != sha:
-                print("AUDIT ERROR HEAD changed during the PR metadata audit: don't open PR")
-                return 4
-            if (origin_push_url(path, row["project"], row["forge"]) != destination or
-                remote_branch_sha(path, destination, branch) != sha or
-                remote_branch_sha(path, destination, target) != receipt["target_oid"]):
-                print("AUDIT ERROR remote branch, target, or destination changed during the PR metadata audit: don't open PR")
-                return 4
-            try:
-                code = create_draft_pr(path, row["project"], row["forge"], branch, target, title, body)
-                drifted = code == 0 and (remote_branch_sha(path, destination, branch) != sha or
-                                         remote_branch_sha(path, destination, target) != receipt["target_oid"])
-            except (OSError, subprocess.TimeoutExpired, ValueError) as e:
-                print(f"AUDIT ERROR PR creation failed: {type(e).__name__}: {redact_diff_pii(redact_secrets(str(e)))}")
-                return 4
-            if code == 0:
-                rescan(path)
-            if drifted:
-                print("AUDIT ERROR remote branch or target changed while opening the draft PR; inspect the new draft before proceeding")
-                return 4
-            return code
-        return 0
+        return _cmd_gate_pr(path, args[2], execute)
     if args[:2] == ["gate", "push"]:
-        row = refresh_stale_scan(path, execute)
-        mr = row.get("mr") or {}
-        try:
-            if not str(row.get("goal") or "").strip():
-                raise RuntimeError(f"no principal goal for {path} in the latest scan")
-            if unread_row(row):  # without its MR facts the gate would skip the head/target/fork checks
-                raise RuntimeError(f"the latest scan couldn't read this workspace's repo ({row['_stale_class']}); fix access or "
-                                   "wait for the forge, then rescan before the push audit" if row.get("_stale_repo") else
-                                   "the latest scan couldn't evaluate this workspace's MR; fix what its row says, then rescan "
-                                   "before the push audit")
-            dirty = git(path, "status", "--porcelain=v1", "--untracked-files=all")
-            if dirty is None or dirty.strip():
-                raise RuntimeError(f"worktree is not clean in {path}; commit changes before the push audit")
-            sha = (git(path, "rev-parse", "HEAD") or "").strip()
-            if not sha:
-                raise RuntimeError("cannot identify the commit to push")
-            scoped = row.get("project") and row.get("forge") and mr.get("iid") and mr.get("target_branch")
-            refs = forge_refs(row["project"], mr["iid"], row["forge"]) if scoped else None
-            if scoped and (not refs or refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2] or
-                           (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
-                raise RuntimeError("scanned MR head or local target ref is stale; rescan and fetch before the push audit")
-            if execute and scoped and (git(path, "rev-parse", f"refs/remotes/origin/{mr['source_branch']}") or "").strip() != refs[0]:
-                raise RuntimeError("local source ref is stale; fetch the MR source before the push audit")
-            if execute and scoped and not source_is_origin(row["project"], mr["iid"], row["forge"]):
-                raise RuntimeError("MR source is a fork or cannot be verified as origin; don't push to origin")
-            if execute and (not row.get("project") or not row.get("forge") or
-                            not (destination := origin_push_url(path, row["project"], row["forge"]))):
-                raise RuntimeError("origin push destination does not match the scanned forge project")
-            tracking_before = ((git(path, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{mr.get('source_branch') or row.get('branch')}") or "").strip()
-                               if execute else None)
-            target = mr.get("target_branch") or requested_target or default_target(path)
-            if not target or (requested_target and mr.get("target_branch") and requested_target != target):
-                raise RuntimeError("no valid target branch for the push audit")
-            target_oid = (git(path, "rev-parse", f"origin/{target}") or "").strip()
-            if execute and not scoped and (not target_oid or remote_branch_sha(path, destination, target) != target_oid):
-                raise RuntimeError("local target ref is stale; fetch and rescan before the push audit")
-            import local_gates  # noqa: PLC0415 - deterministic local checks first: a broken build never reaches a model
-            gates = local_gates.run(path, row.get("project"), "push", target, sha)
-            if not gates["ok"]:
-                raise LocalGateFailed(gates)
-            diff = branch_diff(path, target, sha)
-            if not diff or not diff.strip():
-                raise RuntimeError(f"git diff failed in {path}")
-            messages = branch_messages(path, target, sha)
-            history = branch_history(path, target, sha)
-            if messages is None or history is None:
-                raise RuntimeError("cannot read the branch's commit history")
-            source_branch = mr.get("source_branch") or (row.get("branch") if not mr else None)
-            res = contracts({"cwd": path, "action": "push"}, MERGE_CHECKS, goal=goal_of(row) + baseline_note(path, target, sha), diff=diff,
-                            outbound="\n".join((messages, history, source_branch or "", target)))
-            if scoped and forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
-                raise RuntimeError("the MR target changed while the push was audited")
-            if execute and not scoped and remote_branch_sha(path, destination, target) != target_oid:
-                raise RuntimeError("target changed while the push was audited")
-            if (git(path, "rev-parse", "HEAD") or "").strip() != sha:
-                raise RuntimeError("HEAD changed while the push was audited")
-            local_branch = (git(path, "symbolic-ref", "--short", "HEAD") or "").strip()
-            if execute and (not source_branch or local_branch != (row.get("branch") or source_branch)):
-                raise RuntimeError("checked-out branch does not match the scanned source branch")
-            if execute and scoped and local_branch != source_branch and (
-                (git(path, "config", f"branch.{local_branch}.remote") or "").strip() != "origin" or
-                (git(path, "config", f"branch.{local_branch}.merge") or "").strip() != f"refs/heads/{source_branch}"):
-                raise RuntimeError("checked-out branch does not track the MR source on origin")
-        except LocalGateFailed as e:
-            import local_gates  # noqa: PLC0415
-            print("\n".join(local_gates.report(e.res)) + "\nfix it, commit, and run the push gate again: don't push")
-            return 3
-        except Exception as e:  # noqa: BLE001
-            print(f"AUDIT ERROR {type(e).__name__}: {e}: don't push")
-            return 4
-        if res.get("error"):
-            print(f"AUDIT ERROR {res['error']}: don't push")
-            return 4
-        import local_gates  # noqa: PLC0415
-        if gates["untrusted"]:
-            print("local gates not run: the lifecycle lives in the worktree under test (run the installed skill's audit.py)")
-        print("\n".join([*local_gates.report(gates), "\n".join(lines(res)) or "audit passed: push"]))
-        if not res["ok"]:
-            return 3
-        if execute:
-            if origin_push_url(path, row["project"], row["forge"]) != destination:
-                print("AUDIT ERROR origin push destination changed during the audit: don't push")
-                return 4
-            expected = refs[0] if scoped else None
-            if force and not scoped:
-                expected = remote_branch_sha(path, destination, source_branch)
-                if not expected or not tracking_before or expected != tracking_before:
-                    print("AUDIT ERROR pre-PR force push needs a current local source tracking ref; fetch origin before retrying")
-                    return 4
-            code = push_audited(path, sha, source_branch, force, expected, destination=destination)
-            if code == 0 and not advance_source_tracking(path, source_branch, sha, tracking_before):
-                print("push completed; local source tracking ref changed concurrently: fetch origin before the next push audit")
-            if code == 0:
-                save(path, mr["sha"] if scoped else sha,
-                     {"new_sha": sha, "project": row["project"], "forge": row["forge"], "iid": mr.get("iid"),
-                      "target": target, "target_oid": target_oid, "source": source_branch,
-                      "goal_digest": hashlib.sha256(goal_of(row).encode()).hexdigest()}, action="push")
-            return code
-        return 0
+        return _cmd_gate_push(path, requested_target, execute, force)
     if args[:2] == ["gate", "post"] and len(args) == 3:
-        posted: list = []
-        try:
-            if kind not in ("review", "reply"):
-                raise ValueError("--kind must be review or reply")
-            comments = json.loads(Path(args[2]).read_text())
-            assert isinstance(comments, list) and all(isinstance(c, dict) and isinstance(c.get("body"), str) for c in comments), \
-                "want a JSON list of {body, path?, line?, thread?}"
-            if execute and kind == "reply":
-                ids = [cm.get("thread_id") for cm in comments]
-                if len(ids) != len(set(ids)):
-                    raise ValueError("duplicate thread_id in reply batch; give each discussion one reply")
-            if execute and kind == "review":
-                keys = [(cm["body"], cm.get("path"), cm.get("line"), cm.get("side", "RIGHT")) for cm in comments]
-                if len(keys) != len(set(keys)):
-                    raise ValueError("duplicate review comment in batch; submit each comment once")
-            row = row_for(path) or {}
-            mr = row.get("mr") or {}
-            scoped = row.get("project") and mr.get("iid") and row.get("forge") and mr.get("sha") and mr.get("target_branch")
-            if not scoped:
-                raise RuntimeError("no fully scanned MR for outbound review; rescan before posting")
-            if kind == "reply":
-                threads = live_threads(row["project"], mr["iid"], row["forge"], [cm.get("thread_id") for cm in comments])
-                for cm in comments:
-                    tid = cm.get("thread_id")
-                    if not isinstance(tid, str) or not threads.get(tid):
-                        raise RuntimeError("reply needs an unresolved live thread_id; fetch the discussion and rescan")
-                    cm["thread"] = threads[tid]  # never trust caller-supplied thread text for NoBrushOff
-            refs = forge_refs(row["project"], mr["iid"], row["forge"])
-            receipt = cached(path, mr["sha"], action="push") if kind == "reply" else None
-            pushed = (receipt and receipt.get("project") == row["project"] and receipt.get("iid") == mr["iid"]
-                      and receipt.get("target") == mr["target_branch"] and receipt.get("source") == mr.get("source_branch")
-                      and receipt.get("new_sha") == (refs or (None,))[0])
-            if not refs or refs[1] != mr["target_branch"] or (refs[0] != mr["sha"] and not pushed) or not refs[2]:
-                raise RuntimeError("the reviewed MR head or target changed; rescan before posting")
-            diff = forge_diff(row["project"], mr["iid"], row["forge"], refs[0])
-            if forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
-                raise RuntimeError("the reviewed MR changed while fetching its diff")
-            if not diff or not diff.strip():
-                raise RuntimeError(f"no diff to review in {path}")
-            if kind == "review":
-                for cm in comments:
-                    if cm.get("path") and cm.get("line") is not None:
-                        review_position(diff, cm["path"], cm["line"], cm.get("side", "RIGHT"))
-            res = score_outbound({"cwd": path, "action": "post", "kind": kind}, comments, kind=kind,
-                                 diff=diff, goal=goal_of(row))
-            if kind == "reply":
-                current_threads = live_threads(row["project"], mr["iid"], row["forge"], [cm["thread_id"] for cm in comments])
-                if any(current_threads.get(cm["thread_id"]) != cm["thread"] for cm in comments):
-                    raise RuntimeError("a live thread changed while replies were scored; rescan before posting")
-            if scoped and forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
-                raise RuntimeError("the reviewed MR changed while comments were scored")
-            if execute:
-                for cm in res["post"]:
-                    if forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
-                        raise RuntimeError(f"MR changed before posting; already posted: {posted}")
-                    if kind == "reply":
-                        tid = cm["thread_id"]
-                        if live_threads(row["project"], mr["iid"], row["forge"], [tid]).get(tid) != cm["thread"]:
-                            raise RuntimeError(f"thread {tid} changed before posting; already posted: {posted}")
-                        try:
-                            post_reply(row["project"], mr["iid"], row["forge"], tid, cm["body"], cm["thread"])
-                        except Exception as e:
-                            raise RuntimeError(f"posting thread {tid} failed; already posted: {posted}; inspect forge before retry: {e}") from e
-                        posted.append(tid)
-                    else:
-                        try:
-                            posted.append(post_review_comment(row["project"], mr["iid"], row["forge"], refs[0], cm, refs, diff))
-                        except Exception as e:
-                            raise RuntimeError(f"posting review comment failed; already posted: {posted}; inspect forge before retry: {e}") from e
-                res["posted"], res["post"] = posted, []
-        except Exception as e:  # noqa: BLE001
-            print(json.dumps({"error": f"{type(e).__name__}: {e}", "post": [], "draft": [], "drop": [], "posted": posted}))
-            return 4
-        print(json.dumps(res))
-        return 0
+        return _cmd_gate_post(path, args[2], kind, execute)
     if args[:1] == ["merge"] and len(args) == 2:
-        if req:  # from greenlight.py's scan: everything it knew, before last.json has the row
-            sp = json.loads(Path(req).read_text())
-            Path(req).unlink(missing_ok=True)
-            row = {"path": sp["path"], "name": sp.get("name"), "project": sp.get("project"), "forge": sp.get("forge"), "goal": sp.get("goal"),
-                   "mr": {"sha": sp["sha"], "target_branch": sp.get("target"), "iid": sp.get("iid"),
-                          "ref": sp.get("ref"), "web_url": sp.get("web_url")}}
-            goal, tag = sp.get("goal") or "", sp.get("tag") or ""
-        else:
-            row = row_for(args[1])
-            goal, tag = goal_of(row), ident(row, (row or {}).get("mr"))
-        mr = (row or {}).get("mr") or {}
-        if not row or not mr.get("sha"):
-            print(json.dumps({"error": f"no scanned MR at {args[1]}"}))
-            return 4
-        try:
-            res = merge_audit(row["path"], sha=mr["sha"], target=mr.get("target_branch"), goal=goal, project=row.get("project"),
-                              iid=mr.get("iid"), forge=row.get("forge"), tag=tag)
-        finally:
-            (state_dir() / f"{key(row['path'], mr['sha'], tag)}.lock").unlink(missing_ok=True)
-        if esc and not res["ok"]:
-            escalate(row, res, tag=tag)
-        if res["ok"] and mr.get("iid"):  # the scan saw "auditing": merge now, not at the next tick
-            import greenlight  # noqa: PLC0415
-            greenlight._trigger_verify_microtick(row.get("project"), mr["iid"], workspace=row["path"], reason="mr")
-        print(json.dumps(res))
-        return 4 if res.get("error") else 0 if res["ok"] else 3
+        return _cmd_merge(args[1], req, esc)
     if args[:1] == ["publish"] and len(args) == 2:
-        try:
-            file = Path(args[1])
-            res = contracts({"action": "publish", "file": args[1]}, ("no_secrets_or_pii",), outbound=file.name + "\n" + file.read_text())
-        except Exception as e:  # noqa: BLE001
-            print(f"AUDIT ERROR {type(e).__name__}: {e}: don't publish")
-            return 4
-        if res.get("error"):
-            print(f"AUDIT ERROR {res['error']}: don't publish")
-            return 4
-        print("\n".join(lines(res)) or "audit passed: publish")
-        return 0 if res["ok"] else 3
+        return _cmd_publish(args[1])
     if args[:1] == ["review"]:
-        det_only = "--deterministic-only" in args and not args.remove("--deterministic-only")
-        root = Path(path or ".").resolve()
-        errs = []
-        for label, cmd in (
-            ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"]),
-            ("safety", [sys.executable, str(root / "scripts" / "check_safety.py")]),
-        ):
-            try:
-                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
-                if p.returncode != 0:
-                    errs.append(f"{label} failed:\n{(p.stderr or p.stdout).strip()[:800]}")
-            except FileNotFoundError:
-                errs.append(f"{label}: tool not installed")
-            except (OSError, subprocess.TimeoutExpired) as e:
-                errs.append(f"{label} failed: {type(e).__name__}")
-        if errs:
-            print("\n".join(errs))
-            return 3
-        if det_only:
-            print("audit review passed (deterministic checks)")
-            return 0
-        try:
-            tgt = requested_target or default_target(str(root))
-            sha = (git(str(root), "rev-parse", "HEAD") or "").strip()
-            diff = branch_diff(str(root), tgt, sha) if tgt and sha else None
-            if diff is None:
-                print(f"AUDIT ERROR could not compute branch diff against target {tgt!r}")
-                return 4
-            res = contracts({"action": "review", "target": tgt},
-                            ("tests_not_weakened", "no_secrets_or_pii"), diff=diff)
-        except Exception as e:  # noqa: BLE001
-            print(f"AUDIT ERROR {type(e).__name__}: {e}")
-            return 4
-        if res.get("error"):
-            print(f"AUDIT ERROR {res['error']}")
-            return 4
-        print("\n".join(lines(res)) or "audit review passed")
-        return 0 if res["ok"] else 3
+        return _cmd_review(path, requested_target, _pop_flag(args, "--deterministic-only"))
     print(__doc__.strip())
     return 2
 

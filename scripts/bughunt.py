@@ -294,80 +294,27 @@ def _slot_lock_path(home_dir: Path | None = None) -> Path:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except ProcessLookupError:
-        return False
+    from _gl import state_io  # noqa: PLC0415
+    return state_io.pid_alive(pid)
 
 
 def _read_lock_pid(lock_dir: Path) -> int | None:
-    meta_file = lock_dir / "meta.json"
-    if meta_file.is_file():
-        try:
-            info = json.loads(meta_file.read_text())
-            if isinstance(info, dict):
-                raw = info.get("pid")
-                if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
-                    return raw
-        except (OSError, ValueError):
-            return None
-    pid_file = lock_dir / "pid" if lock_dir.is_dir() else lock_dir
-    try:
-        val = int(pid_file.read_text().strip())
-        return val if val > 0 else None
-    except (OSError, ValueError):
-        return None
+    from _gl import state_io  # noqa: PLC0415
+    return state_io.read_slot_pid(lock_dir)
 
 
 def _reclaim_slot_if_dead(lock_dir: Path) -> bool:
     """Reclaim lock_dir only when its owner PID is dead or an empty lock dir is older than 30s."""
-    old_pid = _read_lock_pid(lock_dir)
-    if old_pid is not None:
-        if _pid_alive(old_pid):
-            return False
-        shutil.rmtree(lock_dir, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            lock_dir.unlink(missing_ok=True)
-        return True
-    try:
-        age = time.time() - lock_dir.stat().st_mtime
-    except OSError:
-        return False
-    if age > SLOT_EMPTY_GRACE_SECS:
-        shutil.rmtree(lock_dir, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            lock_dir.unlink(missing_ok=True)
-        return True
-    return False
+    from _gl import state_io  # noqa: PLC0415
+    return state_io.reclaim_slot_if_dead(lock_dir, orphan_secs=SLOT_EMPTY_GRACE_SECS)
 
 
 @contextlib.contextmanager
 def _acquire_slot_lock(lock_path: Path | None = None):
     """Acquire an atomic directory slot lock (compatible with tryout.py meta.json) with dead-PID reclaim."""
-    target = lock_path or _slot_lock_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    acquired = False
-    for _ in range(2):
-        try:
-            target.mkdir(mode=0o700)
-            tmp_meta = target / f".meta.{os.getpid()}.tmp"
-            tmp_meta.write_text(json.dumps({"pid": os.getpid(), "ts": int(time.time()), "label": "bughunt"}))
-            os.replace(tmp_meta, target / "meta.json")
-            acquired = True
-            break
-        except FileExistsError:
-            if not _reclaim_slot_if_dead(target):
-                break
-    try:
-        yield acquired
-    finally:
-        if acquired and _read_lock_pid(target) == os.getpid():
-            shutil.rmtree(target, ignore_errors=True)
+    from _gl import state_io  # noqa: PLC0415
+    with state_io.try_acquire_slot_dir(lock_path or _slot_lock_path(), label="bughunt", orphan_secs=SLOT_EMPTY_GRACE_SECS) as ok:
+        yield ok
 
 
 def gc_bughunt_artifacts(
@@ -2406,7 +2353,7 @@ def run_agent_with_fallback(
             last_out, last_rc = str(e), 127
             if has_next and hasattr(harness, "_emit_fallback"):
                 reason = "unavailable" if isinstance(e, ValueError) else "missing"
-                harness._emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], reason)
+                harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], reason)
             continue
         if last_rc == 0:
             if eng == "agy" and hasattr(harness, "answer"):
@@ -2421,10 +2368,14 @@ def run_agent_with_fallback(
             harness.record_limit(eng, last_out, model=model)
         if why and has_next:
             if hasattr(harness, "_emit_fallback"):
-                harness._emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], why)
+                harness.emit_fallback(eng, candidates[idx + 1][0], candidates[idx + 1][1], why)
             continue
         return last_out, last_rc, eng
     return last_out, last_rc, last_eng
+
+
+if _bq is not None:
+    _bq.set_default_runner(run_agent_with_fallback)
 
 
 def _is_placeholder_finding(item: dict[str, Any]) -> bool:
