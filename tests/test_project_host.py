@@ -112,6 +112,7 @@ def test_dash_settings_host_get_set_and_repo_hosts(tmp_path, monkeypatch):
     # Set to auto -> resolves to mac because of xcworkspace
     s1 = dash.settings("host-set", "ios-app", "auto")
     assert s1["mode"] == "auto" and s1["target"] == "mac" and s1["options"].get("host") == "auto"
+    assert "<!-- greenlight-base: src=" in (tmp_path / "lifecycles" / "ios-app.md").read_text()  # saved over a base it can follow
 
     # lifecycle-get returns host_info matching saved setting
     lc = dash.settings("lifecycle-get", "ios-app", "")

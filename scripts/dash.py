@@ -3624,7 +3624,7 @@ def _set_repo_host(arg, mode):
         opts.pop("host", None)
     else:
         opts["host"] = mode
-    md = greenlight.lifecycle_md(arg, {**doc, "options": opts})
+    md = greenlight.stamped_lifecycle_md(arg, {"options": opts}, unsent=[k for k in greenlight.BASE_PARTS if k != "options"])
     f = greenlight.STATE / "lifecycles" / f"{stem}.md"
     _atomic_write(f, md)
     updated = greenlight.lifecycle_doc(arg)
@@ -3830,11 +3830,8 @@ def settings(op, arg, stdin):
         f = greenlight.STATE / "lifecycles" / f"{stem}.md"
         if op == "lifecycle-set":
             data = json.loads(stdin)
-            if "checklist" not in data:  # an older app that doesn't know the checklist keeps it, rather than clearing it
-                data["checklist"] = greenlight.lifecycle_doc(arg)["checklist"]
-            if "local_checks" not in data:  # nor does it know the local gates: kept, never cleared by an older editor
-                data["local_checks"] = greenlight.lifecycle_doc(arg).get("local_checks", "")
-            md = greenlight.lifecycle_md(arg, data)
+            # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it
+            md = greenlight.stamped_lifecycle_md(arg, data, unsent=[k for k in ("checklist", "local_checks") if k not in data])
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(md)
         elif op == "lifecycle-reset":

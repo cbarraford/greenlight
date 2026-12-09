@@ -108,6 +108,17 @@ def _brief_rules(doc):
     return "\n".join(lines)
 
 
+def _lifecycle_ref(doc):
+    """The lifecycle file a brief names. The parts of your copy that follow its base (greenlight._follow_base) are older text
+    in your file, so the brief points at the base for those."""
+    ref = doc.get("file") or "(no MR: free-form goal)"
+    if parts := doc.get("follows_base"):
+        names = [{"stages": "steps", "local_checks": "local checks"}.get(k, k) for k in parts]
+        names = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
+        ref += f" (take its {names} from {doc['base']['file']} instead: my copy follows that base there)"
+    return ref
+
+
 def _custom_hint(doc):
     custom = [s["key"] for s in doc.get("stages") or []
               if s["key"] not in greenlight.BUILTIN and s.get("done") != "signoff" and (s.get("owner") or "agent") == "agent"]
@@ -380,7 +391,7 @@ def brief(r, card, handoff=""):
             else:
                 extra += "\nPush a fix as a new commit; a fresh verifier checks it. Don't record a verdict yourself."
         body = BRIEF.format(goal=r.get("goal") or mr.get("title") or nxt["action"], name=r["name"], project=r.get("project"),
-                            lifecycle=doc.get("file") or "(no MR: free-form goal)", custom_hint=_custom_hint(doc),
+                            lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=extra, rules=_brief_rules(doc), repo_rules=f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else "")
     overlap = conflict_radar.brief_warning(r.get("overlaps") if isinstance(r.get("overlaps"), list) else card.get("overlaps"))

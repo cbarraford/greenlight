@@ -133,6 +133,28 @@ def test_lifecycle_inside_the_worktree_is_untrusted(gl_home, tmp_path):
     assert not (tmp_path / "wt" / "pwned").exists()
 
 
+def test_your_copy_following_a_bundled_lifecycle_inside_the_worktree_runs_your_saved_checks(gl_home, tmp_path):
+    """Your saved copy's local checks that follow its base (greenlight._follow_base) are the base's, judged by the base's file:
+    when that is the branch under test, the branch's checks never run, and your copy's own (as you saved them) run instead."""
+    lc = tmp_path / "wt" / "lifecycles"
+    lc.mkdir(parents=True)
+    base = lc / "x.md"
+    base.write_text("# x\n\n1. `merge` — m.\n\n## Local Checks\n\n- `ok` — `true`\n")
+    with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (base, base.read_text(), "bundled")):
+        doc = greenlight.lifecycle_doc("octo/x")
+        own = greenlight.STATE / "lifecycles" / "x.md"
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_text(greenlight.stamped_lifecycle_md("octo/x", {**doc, "rules": "Mine."}))  # you changed only the rules
+        base.write_text(base.read_text().replace("- `ok` — `true`", "- `ok` — `touch pwned`"))  # the branch under test rewrites its checks
+        assert greenlight.lifecycle_doc("octo/x")["follows_base"] == ["local_checks"]
+        info = local_gates.declared("octo/x", str(tmp_path / "wt"))
+        res = local_gates.run(str(tmp_path / "wt"), "octo/x")
+        elsewhere = local_gates.declared("octo/x", str(tmp_path / "other"))  # a worktree that isn't the base's: the base's checks
+    assert not info["untrusted"] and [g["cmd"] for g in info["gates"]] == ["true"] and info["file"] == str(own), info
+    assert not res["untrusted"] and not (tmp_path / "wt" / "pwned").exists(), res
+    assert [g["cmd"] for g in elsewhere["gates"]] == ["touch pwned"] and elsewhere["file"] == str(base), elsewhere
+
+
 def test_approved_repo_lifecycle_and_yours_are_trusted_wherever_they_live(gl_home, tmp_path):
     wt = tmp_path / "wt"
     (wt / ".greenlight").mkdir(parents=True)

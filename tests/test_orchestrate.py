@@ -1145,6 +1145,13 @@ _fix = row("verfix", step="verified", action="Fix verification defects (round 1/
 with mock.patch.object(dash, "moves", return_value=[]):
     _fb = orchestrate.brief(_fix, ws_state.blank("verfix"))
 assert "Verification defect: Cancel leaves the dialog dirty" in _fb and "Could not prove: Safari" in _fb and "/srv/gl/verify/x.html" in _fb and "Don't record a verdict" in _fb, _fb
+# your copy follows its base for some parts (greenlight._follow_base): the brief sends the agent to the base's file for those
+_fdoc = {"file": "/srv/gl/lifecycles/x.md", "rules": "", "stages": [], "follows_base": ["stages", "local_checks"],
+         "base": {"file": "/skill/lifecycles/x.md", "source": "bundled"}}
+with mock.patch.object(dash, "moves", return_value=[]), mock.patch.object(greenlight, "lifecycle_doc", return_value=_fdoc):
+    _fb = orchestrate.brief(_fix, ws_state.blank("verfix"))
+assert ("Follow the lifecycle in /srv/gl/lifecycles/x.md (take its steps and local checks from /skill/lifecycles/x.md "
+        "instead: my copy follows that base there) end to end") in _fb, _fb
 hold_title = row("title-hold", goal="Merge !1: Hold\nHold until #67 merges", mrx={"title": "Hold"})
 assert "goal says hold: no merge" in ws_state.risks(hold_title)
 with mock.patch.object(greenlight, "orca", return_value={"terminals": []}), mock.patch.object(greenlight, "screen", return_value={"state": "working", "prob": 0.99}):

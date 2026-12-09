@@ -668,11 +668,31 @@ dash.settings("lifecycle-set", "greenlight", json.dumps({**g, "rules": "Always a
 g2 = dash.settings("lifecycle-get", "greenlight", "")
 assert (g2["source"], g2["rules"], g2["checklist"], g2["intro"]) == ("yours", "Always add a test.", "- `x.py`: check x", g["intro"])
 assert [s["key"] for s in g2["stages"]] == [s["key"] for s in g["stages"]]
+assert "<!-- greenlight-base: " in (dash.greenlight.STATE / "lifecycles/greenlight.md").read_text()  # saved over a base it can follow
 # an older app that doesn't send "checklist" keeps it; an explicit "" clears it
 dash.settings("lifecycle-set", "greenlight", json.dumps({k: v for k, v in g2.items() if k != "checklist"} | {"rules": "Keep checklist."}))
 assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == "- `x.py`: check x"
 dash.settings("lifecycle-set", "greenlight", json.dumps({**g2, "checklist": ""}))
 assert dash.settings("lifecycle-get", "greenlight", "")["checklist"] == ""
+# the app never sends local checks, and the host picker only options: a followed base's (a dev copy's is the PR's) never
+# lands in your file, and they keep following it
+_lb = Path(tempfile.mkdtemp()) / "lc-base.md"
+_lcv = lambda c: f"# lc\n\nWhy.\n\n1. `ci_green` — CI.\n2. `merge` — Merge.\n\n## Local Checks\n\n- `lint`: {c}\n"
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_lb, _lb.read_text(), "bundled")):
+    _lb.write_text(_lcv("make lint"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps({k: _g[k] for k in ("stages", "options", "checklist", "intro")} | {"rules": "Mine."}))
+    _lb.write_text(_lcv("make lint2"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert "lint2" in _g["local_checks"] and _g["follows_base"] == ["local_checks"], _g
+    dash.settings("lifecycle-set", "lc", json.dumps({k: _g[k] for k in ("stages", "options", "checklist", "intro")} | {"rules": "Mine 2."}))
+    dash.settings("host-set", "lc", "mac")
+    _lf = (dash.greenlight.STATE / "lifecycles/lc.md").read_text()
+    assert "make lint2" not in _lf and "make lint" in _lf and "Mine 2." in _lf, _lf
+    _lb.write_text(_lcv("make lint3"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert "lint3" in _g["local_checks"] and _g["options"].get("host") == "mac" and _g["rules"] == "Mine 2.", _g
+dash.settings("lifecycle-reset", "lc", "")
 assert dash.settings("lifecycle-reset", "greenlight", "")["source"] == "bundled"
 assert dash.settings("lifecycle-get", "../x", "")["error"]
 assert dash.settings("instructions-set", "-", "be terse")["text"] == "be terse\n"

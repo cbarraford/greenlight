@@ -771,6 +771,303 @@ assert [s["key"] for s in rev["stages"]] == ["merge"] and rev["checklist"] == "-
 gl_doc = greenlight.lifecycle_doc("octo/greenlight")  # the bundled one carries both, with no stray template braces
 assert gl_doc["rules"] and gl_doc["checklist"] and "{" not in gl_doc["rules"] + gl_doc["checklist"], gl_doc
 assert greenlight.lifecycle_doc("acme/release-train")["checklist"] == ""  # a lifecycle with none
+# your saved copy follows each part of its base you never changed (#417's reorder reached no one with an old full copy)
+_bf = greenlight.STATE / "base-follow.md"
+_base = lambda: (_bf, _bf.read_text(), "bundled")
+_v = lambda order, rules: ("# follow\n\nWhy.\n\nOptions: `automerge`\n\n" + "\n".join(
+    f"{i}. `{k}` — {k}." + (" Done: `label=reviewed`" if k == "reviewed" else "") for i, k in enumerate(order, 1)) + f"\n\n## Rules\n\n{rules}\n")
+_own = greenlight.STATE / "lifecycles/follow.md"
+_keys = lambda: [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]]
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _bf.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "r1"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))  # you changed only the options
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert (_d["source"], _d["intro"], _d.get("follows_base")) == ("yours", "Why.", None), _d  # the stamp is no part of the intro
+    _bf.write_text(_v(["ci_green", "verified", "reviewed", "milestone", "merge"], "r1"))  # the base adds a step: yours follows
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert _keys() == ["ci_green", "verified", "reviewed", "milestone", "merge"] and _d["follows_base"] == ["stages"], _d
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "stages": [s for s in _d["stages"] if s["key"] != "milestone"]}))
+    assert _keys() == ["ci_green", "verified", "reviewed", "merge"]  # you took it back out, as it was: that edit is yours and stays
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", _d))  # saved equal to the base again: it follows again
+    _bf.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "r1"))
+    assert _keys() == ["ci_green", "verified", "reviewed", "merge"]
+    _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r2"))  # the base reorders and rewrites its rules
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert _keys() == ["ci_green", "reviewed", "verified", "merge"] and _d["rules"] == "r2" and _d["options"] == {"solo": ""}, _d
+    assert _d["follows_base"] == ["stages", "rules"] and _d["base"] == {"file": str(_bf), "source": "bundled"}, _d
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "stages": _d["stages"][::-1][1:] + [_d["stages"][-1]]}))
+    _mine = _keys()  # you reordered the steps yourself: a later base change never takes that back
+    assert _mine == ["verified", "reviewed", "ci_green", "merge"], _mine
+    _bf.write_text(_v(["ci_green", "verified", "merge"], "r3"))
+    assert _keys() == _mine and greenlight.lifecycle_doc("acme/follow")["rules"] == "r3"
+    _own.write_text(_v(["ci_green", "verified", "reviewed", "merge"], "old"))  # a copy saved before stamps: all yours, as before
+    _bf.write_text(_v(["ci_green", "reviewed", "verified", "merge"], "r4"))
+    assert _keys() == ["ci_green", "verified", "reviewed", "merge"] and "follows_base" not in greenlight.lifecycle_doc("acme/follow")
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", greenlight.lifecycle_doc("acme/follow")))
+    _bf = _bf.rename(_bf.with_name("other-follow.md"))  # another bundled file is the base now (by name)
+    _bf.write_text(_v(["merge"], "r5").replace("Why.", "Because."))
+    assert greenlight.lifecycle_doc("acme/follow")["intro"] == "Why."  # the intro you never changed doesn't follow that file
+_own.unlink()
+# a save that doesn't send a part (the app never sends local checks; the host picker sends only options) keeps your saved text
+# of one that follows its base, and it keeps following: a dev copy's base is the PR's, and its checks never land in your file
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _lc = lambda c: _v(["ci_green", "merge"], "r1") + f"\n## Local Checks\n\n- `lint`: {c}\n"
+    _bf.write_text(_lc("make lint"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_lc("make lint2"))  # the base under test (a PR's) changes its checks
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert _d["follows_base"] == ["local_checks"] and "lint2" in _d["local_checks"], _d
+    _sent = {k: v for k, v in _d.items() if k != "local_checks"}
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_sent, "rules": "Mine."}, unsent=["local_checks"]))
+    assert "lint2" not in _own.read_text() and "make lint" in _own.read_text(), _own.read_text()
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {"options": {"solo": ""}},
+                                                    unsent=[k for k in greenlight.BASE_PARTS if k != "options"]))
+    _d = greenlight.lifecycle_doc("acme/follow")  # still following, and what you set stayed yours
+    assert "lint2" not in _own.read_text() and "lint2" in _d["local_checks"] and _d["follows_base"] == ["local_checks"], _d
+    assert (_d["rules"], _d["intro"], _d["options"]) == ("Mine.", "Mine.", {"solo": ""}), _d
+    _bf.write_text(_lc("make lint"))  # an unsent part of yours that the base later matches follows, like a sent one
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {"options": {}}, unsent=["intro", "stages", "rules", "checklist", "local_checks"]))
+    _bf.write_text(_lc("make lint3"))
+    assert "lint3" in greenlight.lifecycle_doc("acme/follow")["local_checks"]
+_own.unlink()
+# a copy saved over a bundled lifecycle keeps it as its base after a repo playbook is approved: a save never freezes what followed it
+_play = greenlight.STATE / "base-play.md"
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_play, _play.read_text(), "repo") if repo and _play.exists() else _base()):
+    _bf.write_text(_v(["ci_green", "merge"], "b1"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_v(["ci_green", "merge"], "b2"))
+    assert greenlight.lifecycle_doc("acme/follow")["rules"] == "b2"
+    _play.write_text(_v(["ci_green", "qa", "merge"], "p1"))  # the repo's playbook, approved
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "options": {"solo": ""}}))
+    assert "src=bundled " in _own.read_text()
+    _bf.write_text(_v(["ci_green", "merge"], "b3"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert (_d["rules"], _d["intro"], _d["options"], _d["follows_base"]) == ("b3", "Mine.", {"solo": ""}, ["rules"]), _d
+_own.unlink()
+_play.unlink()
+# a base's steps no save could write (a check step after merge) aren't followed, so your copy still saves; its rules are, and
+# once its steps are fixed they follow again
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _bf.write_text(_v(["ci_green", "merge"], "b1"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_v(["ci_green", "merge"], "b2").replace("2. `merge` — merge.", "2. `merge` — merge.\n3. `deploy` — d. Done: `check=deploy`"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "merge"] and (_d["rules"], _d["follows_base"]) == ("b2", ["rules"]), _d
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))  # saves, keeping the stamp
+    _bf.write_text(_v(["ci_green", "deploy", "merge"], "b3"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "deploy", "merge"] and _d["rules"] == "b3", _d
+_own.unlink()
+# a save through another repo by the same name stamps that repo's base, even one whose steps no save could write
+_ids = {"orgx/app": "idx", "orgy/app": "idy"}
+_own = greenlight.STATE / "lifecycles/app.md"
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: (_bf, _bf.read_text(), "repo")), \
+        mock.patch.object(greenlight, "_base_id", lambda p, k, f=None: _ids[p]):
+    _bf.write_text(_v(["ci_green", "merge"], "x1"))
+    _own.write_text(greenlight.stamped_lifecycle_md("orgx/app", {**greenlight.lifecycle_doc("orgx/app"), "intro": "Mine."}))
+    assert " id=idx " in _own.read_text()
+    _bf.write_text(_v(["merge", "ci_green"], "y1"))  # orgy's playbook: a step after merge no save could write
+    _own.write_text(greenlight.stamped_lifecycle_md("orgy/app", greenlight.lifecycle_doc("orgy/app")))
+    assert " id=idy " in _own.read_text(), _own.read_text()
+    _bf.write_text(_v(["ci_green", "qa", "merge"], "y2"))  # orgy fixes it: your steps were orgx's, so they're no part of orgy's
+    assert [s["key"] for s in greenlight.lifecycle_doc("orgy/app")["stages"]] == ["ci_green", "merge"]
+_own.unlink()
+_own = greenlight.STATE / "lifecycles/follow.md"
+_cr = _v(["ci_green", "merge"], "c1").replace("Options: `automerge`", "Options: `automerge` `milestone=a\rb`")  # a playbook's raw bytes
+assert greenlight._as_saved("acme/follow", _bf, _cr, "repo")[1] == {"options"}  # a guard: no parsed file holds such an option
+# a step a save rewrites again on the next save (a dropped Owner: joins Run: to a command) is read as it settles, so it follows
+_nest = lambda extra: f"# n\n\n1. `ci_green` — CI. Run: Owner: `me` `make ci`\n2. `qa` — QA.\n{extra}3. `merge` — m.\n"
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _bf.write_text(_v(["ci_green", "qa", "merge"], "n1"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_nest(""))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "options": {"solo": ""}}))
+    _bf.write_text(_nest("3. `docs` — Docs.\n").replace("3. `merge`", "4. `merge`"))
+    assert [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]] == ["ci_green", "qa", "docs", "merge"]
+    _own.unlink()  # a first save over such a base (the page shows it as read) follows it too, however deep it nests
+    _bf.write_text(_nest("").replace("Run: Owner:", "Run: Owner: Phase:").replace("`me` `make ci`", "`build` `me` `make ci`"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    _bf.write_text(_bf.read_text().replace("3. `merge`", "3. `docs` — Docs.\n4. `merge`"))
+    assert greenlight.lifecycle_doc("acme/follow")["follows_base"] == ["stages"]
+    _deep = "# d\n\n1. `merge` — m.\n2. `deploy` — d. Done: Run: `x` `check=b`\n"  # settles into a check step after merge
+    assert greenlight._as_saved("acme/follow", _bf, _deep, "bundled")[1] == {"stages"}
+_own.unlink()
+# a playbook committed with CRLF line endings (trust reads its raw bytes) parses as read_text reads any other lifecycle: its
+# multi-line parts still follow, and a bare CR is a line break in the copy-less reading and in your copy's alike
+_raw = []
+_trusted = lambda m: ({"repo": str(greenlight.STATE), "files": {greenlight.trust.LIFECYCLE: _raw[-1]}}, True)
+with mock.patch.object(greenlight, "repo_main", lambda p: "/srv/crlf"), mock.patch.object(greenlight.trust, "trusted", _trusted), \
+        mock.patch.object(greenlight, "_base_id", lambda p, k, f=None: "idc"):
+    _raw.append(_v(["ci_green", "merge"], "Rule one.\nRule two.").replace("\n", "\r\n"))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "options": {"solo": ""}}))
+    _raw.append(_v(["ci_green", "merge"], "Rule one.\nRule two.\nRule three.").replace("\n", "\r\n"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert (_d["rules"], _d["follows_base"]) == ("Rule one.\nRule two.\nRule three.", ["rules"]), _d
+    _raw.append(_raw[-1].replace("Why.", "Why.\r1. `merge` — see below."))  # the playbook now reads with merge twice
+    _own.unlink()
+    assert [s["key"] for s in greenlight.lifecycle_doc("acme/follow")["stages"]] == ["merge", "ci_green", "merge"]
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**_d, "intro": "Mine."}))  # your copy keeps its own steps
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "merge"] and "stages" not in _d.get("follows_base", []), _d
+    greenlight.stamped_lifecycle_md("acme/follow", _d)  # and your copy still saves
+_own.unlink()
+# a copy saved over default.md keeps following it when a bundled lifecycle for the repo ships later, and a save keeps that base
+_dflt = greenlight.ROOT / "lifecycles/default.md"
+with mock.patch.object(greenlight, "ROOT", greenlight.STATE / "skill"):
+    (greenlight.ROOT / "lifecycles").mkdir(parents=True)
+    _dm = greenlight.ROOT / "lifecycles/default.md"
+    _dm.write_text(_dflt.read_text() + "\n## Rules\n\nD1.\n")
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "options": {"solo": ""}}))
+    assert "src=default " in _own.read_text()
+    (greenlight.ROOT / "lifecycles/follow.md").write_text(_v(["ci_green", "merge"], "B1."))  # the skill ships one for this repo
+    _dm.write_text(_dm.read_text().replace("D1.", "D2."))
+    assert "D2." in greenlight.lifecycle_doc("acme/follow")["rules"]
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", greenlight.lifecycle_doc("acme/follow")))
+    _dm.write_text(_dm.read_text().replace("D2.", "D3."))
+    assert "src=default " in _own.read_text() and "D3." in greenlight.lifecycle_doc("acme/follow")["rules"]
+_own.unlink()
+# a hand-written base a save tidies (a step's double space, a Run: off a sign-off) still follows in the parts you never changed
+_hw = lambda extra: f"# hw\n\n1. `ci_green` — CI green.  Then wait.\n2. `qa` — QA. Done: `label=qa` Run: `make qa`\n{extra}3. `merge` — m.\n"
+with mock.patch.object(greenlight, "_base_source", lambda p, repo=True: _base()):
+    _bf.write_text(_hw(""))
+    _own.write_text(greenlight.stamped_lifecycle_md("acme/follow", {**greenlight.lifecycle_doc("acme/follow"), "intro": "Mine."}))
+    assert "follows_base" not in greenlight.lifecycle_doc("acme/follow")  # unchanged, so nothing to take from it
+    _bf.write_text(_hw("3. `docs` — Docs.\n").replace("3. `merge`", "4. `merge`"))
+    _d = greenlight.lifecycle_doc("acme/follow")
+    assert [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "docs", "merge"] and _d["follows_base"] == ["stages"], _d
+_own.unlink()
+# a copy follows only the kind of base it was saved over: a repo playbook whose trust lapsed is no reason to take default.md's steps
+from pathlib import Path as _Path
+_rp = _Path(tempfile.mkdtemp()) / "followapp"
+(_rp / ".greenlight").mkdir(parents=True)
+subprocess.run(["git", "init", "-q", str(_rp)], check=True)
+_rl = _rp / ".greenlight/lifecycle.md"
+_rl.write_text("# app\n\nOptions: `automerge`\n\n1. `ci_green` — CI.\n2. `qa` — QA. Done: `signoff`\n3. `merge` — m.\n\n## Rules\n\nRepo rule.\n")
+import trust
+trust.allow(str(_rp))
+_own = greenlight.STATE / "lifecycles/followapp.md"
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), {**greenlight.lifecycle_doc(str(_rp)), "intro": "Mine."}))
+assert "src=repo " in _own.read_text()
+_rl.write_text(_rl.read_text() + "More.\n")  # an upstream edit: the playbook waits for your approval again
+greenlight.UNTRUSTED.clear()
+_d = greenlight.lifecycle_doc(str(_rp))
+assert [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"] and _d["rules"] == "Repo rule." and "follows_base" not in _d, _d
+assert len(greenlight.UNTRUSTED) == 1  # and you're asked to approve it again
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), {**_d, "options": {"solo": ""}}))  # a Settings save meanwhile
+assert "src=repo " in _own.read_text()  # keeps the playbook as its base, not default.md
+trust.allow(str(_rp))  # approved: the playbook's new rules reach your copy, your intro stays
+_d = greenlight.lifecycle_doc(str(_rp))
+assert (_d["rules"], _d["intro"], _d["follows_base"], _d["base"]["source"]) == ("Repo rule.\nMore.", "Mine.", ["rules"], "repo"), _d
+assert _d["options"] == {"solo": ""} and [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"], _d
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), _d))  # a save while trusted takes the playbook's current hashes
+_rl.write_text(_rl.read_text() + "Most.\n")
+trust.allow(str(_rp))
+assert greenlight.lifecycle_doc(str(_rp))["rules"] == "Repo rule.\nMore.\nMost.", _own.read_text()  # so its next edit arrives too
+_rb = _Path(tempfile.mkdtemp()) / "followapp"  # another repo by the same name shares that copy, never its stamp
+(_rb / ".greenlight").mkdir(parents=True)
+subprocess.run(["git", "init", "-q", str(_rb)], check=True)
+(_rb / ".greenlight/lifecycle.md").write_text(_rl.read_text().replace("Repo rule.", "Other rule.").replace("3. `merge`", "3. `qa2` — Q.\n4. `merge`"))
+greenlight.UNTRUSTED.clear()
+assert greenlight.lifecycle_doc(str(_rb))["rules"] == "Repo rule.\nMore."  # its playbook awaits approval: your file's text
+assert not greenlight.UNTRUSTED  # and reading it never asks you to approve a playbook your copy wouldn't follow anyway
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rb), greenlight.lifecycle_doc(str(_rb))))  # saved meanwhile: re-stamped
+assert "src=default " in _own.read_text()
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), greenlight.lifecycle_doc(str(_rp))))  # saved on the first repo
+assert "src=default " in _own.read_text()  # keeps default.md, the base it was saved over last: no playbook's parts frozen
+trust.allow(str(_rb))
+_d = greenlight.lifecycle_doc(str(_rb))  # approved, the other repo's playbook is still not the base you saved over
+assert [s["key"] for s in _d["stages"]] == ["ci_green", "qa", "merge"] and "follows_base" not in _d, _d  # its qa2 never comes in
+_own.unlink()
+_rl.write_text(_rl.read_text() + "Again.\n")  # untrusted again; a copy saved over default.md never reads (nor pings about) it
+greenlight.UNTRUSTED.clear()
+_own.write_text(greenlight.stamped_lifecycle_md(str(_rp), {**greenlight.lifecycle_doc(str(_rp)), "intro": "Mine."}))
+assert "src=default " in _own.read_text()
+greenlight.UNTRUSTED.clear()
+assert greenlight.lifecycle_doc(str(_rp))["intro"] == "Mine." and not greenlight.UNTRUSTED
+_own.unlink()
+# two clones of one forge project are one base: Settings (by folder name) and the scan (by forge path) may pick either
+_clones = [_Path(tempfile.mkdtemp()) / n for n in ("cloneapp", "cloneapp-review")]
+for _c in _clones:
+    (_c / ".greenlight").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(_c)], check=True)
+    subprocess.run(["git", "-C", str(_c), "remote", "add", "origin", "https://example.invalid/acme/cloneapp.git"], check=True)
+    (_c / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR.\n")
+    trust.allow(str(_c))
+greenlight.REPO_MAIN.update({"cloneapp": (greenlight.time.monotonic(), str(_clones[0])), "acme/cloneapp": (greenlight.time.monotonic(), str(_clones[1]))})
+_own = greenlight.STATE / "lifecycles/cloneapp.md"
+_own.write_text(greenlight.stamped_lifecycle_md("cloneapp", {**greenlight.lifecycle_doc("cloneapp"), "intro": "Mine."}))
+(_clones[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR2.\n")
+trust.allow(str(_clones[1]))
+assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."  # the scan's clone: the same playbook, so it follows
+with mock.patch.object(greenlight, "repo_main", lambda p: None):  # a save that can't tell which repo this is keeps the stamp
+    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", greenlight.lifecycle_doc("cloneapp")))
+assert "src=repo " in _own.read_text() and greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R2."
+greenlight.REPO_IDS.clear()  # a git that fails to answer: no id (for a TTL, not 30 s per call), nothing follows, a save keeps the stamp
+_stamped = _own.read_text().splitlines()[1]
+_cfg = _clones[1] / ".git/config"
+_cfg.write_text(_cfg.read_text() + "[broken\n")  # git runs but fails (exit 128): no id either, never the checkout's path
+assert greenlight._base_id("acme/cloneapp", "repo") is None
+_cfg.write_text(_cfg.read_text().replace("[broken\n", ""))
+greenlight.REPO_IDS.clear()
+with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
+    assert greenlight._base_id("acme/cloneapp", "repo") is None and greenlight.ade_common.git.call_count == 1
+    assert greenlight._base_id("acme/cloneapp", "repo") is None and greenlight.ade_common.git.call_count == 1
+    _d = greenlight.lifecycle_doc("cloneapp")
+    assert "follows_base" not in _d, _d
+    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", _d))  # saves your copy's own, older text
+assert _own.read_text().splitlines()[1] == _stamped
+greenlight.REPO_IDS.clear()  # its TTL is up
+(_clones[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR3.\n")
+trust.allow(str(_clones[1]))
+assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R3."  # which still follows once git answers
+_main = greenlight.repo_main("acme/cloneapp")
+greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_MAIN_TTL - 1, "stale")  # a long-lived process
+assert greenlight._base_id("acme/cloneapp", "repo") == greenlight._base_id("cloneapp", "repo") and greenlight.REPO_IDS[_main][1] == "example.invalid/acme/cloneapp"
+_good = greenlight._base_id("acme/cloneapp", "repo")
+greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_MAIN_TTL - 1, "example.invalid/acme/cloneapp")
+with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
+    assert greenlight._base_id("acme/cloneapp", "repo") == _good  # a git that fails later keeps the key it gave before
+greenlight.REPO_IDS[_main] = (greenlight.time.monotonic() - greenlight.REPO_FAIL_TTL - 1, "")  # a failure is asked again sooner
+assert greenlight._base_id("acme/cloneapp", "repo") == _good
+_own.unlink()  # a first save while git can't answer: a stamp without its id, which follows nothing while unsure
+greenlight.REPO_IDS.clear()
+with mock.patch.object(greenlight.ade_common, "git", side_effect=subprocess.TimeoutExpired("git", 30)):
+    _own.write_text(greenlight.stamped_lifecycle_md("cloneapp", greenlight.lifecycle_doc("cloneapp")))
+    assert "src=repo " in _own.read_text() and " id=" not in _own.read_text()
+    (_clones[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR5.\n")
+    trust.allow(str(_clones[1]))
+    assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R."  # the first clone's text, as saved: R5. never arrives
+greenlight.REPO_IDS.clear()  # its TTL is up
+assert greenlight.lifecycle_doc("acme/cloneapp")["rules"] == "R."  # nor once git answers, until a save that knows the id
+(_clones[1] / ".greenlight/lifecycle.md").write_text("# app\n\n1. `ci_green` — CI.\n2. `merge` — m.\n\n## Rules\n\nR6.\n")  # unapproved
+_own.write_text(greenlight.stamped_lifecycle_md("acme/cloneapp", greenlight.lifecycle_doc("acme/cloneapp")))  # a save meanwhile
+assert "src=repo " in _own.read_text() and " id=" not in _own.read_text()  # keeps the playbook as its base, not default.md
+subprocess.run(["git", "-C", str(_clones[0]), "remote", "remove", "origin"], check=True)  # no origin at all: its checkout
+greenlight.REPO_IDS.clear()
+assert greenlight._base_id("cloneapp", "repo") == greenlight.hashlib.sha256(str(_clones[0]).encode()).hexdigest()[:8]
+assert greenlight._stamp("# t\n<!-- greenlight-base: src=default\nWhy. -->\n") == {}  # a stamp is one line (no scan to the end)
+# a stamp line with trailing blanks, or moved above the title, is still the stamp, and never part of the intro
+_txt = "# t lifecycle\n<!-- greenlight-base: src=default -->\n\nWhy.\n\n1. `merge` — m.\n"
+for _t in (_txt.replace("-->", "-->  "), "<!-- greenlight-base: src=default -->\n" + _txt.replace("<!-- greenlight-base: src=default -->\n", ""),
+           "<!-- greenlight-base: src=default -->\n\n" + _txt.replace("<!-- greenlight-base: src=default -->\n", "")):
+    assert greenlight._stamp(_t) == {"src": "default"} and greenlight._parse_lifecycle(_Path("t.md"), _t, "yours")["intro"] == "Why.", _t
+# one forge project however its remote is written
+_at = "@"  # fixtures spell the remotes' user part apart, so no scan reads them as an address
+assert {greenlight._forge_key(r) for r in ("git" + _at + "GitHub.com:acme/app.git", "https://github.com/acme/app",
+        "ssh://git" + _at + "github.com/acme/app.git", "ssh://git" + _at + "ssh.github.com:443/acme/app.git", "git" + _at + "SSH.GitHub.com:acme/app",
+        "https://token" + _at + "github.com/acme/app.git/", "ssh://git" + _at + "github.com:22/acme/app")} == {"github.com/acme/app"}
+assert greenlight._forge_key("git" + _at + "github.com:1234/app.git") == "github.com/1234/app" != greenlight._forge_key("git" + _at + "github.com:5678/app")
+assert greenlight._forge_key("git" + _at + "ssh.example.com:team/app") != greenlight._forge_key("git" + _at + "example.com:team/app")
+assert greenlight._forge_key("https://git.example.com:3000/acme/app.git") == "git.example.com:3000/acme/app" != greenlight._forge_key("https://git.example.com/acme/app")
+assert greenlight._forge_key("ssh://git" + _at + "altssh.bitbucket.org:443/team/repo.git") == greenlight._forge_key("https://bitbucket.org/team/repo") == "bitbucket.org/team/repo"
+assert greenlight._forge_key("../app.git") == greenlight._forge_key("sibling/app.git") == "" and greenlight._forge_key("git" + _at + "srv:/git/App.git") != greenlight._forge_key("git" + _at + "srv:/git/app.git")
+assert greenlight._forge_key("ssh://git" + _at + "git.example.com:2222/acme/app.git") == "git.example.com:2222/acme/app"
+assert {greenlight._forge_key(r) for r in ("git" + _at + "h:2222/x://y", "git" + _at + "h:x://y", "y:x://h.example:3000/a")} == {""}  # git refuses them
+assert greenlight._forge_key("/srv/repos/app") == ""
+assert greenlight._forge_key("git" + _at + "gitlab.com:acme/ops/app.git") == "gitlab.com/acme/ops/app" == greenlight._forge_key("ssh://git" + _at + "ALTSSH.GitLab.com:443/acme/ops/app.git")
+_own.unlink()
 cw = {"project": "acme/custom", "goal": "", "branch": "b"}
 assert greenlight.evaluate(cw, mr(labels=[]), None)["step"] == "qa"
 e = greenlight.evaluate(cw, mr(labels=["qa-ok"]), None)

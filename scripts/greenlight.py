@@ -800,19 +800,39 @@ def _repo_lifecycle(project):
         return None
     if trust.LIFECYCLE not in snap["files"]:
         return None
-    return Path(snap["repo"]) / trust.LIFECYCLE, snap["files"][trust.LIFECYCLE]
+    # trust reads its raw bytes: line endings as read_text gives every other lifecycle (and your copy), so all parse alike
+    return Path(snap["repo"]) / trust.LIFECYCLE, snap["files"][trust.LIFECYCLE].replace("\r\n", "\n").replace("\r", "\n")
 
 
 def lifecycle_source(project):
     """(file, text, source): ~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md (yours, always trusted), else the
     repo main checkout's .greenlight/lifecycle.md (only once trust.py allows it), else bundled, else default.md."""
-    names = _lifecycle_names(project)
-    if own := next((f for f in (STATE / "lifecycles" / n for n in names) if f.exists()), None):
+    if own := _own_lifecycle(project):
         return own, own.read_text(), "yours"
-    if found := _repo_lifecycle(project):
+    return _base_source(project)
+
+
+def _own_lifecycle(project):
+    """Your own saved copy (~/.greenlight/lifecycles/<org>__<repo>.md or <repo>.md), else None."""
+    return next((f for f in (STATE / "lifecycles" / n for n in _lifecycle_names(project)) if f.exists()), None)
+
+
+def _base_source(project, repo=True):
+    """What your own lifecycle overrides: lifecycle_source without it. repo=False skips the repo's playbook (and its trust ping)."""
+    names = _lifecycle_names(project)
+    if repo and (found := _repo_lifecycle(project)):
         return found[0], found[1], "repo"
     f = next((f for f in (ROOT / "lifecycles" / n for n in names) if f.exists()), ROOT / "lifecycles" / "default.md")
     return f, f.read_text(), "default" if f.name == "default.md" else "bundled"
+
+
+def _kind_base(project, src):
+    """The base a copy stamped src= follows, or is saved over again: the repo's playbook only for src=repo (or a first save,
+    src None), and for src=default default.md itself, even once a bundled lifecycle for this repo ships."""
+    if src == "default":
+        f = ROOT / "lifecycles" / "default.md"
+        return f, f.read_text(), "default"
+    return _base_source(project, repo=src in (None, "repo"))
 
 
 def lifecycle_file(project):
@@ -867,9 +887,188 @@ SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.
 
 
 def lifecycle_doc(project):
-    """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source}.
-    A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` / `Phase:`."""
+    """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
+    follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` /
+    `Phase:`. follows_base: the parts of your own copy taken from its base ({file, source}) instead, because you never changed them
+    (saved: your file's own text of each)."""
     f, text, source = lifecycle_source(project)
+    doc = _parse_lifecycle(f, text, source)
+    if source == "yours" and (stamp := _stamp(text)):
+        _follow_base(project, doc, stamp)
+    return doc
+
+
+# your saved lifecycle remembers the base it was saved over: its kind (src: repo, bundled or default), which one (id: _base_id)
+# and one hash per part.
+# A part still equal to that base's is one you never changed, so it follows the base from then on; a part you changed stays yours
+BASE_RE = re.compile(r"^<!-- greenlight-base: ([^>\n]*) -->[ \t]*(?:\n|\Z)", re.M)  # its newline too: a title under it stays the title
+BASE_PARTS = ("intro", "options", "stages", "rules", "checklist", "local_checks")
+TIDY_ROUNDS = 20  # _as_saved: saves before a base must have settled (each nested Run:/Owner: token takes one)
+
+
+def _stamp(text):
+    m = BASE_RE.search(text)
+    return dict(x.split("=", 1) for x in m[1].split() if "=" in x) if m else {}
+
+
+REPO_IDS: dict[str, tuple[float, str]] = {}  # main checkout -> (when, its forge project or checkout; "" git couldn't tell)
+REPO_FAIL_TTL = 60  # _base_id: a git that never answered is asked again sooner (meanwhile nothing follows); one that did keeps its key
+
+
+SSH_443_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com", "altssh.bitbucket.org": "bitbucket.org"}
+# Ports dropped from a key. Any other port stays in it, so one server's ssh on :2222 and its https get two keys; that only
+# stops a follow, it never merges two projects.
+DEFAULT_PORTS = {"22", "80", "443", "9418"}
+_SCHEME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*://")  # git's is_url: a remote that starts so is a URL
+
+
+def _forge_key(remote):
+    """A remote's host/path however it's written (adopt.parse_remote), its host lowercased (a path's case can matter); "" when
+    it names no host (a plain local or relative path). A port outside DEFAULT_PORTS stays in it; the forges' SSH-over-443
+    hosts are the forge's own (SSH_443_HOSTS)."""
+    import adopt  # noqa: PLC0415 - adopt imports greenlight
+    remote = remote.strip()
+    # git's rule without a scheme: user@host:path when a colon comes before any slash (all after it is the path, an all-digit
+    # owner too, never a port; git's rare user@[host:port]:path form gets a key of its own), anything else a local path; a "://"
+    # later on is one git refuses
+    if not _SCHEME_RE.match(remote):
+        if "://" in remote:
+            return ""
+        remote, scp = re.subn(r"^([^/:]+):", r"\1/", remote, count=1)
+        if not scp:
+            return ""
+    m = re.match(_SCHEME_RE.pattern + r"(?:[^@/]+@)?[^/:]+:(\d+)/", remote)
+    port = f":{m[1]}" if m and m[1] not in DEFAULT_PORTS else ""
+    host, path = adopt.parse_remote(remote)
+    host = (host or "").lower()
+    return f"{SSH_443_HOSTS.get(host, host)}{port}/{path}" if host else ""
+
+
+def _base_id(project, kind, f=None):
+    """Which base: a repo playbook by its forge project (so two clones agree and another repo by the same name doesn't; its
+    main checkout when origin isn't a forge URL or there is none), None when that can't be told here (no checkout, or
+    git has never answered); else the file's name."""
+    if kind != "repo":
+        key = Path(f).name
+    elif not (main := repo_main(project)):
+        return None
+    else:
+        hit = REPO_IDS.get(main)
+        if not hit or time.monotonic() - hit[0] >= (REPO_MAIN_TTL if hit[1] else REPO_FAIL_TTL):
+            try:
+                url = ade_common.git(main, "remote", "get-url", "origin")  # "" with no origin, or when git fails: rev-parse tells
+                key = _forge_key(url) or (main if url or ade_common.git(main, "rev-parse", "--git-dir") else "")
+            except Exception:  # noqa: BLE001 - git timed out or couldn't run: cached like an answer (see REPO_FAIL_TTL), not 30 s a call
+                key = ""
+            hit = REPO_IDS[main] = (time.monotonic(), key or (hit[1] if hit else ""))  # a failure keeps the last good key
+        if not (key := hit[1]):
+            return None
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def _part_hash(doc, k):
+    return hashlib.sha256(json.dumps(doc.get(k), sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _follow_base(project, doc, stamp):
+    """Each part of your copy you never changed takes the base's current one (a reorder, a new rule): doc["follows_base"] lists
+    them, doc["base"] is that base's {file, source}. When the current base isn't the stamp's (src and id: the playbook awaits
+    your approval, a bundled file is gone, or this is another repo by the same name), all stays yours; so does a part of the
+    base no save could write (_as_saved's refused: a step lifecycle_md refuses), so your copy still saves."""
+    if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
+        return  # you changed every part: the base needn't even be read
+    src = stamp.get("src", "")
+    if src == "repo" and (not stamp.get("id") or _base_id(project, "repo") != stamp["id"]):
+        return  # another repo by that name, or one that can't be told apart: its playbook isn't even read (nor pinged about)
+    found = _kind_base(project, src)
+    if found[2] != src or stamp.get("id") != _base_id(project, found[2], found[0]):
+        return  # another base: the playbook awaits your approval, or a bundled file is gone
+    base, refused = _as_saved(project, *found)  # as the stamp hashed it, so a base a save would tidy isn't "followed" unchanged
+    if moved := [k for k in same if k not in refused and stamp[k] != _part_hash(base, k)]:  # the base moved since the stamp
+        doc["saved"] = {k: doc[k] for k in moved}  # your file's own text of each
+        doc.update({k: base[k] for k in moved}, follows_base=moved)
+        doc["base"] = {"file": base["file"], "source": base["source"]}
+
+
+def stamped_lifecycle_md(project, doc, unsent=()):
+    """lifecycle_md for your own saved copy, stamped with the base it overrides as of now (see BASE_RE), or with the stamp it
+    had while this repo's playbook can't be followed from here (_keeps_stamp). A save for another repo by the same name
+    stamps the copy with that repo's base instead. A part of the very base it had that no save could write keeps its old
+    hash, so what you left alone follows the base's fix. unsent: the parts the caller didn't send (an older app's, or all
+    but the one it changes) stay as they are; one following its base keeps your saved text and its old hash, so it still
+    follows (and a dev copy's base, the PR's, never lands in your file)."""
+    cur = lifecycle_doc(project) if unsent else {}
+    held = {k for k in unsent if k in cur.get("follows_base", ())}
+    doc = {**doc, **{k: cur.get(k, "") for k in unsent}, **{k: cur["saved"][k] for k in held}}
+    md = _settled_md(project, doc)
+    prev = _stamp(own.read_text()) if (own := _own_lifecycle(project)) else {}
+    # a copy saved over a bundled or default lifecycle keeps that base: one approved or shipped since would freeze what followed it
+    f, text, kind = _kind_base(project, prev.get("src"))
+    bid = _base_id(project, kind, f)
+    if _keeps_stamp(project, prev, kind, bid):
+        stamp = {k: prev[k] for k in ("src", "id", *BASE_PARTS) if k in prev}
+    else:
+        base, refused = _as_saved(project, f, text, kind)
+        kept = refused | held if (prev.get("src"), prev.get("id")) == (kind, bid) else set()
+        stamp = {"src": kind, **({"id": bid} if bid else {}),
+                 **{k: prev[k] if k in kept and k in prev else _part_hash(base, k) for k in BASE_PARTS}}
+    title, _, rest = md.partition("\n")
+    return f"{title}\n<!-- greenlight-base: {' '.join(f'{k}={v}' for k, v in stamp.items())} -->\n{rest}"
+
+
+def _settled_md(project, doc):
+    """lifecycle_md, saved again until it reads back as written: the text _as_saved hashes a base by, so a first save of a base
+    that settles over several saves still follows it. A later round it refuses leaves the one-save text."""
+    md = lifecycle_md(project, doc)
+    for _ in range(TIDY_ROUNDS):
+        try:
+            nxt = lifecycle_md(project, _parse_lifecycle(STATE / "lifecycles" / "settle.md", md, "yours"))
+        except ValueError:
+            return md
+        if nxt == md:
+            break
+        md = nxt
+    return md
+
+
+def _as_saved(project, f, text, kind):
+    """(base, refused): a base as your saved copy of it reads back however often it's saved (lifecycle_md tidies a step's
+    whitespace and keeps Run: only on a sign-off; a token it drops can join two others, so it's saved until it settles), and
+    a part you never changed hashes equal to its stamp. refused: the parts no save could write, at any round (steps
+    lifecycle_md refuses; options are checked too, though a parsed file can't hold one it refuses), kept as written."""
+    base = _parse_lifecycle(f, text, kind)
+    stub = {"stages": [{"key": "merge"}], "options": {}}  # the only parts lifecycle_md can refuse, each checked alone
+    cur, refused = base, set()
+    for _ in range(TIDY_ROUNDS):  # a round that changes a step drops a token from it: it settles
+        refused |= {k for k in stub if not _writes(project, {**stub, k: cur[k]})}
+        nxt = _parse_lifecycle(f, lifecycle_md(project, {**cur, **{k: stub[k] for k in refused}}), kind)
+        nxt = {**nxt, **{k: base[k] for k in refused}}
+        if all(_part_hash(nxt, k) == _part_hash(cur, k) for k in BASE_PARTS):
+            return nxt, refused
+        cur = nxt
+    return {**cur, "stages": base["stages"]}, refused | {"stages"}  # never settled: its steps aren't followed
+
+
+def _writes(project, doc):
+    try:
+        lifecycle_md(project, doc)
+    except ValueError:
+        return False
+    return True
+
+
+def _keeps_stamp(project, prev, kind, bid):
+    """A save keeps a src=repo stamp while that playbook can't be followed from here: it awaits your approval (the base is
+    no repo's now), or which repo this is can't be told (no checkout, or git has never answered). What you saw and saved
+    then is your copy's own text, unfollowed: a part you left alone still matches the stamp and follows the playbook later."""
+    if prev.get("src") != "repo":
+        return False
+    if kind == "repo":
+        return bid is None
+    return not prev.get("id") or _base_id(project, "repo") in (None, prev["id"])
+
+
+def _parse_lifecycle(f, text, source):
     parts = SECTION_RE.split(text)
     head, sections = parts[0], dict[str, str]()
     for i in range(1, len(parts) - 1, 2):  # a section given twice keeps both
@@ -888,7 +1087,7 @@ def lifecycle_doc(project):
     m = re.search(r"^Options:(.*)$", head, re.M)
     first = STAGE_RE.search(head) or m
     intro = "" if f.name == "default.md" and f.parent == ROOT / "lifecycles" else \
-        re.sub(r"^Options:.*$|\A#.*$", "", head[:first.start()] if first else head, flags=re.M).strip()
+        re.sub(r"^Options:.*$|\A#.*$", "", BASE_RE.sub("", head[:first.start()] if first else head).lstrip(), flags=re.M).strip()
     return {"stages": stages, "options": dict(re.findall(r"`(\w+)=?([^`]*)`", m[1])) if m else {},
             "rules": sections.get("rules", ""), "checklist": sections.get("checklist", ""),
             "local_checks": sections.get("local_checks", ""), "intro": intro, "file": str(f),
