@@ -304,9 +304,11 @@ for first in ("-K = \"" + pem_open + "\\n" + pem_body + "\\n" + pem_close + "\"\
     try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1 +1 @@\n" + first + "+K = \"" + pem_body + "\"\n")
     except ValueError as e: assert "private-key material remains" in str(e), first
     else: assert False, "a key body added beside a removed marker must be refused"
-# ... while added code beside one audits, even with long names
-s = audit.scrub_removed_private_keys("diff --git /k b/k\n@@ -1 +1 @@\n" + opener + "+self.removeAllPrivateKeyBlocks(value1)\n")
-assert "+self.removeAllPrivateKeyBlocks(value1)" in s, s
+# ... while added code beside one audits, even long mixed-case names with digits (crypto and test code)
+for code in ("+self.removeAllPrivateKeyBlocks(value1)", "+func TestMarshalPKCS8PrivateKeyRoundTrip(t *testing.T) {",
+             "+out := pemEncodeBlockWithHeaderV2(der)", "+func testDecodesSecKeyFromBase64Data() {}"):
+    s = audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +1,2 @@\n // PRIVATE KEY handling\n" + opener + code + "\n")
+    assert code in s, s
 # a SQL "-- " comment holding a whole marker ("--- " in a hunk) is masked, not a strict block that refuses the next line
 s = audit.scrub_removed_private_keys("diff --git a/q.sql b/q.sql\n@@ -1,2 +0,0 @@\n--- matches " + pem_open + "\n--- see docs\n")
 assert "matches" not in s and "see docs" not in s, s

@@ -129,10 +129,10 @@ def _marker_piece(text):
 
 
 def _key_like(text):
-    """A 24+ base64 run mixing upper case, lower case and digits, as a key body line (64) or a piece of one does and
-    code and prose rarely do."""
-    return any(re.search(r"[A-Z]", r) and re.search(r"[a-z]", r) and re.search(r"[0-9]", r)
-               for r in re.findall(r"[A-Za-z0-9+/=]{24,}", text.replace("\\n", " ")))
+    """A 24+ base64 run standing alone (quoted, or bounded by spaces or the line's ends, never an identifier before a
+    paren or dot) and mixing upper case, lower case and digits, as a key body line (64) or a piece of one does."""
+    runs = re.findall(r"""(?:^|(?<=[\s"'`]))([A-Za-z0-9+/=]{24,})(?=$|[\s"'`,;])""", text.replace("\\n", " "))
+    return any(re.search(r"[A-Z]", r) and re.search(r"[a-z]", r) and re.search(r"[0-9]", r) for r in runs)
 
 
 def _require_key_line(old):
