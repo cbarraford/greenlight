@@ -483,6 +483,16 @@ def _connect(ui1: uitest.UITestSession, ws: str) -> dict:
     return ui1.eval("terminal", "(() => { const b = document.querySelector('#card .conn'); return {disabled: b.disabled, title: b.title} })()")["result"]
 
 
+def _page_connect(ui1: uitest.UITestSession, name: str) -> tuple[str, dict]:
+    """The workspace page's Connect (the Agents view's session controls, issue 432), upstairs: (its selector, {disabled, title})."""
+    assert ui1.action("floor", to="center")["ok"]
+    landed(ui1, True, "Center, to click its page's Connect")
+    ui1.eval("dashboard", f"openPage({name!r})")
+    sel = "#wp-conn-" + ui1.eval("dashboard", f"cssId({name!r})")["result"]
+    ui1.wait_for("dashboard", f"Boolean(document.querySelector({sel!r}))", timeout=15)
+    return sel, ui1.eval("dashboard", f"(() => {{ const b = document.querySelector({sel!r}); return {{disabled: b.disabled, title: b.title}} }})()")["result"]
+
+
 def verify_outside_idle_agent(ui1: uitest.UITestSession) -> None:
     """#364: the Basement ran claude in add-metrics before, and a claude open outside our tmux sits idle at its prompt there.
     The Center's Basement button (a real click) never types `claude --continue` beside it, and our own live session there
@@ -522,12 +532,32 @@ def verify_outside_idle_agent(ui1: uitest.UITestSession) -> None:
             assert ui1.key("terminal", "escape")["ok"]
             print("ok  the card's Connect (a real right click, then a click): disabled while the outside claude is open")
 
+            ui1.wait_for("dashboard", f"puckOf({name!r}).agent?.session_id === {sid!r} && puckOf({name!r}).outside === true", timeout=20)
+            sel, pc = _page_connect(ui1, name)
+            assert pc["disabled"] and pc["title"].startswith("Its agent is still open outside Greenlight"), pc
+            before = _typed(ui1, ws)
+            assert ui1.native_click("dashboard", sel)["ok"]
+            time.sleep(1)
+            landed(ui1, True, "a disabled Connect stays upstairs")
+            after = _typed(ui1, ws)
+            assert not any("--resume" in t for t in after.values()) and after.keys() == before.keys(), f"Connect resumed beside it: {after!r}"
+            ui1.eval("dashboard", "closePage()")
+            print("ok  the Agents view's Connect (its page, a real click): disabled while the outside claude is open, nothing resumed")
+
             ui1._seed_pane("mc-uitest-own", ws, "✳ Claude", "  ❯ \\n", wait_for="❯", exe=fake_claude(ui1))
             rec.write_text(json.dumps({**recs, ws: {**seed, "session": "mc-uitest-own"}}))
             poke_stream(ui1)
             ui1.wait_for("dashboard", f"puckOf({name!r}).resume?.session === 'mc-uitest-own'", timeout=20)
             _basement_click(ui1, name, ws, "Attach to its Claude Code session in the Basement (B1)")
             ui1.wait_for("terminal", "cur.focus?.session === 'mc-uitest-own'", timeout=10)
+            sel, pc = _page_connect(ui1, name)
+            assert not pc["disabled"] and "running session in the Basement" in pc["title"], pc
+            assert ui1.native_click("dashboard", sel)["ok"]
+            landed(ui1, False, "Connect: down to the Basement")
+            ui1.wait_for("terminal", "cur.focus?.session === 'mc-uitest-own'", timeout=10)
+            assert not any("--resume" in t for t in _typed(ui1, ws).values()), "Connect resumed beside our own live session"
+            ui1.eval("dashboard", "closePage()")
+            print("ok  our own live session: the Agents view's Connect (a real click) attaches to it in the Basement")
             subprocess.run([*tm, "kill-session", "-t", "mc-uitest-own"], capture_output=True)
             rec.write_text(json.dumps({**recs, ws: seed}))
             print("ok  our own live session beside the idle outside claude: the Basement button still attaches")
@@ -537,6 +567,11 @@ def verify_outside_idle_agent(ui1: uitest.UITestSession) -> None:
             os.close(fd)
         poke_stream(ui1)
         ui1.wait_for("dashboard", f"puckOf({name!r}).resume?.harness === 'claude' && !puckOf({name!r}).resume.session", timeout=20)
+        ui1.wait_for("dashboard", f"!puckOf({name!r}).outside", timeout=20)
+        _, pc = _page_connect(ui1, name)  # before anything is typed there: no agent of ours runs in it yet
+        assert not pc["disabled"] and pc["title"].endswith(f"claude --resume {sid}"), pc
+        ui1.eval("dashboard", "closePage()")
+        print("ok  once it exits, the Agents view's Connect offers `claude --resume` again")
         _basement_click(ui1, name, ws, "Continue its last Claude Code session in the Basement (B1)")
         _wait_typed(ui1, ws, "claude --continue", "once the outside claude exited, the button didn't continue it")
         print("ok  once the outside claude exits, the next snapshot's Basement button continues it (`claude --continue`)")

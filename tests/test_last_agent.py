@@ -299,6 +299,11 @@ def test_an_idle_outside_agent_keeps_the_basement_button_from_continuing_beside_
     assert by["/srv/w/idle"] == {}  # no `claude --continue` beside the open one: a plain shell
     assert by["/srv/w/free"] == {"harness": "claude"}  # nothing open: continue its last session, as before
     assert by["/srv/w/mine"] == {"harness": "claude", "session": "mc-mine"}  # our own live session still attaches
+    # the Agents view's Connect (#432) reads `outside`: only where an outside agent is open, in any state
+    assert {p["path"]: p.get("outside") for p in pucks} == {"/srv/w/idle": True, "/srv/w/free": None, "/srv/w/mine": True}
+    with mock.patch.object(ade_basement.subprocess, "run", return_value=tm):
+        dash.add_resume(pucks, [(p, {}) for p in ws])  # it quit: the next snapshot's puck drops it
+    assert not any("outside" in p for p in pucks)
     assert dash.resume_agent({"state": "done", "agentType": "claude"}, {"agents": [{"state": "done", "external": True}]})["external"]
     monkeypatch.setattr(ade_basement, "worktrees", lambda: [{"path": p} for p in ws])
     assert dash.outside_agent("/srv/w/idle") == "claude"  # the card's Connect (tree info's `outside`): idle counts there too
@@ -320,3 +325,4 @@ def test_snapshot_marks_busy_when_an_idle_outside_agent_sits_beside_our_own(home
           mock.patch.object(dash.placement, "machines", return_value={})):
         snap = dash.snapshot(live={"/w/a": (wt, greenlight.primary_agent(ags))})
     assert snap["pucks"][0]["resume"] == {}  # a plain shell, not `claude --continue` beside the open one
+    assert snap["pucks"][0]["outside"] is True  # and the Agents view's Connect waits for it (#432)

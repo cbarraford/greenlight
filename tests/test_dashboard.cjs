@@ -3998,33 +3998,49 @@ test("Agents view: copy session ID and launch new terminal window connected to t
   let posts = await page.evaluate(() => window.__posts);
   assert.deepEqual(posts.filter(m => m.cmd === "copyText").pop(), {cmd: "copyText", text: sidCl});
   assert.equal(await page.locator(".acard[data-name='alpha'] button.asid").textContent(), "Copied");
-  // Alpha card: Connect button shows exact command in title and posts connectSession with workspace path + resume payload
+  // Alpha card (working) and Beta card (waiting on you): no live session of ours to attach, so Connect waits (#432): resuming
+  // its session beside the agent that still holds it would put two writers on one session. The resume payloads moved to the
+  // idle Delta (claude, bin) and Epsilon (codex) below
   const connBtn = page.locator(".acard[data-name='alpha'] button.aconn");
   assert.equal(await connBtn.count(), 1);
-  assert.match(await connBtn.getAttribute("title"), new RegExp(`/opt/bin/claude --resume ${sidCl}`));
-  await connBtn.click();
+  assert.ok(await connBtn.isDisabled(), "a working agent's Connect waits for it");
+  assert.match(await connBtn.getAttribute("title"), /still working: Connect when it stops/);
+  assert.ok(await page.locator(".acard[data-name='beta'] button.aconn").isDisabled(), "an agent waiting on you keeps Connect waiting");
+  assert.match(await page.locator(".acard[data-name='beta'] button.aconn").getAttribute("title"), /waiting on you/);
   posts = await page.evaluate(() => window.__posts);
-  assert.deepEqual(posts.filter(m => m.cmd === "connectSession").pop(), {
-    cmd: "connectSession", path: "/w/alpha", resume: {harness: "claude", sessionId: sidCl, bin: "/opt/bin/claude"},
-  });
-  // Beta card (Codex): Connect button posts codex resume payload
-  await page.click(".acard[data-name='beta'] button.aconn");
-  posts = await page.evaluate(() => window.__posts);
-  assert.deepEqual(posts.filter(m => m.cmd === "connectSession").pop(), {
-    cmd: "connectSession", path: "/w/beta", resume: {harness: "codex", sessionId: sidCx},
-  });
+  assert.equal(posts.filter(m => m.cmd === "connectSession").length, 0);
   // Evil card: unsafe session_id renders no copy/connect controls
   assert.equal(await page.locator(".acard[data-name='evil'] .asess").count(), 0);
-  // All output (#aout-strip) also exposes copy + connect controls
+  // All output (#aout-strip) also exposes copy + connect controls: on a working agent Connect waits there too
   await page.click(".acard[data-name='alpha'] button.aline");
   await page.waitForSelector("#aout");
   assert.equal(await page.locator("#aout-strip button.asid").getAttribute("data-sid"), sidCl);
   await page.click("#aout-strip button.asid");
-  await page.click("#aout-strip button.aconn");
+  assert.ok(await page.locator("#aout-strip button.aconn").isDisabled());
   posts = await page.evaluate(() => window.__posts);
   assert.equal(posts.filter(m => m.cmd === "copyText" && m.text === sidCl).length, 2);
-  assert.equal(posts.filter(m => m.cmd === "connectSession" && m.path === "/w/alpha").length, 2);
   await page.keyboard.press("Escape");
+  // Delta (idle claude, config bin): All output's Connect shows the exact command and posts connectSession with path + resume payload
+  const delta = {...puck("delta", "Fix auth", "done"), path: "/w/delta", state: "quiet",
+    agent: {...puck("delta", "Fix auth", "done").agent, type: "claude", state: "done", session_id: sidCl, session_harness: "claude", session_bin: "/opt/bin/claude"}};
+  const epsilon = {...puck("epsilon", "Review diff", "done"), path: "/w/epsilon", state: "quiet",
+    agent: {...puck("epsilon", "Review diff", "done").agent, type: "codex", state: "done", session_id: sidCx, session_harness: "codex"}};
+  await page.evaluate(s => { window.mc.update(s); openOut("delta") }, {...SNAP, pucks: [...pucks, delta, epsilon]});
+  assert.match(await page.locator("#aout-strip button.aconn").getAttribute("title"), new RegExp(`/opt/bin/claude --resume ${sidCl}`));
+  await page.click("#aout-strip button.aconn");
+  posts = await page.evaluate(() => window.__posts);
+  assert.deepEqual(posts.filter(m => m.cmd === "connectSession").pop(), {
+    cmd: "connectSession", path: "/w/delta", resume: {harness: "claude", sessionId: sidCl, bin: "/opt/bin/claude"},
+  });
+  await page.keyboard.press("Escape");
+  // Epsilon (idle codex): its page's Connect posts the codex resume payload
+  await page.evaluate(() => openPage("epsilon"));
+  await page.click("#wp-conn-epsilon");
+  posts = await page.evaluate(() => window.__posts);
+  assert.deepEqual(posts.filter(m => m.cmd === "connectSession").pop(), {
+    cmd: "connectSession", path: "/w/epsilon", resume: {harness: "codex", sessionId: sidCx},
+  });
+  await page.evaluate(() => closePage());
   // Shift-click on Copy copies the full connect command and shows "Copied cmd"
   await page.locator(".acard[data-name='alpha'] button.asid").click({modifiers: ["Shift"]});
   posts = await page.evaluate(() => window.__posts);
@@ -4054,10 +4070,10 @@ test("Agents view: copy session ID and launch new terminal window connected to t
   await page.evaluate(() => closePage());
   // All output (#aout): focus stays inside modal if session controls vanish on refresh, and error toast paints above #aout
   const spacedPuck = {
-    ...puck("spaced", "Spaced path", "working"),
+    ...puck("spaced", "Spaced path", "done"),
     path: "/w/my folder",
-    state: "working",
-    agent: {...puck("spaced", "Spaced path", "working").agent, type: "claude", state: "working",
+    state: "quiet",
+    agent: {...puck("spaced", "Spaced path", "done").agent, type: "claude", state: "done",  // idle: a working one's Connect waits (#432)
       session_id: sidCl, session_harness: "claude"},
   };
   await page.evaluate(s => { window.mc.update(s); openOut("spaced") }, {...SNAP, pucks: [spacedPuck]});
@@ -4103,6 +4119,56 @@ test("Agents view: copy session ID and launch new terminal window connected to t
   await page.click(".acard[data-name='m-9'] button.asid");
   const afterScroll = await page.evaluate(() => document.getElementById("main").scrollTop);
   assert.equal(afterScroll, beforeScroll, "clicking Copy must not reset the page's scroll");
+});
+
+test("Agents view Connect (#432): an agent still open (outside Greenlight in any state) makes it wait; our own live session attaches in the Basement", async page => {
+  const sid = "0eb62452-d4f6-4e8d-a381-64ec2d0e3137";
+  const mk = (name, st, extra = {}, ag = {}) => ({...puck(name, name, st), path: "/w/" + name, state: st === "done" ? "quiet" : "working", ...extra,
+    agent: {...puck(name, name, st).agent, type: "claude", state: st, session_id: sid, session_harness: "claude", ...ag}});
+  const pucks = [
+    mk("outer", "done", {outside: true}),  // idle at its prompt in another terminal: dash.py add_resume's `outside`
+    mk("mine", "working", {resume: {harness: "claude", session: "mc-mine"}}),  // ours, in the Basement's tmux
+    mk("second", "done", {resume: {}, agentSessions: ["mc-second"]}),  // an agent of ours there the record doesn't name
+    mk("forged", "working", {resume: {session: "mc-x; rm -rf /"}}),  // not one of our sessions' names: nothing to attach
+    mk("idle", "done"),
+  ];
+  const posts = cmd => page.evaluate(c => window.__posts.filter(m => m.cmd === c), cmd);
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks});
+  // Outside and idle: its page's Connect is disabled and says why; Copy session ID stays
+  await page.evaluate(() => openPage("outer"));
+  assert.ok(await page.locator("#wp-conn-outer").isDisabled(), "an outside agent idle at its prompt still holds its session");
+  assert.match(await page.locator("#wp-conn-outer").getAttribute("title"), /still open outside Greenlight: Connect when it quits/);
+  assert.match(await page.locator("#wp-conn-outer").getAttribute("aria-label"), /outside Greenlight/);
+  await page.click("#wp-sid-outer");
+  assert.deepEqual((await posts("copyText")).pop(), {cmd: "copyText", text: sid});
+  await page.evaluate(() => closePage());
+  // Ours, working: Connect attaches to its live session in the Basement, never a second `claude --resume` beside it
+  const mine = page.locator(".acard[data-name='mine'] button.aconn");
+  assert.ok(!(await mine.isDisabled()));
+  assert.match(await mine.getAttribute("title"), /running session in the Basement/);
+  await mine.click();
+  assert.deepEqual((await posts("basement")).pop(), {cmd: "basement", path: "/w/mine", resume: {session: "mc-mine"}});
+  // An agent session of ours its record doesn't name attaches the same way
+  await page.evaluate(() => openPage("second"));
+  await page.click("#wp-conn-second");
+  assert.deepEqual((await posts("basement")).pop(), {cmd: "basement", path: "/w/second", resume: {session: "mc-second"}});
+  await page.evaluate(() => closePage());
+  // A forged session name attaches nothing: the working agent's Connect waits
+  assert.ok(await page.locator(".acard[data-name='forged'] button.aconn").isDisabled());
+  assert.equal((await posts("connectSession")).length, 0, "no click above resumed a session");
+  // All output, idle: Connect resumes. An outside agent opening there disables it on the next snapshot (focus moves off it), and
+  // once that agent quits Connect resumes again
+  await page.evaluate(() => openOut("idle"));
+  const strip = page.locator("#aout-strip button.aconn");
+  assert.ok(!(await strip.isDisabled()));
+  await page.focus("#aout-strip button.aconn");
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks: pucks.map(p => p.name === "idle" ? {...p, outside: true} : p)});
+  assert.ok(await strip.isDisabled(), "the strip redraws when only `outside` changed");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "aout-log", "a disabled Connect can't keep focus");
+  await page.evaluate(s => window.mc.update(s), {...SNAP, pucks});
+  await strip.click();
+  assert.deepEqual((await posts("connectSession")).pop(), {cmd: "connectSession", path: "/w/idle", resume: {harness: "claude", sessionId: sid}});
+  await page.keyboard.press("Escape");
 });
 
 test("hoverCard handles scanned:0 and host clock skew via hostNow() (BUG-UI-1)", async page => {
