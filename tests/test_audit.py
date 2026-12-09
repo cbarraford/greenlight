@@ -220,7 +220,7 @@ key_shapes = {
     "quoted": "@@ -1,3 +0,0 @@\n-  \"" + pem_open + "\n-" + pem_body + "\n-" + pem_close + "\",\n",
     "one_line": "@@ -1,2 +0,0 @@\n-{\"private_key\": \"" + pem_open + "\\n" + pem_body + "\\n" + pem_close + "\\n\",\n-  \"id\": 1}\n",
 }
-for label in ("ED25519", "SM2", "X-RSA", "rsa", "RSA\t", " "):  # PEM labels the shared pattern misses: the old check caught them
+for label in ("ED25519", "SM2", "X9.62", "X-RSA", "rsa", "RSA\t", " "):  # PEM labels the shared pattern misses: the old check caught them
     key_shapes["label " + repr(label)] = ("@@ -1,3 +0,0 @@\n------BEGIN " + label + " PRIVATE KEY-----\n-" + pem_body +
                                           "\n------END " + label + " PRIVATE KEY-----\n")
 for shape, hunk in key_shapes.items():
@@ -254,10 +254,20 @@ else: assert False, "a key body in a string piece after a removed marker must be
 try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +1,1 @@\n-K = \"-----BEGIN \" + \"RSA PRIVATE KEY-----\"\n \"" + pem_body + "\"\n")
 except ValueError as e: assert "private-key material remains" in str(e)
 else: assert False, "a key body kept beside a removed split marker must be refused"
-# code naming the marker beside long identifiers still audits (no refusal)
-long_names = ("diff --git a/a.py b/a.py\n@@ -1,3 +1,1 @@\n-ok = \"-----BEGIN \" in s and \"PRIVATE KEY-----\" in textContentToScan\n"
-              "-removePrivateKeyBlock(old)\n-open(\"scripts/audit/helpers.py\")\n+pass\n")
-assert "open(\"scripts/audit/helpers.py\")" in audit.scrub_removed_private_keys(long_names)
+# ... in any syntax around it: a dict entry, a list, a subscript, a backtick or PHP string, a comment, a key: value
+opener = "-K = \"-----BEGIN \" + \"PRIVATE KEY-----\"\n"
+for wrap in ('  "body": "{}",', 'PARTS[0] = "{}"', '  ["{}"]]', '\t`{}`', '  "{}" .', '"{}"  # body', 'body: {}'):
+    d = "diff --git a/k b/k\n@@ -1,2 +0,0 @@\n" + opener + "-" + wrap.format(pem_body) + "\n" + tail
+    assert pem_body not in audit.scrub_removed_private_keys(d), wrap
+for wrap in (' "{}"  # body', '+  "body": "{}",'):  # left in the new file beside the removed opener: refused
+    try: audit.scrub_removed_private_keys("diff --git a/k b/k\n@@ -1,2 +1,1 @@\n" + opener + wrap.format(pem_body) + "\n")
+    except ValueError as e: assert "private-key material remains" in str(e), wrap
+    else: assert False, f"{wrap}: a key body kept beside a removed split marker must be refused"
+# in a suspect hunk ordinary code still audits: short names pass, a long name is at worst masked, never refused
+long_names = ("diff --git a/a.py b/a.py\n@@ -1,4 +1,2 @@\n-ok = \"-----BEGIN \" in s and \"PRIVATE KEY-----\" in text\n"
+              "-removePrivateKeyBlock(old)\n-self.close(handle)\n removeAllPrivateKeyBlocks(old)\n+pass\n")
+s = audit.scrub_removed_private_keys(long_names)
+assert "-ok = " in s and "-self.close(handle)\n" in s and " removeAllPrivateKeyBlocks(old)\n" in s and "+pass" in s, s
 added_unclosed = "diff --git a/key.pem b/key.pem\n@@ -0,0 +1 @@\n+" + pem_open + "\n"
 r = audit.contracts({}, audit.MERGE_CHECKS, diff=added_unclosed)
 assert not r["ok"] and "unclosed private-key marker" in r["error"] and not calls

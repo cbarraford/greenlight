@@ -116,38 +116,45 @@ def _lf_lines_keepends(text):
     return re.findall(r"[^\n]*\n|[^\n]+", text or "")
 
 
-# The scrubber's marker: any PEM-ish label (digits, hyphens, lower case, tabs: ED25519, SM2, X-RSA), wider than
+# The scrubber's marker: any PEM-ish label (digits, dots, hyphens, lower case, tabs: ED25519, X9.62, X-RSA), wider than
 # PRIVATE_KEY_OPEN_RE, since a removed line it misses goes to the model verbatim. Quotes, parens and "+" can't sit in a
 # label, so code that only names the marker's pieces (a regex, a substring test, a split string) never matches.
-_SCRUB_OPEN_RE = re.compile(r"-----BEGIN [A-Za-z0-9 \t_-]*PRIVATE KEY-----")
-_SCRUB_BLOCK_RE = re.compile(r"-----BEGIN (?P<label>[A-Za-z0-9 \t_-]*PRIVATE KEY)-----.*?-----END (?P=label)-----", re.S)
+_PEM_LABEL = r"[A-Za-z0-9 .\t_-]*PRIVATE KEY"
+_SCRUB_OPEN_RE = re.compile(rf"-----BEGIN {_PEM_LABEL}-----")
+_SCRUB_BLOCK_RE = re.compile(rf"-----BEGIN (?P<label>{_PEM_LABEL})-----.*?-----END (?P=label)-----", re.S)
+_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
 _REDACTED_LINE = "-[private key redacted]\n"
 
 
-def _key_body(text):
-    """True for a line that is all base64 once string syntax (quotes, +, parens, commas, \\n escapes) is stripped."""
-    return bool(re.fullmatch(r"[A-Za-z0-9+/=]{16,}", re.sub(r"\\n|[\s\"'+,;()\\]", "", text)))
+def _key_runs(text):
+    """Base64 runs in a line, either as they stand or once string syntax (quotes, +, parens, commas, \\n escapes) is
+    stripped from the whole line: a key body however it's quoted, listed or split into short pieces."""
+    return _B64_RUN_RE.findall(text.replace("\\n", " ")) + _B64_RUN_RE.findall(re.sub(r"\\n|[\s\"'+,;()\\]", "", text))
+
+
+def _likely_key(text):
+    """Stricter, for lines that would be refused: a run with a digit, + or /, which long camelCase names lack."""
+    return any(re.search(r"[0-9+/]", run) for run in _key_runs(text))
 
 
 def _marker_piece(text):
     return "-----BEGIN " in text or "PRIVATE KEY-----" in text  # either half: a marker can be split across lines
 
 
-def _removed_key_line(old):
-    """Inside an open removed key block: True to redact a body, header, blank or END line; anything else is ambiguous."""
-    if ("-----END " in old and "PRIVATE KEY-----" in old or re.fullmatch(r"[A-Za-z0-9+/=]{16,}", old) or
+def _require_key_line(old):
+    """Inside an open removed key block only a body, header, blank or END line may follow; anything else is ambiguous."""
+    if not ("-----END " in old and "PRIVATE KEY-----" in old or _B64_RUN_RE.fullmatch(old) or
             re.fullmatch(r"[A-Za-z][A-Za-z-]*:.*", old) or not old):
-        return True
-    raise ValueError("ambiguous removed private-key block: cannot safely audit")
+        raise ValueError("ambiguous removed private-key block: cannot safely audit")
 
 
 def scrub_removed_private_keys(diff):
     """Mask PEM material on the old side without swallowing later changed lines or files.
 
-    Only a real BEGIN marker opens a key block (indented, quoted or assigned alike; a whole block on one line is
-    redacted and opens nothing). A removed line that only names a piece of the marker is code, but it (like a one-line
-    key) leaves the rest of its hunk suspect: a key split across string pieces could follow, so every removed line
-    there that is a base64 body is redacted, and one left as context or added is refused."""
+    A whole BEGIN marker (indented, quoted or assigned alike) opens a key block whose lines must be key lines; a whole
+    block on one line is redacted and opens nothing. A removed line that only names a piece of the marker is code, but
+    it (like a one-line key) leaves the rest of its hunk suspect, since a key split across string pieces could follow:
+    every removed line there holding a base64 run is redacted, and a likely body left as context or added is refused."""
     if not re.search(r"(?m)^(?:diff --git |@@ )", diff or ""):
         return diff or ""
     out, removed_key, suspect = [], False, False
@@ -161,20 +168,20 @@ def scrub_removed_private_keys(diff):
                 suspect = suspect or not removed_key
                 out.append(_REDACTED_LINE)
                 continue
-            if removed_key and _removed_key_line(old):
+            if removed_key:
+                _require_key_line(old)
                 removed_key = "-----END " not in old
                 out.append(_REDACTED_LINE)
                 continue
             if _marker_piece(old):
                 suspect = True
-                tail = re.sub(r"\\n|[\s\"'+]", "", old.partition("PRIVATE KEY-----")[2])
-                if re.search(r"[A-Za-z0-9+/]{16,}", tail):  # a body after a split marker on the same line
+                if _key_runs(old.partition("PRIVATE KEY-----")[2]):  # a body after a split marker on the same line
                     out.append(_REDACTED_LINE)
                     continue
-            elif suspect and _key_body(old):
+            elif suspect and _key_runs(old):
                 out.append(_REDACTED_LINE)
                 continue
-        elif (removed_key or suspect and line[:1] in " +" and _key_body(line[1:])) and not line.startswith("\\"):
+        elif (removed_key or suspect and line[:1] in " +" and _likely_key(line[1:])) and not line.startswith("\\"):
             # Removing only the marker leaves the key body in the new file. Context/addition inside that old PEM
             # span is ambiguous and must never be sent to a remote model as bare base64.
             raise ValueError("private-key material remains beside a removed marker: cannot safely audit")
