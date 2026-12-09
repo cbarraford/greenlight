@@ -444,20 +444,21 @@ final class UITestServer {
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
-            case "menuItem":  // --text T [--window W]: a click on the main menu's item T (W made key first), after AppKit validates it
+            case "menuItem":  // --text T [--window W]: a click on the main menu's item T, as if W were key, after AppKit validates it
                 if let t = req["window"] as? String {
                     guard let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
-                    w.makeKey()
+                    app.uitestKeyWindow = w
                 }
+                defer { app.uitestKeyWindow = nil }
                 let title = req["text"] as? String ?? ""
                 guard let m = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.indexOfItem(withTitle: title) >= 0 }) else {
                     return done(["ok": false, "error": "no menu item"])
                 }
                 let i = m.indexOfItem(withTitle: title)
                 m.update()
-                guard m.items[i].isEnabled else { return done(["ok": true, "enabled": false, "key": NSApp.keyWindow != nil]) }
+                guard m.items[i].isEnabled else { return done(["ok": true, "enabled": false]) }
                 m.performActionForItem(at: i)
-                done(["ok": true, "enabled": true, "key": NSApp.keyWindow != nil])
+                done(["ok": true, "enabled": true])
             case "floorBar":  // --window W --to greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
                 guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
                 else { return done(["ok": false, "error": "no floor bar"]) }

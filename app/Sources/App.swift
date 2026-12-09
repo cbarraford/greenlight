@@ -2364,9 +2364,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     @objc func appTermForward() { termHistory("term.forward") }
     func termHistory(_ fn: String) {
         if let e = NSApp.currentEvent, e.type == .keyDown, [kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket].contains(Int(e.keyCode)) { return }
-        guard let k = NSApp.keyWindow, termWins.values.contains(k) else { return }
-        (k.contentView as? WKWebView)?.callJS(fn)
+        (keyTermWindow?.contentView as? WKWebView)?.callJS(fn)
     }
+    /// --uitest: the window a menu click is in (the app is never active there, so it has no key window)
+    weak var uitestKeyWindow: NSWindow?
+    /// The Basement window the menus act on: the key window, if it's a terminal window
+    var keyTermWindow: NSWindow? { (uitestKeyWindow ?? NSApp.keyWindow).flatMap { termWins.values.contains($0) ? $0 : nil } }
     /// ⌘⇧P from any floor: Command Palette directly in `>` Actions mode.
     @objc func appPaletteActions() { togglePalette(actionsMode: true) }
 
@@ -2590,7 +2593,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             item.title = w?.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
             return w.map { $0.styleMask.contains(.resizable) && !$0.collectionBehavior.contains(.fullScreenAuxiliary) || $0.styleMask.contains(.fullScreen) } ?? false
         }
-        if item.action == #selector(appTermBack) || item.action == #selector(appTermForward) { return NSApp.keyWindow.map { termWins.values.contains($0) } ?? false }
+        if item.action == #selector(appTermBack) || item.action == #selector(appTermForward) { return keyTermWindow != nil }
         if item.action == #selector(appAppearanceMenu(_:)) { item.state = Self.appearances.indices.contains(item.tag) && Self.appearances[item.tag].0 == appearanceMode ? .on : .off; return true }
         guard item.action == #selector(appMuteMic) else { return true }
         item.title = micMenuTitle(muted: liveVoice.micMuted)
