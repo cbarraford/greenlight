@@ -425,8 +425,8 @@ test("L1's project list: each project's paths are the trees this window shows un
   assert.deepEqual([at("p1").busy, at("p2").busy, at("").busy], [1, 0, 0], "working agents counted where they're shown");
 });
 // issue 196: a new window shows only once it has drawn, already in its colours and on its floor; a project window's first shell doesn't wait
-async function cold(b, query = ""){
-  const fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme: "light"});
+async function cold(b, query = "", colorScheme = "light"){
+  const fresh = await b.newPage({viewport: {width: 1200, height: 800}, colorScheme});
   await fresh.addInitScript(() => { window.__posts = []; window.webkit = {messageHandlers: {term: {postMessage: m => window.__posts.push(JSON.parse(JSON.stringify(m)))}}};
     document.addEventListener("readystatechange", () => { if (document.readyState === "interactive" && !window.__early) window.__early = getComputedStyle(document.getElementById("stage")).backgroundColor }) });
   const errs = []; fresh.on("pageerror", e => errs.push(e.message)); fresh._errs = errs;
@@ -2354,6 +2354,59 @@ test("a drag that ends on a link selects; it doesn't open the link. A plain clic
   assert.equal((await posts(page, "url")).pop()?.url, url, "a click opens it");
 });
 
+// #457: a drag in Greenlight's tmux is tmux's copy-mode, drawn with mode-style fg=default,bg=default,reverse (App.tmuxOpts); ghostty-web's own
+// selection (⇧-drag, double-click, a pane without tmux) must look the same: the screen's colours swapped, light or dark, not a fixed light grey
+test("a selection looks like tmux's drag: ghostty-web's own is the screen's colours swapped, light and dark; a Ghostty selection colour still wins", async page => {
+  const b = page.context().browser(), lookQ = o => "?look=" + encodeURIComponent(JSON.stringify(o)), rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)).join(",");
+  const frames = p => p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  // row 1 as tmux draws its selection (SGR 7 over the screen's own colours), row 2 the same text selected with a real ⇧-drag
+  const open = async (query, scheme) => {
+    const p = await cold(b, query, scheme); await p.evaluate(() => term.restore(null));
+    const {id, feed, at, t} = await selPane(p);
+    await feed("\x1b[7malpha bravo\x1b[0m\r\nalpha bravo\r\n");
+    const sel = async () => {
+      await p.keyboard.down("Shift"); await p.mouse.move(...at(1, 2)); await p.mouse.down(); await p.mouse.move(...at(11, 2), {steps: 4}); await p.mouse.up(); await p.keyboard.up("Shift");
+      assert.equal(await t("t.getSelection()"), "alpha bravo", "the ⇧-drag selected the row"); await frames(p);
+    };
+    const rows = () => p.evaluate(i => {  // each row's 11 cells: the bar (the most common pixel) and every pixel
+      const t = panes.get(i).t, cv = t.renderer.getCanvas(), k = cv.width / cv.getBoundingClientRect().width, m = t.renderer.getMetrics();
+      const ctx = cv.getContext("2d"), w = Math.floor(11 * m.width * k), h = Math.floor(m.height * k);
+      return [0, 1].map(r => { const d = ctx.getImageData(0, Math.round(r * m.height * k), w, h).data, seen = {};
+        for (let j = 0; j < d.length; j += 4) { const c = `${d[j]},${d[j + 1]},${d[j + 2]}`; seen[c] = (seen[c] || 0) + 1 }
+        return {bar: Object.entries(seen).sort((x, y) => y[1] - x[1])[0][0], px: Array.from(d)} });
+    }, id);
+    return {p, sel, rows};
+  };
+  for (const [why, scheme, query] of [["light, no app colours (the issue's repro)", "light", ""], ["dark, no app colours", "dark", ""],
+    ["a light Ghostty theme", "light", lookQ({background: "#FFFFFF", foreground: "#1F2328", mode: "light"})],
+    ["the app's dark theme", "dark", lookQ({background: "#111113", foreground: "#F5F5F7", mode: "dark"})]]) {
+    const {p, sel, rows} = await open(query, scheme);
+    await sel(); const [tmux, own] = await rows();
+    assert.equal(own.bar, tmux.bar, `${why}: the selection's bar is tmux's`);
+    const off = tmux.px.reduce((n, v, j) => n + Math.abs(v - own.px[j]), 0) / tmux.px.length;
+    assert.ok(off < 2, `${why}: the selected text reads as tmux's (mean pixel difference ${off.toFixed(2)})`);
+    assert.deepEqual(p._errs, []); await p.close();
+  }
+  {  // a page the app gave no colours follows macOS live: its chrome goes light, the screen keeps the colours it was made with, and so does its selection
+    const {p, sel, rows} = await open("", "dark");
+    await p.emulateMedia({colorScheme: "light"}); await frames(p);
+    assert.equal(await p.evaluate(() => bg), "#FFFFFF", "the page went light");
+    await sel(); const [tmux, own] = await rows();
+    assert.equal(own.bar, tmux.bar, `after the switch: still tmux's bar (${own.bar} vs ${tmux.bar})`); assert.equal(own.bar, rgb("#F5F5F7"), "the dark screen's foreground");
+    assert.deepEqual(p._errs, []); await p.close();
+  }
+  {  // your Ghostty theme's selection-background/-foreground are yours: they win over the swap
+    const {p, sel, rows} = await open(lookQ({background: "#111113", foreground: "#F5F5F7", selectionBackground: "#3355AA", selectionForeground: "#FFEE00", mode: "dark"}), "dark");
+    assert.deepEqual(await p.evaluate(() => [theme().selectionBackground, theme().selectionForeground]), ["#3355AA", "#FFEE00"]);
+    await sel(); assert.equal((await rows())[1].bar, rgb("#3355AA"));
+    assert.deepEqual(p._errs, []); await p.close();
+  }
+  {  // Ghostty 1.2's cell-foreground / cell-background (each cell's own colour) reach the page as "#cell-foreground", no colour: the swap stays
+    const {p, sel, rows} = await open(lookQ({background: "#FFFFFF", foreground: "#1F2328", selectionBackground: "#cell-foreground", selectionForeground: "#cell-background", mode: "light"}), "light");
+    await sel(); const [tmux, own] = await rows(); assert.equal(own.bar, tmux.bar); assert.equal(own.bar, rgb("#1F2328"));
+    assert.deepEqual(p._errs, []); await p.close();
+  }
+});
 test("a selection in a pane without tmux: the wheel mid-drag extends it, output streaming in leaves it on its text, the edge zone scrolls only when moved to", async page => {
   const {feed, at, t, g} = await selPane(page);
   await feed(Array.from({length: 200}, (_, i) => `line ${i}\r\n`).join(""));

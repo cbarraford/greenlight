@@ -812,8 +812,19 @@ const localLights = () => skinOk(half(acctCfg.look, "dark"));
 // ponytail: Light wears the light half; a /design edit still writes the dark one, pair the edits by mode if that matters
 const worn = () => lights === "own" ? (light ? skinLight : skin) : lights === "local" ? (light ? skinOk(half(acctCfg.look, "light")) : localLights()) : {};
 paint();
-// ponytail: the app always passes its theme's background, so in Greenlight this only fires for a page opened without one; the app re-themes on the next window
-sys.addEventListener("change", () => { paint(); if (own) panes.forEach(p => { try { p.t.renderer.setTheme({cursor: fg, ...colors, background: bg, foreground: fg}); p.t.refresh?.(0, p.t.rows - 1) } catch { } }) });
+// the screen's theme for ghostty-web. A selection is the screen's colours swapped: tmux's drag (App.tmuxOpts' mode-style reverse) and
+// Ghostty's own with no selection-background/-foreground set, so every selection in a pane is one look, light or dark (issue 457).
+// Your Ghostty colours win; a value a canvas can't draw (Ghostty's cell-foreground, cell-background) keeps the swap
+const theme = () => {
+  const t = {cursor: fg, ...colors, background: bg, foreground: fg};
+  if (!CSS.supports("color", t.selectionBackground)) t.selectionBackground = fg;
+  if (!CSS.supports("color", t.selectionForeground)) t.selectionForeground = bg;
+  return t;
+};
+// ponytail: the app always passes its theme's background, so in Greenlight this only fires for a page opened without one; the app re-themes on the next window.
+// The selection keeps the pane's starting pair, as its cells do: ghostty-web's core takes the screen's colours once
+sys.addEventListener("change", () => { paint(); if (own) panes.forEach(p => { try { const {selectionBackground, selectionForeground} = p.t.options.theme;
+  p.t.renderer.setTheme({...theme(), selectionBackground, selectionForeground}); p.t.refresh?.(0, p.t.rows - 1) } catch { } }) });
 window.onerror = (msg, src, line, col, e) => post({cmd: "error", text: `${msg} @${line}`, name: e?.name || "Error", line, col});  // the diag trail keeps name/line/col only
 addEventListener("unhandledrejection", ev => post({cmd: "error", text: `unhandled rejection: ${ev.reason}`, name: ev.reason?.name || "Rejection", line: 0, col: 0}));
 const $ = id => document.getElementById(id), el = (tag, cls, html) => Object.assign(document.createElement(tag), {className: cls || "", innerHTML: html || ""});
@@ -895,7 +906,7 @@ function newPane(tab, cmd, session = sid()){
   const t = new GhosttyWeb.Terminal({fontSize: px,
     // non-Mono Nerd Fonts: their icons are full-size like Orca's; the Mono variants squeeze each icon into one cell
     fontFamily: fontStack(),
-    cursorBlink: true, scrollback: 10000, theme: {cursor: fg, ...colors, background: bg, foreground: fg}});
+    cursorBlink: true, scrollback: 10000, theme: theme()});
   // ghostty-web's focus() focuses again on a 0 ms timer; that retry mustn't take focus back from whatever took it since (⌘J's input, Find…); a host that couldn't take it yet still gets it
   t.focus = () => { if (!t.element) return; t.element.focus(); const was = document.activeElement; setTimeout(() => { if ([was, document.body].includes(document.activeElement)) t.element?.focus() }) };
   const fit = new GhosttyWeb.FitAddon();
