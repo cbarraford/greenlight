@@ -745,14 +745,38 @@ with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_l
         dash.settings("lifecycle-set", "lc", json.dumps(_page | {"loaded": _junk}))
         _g = dash.settings("lifecycle-get", "lc", "")
         assert _g["rules"] == "r7" and "follows_base" not in _g, _g
-    # a first save whose base's steps can't be saved by now (merge before a built-in step): the steps you saw, as sent
+    # a first save whose base's steps can't be saved by now (merge before a built-in step): the steps you saw, as sent; the
+    # rest you left alone still follow
     dash.settings("lifecycle-reset", "lc", "")
     _g = dash.settings("lifecycle-get", "lc", "")
     _page, _loaded = _app(_g), _echo(_g)
     _lb.write_text(_sv(["merge", "ci_green"], "r9"))
     dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine.", "loaded": _loaded}))
     _g = dash.settings("lifecycle-get", "lc", "")
-    assert (_g["source"], _keys(_g), _g["rules"], _g["intro"]) == ("yours", ["ci_green", "verified", "merge"], "r8", "Mine."), _g
+    assert (_g["source"], _keys(_g), _g["rules"], _g["intro"]) == ("yours", ["ci_green", "verified", "merge"], "r9", "Mine."), _g
+    assert "rules" in _g["tracks_base"] and "stages" not in _g["tracks_base"], _g
+    _lb.write_text(_sv(["ci_green", "merge"], "r10"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_keys(_g), _g["rules"]) == (["ci_green", "verified", "merge"], "r10"), _g
+# a copy whose bundled base is gone by the time you save (default.md stands in): what the page showed is written as sent
+# (as on main), never your file's older text under a stamp over default.md
+dash.settings("lifecycle-reset", "lc", "")
+_gone = [False]
+_dflt = dash.greenlight.ROOT / "lifecycles/default.md"
+with mock.patch.object(dash.greenlight, "_base_source", lambda p, repo=True: (_dflt, _dflt.read_text(), "default") if _gone[0]
+                       else (_lb, _lb.read_text(), "bundled")):
+    _lb.write_text(_sv(["ci_green", "merge"], "P0"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    dash.settings("lifecycle-set", "lc", json.dumps(_app(_g) | {"intro": "Mine.", "loaded": _echo(_g)}))
+    _lb.write_text(_sv(["ci_green", "merge"], "P1"))
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert _g["rules"] == "P1" and _g["follows_base"] == ["rules"], _g  # the page shows the followed P1...
+    _page, _loaded = _app(_g), _echo(_g)
+    _gone[0] = True  # ...the bundled file is removed...
+    assert dash.settings("lifecycle-get", "lc", "")["tracks_base"] == []  # (a save re-stamps the copy: nothing tracks it)
+    dash.settings("lifecycle-set", "lc", json.dumps(_page | {"intro": "Mine 2.", "loaded": _loaded}))  # ...you save
+    _g = dash.settings("lifecycle-get", "lc", "")
+    assert (_g["rules"], _g["intro"]) == ("P1", "Mine 2."), _g
 # a first save while the repo playbook the page showed awaits your re-approval (default.md stands in): the playbook's text
 # as the page showed it, never default.md's steps (stamped over default.md, as on main: what differs from it is yours)
 dash.settings("lifecycle-reset", "lc", "")

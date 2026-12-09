@@ -3851,21 +3851,20 @@ def settings(op, arg, stdin):
             # the app never sends the local gates (nor does an older one the checklist): kept as saved, never cleared by it.
             # loaded: the parts the page showed as their base's (tracks_base) as it loaded them, and that base's kind (src:
             # tracks_src). One sent back unchanged that is the same kind of base's here too is as unsent, so a base change since
-            # the page loaded (or one it couldn't see: git failed, another host's skill) doesn't freeze it as yours. Any other
-            # part is written as sent: a mirrored save still repairs a host whose copy drifted, and a playbook the page showed
-            # is never swapped for the lifecycle standing in while it awaits re-approval
+            # the page loaded (or one it couldn't see: git failed, a host with this fix on another skill version) doesn't
+            # freeze it as yours. Any other part is written as sent: a mirrored save still repairs a host whose copy drifted,
+            # and a playbook the page showed is never swapped for the lifecycle standing in while it awaits re-approval
             loaded = data.pop("loaded", None)
             loaded = loaded if isinstance(loaded, dict) else {}
             unsent, kept = [k for k in ("checklist", "local_checks") if k not in data], []
-            if (same := [k for k in greenlight.BASE_PARTS if k in data and k in loaded and data[k] == loaded[k]]) and \
-                    (cur := greenlight.lifecycle_doc(arg))["tracks_src"] == loaded.get("src"):
-                kept = [k for k in same if k in cur["tracks_base"]]
+            if loaded and (cur := greenlight.lifecycle_doc(arg))["tracks_src"] == loaded.get("src"):
+                kept = [k for k in cur["tracks_base"] if k in data and k in loaded and data[k] == loaded[k]]
             try:
                 md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + kept)
             except ValueError:
-                if not kept:
+                if kept == (rest := [k for k in kept if k not in ("stages", "options")]):  # the only parts a save can refuse
                     raise
-                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent)  # the base's steps can't be saved: as sent
+                md = greenlight.stamped_lifecycle_md(arg, data, unsent=unsent + rest)  # the base's steps can't be saved: as sent
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(md)
         elif op == "lifecycle-reset":

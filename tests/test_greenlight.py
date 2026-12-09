@@ -1084,7 +1084,8 @@ assert greenlight._forge_key("ssh://alice" + _at + "srv:2222/~/app") == "alice@s
 # ~bob over ssh is bob's home, whoever logs in (no login has a ~): never https's or git://'s ~bob userdir, nor bob's own login
 assert {greenlight._forge_key(r) for r in ("srv:~bob/app", "alice" + _at + "srv:/~bob/app", "ssh://srv/~bob/app")} == {"~bob@srv/app"}
 assert len({greenlight._forge_key(r) for r in ("srv:~bob/app", "https://srv/~bob/app", "bob" + _at + "srv:app")}) == 3
-assert {greenlight._forge_key(r) for r in ("file:///srv/app", "https://srv", "ssh://" + _at + "srv/~/app")} == {""}  # no host or path, or no user
+assert greenlight._forge_key("ssh://~bob" + _at + "srv/~/app") == greenlight._forge_key("~bob" + _at + "srv:app") == ""  # no such login
+assert {greenlight._forge_key(r) for r in ("file:///srv/app", "https://srv", "ssh://" + _at + "srv/~/app")} == {""}  # no host or path, or an empty user
 # an IPv6 literal is one host: no hextet is a port, and a real port stays
 assert greenlight._forge_key("ssh://git" + _at + "[2001:db8::1]/team/app") == "[2001:db8::1]/team/app" == greenlight._forge_key("git" + _at + "[2001:db8::1]:/team/app")
 assert greenlight._forge_key("ssh://git" + _at + "[2001:db8::1]:2222/team/app") == "[2001:db8::1]:2222/team/app"

@@ -1753,7 +1753,7 @@ final class RulesStore: ObservableObject {
             var shown = lifecycleDoc()
             shown["options"] = served  // the host's, not a host pick in flight
             loadedDoc = shown.filter { tracks.contains($0.key) }
-            loadedDoc["src"] = j["tracks_src"] as? String  // their base's kind: a save drops them only over the same kind
+            loadedDoc["src"] = j["tracks_src"] as? String  // their base's kind: a save treats them as unsent only while it's the same kind
         }
         if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
     }
