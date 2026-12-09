@@ -19,7 +19,6 @@
 @media (prefers-contrast: more){:root[data-appearance="dark"]{--ds-fg-muted:#C6C6C6;--ds-border-subtle:#6C6C6C;--ds-border-default:#7A7A7A;--ds-ring:0 0 0 2px var(--ds-bg-canvas),0 0 0 5px var(--ds-accent-ring);}:root[data-appearance="light"]{--ds-fg-muted:#404040;--ds-border-subtle:#BABABA;--ds-border-default:#8C8C8C;--ds-ring:0 0 0 2px var(--ds-bg-canvas),0 0 0 5px var(--ds-accent-ring);}}
 :root[data-accent="teal"]{--ds-accent-1:var(--ds-teal-1);--ds-accent-2:var(--ds-teal-2);--ds-accent-3:var(--ds-teal-3);--ds-accent-4:var(--ds-teal-4);--ds-accent-5:var(--ds-teal-5);--ds-accent-6:var(--ds-teal-6);--ds-accent-7:var(--ds-teal-7);--ds-accent-8:var(--ds-teal-8);--ds-accent-9:var(--ds-teal-9);--ds-accent-10:var(--ds-teal-10);--ds-accent-11:var(--ds-teal-11);--ds-accent-12:var(--ds-teal-12);}
 :root[data-accent="graphite"]{--ds-accent-1:var(--ds-neutral-1);--ds-accent-2:var(--ds-neutral-2);--ds-accent-3:var(--ds-neutral-3);--ds-accent-4:var(--ds-neutral-4);--ds-accent-5:var(--ds-neutral-5);--ds-accent-6:var(--ds-neutral-6);--ds-accent-7:var(--ds-neutral-7);--ds-accent-8:var(--ds-neutral-8);--ds-accent-9:var(--ds-neutral-12);--ds-accent-10:var(--ds-neutral-11);--ds-accent-11:var(--ds-neutral-12);--ds-accent-12:var(--ds-neutral-12);--ds-accent-on-solid:var(--ds-neutral-1);}
-:root[data-tokens="v2"]{--bg:var(--ds-bg-canvas);--bar:var(--ds-bg-chrome);--strip:var(--ds-bg-chrome);--canvas:var(--ds-bg-canvas);--card:var(--ds-bg-surface);--card2:var(--ds-element-rest);--sheet:var(--ds-bg-raised);--hexbody:var(--ds-bg-surface);--hair:var(--ds-border-subtle);--line:var(--ds-border-default);--card-line:var(--ds-border-subtle);--hexline:var(--ds-border-default);--text:var(--ds-fg-default);--text2:var(--ds-fg-muted);--text3:var(--ds-fg-muted);--fill:var(--ds-element-rest);--track:var(--ds-element-active);--orange:var(--ds-status-needs-solid);--yellow:var(--ds-status-your-move-solid);--blue:var(--ds-status-working-solid);--red:var(--ds-status-crashed-solid);--green:var(--ds-status-done-solid);--gray:var(--ds-status-queued-solid);--purple:var(--ds-status-waiting-solid);--teal:var(--ds-status-waiting-solid);--orange-ink:var(--ds-status-needs-fg);--yellow-ink:var(--ds-status-your-move-fg);--blue-ink:var(--ds-status-working-fg);--red-ink:var(--ds-status-crashed-fg);--green-ink:var(--ds-status-done-fg);--gray-ink:var(--ds-status-queued-fg);--purple-ink:var(--ds-status-waiting-fg);--teal-ink:var(--ds-status-waiting-fg);--orange-tint:var(--ds-status-needs-bg);--yellow-tint:var(--ds-status-your-move-bg);--blue-tint:var(--ds-status-working-bg);--red-tint:var(--ds-status-crashed-bg);--green-tint:var(--ds-status-done-bg);--gray-tint:var(--ds-status-queued-bg);--purple-tint:var(--ds-status-waiting-bg);--teal-tint:var(--ds-status-waiting-bg);--blue-solid:var(--ds-accent-solid);--accent:var(--ds-accent-solid);--accent-solid:var(--ds-accent-solid);--on-accent:var(--ds-accent-on-solid);--font:var(--ds-type-family-ui);--mono:var(--ds-type-family-mono);--fs-1:var(--ds-type-caption-size);--fs-2:var(--ds-type-label-size);--fs-3:var(--ds-type-body-size);--fs-4:var(--ds-type-title-sm-size);--fs-5:var(--ds-type-title-size);--fs-6:var(--ds-type-title-lg-size);--r-1:var(--ds-radius-sm);--r-2:var(--ds-radius-md);--r-3:var(--ds-radius-lg);--r-4:var(--ds-radius-lg);--sp-1:var(--ds-space-4);--sp-2:var(--ds-space-8);--sp-3:var(--ds-space-12);--sp-4:var(--ds-space-16);--sp-5:var(--ds-space-24);--sp-6:var(--ds-space-32);--elev:var(--ds-elevation-2);--shadow-sm:var(--ds-elevation-1);--ring:var(--ds-ring);}
 </style><!-- /ds-tokens -->
 <style>
 /* Greenlight Center. Every value comes from the design tokens (brand/DESIGN.md, the generated ds-tokens block above);
@@ -788,16 +787,17 @@ svg[data-icon="working"]{animation:spin .9s linear infinite}
 .w-val{font-size:var(--fs-5);line-height:var(--lh-5);font-weight:600;font-variant-numeric:tabular-nums;color:var(--text)}
 .w-cap{font-size:var(--fs-2);line-height:var(--lh-5);color:var(--text2)} .w-cap .w-val{margin-right:2px}
 .w-lead{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:600} .w-lead b{font-size:var(--fs-5);font-variant-numeric:tabular-nums}
-.w-cells span.bad{display:flex;align-items:center;justify-content:center} .w-cells span.bad::after{content:"";width:46%;height:2px;border-radius:1px;background:var(--ds-fg-on-solid);transform:rotate(-45deg)}
+.w-cells span.bad{display:flex;align-items:center;justify-content:center} .w-cells span.bad::after{content:"";width:46%;height:2px;border-radius:var(--r-full);background:var(--ds-fg-on-solid);transform:rotate(-45deg)}
 .w-item .bad{color:var(--red-ink);font-weight:600}
 .w-stat{font-size:var(--ds-type-display-size);font-weight:700;letter-spacing:var(--ds-type-display-track);font-variant-numeric:tabular-nums;line-height:34px}
 .w-track{height:6px;border-radius:var(--r-full);background:var(--track);overflow:hidden;width:100%}
 .w-track>span{display:block;height:100%;border-radius:var(--r-full)}
 .w-stack{display:flex;height:6px;border-radius:var(--r-full);overflow:hidden;gap:2px;width:100%}
 .w-cells{display:grid;gap:2px}
-.w-cells span{aspect-ratio:1;border-radius:2px;min-width:6px}
+.w-cells span{aspect-ratio:1;border-radius:calc(var(--ds-radius-xs) / 2);min-width:6px}
 .w-steps{display:flex;align-items:center;width:100%}
 .w-steps .dot{width:10px;height:10px;border-radius:var(--r-full);flex-shrink:0}
+.w-steps .dot.cur{background:var(--blue);box-shadow:0 0 0 3px var(--blue-tint)}
 .w-steps .ln{height:2px;flex-grow:1;min-width:4px}
 .w-steplabels{position:relative;height:var(--lh-1);font-size:var(--fs-1);line-height:var(--lh-1);color:var(--text3)}
 .w-steplabels span{position:absolute;top:0;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -818,7 +818,7 @@ svg[data-icon="working"]{animation:spin .9s linear infinite}
 .w-table th{text-align:left;font-weight:500;color:var(--text3);font-size:var(--fs-1);padding:0 var(--sp-2) 6px 0}
 .w-table td{padding:var(--sp-1) var(--sp-2) var(--sp-1) 0;border-top:1px solid var(--hair);overflow-wrap:anywhere}
 .w-heat{display:grid;gap:var(--sp-1);align-items:center;font-size:var(--fs-1)}
-.w-heat span.c{height:14px;border-radius:2px}
+.w-heat span.c{height:14px;border-radius:calc(var(--ds-radius-xs) / 2)}
 
 /* workspace page */
 .bcrumb{font-size:var(--fs-2);color:var(--text2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -843,7 +843,7 @@ svg[data-icon="working"]{animation:spin .9s linear infinite}
 .rail{overflow-x:auto}
 .rail ol{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr))}
 .rail li{position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;text-align:center}
-.rail li+li::before{content:"";position:absolute;top:9px;left:calc(-50% + 12px);right:calc(50% + 12px);height:1.5px;border-radius:1px;background:var(--lc,var(--track))}
+.rail li+li::before{content:"";position:absolute;top:9px;left:calc(-50% + 12px);right:calc(50% + 12px);height:1.5px;border-radius:var(--r-full);background:var(--lc,var(--track))}
 .rail .rb{width:20px;height:20px;margin-bottom:var(--sp-1);border-radius:var(--r-full);border:1.5px solid var(--track);display:grid;place-items:center}
 .rail .rb.ok{border-color:var(--text3);background:var(--text3);color:var(--bg)}
 .rail .rb.on{border-color:var(--c);background:color-mix(in srgb,var(--c) 18%,transparent);color:var(--c)}.rail .rb.on:empty::after{content:"";width:6px;height:6px;border-radius:var(--r-full);background:var(--c)}
@@ -1098,7 +1098,7 @@ body:has(>main.ov){background:var(--canvas)}
 #pp form.big{--d0:var(--sheet);--d1:var(--bar);--d2:var(--fill);--ln:var(--hair);--rg:var(--line);--mid:var(--text2);--amb:var(--accent-solid);--ink:var(--on-accent);
   width:min(880px,94vw);height:min(620px,86vh);max-height:none;padding:0;gap:0;grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden;border-radius:var(--r-3);background:var(--d0);box-shadow:var(--elev-3);font-size:var(--fs-3)}
 #pp form.big.nw{width:min(640px,92vw);height:auto;max-height:86vh}
-#pp .gap{flex:1} #pp .sq{flex:0 0 auto;width:8px;height:8px;border-radius:2px}
+#pp .gap{flex:1} #pp .sq{flex:0 0 auto;width:8px;height:8px;border-radius:calc(var(--ds-radius-xs) / 2)}
 #pp .big>.dh{display:flex;align-items:center;gap:var(--sp-3);min-width:0;padding:var(--sp-4) var(--sp-5);box-shadow:inset 0 -1px 0 var(--ln)} #pp .nw>.dh{padding:var(--sp-4) var(--sp-5) var(--sp-3);box-shadow:none}
 #pp .dh h3{margin:0;font-size:var(--fs-5);line-height:var(--lh-5);font-weight:600;white-space:nowrap} #pp .dh .sub{min-width:0;overflow:hidden;color:var(--dim);font-size:var(--fs-2);text-overflow:ellipsis;white-space:nowrap}
 #pp .big>.btns{align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-5);background:var(--d1);box-shadow:inset 0 1px 0 var(--ln)}
@@ -1401,9 +1401,16 @@ const ORDER = Object.keys(STATE);
 const TONE = {ok:"--green", warn:"--orange", bad:"--red", info:"--blue", idle:"--track"};
 const STEP_GOALS = {mr_open:"MR open", ci_green:"CI green", no_conflicts:"No conflicts", verified:"Verified", review_bot:"Review bot", milestone:"Milestone",
   ready:"Out of draft", threads:"Threads", approved:"Approval", merge:"Merge", reviewed:"Reviewed", tried:"Tried out", deploy:"Deployed"};  // the page's step checklist: what each step achieves
-// everywhere else: what the MR still needs, not the step's goal ("No conflicts" read as a status when it meant "has conflicts")
+// lifecycle-shared:start
+// Shared lifecycle labels, owner words, move icons, and step title formatter (Center + Basement).
 const STEP_NAMES = {mr_open:"Open MR", ci_green:"CI pending", no_conflicts:"Conflicts", verified:"Verify", review_bot:"Add review bot", milestone:"Set milestone",
   ready:"Undraft", threads:"Threads", approved:"Needs approval", merge:"Merge", review:"Your review", freeform:"Goal", done:"Done", error:"Error", parked:"Parked"};
+const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conflicts: "No conflicts", verified: "Verified end to end", review_bot: "Review bot assigned", milestone: "Milestone set",
+  ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
+const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
+const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};
+const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
+// lifecycle-shared:end
 const VIEWS = ["overview", "list", "fullsend"];
 const ui = {view: VIEWS.includes(localGet("view")) ? localGet("view") : "overview",  // a view no longer offered (the old CI view) opens on Overview
   fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))),  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row and log filter
@@ -1503,7 +1510,7 @@ const W = {
   steps: (p, sm) => { const st = arr(p.steps).slice(0, 12), cur = num(p.current);
     const line = h("div", {class:"w-steps", style: sm ? SMW : ""}, st.flatMap((_, i) => [
       i ? h("span", {class:"ln", style:`background:${i <= cur ? c("--green") : c("--track")}`}) : null,
-      h("span", {class:"dot", style: i < cur ? `background:${c("--green")}` : i === cur ? `background:${c("--blue")};box-shadow:0 0 0 3px ${c("--blue-tint")}` : `border:2px solid ${c("--track")}`})]));
+      h("span", {class: i === cur ? "dot cur" : "dot", style: i < cur ? `background:${c("--green")}` : i === cur ? null : `border:2px solid ${c("--track")}`})]));
     return sm ? h("div", {style:"display:flex;flex-direction:column;align-items:center;gap:5px"}, line,
         h("span", {style:"font-size:var(--fs-2);line-height:16px;font-weight:600"}, `${short(st[cur] || "", 14)} ${cur + 1} of ${st.length}`))
       : h("div", {style:"display:flex;flex-direction:column;gap:6px"}, line,
@@ -1835,10 +1842,13 @@ function unStages(e){  // a real leave forgets it; the 5s re-render's removal bl
 // what the agent is doing, as a button: it opens All output over the whole window
 const outLine = (p, act, cls, ...kids) => h("button", {class:"aline" + (cls ? " " + cls : ""), id: `ol-${cssId(p.name)}`, type:"button", "aria-haspopup":"dialog", "aria-label": `Show all output: ${short(act, 160)}`,
   onclick: () => openOut(p.name)}, ...kids, h("span", {class:"aexp", "aria-hidden":"true"}, icon("expand", 12)));
-const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);
-const SESSION_BIN_OK = b => typeof b === "string" && /^\/[\w./@+-]{1,300}$/.test(b) && !b.includes("..");
+// web:sessions:start
+const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // App.swift resumeOf, and its open
+const SESSION_ID_OK = s => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(s);  // App.swift resumeOf
 const RESUME_ID = {claude: id => `claude --resume ${id}`, codex: id => `codex resume ${id}`, opencode: id => `opencode -s ${id}`, gemini: id => `gemini --resume ${id}`, pi: id => `pi --session ${id}`, agy: id => `agy --resume ${id}`};
 const HARNESS_ALIAS = {antigravity: "agy", "claude-code": "claude", "claude code": "claude", "gemini-cli": "gemini"};
+// web:sessions:end
+const SESSION_BIN_OK = b => typeof b === "string" && /^\/[\w./@+-]{1,300}$/.test(b) && !b.includes("..");
 function sessionInfo(p){
   const a = p && p.agent || {}, id = SESSION_ID_OK(a.session_id) ? a.session_id : "";
   if (!id) return null;
@@ -1871,7 +1881,6 @@ function copySessionId(text, key, kind = "id"){
 }
 ui.connOpened = {};  // connKey → when Connect last resumed that workspace's session
 const connKey = p => `${p._runHost || ""}\u0000${p.path}`;
-const SESSION_OK = s => typeof s === "string" && /^mc-[\w-]{1,64}$/.test(s);  // our tmux session's name (App.swift resumeOf)
 // What Connect does (issue 432), as the Basement card's (terminal.html connTarget): our own live session in that worktree attaches in
 // the Basement; an agent still open elsewhere (at work, waiting on you, or outside our tmux in any state: add_resume's busy and
 // `outside`) makes it wait, since resuming its session beside it puts two writers on one session; else it resumes in a new terminal
@@ -4542,9 +4551,6 @@ function recEl(p){
   return h("div", {class: "rec" + (say ? "" : " wait"), role: "note"}, h("span", {class: "hk"}, "Recommended"), say || "Working one out…");
 }
 // the lifecycle: a bar that opens into a checklist (done, here and who it's on, ahead; steps after merge below a line)
-const STEP_DONE = {mr_open: "Implement & open MR", ci_green: "CI green", no_conflicts: "No conflicts", verified: "Verified end to end", review_bot: "Review bot assigned", milestone: "Milestone set",
-  ready: "Ready for review", threads: "Threads resolved", approved: "Approved", merge: "Merged", review: "Your review"};
-const OWNER_SAY = {me: "you", greenlight: "greenlight", agent: "an agent", working: "an agent, working", ci: "CI", reviewers: "reviewers", author: "the author", dependency: "another MR"};
 ui.stepsOpen = localGet("stepsOpen") === "1";
 function stepsEl(p){
   const {n, i} = stepsOf(p), col = c(STATE[p.state].color), st = arr(p.steps), after = st.indexOf("merge");
@@ -4572,7 +4578,6 @@ const MOVE = {
   ci: (m, x) => [x.jobs?.length ? "Fix CI: " + x.jobs.join(", ") : "Fix CI", "Claude finds the first real error; you OK the push", "Fix CI"],
   conflicts: m => [`Fix conflicts with ${m.target_branch || "the target"}`, "Claude rebases, keeps both sides; you OK the push", "Fix conflicts"],
 };
-const MI = {review: "review", verify: "verify", threads: "threads", ci: "ci", conflicts: "conflict"};  // each move's icon
 const MTONE = {review: "or", verify: "bl", threads: "pu", ci: "rd", conflicts: "rd"}, DOT = {review: c("--orange"), verify: c("--blue"), threads: c("--purple"), ci: c("--red"), conflicts: c("--red")};
 function askChiefStuck(p, label, att){
   const ref = p.mr && p.mr.iid ? ` (${mrRef(p.mr)})` : "", reason = (att && att.reason) || "prior attempt failed";
@@ -4628,7 +4633,6 @@ function readyEl(p){
   return box;
 }
 // Deploy (any step after the merge): the step's Run command from the lifecycle, then its sign-off; no Run: just the sign-off
-const stepTitle = k => k.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
 function signoffEl(p, x){
   const box = h("div", {class: "mg"}), ref = p.mr && p.mr.iid ? mrRef(p.mr) : p.name, t = stepTitle(x.step);
   box.append(h("button", {class: "go", title: x.run || "", onclick: () => act(p, `${t} didn't finish`, {cmd: "signoff", path: p.path})},
@@ -5688,7 +5692,9 @@ window.mc = {
     for (const p of ui.snap.pucks.filter(p => p.agent.state === "waiting" && !ui.acting[p.name] && !ui.ask[p.name]).slice(0, 4)) {  // fetched as it starts waiting: the sheet opens on its options
       askState(p);
     }
-    const nextSig = JSON.stringify({...snap, ts: 0, usage: null, halves: null});  // halves: a ts per frame, read by the footer only
+    const nextSig = Number.isInteger(snap.rev) && !snap.halves
+      ? `rev:${snap.rev}`
+      : JSON.stringify({...snap, ts: 0, usage: null, halves: null, rev: 0});  // halves: a ts per frame, read by the footer only
     const stateChanged = !hadSnap || nextSig !== ui.lastSnapSig
       || Object.keys(ui.acting).join(",") !== prevAct || Object.keys(ui.parking).join(",") !== prevPark || Object.keys(ui.fsing).join(",") !== prevFs
       || ui.picked.size !== prevPick || ui.rescan !== prevRescan || ui.rescanErr !== prevRescanErr;
