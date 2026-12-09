@@ -1,5 +1,6 @@
 """Native Command Palette actions through the real App, including an unrestored page's queue; and the Basement sidebar's
-asked, parked and steward states from a real scan (light and dark shots at each sidebar width, kept out of the PR: UITEST_SHOT_DIR)."""
+asked, parked and steward states from a real scan (light and dark shots at each sidebar width, kept out of the PR: UITEST_SHOT_DIR);
+and a selection in a real tmux pane looking like tmux's drag (issue 457)."""
 import os
 import json
 import subprocess
@@ -123,6 +124,98 @@ def settings_look(ui, target, ghostty_home):
     assert ui.action("restyle", accent="signal", codeFont="SF Mono")["ok"]
     look("signal", "SF Mono")
     print("ok  Settings' accent and code font reach the main and an extra Basement window live; Ghostty's font-family wins in the terminal")
+
+
+def drag_and_double_click(ui, target):
+    """issue 457 in the app's WKWebView: a held drag in a real tmux pane (tmux's copy-mode, mode-style reverse) and a double-click
+    (ghostty-web's own selection) over the same word draw the same pixels. Returns {fg, tmux, ghostty, off}: the screen's
+    foreground, each selection's bar colour, the mean pixel difference."""
+    assert ui.eval(target, "(newTab(), true)")["ok"]
+    ui.wait_for(target, "cur.focus.tmux === true && Boolean(cur.focus.session)")
+    sess = ui.eval(target, "cur.focus.session")["result"]
+
+    def tm(*a, check=False):
+        return subprocess.run(["tmux", "-L", ui.tmux_socket, *a], capture_output=True, text=True, check=check).stdout.strip()
+
+    def fmt(f="#{pane_in_mode}"):
+        return tm("display", "-p", "-t", f"={sess}:", f)
+
+    # the page hears tmux's mark before tmux makes the session; then the pane's screen: six rows of text, no shell (a loaded
+    # Mac's login shell can take seconds to read typed keys)
+    wait(lambda: subprocess.run(["tmux", "-L", ui.tmux_socket, "has-session", "-t", f"={sess}"], capture_output=True).returncode == 0, "the tab's tmux session")
+    tm("respawn-pane", "-k", "-t", f"={sess}:", "sh", "-c", "for i in 1 2 3 4 5 6; do echo alpha bravo charlie; done; exec sleep 600", check=True)
+    # the screen's rows (1-based) that print it: the drag presses on the second (never tmux's edge row) and ends three rows down
+    rows = wait(lambda: len(r := ui.eval(target, """(() => { const t = cur.focus.t, b = t.buffer.active, top = t.getScrollbackLength() - t.getViewportY(), out = [];
+      for (let i = 0; i < t.rows; i++) if (b.getLine(top + i)?.translateToString().startsWith('alpha bravo charlie')) out.push(i + 1);
+      return out })()""")["result"] or []) >= 5 and r, "the printed rows")
+    g = ui.eval(target, """(() => { const t = cur.focus.t, r = t.renderer.getCanvas().getBoundingClientRect(), m = t.renderer.getMetrics();
+      return {x: r.x, y: r.y, w: m.width, h: m.height} })()""")["result"]
+    # "bravo" (cols 7-11 of the third printed row, inside the drag): every cell drawn reversed, as tmux sends its selection
+    rev = f"""(() => {{ const t = cur.focus.t, l = t.buffer.active.getLine(t.getScrollbackLength() - t.getViewportY() + {rows[2] - 1});
+      return [6, 7, 8, 9, 10].every(x => l?.getCell(x)?.isInverse()) }})()"""
+
+    def mark(col, row):  # a point for nativeDrag / nativeClick to press on: its centre is the cell's
+        js = f"""(() => {{ let d = document.getElementById('sel457'); if (!d) {{ d = document.createElement('div'); d.id = 'sel457';
+          d.style.cssText = 'position:fixed;pointer-events:none;width:2px;height:2px'; document.body.append(d) }}
+          d.style.left = '{g["x"] + (col - 0.5) * g["w"] - 1}px'; d.style.top = '{g["y"] + (row - 0.5) * g["h"] - 1}px'; return true }})()"""
+        assert ui.eval(target, js)["result"] is True
+
+    def bravo():  # those cells as drawn: ghostty-web's own render, now (an unfocused --uitest window gets no animation frames)
+        js = f"""(() => {{ const t = cur.focus.t; t.renderer.render(t.wasmTerm, true, t.viewportY, t, t.scrollbarOpacity);
+          const cv = t.renderer.getCanvas(), k = cv.width / cv.getBoundingClientRect().width, m = t.renderer.getMetrics(), seen = {{}};
+          const d = cv.getContext('2d').getImageData(Math.round(6 * m.width * k), Math.round({rows[2] - 1} * m.height * k), Math.floor(5 * m.width * k), Math.floor(m.height * k)).data;
+          for (let j = 0; j < d.length; j += 4) {{ const c = d[j] + ',' + d[j + 1] + ',' + d[j + 2]; seen[c] = (seen[c] || 0) + 1 }}
+          return {{bar: Object.entries(seen).sort((a, b) => b[1] - a[1])[0][0], px: Array.from(d)}} }})()"""
+        return ui.eval(target, js)["result"]
+
+    mark(1, rows[1])
+    try:
+        assert ui.native_drag(target, "#sel457", 3 * g["h"], hold=True)["ok"]
+        ui.wait_for(target, rev, timeout=10)  # tmux's selection over "bravo" has reached the page
+        assert fmt("#{pane_in_mode}#{selection_present}") == "11", "the held drag is tmux's copy-mode selection"
+        assert ui.eval(target, "cur.focus.t.hasSelection()")["result"] is False, "no ghostty-web selection under tmux's"
+        drag = bravo()
+    finally:
+        let_go = ui.native_drag(target, None, 0)  # let go (tmux copies and leaves copy-mode); never hides an error above
+    assert let_go["ok"], let_go
+    wait(lambda: fmt() == "0", "tmux leaving copy-mode")
+    ui.wait_for(target, f"!{rev}", timeout=10)  # tmux's redraw out of copy-mode has reached the page
+    mark(9, rows[2])
+    assert ui.native_click(target, "#sel457", count=2)["ok"]
+    ui.wait_for(target, "cur.focus.t.getSelection() === 'bravo'", timeout=5)  # the double-click is ghostty-web's word selection
+    assert fmt() == "0" and ui.eval(target, rev)["result"] is False, "the double-click stayed out of tmux"
+    own = bravo()
+    off = sum(abs(a - b) for a, b in zip(drag["px"], own["px"])) / len(drag["px"])
+    fg = ui.eval(target, "fg")["result"]
+    assert ui.eval(target, "(cur.focus.t.clearSelection(), document.getElementById('sel457').remove(), true)")["result"]
+    return {"fg": fg, "tmux": drag["bar"], "ghostty": own["bar"], "off": off}
+
+
+def selection_like_drag(ui, ghostty_home):
+    """issue 457: every selection in a pane is tmux's drag, in the app's own (dark) screen and under a light Ghostty theme with no
+    selection colours, as a new Basement window loads it."""
+    def check(why, target):
+        r = drag_and_double_click(ui, target)
+        assert r["ghostty"] == r["tmux"] == ",".join(str(int(r["fg"][i:i + 2], 16)) for i in (1, 3, 5)), (why, r)
+        assert r["off"] < 2, (why, r)
+        print(f"ok  {why}: a held tmux drag and a double-click over one word draw alike (bar {r['tmux']}, mean pixel difference {r['off']:.2f})")
+
+    assert ui.action("floor", to="basement")["ok"]
+    check("the app's dark screen", "terminal")
+    cfg = ghostty_home / ".config" / "ghostty" / "config"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text("background = FFFFFF\nforeground = 1F2328\n")
+    try:
+        assert ui.action("newWindow", window="terminal")["ok"]
+        wid = max(t["id"] for t in ui.action("l1State")["l1"]["terms"])
+        lit = f"terminal:{wid}"
+        ui.wait_for(lit, "Boolean(window.term && term.isRestored() && tabs.length) && bg === '#FFFFFF'")
+        check("a light Ghostty theme", lit)
+        errs = ui.eval(lit, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
+        assert errs["ok"] and errs["result"] == [], errs
+        assert ui.action("close", window=lit)["ok"]
+    finally:
+        cfg.unlink()
 
 
 def side(ui, name):
@@ -312,6 +405,7 @@ def main():
         notification_route(ui, wid, old_banner)
         settings_look(ui, target, ghostty_home)
         sidebar_states(ui)
+        selection_like_drag(ui, ghostty_home)
         for surface in ("terminal", target):
             result = ui.eval(surface, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
             assert result["ok"] and result["result"] == [], (surface, result)
