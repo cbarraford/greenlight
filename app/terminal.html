@@ -1265,22 +1265,20 @@ function focusPane(p){
 }
 let lastFocusWs = null, focusWsT = 0;
 // ⌘⌥[ / ⌘⌥] (issue 294): back and forward through the terminals you've shown, across workspaces. Every show() that changes the tab is a visit (clicks,
-// ⌘1–9, ⌃Tab, the palette, a workspace switch); Back and Forward aren't. Per window, in memory; a closed tab drops out (histDrop)
+// ⌘1–9, ⌃Tab, the palette, a workspace switch); Back, Forward and an auto-run's unfocused tab aren't. Per window, in memory; a closed tab drops out (histDrop)
 const hist = {back: [], fwd: [], nav: false}, HIST_MAX = 50;
 const histPush = (a, t) => a[a.length - 1] !== t && a.push(t);
-const histNext = d => [...(d < 0 ? hist.back : hist.fwd)].reverse().find(t => t !== cur && tabs.includes(t));  // where Back (-1) or Forward (1) goes; none: nothing to do
+const histNext = d => [...(d < 0 ? hist.back : hist.fwd)].reverse().find(t => t !== cur);  // where Back (-1) or Forward (1) goes; none: nothing to do
 function histGo(d){
   const [from, to] = d < 0 ? [hist.back, hist.fwd] : [hist.fwd, hist.back], t = histNext(d);
   if (!t) return false;
-  from.length = from.lastIndexOf(t);  // past it: gone tabs, and the one you're on
+  from.length = from.lastIndexOf(t);  // past it: the one you're on (closing it can leave it there)
   if (cur && tabs.includes(cur)) histPush(to, cur);
   hist.nav = true;
   try { show(t) } finally { hist.nav = false }
   return true;
 }
-function histDrop(tab){  // a closed tab leaves both lists, and the same tab twice in a row becomes once
-  for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab).filter((t, i, k) => i === 0 || t !== k[i - 1]));
-}
+function histDrop(tab){ for (const a of [hist.back, hist.fwd]) a.splice(0, a.length, ...a.filter(t => t !== tab)) }  // a closed tab leaves both lists
 function show(tab, fitted = false){
   if (tab !== cur) { $("find").hidden = true; $("fres").hidden = true; if (cm.on) exitCopyMode() }
   const prevWs = curWs;
@@ -3492,6 +3490,7 @@ function palAll(){
     ...ws.filter(x => x.group === "ws"),
     ...homes().map(h => ({kind: "host", group: "host", main: wsName(h), sub: hostOf(h) === "local" ? "this Mac" : "", icon: I.host(16), ws: h, go: () => openWs(h)}))];
 }
+const histFree = () => $("dlg").hidden && $("pal").hidden && !editing && !document.activeElement?.closest?.("#card textarea");  // not over a dialog, the palette, a rename or a goal you're typing
 // Back and Forward, in both palettes, while each has somewhere to go
 const histActs = () => [[-1, "histBack", "Back", "chevron-left", "⌥⌘["], [1, "histForward", "Forward", "chevron-right", "⌥⌘]"]].map(([d, id, title, icon, shortcut]) => {
   const t = histNext(d); return t && {d, id, group: "Go to", title, icon, shortcut, desc: `${title} to ${shown(tabName(t))}${t.ws !== curWs ? ` in ${wsName(t.ws)}` : ""}, the terminal you were on.`} }).filter(Boolean);
@@ -4205,8 +4204,8 @@ window.term = {
     if (dead.length) render();
   },
   closeTab: () => cur && (paneOf(cur).length > 1 ? closePane(cur.focus) : closeTab()),  // ⌘W: the focused pane first
-  back: () => $("dlg").hidden && !editing && histGo(-1),  // the app's Window › Back / Forward, clicked (their keys come here as keydown)
-  forward: () => $("dlg").hidden && !editing && histGo(1),
+  back: () => histFree() && histGo(-1),  // the app's Window › Back / Forward: a click, or a key the page didn't take itself (another layout's [)
+  forward: () => histFree() && histGo(1),
   named: (key, name) => {
     const x = tabs.find(x => x.key === key);
     if (autoKeys.delete(key)) { naming--; setTimeout(pump, 0) }  // an auto run is done, even for a tab since closed
@@ -4275,10 +4274,13 @@ function autoRun(){
     autoDone = [...autoDone, key(x)].slice(-300); save();
     if (x.kind === "merge") { autoMerge.add(w.path); post({cmd: "tree", op: "auto-merge", path: w.path}); continue }
     post({cmd: "tree", op: "attempt", path: w.path, text: JSON.stringify({kind: x.kind, agent: x.agent || defAgent, source: "autorun"})});
-    const was = cur; newTab(w.path, moveCmd(x, x.auto));
-    const nm = Object.hasOwn(AUTO_NAME, x.kind) ? AUTO_NAME[x.kind](x) : x.kind;
-    Object.assign(cur, {name: `${nm} · ${w.mr?.ref || wsName(w.path)}`, manual: true, auto: {kind: x.kind, sha: x.sha}});
-    if (was) show(was); else render();
+    hist.nav = true;  // a tab that doesn't take focus is no visit: Back and Forward stay as you left them
+    try {
+      const was = cur; newTab(w.path, moveCmd(x, x.auto));
+      const nm = Object.hasOwn(AUTO_NAME, x.kind) ? AUTO_NAME[x.kind](x) : x.kind;
+      Object.assign(cur, {name: `${nm} · ${w.mr?.ref || wsName(w.path)}`, manual: true, auto: {kind: x.kind, sha: x.sha}});
+      if (was) show(was); else render();
+    } finally { hist.nav = false }
   }
 }
 // ready → the app answers with term.restore(saved layout or null)

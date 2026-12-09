@@ -2206,7 +2206,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                             ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
                                             ("Decision Queue", "appQueue", "U"), ("Reload Dashboard", "appReload", "r")], target: self)
         // the Basement's Back / Forward (issue 294): ⌥⌘[ / ⌥⌘], which the page answers itself; a click here asks the key terminal window
-        let win = NSApp.windowsMenu, at = (win?.indexOfItem(withTitle: "Actions…") ?? -1) + 1
+        let win = NSApp.windowsMenu, at = (win?.items.firstIndex { $0.action == #selector(appPaletteActions) } ?? -1) + 1
         for (i, (t, a, k)) in [("Back", #selector(appTermBack), "["), ("Forward", #selector(appTermForward), "]")].enumerated() {
             let it = NSMenuItem(title: t, action: a, keyEquivalent: k)
             it.keyEquivalentModifierMask = [.command, .option]; it.target = self
@@ -2357,12 +2357,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// ⌘J from any floor: unified cross-floor Command Palette (DESIGN.md §10.15).
     @objc func appJumpTerm() { togglePalette(actionsMode: false) }
-    /// Window › Back / Forward through the terminals shown in the key Basement window. Its keys already went to the page as keydown
-    /// (term.html answers ⌥⌘[ / ⌥⌘]): only a click runs it from here, so a key that reaches both never goes two steps.
+    /// Window › Back / Forward through the terminals shown in the key Basement window. The page answers ⌥⌘[ / ⌥⌘] itself (by the
+    /// physical [ and ] keys); one of those that comes here is one it turned down (a dialog, a goal being typed), so it stays down.
+    /// A click, Return in the menu, or another layout's [ runs it, and the page still checks it's free.
     @objc func appTermBack() { termHistory("term.back") }
     @objc func appTermForward() { termHistory("term.forward") }
     func termHistory(_ fn: String) {
-        guard NSApp.currentEvent?.type != .keyDown, let k = NSApp.keyWindow, termWins.values.contains(k) else { return }
+        if let e = NSApp.currentEvent, e.type == .keyDown, [kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket].contains(Int(e.keyCode)) { return }
+        guard let k = NSApp.keyWindow, termWins.values.contains(k) else { return }
         (k.contentView as? WKWebView)?.callJS(fn)
     }
     /// ⌘⇧P from any floor: Command Palette directly in `>` Actions mode.

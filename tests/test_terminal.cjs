@@ -3420,7 +3420,7 @@ test("⌥⌘[ / ⌥⌘] (#294): Back and Forward through the terminals you've sh
   const row = n => page.click(`#tree .ws:has(.wn:text-is('${n}'))`);
   const at = () => page.evaluate(() => cur.key);
   const wsOf = () => page.evaluate(() => cur.ws);
-  const go = async k => { await page.keyboard.press(`Meta+Alt+${k}`); await page.waitForTimeout(30) };
+  const go = k => page.keyboard.press(`Meta+Alt+${k}`);  // the page answers on keydown, at once
   const start = await at(), inBefore = (await posts(page, "in")).length;
   await go("BracketLeft"); assert.equal(await at(), start, "Back from the first terminal does nothing");
   await go("BracketRight"); assert.equal(await at(), start, "Forward with nothing to redo does nothing");
@@ -3485,7 +3485,30 @@ test("Back and Forward in both palettes (⌘⇧P and the app's), with their keys
   assert.equal(await page.evaluate(() => cur.key), start, "⌥⌘[ goes back a terminal…");
   await page.keyboard.press("Meta+Alt+BracketRight");
   assert.equal(await page.evaluate(() => cur.key), A); assert.equal(await pane(), p1, "…and never moves a pane");
+  await page.keyboard.press("Meta+Alt+Control+BracketLeft");  // not history's key (⌃), and ⌥ keeps it off the panes' ⌘[ too
+  assert.deepEqual([await page.evaluate(() => cur.key), await pane()], [A, p1], "⌃⌥⌘[ does neither");
+
+  await page.keyboard.press("Meta+Shift+p");  // the app's Window › Back never goes over the palette, a dialog or a goal you're typing
+  assert.equal(await page.evaluate(() => term.back()), false, "not over the palette"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => cur.key), A);
+  await page.evaluate(() => rename(cur)); assert.equal(await page.evaluate(() => term.back()), false, "not during a rename");
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Tab name"); await page.keyboard.press("Escape");  // the field takes the keys a frame later
+  assert.equal(await page.evaluate(() => term.back()), true, "free again");
 });
+
+test("an auto-run's unfocused tab is no visit: Back and Forward stay as you left them", async page => {
+  const ar = {ade: "cmux", project: "octo/greenlight", name: "ar", path: "/w/ar", branch: "ar", main: false, agent: "none",
+    mr: {ref: "!7", state: "opened", sha: "s1"}, moves: [{kind: "ci", prompt: "fix", auto: "unattended: fix", sha: "s1", jobs: []}]};
+  const start = await page.evaluate(() => cur.key);
+  await page.click("#tree .ws:has(.wn:text-is('fix-login'))"); const A = await page.evaluate(() => cur.key);
+  await page.keyboard.press("Meta+Alt+BracketLeft"); assert.equal(await page.evaluate(() => cur.key), start);  // Forward holds A
+  await page.evaluate(w => term.workspaces({...window.__T, trees: [...window.__T.trees, w]}), ar);
+  assert.equal(await page.evaluate(() => tabs.filter(t => t.auto).length), 1, "the auto-run ran");
+  assert.equal(await page.evaluate(() => cur.key), start, "in the background");
+  await page.keyboard.press("Meta+Alt+BracketRight"); assert.equal(await page.evaluate(() => cur.key), A, "Forward still reaches A");
+  await page.keyboard.press("Meta+Alt+BracketLeft"); assert.equal(await page.evaluate(() => cur.key), start, "and Back skips the auto-run tab");
+  await page.keyboard.press("Meta+Alt+BracketLeft"); assert.equal(await page.evaluate(() => cur.key), start);
+}, "?main=1");
 
 test("nativePalette=1 forwards ⌘J, ⌘⇧P, and #jump to Swift while keeping ⌘K clear screen untouched", async page => {
   await page.evaluate(() => openWs("/w/fix-login"));

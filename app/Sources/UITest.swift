@@ -444,6 +444,20 @@ final class UITestServer {
                     app.basement()
                 }
                 done(["ok": true, "upstairs": app.upstairs, "floor": to])
+            case "menuItem":  // --text T [--window W]: a click on the main menu's item T (W made key first), after AppKit validates it
+                if let t = req["window"] as? String {
+                    guard let w = window(for: t, app: app) else { return done(["ok": false, "error": "no window"]) }
+                    w.makeKey()
+                }
+                let title = req["text"] as? String ?? ""
+                guard let m = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.indexOfItem(withTitle: title) >= 0 }) else {
+                    return done(["ok": false, "error": "no menu item"])
+                }
+                let i = m.indexOfItem(withTitle: title)
+                m.update()
+                guard m.items[i].isEnabled else { return done(["ok": true, "enabled": false, "key": NSApp.keyWindow != nil]) }
+                m.performActionForItem(at: i)
+                done(["ok": true, "enabled": true, "key": NSApp.keyWindow != nil])
             case "floorBar":  // --window W --to greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
                 guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
                 else { return done(["ok": false, "error": "no floor bar"]) }
@@ -892,11 +906,12 @@ final class UITestServer {
         guard let down = ev(.keyDown), let up = ev(.keyUp) else { return done(["ok": false, "error": "no event"]) }
         if win.firstResponder !== web { win.makeFirstResponder(web) }
         // "equiv": as AppKit routes a ⌘ key, the window's views (the page) first, then the main menu, else a plain keyDown
+        var via = "keyDown"
         if req["equiv"] as? Bool ?? false {
-            if !win.performKeyEquivalent(with: down), NSApp.mainMenu?.performKeyEquivalent(with: down) != true { web.keyDown(with: down) }
+            if win.performKeyEquivalent(with: down) { via = "window" } else if NSApp.mainMenu?.performKeyEquivalent(with: down) == true { via = "menu" } else { web.keyDown(with: down) }
         } else { web.keyDown(with: down) }
         web.keyUp(with: up)
-        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command), "option": flags.contains(.option)])
+        done(["ok": true, "key": key, "shift": flags.contains(.shift), "meta": flags.contains(.command), "option": flags.contains(.option), "via": via])
     }
 
     private func applyAppearance(_ req: [String: Any], app: App, done: @escaping ([String: Any]) -> Void) {
