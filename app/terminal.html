@@ -985,6 +985,7 @@ function tmuxDrag(p, e){
   if (e.button || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || p.dead || !tmuxMouse(p) || t.getViewportY() > 0) return;
   const [x0, y0] = clampCell(t, cellAt(t, e)), edge = y0 === 1 || y0 === t.rows, send = d => post({cmd: "in", id: p.id, d});
   let at = "", off = !edge;  // off the press's row, when that's an edge one
+  const cells = new Set([`${x0};${y0}`]);  // each cell reported: tmux's copy cursor goes to it (dragCursor)
   const move = p.dragMove = (ev, wheeled) => {  // the wheel before the pointer has moved: tmux's from the press, scrolling with it
     const raw = cellAt(t, ev); off ||= raw[1] !== y0;
     // till then the drag is reported a row in (the wheel turned there): tmux would scroll one held in its edge row against the wheel
@@ -994,26 +995,29 @@ function tmuxDrag(p, e){
       const sm = t.selectionManager; sm.markCurrentSelectionDirty(); sm.isSelecting = false; sm.selectionStart = sm.selectionEnd = null; sm.stopAutoScroll(); sm.requestRender();
       p.dragged = p.hist = p.noCursor = true; send(`\x1b[<0;${x0};${y0}M`);
     }
-    at = k; send(`\x1b[<32;${k}M`);
+    at = k; cells.add(k); send(`\x1b[<32;${k}M`);
   };
   const up = ev => {
     removeEventListener("mousemove", move, true); removeEventListener("mouseup", up, true); p.dragMove = null;
     if (!p.dragged) return;
     p.clips = Date.now() - (p.clipAt || 0) < 5000 ? (p.clips || 0) + 1 : 1; p.clipAt = Date.now(); send(`\x1b[<0;${clampCell(t, cellAt(t, ev)).join(";")}m`);
-    const b = t.buffer.active; p.noCursor = {at: `${b.cursorX};${b.cursorY}`, until: Date.now() + 2000};  // dragCursor
+    p.noCursor = {cells, until: Date.now() + 2000};  // dragCursor
   };
   addEventListener("mousemove", move, true); addEventListener("mouseup", up, true);
 }
 // No cursor while a drag is tmux's (issue 459): tmux's copy-mode cursor sits on the drag's end, and ghostty-web's block is opaque, so
 // the character there went blank (the selection's last with vi's table, the one just past it with emacs'), and a block over emacs'
-// would look selected but isn't copied. After the release it stays off that cell's character till tmux's cancel moves it (2 s at most).
+// would look selected but isn't copied. After the release, tmux's redraws of the last moves can still be on their way (a slow link):
+// the cursor stays off every cell the drag reported till it has been on one and left (tmux's cancel), 2 s at most.
 function dragCursor(p){
   const r = p.t.renderer, own = r?.renderCursor?.bind(r);
   if (!own) return;
-  r.renderCursor = (x, y) => {
+  r.renderCursor = (x, y) => {  // 0-based; the cursor's row is drawn again every frame (cursorBlink), so no block is left behind
     const h = p.noCursor;
-    if (h && (h === true || h.at === `${x};${y}` && Date.now() < h.until)) return;  // the cursor's row is drawn again every frame: no block left
-    p.noCursor = null; own(x, y);
+    if (h === true) return;
+    if (h && Date.now() < h.until) { if (h.cells.has(`${x + 1};${y + 1}`)) return void (h.seen = true); if (h.seen) p.noCursor = null }
+    else p.noCursor = null;
+    own(x, y);
   };
 }
 // tmux's copy at a drag's end: an OSC 52 per release, taken only just after the page's own, as allow-passthrough lets an app send one
