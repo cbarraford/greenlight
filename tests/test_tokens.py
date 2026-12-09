@@ -167,10 +167,13 @@ def test_css_block(spec):
     block = tokens.css_block(spec, "app/dashboard.html")
     assert block.startswith(tokens.OPEN) and block.endswith(tokens.CLOSE)
     for needle in ("--ds-bg-canvas:var(--ds-neutral-1)", "@media (prefers-color-scheme: light)",
-                   "@media (prefers-contrast: more)", ':root[data-accent="teal"]', ':root[data-tokens="v2"]',
-                   "--fs-3:var(--ds-type-body-size)", "--ds-type-body:400 13px/16px", "--ds-radius-full:999px",
+                   "@media (prefers-contrast: more)", ':root[data-accent="teal"]',
+                   "--ds-type-body:400 13px/16px", "--ds-radius-full:999px",
                    "--ds-duration-fast:150ms", "--ds-layout-hit-target-min:24px", "--ds-layout-measure:68ch"):
         assert needle in block, needle
+    # Legacy v2 token aliases (tokens.ALIASES / tokens.alias_rule) were removed in scripts/tokens.py.
+    assert ':root[data-tokens="v2"]' not in block
+    assert "--fs-3:var(--ds-type-body-size)" not in block
     assert ':root[data-tokens="v2"]' not in tokens.css_block(spec, "app/terminal.html")
 
 
@@ -185,11 +188,16 @@ def test_every_var_in_the_block_is_defined(spec):
     assert "--ds-status-working-on-solid:#FFFFFF;" in block
 
 
-def test_aliases_point_at_real_tokens(spec):
-    for page in tokens.ALIASES:
+def test_no_legacy_v2_aliases_in_pages(spec):
+    # Replaces test_aliases_point_at_real_tokens after removing dead v2 ALIASES / alias_rule from scripts/tokens.py.
+    assert not hasattr(tokens, "ALIASES")
+    assert not hasattr(tokens, "alias_rule")
+    for page in tokens.PAGES:
         block = tokens.css_block(spec, page)
         defined = set(re.findall(r"(--ds-[\w-]+):", block))
-        for target in re.findall(r"var\((--ds-[\w-]+)\)", tokens.alias_rule(page)):
+        assert ':root[data-tokens="v2"]' not in block, page
+        assert not re.search(r"--fs-\d+:", block), page
+        for target in re.findall(r"var\((--ds-[\w-]+)\)", block):
             assert target in defined, (page, target)
 
 

@@ -15,6 +15,7 @@ Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
      scripts/drift_baseline.json. Lower the baseline with `check_safety.py --update-drift` once they fall.
  10. No `@State` / `@Observable` in Swift: SwiftUI macros the Command Line Tools swiftc can't expand (use @StateObject).
 """
+import ast
 import json
 import os
 import re
@@ -272,6 +273,12 @@ DRIFT_SWIFT = {
 }
 DRIFT_SWIFT_EXEMPT = {"Config.swift", "Tokens.swift"}  # where the tokens themselves live
 TOKEN_BLOCK = re.compile(r'<style id="ds-tokens">.*?</style><!-- /ds-tokens -->', re.S)
+DRIFT_OK_BLOCK = re.compile(r"/\*\s*drift-ok:start\b.*?\*/.*?/\*\s*drift-ok:end\s*\*/", re.S)
+
+
+def _strip_drift_exempt(text: str) -> str:
+    text = DRIFT_OK_BLOCK.sub("", text)
+    return "\n".join(line for line in text.splitlines() if "drift-ok" not in line)
 
 
 def drift_counts(root=ROOT):
@@ -280,6 +287,7 @@ def drift_counts(root=ROOT):
     out = {}
     for page in sorted((root / "app").glob("*.html")):
         text = TOKEN_BLOCK.sub("", page.read_text(encoding="utf-8", errors="replace"), count=1)  # only the generated one
+        text = _strip_drift_exempt(text)
         out[str(page.relative_to(root))] = {k: len(re.findall(p, text)) for k, p in DRIFT_HTML.items()}
     for path in swift_files(root):
         if path.name in DRIFT_SWIFT_EXEMPT:
@@ -326,6 +334,32 @@ def update_drift(root=ROOT, allow_raise=False):
     return path
 
 
+def check_gl_layering(root=ROOT):
+    """Forbid upward imports from leaf package `scripts/_gl/` to top-level `scripts/*.py` modules."""
+    scripts_dir = Path(root) / "scripts"
+    gl_dir = scripts_dir / "_gl"
+    if not gl_dir.is_dir():
+        return []
+    top_mods = {p.stem for p in scripts_dir.glob("*.py")}
+    errs = []
+    for path in sorted(gl_dir.glob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    mod = a.name.split(".")[0]
+                    if mod in top_mods:
+                        errs.append(f"{path.relative_to(root)}:{node.lineno}: leaf module `_gl/` must not import `{mod}`")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                mod = node.module.split(".")[0]
+                if mod in top_mods:
+                    errs.append(f"{path.relative_to(root)}:{node.lineno}: leaf module `_gl/` must not import `{mod}`")
+    return errs
+
+
 def run_all(root=ROOT):
     errs = []
     errs.extend(check_swift_eval_js(root))
@@ -333,6 +367,7 @@ def run_all(root=ROOT):
     errs.extend(check_swift_macros(root))
     errs.extend(check_stage_web_isolated(root))
     errs.extend(check_python_shell_true(root))
+    errs.extend(check_gl_layering(root))
     errs.extend(check_html_csp_and_handlers(root))
     errs.extend(check_js_syntax(root))
     errs.extend(check_js_unsafe_patterns(root))

@@ -77,8 +77,8 @@
  "app/dashboard.html": {
   "colour": 0,
   "font_size": 0,
-  "radius": 5,
-  "shadow": 1
+  "radius": 0,
+  "shadow": 0
  },
  "app/stage.html": {
   "colour": 0,
@@ -87,7 +87,7 @@
   "shadow": 0
  },
  "app/terminal.html": {
-  "colour": 61,
+  "colour": 0,
   "font_size": 0,
   "radius": 0,
   "shadow": 0
