@@ -77,7 +77,7 @@ def test_boards_cache_ttl_and_failures(net, gl_home):
     assert [r["name"] for r in got["buildbox"]["rows"]] == ["far-fix", "far-other"]
     assert got["down"]["err"] == "unreachable" and got["old"]["err"] == "old"  # never silently dropped
     assert sorted(h for h, _ in net()) == ["buildbox", "down", "old"]
-    assert {c for _, c in net()} == {'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; '
+    assert {c for _, c in net()} == {'env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" '
                                      'python3 "$HOME/.claude/skills/greenlight/scripts"/dash.py board --all --json'}
     assert stat.S_IMODE(os.stat(gl_home / "peers-cache.json").st_mode) == 0o600
     peers.boards()
@@ -156,7 +156,7 @@ def test_run_allowlist_and_quoting(net, capfd):
     assert peers.main(["run", "buildbox", "--", "greenlight.py", "note", "far-fix", tricky]) == 0
     assert json.loads(capfd.readouterr().out) == ["note", "far-fix", tricky]  # one argument there, exactly as given here
     assert peers.main(["run", "buildbox", "--", "greenlight.py", "ade", "worktree", "rm", "--worktree", "id:/srv/w/far-fix", "fail"]) == 3
-    assert net()[-1][1].startswith('PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; '
+    assert net()[-1][1].startswith('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" '
                                    'python3 "$HOME/.claude/skills/greenlight/scripts"/greenlight.py ade worktree rm')
     n = len(net())
     for argv in (["run", "buildbox", "--", "greenlight.py", "ade", "worktree", "create", "--name", "x"],  # creates stay here
@@ -183,14 +183,23 @@ def test_run_uses_the_peers_user_python(net, tmp_path, capfd):
 
 
 def test_board_json_before_the_first_scan(gl_home, monkeypatch, capfd):
-    """A peer that never scanned has no workspaces: an empty listing, not a crash its asker reads as an older greenlight."""
+    """A peer that never scanned answers its live workspaces, not a crash its asker reads as an older greenlight."""
     import dash
+    import greenlight
     assert not (gl_home / "last.json").exists()
+    monkeypatch.setattr(greenlight, "orca", mock.Mock(side_effect=RuntimeError("no ADE")))
     j = dash.board_json()
     assert j["rows"] == [] and j["done"] == 0 and peers._rows(j) == []
     monkeypatch.setattr(sys, "argv", ["dash.py", "board", "--all", "--json"])
     dash.main()
     assert json.loads(capfd.readouterr().out)["rows"] == []
+    feat = {"worktreeId": "r::/w/feat", "displayName": "feat", "path": "/w/feat", "repo": "proj", "branch": "feat-x",
+            "comment": "do the thing", "agents": [{"type": "claude", "state": "working"}], "isMainWorktree": False}
+    main = {"worktreeId": "r::/w/main", "displayName": "main", "path": "/w/main", "repo": "proj", "branch": "main", "isMainWorktree": True}
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": [feat, main]})
+    assert [r["name"] for r in dash.board_json()["rows"]] == ["feat"]  # a workspace with a goal, live before any scan
+    with pytest.raises(FileNotFoundError):
+        dash.board()  # Chief's own board before a scan: unchanged (its turn goes without a BOARD)
 
 
 def test_run_timeout(net, capfd):
