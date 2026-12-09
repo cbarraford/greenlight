@@ -344,7 +344,7 @@ def prompt_vals(r, ci=False):
     return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
                              doc["rules"] or None, doc["checklist"] or None)),
                 last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
-                failed_jobs=lines(f"{j['name']} ({j['stage']}): {j['url']}" for j in mr.get("failed_jobs") or []),
+                failed_jobs=lines(f"{j.get('name')} ({j.get('stage')}): {j.get('url')}" for j in mr.get("failed_jobs") or []),
                 goal=r.get("goal") or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if ci else None)
 
 

@@ -1,7 +1,14 @@
 """uv run python test_dash.py: the state table and layout validation (the page trusts both)."""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")  # before greenlight: never the real ~/.greenlight, glab or usage APIs
+from unittest import mock
 import dash
+
+
+# Forge data may omit a failed job's optional URL; rendering its prompt must remain safe.
+with mock.patch.object(dash.greenlight, "lifecycle_doc", return_value={"rules": "", "checklist": ""}):
+    malformed_job_vals = dash.prompt_vals({"project": "acme/widgets", "mr": {"failed_jobs": [{"name": "lint", "stage": "test"}]}})
+assert malformed_job_vals["failed_jobs"] == "- lint (test): None"
 
 
 def row(owner="reviewers", step="approved", agent="done", action=""):
@@ -42,7 +49,6 @@ assert dash.menu(["  - 1. a list in a message", "  2. more", "────", "�
 import json
 import tempfile
 from pathlib import Path
-from unittest import mock
 with mock.patch.object(dash, "waiting_term", return_value=({}, {}, "t1", {"draft": "half typed", "tail": ["❯"]})), \
         mock.patch.object(dash.greenlight, "orca") as o:
     assert "unsent" in dash.answer("ws", "yes")["error"] and not o.called
