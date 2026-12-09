@@ -2040,12 +2040,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if cmd == "fullsend", let op = b["op"] as? String, ["on", "off"].contains(op), let name = b["name"] as? String {
             guard isWsName(name) else { from.callJS("window.mc && mc.fullsend", [["ok": false, "name": name, "error": badNameErr]]); return }
             var out = ""
-            let h = workspaceHost(name: name, fallback: winHost)
+            // a twin's own host when the page names one (both hosts have the workspace), else where the name lives
+            let h = (b["host"] as? String).flatMap { $0 == host || $0 == "local" ? $0 : nil } ?? workspaceHost(name: name, fallback: winHost)
             greenlight.log(.greenlight, name, .action, "full send \(op)")
             ssh("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onLine: { out += $0 }, onExit: { [weak self] code in
                 chief.acted(name, "full send \(op)", code, out)
-                let obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+                var obj = (out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
                     ?? ["ok": false, "op": op, "name": name, "error": noAnswer(h, code)]
+                obj["host"] = h  // which twin changed
                 guard (obj["ok"] as? Bool) == true, obj["error"] == nil else { return from.callJS("window.mc && mc.fullsend", [obj]) }  // only the asker's toast
                 for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                     w.callJS("window.mc && mc.fullsend", [obj])
