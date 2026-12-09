@@ -121,11 +121,18 @@ _REDACTED_LINE = "-[private key redacted]\n"
 _MASKED_CONTEXT = " [masked: beside a private-key marker]\n"
 
 
-_MARKER_PIECE_RE = re.compile(r"-----BEGIN|BEGIN [A-Za-z0-9 ]*PRIVATE|PRIVATE KEY|KEY-----")  # however the marker is cut
+_MARKER_PIECE_RE = re.compile(r"-----BEGIN|BEGIN [A-Za-z0-9 ]*PRIVATE|PRIVATE KEY|KEY-----")  # the marker's usual cuts
 
 
 def _marker_piece(text):
     return bool(_MARKER_PIECE_RE.search(text))
+
+
+def _key_like(text):
+    """A 24+ base64 run mixing upper case, lower case and digits, as a key body line (64) or a piece of one does and
+    code and prose rarely do."""
+    return any(re.search(r"[A-Z]", r) and re.search(r"[a-z]", r) and re.search(r"[0-9]", r)
+               for r in re.findall(r"[A-Za-z0-9+/=]{24,}", text.replace("\\n", " ")))
 
 
 def _require_key_line(old):
@@ -143,7 +150,8 @@ def scrub_removed_private_keys(diff):
     block on one line is redacted and opens nothing. A line that only names a piece of the marker is usually code (a
     detector's own pattern), but it could also start a key split across string pieces in any encoding, which no
     pattern can tell apart from code. So from that line (or a one-line key) to the end of its file the old side is
-    masked: removed and context lines, never refused. Added lines stay, so the new code is still audited, and so do
+    masked: removed and context lines, never refused for that (a whole marker there still opens a strict block, and
+    an added line that looks like a key body, kept beside the removed marker, is refused). Added lines stay, so the new code is still audited, and so do
     context lines holding a whole BEGIN or END marker, so the unclosed-marker check and redact_secrets still see a
     key kept in the new file."""
     if not re.search(r"(?m)^(?:diff --git |@@ )", diff or ""):
@@ -156,7 +164,7 @@ def scrub_removed_private_keys(diff):
             header = line.startswith("diff --git ")  # "--- a/x" is a header only here: in a hunk it's a removed "-- " line
         if line.startswith("-") and not (header and line.startswith("--- ")):
             old = line[1:].strip()
-            if PRIVATE_KEY_OPEN_RE.search(old):
+            if PRIVATE_KEY_OPEN_RE.search(old) and not line.startswith("--- "):  # "-- " is a comment: masked below
                 removed_key = unclosed_private_key(old)
                 masked = masked or not removed_key
                 out.append(_REDACTED_LINE)
@@ -165,6 +173,10 @@ def scrub_removed_private_keys(diff):
                 _require_key_line(old)
                 removed_key = "-----END " not in old
                 out.append(_REDACTED_LINE)
+                continue
+            if PRIVATE_KEY_END_RE.fullmatch(old):  # a bare END line holds no key: kept, so a kept BEGIN still closes
+                masked = True
+                out.append(line)
                 continue
             masked = masked or _marker_piece(old)
             if masked:
@@ -175,7 +187,7 @@ def scrub_removed_private_keys(diff):
             if not (PRIVATE_KEY_OPEN_RE.search(line) or PRIVATE_KEY_END_RE.search(line)):
                 out.append(_MASKED_CONTEXT)
                 continue
-        elif removed_key and not line.startswith("\\"):
+        elif removed_key and not line.startswith("\\") or masked and line.startswith("+") and _key_like(line):
             # Removing only the marker leaves the key body in the new file. Context/addition inside that old PEM
             # span is ambiguous and must never be sent to a remote model as bare base64.
             raise ValueError("private-key material remains beside a removed marker: cannot safely audit")
