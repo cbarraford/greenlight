@@ -1431,8 +1431,8 @@ final class RulesStore: ObservableObject {
     @Published var intro = ""
     @Published var source = ""
     @Published var builtins = [String: String]()
-    var loadedDoc = [String: Any]()  // the lifecycle as this page loaded it (lifecycleDoc()): a save sends it back, so a part you never
-                                  // touched stays as unsent and keeps following its base (dash.py lifecycle-set)
+    var loadedDoc = [String: Any]()  // the parts this page loaded as their base's (tracks_base), as loaded: a save sends them back, so
+                                     // one you never touched keeps following its base (dash.py lifecycle-set)
     @Published var instructions = ""
     @Published var chatAllow = [String]()  // the rules Chief's Always allow kept (chat-allow.json, chief_perms)
     @Published var notes = [(name: String, text: String)]()
@@ -1691,7 +1691,7 @@ final class RulesStore: ObservableObject {
                 ssh("\(pyCmd(on: "local"))/dash.py task host-set \(shellQuote(r))", on: "local", stdin: mode)
             }
             guard self.hostSeqByRepo[r] == seq else { return }
-            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = opts }
+            if let opts = j["options"] as? [String: String], self.repo == r { self.options = opts; self.loadedDoc["options"] = nil }  // yours now
             if let src = j["source"] as? String, self.repo == r { self.source = src }
             self.applyHostInfo(j, for: r, clearOnChange: true)
         }
@@ -1742,13 +1742,15 @@ final class RulesStore: ObservableObject {
             stages = ((j["stages"] as? [[String: String]]) ?? []).map {
                 Stage(key: $0["key"] ?? "", req: $0["req"] ?? "", done: $0["done"] ?? "", run: $0["run"] ?? "", owner: $0["owner"] ?? "", phase: $0["phase"] ?? "")
             }
-            var newOpts = j["options"] as? [String: String] ?? [:]
+            let served = j["options"] as? [String: String] ?? [:]
+            var newOpts = served
             if !applyHost { newOpts["host"] = keptHostOpt }
             options = newOpts
             rules = j["rules"] as? String ?? ""; checklist = j["checklist"] as? String ?? ""
             intro = j["intro"] as? String ?? ""; source = j["source"] as? String ?? ""
             builtins = j["builtins"] as? [String: String] ?? [:]
-            loadedDoc = lifecycleDoc()
+            let tracks = Set(j["tracks_base"] as? [String] ?? [])  // an older host sends none: a save writes every part, as it did
+            loadedDoc = lifecycleDoc().merging(["options": served]) { $1 }.filter { tracks.contains($0.key) }  // the host's, not a pick in flight
         }
         if applyHost { applyHostInfo(j["host_info"] as? [String: Any], for: r, clearOnChange: clearOnChange) }
     }

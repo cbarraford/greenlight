@@ -888,11 +888,13 @@ SECTION_RE = re.compile(r"^##[ \t]+(Rules|Checklist|Local Checks)\b[^\n]*$", re.
 
 def lifecycle_doc(project):
     """The lifecycle as data: {stages: [{key, req, done, run, owner?, phase?}], options, rules, checklist, local_checks, intro, file, source,
-    follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may set `Owner:` /
-    `Phase:`. follows_base: the parts of your own copy taken from its base ({file, source}) instead, because you never changed them
-    (saved: your file's own text of each)."""
+    tracks_base, follows_base?, base?}. A custom stage passes on `Done: `signoff``, `Done: `label=x``, or `Done: `check=x``, and may
+    set `Owner:` / `Phase:`. tracks_base: the parts that are their base's, not yours (all of a lifecycle that isn't your copy;
+    of your copy, each still equal to its stamp). follows_base: those of them taken from its base ({file, source}) instead,
+    because it changed since (saved: your file's own text of each)."""
     f, text, source = lifecycle_source(project)
     doc = _parse_lifecycle(f, text, source)
+    doc["tracks_base"] = [] if source == "yours" else list(BASE_PARTS)
     if source == "yours" and (stamp := _stamp(text)):
         _follow_base(project, doc, stamp)
     return doc
@@ -923,42 +925,36 @@ FORGE_HOSTS = {"github.com", "gitlab.com", "bitbucket.org"}
 DEFAULT_PORTS = {"22", "80", "443", "9418"}
 _SCHEME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*://")  # git's is_url: a remote that starts so is a URL
 _HOST = r"(?:\[[^\]/]*\]|[^/:\[\]]+)"  # an IPv6 literal in its brackets (its hextets are no port), or a name
+SSH_SCHEMES = {"ssh", "git+ssh", "ssh+git"}  # git's only remotes whose ~ is the user's home (https's is a literal path)
 
 
 def _scp_url(remote):
     """git's rule without a scheme: [user@]host:path when a colon comes before any slash (all after it is the path, an
     all-digit owner too, never a port), as the ssh:// URL it means: a relative path is under the user's home (/~/); None for
     anything else (a local path; a later "://" is one git refuses)."""
-    m = re.match(rf"((?:[^@/:\[]*@)?{_HOST}):(.*)", remote, re.S)
-    if "://" in remote or not m:
+    if "://" in remote or not (m := re.match(rf"((?:[^@/:\[]*@)?{_HOST}):(.*)", remote, re.S)):
         return None
     return f"ssh://{m[1]}{'' if m[2].startswith('/') else '/' if m[2].startswith('~') else '/~/'}{m[2]}"
 
 
 def _forge_key(remote):
-    """A remote's host/path however it's written (adopt.parse_remote), its host lowercased (a path's case can matter); "" when
-    it names no host (a plain local or relative path). Its scheme's case and a `helper::` prefix don't count. A port outside
+    """A remote's host/path however it's written, its host lowercased (a path's case can matter); "" when it names no host (a
+    plain local or relative path). Its scheme's case, a user or token and a `helper::` prefix don't count. A port outside
     DEFAULT_PORTS stays in it; the forges' SSH-over-443 hosts are the forge's own (SSH_443_HOSTS), and a forge's path is
-    lowercased with no leading slash. A path under the user's home (scp's host:repo, ssh's /~/repo) is keyed by user@host,
-    so two users' repos on one self-hosted server never share a key."""
-    import adopt  # noqa: PLC0415 - adopt imports greenlight
+    lowercased with no leading slash. A path under the user's home over ssh (scp's host:repo, ssh's /~/repo) is keyed by
+    user@host, so two users' repos on one self-hosted server never share a key."""
     remote = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*::", "", remote.strip(), count=1)  # git's <helper>::<address>: the address
-    if m := _SCHEME_RE.match(remote):
-        remote = m[0].lower() + remote[m.end():]
-    elif not (remote := _scp_url(remote) or ""):
+    if not _SCHEME_RE.match(remote) and not (remote := _scp_url(remote) or ""):
         return ""
-    m = re.match(_SCHEME_RE.pattern + rf"(?:[^@/]+@)?{_HOST}:(\d+)/", remote)
-    port = f":{m[1]}" if m and m[1] not in DEFAULT_PORTS else ""
-    host, path = adopt.parse_remote(remote)
-    host = SSH_443_HOSTS.get(h := (host or "").lower(), h)
-    if not host or "@" in host:  # none, or git's rare [user@host:port]:path form: no key (its checkout is the id)
+    m = re.match(rf"([^:]+)://(?:([^@/:\[]+)[^@/\[]*@)?({_HOST})(?::(\d+))?/(.+)", remote.removesuffix("/").removesuffix(".git"), re.S)
+    if not m or "@" in m[3]:  # none, or git's rare [user@host:port]:path form: no key (its checkout is the id)
         return ""
-    home = path == "~" or path.startswith("~/")
-    path = path[2:] if home else path
+    host, path = SSH_443_HOSTS.get(h := m[3].lower(), h), m[5]
     if host in FORGE_HOSTS:
-        return f"{host}/{path.lstrip('/').lower()}"
-    user = re.match(r"[^/]*//([^@/:]*)[^@/]*@", remote) if home else None
-    return f"{user[1] if user else ''}{'@' if home else ''}{host}{port}/{path}"
+        return f"{host}/{path.removeprefix('~/').lstrip('/').lower()}"
+    if m[1].lower() in SSH_SCHEMES and (path == "~" or path.startswith("~/")):
+        host, path = f"{m[2] or ''}@{host}", path[2:]
+    return f"{host}{f':{m[4]}' if m[4] and m[4] not in DEFAULT_PORTS else ''}/{path}"
 
 
 def _base_id(project, kind, f=None):
@@ -994,6 +990,7 @@ def _follow_base(project, doc, stamp):
     base no save could write (_as_saved's refused: a step lifecycle_md refuses), so your copy still saves."""
     if not (same := [k for k in BASE_PARTS if stamp.get(k) == _part_hash(doc, k)]):
         return  # you changed every part: the base needn't even be read
+    doc["tracks_base"] = same
     src = stamp.get("src", "")
     if src == "repo" and (not stamp.get("id") or _base_id(project, "repo") != stamp["id"]):
         return  # another repo by that name, or one that can't be told apart: its playbook isn't even read (nor pinged about)
