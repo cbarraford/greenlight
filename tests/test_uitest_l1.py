@@ -139,9 +139,9 @@ def full_screen_scope(ui, up, down):
 
 
 def floors_seen(ui):
-    """Which floor of each Greenlight Center window is in front: (Center, Basement) for the main one and for each L1 by its id."""
+    """Which floor of each Greenlight Center window is in front: (Center, Basement) for each L1 by its id, (upstairs, Center, Basement) for the main one."""
     st, s = l1(ui), ui.state()
-    return {"main": (s["windows"]["dashboard"]["visible"], s["windows"]["terminal"]["visible"]),
+    return {"main": (s["upstairs"], s["windows"]["dashboard"]["visible"], s["windows"]["terminal"]["visible"]),
             **{o["id"]: (o["visible"], o["basementVisible"]) for o in st["others"]}}
 
 
@@ -161,10 +161,11 @@ def own_floors(ui, a, b):
     for wid, only, ws in ((a, ["pauth"], "fix-auth"), (b, ["pmetrics"], "add-metrics")):
         target, base, path = f"l1:{wid}", f"l1:{wid}:basement", str(ui.root / "worktrees" / ws)
         was = floors_seen(ui)
-        assert was[wid] == (True, False) and was["main"] == (False, False), was
+        assert was[wid] == (True, False) and was["main"][1:] == (False, False), was
         for jump in (False, True):
             assert ui.action("press", steps=[f"click:Floors#1@{target}"])["ok"]
             settle(ui, {**was, wid: (False, True)}, f"L1 {wid} down to its own Basement, in its place, no other window moved")
+            wait(lambda: ui.state()["pendingFloor"] == [], what="its page has the floor it was asked for")
             tid = other(l1(ui), wid)["basement"]
             assert tid not in (None, 0) and terms(ui)[tid] == only, (wid, tid, terms(ui))
             wait(lambda base=base, only=only: term_only(ui, base) == only, what=f"L1 {wid}'s Basement page on its projects")
@@ -208,12 +209,15 @@ def queue_to_basement(ui, a):
         ui.wait_for(target, "ui.dq.open", timeout=10)
         cur = ui.eval(target, "dqCur(dqItems())?.path")["result"]
         assert cur == ws, (target, cur, ui.eval(target, "dqItems().map(i => i.key)"))
+        on_ws = f"tabs.filter(t => t.ws === {json.dumps(ws)}).length"
+        had = ui.eval(base, f"window.tabs ? [{on_ws}, tabs.some(t => paneOf(t).some(p => p.session === 'mc-uitest-dq'))] : [0, false]")["result"]
         assert ui.key(target, "b")["ok"]
         key = "main" if target == "dashboard" else int(target[3:])
-        wait(lambda: floors_seen(ui)[key] == (False, True), what=f"{target}: its Basement in its place")  # one floor in front
+        wait(lambda: floors_seen(ui)[key][-2:] == (False, True), what=f"{target}: its Basement in its place")  # one floor in front
         ui.wait_for(base, f"term.focusInfo().path === {json.dumps(ws)} && cur.focus.session === 'mc-uitest-dq'", timeout=15)
         n = ui.eval(base, "tabs.filter(t => paneOf(t).some(p => p.session === 'mc-uitest-dq')).length")["result"]
-        assert n == 1, f"b opened {n} tabs on the agent's session, not its one"  # a plain shell on fix-auth (own_floors's) may be there too
+        assert n == 1, f"b opened {n} tabs on the agent's session, not its one"
+        assert ui.eval(base, on_ws)["result"] == had[0] + (0 if had[1] else 1), "b opened a tab beside the agent's"  # own_floors left a shell on it
         assert ui.action("floorBar", window=base, to="greenlight")["ok"]
         wait(lambda: back(ui.state()), what=f"{target}: up again to the Center b was pressed in")
 
@@ -380,7 +384,6 @@ def l1_ways_down(ui, a, ws, on_a):
     wait(lambda: floors_seen(ui)[a] == (True, False), what="up again to L1 a")
     print(f"ok  L1 {a}'s Chief [console:], voice stage link and palette (Return, ⌘Return, Go to Basement) go down to its own Basement and come"
           " back up to it; the main Chief's [console:] on its trip goes to the main Basement, leaving L1 a's be")
-
 
 
 def chat_pane(ui, a, shots):
@@ -686,7 +689,9 @@ def main():
         # A narrow main window in this session must not autosave and squeeze the chat pane on relaunch.
         assert ui.action("setFrame", window="dashboard", x=40, y=90, width=801, height=760)["ok"]
         kept = other(l1(ui), b)["frame"]
-        a_base = other(l1(ui), a)["basement"]
+        a_base, b_base = other(l1(ui), a)["basement"], other(l1(ui), b)["basement"]
+        b_sessions = ui.eval(f"l1:{b}:basement", "[...panes.values()].map(p => p.session)")["result"]
+        assert b_base and b_sessions, (b_base, b_sessions)
         fix_auth = str(ui.root / "worktrees" / "fix-auth")
         assert a_base and ui.eval(f"l1:{a}:basement", f"tabs.some(t => t.ws === {json.dumps(fix_auth)})")["result"] is True
         print(f"    before relaunch: a's frame {other(l1(ui), a)['frame']}, screens {st['screens']}")
@@ -721,13 +726,24 @@ def main():
             r = ui.eval(t, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
             assert r["ok"] and r["result"] == [], (t, r)
 
-        # 6. close buttons forget them: an L1's Basement's closes that window, both its floors
+        # 6. close buttons forget them. An L1's Basement's goes up to it, its shells kept; its Center's closes both floors, ending the
+        # Basement's shells, even one a relaunch never made again (its saved layout's)
+        def tmux_has(s):
+            return subprocess.run(["tmux", "-L", ui.tmux_socket, "has-session", "-t", "=" + s], capture_output=True).returncode == 0
         assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
         wait(lambda: floors_seen(ui)[a] == (False, True), what=f"L1 {a} down")
+        a_sessions = ui.eval(f"l1:{a}:basement", "[...panes.values()].filter(p => !p.keep).map(p => p.session)")["result"]
         assert ui.action("close", window=f"l1:{a}:basement")["ok"]
-        wait(lambda: a not in {o["id"] for o in l1(ui)["others"]} and a_base not in terms(ui), what=f"L1 {a}'s Basement's close button to close L1 {a}")
-        for wid in (b, c):
+        wait(lambda: floors_seen(ui)[a] == (True, False), what=f"L1 {a}'s Basement's close button: up to L1 {a}")
+        assert a_base in terms(ui) and a_sessions and all(tmux_has(s) for s in a_sessions), ("its shells went", a_sessions)
+        assert other(l1(ui), b)["basement"] is None, "a relaunch made L1 b's Basement before a trip down"
+        for s in b_sessions:  # its layout's sessions, left running as a real quit leaves them (--uitest's quit ends its tmux server)
+            subprocess.run(["tmux", "-L", ui.tmux_socket, "new-session", "-d", "-s", s], check=True, capture_output=True)
+        assert all(tmux_has(s) for s in b_sessions), b_sessions
+        for wid in (a, b, c):
             assert ui.action("close", window=f"l1:{wid}")["ok"]
+        wait(lambda: not any(tmux_has(s) for s in a_sessions + b_sessions), what="the closed L1s' Basements' shells to end (made or not)")
+
 
         st = l1(ui)
         assert st["others"] == [] and st["saved"] == [], st

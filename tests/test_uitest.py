@@ -1930,7 +1930,9 @@ def verify_window_floor_bars(ui1: uitest.UITestSession) -> None:
         press(ui1, f"click:Floors#1@{l1}")
         wait_state(ui1, lambda st: l1_floors(ui1, lid) == (False, True), "the L1's floor bar goes down to its own Basement")
         ui1.wait_for(base, f"{BASEMENT} && {focus}", timeout=10)
+        wait_state(ui1, lambda st: st["pendingFloor"] == [], "pendingFloor cleared once its page has the floor")
         assert main_floors(ui1) == main_was, "an L1's way down moved the main window's floors"
+
 
     def up(main_was: tuple) -> None:
         press(ui1, f"click:Floors#0@{base}")

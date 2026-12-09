@@ -228,7 +228,7 @@ final class UITestServer {
                 if parts.count == 2, let id = Int(parts[1]) { return app.l1s[id]?.web }
                 if parts.count == 3, let id = Int(parts[1]), let win = app.l1s[id] {
                     if parts[2] == "stage" { return win.c.voice.stageWeb }
-                    if parts[2] == "basement" { return l1Basement(target, app: app)?.contentView as? WKWebView }
+                    if parts[2] == "basement" { return win.tid.flatMap { app.termWins[$0]?.contentView as? WKWebView } }
                     if parts[2] == "canvas" { return win.c.canvas.web }
                 }
                 return nil
@@ -359,7 +359,7 @@ final class UITestServer {
                 done([
                     "ok": true,
                     "upstairs": app.upstairs,
-                    "wantFloor": app.wantFloor ?? "",
+                    "wantFloor": app.wantFloor ?? "", "pendingFloor": app.pendingFloor.keys.sorted(),  // an L1 Basement's floor its page hasn't had yet
                     "trees": ["asks": self.trees.asks, "ends": self.trees.ends, "inFlight": app.treesProc != nil, "again": app.treesAgain,
                               "age": Date().timeIntervalSince(app.treesAt), "freshAge": Date().timeIntervalSince(app.treesFreshAt),
                               "streamAge": Date().timeIntervalSince(app.streamTreesAt),
@@ -1054,7 +1054,6 @@ extension UITestServer {
         } else if what == "toggle" || what == "up" {  // "toggle@W", "up@W": ⌘⇧T and ⌘⇧G with W the key window (--uitest never makes one key)
             what == "toggle" ? app.toggleTerm(in: win) : app.goUp(in: win)
         } else if what == "keys", let web = webView(for: target, app: app) {
-
             win.makeFirstResponder(web)  // "keys@l1:<id>": that Center's page takes the keys back, as "keys" does for the main one
         } else { return "unknown step: \(step)" }
         return nil
