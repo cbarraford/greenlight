@@ -3368,6 +3368,7 @@ def test_merge_confirmation_survives_marking_ready_only_without_forge_drift(gl_h
         return {"sha": "A", "target": "main", "state": "opened"} | forge_update
 
     monkeypatch.setattr(greenlight, "mr_state", forge_state)
+    monkeypatch.setattr(chat, "_check_live_merge", chat._live_merge_matches)
     monkeypatch.setattr(greenlight, "mr_details", lambda *a: {"sha": "A", "target_branch": "main", "state": "opened"})
     monkeypatch.setattr(chat, "run", mark_ready)
     events, captured = [], []
@@ -3391,6 +3392,33 @@ def test_merge_confirmation_survives_marking_ready_only_without_forge_drift(gl_h
         assert "STALE QUESTION" not in captured[0]["text"]
         assert decisions.load()[0]["answer"] == "Merge #42 now"
     assert events[-1]["question_status"] == "none"
+
+
+def test_stop_interrupts_live_merge_check(gl_home, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    os.makedirs(chat.DIR)
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
+    monkeypatch.setattr(chat, "SCOPE_TURN_TOKEN", None)
+    marker = gl_home / "forge-started"
+    fake = gl_home / "gh"
+    fake.write_text('#!/bin/sh\n: > "$GL_TEST_FORGE_STARTED"\nexec sleep 30\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(gl_home) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("GL_TEST_FORGE_STARTED", str(marker))
+    target = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "merge/me")
+
+    with ThreadPoolExecutor() as pool:
+        check = pool.submit(chat._check_live_merge, {"id-qa": target})
+        deadline = time.monotonic() + 4
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        try:
+            assert marker.exists() and chat.pid_record()
+        finally:
+            chat.stop_chat()
+        assert check.result(timeout=3) is False
+    assert not chat.pid_record()
 
 
 def test_identity_moved_ignores_head_only_for_commit_free_questions():

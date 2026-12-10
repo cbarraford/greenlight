@@ -1881,6 +1881,31 @@ def _live_merge_matches(targets):
     return True
 
 
+def _check_live_merge(targets):
+    """Register the bounded forge check as the active child, so Stop and Clear can interrupt it."""
+    if not targets:
+        return True
+    try:
+        p, birth, _ = _spawn_run_proc([sys.executable, os.path.abspath(__file__), "_check_merge"])
+    except OSError:
+        return False
+    if p is None:
+        return False
+
+    def kill_check():
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+
+    old_handlers = _install_run_signals(kill_check)
+    try:
+        p.communicate(input=json.dumps(targets), timeout=12)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        _cleanup_run_proc(p, birth, old_handlers, kill_check)
+
+
 def _recorded_worktrees(record_id):
     rec: dict = next((rec for rec in decisions.load() if rec.get("id") == record_id and decisions.is_open(rec)), {})
     return {target.get("worktree_id") for target in [rec] + (rec.get("workspaces") or []) if target.get("worktree_id")}
@@ -2173,7 +2198,7 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         return early
     question = asked_question(norm.reply) if not compact and not err else None
     live_targets = _merge_question_targets(question, request_snapshot)
-    forge_current = not live_targets or _live_merge_matches(live_targets)
+    forge_current = _check_live_merge(live_targets)
     with scope_lock():
         if reservation and not reservation_current_unlocked(*reservation) or not scope_current_unlocked():
             return {"e": "done", "ok": False, "text": "Stopped",
@@ -2343,6 +2368,8 @@ def main():
     _ensure_chat_dir()
     args = sys.argv[1:]
     cmd = args[0] if args else "send"
+    if cmd == "_check_merge":
+        sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
     if cmd == "_run" and len(args) > 1 and TURN_ID.fullmatch(args[1]):
         return run_turn(args[1], args[2:])
     if cmd == "follow":
