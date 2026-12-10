@@ -56,7 +56,7 @@ HASH = re.compile(r"[0-9a-f]{10}")
 KEYS = {"kind", "comp", "v", "run", "tool", "sub", "err", "msg_class", "op", "name", "gate", "verdict", "provider",
         "harness", "model", "status", "engine", "did", "reason", "cmd", "page", "to", "forge", "ade", "step", "owner",
         "state", "on", "verb", "host_kind", "macos", "phase", "ping_kind", "role", "check", "outcome", "draw", "by", "card",
-        "source", "tier", "runner", "guard", "result", "why"}
+        "source", "tier", "runner", "guard", "result", "why", "op2", "op3"}
 # Built-in lifecycle / orchestrator step tokens allowed verbatim under `step`; custom stage names go hashed in `step_h`.
 STEPS = frozenset({"mr_open", "ci_green", "no_conflicts", "verified", "review_bot", "milestone", "ready", "threads",
                    "approved", "merge", "plan", "parked", "automation", "goal", "freeform", "review", "done", "error",
@@ -713,6 +713,37 @@ def stage(events):
     return out
 
 
+SAMPLE_FIELDS = ("rss_mb", "footprint_mb", "cpu_pct", "wc_n", "wc_mb", "wc_max_mb", "wc_cpu_pct", "gpu_mb", "gpu_cpu_pct")
+
+
+def app_health(events):
+    """The Mac app's `sample` (p50/p95 per number, the app's and its WebKit helpers', and which page held the biggest WebContent)
+    and its `hang`s: how many, awake p50/p95, how many spanned a system sleep, began with the screen off or the app in the
+    background, and the newest breadcrumb (`op`) before them."""
+    samples = [e for e in events if e.get("kind") == "sample"]
+    hangs = [e for e in events if e.get("kind") == "hang"]
+
+    def nums(xs, k):
+        return [e[k] for e in xs if isinstance(e.get(k), int | float) and not isinstance(e.get(k), bool)]
+
+    def tally(xs, k):
+        out: dict[str, int] = {}
+        for e in xs:
+            if isinstance(e.get(k), str):
+                out[e[k]] = out.get(e[k], 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: -kv[1])[:10])
+
+    sample: dict[str, Any] = {"n": len(samples), "page": tally(samples, "page")}
+    for k in SAMPLE_FIELDS:
+        if v := nums(samples, k):
+            sample[k] = {"n": len(v), "p50": pct(v, .5), "p95": pct(v, .95)}
+    secs = nums(hangs, "secs")
+    hang = {"n": len(hangs), "slept": sum(e.get("slept") is True for e in hangs),
+            "screen_off": sum(e.get("screen_on") is False for e in hangs), "inactive": sum(e.get("active") is False for e in hangs),
+            "op": tally(hangs, "op"), **({"p50": pct(secs, .5), "p95": pct(secs, .95)} if secs else {})}
+    return {"sample": sample, "hang": hang}
+
+
 def ade_name():
     """The workspace backend in use (ade.py), or "invalid" when GREENLIGHT_ADE names none."""
     try:
@@ -739,6 +770,7 @@ def summary(after, events=None):
         "spans": spans(events),
         "usage": usage(events),
         "stage": stage(events),
+        "app": app_health(events),
         "automations": automations(),
         "crashes": crashes(after),
     }

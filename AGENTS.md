@@ -23,11 +23,13 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - Backend: `$GREENLIGHT_HOME/diag/events.jsonl` (default `~/.greenlight`), rotated at 5 MB to `.1`–`.3`.
 - The Mac app: `~/Library/Logs/Greenlight/app.jsonl`. `diag.py` merges it in when the app runs on the same machine.
 - The app writes `ssh_exit`, `action`, `floor`, `voice`, `stage`, `app_start`, `js_error` and `prev_crash` (a launch after a crash or a kill),
-  `hang {secs}` (the main thread didn't answer for over 2 s), every 5 min `sample {rss_mb, cpu_pct, up_mins}`, and
+  `hang {secs, wall_secs, slept, active, visible, screen_on, op, op2, op3, op_ago}` (the main thread didn't answer for over 2 s:
+  `secs` is awake time, `op`… the last actions/RPC verbs before it), every 5 min `sample {rss_mb, footprint_mb, cpu_pct, up_mins,
+  wc_n, wc_mb, wc_max_mb, page, wc_cpu_pct, gpu_mb, gpu_cpu_pct}` (the WebKit helpers too; `summary.app` rolls both up), and
   `trees {op, on, did, reason, skips}` (the sidebar's list: each `dash.py trees` fetch, stream poke, or skipped visit or action, by host).
 - `summary.crashes`: the app's macOS crash reports (`~/Library/Logs/DiagnosticReports/Greenlight*.ips`), exception,
   signal and the crashed thread's frames as `image:symbol`. Only when `diag.py` runs on the Mac (not with a remote host).
-- Field lists for `summary.stage`, `summary.usage` and `bench` live in `scripts/diag.py` (`KEYS`) and `scripts/bench.py`.
+- Field lists for `summary.stage`, `summary.app`, `summary.usage` and `bench` live in `scripts/diag.py` (`KEYS`) and `scripts/bench.py`.
 
 **How to read it**
 - Every event has `ts`, `v` (git short SHA), `comp` (the script, or `app`), `run`, `pid` and `kind`.

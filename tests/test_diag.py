@@ -419,6 +419,37 @@ def test_stage_summary(diag_env, monkeypatch):
                               "first_draw": {"n": 0}, "last_draw": {"n": 0}}
 
 
+def test_app_health_summary(diag_env, monkeypatch):
+    # the app's sample carries its WebKit helpers, and a hang its awake time, visibility and breadcrumbs: every field survives
+    # the schema (no `dropped`), and the summary rolls them up without changing how spans group the RPCs
+    app = diag_env / "app.jsonl"
+    monkeypatch.setattr(diag, "app_path", lambda: app)
+    hang = {"secs": 3.1, "wall_secs": 1800.4, "slept": True, "active": False, "visible": True, "screen_on": False,
+            "op": "rpc:dash.tree.info", "op2": "action:palette", "op3": "floor:basement", "op_ago": 0.4}
+    sample = {"rss_mb": 160, "footprint_mb": 300, "cpu_pct": 7.5, "wc_n": 3, "wc_mb": 3100, "wc_max_mb": 2800, "page": "terminal",
+              "wc_cpu_pct": 36.2, "gpu_mb": 120, "gpu_cpu_pct": 17.0}
+    assert diag.clean(hang) == hang and diag.clean(sample) == sample
+    assert diag.clean({"op2": "Fix login for ACME users", "op3": "/" + "Users/x"}) == {"dropped": 2}
+    rows = [{"kind": "hang", **hang},
+            {"kind": "hang", "secs": 2.5, "wall_secs": 2.5, "slept": False, "active": True, "visible": True, "screen_on": True,
+             "op": "rpc:dash.tree.info"},
+            {"kind": "hang", "secs": 40.0},  # an older build's: secs only
+            {"kind": "sample", **sample},
+            {"kind": "sample", "rss_mb": 170, "cpu_pct": 9.0},  # without the helper fields (the SPI didn't answer)
+            {"kind": "ssh_exit", "verb": "dash.tree.rm", "rc": 0, "secs": 1.5},
+            {"kind": "ssh_exit", "verb": "dash.trees", "rc": 0, "secs": 0.5}]
+    app.write_text("".join(json.dumps({"ts": 100 + i, "comp": "app", "run": "abcd1234", **r}) + "\n" for i, r in enumerate(rows)))
+    s = diag.summary(0)
+    assert s["app"]["hang"] == {"n": 3, "slept": 1, "screen_off": 1, "inactive": 1, "op": {"rpc:dash.tree.info": 2},
+                                "p50": 3.1, "p95": 40.0}, s["app"]["hang"]
+    smp = s["app"]["sample"]
+    assert smp["n"] == 2 and smp["page"] == {"terminal": 1}, smp
+    assert smp["rss_mb"] == {"n": 2, "p50": 170, "p95": 170} and smp["wc_mb"] == {"n": 1, "p50": 3100, "p95": 3100}, smp
+    assert smp["gpu_cpu_pct"] == {"n": 1, "p50": 17.0, "p95": 17.0} and "dropped" not in smp, smp
+    assert s["spans"]["ssh_exit"]["n"] == 2 and s["spans"]["hang"]["n"] == 3, s["spans"]  # spans don't split on verb
+    assert diag.app_health([]) == {"sample": {"n": 0, "page": {}}, "hang": {"n": 0, "slept": 0, "screen_off": 0, "inactive": 0, "op": {}}}
+
+
 def test_doctor_and_summary_readonly_and_worktrunk_bin(diag_env, monkeypatch):
     cfg = diag_env / "config.json"
     assert not cfg.exists()

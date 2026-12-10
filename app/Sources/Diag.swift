@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import WebKit
 
 // MARK: diag
 
@@ -64,6 +66,7 @@ enum Diag {
             else if !(x is NSNull) { dropped += 1 }
         }
         if dropped > 0 { e["dropped"] = dropped }
+        if let t = crumb(kind, f) { look.crumb(t, at: uptimeNs()) }
         let rec = e
         q.async {
             guard JSONSerialization.isValidJSONObject(rec),
@@ -86,10 +89,16 @@ enum Diag {
         return s.isEmpty ? "none" : "other"
     }
     /// "dash.task" for "…/scripts/dash.py task …": allowlisted Greenlight scripts only, never dropped user filenames.
+    /// `dash.py tree <op> …` is "dash.tree.<op>" for the ops the app sends (Models' sidebarOps/pageTreeOps), so the tree tail
+    /// can be told apart; any other word after `tree` stays out.
     static func verb(_ remote: String) -> String {
         guard let r = remote.range(of: #"scripts/(dash|chat|greenlight|auto|autonomy|decide|decisions|dwim|diag|orchestrate|adopt|cleanup|lifestage|blocking|audit)\.py( [a-z][\w-]{0,20})?"#, options: .regularExpression) else { return "shell" }
-        return remote[r].dropFirst(8).replacingOccurrences(of: ".py", with: "").replacingOccurrences(of: " ", with: ".")
+        let v = remote[r].dropFirst(8).replacingOccurrences(of: ".py", with: "").replacingOccurrences(of: " ", with: ".")
+        guard v == "dash.tree", let o = remote[r.upperBound...].range(of: #"^ [a-z][a-z-]{0,20}(?=\s|$)"#, options: .regularExpression),
+              treeOps.contains(String(remote[o].dropFirst())) else { return v }
+        return v + "." + remote[o].dropFirst()
     }
+    static let treeOps = Set(sidebarOps + pageTreeOps)
     /// A launch marker a clean quit removes: still there at the next launch means the app crashed or was killed.
     static let marker = uitest
         ? ((greenlightHome as NSString).expandingTildeInPath + "/diag/running-\(ProcessInfo.processInfo.processIdentifier)")
@@ -100,27 +109,46 @@ enum Diag {
         FileManager.default.createFile(atPath: marker, contents: Data(v.utf8))
         let os = ProcessInfo.processInfo.operatingSystemVersion
         event("app_start", ["macos": "\(os.majorVersion).\(os.minorVersion)", "host_kind": host.isEmpty || host == "local" ? "local" : "remote"])
+        watchScreen()
         Thread.detachNewThread { watch() }
     }
     /// Pings the main thread every second: a reply later than 2s is a `hang`, recorded once it's back
-    /// (one that never ends is a kill, which the next launch's prev_crash shows). Every 5 min a `sample` of memory and CPU.
+    /// (one that never ends is a kill, which the next launch's prev_crash shows). Every 5 min a `sample` of memory and CPU,
+    /// the app's and its WebKit helpers'. A hang's `secs` is awake time (`wall_secs` counts system sleep too), and it
+    /// carries what main last said before it: the app active, a window visible, the screen on, and the last breadcrumbs.
     static func watch() {
         let t0 = Date()
-        var lastCPU = cpu(), lastAt = t0, n = 0
+        var lastCPU = cpu(), lastAt = t0, lastUp = uptimeNs(), lastMach = mach_absolute_time(), helperCPU = [Int32: UInt64](), n = 0
         while true {
-            let sent = Date(), back = DispatchSemaphore(value: 0)
-            DispatchQueue.main.async { back.signal() }
+            let sentUp = uptimeNs(), sentWall = monoNs(), back = DispatchSemaphore(value: 0), sampling = (n + 1) % 300 == 0
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    look.seen(active: NSApp.isActive, visible: NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) },
+                              web: sampling ? webPids() : nil)
+                }
+                back.signal()
+            }
             if back.wait(timeout: .now() + 2) == .timedOut {
+                let before = look.snapshot()  // now, while main is stuck: once it's back, its own events overwrite the crumbs
                 back.wait()
-                event("hang", ["secs": (Date().timeIntervalSince(sent) * 10).rounded() / 10])
+                var f = hangTiming(awakeNs: uptimeNs() - sentUp, wallNs: monoNs() - sentWall)
+                f.merge(before.crumbs.fields(hangAt: sentUp)) { a, _ in a }
+                f.merge(["active": before.active, "visible": before.visible, "screen_on": before.screenOn]) { a, _ in a }
+                event("hang", f)
             }
             Thread.sleep(forTimeInterval: 1)
             n += 1
             if n % 300 == 0 {
-                let c = cpu(), wall = Date().timeIntervalSince(lastAt)
-                event("sample", ["rss_mb": rss() >> 20, "cpu_pct": ((c - lastCPU) / max(wall, 1) * 1000).rounded() / 10,
-                                 "up_mins": Int(Date().timeIntervalSince(t0) / 60)])
-                lastCPU = c; lastAt = Date()
+                let c = cpu(), wall = Date().timeIntervalSince(lastAt), up = uptimeNs(), mach = mach_absolute_time()
+                let web = look.snapshot().web
+                var f: [String: Any] = ["rss_mb": rss() >> 20, "cpu_pct": ((c - lastCPU) / max(wall, 1) * 1000).rounded() / 10,
+                                        "up_mins": Int(Date().timeIntervalSince(t0) / 60)]
+                if let me = readProc(getpid()) { f["footprint_mb"] = Int(me.footprint >> 20) }
+                let hs = readHelpers(web)
+                f.merge(helperFields(hs, prevCPU: helperCPU, since: lastMach, awakeSecs: Double(up - lastUp) / 1e9)) { a, _ in a }
+                event("sample", f)
+                helperCPU = Dictionary(hs.map { ($0.pid, $0.cpuNs) }, uniquingKeysWith: { a, _ in a })
+                lastCPU = c; lastAt = Date(); lastUp = up; lastMach = mach
             }
         }
     }
@@ -136,5 +164,128 @@ enum Diag {
         }
         return kr == KERN_SUCCESS ? Int(info.resident_size) : 0
     }
-}
 
+    // MARK: hang attribution
+
+    static func uptimeNs() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }  // stops while the system sleeps
+    static func monoNs() -> UInt64 { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) }  // keeps counting through sleep
+    /// A hang's length from both clocks: `secs` awake, `wall_secs` with any system sleep in it, `slept` when they differ by over 1 s.
+    static func hangTiming(awakeNs: UInt64, wallNs: UInt64) -> [String: Any] {
+        let awake = Double(awakeNs) / 1e9, wall = Double(max(wallNs, awakeNs)) / 1e9
+        return ["secs": (awake * 10).rounded() / 10, "wall_secs": (wall * 10).rounded() / 10, "slept": wall - awake > 1]
+    }
+    /// An event's breadcrumb: a user action's command or an RPC's verb (`ssh_exit` lands just before its onExit runs on main).
+    static func crumb(_ kind: String, _ f: [String: Any]) -> String? {
+        switch kind {
+        case "action": return (f["cmd"] as? String).map { "action:" + $0 }
+        case "ssh_exit": return (f["verb"] as? String).map { "rpc:" + $0 }
+        case "floor": return (f["to"] as? String).map { "floor:" + $0 }
+        default: return nil
+        }
+    }
+    /// The last few breadcrumbs, oldest first, each with the uptime (ns) it happened at.
+    struct Crumbs {
+        static let cap = 3
+        private(set) var items: [(token: String, at: UInt64)] = []
+        mutating func add(_ token: String, at: UInt64) {
+            items.append((token, at))
+            if items.count > Crumbs.cap { items.removeFirst(items.count - Crumbs.cap) }
+        }
+        /// A hang's fields: `op` the newest, `op2` and `op3` older, and `op_ago` the seconds from `op` to the ping that
+        /// found the hang (negative: it came after, from a background thread).
+        func fields(hangAt: UInt64) -> [String: Any] {
+            var f = [String: Any]()
+            for (i, c) in items.reversed().enumerated() { f[i == 0 ? "op" : "op\(i + 1)"] = c.token }
+            if let last = items.last { f["op_ago"] = (Double(Int64(bitPattern: hangAt &- last.at)) / 1e8).rounded() / 10 }
+            return f
+        }
+    }
+    /// What the watchdog reads while main is stuck: the breadcrumbs, and what main said at its last ping (the WebContent pids
+    /// on a sample's round). Lock-guarded: events come from any thread.
+    final class Look: @unchecked Sendable {
+        private let lock = NSLock()
+        private var crumbs = Crumbs(), active = false, visible = false, screenOn = true, web: WebPids?
+        func crumb(_ t: String, at: UInt64) { lock.withLock { crumbs.add(t, at: at) } }
+        func seen(active a: Bool, visible v: Bool, web w: WebPids?) {
+            lock.withLock { active = a; visible = v; if let w { web = w } }
+        }
+        func screen(on: Bool) { lock.withLock { screenOn = on } }
+        func snapshot() -> (crumbs: Crumbs, active: Bool, visible: Bool, screenOn: Bool, web: WebPids?) {
+            lock.withLock { (crumbs, active, visible, screenOn, web) }
+        }
+    }
+    static let look = Look()
+    /// The screen's sleep and wake, for a hang's `screen_on` (NSWorkspace posts them on its own center).
+    static func watchScreen() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: nil) { _ in look.screen(on: false) }
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { _ in look.screen(on: true) }
+    }
+
+    // MARK: WebKit helpers in the sample
+
+    /// Every WKWebView's WebContent pid with its page, and the GPU process's pid: WebKit's `_webProcessIdentifier` and
+    /// `_gpuProcessIdentifier` (SPI, so asked only when the view answers to them; without them the sample has no helper fields).
+    struct WebPids { var web: [Int32: String] = [:]; var gpu: Int32? }
+    @MainActor static func webPids() -> WebPids {
+        var out = WebPids(), stack = NSApp.windows.compactMap(\.contentView)
+        while let v = stack.popLast() {
+            guard let w = v as? WKWebView else { stack += v.subviews; continue }
+            if let pid = spiPid(w, "_webProcessIdentifier"), out.web[pid] == nil { out.web[pid] = page(w.url) }
+            if out.gpu == nil { out.gpu = spiPid(w, "_gpuProcessIdentifier") }
+        }
+        return out
+    }
+    @MainActor static func spiPid(_ w: WKWebView, _ key: String) -> Int32? {
+        guard w.responds(to: NSSelectorFromString(key)), let n = w.value(forKey: key) as? NSNumber, n.int32Value > 0 else { return nil }
+        return n.int32Value
+    }
+    /// A web view's page as a token: the bundled page it shows, else "other".
+    static func page(_ url: URL?) -> String {
+        let name = url?.lastPathComponent ?? ""
+        return ["dashboard.html": "dashboard", "terminal.html": "terminal", "stage.html": "stage"][name] ?? "other"
+    }
+    /// One process's footprint (bytes), CPU so far (ns) and start (mach time): proc_pid_rusage, which our own helpers answer
+    /// without an entitlement. Its times are mach ticks (24 MHz on arm64), so they're scaled to ns.
+    static func readProc(_ pid: Int32) -> (footprint: UInt64, cpuNs: UInt64, start: UInt64)? {
+        var ri = rusage_info_v4()
+        let rc = withUnsafeMutablePointer(to: &ri) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        guard rc == 0 else { return nil }
+        return (ri.ri_phys_footprint, machNs(ri.ri_user_time &+ ri.ri_system_time), ri.ri_proc_start_abstime)
+    }
+    static let timebase: mach_timebase_info_data_t = { var t = mach_timebase_info_data_t(); mach_timebase_info(&t); return t }()
+    static func machNs(_ ticks: UInt64) -> UInt64 {
+        timebase.numer == timebase.denom ? ticks : UInt64(Double(ticks) * Double(timebase.numer) / Double(max(timebase.denom, 1)))
+    }
+    struct Helper: Equatable { var pid: Int32; var gpu: Bool; var page: String; var footprint: UInt64; var cpuNs: UInt64; var start: UInt64 }
+    static func readHelpers(_ w: WebPids?) -> [Helper] {
+        guard let w else { return [] }
+        let all = w.web.map { ($0.key, false, $0.value) } + (w.gpu.map { [($0, true, "")] } ?? [])
+        return all.compactMap { pid, gpu, page in
+            readProc(pid).map { Helper(pid: pid, gpu: gpu, page: page, footprint: $0.footprint, cpuNs: $0.cpuNs, start: $0.start) }
+        }
+    }
+    /// The sample's helper fields: WebContent count, footprint sum and max (with the max's `page`), and CPU % over the awake
+    /// time since the last sample; the GPU process's footprint and CPU %. A pid the last sample didn't read counts all its CPU
+    /// only when it started since then (`since`, mach time); older, its CPU before the window is unknown, so it adds none.
+    static func helperFields(_ hs: [Helper], prevCPU: [Int32: UInt64], since: UInt64, awakeSecs: Double) -> [String: Any] {
+        func used(_ h: Helper) -> Double {
+            if let p = prevCPU[h.pid], p <= h.cpuNs { return Double(h.cpuNs - p) }
+            return h.start >= since ? Double(h.cpuNs) : 0
+        }
+        func pct(_ ns: Double) -> Double { (ns / 1e9 / max(awakeSecs, 1) * 1000).rounded() / 10 }
+        var f = [String: Any]()
+        let wc = hs.filter { !$0.gpu }
+        if let top = wc.max(by: { $0.footprint < $1.footprint }) {
+            f["wc_n"] = wc.count
+            f["wc_mb"] = Int(wc.reduce(0) { $0 + $1.footprint } >> 20)
+            f["wc_max_mb"] = Int(top.footprint >> 20)
+            f["page"] = top.page
+            f["wc_cpu_pct"] = pct(wc.reduce(0) { $0 + used($1) })
+        }
+        if let g = hs.first(where: \.gpu) { f["gpu_mb"] = Int(g.footprint >> 20); f["gpu_cpu_pct"] = pct(used(g)) }
+        return f
+    }
+}
