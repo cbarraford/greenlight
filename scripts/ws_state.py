@@ -378,7 +378,15 @@ def merge(*lists):
     return list(dict.fromkeys(x for lst in lists for x in lst))
 
 
-ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "prob": float}  # the Full send log's timing and who/how
+ACTIVITY_EXTRA = {"secs": int, "agent": str, "model": str, "effort": str, "prob": float,  # the Full send log's timing and who/how
+                  "role": str}  # a dispatch's: "verify" (a fresh verifier), "push" or "build" (orchestrate.last_builder)
+BUILD_KINDS = ("conflicts", "ci", "threads")  # the moves that change the MR's code (not verify, review, or the suggested next step):
+# orchestrate.FIX_KIND's values but "verify" (not imported here: orchestrate imports this module)
+
+
+def started_line(kind, agent, source):
+    """A launch's activity summary, which orchestrate.STARTED_RE reads back for its agent."""
+    return f"Started {kind} ({agent} via {source})"
 
 
 def append_activity(card, summary, *, kind="event", step="", sha="", target="", detail="", ok=True, **extra):
@@ -1513,13 +1521,19 @@ def record_attempt(card_key, *, step, sig="", agent="agent", source="center", ki
         "mr_iid": mr_iid,
         "pending": False,
     }
+    # a fresh verifier's launch, or a build (orchestrate.last_builder): a builder fixing its verdict, a fix run beside
+    # Verify, or your Diff notes' agent (dash.feedback)
+    build = entry["sig"].startswith("verified-fix") or step == "verified" and (kind in BUILD_KINDS or source == "notes")
+    if role := "verify" if kind == "verify" else "build" if build else "":
+        entry["role"] = role
     with lock():
         c = load(card_key)
         kept = [d for d in c.get("dispatches") or []
                 if d.get("pending") or (d.get("step") == step and (mr_iid is None or d.get("mr_iid") in (None, mr_iid)))]
         c["dispatches"] = [entry] + kept
         label = kind or step.replace("_", " ")
-        append_activity(c, f"Started {label} ({entry['agent']} via {entry['source']})", kind="attempt", step=step, sha=sha)
+        append_activity(c, started_line(label, entry["agent"], entry["source"]), kind="attempt", step=step, sha=sha,
+                        agent=entry["agent"], role=role)
         save(c)
         return c
 

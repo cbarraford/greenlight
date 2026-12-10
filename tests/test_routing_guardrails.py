@@ -1,5 +1,7 @@
 """Per-step model routing, the fleet concurrency cap, quota-headroom throttling and the stall watchdog (guardrails.py)."""
 import json
+import os
+import subprocess
 import time
 from unittest import mock
 
@@ -636,3 +638,357 @@ def test_guardrails_cli_and_show_watchdog(cfg, monkeypatch, capsys):
     capsys.readouterr()
     orchestrate.show({"owners": {"me": 1}, "phases": {"watchdog": {"ok": True, "done": ["escalated stalled agent on ws"]}}})
     assert "escalated stalled agent on ws" in capsys.readouterr().out
+
+
+# ---- a fresh verifier never falls back to the builder's agent while another is left -------------------------------------
+
+def _verify_row(name, **kw):
+    return row(name, "verified", mr=True, action="Verify changes end to end (fresh verifier)", **kw)
+
+
+def test_last_builder_is_the_newest_build_not_the_oldest(cfg):
+    card = {"dispatches": [{"step": "verified", "agent": "agy", "sig": "verified@abc"},  # a fresh verifier: not a build
+                           {"step": "verified", "agent": "codex", "sig": "verified-fix@abc"},  # the newest build (newest first)
+                           {"step": "ci_green", "agent": "claude", "sig": "ci_green@abc"}]}
+    assert orchestrate.last_builder(_verify_row("a"), card, ["agy", "claude", "codex"]) == "codex"
+    assert orchestrate._cross_model_verifier(_verify_row("a"), card, ["agy", "claude", "codex"]) == "agy"
+    # a step change clears the dispatches: the card's activity still names who built it
+    moved = {"dispatches": [{"step": "verified", "agent": "agy", "sig": "verified@abc"}],
+             "activity": [{"kind": "dispatch", "step": "verified", "agent": "agy"},
+                          {"kind": "dispatch", "step": "ci_green", "agent": "claude"},
+                          {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("b"), moved, ["agy", "claude", "codex"]) == "claude"
+
+
+def test_route_order_puts_the_builder_last_for_a_fresh_verifier(cfg):
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    card = {"dispatches": [], "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "claude"}]}
+    tired = _verify_row("v", nxt={"agent": "claude"}, agent={"state": "done", "type": "agy", "last": ""})  # agy out of tokens
+    assert orchestrate.route_order(tired, card, exhausted={"agy"}) == [("codex", None), ("claude", None)]
+    assert orchestrate.route_order(tired, card, exhausted={"agy", "codex"}) == [("claude", None)]  # only one left: the builder
+    fix = {**tired, "mr": {**tired["mr"], "verify": {"phase": "fix"}}}  # the builder fixing a verdict stays on its agent
+    assert orchestrate.route_order(fix, card, exhausted={"agy"})[0] == ("claude", None)
+    assert orchestrate.route_order(tired, card, first="claude", exhausted={"agy"})[0] == ("claude", None)  # a handoff leads
+
+
+def test_scan_sends_an_out_of_tokens_verifier_to_a_non_builder(cfg):
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    ws_state.record_activity("v", "Dispatched claude for ci_green", kind="dispatch", step="ci_green", agent="claude")
+    note = " [agy out of tokens: dispatch with claude]"
+    r = _verify_row("v", card="v", nxt={"agent": "claude"}, agent={"state": "done", "type": "agy", "last": ""})
+    r["next"]["action"] += note
+    other = row("w", "ci_green", card="w", nxt={"agent": "claude"}, action="Fix CI" + note)  # not a verifier: as it was
+    greenlight.verifier_not_builder([r, other])
+    assert r["next"]["agent"] == "codex" and r["next"]["action"].endswith(" [agy out of tokens: dispatch with codex]")
+    assert other["next"]["agent"] == "claude" and other["next"]["action"].endswith(note)
+    greenlight.CONFIG["agents"] = ["agy", "claude"]  # no other agent: the builder's after all
+    r["next"].update(agent="claude", action="Verify" + note)
+    greenlight.verifier_not_builder([r])
+    assert r["next"]["agent"] == "claude"
+
+
+
+def test_scan_keeps_an_older_builder_ahead_when_the_tired_agent_built_last(cfg):
+    """agy built last and ran out of tokens: claude only built before it, so it can verify (not codex for an older build)."""
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    ws_state.record_activity("o", "Dispatched claude for ci_green", kind="dispatch", step="ci_green", agent="claude", role="build", ts=1)
+    ws_state.record_attempt("o", step="verified", agent="agy", kind="threads", sha="abc", mr_iid=1)
+    r = _verify_row("o", card="o", nxt={"agent": "claude"}, agent={"state": "done", "type": "agy", "last": ""})
+    r["next"]["action"] += " [agy out of tokens: dispatch with claude]"
+    greenlight.verifier_not_builder([r])
+    assert r["next"]["agent"] == "claude" and r["next"]["action"].endswith(" [agy out of tokens: dispatch with claude]")
+
+
+def test_verifier_order_reads_an_aliased_out_of_tokens_note(cfg):
+    """The scan's note names the agent as config spells it (antigravity); the order is canonical (agy): still last."""
+    greenlight.CONFIG["agents"] = ["antigravity", "claude", "codex"]
+    ws_state.record_activity("al", "Dispatched claude for ci_green", kind="dispatch", step="ci_green", agent="claude", role="build")
+    r = _verify_row("al", card="al", nxt={"agent": "codex"})
+    r["next"]["action"] += " [antigravity out of tokens: dispatch with codex]"
+    assert orchestrate.verifier_order(r, ws_state.load("al"), greenlight.CONFIG["agents"]) == ["codex", "agy", "claude"]
+    greenlight.verifier_not_builder([r])
+    assert r["next"]["agent"] == "codex", r["next"]
+
+
+def test_last_builder_reads_older_verify_lines_and_aliased_builds(cfg):
+    agents = ["agy", "claude", "codex"]
+    verify = {"activity": [{"kind": "attempt", "step": "threads", "summary": "Started verify (codex via center)"},  # before roles
+                           {"kind": "dispatch", "step": "ci_green", "agent": "claude"}]}
+    assert orchestrate.last_builder(_verify_row("a"), verify, agents) == "claude"  # a Verify asked for off-stage builds nothing
+    aliased = {"dispatches": [{"step": "ci_green", "agent": "antigravity", "role": "build"}]}  # recorded by its config name
+    assert orchestrate.last_builder(_verify_row("a"), aliased, agents) == "agy"
+    assert orchestrate.last_builder(_verify_row("a"), aliased, ["antigravity", "claude"]) == "antigravity"  # as configured
+
+def test_last_builder_reads_each_dispatch_role(cfg):
+    agents = ["agy", "claude", "codex"]
+    gate_fix = {"dispatches": [{"step": "verified", "agent": "codex", "sig": "verified@abc", "role": "build"},  # a failed gate's fix
+                               {"step": "ci_green", "agent": "claude", "sig": "ci_green@abc", "role": "build"}]}
+    assert orchestrate.last_builder(_verify_row("a"), gate_fix, agents) == "codex"
+    moved = {"activity": [{"kind": "dispatch", "step": "verified", "agent": "agy", "role": "verify"},
+                          {"kind": "dispatch", "step": "verified", "agent": "codex", "role": "build"},  # a verdict fix
+                          {"kind": "dispatch", "step": "ci_green", "agent": "claude", "role": "build"}]}
+    assert orchestrate.last_builder(_verify_row("b"), moved, agents) == "codex"
+    dash_run = {"activity": [{"kind": "attempt", "step": "ci_green", "agent": "claude",  # a dashboard launch
+                             "summary": "Started ci green (claude via center)"},
+                             {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("c"), dash_run, agents) == "claude"
+    rereview = {"activity": [{"kind": "rereview", "step": "verified", "agent": "agy", "role": "build"}]}
+    assert orchestrate.last_builder(_verify_row("d"), rereview, agents) == "agy"
+    mine = _verify_row("e", agent={"state": "done", "type": "claude", "last": ""})
+    legacy = {"activity": [{"kind": "attempt", "step": "ci_green", "summary": "Started ci green (codex via center)"},
+                           {"kind": "dispatch", "step": "mr_open", "agent": "claude"}]}  # its agent only in its summary
+    assert orchestrate.last_builder(mine, legacy, agents) == "codex"
+    for who in (None, "agent"):  # a dashboard launch that doesn't name its agent: who built it is unknown, so the row's
+        old = {"activity": [{"kind": "attempt", "step": "ci_green", "summary": "Started ci green (agent via basement)", "agent": who},
+                            {"kind": "dispatch", "step": "mr_open", "agent": "codex"}]}
+        assert orchestrate.last_builder(mine, old, agents) == "claude"
+    ws_state.record_attempt("bb", step="ci_green", agent="codex", source="basement")
+    ws_state.record_attempt("bb", step="ci_green", source="basement")  # Basement didn't say which agent: "agent"
+    assert orchestrate.last_builder(mine, ws_state.load("bb"), agents) == "claude"
+    held = {"activity": [{"kind": "rereview", "step": "verified", "summary": "Diff re-review held at abc (fail-closed)"},
+                         {"kind": "attempt", "step": "", "summary": "Reset stage attempts"},  # neither is a launch
+                         {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
+    assert orchestrate.last_builder(mine, held, agents) == "codex"
+
+
+def test_record_attempt_stamps_a_verifier_launch(cfg):
+    ws_state.record_attempt("ra", step="verified", agent="agy", kind="verify", sha="abc")
+    ws_state.record_attempt("ra", step="verified", agent="codex", sig="verified-fix@abc", sha="abc")  # a console fix of a verdict
+    ws_state.record_attempt("ra", step="verified", agent="claude", sha="abc")  # unsaid: as before roles
+    c = ws_state.load("ra")
+    assert [(d["agent"], d.get("role")) for d in c["dispatches"]] == [("claude", None), ("codex", "build"), ("agy", "verify")]
+    assert [(e.get("agent"), e.get("role")) for e in c["activity"][:3]] == [("claude", None), ("codex", "build"), ("agy", "verify")]
+    assert orchestrate.last_builder(_verify_row("ra"), {"activity": c["activity"]}, ["agy", "claude", "codex"]) == "codex"
+
+
+def test_stalled_fresh_verifier_hands_off_past_the_builder(cfg):
+    greenlight.CONFIG["agents"] = ["agy", "claude", "codex"]
+    card = {"dispatches": [{"agent": "agy", "step": "verified", "sig": "verified@abc", "role": "verify"}],
+            "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "claude"}]}
+    verdict = {"choice": orchestrate.FORK[1]}
+    assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, card, verdict)[0] == "codex"
+    codex_stalled = {**card, "dispatches": [{"agent": "codex", "step": "verified", "sig": "verified@abc", "role": "verify"}]}
+    assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, codex_stalled, verdict)[0] == "agy"  # not round to claude
+    ci = row("c", "ci_green")  # any other step: the next agent in turn, as before
+    assert orchestrate._dispatch_handoff(ci, {"why": "stuck"}, card, verdict)[0] == "claude"
+    alone = {**codex_stalled, "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "agy"}]}  # agy built it
+    greenlight.CONFIG["agents"] = ["agy", "codex"]
+    assert orchestrate._dispatch_handoff(_verify_row("v"), {"why": "stuck"}, alone, verdict)[0] == "agy"  # none other left
+
+
+def test_orchestrators_verifier_skips_a_basement_build_under_a_config_alias(cfg):
+    """Config says antigravity, the Basement records its build as agy: one agent, so the fresh verifier isn't it."""
+    ws_state.record_attempt("al", step="threads", agent="agy", kind="threads", source="basement")
+    card, verdict = ws_state.load("al"), {"choice": orchestrate.FORK[1]}
+    r = _verify_row("al", card="al", agent={"state": "done", "type": "codex", "last": ""})
+    for agents in (["antigravity", "codex", "claude"], ["codex", "antigravity", "claude"]):
+        greenlight.CONFIG["agents"] = agents
+        assert orchestrate.last_builder(r, card, agents) == "antigravity", agents
+        assert orchestrate._cross_model_verifier(r, card, agents) == "codex", agents
+        assert [a for a, _ in orchestrate.route_order(r, card)] == ["codex", "claude", "antigravity"], agents
+    stalled = {**card, "dispatches": [{"agent": "codex", "step": "verified", "role": "verify"}, *card["dispatches"]]}
+    assert orchestrate._dispatch_handoff(r, {"why": "x"}, stalled, verdict)[0] == "claude"  # not round to the builder
+    greenlight.CONFIG["agents"] = ["antigravity", "codex", "claude"]  # the builder's own verifier stalled: the next in turn,
+    mine = {**card, "dispatches": [{"agent": "agy", "step": "verified", "role": "verify"}, *card["dispatches"]]}
+    assert orchestrate._dispatch_handoff(r, {"why": "x"}, mine, verdict)[0] == "codex"  # not the row's agent demoted for it
+    tired = row("t", "ci_green", agent={"state": "done", "type": "agy", "last": ""})  # the row's agy is out of tokens
+    assert [a for a, _ in orchestrate.route_order(tired, {}, exhausted={"agy"})] == ["codex", "claude"]
+    both = ["antigravity", "agy", "claude"]  # one harness listed under both names: neither verifies its build
+    assert orchestrate._cross_model_verifier(r, card, both) == "claude"
+
+
+def _commit(repo, msg, when):
+    """A commit on repo's current branch at unix time `when` (author and committer); its sha."""
+    env = {**os.environ, "GIT_AUTHOR_DATE": f"@{when} +0000", "GIT_COMMITTER_DATE": f"@{when} +0000"}
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", msg], check=True, env=env)
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_verifier_skips_the_trailer_builder_over_a_launch_that_pushed_nothing(cfg, git_repo):
+    """#505's own card: agy's ci launch hit its quota and pushed nothing, then claude pushed every commit from a session the
+    card never recorded (each with a Claude trailer). The fresh verifier goes to codex, not claude, while codex is left."""
+    repo, now = git_repo("wt"), int(time.time())
+    old = _commit(repo, "first fix\n\nCo-Authored-By: Claude Opus 5.5", now - 1000)
+    ws_state.record_attempt("own", step="ci_green", agent="agy", kind="ci", source="autorun", sha=old)  # quota-dead
+    head = _commit(repo, "review fixes\n\nCo-Authored-By: Claude Opus 5.5", now + 100)  # from an unrecorded session
+    card, agents = ws_state.load("own"), ["claude", "codex", "agy"]
+    greenlight.CONFIG["agents"] = agents
+    nxt = {"agent": "claude", "action": "Re-verify after fixes (round 2/3) [agy out of tokens: dispatch with claude]"}
+    r = _verify_row("own", card="own", path=str(repo), nxt=nxt, agent={"state": "done", "type": "agy", "last": ""})
+    r["mr"]["sha"] = head
+    assert orchestrate.last_builder(r, card, agents) == "claude"
+    assert orchestrate.verifier_order(r, card, agents) == ["codex", "agy", "claude"]
+    greenlight.verifier_not_builder([r])  # the scan's pick and its note
+    assert r["next"]["agent"] == "codex" and "[agy out of tokens: dispatch with codex]" in r["next"]["action"]
+    assert [a for a, _ in orchestrate.route_order(r, card, exhausted={"agy"})][0] == "codex"
+    gone = {**r, "path": str(repo.parent / "missing")}  # no checkout (or the sha not fetched): the card, as before
+    assert orchestrate.last_builder(gone, card, agents) == "agy"
+
+
+def test_a_build_newer_than_the_head_commit_keeps_its_builder(cfg, git_repo):
+    """A build still running, or one recorded over a stale scan row (it pushed Y, the row still says X): no commit is newer
+    than its launch, so the card's builder stands over the older commit's trailer. A merge of main isn't the PR's work."""
+    repo, now, agents = git_repo("wt"), int(time.time()), ["claude", "codex", "agy"]
+    greenlight.CONFIG["agents"] = agents
+    x = _commit(repo, "claude's fix\n\nCo-Authored-By: Claude Opus 5.5", now - 1000)
+    ws_state.record_attempt("run", step="threads", agent="codex", kind="threads", source="basement", sha=x)
+    r = _verify_row("run", card="run", path=str(repo))
+    r["mr"]["sha"] = x
+    assert orchestrate.last_builder(r, ws_state.load("run"), agents) == "codex"
+    assert orchestrate.verifier_order(r, ws_state.load("run"), agents)[0] != "codex"
+    # main merged in with an agy commit on it: the branch's own newest commit (claude's, after the launch) decides
+    branch = subprocess.run(["git", "-C", str(repo), "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "side"], check=True)
+    _commit(repo, "main's work\n\nCo-authored-by: Antigravity", now + 200)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", branch], check=True)
+    _commit(repo, "more\n\nCo-Authored-By: Claude Opus 5.5", now + 100)
+    subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-edit", "side"], check=True,
+                   env={**os.environ, "GIT_COMMITTER_DATE": f"@{now + 300} +0000"})
+    r["mr"]["sha"] = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert orchestrate.last_builder(r, ws_state.load("run"), agents) == "claude"
+
+
+def test_commit_builder_reads_each_agents_trailer(cfg, git_repo):
+    repo, now = git_repo("wt"), int(time.time())
+    for i, (msg, agents, want) in enumerate((("Co-Authored-By: Codex", ["claude", "codex"], "codex"),
+                                             ("Co-authored-by: Gemini 4", ["claude", "antigravity"], "antigravity"),
+                                             ("Co-authored-by: Gemini 4", ["gemini", "agy"], "gemini"),
+                                             ("Co-Authored-By: Claude Fable 5.2", ["codex", "agy"], None),  # not listed
+                                             ("Co-authored-by: ci", ["claude", "codex"], None))):
+        greenlight.CONFIG["agents"] = agents
+        r = _verify_row("t", path=str(repo))
+        r["mr"]["sha"] = _commit(repo, f"x{i}\n\n{msg}", now + i)
+        assert orchestrate.commit_builder(r, agents)[0] == want, msg
+    # the orchestrator reads it over every harness (gemini among them): config's antigravity is still the builder
+    greenlight.CONFIG["agents"] = ["antigravity", "claude"]
+    r = _verify_row("g", path=str(repo))
+    r["mr"]["sha"] = _commit(repo, "g\n\nCo-authored-by: Gemini 4", now + 50)
+    assert [a for a, _ in orchestrate.route_order(r, {})] == ["claude", "antigravity"]
+
+
+def test_builder_turns_drop_the_verifiers_agent(cfg):
+    tired = _verify_row("v", nxt={"agent": "codex"})  # the scan's out-of-tokens verifier pick: not the builder's work
+    assert "agent" not in orchestrate.as_push_turn(tired, 1)["next"]
+    assert "agent" not in orchestrate.as_tryout_builder_fix(tired, {"gates": [{"name": "lint", "ok": False}]})[0]["next"]
+    res = {"failed": {"name": "lint", "result": "fail", "rc": 1}}
+    assert "agent" not in orchestrate.as_builder_fix(tired, res)["next"]
+
+
+def _recorded_env(monkeypatch):
+    monkeypatch.setattr(greenlight, "note", lambda *a, **k: None)
+    logged = []
+    monkeypatch.setattr(orchestrate, "log", lambda e, row=None: logged.append(e))
+    monkeypatch.setattr(orchestrate, "LAST_LAUNCH", {"model": "opus", "effort": "high"})
+    return logged
+
+
+def test_dispatch_records_its_model_and_role(cfg, monkeypatch):
+    logged = _recorded_env(monkeypatch)
+    for name, r in (("b", row("b", "ci_green", mr=True)), ("v", _verify_row("v"))):
+        r["card"] = name
+        assignment = orchestrate.record_dispatch(r, "s@abc")
+        orchestrate._record_dispatch_success(r, name, {"sig": "s@abc"}, name, "#1", "claude", None, assignment, None, [], [])
+    assert [(e["did"], e["model"]) for e in logged] == [("dispatched claude", "opus")] * 2
+    for name, role in (("b", "build"), ("v", "verify")):
+        c = ws_state.load(name)
+        assert (c["dispatches"][0]["agent"], c["dispatches"][0]["role"]) == ("claude", role)
+        assert (c["activity"][0]["model"], c["activity"][0]["role"]) == ("opus", role)
+    monkeypatch.setattr(orchestrate, "LAST_LAUNCH", {})
+    assert orchestrate.launched_model("claude") == "default"  # the harness's own default: said so, not left blank
+
+
+def test_rereview_fix_records_its_builder_and_model(cfg, monkeypatch):
+    logged = _recorded_env(monkeypatch)
+    monkeypatch.setattr(orchestrate, "_rereview_live_ready", lambda r, peers: None)
+    monkeypatch.setattr(orchestrate, "dispatch", lambda *a, **k: ("codex", ""))
+    r = _verify_row("rr")
+    r["card"] = "rr"
+    assert orchestrate._rereview_dispatch_fix(r, "rr", "abc", "main", "a contract broke", [])[0].startswith("dispatched codex")
+    assert logged[-1]["did"] == "dispatched codex (rereview)" and logged[-1]["model"] == "opus"
+    c = ws_state.load("rr")
+    assert c["dispatches"][0]["role"] == "build" and c["activity"][0]["agent"] == "codex"
+    assert orchestrate.last_builder(r, {"activity": c["activity"]}, ["claude", "codex"]) == "codex"
+
+
+def _built_by(name, agent):
+    ws_state.record_activity(name, f"Dispatched {agent} for ci_green", kind="dispatch", step="ci_green", agent=agent, role="build")
+
+
+def _builder_now_and_after_a_step_change(r, name, agents=("claude", "codex")):
+    card = ws_state.load(name)
+    return orchestrate.last_builder(r, card, list(agents)), orchestrate.last_builder(r, {"activity": card["activity"]}, list(agents))
+
+
+def test_a_push_turn_is_no_build(cfg):
+    _built_by("p", "codex")
+    r = _verify_row("p", card="p")
+    push = orchestrate.as_push_turn(r, 2)  # claude routed to push codex's unpushed commits: codex still built it
+    assignment = orchestrate.record_dispatch(push, orchestrate.sig(r))  # as _launch_and_record_dispatch, on the converted row
+    orchestrate._record_dispatch_success(push, "p", {"sig": orchestrate.sig(r)}, "p", "#1", "claude", None, assignment, None, [], [])
+    card = ws_state.load("p")
+    assert card["dispatches"][0]["role"] == card["activity"][0]["role"] == "push", card
+    assert _builder_now_and_after_a_step_change(r, "p") == ("codex", "codex")
+    gate = orchestrate.as_builder_fix(r, {"failed": {"name": "lint", "result": "fail", "rc": 1}})  # a failed gate's fix is one
+    assignment = orchestrate.record_dispatch(gate, orchestrate.sig(r))
+    orchestrate._record_dispatch_success(gate, "p", {"sig": orchestrate.sig(r)}, "p", "#1", "claude", None, assignment,
+                                         {"failed": {"name": "lint"}}, [], [])
+    assert _builder_now_and_after_a_step_change(r, "p") == ("claude", "claude")
+
+
+@pytest.mark.parametrize("kind", ["threads", "ci", "conflicts"])
+def test_a_fix_beside_verify_is_a_build(cfg, kind):
+    _built_by("t", "codex")
+    ws_state.record_attempt("t", step="verified", agent="claude", kind=kind, sha="abc", mr_iid=1)
+    assert _builder_now_and_after_a_step_change(_verify_row("t", card="t"), "t") == ("claude", "claude")
+
+
+@pytest.mark.parametrize("kind", ["suggest", "review", "verify", ""])
+def test_the_verify_and_a_review_beside_it_are_no_builds(cfg, kind):
+    _built_by("s", "claude")
+    ws_state.record_attempt("s", step="verified", agent="codex", kind=kind, sha="abc", mr_iid=1)
+    assert _builder_now_and_after_a_step_change(_verify_row("s", card="s"), "s") == ("claude", "claude")
+
+
+def test_your_diff_notes_agent_builds(cfg):
+    _built_by("n", "claude")
+    ws_state.record_attempt("n", step="verified", agent="codex", kind="review", source="notes", sha="abc", mr_iid=1)
+    assert _builder_now_and_after_a_step_change(_verify_row("n", card="n"), "n") == ("codex", "codex")
+
+
+def test_last_builder_is_the_newest_across_dispatches_and_activity(cfg):
+    agents = ["agy", "claude", "codex"]
+    card = {"dispatches": [{"step": "verified", "agent": "agy", "role": "verify", "ts": 100},
+                           {"step": "verified", "agent": "codex", "role": "build", "ts": 50}],
+            "activity": [{"kind": "attempt", "step": "verified", "agent": "claude", "role": "build", "ts": 200,  # dash.run's
+                          "summary": "Started threads (claude via center)"}]}                                    # saved fix
+    assert orchestrate.last_builder(_verify_row("a"), card, agents) == "claude"
+    card["activity"][0]["ts"] = 40  # older than codex's fix: codex
+    assert orchestrate.last_builder(_verify_row("a"), card, agents) == "codex"
+    card["dispatches"].insert(0, {"step": "verified", "agent": "agent", "ts": 300})  # an unnamed launch, newest: the row's agent
+    assert orchestrate.last_builder(_verify_row("a", agent={"state": "done", "type": "agy", "last": ""}), card, agents) == "agy"
+
+
+def test_a_handoffs_fallback_keeps_the_builder_last(cfg):
+    greenlight.CONFIG["agents"] = ["claude", "agy", "codex", "opencode"]
+    card = {"dispatches": [{"step": "verified", "agent": "agy", "sig": "verified@abc", "role": "verify"}],
+            "activity": [{"kind": "dispatch", "step": "ci_green", "agent": "claude", "role": "build"}]}
+    order = [a for a, _ in orchestrate.route_order(_verify_row("h"), card, first="codex")]
+    assert order[0] == "codex" and order[-1] == "claude", order  # the handoff leads; out of tokens, never the builder next
+    order = [a for a, _ in orchestrate.route_order(row("h", "ci_green"), card, first="codex")]
+    assert order[:2] == ["codex", "claude"], order  # a builder's turn: as given
+
+
+def test_a_row_with_no_next_step_is_no_verifiers_turn(cfg):
+    assert not orchestrate.fresh_verifier({"next": None, "mr": None})
+def test_last_builder_reads_a_roleless_fix_at_verified_as_a_build(cfg):
+    """A card from before roles: a threads fix started at `verified` pushed code, so it's the newest build, not a verifier."""
+    agents = ["codex", "claude", "agy"]
+    card = {"dispatches": [{"step": "verified", "agent": "claude", "kind": "threads", "sig": "verified@abc"},
+                           {"step": "verified", "agent": "codex", "sig": "verified-fix@abc"}]}
+    assert orchestrate.last_builder(_verify_row("a"), card, agents) == "claude"
+    moved = {"activity": [{"kind": "attempt", "step": "verified", "summary": "Started threads (claude via basement)"},
+                          {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("a"), moved, agents) == "claude"
+    verifier = {"activity": [{"kind": "attempt", "step": "verified", "summary": "Started verify (agy via basement)"},
+                             {"kind": "dispatch", "step": "ci_green", "agent": "codex"}]}
+    assert orchestrate.last_builder(_verify_row("a"), verifier, agents) == "codex"  # a verifier's launch still isn't one

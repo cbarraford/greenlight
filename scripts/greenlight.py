@@ -3310,7 +3310,8 @@ def agent_overlay(ws, terminals):
         nxt.update(owner="me", action=f"agent logged out: /login in {h}, then greenlight re-dispatches")
     elif seen["state"] == "rate_limited":
         cur_type = canonical_agent(ag.get("type"))
-        now = cur_type if cur_type in CONFIG["agents"] else (CONFIG["agents"][0] if CONFIG["agents"] else "agent")
+        now = next((a for a in CONFIG["agents"] if canonical_agent(a) == cur_type), None) or (  # its config name (antigravity: agy)
+            CONFIG["agents"][0] if CONFIG["agents"] else "agent")
         if nxt_agent := handoff_agent(now):
             nxt["agent"] = nxt_agent
             nxt["action"] += f" [{now} out of tokens: dispatch with {nxt['agent']}]"
@@ -4148,6 +4149,7 @@ def _finish_rows(rows, prev_rows, only, save):
             if (p := prev_rows.get(r["id"])) and p.get("card") and not r.get("card"):
                 r["card"] = p["card"]
     ws_state.keyed(rows, migrate=save)  # previews resolve legacy identities without writing owner pointers
+    verifier_not_builder(rows)  # needs each row's card key
     if only is None:
         try:
             import conflict_radar
@@ -4910,6 +4912,26 @@ def asking_holds(rows):
                 left = any(d.get("key") == v.get("ping_key") and d.get("answered") for d in records if isinstance(d, dict))
                 r["next"] = {**r["next"], "owner": "me", "cmd": None, "asked": v.get("ping_key") or "",
                              "action": f"you left it: {why}" if left else f"waiting on your answer: {why}"}
+
+
+OUT_OF_TOKENS_RE = re.compile(r" \[(\S+) out of tokens: dispatch with (\S+)\]")
+
+
+def verifier_not_builder(rows):
+    """A fresh verifier whose agent ran out of tokens goes to an agent that didn't build the MR (its card knows who did,
+    which agent_overlay can't read: card keys come after it), the builder's only when no other is left: next.agent and
+    the action's note follow. Fails open: an unreadable card leaves the row as agent_overlay set it."""
+    import orchestrate  # noqa: PLC0415
+    import ws_state  # noqa: PLC0415
+    for r in rows:
+        nxt = r.get("next") or {}
+        if not (nxt.get("agent") and r.get("card") and orchestrate.fresh_verifier(r)
+                and (m := OUT_OF_TOKENS_RE.search(nxt.get("action") or ""))):
+            continue
+        with contextlib.suppress(Exception):
+            if (pick := orchestrate.verifier_order(r, ws_state.load(r["card"]), CONFIG["agents"])[0]) != canonical_agent(m[1]):
+                nxt["agent"] = pick
+                nxt["action"] = nxt["action"].replace(m[0], f" [{m[1]} out of tokens: dispatch with {pick}]")
 
 
 def _is_num(val):

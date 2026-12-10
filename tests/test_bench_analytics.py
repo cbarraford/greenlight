@@ -229,11 +229,12 @@ def test_step_move_event(home):
 
 def test_dispatch_diag_attribution(home):
     row = {"project": "acme/widgets", "path": str(home), "mr": {"iid": 7}}
-    d = orchestrate._dispatch_diag({"did": "dispatched codex (rereview)"}, row)
-    assert d == {"harness": "codex", "repo_h": diag.h("acme/widgets"), "wt_h": diag.h(os.path.realpath(str(home))),
-                 "mrid_h": diag.h("acme/widgets#7")}
-    assert orchestrate._dispatch_diag({"did": "dispatched someone-else"}, None) == {"harness": None}
-    assert orchestrate._dispatch_diag({"did": "ran glab mr merge"}, None) == {"harness": None}
+    d = orchestrate._dispatch_diag({"did": "dispatched codex (rereview)", "model": "openai/gpt-5.5"}, row)
+    assert d == {"harness": "codex", "model": "openai:gpt-5.5", "repo_h": diag.h("acme/widgets"),
+                 "wt_h": diag.h(os.path.realpath(str(home))), "mrid_h": diag.h("acme/widgets#7")}
+    assert orchestrate._dispatch_diag({"did": "dispatched codex"}, None) == {"harness": "codex", "model": None}
+    assert orchestrate._dispatch_diag({"did": "dispatched someone-else", "model": "opus"}, None) == {"harness": None, "model": None}
+    assert orchestrate._dispatch_diag({"did": "ran glab mr merge"}, None) == {"harness": None, "model": None}
 
 
 def test_dash_stats_resolves_repo_names(home, monkeypatch):

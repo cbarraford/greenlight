@@ -20,7 +20,7 @@ class Fake:
     def install(self):
         dash.live_agents = lambda: {"w1": (W, self.agent or {}), "w2": ({**W, "worktreeId": "w2", "path": "/w/other", "displayName": "o"}, {})}
         dash.greenlight.orca = self.orca
-        dash.run = lambda name, prompt, worktree_id=None, kind="", source="center": (self.runs.append((name, prompt, worktree_id, kind)) or {"ok": True, "agent": "claude"})
+        dash.run = lambda name, prompt, worktree_id=None, kind="", source="center": (self.runs.append((name, prompt, worktree_id, kind, source)) or {"ok": True, "agent": "claude"})
         return self
 
     def orca(self, *a):
@@ -45,6 +45,22 @@ try:
     assert not f.runs
     assert "2 review notes from the Diff" in dash.greenlight.history_file("fix-a").read_text()  # the journal says how many, not what
 
+    # on the verified step, the agent the notes went to edits: a build on the card, so the next fresh verifier is another agent
+    _row = {"name": "fix-a", "card": "fix-a", "next": {"step": "verified"}, "mr": {"sha": "abc"}}
+    _scanned = dash._scanned_row_for
+    try:
+        for step, built in (("verified", True), ("threads", False)):
+            dash._scanned_row_for = lambda **kw: {**_row, "card": f"fix-a-{step}", "next": {"step": step}}  # noqa: B023
+            f = Fake({"state": "done", "paneKey": "t1:l1", "agentType": "codex"},
+                     [{"worktreeId": "w1", "tabId": "t1", "leafId": "l1", "handle": "h1"}]).install()
+            assert dash.feedback("/w/fix-a", NOTES)["via"] == "pane"
+            line = next((e for e in dash.ws_state.load(f"fix-a-{step}").get("activity") or [] if e.get("role") == "build"), None)
+            assert bool(line) == built and (not line or (line["agent"], line["step"]) == ("codex", "verified")), (step, line)
+            import orchestrate
+            assert not built or orchestrate.last_builder({"next": {"step": "verified"}}, dash.ws_state.load(f"fix-a-{step}"), ["claude", "codex"]) == "codex"
+    finally:
+        dash._scanned_row_for = _scanned
+
     # a working agent: queued behind its turn, by its newest agent terminal when it names no pane
     f = Fake({"state": "working"}, [{"worktreeId": "w1", "agentIdentity": "claude", "handle": "old", "lastOutputAt": 1},
                                     {"worktreeId": "w1", "agentIdentity": "claude", "handle": "new", "lastOutputAt": 9},
@@ -57,7 +73,7 @@ try:
     f = Fake({}).install()
     r = dash.feedback("/w/fix-a", NOTES)
     assert r == {"ok": True, "agent": "claude", "via": "launch", "notes": 2}, r
-    assert f.runs == [("fix-a", "Notes on the diff (this branch vs main):\n- a.py:2: why?\n- b.py:4-6: split this", "w1", "review")], f.runs
+    assert f.runs == [("fix-a", "Notes on the diff (this branch vs main):\n- a.py:2: why?\n- b.py:4-6: split this", "w1", "review", "notes")], f.runs  # source notes: its agent edits (a build)
     assert not [c for c in f.calls if c[:2] == ("terminal", "send")]
 
     # a "done" agent whose terminal is gone, or an agent outside Greenlight: launch, never type into a pane we don't own

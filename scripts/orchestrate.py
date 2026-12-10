@@ -163,10 +163,11 @@ def _dispatch_diag(entry, row):
     """A dispatch's attribution for diag.py bench: the agent it went to (from `did`), and the row's repo and worktree, hashed."""
     words = str(entry.get("did") or "").split(" ")
     agent = words[1] if len(words) > 1 and words[0] == "dispatched" and words[1] in AGENT_TOKENS else None
+    model = guardrails.model_token(entry.get("model")) if agent else None  # which model it ran on: "default" for the harness's own
     if not row:
-        return {"harness": agent}
+        return {"harness": agent, "model": model}
     path, iid = row.get("path"), (row.get("mr") or {}).get("iid")
-    return {"harness": agent, "repo_h": diag.h(row.get("project")), "wt_h": diag.h(os.path.realpath(path)) if path else None,
+    return {"harness": agent, "model": model, "repo_h": diag.h(row.get("project")), "wt_h": diag.h(os.path.realpath(path)) if path else None,
             "mrid_h": diag.h(f"{row.get('project')}#{iid}") if iid else None}  # as greenlight.py's verify event hashes its MR
 
 
@@ -564,11 +565,17 @@ def dirty_ahead(r, name, n):
     return [f"left {name}: unpushed commits beside uncommitted edits; no push or verifier until the tree is clean"]
 
 
+def builder_next(r):
+    """A fresh verifier's next, for the builder's turn it turned into: without the agent the scan picked to verify (an
+    agent other than the builder's), so the builder's work doesn't go to the verifier's pick."""
+    return {k: v for k, v in (r.get("next") or {}).items() if k != "agent"}
+
+
 def as_push_turn(r, n):
     """The row as the builder's turn to push its n committed commits: no verifier runs on a stale PR head."""
     mr = r.get("mr") or {}
     v = {"phase": "fix", "push": n}
-    nxt = {**(r.get("next") or {}), "action": f"Push {n} local commit{'s' * (n != 1)} via the gate (no verifier ran): "
+    nxt = {**builder_next(r), "action": f"Push {n} local commit{'s' * (n != 1)} via the gate (no verifier ran): "
                                               f"the PR head {(mr.get('sha') or '')[:12]} doesn't have {'them' if n != 1 else 'it'}"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
@@ -579,7 +586,7 @@ def as_builder_fix(r, res):
     mr = r.get("mr") or {}
     v = {"phase": "fix", "defects": [local_gates.failure_text(res)],
          "evidence": "deterministic local gate before the fresh verifier; no verifier ran"}
-    nxt = {**(r.get("next") or {}), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
+    nxt = {**builder_next(r), "action": f"Fix the failing local gate `{res['failed']['name']}` (no verifier ran)"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
@@ -602,7 +609,7 @@ def as_tryout_builder_fix(r, bundle):
         "grade": {"failed_gates": names, "reason": f"hard gate failed: {', '.join(names[:4])}"},
         "evidence": str(bundle.get("bundle_path") or "deterministic tryout pre-bake before the fresh verifier; no verifier ran"),
     }
-    nxt = {**(r.get("next") or {}), "action": f"Fix failing tryout gate `{names[0]}` (no verifier ran)"}
+    nxt = {**builder_next(r), "action": f"Fix failing tryout gate `{names[0]}` (no verifier ran)"}
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}, names
 
 
@@ -686,18 +693,150 @@ def prompt_pick(r):
     return prompt_store.prompt_agent(r["project"].rsplit("/", 1)[-1], kind)
 
 
+def fresh_verifier(r):
+    """A fresh verifier's turn: the `verified` step, not the builder fixing a verdict."""
+    return (r.get("next") or {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+
+
+def as_fresh_verifier(r):
+    """The row as a fresh verifier's turn, as a Verify you ask for runs: on the `verified` step, over a failed verdict too."""
+    mr = r.get("mr") or {}
+    return {**r, "next": {**(r.get("next") or {}), "step": "verified"}, "mr": {**mr, "verify": {**(mr.get("verify") or {}), "phase": "verify"}}}
+
+
+def dispatch_role(r):
+    """A dispatch's role on the card: "verify" (a fresh verifier), "push" (pushing the builder's commits, as_push_turn: no
+    build of its own) or "build"; last_builder counts only "build"."""
+    return "verify" if fresh_verifier(r) else "push" if ((r.get("mr") or {}).get("verify") or {}).get("push") else "build"
+
+
+STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)$")  # ws_state.record_attempt's activity line
+STARTED_KIND_RE = re.compile(r"Started (\S+) \(")  # its kind (or step)
+
+
+def _verifier_entry(e):
+    """A fresh verifier's dispatch or launch: its stamped role, else (an entry from before roles) one at the `verified` step
+    that isn't a builder fixing a verdict (sig verified-fix@…)."""
+    if e.get("role"):
+        return e["role"] == "verify"
+    launched = m[1] if (m := STARTED_KIND_RE.match(str(e.get("summary") or ""))) else e.get("kind")  # a launch's kind
+    if launched == "verify" or launched in ws_state.BUILD_KINDS:  # launched before roles, at any step: a Verify, or a fix
+        return launched == "verify"                                # that pushes code (a build)
+    return e.get("step") == "verified" and not str(e.get("sig") or "").startswith("verified-fix")
+
+
+def _build_entry(e):
+    """A dispatch or launch that built the MR: role "build", else (no role) one that isn't a fresh verifier's."""
+    return e["role"] == "build" if e.get("role") else not _verifier_entry(e)
+
+
+def as_listed(agent, agents):
+    """agent spelled as `agents` spells it: a config alias (antigravity) and its harness name (agy) are one agent, whichever
+    the card or the config uses. Else its harness name."""
+    if agent in agents:
+        return agent
+    c = harness.canonical(agent)
+    return next((a for a in agents if harness.canonical(a) == c), c)
+
+
+TRAILER_VENDORS = {"openai": ("codex",), "chatgpt": ("codex",), "gpt": ("codex",), "gemini": ("gemini", "agy")}  # a trailer's
+# first word that isn't a harness name (claude, codex, agy) or its alias (antigravity)
+_COMMIT_TRAILERS: dict[tuple[str, str], tuple[int, list[str]]] = {}  # (path, head sha): its newest own commit's (time, names)
+
+
+def _head_commit(r):
+    """(commit time, Co-Authored-By names) of the PR head's newest own commit (first parent, no merges: main merged in isn't
+    its work), read from the workspace's checkout; None when git can't tell (no checkout, sha not fetched: not cached)."""
+    path, sha = r.get("path"), str((r.get("mr") or {}).get("sha") or "")
+    if not path or not re.fullmatch(r"[0-9a-f]{7,40}", sha) or not os.path.isdir(path):
+        return None
+    if (path, sha) not in _COMMIT_TRAILERS:
+        try:
+            out = greenlight.run(["git", "-C", path, "log", "-1", "--no-merges", "--first-parent",
+                                  "--format=%ct%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1f)", sha, "--"], timeout=10)
+        except (RuntimeError, OSError):
+            return None
+        ts, *names = (str(out or "").strip() or "0").split("\x1f")
+        if len(_COMMIT_TRAILERS) > 256:
+            _COMMIT_TRAILERS.clear()
+        _COMMIT_TRAILERS[(path, sha)] = (int(ts) if ts.isdigit() else 0, [n.strip() for n in names if n.strip()])
+    return _COMMIT_TRAILERS[(path, sha)]
+
+
+def commit_builder(r, agents):
+    """(agent, commit time) for the agent the PR head's newest own commit names as its co-author (Co-Authored-By: Claude …),
+    as `agents` spells it, a configured agent first (a Gemini trailer is config's agy, not the gemini harness); else
+    (None, 0). The code's own evidence of who built it, which a launch that pushed nothing or a push from a session the
+    card never recorded can't hide."""
+    ts, names = _head_commit(r) or (0, [])
+    configured = {harness.canonical(a) for a in greenlight.CONFIG.get("agents") or []}
+    for name in names:
+        word = (re.match(r"[A-Za-z]+", name) or [""])[0].lower()
+        listed = [as_listed(h, agents) for h in TRAILER_VENDORS.get(harness.canonical(word), (harness.canonical(word),))]
+        listed = sorted((a for a in listed if a in agents), key=lambda a: harness.canonical(a) not in configured)
+        if listed:
+            return listed[0], ts
+    return None, 0
+
+
+def _newest_build(entries, agents, launches=False):
+    """The newest entry (a list runs newest first) that built the MR, or a launch by an unnamed agent, which stops the
+    search (who built it isn't known): (entry, agent), agent "agent" for such a stop; (None, None) for none."""
+    for e in entries:
+        m = STARTED_RE.match(str(e.get("summary") or "")) if launches and e.get("kind") == "attempt" else None
+        agent = e.get("agent") or (m[1] if m else None)  # an older launch line names its agent only in its summary
+        agent = as_listed(agent, agents)  # one recorded by its config alias, or the config by it (antigravity: agy)
+        if agent == "agent" and (not launches or m):
+            return e, agent
+        if (not launches or m or e.get("kind") in ("dispatch", "rereview")) and agent in agents and _build_entry(e):
+            return e, agent
+    return None, None
+
+
+def last_builder(r, card, agents):
+    """The agent that last built this MR: the newest dispatch or activity line (each lists newest first; a step change
+    clears the dispatches, not the activity, where a fix run beside Verify leaves its only line) that wasn't a fresh
+    verifier's or a push: a builder fixing a verdict or a failed gate, a dashboard launch, a re-review fix. Else the
+    row's own agent (also when a launch by an unnamed agent is newest); None when unknown. A head commit made after that
+    build names its own builder in a Co-Authored-By trailer (commit_builder): it wins, so a newest launch that pushed
+    nothing, or code pushed from a session the card never recorded, doesn't hide who built it; a build still running
+    (or recorded over a stale scan) has no newer commit and keeps it."""
+    d, da = _newest_build(card.get("dispatches") or [], agents)
+    e, ea = _newest_build(card.get("activity") or [], agents, launches=True)
+    newest, hit = (e, ea) if e and (not d or int(e.get("ts") or 0) > int(d.get("ts") or 0)) else (d, da)
+    committer, committed = commit_builder(r, agents)
+    if committer and committed > int((newest or {}).get("ts") or 0):
+        return committer
+    if hit and hit != "agent":
+        return hit
+    own = as_listed((r.get("agent") or {}).get("type"), agents)  # also after a launch by an unnamed agent, as before
+    return own if own in agents else None
+
+
+def builder_last(r, card, agents):
+    """agents in order, with the last builder moved to the end on a fresh verifier's turn: it never grades its own work
+    while another agent can, and only when none is left. Any other step, or an unknown builder: as given."""
+    b = harness.canonical(last_builder(r, card, agents)) if fresh_verifier(r) else None
+    return sorted(agents, key=lambda a: b is not None and harness.canonical(a) == b)  # stable; antigravity is agy
+
+
+def verifier_order(r, card, agents):
+    """agents in order for a Verify you ask for (the dashboard's or the Basement's) or the scan's own verifier pick, as a fresh
+    verifier's turn, read from the card now (a scan's pick goes stale once a newer build lands): the last builder's agent
+    behind the others, with the one the scan saw out of tokens behind the other non-builders. Config aliases
+    (antigravity) as the card names them."""
+    m = greenlight.OUT_OF_TOKENS_RE.search((r.get("next") or {}).get("action") or "")
+    tired = harness.canonical(m[1]) if m else None
+    order = builder_last(as_fresh_verifier(r), card, list(dict.fromkeys(harness.canonical(a) for a in agents)))
+    builder = harness.canonical(last_builder(as_fresh_verifier(r), card, agents))
+    return sorted(order, key=lambda a: (a == builder, a == tired))
+
+
 def _cross_model_verifier(r, card, agents):
     """For a fresh `verified` run (not a builder fix), prefer a different agent from the last builder."""
-    if len(agents) < 2 or r.get("next", {}).get("step") != "verified":
+    if len(agents) < 2 or not fresh_verifier(r) or not last_builder(r, card, agents):
         return None
-    if ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
-        return None
-    last_builder = next((d.get("agent") for d in reversed(card.get("dispatches") or [])
-                         if d.get("agent") in agents and d.get("step") != "verified"), None)
-    last_builder = last_builder or ((r.get("agent") or {}).get("type") if (r.get("agent") or {}).get("type") in agents else None)
-    if not last_builder:
-        return None
-    return next((a for a in agents if a != last_builder), None)
+    return builder_last(r, card, agents)[0]
 
 
 def route_order(r, card, first=None, exhausted=()):
@@ -712,10 +851,16 @@ def route_order(r, card, first=None, exhausted=()):
     seq = [*lead_pairs, *routes]
     if pick:  # routing's own (harness, model) entries stay as they are
         seq = [pick[:2] if p == (pick[0], None) else p for p in ([pick[:2]] if lead == pick[0] else []) + seq]
-    fresh_verify = r["next"].get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+    fresh_verify = fresh_verifier(r)
+    builder = harness.canonical(last_builder(r, card, {*harness.H, *(greenlight.CONFIG.get("agents") or [])})) if fresh_verify else None
+    if builder and not (pick and harness.canonical(pick[0]) == builder):  # the builder's agent (antigravity is agy) last: a
+        head = [p for p in seq if p[0] == first] if first else []  # verifier whose agent is out of tokens falls to another one;
+        rest = [p for p in seq if p not in head]                    # a handoff's agent still leads
+        seq = head + sorted(rest, key=lambda p: harness.canonical(p[0]) == builder)  # stable: the others keep their order
     if fullsend.is_member(r) and not first and not fresh_verify:  # full send: its model runs the agents, ahead of routing and the
         seq = [fullsend.route()[:2], *seq]                          # prompt picks; never the fresh verifier (no self-grading)
-    return [p for p in dict.fromkeys(seq) if p[0] not in exhausted]
+    tired = {harness.canonical(a) for a in exhausted}  # the row's agy is config's antigravity
+    return [p for p in dict.fromkeys(seq) if harness.canonical(p[0]) not in tired]
 
 
 def _label(pair):
@@ -723,6 +868,12 @@ def _label(pair):
 
 
 LAST_LAUNCH: dict[str, str] = {}  # the model and effort the last dispatch() launched with, for its activity line
+
+
+def launched_model(agent):
+    """The model the last dispatch ran on: the one it launched with, else the harness's configured default, else "default"
+    (the harness CLI's own, which greenlight can't see). A verifier's line then says which model graded."""
+    return LAST_LAUNCH.get("model") or harness.default_model_for(agent)[0] or "default"
 
 
 def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(), peers=()):
@@ -1046,7 +1197,7 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
         return _rereview_fail_closed(r, name, sha, target, summary, "Diff re-review still failing after fix")
     if why := _rereview_live_ready(r, peers):
         return [f"left {name}: {why}"]
-    assignment = record_dispatch(r, fix_sig, expected=ws_state.situation_token(card))
+    assignment = record_dispatch(r, fix_sig, expected=ws_state.situation_token(card), role="build")
     if assignment is False:
         return [f"left {name}: card assignment changed before re-review fix launch"]
     handoff = f"Diff re-review at {sha[:8]} found contract issue(s): {summary}. Fix these and push."
@@ -1059,10 +1210,12 @@ def _rereview_dispatch_fix(r, name, sha, target, summary, peers):
             c.update(steward_head=sha, steward_pending_rereview_sha=sha,
                      steward_expecting_from_sha=sha, steward_last_agent_state="working")
             ws_state.append_activity(c, f"Re-review failed at {sha[:8]}; dispatched {agent}", kind="rereview",
-                                     step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False)
+                                     step=r["next"].get("step", ""), sha=sha, target=target, detail=summary, ok=False,
+                                     agent=agent, model=launched_model(agent), role="build")
             ws_state.save(c)
         _resolve_rereview_ping(key, f"dispatched {agent} to fix contracts")
-        log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True, "step": "review"}, row=r)
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent} (rereview)", "ok": True, "step": "review",
+             "model": launched_model(agent)}, row=r)
         return [f"dispatched {agent} to {name}: re-review fix ({summary[:80]})"]
     if harness.fallback_reason(err) or harness.fallback_reason(err.removeprefix("orca agent launch: ")) or re.search(
             r"rejected|invalid agent|unknown agent|not configured|unsupported agent|no such agent|worktree not found|permission denied", err, re.I):
@@ -1454,7 +1607,9 @@ def failed_dispatches(r, card):
     return d
 
 
-def record_dispatch(r, s, agent=None, verdict=None, expected=None):
+def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
+    """Record a launch on the card: pending (agent None), then the agent that took it. role: "verify", "push" or
+    "build" (dispatch_role, last_builder); by default from the row."""
     with ws_state.lock():
         c = ws_state.load(r["card"])
         assignment = ws_state.situation_token(c)
@@ -1465,7 +1620,8 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None):
             mr = r.get("mr") or {}
             c["dispatches"] = [{"ts": int(time.time()), "agent": "launch pending", "step": r["next"]["step"], "sig": s,
                                 "source": "orchestrate", "sha": mr.get("sha") or "", "mr_iid": mr.get("iid"),
-                                "assignment": assignment, "pending": True, **ci_mark(r)}] + c["dispatches"]
+                                "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
+                                **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
                 return False
@@ -2328,7 +2484,11 @@ def _dispatch_handoff(r, a, card, v):
         routed_names = list(dict.fromkeys(ag for ag, _ in guardrails.candidates(r)[0]))
         order = routed_names if len(routed_names) >= 2 else (greenlight.CONFIG.get("agents") or routed_names)
         prev = (card["dispatches"][0]["agent"] if card["dispatches"] else (r.get("agent") or {}).get("type")) or (order[0] if order else None)
-        first = (order[(order.index(prev) + 1) % len(order)] if prev in order else order[0]) if order else None
+        prev = as_listed(prev, order)  # the card's agy is the config's antigravity
+        i = order.index(prev) + 1 if prev in order else 0
+        turn = [a for a in order[i:] + order[:i] if harness.canonical(a) != harness.canonical(prev)] or order  # the next in turn:
+        b = harness.canonical(last_builder(r, card, order)) if fresh_verifier(r) else None  # on a stalled fresh verifier's turn,
+        first = min(turn, key=lambda a: harness.canonical(a) == b, default=None)  # the builder's agent only when no other is left
         return first, f"You take over from {prev}, whose attempt didn't move the step. Its card below says what was tried."
     if v:
         return None, f"An earlier attempt didn't move the step ({a['why']}): read the failed approaches below and try something else."
@@ -2452,13 +2612,14 @@ def _record_dispatch_success(r, name, a, key, ref, agent, v, assignment, gate, t
             greenlight.resolve(old, "full send: its model judged it again and acted")
         _log_precheck_failure(name, key, ref, r, gate, tryout_failed)
         _clear_superseded_peers(a["sig"], supersede_peers if (r.get("mr") or {}).get("iid") else [])
-        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"]}, row=r)
+        model = launched_model(agent)
+        log({"ws": name, "mr": ref, "did": f"dispatched {agent}", "step": r["next"]["step"], "model": model}, row=r)
         ws_state.record_activity(
             key, f"Dispatched {agent} for {r['next']['step']}", kind="dispatch",
             step=r["next"]["step"], sha=(r.get("mr") or {}).get("sha") or "",
             target=(r.get("mr") or {}).get("target_branch") or "",
             detail=r["next"]["action"][:160], ok=True, agent=agent,
-            model=LAST_LAUNCH.get("model"), effort=LAST_LAUNCH.get("effort"),
+            model=model, effort=LAST_LAUNCH.get("effort"), role=dispatch_role(r),
         )
         greenlight.note(name, f"{ref} {r['next']['step']}: {r['next']['action'][:160]} → dispatched {agent} with its state card (orchestrator)")
     except Exception as e:
