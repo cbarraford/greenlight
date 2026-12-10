@@ -213,7 +213,8 @@ enum Diag {
         mutating func pop() { _ = items.popLast() }
         /// A hang's `op`: the innermost handler when the watchdog noticed, and `op_secs` how long main had been in it by then
         /// (small: main was busy with many short items, not one stuck call). None running: no `op`, main was stuck elsewhere
-        /// (AppKit, WebKit, an unwrapped callback).
+        /// (AppKit, WebKit, an unwrapped callback). A handler in a nested run loop (a save panel's runModal) stays on the stack, so
+        /// `op_secs` far above the hang's `secs` means it was already there, not that it is the stall.
         func fields(now: UInt64) -> [String: Any] {
             guard let top = items.last else { return [:] }
             return ["op": top.token, "op_secs": (Double(now &- min(top.at, now)) / 1e8).rounded() / 10]
