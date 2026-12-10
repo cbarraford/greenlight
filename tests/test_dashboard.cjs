@@ -1798,6 +1798,7 @@ test("full send: a search puts the best match's group first, and Enter skips a f
   assert.equal(await page.evaluate(() => document.activeElement.dataset.fs), "mac-ask");
   await page.click("#fsgt-needs"); await page.focus("#q"); await page.press("#q", "Enter");
   assert.equal(await page.evaluate(() => ui.fsSel), "mac-ask", "every group folded: Enter still picked a hidden row");
+  assert.deepEqual(await page.$$eval(".fsgt", bs => bs.map(b => b.getAttribute("aria-expanded"))), ["false", "false"], "every group folded: Enter opened one to pick its row");
   await page.fill("#q", "");
   assert.deepEqual((await fsHeads(page)).map(g => g[0]), ["Needs you", "Goal", "CI pending", "Verify", "Merge", "Cleanup ws", "Done"], "the search's order outlived it");
   assert.deepEqual(page._errs, []);
@@ -1896,6 +1897,8 @@ test("full send: the stage groups' order holds whoever comes first or asks; a li
   assert.deepEqual(await heads(ask), ["Needs you", ...want.filter(h => h !== "Merge")], "a row starting to ask moved another repo's groups");
   const [x, y] = await page.evaluate(([a, b]) => [fsStepOrder([{steps: a}, {steps: b}]), fsStepOrder([{steps: b}, {steps: a}])].map(o => o.join()), [g, t]);
   assert.equal(x, y, "the two lifecycles' merge depends on their order");
+  const [u, v] = await page.evaluate(() => [fsStepOrder([{steps: ["m", "x", "z"]}, {steps: ["m", "y", "z"]}]), fsStepOrder([{steps: ["m", "y", "z"]}, {steps: ["m", "x", "z"]}])].map(o => o.join()));
+  assert.equal(u, v, "two lifecycles of one length merge by which comes first");
   // no lifecycle steps: no goal yet, on it, or reached with its agent still working, all one Goal group
   assert.deepEqual(await heads(["goal", "freeform", "done"].map(st => fs("ff-" + st, {steps: [], step: st, step_index: null}))), ["Goal"]);
 });
@@ -3115,6 +3118,20 @@ test("full send: a heading that wraps never squeezes the rows under their least:
   await page.click(".fsrow .btn.primary", {trial: true, timeout: 2000});  // a real click would land: not cut off, nothing over it
   await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.press("Backspace");
   assert.deepEqual(await geo(), g1, "the search cleared: the log has its height back");
+  assert.deepEqual(page._errs, []);
+});
+
+test("full send: wide, with the log dragged to the top, the first group's head and a whole first row still show, whatever the group: mixed, one lifecycle, Goal only, a step off it", async page => {
+  await resizeTo(page, 1300, 600);
+  const s = fsStageSnap(), only = (...ns) => ({...s, ts: ++ts, pucks: s.pucks.filter(p => ns.includes(p.name))}); let ts = 10;
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
+  const grip = await page.locator("#fs-grip").boundingBox(), x = grip.x + grip.width / 2;
+  await page.mouse.move(x, grip.y + grip.height / 2); await page.mouse.down(); await page.mouse.move(x, 200, {steps: 4}); await page.mouse.move(x, 0, {steps: 4}); await page.mouse.up();
+  for (const [what, snap] of [["mixed lifecycles (Needs you)", s], ["one lifecycle, with its columns", only("box-ci", "box-merge")], ["Goal only", only("box-goal")], ["a step off its lifecycle, under columns", only("mac-odd")]]) {
+    const g = await page.evaluate(s => { mc.update(s); const r = q => document.querySelector(q).getBoundingClientRect(), tw = r(".fstw"), row = r(".fsrow");
+      return {rows: tw.height, head: r(".fsgh").height, row: row.height, over: Math.round(row.bottom - tw.bottom)} }, snap);
+    assert.ok(g.over <= .5, `${what}: the first row is cut off under the log: ${JSON.stringify(g)}`);
+  }
   assert.deepEqual(page._errs, []);
 });
 
