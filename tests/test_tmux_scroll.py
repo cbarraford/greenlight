@@ -34,10 +34,15 @@ def tmux_opts() -> list[str]:
 class Pane:
     def __init__(self, editor: str, sock: str = ""):
         self.sock = sock or f"gl-scroll-test-{os.getpid()}-{editor}"
-        cmd = f"exec tmux -L {self.sock} -f /dev/null start-server \\; " + " \\; ".join(tmux_opts()) + " \\; new-session -A -s s1"
+        # Supply the pane's prompt directly. The non-interactive launcher drops PS1.
+        cmd = (
+            f"exec tmux -L {self.sock} -f /dev/null start-server \\; "
+            + " \\; ".join(tmux_opts())
+            + " \\; new-session -A -s s1 /usr/bin/env 'PS1=$ ' ENV=/dev/null /bin/sh -i"
+        )
         pid, self.fd = pty.fork()
         if pid == 0:
-            os.environ.update(TERM="xterm-256color", PS1="$ ", SHELL="/bin/sh", EDITOR=editor, ENV="/dev/null")
+            os.environ.update(TERM="xterm-256color", SHELL="/bin/sh", EDITOR=editor)
             os.execvp("sh", ["sh", "-c", cmd])
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
@@ -297,7 +302,6 @@ def test_a_press_in_an_edge_row_then_the_wheel_scrolls_with_the_wheel(pane):
 
 def test_a_released_selection_stays_till_a_click_or_a_key_and_the_wheel_leaves_it_alone(pane):
     # the release copies without clearing (MouseDragEnd1Pane copy-pipe-no-clear, stop-selection): the text stays selected
-    prompt = pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1]
     pane.send(b"clear; seq 1 300\r", 1.0)
     sel = "#{pane_in_mode} #{selection_present} #{selection_start_y} #{selection_end_y}"
     pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
@@ -315,7 +319,7 @@ def test_a_released_selection_stays_till_a_click_or_a_key_and_the_wheel_leaves_i
     assert len(copied(pane).splitlines()) == 2
     pane.send(EXIT + b"echo hi\r", 1.0)  # terminal.html's key (or click) after a drag: HIST_EXIT first
     assert pane.fmt("#{pane_in_mode}") == "0"
-    assert pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-2:] == ["hi", prompt], "the key reached the shell"
+    assert pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-2:] == ["hi", "$"], "the key reached the shell"
 
 
 def test_greenlight_s_own_send_gets_through_a_kept_selection(pane, tmp_path, monkeypatch):
@@ -326,7 +330,6 @@ def test_greenlight_s_own_send_gets_through_a_kept_selection(pane, tmp_path, mon
 
     monkeypatch.setattr(ade_basement, "TMUX_SOCKET", pane.sock)
     handle = pane.fmt("#{pane_id}")
-    prompt = pane.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1]
     for text, enter in (("echo sent-brief", True), ("x", False)):
         pane.send(b"clear; seq 1 300\r", 1.0)
         pane.send(press(1, 5) + drag(3, 6) + drag(3, 8))
@@ -336,7 +339,7 @@ def test_greenlight_s_own_send_gets_through_a_kept_selection(pane, tmp_path, mon
         pane.pump(0.8)
         assert pane.fmt("#{pane_in_mode}") == "0", "the send left copy-mode first"
         shown = pane.tmux("capture-pane", "-p", "-t", "s1")
-        assert shown.splitlines()[-2:] == ["sent-brief", prompt] if enter else shown.endswith(f"{prompt} x"), shown[-200:]
+        assert ("sent-brief\n$" in shown) if enter else shown.rstrip().endswith("$ x"), shown[-200:]
         pane.send(b"\x15")  # ⌃U: a clean line for the next pass
     # to another agent's pane, scrolled up in copy-mode, while this one keeps a selection: the cancel is the other's alone
     # (a command `if -t` runs goes to the server's current pane: here this one, its client attached)
