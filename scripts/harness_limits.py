@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -242,20 +243,39 @@ def parse_reset_in(text: str | None, now: float) -> float | None:
 
 
 def limit_tail(text: str) -> str:
-    """The limit message in an agent's output: its last limit line and what follows (the last 5 lines when none
-    matches). An earlier "try again in 3 days" in the agent's own work isn't the limit's reset."""
+    """The limit message in an agent's output: its last limit line and what follows ("" when no line matches). An
+    earlier "try again in 3 days" in the agent's own work isn't the limit's reset."""
     lines = (text or "").splitlines()
-    at = max((i for i, x in enumerate(lines) if is_limit_error(x)), default=max(0, len(lines) - 5))
-    return "\n".join(lines[at:])
+    at = max((i for i, x in enumerate(lines) if is_limit_error(x)), default=None)
+    return "\n".join(lines[at:]) if at is not None else ""
 
 
-def _limit_until(name: str, text: str, model: str | None, t: float) -> tuple[float, bool]:
-    """(end, known): the reset the message names, else usage.json's (capped at an hour), else the 5 min default
-    (known False)."""
+def _limit_until(name: str, text: str, model: str | None, t: float) -> tuple[float, str]:
+    """(end, source): the reset the limit message names ("named": the agent's own word, it replaces what's recorded),
+    else usage.json's capped at an hour ("usage"), else the 5 min default ("")."""
     _, reset = _capped_usage_reset(name, model, t)
     if named := parse_reset_in(limit_tail(text), t):
-        return named, True
-    return (min(reset, t + MAX_COOLDOWN), True) if reset and reset > t else (t + LIMIT_COOLDOWN, False)
+        return named, "named"
+    return (min(reset, t + MAX_COOLDOWN), "usage") if reset and reset > t else (t + LIMIT_COOLDOWN, "")
+
+
+def _until_of(rec: dict[str, Any], t: float) -> float:
+    """A stored record's end, or 0.0 when missing or not believable (not finite, past MAX_KNOWN_RESET from now)."""
+    v = rec.get("until")
+    if not isinstance(v, int | float) or isinstance(v, bool) or not math.isfinite(v) or v > t + MAX_KNOWN_RESET:
+        return 0.0
+    return float(v)
+
+
+def _streak_of(rec: dict[str, Any]) -> int:
+    v = rec.get("streak")
+    return min(max(v, 0), 8) if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+def _merged(until: float, source: str, old: float, t: float) -> float:
+    """The end to store: the agent's own named countdown replaces what's recorded (it corrects a wrong one); a guessed
+    one never shortens a limit still holding."""
+    return until if source == "named" else max(until, old if old > t else 0.0)
 
 
 SEEN_MAX = 64  # limit screens remembered per agent: one per pane that showed it
@@ -274,25 +294,25 @@ def note_screen_limit(name: str, text: str, printed: float | None = None, now: f
     limit already recorded, never a fresh one after its reset or a redraw (so a repeat in the same pane isn't
     recorded; the next dispatch's new pane is). A hit with no reset known (no countdown, no usage.json reset) within a
     day of the last lapse backs off: 5 min, 10, 20… up to an hour, so an agent out for days is probed at most hourly
-    (another pane during a live limit keeps the step). A recorded limit is never shortened."""
+    (another pane during a live limit keeps the step). A named countdown with a print time replaces the record (the
+    agent's own word corrects a wrong one); anything else never shortens it."""
     t = time.time() if now is None else now
     base = printed or t
-    seen = hashlib.sha256(f"{pane}\n{limit_tail(text).partition(chr(10))[0].strip()}".encode()).hexdigest()[:12]
-    until, known = _limit_until(name, text, None, base)
+    tail = limit_tail(text) or "\n".join((text or "").splitlines()[-5:])  # the screen reader saw a limit even if no line matched
+    seen = hashlib.sha256(f"{pane}\n{tail.partition(chr(10))[0].strip()}".encode()).hexdigest()[:12]
+    until, source = _limit_until(name, text, None, base)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         rec: dict[str, Any] = limits.get(name) or {}
-        old = rec.get("until")
-        old = float(old) if isinstance(old, int | float) and not isinstance(old, bool) else 0.0
-        screens = _seen(rec)
+        old, screens, streak = _until_of(rec, t), _seen(rec), _streak_of(rec)
         if seen in screens:  # a screen read before: its limit is recorded (a redraw moves the output time, not the reset)
             return old
-        streak = int(rec.get("streak") or 0)  # another pane on the same live limit: the same episode
-        if old <= base and not known:  # out again with no reset known, within a day of the last lapse: back off further
-            streak = streak + 1 if old and base - old < 86400 else 0
-        if not known:  # nothing names the reset: back off
-            until = base + min(LIMIT_COOLDOWN * 2 ** min(streak, 8), MAX_COOLDOWN)
-        limits[name] = {"until": int(max(until, old if old > t else 0)), "at": int(t), "reason": "rate_limit",
+        if not source:  # nothing names the reset: back off, further when out again within a day of the last lapse
+            if old <= base:  # (another pane during a live limit keeps the step)
+                streak = streak + 1 if old and base - old < 86400 else 0
+            until = base + min(LIMIT_COOLDOWN * 2 ** streak, MAX_COOLDOWN)
+        anchored = source if printed else source and "usage"  # with no print time a countdown can't be placed: a guess
+        limits[name] = {"until": int(_merged(until, anchored, old, t)), "at": int(t), "reason": "rate_limit",
                         "seen": [*screens, seen][-SEEN_MAX:], "streak": streak}
         _save_limits(limits)
         return float(limits[name]["until"])
@@ -301,18 +321,17 @@ def note_screen_limit(name: str, text: str, printed: float | None = None, now: f
 
 def record_limit(name: str, text: str = "", model: str | None = None, now: float | None = None) -> float:
     """Record a runtime rate/usage limit cooldown for provider `name` and return its expiry epoch. A reset the message
-    names itself holds until then (a quota out for days stays out for days); else usage.json's, capped at an hour. A
-    limit already recorded is never shortened, and the screens and backoff step note_screen_limit keeps stay."""
+    names itself holds until then (a quota out for days stays out for days) and replaces what's recorded; else
+    usage.json's, capped at an hour, which never shortens a limit still holding. The screens and backoff step
+    note_screen_limit keeps stay."""
     t = time.time() if now is None else now
-    until, _ = _limit_until(name, text, model, t)
+    until, source = _limit_until(name, text, model, t)
     with contextlib.suppress(OSError), _limits_lock():
         limits = _load_limits(use_cache=False)
         rec: dict[str, Any] = limits.get(name) or {}
-        old = rec.get("until")
-        if isinstance(old, int | float) and not isinstance(old, bool) and old > until:
-            until = float(old)
-        keep = {k: rec[k] for k in ("seen", "streak") if rec.get(k)}
-        limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit", **keep}
+        until = _merged(until, source, _until_of(rec, t), t)
+        keep = {"seen": _seen(rec), "streak": _streak_of(rec)}
+        limits[name] = {"until": int(until), "at": int(t), "reason": "rate_limit", **{k: v for k, v in keep.items() if v}}
         _save_limits(limits)
     return until
 

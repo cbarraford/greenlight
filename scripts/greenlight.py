@@ -3064,7 +3064,9 @@ def screen(ws, terminals):
                                  r"(?:The (?:fix|changes|work|task)|Everything) (?:is|are) (?:in place|done|complete|ready))\b", visible[-2].strip(), re.I)
             seen["idle_complete"] = bool(idle_prompt and completed)
     ws["agent"]["screen"] = {k: seen[k] for k in ("state", "prob", "provider")}
-    if seen["state"] == "rate_limited" and seen["prob"] >= SURE:
+    if seen["state"] == "working" and seen["prob"] >= SURE:
+        note_working(agent_type or terms[0].get("agentIdentity"))
+    elif seen["state"] == "rate_limited" and seen["prob"] >= SURE:
         note_limit(agent_type or terms[0].get("agentIdentity"), [str(x) for x in lines], terms[0].get("lastOutputAt"), terms[0].get("handle") or "")
     if seen.get("ask"):
         ws["agent"]["asking"] = seen["ask"]
@@ -3084,6 +3086,16 @@ def note_limit(agent, lines, out_ms=None, pane=""):
     secs = out_ms / 1000 if isinstance(out_ms, int | float) and not isinstance(out_ms, bool) else 0
     with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
         harness.note_screen_limit(agent, "\n".join(lines), printed=secs if 0 < secs <= time.time() else None, pane=pane)
+
+
+def note_working(agent):
+    """An agent's screen shows it at work: whatever limit is recorded for it has lifted (a wrong or early-lifted one
+    included), so it's back in every pick. Only when one holds: a working pane never writes the limits file."""
+    import harness  # noqa: PLC0415 - it imports this module
+    agent = harness.canonical(agent)
+    with contextlib.suppress(Exception):  # an unwritable limits file never fails a scan
+        if isinstance(agent, str) and harness.recorded_until(agent) is not None:
+            harness.clear_limit(agent)
 
 
 def handoff_agent(now):

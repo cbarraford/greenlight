@@ -58,6 +58,7 @@ from harness_limits import (
     parse_fallback_flags as parse_fallback_flags,
     parse_fallback_spec as parse_fallback_spec,
     record_limit as record_limit,
+    recorded_until as recorded_until,
     until_text as until_text,
 )
 from worktree_trust import (

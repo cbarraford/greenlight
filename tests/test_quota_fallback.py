@@ -140,6 +140,31 @@ lim = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.
 late = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", printed=t4 + 100, now=t4 + 400, pane="b")
 assert json.loads((HOME / "provider-limits.json").read_text())["opencode"]["streak"] == 0 and late <= t4 + 401, (lim, late)
 harness_limits.clear_limit("opencode")
+# round 7: the agent's own countdown corrects a wrong long limit; a corrupt record is ignored, not trusted forever
+t5 = time.time()
+harness_limits.note_screen_limit("opencode", "⚠ Individual quota reached. Resets in 190h.", printed=t5, now=t5, pane="w")
+assert harness_limits.record_limit("opencode", "You've hit your usage limit · try again in 20m", now=t5 + 60) == t5 + 60 + 1200
+harness_limits.clear_limit("opencode")
+for bad in ({"until": 1.7e15, "streak": "x"}, {"until": "soon", "streak": -4}, {"until": True, "streak": 99}):
+    (HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text()) | {"opencode": bad}))
+    harness_limits.clear_caches()
+    got = harness_limits.note_screen_limit("opencode", "You've hit your usage limit.", now=t5, pane=str(bad))
+    assert t5 + 299 <= got <= t5 + harness_limits.MAX_COOLDOWN + 1, (bad, got - t5)
+    assert harness_limits.record_limit("opencode", "You've hit your usage limit.", now=t5) <= t5 + harness_limits.MAX_COOLDOWN + 1
+harness_limits.clear_limit("opencode")
+# round 7: a screen the reader calls rate_limited with no limit line: the countdown in its unrelated text isn't parsed
+assert harness_limits.limit_tail("build notes: try again in 9 days\n> ") == ""
+assert harness_limits.note_screen_limit("opencode", "build notes: try again in 9 days\n> ", now=t5, pane="q") <= t5 + harness_limits.LIMIT_COOLDOWN + 1
+harness_limits.clear_limit("opencode")
+# round 7: the scan seeing the agent at work again lifts its recorded limit (a wrong one included)
+harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 100h.", printed=time.time(), pane="z")
+assert harness_limits.recorded_until("pi")
+with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": ["✶ Running tests… (40s · esc to interrupt)"]}}):
+    greenlight.agent_overlay({"id": "w", "next": {"owner": "agent", "action": "Fix CI"},
+                              "agent": {"state": "working", "type": "pi", "pane_key": "t:l", "last": ""}}, terms)
+assert harness_limits.recorded_until("pi") is None
+harness_limits.note_screen_limit("pi", "⚠ Individual quota reached. Resets in 100h.", printed=time.time(), pane="z")
+assert harness_limits.recorded_until("pi") is None  # the same old screen doesn't put it back
 # a record from before this change (seen as one string, no streak) still reads
 (HOME / "provider-limits.json").write_text(json.dumps(json.loads((HOME / "provider-limits.json").read_text())
                                                      | {"pi": {"until": 1, "at": 0, "reason": "rate_limit", "seen": "abc123"}}))
