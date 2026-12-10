@@ -3825,20 +3825,35 @@ def _strip_unchanged_thumbs(pucks: list[dict], sent_thumbs: dict[str, str]) -> l
 _DELTA_META_KEYS = frozenset({"ts", "usage", "hostMetrics", "basement", "basement_error", "rev", "seq", "kind", "basement_rev", "base_seq", "pane_events"})
 
 
-def _encode_delta_frame(s: dict, st: dict, *, with_trees: bool = False) -> dict:
-    """Apply GREENLIGHT_STREAM_DELTA=1 heartbeat/delta framing with seq/rev/thumbs_hash tracking."""
+def _stream_state() -> dict:
+    """One `dash.py stream`'s framing state. boot: a restarted stream's revs never repeat the last one's, so the page keeps its
+    skip-render signature (rev) across restarts."""
+    return {
+        "seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "",
+        "sent_full": False, "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False,
+        "boot": f"{os.getpid():x}.{time.time_ns():x}",
+    }
+
+
+def _next_rev(s: dict, st: dict) -> tuple[str, bool]:
+    """The frame's rev, "<boot>:<n>" with n bumped when the board changed, and whether it did."""
     digest = _frame_digest(s)
-    b_digest = _basement_digest(s.get("basement")) if "basement" in s else ""
-    center_changed = digest != st["last_digest"]
-    basement_changed = ("basement" in s) and (b_digest != st["last_basement_digest"])
-    if center_changed:
+    changed = digest != st["last_digest"]
+    if changed:
         st["rev"] += 1
         st["last_digest"] = digest
+    return f"{st['boot']}:{st['rev']}", changed
+
+
+def _encode_delta_frame(s: dict, st: dict, *, with_trees: bool = False) -> dict:
+    """Apply GREENLIGHT_STREAM_DELTA=1 heartbeat/delta framing with seq/rev/thumbs_hash tracking."""
+    rev, center_changed = _next_rev(s, st)
+    b_digest = _basement_digest(s.get("basement")) if "basement" in s else ""
+    basement_changed = ("basement" in s) and (b_digest != st["last_basement_digest"])
     if basement_changed:
         st["basement_rev"] += 1
         st["last_basement_digest"] = b_digest
     st["seq"] += 1
-    rev = f"{st['boot']}:{st['rev']}" if st.get("boot") else st["rev"]  # the stream's string rev (see _stream)
     meta = {"seq": st["seq"], "rev": rev, "basement_rev": st["basement_rev"]}
     b_err = {"basement_error": True} if (with_trees and "basement" not in s) else {}
     cur_center_keys = {k for k in s if k not in _DELTA_META_KEYS}
@@ -3879,12 +3894,7 @@ def _stream(every, with_trees=False):
     signal.signal(signal.SIGUSR1, _poke)
     poke_fd = _POKE_FD = _take_stdin()
     delta_mode = os.environ.get("GREENLIGHT_STREAM_DELTA") == "1"
-    st: dict = {
-        "seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "",
-        "sent_full": False, "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False,
-        # a restarted stream's revs never repeat the last one's: the page keeps its signature across restarts
-        "boot": f"{os.getpid():x}.{time.time_ns():x}",
-    }
+    st = _stream_state()
     wake_r = wake_w = None
     prev_wake = -1
     with contextlib.suppress(OSError, ValueError):  # ValueError: set_wakeup_fd off the main thread
@@ -3902,11 +3912,7 @@ def _stream(every, with_trees=False):
                     if delta_mode:
                         wire = _encode_delta_frame(s, st, with_trees=with_trees)
                     else:
-                        digest = _frame_digest(s)
-                        if digest != st["last_digest"]:
-                            st["rev"] += 1
-                            st["last_digest"] = digest
-                        s["rev"] = f"{st['boot']}:{st['rev']}"
+                        s["rev"] = _next_rev(s, st)[0]
                         wire = s
                 print(json.dumps(wire, separators=(",", ":")), flush=True)
             except BrokenPipeError:

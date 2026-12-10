@@ -131,10 +131,7 @@ def test_dash_delta_stream_protocol_and_thumbs_hash(isolated_home, monkeypatch):
     assert emitted[6]["kind"] == "full" and "thumbs" in emitted[6]["pucks"][0]["mr"]["verify"]
 
     # Delta clears removed top-level keys (scan_error, hostMetrics) and forwards basement_error
-    st: dict = {
-        "seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "",
-        "sent_full": False, "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False,
-    }
+    st: dict = dash._stream_state()
     f1 = dash._encode_delta_frame(
         {"ts": 1, "scanned": 1, "pucks": [puck_base], "trees": [], "usage": [], "hostMetrics": {"cpu": 5}, "scan_error": {"msg": "boom", "fix": "", "ts": 1}, "basement": dict(basement_base)},
         st, with_trees=True,
@@ -153,10 +150,7 @@ def test_dash_delta_stream_protocol_and_thumbs_hash(isolated_home, monkeypatch):
 
     # #482 review: a frame whose listing is unchanged says when it listed it (listedAt), so the app can put the stream's
     # listing back over a stale one-off fetch; a frame with a new basement carries its own
-    st = {
-        "seq": 0, "rev": 0, "basement_rev": 0, "last_digest": "", "last_basement_digest": "",
-        "sent_full": False, "sent_thumbs": {}, "sent_keys": set(), "had_host_metrics": False,
-    }
+    st = dash._stream_state()
     bt = {"trees": [{"path": "/w/a"}], "listOk": True}
     frame = lambda ts, pucks, b: dash._encode_delta_frame(  # noqa: E731
         {"ts": ts, "scanned": 1, "pucks": pucks, "trees": [], "usage": [], "basement": b}, st, with_trees=True)

@@ -192,6 +192,15 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("perf: a stream frame with an unchanged listing undoes a stale one-off trees fetch, never a newer one",
               staled && healed && keptNewer && laterFrameWins)
 
+        // Two hosts: each half carries its host's string rev, so the page skips a re-render while neither board changed;
+        // an older dash.py's integer rev is left out (the page then compares the whole snapshot)
+        let halvesSnap = mergeSnapshots(["ts": 10, "scanned": 10, "rev": "a1.f:3", "pucks": [], "trees": []],
+                                        ["ts": 12, "scanned": 12, "rev": 7, "pucks": [], "trees": []],
+                                        primaryHost: "devbox", secondaryHost: "local")
+        let halves = halvesSnap?["halves"] as? [[String: Any]] ?? []
+        check("perf: merged halves carry each host's string rev, never an integer one",
+              halves.count == 2 && halves[0]["rev"] as? String == "a1.f:3" && halves[1]["rev"] == nil)
+
         // Bounded thumbsCache eviction past DashStreamState.thumbsCacheLimit (200)
         var evictSt = DashStreamState()
         let count = DashStreamState.thumbsCacheLimit + 5
